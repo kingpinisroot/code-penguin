@@ -1,19 +1,20 @@
 # Penguin
 
-**Penguin** is an installable agent harness CLI for Linux Ubuntu x64 (Node >= 20)
-that combines the best features of modern agent harnesses (Claude Code, Codex CLI,
-Gemini CLI, Aider, OpenHands, Goose, opencode) into one product:
-provider-agnostic agent loop, permission system, sandbox modes, sessions,
-memory files, hooks, MCP, subagents, plan mode, and headless CI mode.
+Penguin is an installable AI agent harness for Linux Ubuntu x64 that combines
+the best features of modern agent harnesses: a single dependency-free CLI,
+plain-file configuration, permission-aware tool use, sessions and memory, MCP
+and subagent support, and a small typed core that is easy to extend. The CLI
+is bundled to one ESM file, so installing it does not drag in a runtime
+dependency tree.
 
-## Quick start (development)
+## Quick start
 
-```bash
+```sh
 npm install
 npm run build
 node bin/penguin.js --version
-npm test
 ```
 
-Docs: `docs/DESIGN.md` (design spec), `docs/ARCHITECTURE.md` (module map).
-Status: v0.1.0 scaffold - implementation in progress.
+## Documentation
+
+Documentation is coming soon; see `docs/` for the current architecture notes.

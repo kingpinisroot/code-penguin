@@ -1,2 +1,2 @@
-// PENGUIN: hierarchical memory file names (M3).
+// PENGUIN: memory file conventions placeholder.
 export const MEMORY_FILES = ["PENGUIN.md", "AGENTS.md"] as const;

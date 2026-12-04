@@ -1,4 +1,4 @@
-// PENGUIN: session persistence types (M2).
+// PENGUIN: session metadata placeholder.
 export interface SessionMeta {
   id: string;
   createdAt: string;

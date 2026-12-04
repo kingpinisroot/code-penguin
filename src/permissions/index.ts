@@ -1,4 +1,4 @@
-// PENGUIN: permission engine types (M3).
+// PENGUIN: permission decision model placeholder.
 export type PermissionDecision = "allow" | "ask" | "deny";
 
 export interface PermissionRule {

@@ -1,5 +1,5 @@
-// PENGUIN: sandbox modes (M3).
-export type SandboxMode = "off" | "read-only" | "workspace-write";
+// PENGUIN: sandbox mode and configuration placeholder.
+export type SandboxMode = "off" | "workspace-write" | "read-only";
 
 export interface SandboxConfig {
   mode: SandboxMode;

@@ -1,4 +1,4 @@
-// PENGUIN: tool registry - bash/read/write/edit/glob/grep/... register here (M2).
+// PENGUIN: tool registry and tool specification placeholder.
 export interface ToolSpec {
   name: string;
   description: string;

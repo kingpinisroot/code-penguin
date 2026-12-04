@@ -1,4 +1,4 @@
-// PENGUIN: subagent definitions (M4).
+// PENGUIN: subagent definition placeholder.
 export interface SubagentDef {
   name: string;
   description: string;

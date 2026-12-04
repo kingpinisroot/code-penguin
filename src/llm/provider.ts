@@ -1,9 +1,13 @@
-// PENGUIN: provider abstraction - OpenAI-compatible, Anthropic, Ollama (M2).
-export interface ChatRequest { messages: unknown[]; tools?: unknown[] }
-
+// PENGUIN: LLM provider abstraction and registry placeholder.
 export interface LlmProvider {
   id: string;
-  chat(req: ChatRequest): Promise<unknown>;
+  chat(req: {
+    messages: unknown[];
+    tools?: unknown[];
+  }): Promise<unknown>;
 }
 
-export const PROVIDER_REGISTRY: Record<string, () => Promise<LlmProvider>> = {};
+export const PROVIDER_REGISTRY: Record<
+  string,
+  () => Promise<LlmProvider>
+> = {};
