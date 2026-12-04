@@ -1,0 +1,64 @@
+// PENGUIN: build script that bundles the TypeScript CLI into a single ESM file.
+import * as esbuild from "esbuild";
+import { mkdir, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { dirname } from "node:path";
+
+const OUTFILE = "dist/penguin.mjs";
+const FOOTER = "export { main, parseArgs };";
+
+const options = {
+  entryPoints: ["src/cli.ts"],
+  outfile: OUTFILE,
+  platform: "node",
+  target: "node20",
+  format: "esm",
+  bundle: true,
+  sourcemap: true,
+  banner: { js: "#!/usr/bin/env node" },
+  footer: { js: FOOTER },
+  logLevel: "info",
+  write: false,
+};
+
+// esbuild also emits an `export { main, parseArgs }` clause for the entry's
+// exports; the footer re-exports the same names, and a second clause would be
+// a duplicate-export syntax error. Drop the generated clause.
+function dropDuplicateExports(text) {
+  const generated = "export {\n  main,\n  parseArgs\n};\n";
+  return text.includes(generated) ? text.replace(generated, "") : text;
+}
+
+async function emit(result) {
+  for (const file of result.outputFiles ?? []) {
+    const text = file.path.endsWith(".mjs")
+      ? dropDuplicateExports(file.text)
+      : file.text;
+    await mkdir(dirname(file.path), { recursive: true });
+    await writeFile(file.path, text);
+  }
+  console.log(`penguin: built ${OUTFILE} (${statSync(OUTFILE).size} bytes)`);
+}
+
+if (process.argv.includes("--watch")) {
+  const context = await esbuild.context({
+    ...options,
+    plugins: [
+      {
+        name: "penguin-emit",
+        setup(build) {
+          build.onEnd(async (result) => {
+            if (result.errors.length === 0 && result.outputFiles) {
+              await emit(result);
+            }
+          });
+        },
+      },
+    ],
+  });
+  await context.watch();
+  console.log("penguin: watching for changes...");
+} else {
+  const result = await esbuild.build(options);
+  await emit(result);
+}

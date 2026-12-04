@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "model": {
+    "provider": "openai-compatible",
+    "baseUrl": "https://api.deepseek.com/v1",
+    "name": "deepseek-chat",
+    "apiKeyEnv": "PENGUIN_API_KEY"
+  },
+  "permissions": { "default": "ask", "mode": "default" },
+  "sandbox": { "mode": "workspace-write" }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "penguin-agent-harness",
+  "version": "0.1.0",
+  "description": "Penguin - an installable agent harness for Linux Ubuntu x64 combining the best features of modern agent harnesses.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "penguin": "bin/penguin.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "configs",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.js",
+    "watch": "node build.js --watch",
+    "typecheck": "tsc --noEmit",
+    "pretest": "node build.js",
+    "test": "node --test test/",
+    "start": "node bin/penguin.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}
