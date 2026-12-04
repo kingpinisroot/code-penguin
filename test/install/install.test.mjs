@@ -78,10 +78,12 @@ test("installs, verifies and uninstalls Code Penguin in an isolated prefix", {
   assert.match(installed.stdout, /installed successfully/i);
 
   const bin = join(prefix, "bin", "penguin");
+  const aliasBin = join(prefix, "bin", "code-penguin");
   const pkgDir = join(prefix, "lib", "node_modules", "penguin-agent-harness");
   assert.ok(existsSync(bin), `expected installed binary at ${bin}`);
   assert.ok(existsSync(pkgDir), `expected installed package at ${pkgDir}`);
   assert.ok(existsSync(join(pkgDir, "package.json")));
+  const aliasInstalled = existsSync(aliasBin);
 
   const version = run(bin, ["--version"], env);
   assert.equal(
@@ -112,6 +114,9 @@ test("installs, verifies and uninstalls Code Penguin in an isolated prefix", {
   );
   assert.equal(existsSync(bin), false, "uninstall must remove the penguin binary");
   assert.equal(existsSync(pkgDir), false, "uninstall must remove the package directory");
+  if (aliasInstalled) {
+    assert.equal(existsSync(aliasBin), false, "uninstall must remove the package's code-penguin alias");
+  }
   assert.ok(existsSync(otherBin), "uninstall must not remove unrelated binaries");
   assert.ok(existsSync(otherPkg), "uninstall must not remove unrelated packages");
 });

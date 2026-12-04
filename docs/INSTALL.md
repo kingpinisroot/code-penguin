@@ -152,6 +152,7 @@ PENGUIN_PREFIX="$HOME/penguin" ./uninstall.sh
 Only these paths are removed:
 
 - `<prefix>/bin/penguin`
+- `<prefix>/bin/code-penguin` (only when it is the package's npm alias)
 - `<prefix>/lib/node_modules/penguin-agent-harness`
 - `<prefix>/lib64/node_modules/penguin-agent-harness` (only if present)
 

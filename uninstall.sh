@@ -37,6 +37,7 @@ case "$PREFIX" in
 esac
 
 BIN="$PREFIX/bin/penguin"
+BIN_ALIAS="$PREFIX/bin/code-penguin"
 PKG_DIR="$PREFIX/lib/node_modules/penguin-agent-harness"
 PKG_DIR64="$PREFIX/lib64/node_modules/penguin-agent-harness"
 REMOVED=0
@@ -48,6 +49,19 @@ if [ -f "$BIN" ] || [ -L "$BIN" ]; then
   rm -f "$BIN" || die "could not remove $BIN"
   note "removed binary: $BIN"
   REMOVED=1
+fi
+
+# The package also declares a "code-penguin" alias. Remove it only when it is
+# the symlink npm created for this package; never touch a user's own file.
+if [ -L "$BIN_ALIAS" ]; then
+  ALIAS_TARGET=$(readlink "$BIN_ALIAS" 2>/dev/null || true)
+  case "$ALIAS_TARGET" in
+    *penguin-agent-harness*)
+      rm -f "$BIN_ALIAS" || die "could not remove $BIN_ALIAS"
+      note "removed binary: $BIN_ALIAS"
+      REMOVED=1
+      ;;
+  esac
 fi
 
 for dir in "$PKG_DIR" "$PKG_DIR64"; do
