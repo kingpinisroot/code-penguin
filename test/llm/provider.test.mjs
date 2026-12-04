@@ -1,0 +1,631 @@
+// PENGUIN: LLM layer tests. Uses real .ts modules via tsx and a local
+// node:http server as the fake provider. No real network access.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+
+import {
+  OpenAICompatibleProvider,
+  ProviderHttpError,
+} from "../../src/llm/openaiCompatible.ts";
+import { AnthropicProvider } from "../../src/llm/anthropic.ts";
+import { MockLlmProvider } from "../../src/llm/localMock.ts";
+import {
+  createConfiguredProvider,
+  PROVIDER_ALIASES,
+  PROVIDER_REGISTRY,
+} from "../../src/llm/registry.ts";
+
+/** Start an HTTP server that records requests and lets each test script replies. */
+async function startServer(handler) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const request = {
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        raw,
+        body: raw ? JSON.parse(raw) : undefined,
+      };
+      requests.push(request);
+      await handler(request, res, requests.length);
+    } catch (error) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: String(error) }));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    async close() {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+function completion(content, extra = {}) {
+  return {
+    choices: [
+      {
+        message: { role: "assistant", content, ...extra.message },
+        finish_reason: extra.finishReason ?? "stop",
+      },
+    ],
+    usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+  };
+}
+
+test("OpenAI-compatible: sends the normalized request shape", async (t) => {
+  const server = await startServer((request, res) => {
+    sendJson(res, 200, {
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: "Working on it",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "bash", arguments: '{"command":"ls -la"}' },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+      usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+    });
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    apiKey: "test-key-123",
+    defaultModel: "test-model",
+  });
+  const response = await provider.chat({
+    messages: [
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: "list files" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "call_0", name: "bash", args: { command: "pwd" } }],
+      },
+      { role: "tool", content: "/tmp", toolCallId: "call_0" },
+    ],
+    tools: [
+      {
+        name: "bash",
+        description: "Run a shell command",
+        inputSchema: {
+          type: "object",
+          properties: { command: { type: "string" } },
+          required: ["command"],
+        },
+      },
+    ],
+  });
+
+  assert.equal(server.requests.length, 1);
+  const request = server.requests[0];
+  assert.equal(request.method, "POST");
+  assert.equal(request.url, "/v1/chat/completions");
+  assert.equal(request.headers.authorization, "Bearer test-key-123");
+  assert.equal(request.body.model, "test-model");
+  assert.equal(request.body.tool_choice, "auto");
+
+  // System + tool history serializes into the OpenAI wire format.
+  assert.deepEqual(request.body.messages[0], {
+    role: "system",
+    content: "You are helpful.",
+  });
+  assert.deepEqual(request.body.messages[1], { role: "user", content: "list files" });
+  assert.deepEqual(request.body.messages[2].tool_calls, [
+    {
+      id: "call_0",
+      type: "function",
+      function: { name: "bash", arguments: '{"command":"pwd"}' },
+    },
+  ]);
+  assert.equal(request.body.messages[3].role, "tool");
+  assert.equal(request.body.messages[3].tool_call_id, "call_0");
+
+  // Tool schema is advertised as an OpenAI function.
+  assert.deepEqual(request.body.tools, [
+    {
+      type: "function",
+      function: {
+        name: "bash",
+        description: "Run a shell command",
+        parameters: {
+          type: "object",
+          properties: { command: { type: "string" } },
+          required: ["command"],
+        },
+      },
+    },
+  ]);
+
+  // Response normalizes text, Object args, finish reason and usage.
+  assert.equal(response.content, "Working on it");
+  assert.deepEqual(response.toolCalls, [
+    { id: "call_1", name: "bash", args: { command: "ls -la" } },
+  ]);
+  assert.equal(response.finishReason, "tool_calls");
+  assert.deepEqual(response.usage, {
+    promptTokens: 11,
+    completionTokens: 7,
+    totalTokens: 18,
+  });
+});
+
+test("OpenAI-compatible: omits Authorization when no key is configured", async (t) => {
+  const server = await startServer((request, res) => {
+    assert.equal(request.headers.authorization, undefined);
+    sendJson(res, 200, completion("No auth needed"));
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    defaultModel: "llama3",
+  });
+  const response = await provider.chat({
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.content, "No auth needed");
+  assert.deepEqual(response.toolCalls, []);
+  assert.equal(server.requests[0].body.model, "llama3");
+});
+
+test("OpenAI-compatible: 401 is readable, truncated and never leaks the key", async (t) => {
+  const secret = "local-secret-key-987654";
+  const server = await startServer((request, res) => {
+    sendJson(res, 401, {
+      error: {
+        message: `Incorrect API key provided: ${secret}`,
+        authorization: `Bearer ${secret}`,
+      },
+    });
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    apiKey: secret,
+    retryDelayMs: 0,
+  });
+  await assert.rejects(
+    provider.chat({ messages: [{ role: "user", content: "hi" }] }),
+    (error) => {
+      assert.ok(error instanceof ProviderHttpError);
+      assert.equal(error.status, 401);
+      assert.match(error.message, /HTTP 401/);
+      assert.ok(!error.message.includes(secret), "API key leaked in error");
+      assert.match(error.message, /\[REDACTED\]/);
+      return true;
+    },
+  );
+  // 401 must not be retried.
+  assert.equal(server.requests.length, 1);
+});
+
+test("OpenAI-compatible: 400/403/404 are not retried", async (t) => {
+  const server = await startServer((request, res) => {
+    sendJson(res, 404, { error: { message: "model not found" } });
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    retryDelayMs: 0,
+  });
+  await assert.rejects(
+    provider.chat({ messages: [{ role: "user", content: "hi" }] }),
+    /HTTP 404/,
+  );
+  assert.equal(server.requests.length, 1);
+});
+
+test("OpenAI-compatible: retries 429 and succeeds", async (t) => {
+  const server = await startServer((request, res, count) => {
+    if (count === 1) {
+      sendJson(res, 429, { error: { message: "rate limited" } });
+      return;
+    }
+    sendJson(res, 200, completion("recovered from 429"));
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    retryDelayMs: 0,
+  });
+  const response = await provider.chat({
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.content, "recovered from 429");
+  assert.equal(server.requests.length, 2);
+});
+
+test("OpenAI-compatible: retries network errors then fails after 2 retries", async () => {
+  let attempts = 0;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "http://127.0.0.1:9/v1",
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      attempts++;
+      throw new TypeError("fetch failed");
+    },
+  });
+  await assert.rejects(
+    provider.chat({ messages: [{ role: "user", content: "hi" }] }),
+    /gave up after 3 attempts/,
+  );
+  assert.equal(attempts, 3);
+});
+
+test("OpenAI-compatible: retries a network error and recovers", async () => {
+  let attempts = 0;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "http://127.0.0.1:9/v1",
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      attempts++;
+      if (attempts === 1) throw new TypeError("fetch failed");
+      return new Response(JSON.stringify(completion("recovered")), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const response = await provider.chat({
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.content, "recovered");
+  assert.equal(attempts, 2);
+});
+
+test("OpenAI-compatible: rejects invalid JSON and invalid tool arguments", async (t) => {
+  const server = await startServer((request, res) => {
+    if (request.url === "/v1/chat/completions") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html>not json</html>");
+    }
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    retryDelayMs: 0,
+  });
+  await assert.rejects(
+    provider.chat({ messages: [{ role: "user", content: "hi" }] }),
+    /invalid JSON/i,
+  );
+
+  const badArgs = new OpenAICompatibleProvider({
+    baseUrl: "http://127.0.0.1:9/v1",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "",
+                tool_calls: [
+                  {
+                    id: "bad_1",
+                    type: "function",
+                    function: { name: "bash", arguments: "{not json" },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+  await assert.rejects(
+    badArgs.chat({ messages: [{ role: "user", content: "hi" }] }),
+    /Failed to parse tool_call arguments/,
+  );
+});
+
+test("registry: all aliases are registered and exposed", () => {
+  for (const alias of PROVIDER_ALIASES) {
+    assert.equal(typeof PROVIDER_REGISTRY[alias], "function", `missing alias ${alias}`);
+  }
+  assert.equal(typeof PROVIDER_REGISTRY["openai"], "function");
+  assert.equal(typeof PROVIDER_REGISTRY["deepseek"], "function");
+  assert.equal(typeof PROVIDER_REGISTRY["ollama"], "function");
+});
+
+test("createConfiguredProvider: honors provider/baseUrl/model/apiKeyEnv", async (t) => {
+  const server = await startServer((request, res) => {
+    assert.equal(request.url, "/v1/chat/completions");
+    assert.equal(request.headers.authorization, "Bearer sk-injected-env");
+    assert.equal(request.body.model, "deepseek-reasoner");
+    sendJson(res, 200, completion("configured"));
+  });
+  t.after(() => server.close());
+
+  const { provider, model } = await createConfiguredProvider(
+    {
+      provider: "deepseek",
+      baseUrl: `${server.baseUrl}/v1`,
+      model: "deepseek-reasoner",
+      apiKeyEnv: "MY_DEEPSEEK_KEY",
+    },
+    { MY_DEEPSEEK_KEY: "sk-injected-env" },
+  );
+  assert.equal(model, "deepseek-reasoner");
+  assert.equal(provider.id, "deepseek");
+  const response = await provider.chat({
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(response.content, "configured");
+});
+
+test("createConfiguredProvider: deepseek env fallback order and ollama no-auth", async (t) => {
+  const server = await startServer((request, res) => {
+    sendJson(res, 200, completion("ok"));
+  });
+  t.after(() => server.close());
+
+  const deepseek = await createConfiguredProvider(
+    { provider: "deepseek", baseUrl: `${server.baseUrl}/v1` },
+    { DEEPSEEK_API_KEY: "deepseek-env-key", PENGUIN_API_KEY: "penguin-key" },
+  );
+  assert.equal(deepseek.model, "deepseek-chat");
+  await deepseek.provider.chat({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(
+    server.requests.at(-1).headers.authorization,
+    "Bearer deepseek-env-key",
+  );
+
+  const ollama = await createConfiguredProvider(
+    { provider: "ollama", baseUrl: `${server.baseUrl}/v1` },
+    {},
+  );
+  assert.equal(ollama.model, "llama3");
+  await ollama.provider.chat({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(server.requests.at(-1).headers.authorization, undefined);
+});
+
+test("createConfiguredProvider: defaults, env model, unknown provider and missing key errors", async (t) => {
+  const server = await startServer((request, res) => {
+    assert.equal(request.body.model, "env-model");
+    sendJson(res, 200, completion("env configured"));
+  });
+  t.after(() => server.close());
+
+  const { provider, model } = await createConfiguredProvider(undefined, {
+    PENGUIN_OPENAI_BASE_URL: `${server.baseUrl}/v1`,
+    PENGUIN_OPENAI_MODEL: "env-model",
+  });
+  assert.equal(provider.id, "openai-compatible");
+  assert.equal(model, "env-model");
+  await provider.chat({ messages: [{ role: "user", content: "hi" }] });
+
+  await assert.rejects(
+    createConfiguredProvider({ provider: "does-not-exist" }, {}),
+    (error) => {
+      assert.equal(error.name, "ConfigError");
+      assert.match(error.message, /Unknown provider "does-not-exist"/);
+      assert.match(error.message, /deepseek/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    createConfiguredProvider({ provider: "deepseek" }, {}),
+    (error) => {
+      assert.equal(error.name, "ConfigError");
+      assert.match(error.message, /Missing API key/i);
+      assert.match(error.message, /DEEPSEEK_API_KEY/);
+      return true;
+    },
+  );
+});
+
+test("createConfiguredProvider: mock provider is normalized and deterministic", async () => {
+  const first = await createConfiguredProvider({ provider: "mock" }, {});
+  const second = await createConfiguredProvider({ provider: "mock" }, {});
+  assert.equal(first.model, "mock");
+  assert.equal(first.provider.id, "mock");
+
+  const messages = [{ role: "user", content: "ls src" }];
+  const a = await first.provider.chat({ messages });
+  const b = await second.provider.chat({ messages });
+  assert.deepEqual(a, b);
+  assert.deepEqual(a.toolCalls, [
+    { id: "mock-1", name: "bash", args: { command: "ls src" } },
+  ]);
+});
+
+test("Anthropic: body shape (system, tool results, max_tokens) and usage", async (t) => {
+  const server = await startServer((request, res) => {
+    assert.equal(request.url, "/v1/messages");
+    assert.equal(request.headers["anthropic-version"], "2023-06-01");
+    assert.equal(request.headers["x-api-key"], "anthropic-test-key");
+
+    const body = request.body;
+    assert.equal(body.model, "claude-test");
+    assert.equal(body.max_tokens, 1234);
+    assert.equal(body.system, "You are Penguin.\n\nBe terse.");
+    assert.deepEqual(body.tools, [
+      {
+        name: "bash",
+        description: "Run a shell command",
+        input_schema: { type: "object", properties: { command: { type: "string" } } },
+      },
+    ]);
+
+    // Consecutive tool results and the following user text become one user turn.
+    assert.deepEqual(body.messages, [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_1", name: "bash", input: { command: "ls" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "a.txt" },
+          { type: "tool_result", tool_use_id: "toolu_2", content: "b.txt" },
+          { type: "text", text: "continue" },
+        ],
+      },
+    ]);
+
+    sendJson(res, 200, {
+      type: "message",
+      role: "assistant",
+      content: [
+        { type: "text", text: "ok" },
+        { type: "tool_use", id: "toolu_9", name: "readFile", input: { path: "a.txt" } },
+      ],
+      stop_reason: "tool_use",
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+  });
+  t.after(() => server.close());
+
+  const provider = new AnthropicProvider({
+    baseUrl: server.baseUrl,
+    apiKey: "anthropic-test-key",
+    defaultModel: "claude-test",
+    maxTokens: 1234,
+  });
+  const response = await provider.chat({
+    messages: [
+      { role: "system", content: "You are Penguin." },
+      { role: "system", content: "Be terse." },
+      { role: "user", content: "hello" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "toolu_1", name: "bash", args: { command: "ls" } }],
+      },
+      { role: "tool", content: "a.txt", toolCallId: "toolu_1" },
+      { role: "tool", content: "b.txt", toolCallId: "toolu_2" },
+      { role: "user", content: "continue" },
+    ],
+    tools: [
+      {
+        name: "bash",
+        description: "Run a shell command",
+        inputSchema: { type: "object", properties: { command: { type: "string" } } },
+      },
+    ],
+  });
+
+  assert.equal(response.content, "ok");
+  assert.deepEqual(response.toolCalls, [
+    { id: "toolu_9", name: "readFile", args: { path: "a.txt" } },
+  ]);
+  assert.equal(response.finishReason, "tool_use");
+  assert.deepEqual(response.usage, {
+    promptTokens: 10,
+    completionTokens: 5,
+    totalTokens: 15,
+  });
+});
+
+test("Anthropic: HTTP errors are readable and redact the key", async (t) => {
+  const secret = "anthropic-local-secret-123";
+  const server = await startServer((request, res) => {
+    sendJson(res, 500, { error: { message: `bad key ${secret}` } });
+  });
+  t.after(() => server.close());
+
+  const provider = new AnthropicProvider({
+    baseUrl: server.baseUrl,
+    apiKey: secret,
+    defaultModel: "claude-test",
+  });
+  await assert.rejects(
+    provider.chat({ messages: [{ role: "user", content: "hi" }] }),
+    (error) => {
+      assert.match(error.message, /HTTP 500/);
+      assert.ok(!error.message.includes(secret), "Anthropic key leaked in error");
+      return true;
+    },
+  );
+});
+
+test("mock: deterministic final response and bash/read/write/glob/grep tool prompts", async () => {
+  const provider = new MockLlmProvider();
+
+  const final = await provider.chat({
+    messages: [{ role: "user", content: "just answer" }],
+  });
+  assert.deepEqual(final, {
+    content: "Done (mock response).",
+    toolCalls: [],
+    finishReason: "stop",
+  });
+
+  const cases = [
+    ["ls src", "bash", { command: "ls src" }],
+    ['read file "README.md"', "readFile", { path: "README.md" }],
+    [
+      'write to "notes.txt" with hello world',
+      "writeFile",
+      { path: "notes.txt", content: "hello world" },
+    ],
+    ['find files matching "**/*.ts"', "glob", { pattern: "**/*.ts" }],
+    ['search for "TODO" in src', "grep", { pattern: "TODO", path: "src" }],
+  ];
+  for (const [prompt, tool, args] of cases) {
+    const response = await provider.chat({
+      messages: [{ role: "user", content: prompt }],
+    });
+    assert.equal(response.toolCalls.length, 1, prompt);
+    assert.equal(response.toolCalls[0].name, tool);
+    assert.deepEqual(response.toolCalls[0].args, args);
+    assert.equal(response.content, "");
+    assert.equal(typeof response.toolCalls[0].id, "string");
+  }
+});
+
+test("mock: returns a final answer once the tool result is in the history", async () => {
+  const provider = new MockLlmProvider();
+  const first = await provider.chat({
+    messages: [{ role: "user", content: "ls src" }],
+  });
+  const call = first.toolCalls[0];
+  const second = await provider.chat({
+    messages: [
+      { role: "user", content: "ls src" },
+      { role: "assistant", content: "", toolCalls: [call] },
+      { role: "tool", content: "a.ts", toolCallId: call.id },
+    ],
+  });
+  assert.deepEqual(second, {
+    content: "Done (mock response).",
+    toolCalls: [],
+    finishReason: "stop",
+  });
+});

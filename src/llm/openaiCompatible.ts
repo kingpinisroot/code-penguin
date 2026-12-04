@@ -1,0 +1,296 @@
+// PENGUIN: OpenAI-compatible chat provider.
+// Works for OpenAI, DeepSeek, Ollama, vLLM, OpenRouter and any other service
+// exposing the POST /chat/completions shape. Runtime dependency-free: uses
+// global fetch and AbortSignal.timeout only.
+
+import type {
+  ChatMessage,
+  ChatRequest,
+  LlmProvider,
+  ProviderResponse,
+  ProviderToolCall,
+  ProviderToolSpec,
+} from "./provider.js";
+import {
+  describeError,
+  isAbortError,
+  ProviderHttpError,
+  ProviderNetworkError,
+  ProviderResponseError,
+  readResponseText,
+  sanitizeSnippet,
+} from "./errors.js";
+
+export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
+
+export interface OpenAICompatibleOptions {
+  id?: string;
+  baseUrl: string;
+  apiKey?: string | undefined;
+  defaultModel?: string;
+  timeoutMs?: number;
+  /** Maximum retries after the first attempt. Default 2 (3 attempts total). */
+  maxRetries?: number;
+  /** Base backoff; retries use delay * (attempt + 1). Set 0 in tests. */
+  retryDelayMs?: number;
+  /** Injectable fetch for tests. Defaults to globalThis.fetch. */
+  fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 200;
+
+/** Statuses that indicate a transient server-side condition worth retrying. */
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class OpenAICompatibleProvider implements LlmProvider {
+  id: string;
+  private baseUrl: string;
+  private apiKey?: string;
+  private defaultModel: string;
+  private timeoutMs: number;
+  private maxRetries: number;
+  private retryDelayMs: number;
+  private fetchImpl: typeof fetch;
+
+  constructor(opts: OpenAICompatibleOptions) {
+    if (!opts.baseUrl) throw new Error("OpenAICompatibleProvider: baseUrl is required");
+    this.id = opts.id ?? "openai-compatible";
+    this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+    this.apiKey = opts.apiKey;
+    this.defaultModel = opts.defaultModel ?? "gpt-4o-mini";
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+    this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
+  }
+
+  async chat(req: ChatRequest): Promise<ProviderResponse> {
+    const url = `${this.baseUrl}/chat/completions`;
+    const model = req.model ?? this.defaultModel;
+
+    const body: Record<string, unknown> = {
+      model,
+      messages: req.messages.map(toWireMessage),
+    };
+    if (req.tools && req.tools.length > 0) {
+      body.tools = req.tools.map(toWireTool);
+      body.tool_choice = "auto";
+    }
+    if (req.temperature !== undefined) {
+      body.temperature = req.temperature;
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    // Ollama and local gateways do not need auth; omit the header entirely.
+    if (this.apiKey) {
+      headers.Authorization = `Bearer ${this.apiKey}`;
+    }
+
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await this.postOnce(url, headers, body);
+      } catch (error) {
+        if (!isRetryable(error)) throw this.finalizeError(error, attempt);
+        if (attempt >= this.maxRetries) throw this.finalizeError(error, attempt);
+        await sleep(this.retryDelayMs * (attempt + 1));
+        attempt++;
+      }
+    }
+  }
+
+  private finalizeError(error: unknown, attemptsUsed: number): unknown {
+    if (error instanceof ProviderNetworkError && attemptsUsed > 0) {
+      return new ProviderNetworkError(
+        `${error.message}; gave up after ${attemptsUsed + 1} attempts`,
+      );
+    }
+    return error;
+  }
+
+  private async postOnce(
+    url: string,
+    headers: Record<string, string>,
+    body: Record<string, unknown>,
+  ): Promise<ProviderResponse> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw new ProviderNetworkError(
+        `Network error contacting the provider: ${describeError(error, this.apiKey)}`,
+      );
+    }
+
+    if (!res.ok) {
+      const safeBody = await readResponseText(res, this.apiKey);
+      throw new ProviderHttpError(res.status, safeBody);
+    }
+
+    const text = await readResponseText(res, this.apiKey);
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new ProviderResponseError(
+        `Provider returned invalid JSON: ${sanitizeSnippet(text, this.apiKey)}`,
+        res.status,
+      );
+    }
+    return normalizeResponse(data, this.id, res.status);
+  }
+}
+
+function isRetryable(error: unknown): boolean {
+  if (error instanceof ProviderNetworkError) return true;
+  if (error instanceof ProviderHttpError) return RETRYABLE_STATUS.has(error.status);
+  return false;
+}
+
+function toWireMessage(m: ChatMessage): Record<string, unknown> {
+  const out: Record<string, unknown> = { role: m.role, content: m.content };
+  if (m.toolCalls && m.toolCalls.length > 0) {
+    out.tool_calls = m.toolCalls.map((tc) => ({
+      id: tc.id,
+      type: "function",
+      function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+    }));
+  }
+  if (m.toolCallId !== undefined) {
+    out.tool_call_id = m.toolCallId;
+  }
+  return out;
+}
+
+function toWireTool(t: ProviderToolSpec): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: t.inputSchema,
+    },
+  };
+}
+
+function normalizeResponse(
+  data: unknown,
+  providerId: string,
+  status: number,
+): ProviderResponse {
+  const root = asRecord(data);
+  if (!root) {
+    throw new ProviderResponseError("Provider response must be a JSON object", status);
+  }
+  if (!Array.isArray(root.choices) || root.choices.length === 0) {
+    throw new ProviderResponseError(
+      'Provider response is missing a non-empty "choices" array',
+      status,
+    );
+  }
+
+  const choice = asRecord(root.choices[0]);
+  if (!choice) {
+    throw new ProviderResponseError("Provider response has an invalid first choice", status);
+  }
+  const message = asRecord(choice.message);
+  const content = normalizeContent(message?.content);
+
+  const toolCalls: ProviderToolCall[] = [];
+  if (Array.isArray(message?.tool_calls)) {
+    for (const raw of message.tool_calls) {
+      const tc = asRecord(raw);
+      const fn = asRecord(tc?.function);
+      const name = typeof fn?.name === "string" ? fn.name.trim() : "";
+      if (!name) {
+        throw new ProviderResponseError(
+          "Provider returned a tool call without a function name",
+          status,
+        );
+      }
+      const args = parseToolArgs(fn?.arguments, name);
+      toolCalls.push({
+        id: typeof tc?.id === "string" && tc.id ? tc.id : `${providerId}-${toolCalls.length + 1}`,
+        name,
+        args,
+      });
+    }
+  }
+
+  const usage = asRecord(root.usage);
+  return {
+    content,
+    toolCalls,
+    finishReason:
+      typeof choice.finish_reason === "string" ? choice.finish_reason : "stop",
+    usage: usage
+      ? {
+          promptTokens: numOrUndef(usage.prompt_tokens),
+          completionTokens: numOrUndef(usage.completion_tokens),
+          totalTokens: numOrUndef(usage.total_tokens),
+        }
+      : undefined,
+  };
+}
+
+function normalizeContent(content: unknown): string {
+  if (content === null || content === undefined) return "";
+  if (typeof content === "string") return content;
+  // Some providers return an array of content parts (text / tool_use).
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        const p = asRecord(part);
+        if (typeof p?.text === "string") return p.text;
+        return "";
+      })
+      .join("");
+  }
+  return String(content);
+}
+
+function parseToolArgs(raw: unknown, name: string): Record<string, unknown> {
+  if (typeof raw !== "string" || raw.trim() === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new ProviderResponseError(
+      `Failed to parse tool_call arguments for "${name}": ${(error as Error).message}. ` +
+        `Raw: ${sanitizeSnippet(raw.slice(0, 200))}`,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ProviderResponseError(
+      `Failed to parse tool_call arguments for "${name}": expected a JSON object. ` +
+        `Raw: ${sanitizeSnippet(raw.slice(0, 200))}`,
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return v !== null && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : undefined;
+}
+
+function numOrUndef(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}

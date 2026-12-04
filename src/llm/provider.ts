@@ -1,13 +1,162 @@
-// PENGUIN: LLM provider abstraction and registry placeholder.
-export interface LlmProvider {
-  id: string;
-  chat(req: {
-    messages: unknown[];
-    tools?: unknown[];
-  }): Promise<unknown>;
+// PENGUIN: normalized LLM provider contract, provider resolution, and registry.
+// The contract is provider-agnostic: every concrete provider (OpenAI-compatible,
+// Anthropic, mock) returns the same normalized shape so the agent loop never
+// needs to know which backend it is talking to.
+
+export type ChatRole = "system" | "user" | "assistant" | "tool";
+
+/** A single message in a chat conversation. */
+export interface ChatMessage {
+  role: ChatRole;
+  content: string;
+  /** Present on assistant messages that requested tool calls. */
+  toolCalls?: ProviderToolCall[];
+  /** Present on tool messages; links back to the assistant's toolCalls entry. */
+  toolCallId?: string;
 }
 
-export const PROVIDER_REGISTRY: Record<
-  string,
-  () => Promise<LlmProvider>
-> = {};
+/** A tool call the model requested. */
+export interface ProviderToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/** A normalized completion result. */
+export interface ProviderResponse {
+  content: string;
+  toolCalls: ProviderToolCall[];
+  finishReason?: string;
+  usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+}
+
+/** Minimal shape of a tool the provider can advertise (see src/tools/types.ts ToolSpec). */
+export interface ProviderToolSpec {
+  name: string;
+  description: string;
+  inputSchema: object;
+}
+
+/** A tool the provider may call; maps 1:1 to ProviderToolSpec. */
+export interface LlmProviderTool {
+  name: string;
+  description: string;
+  inputSchema: object;
+}
+
+export interface ChatRequest {
+  messages: ChatMessage[];
+  tools?: LlmProviderTool[];
+  model?: string;
+  temperature?: number;
+}
+
+/** A normalized LLM provider. Streaming is optional in v1. */
+export interface LlmProvider {
+  id: string;
+  chat(req: ChatRequest): Promise<ProviderResponse>;
+  /** Optional streaming interface; not required by the contract. */
+  stream?: (req: ChatRequest) => AsyncIterable<ProviderResponse>;
+}
+
+/** A configured provider instance plus the effective model/base URL. */
+export interface ProviderSetup {
+  provider: LlmProvider;
+  model: string;
+  baseUrl?: string;
+}
+
+/** A registry factory; it reads the injected environment when invoked. */
+export type ProviderFactory = (
+  spec?: ProviderSpec,
+  env?: EnvLike,
+) => Promise<ProviderSetup>;
+
+/** Registry of provider factories, keyed by alias. Factories read env at call time. */
+export const PROVIDER_REGISTRY: Record<string, ProviderFactory> = {};
+
+/** A resolved, ready-to-use provider plus the model/baseUrl it was configured with. */
+export interface ResolvedProvider {
+  provider: LlmProvider;
+  model: string;
+  baseUrl: string | undefined;
+}
+
+export interface ProviderSpec {
+  provider?: string;
+  baseUrl?: string;
+  /** Preferred model name. */
+  model?: string;
+  /** Backwards-compatible alias for `model` (used by config.model.name). */
+  name?: string;
+  /** Name of the environment variable holding the API key. */
+  apiKeyEnv?: string;
+}
+
+export type EnvLike = Record<string, string | undefined>;
+
+/** Configuration error with a machine-inspectable name and optional dotted path. */
+export class ConfigError extends Error {
+  readonly path: string | undefined;
+  constructor(message: string, path?: string) {
+    super(message);
+    this.name = "ConfigError";
+    this.path = path;
+  }
+}
+
+/**
+ * Resolve a provider spec into a concrete provider. Reads environment at call
+ * time (not module import) so tests and config changes can inject fake env.
+ * The whole spec (provider, baseUrl, model/name, apiKeyEnv) is forwarded to the
+ * provider factory, so no field is silently ignored.
+ */
+export async function resolveProvider(
+  spec: ProviderSpec | undefined,
+  env: EnvLike = process.env as EnvLike,
+): Promise<ResolvedProvider> {
+  const s = spec ?? {};
+  const alias = (s.provider ?? "openai-compatible").trim().toLowerCase();
+  if (!alias) {
+    throw new ConfigError("Provider name must be a non-empty string", "model.provider");
+  }
+
+  const factory = PROVIDER_REGISTRY[alias];
+  if (!factory) {
+    const available = Object.keys(PROVIDER_REGISTRY).sort().join(", ") || "(none registered)";
+    throw new ConfigError(
+      `Unknown provider "${alias}". Available providers: ${available}`,
+      "model.provider",
+    );
+  }
+
+  const setup = await factory({ ...s, provider: alias }, env);
+  if (!setup || !setup.provider || typeof setup.provider.chat !== "function") {
+    throw new ConfigError(
+      `Provider factory for "${alias}" returned an invalid provider`,
+      "model.provider",
+    );
+  }
+
+  return {
+    provider: setup.provider,
+    model: setup.model,
+    baseUrl: setup.baseUrl ?? s.baseUrl,
+  };
+}
+
+/** Model name reported for a provider alias when no factory is registered. */
+export function defaultModelFor(alias: string): string {
+  switch (alias.toLowerCase()) {
+    case "deepseek":
+      return "deepseek-chat";
+    case "ollama":
+      return "llama3";
+    case "mock":
+      return "mock";
+    case "anthropic":
+      return "claude-sonnet-4-5";
+    default:
+      return "gpt-4o-mini";
+  }
+}
