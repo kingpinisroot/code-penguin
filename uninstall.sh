@@ -35,6 +35,9 @@ case "$PREFIX" in
   /*) ;;
   *) PREFIX="$(pwd -P)/$PREFIX" ;;
 esac
+case "/$PREFIX/" in
+  *"/../"*) die "PENGUIN_PREFIX must not contain '..' path components" ;;
+esac
 
 BIN="$PREFIX/bin/penguin"
 BIN_ALIAS="$PREFIX/bin/code-penguin"

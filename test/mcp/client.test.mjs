@@ -2,6 +2,8 @@
 // (src/mcp/client.ts). Every test talks to a real stdio child process
 // (process.execPath + test/mcp/fakeServer.mjs); no network is used.
 import assert from "node:assert/strict";
+import http from "node:http";
+import { once } from "node:events";
 import { test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -226,6 +228,33 @@ test("a pending request times out, rejects, and clears its pending entry", async
     await client.disconnect();
   }
   assert.equal(client.connected, false);
+});
+
+test("HTTP MCP rejects an oversized response body", async (t) => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("x".repeat(9 * 1024 * 1024));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  await assert.rejects(
+    createMcpClient(
+      {
+        name: "oversize-http",
+        transport: "http",
+        url: `http://127.0.0.1:${address.port}/mcp`,
+      },
+      { timeoutMs: 5000 },
+    ),
+    /exceeded the 8388608-byte response limit/,
+  );
 });
 
 test("qualifyMcpTool replaces characters that are not tool-name safe", () => {

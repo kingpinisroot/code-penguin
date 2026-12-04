@@ -145,3 +145,21 @@ test("total size cap default is 25 MB", () => {
   assert.equal(DEFAULT_MAX_TOTAL_BYTES, 25 * 1024 * 1024);
   assert.equal(DEFAULT_MAX_FILE_COUNT, 5000);
 });
+
+test("rewind rejects traversal ids and checkpoints from another workspace", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const otherWorkspace = tmpDir();
+  const store = new CheckpointStore({ penguinHome: home, workspace });
+  await writeFileTree(workspace, { "file.txt": "one" });
+  const cp = await store.capture("original");
+
+  await assert.rejects(store.rewind("../../owned", "../../owned"), /Invalid checkpoint id/);
+
+  const manifestPath = path.join(home, "checkpoints", cp.id, "manifest.json");
+  const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+  manifest.workspace = otherWorkspace;
+  await fs.writeFile(manifestPath, JSON.stringify(manifest));
+  await assert.rejects(store.rewind(cp.id, cp.id), /belongs to .*not the current workspace/);
+  assert.ok(await fs.readFile(path.join(workspace, "file.txt"), "utf8") === "one");
+});

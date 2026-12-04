@@ -76,6 +76,18 @@ function hasIgnoredSegment(p: string): boolean {
   return p.split("/").some((seg) => IGNORE_DIRS.has(seg));
 }
 
+function assertSafeGlobPattern(pattern: string): void {
+  if (typeof pattern !== "string" || pattern.trim() === "") {
+    throw new Error("glob: pattern must be a non-empty string");
+  }
+  if (path.isAbsolute(pattern)) {
+    throw new Error(`glob: pattern must be relative to the workspace: ${pattern}`);
+  }
+  if (pattern.split(/[\\/]+/).includes("..")) {
+    throw new Error(`glob: pattern must not traverse outside the workspace: ${pattern}`);
+  }
+}
+
 function fallbackGlob(
   rootAbs: string,
   pattern: string,
@@ -128,7 +140,7 @@ async function nodeGlob(
     };
     const iter = (g as (p: string, o: object) => AsyncIterable<string>)(
       pattern,
-      { cwd: rootAbs, exclude: excludeFn },
+      { cwd: rootAbs, exclude: excludeFn, follow: false },
     );
     for await (const match of iter) {
       const rel = match.split(path.sep).join("/");
@@ -144,6 +156,7 @@ async function nodeGlob(
 }
 
 export async function glob(args: GlobArgs, ctx?: WorkspaceArg): Promise<GlobResult> {
+  assertSafeGlobPattern(args.pattern);
   const ws = resolveWorkspace(ctx);
   const isPathDenied = getPathDenyPredicate(ctx);
   const cap = args.maxResults !== undefined ? Math.max(1, Math.floor(args.maxResults)) : 500;

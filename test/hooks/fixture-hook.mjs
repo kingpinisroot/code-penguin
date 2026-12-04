@@ -64,6 +64,21 @@ switch (mode) {
     process.stdout.write("this is not json");
     break;
   }
+  case "env": {
+    reply({
+      data: {
+        ...payload.data,
+        leakedKey: process.env.PENGUIN_API_KEY ?? null,
+        leakedGithub: process.env.GITHUB_TOKEN ?? null,
+      },
+    });
+    break;
+  }
+  case "diagnostic-deny": {
+    process.stdout.write("starting security hook\n");
+    reply({ allowed: false, error: "denied after diagnostic" });
+    break;
+  }
   case "slow": {
     // Outlive the manager's timeoutMs, then finish on our own. HookManager
     // signals only the `sh` wrapper, so a hook that never exits would keep

@@ -44,6 +44,7 @@ export const grepSpec: ToolSpec = {
 };
 
 const GREP_TIMEOUT_MS = 10_000;
+const MAX_GREP_STDOUT_CHARS = 4 * 1024 * 1024;
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -57,7 +58,7 @@ function ripgrepSearch(
   regex: boolean,
   cap: number,
   isPathDenied?: PathDenyPredicate,
-): Promise<GrepMatch[] | null> {
+): Promise<{ matches: GrepMatch[]; truncated: boolean } | null> {
   return new Promise((resolve) => {
     const args = [
       "--json",
@@ -80,8 +81,15 @@ function ripgrepSearch(
     }, GREP_TIMEOUT_MS);
 
     let stdout = "";
+    let outputTruncated = false;
     proc.stdout.on("data", (chunk: Buffer) => {
+      if (outputTruncated) return;
       stdout += chunk.toString("utf8");
+      if (stdout.length > MAX_GREP_STDOUT_CHARS) {
+        stdout = stdout.slice(0, MAX_GREP_STDOUT_CHARS);
+        outputTruncated = true;
+        proc.kill("SIGKILL");
+      }
     });
     proc.on("error", () => {
       clearTimeout(abort);
@@ -90,7 +98,7 @@ function ripgrepSearch(
     proc.on("close", (code) => {
       clearTimeout(abort);
       // rg exits 1 when there are no matches, 2 on error.
-      if (code !== 0 && code !== 1) {
+      if (!outputTruncated && code !== 0 && code !== 1) {
         resolve(null);
         return;
       }
@@ -120,7 +128,7 @@ function ripgrepSearch(
         });
         if (matches.length >= cap) break;
       }
-      resolve(matches);
+      resolve({ matches, truncated: outputTruncated || matches.length >= cap });
     });
   });
 }
@@ -196,8 +204,10 @@ export async function grep(args: GrepArgs, ctx?: WorkspaceArg): Promise<GrepResu
 
   const ripgrep = await ripgrepSearch(ws, target, args.pattern, useRegex, cap + 1, isPathDenied);
   if (ripgrep !== null) {
-    const sorted = ripgrep.slice(0, cap).sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-    return { matches: sorted, truncated: ripgrep.length > cap, engine: "ripgrep" };
+    const sorted = ripgrep.matches
+      .slice(0, cap)
+      .sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+    return { matches: sorted, truncated: ripgrep.truncated, engine: "ripgrep" };
   }
   const fallback = await fallbackSearch(ws, target, args.pattern, useRegex, cap + 1, isPathDenied);
   const matches = fallback

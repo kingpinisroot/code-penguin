@@ -20,6 +20,7 @@ import {
   ProviderNetworkError,
   ProviderResponseError,
   readResponseText,
+  readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
 
@@ -118,7 +119,7 @@ export class AnthropicProvider implements LlmProvider {
       throw new ProviderHttpError(res.status, safeBody);
     }
 
-    const text = await readResponseText(res, this.apiKey);
+    const text = await readResponseBody(res);
     let data: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(text);

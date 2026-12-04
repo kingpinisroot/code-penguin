@@ -71,6 +71,25 @@ test("run sends {event,data} as JSON on stdin and applies transformed data", asy
   assert.deepEqual(result.transformedData.args, { command: "ls", transformed: true });
 });
 
+test("hooks receive only the explicitly supplied credential-scrubbed environment", async () => {
+  const manager = new HookManager({
+    env: { PATH: process.env.PATH },
+  });
+  await manager.loadHooks([hook("pre_tool", "env")]);
+  const result = await manager.run("pre_tool", { toolName: "readFile", args: {} });
+  assert.equal(result.allowed, true);
+  assert.equal(result.transformedData.leakedKey, null);
+  assert.equal(result.transformedData.leakedGithub, null);
+});
+
+test("a JSON decision after diagnostic output still fails closed", async () => {
+  const manager = new HookManager();
+  await manager.loadHooks([hook("pre_tool", "diagnostic-deny")]);
+  const result = await manager.run("pre_tool", { toolName: "bash", args: {} });
+  assert.equal(result.allowed, false);
+  assert.match(result.error, /denied after diagnostic/);
+});
+
 test("sequential hooks receive each other's transformed data", async () => {
   const manager = new HookManager();
   await manager.loadHooks([hook("pre_tool", "transform"), hook("pre_tool", "transform-second")]);

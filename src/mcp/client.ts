@@ -4,6 +4,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
 
+const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
 const PROTOCOL_VERSION = "2024-11-05";
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -196,6 +198,7 @@ export class StdioMcpClient extends BaseMcpClient {
       cwd: server.cwd,
       env: { ...(options.env ?? process.env), ...(server.env ?? {}) },
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     this.child = child;
     child.stdout.on("data", (chunk: Buffer) => this.consumeStdout(chunk));
@@ -236,12 +239,26 @@ export class StdioMcpClient extends BaseMcpClient {
     this.child = undefined;
     if (!child || this.exited) return;
     child.stdin.end();
-    child.kill("SIGTERM");
+    this.signal(child, "SIGTERM");
     await Promise.race([
       new Promise<void>((resolve) => child.once("exit", () => resolve())),
       new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
     ]);
-    if (!this.exited) child.kill("SIGKILL");
+    if (!this.exited) this.signal(child, "SIGKILL");
+  }
+
+  private signal(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+    if (!child?.pid) return;
+    try {
+      if (process.platform !== "win32") process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch {
+      try {
+        child.kill(signal);
+      } catch {
+        // Process already exited.
+      }
+    }
   }
 
   private requireChild(): ChildProcessWithoutNullStreams {
@@ -251,6 +268,16 @@ export class StdioMcpClient extends BaseMcpClient {
 
   private consumeStdout(chunk: Buffer): void {
     this.stdoutBuffer += chunk.toString("utf8");
+    if (this.stdoutBuffer.length > MAX_MCP_FRAME_BYTES) {
+      const error = new McpProtocolError(
+        `MCP server "${this.serverName}" exceeded the ${MAX_MCP_FRAME_BYTES}-byte frame limit`,
+      );
+      this.connected = false;
+      this.rejectAll(error);
+      if (this.child) this.signal(this.child, "SIGKILL");
+      this.stdoutBuffer = "";
+      return;
+    }
     for (;;) {
       const newline = this.stdoutBuffer.indexOf("\n");
       if (newline < 0) break;
@@ -318,7 +345,7 @@ export class HttpMcpClient extends BaseMcpClient {
     if (!response.ok) {
       throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned ${response.status}`);
     }
-    const text = await response.text();
+    const text = await readBoundedHttpBody(response, this.serverName);
     // A notification may legitimately return 202/204 with an empty body.
     if (text.trim() === "") return undefined;
     if (response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -332,6 +359,36 @@ export class HttpMcpClient extends BaseMcpClient {
     }
     return JSON.parse(text);
   }
+}
+
+async function readBoundedHttpBody(response: Response, serverName: string): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_MCP_HTTP_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new McpProtocolError(
+          `MCP HTTP server "${serverName}" exceeded the ${MAX_MCP_HTTP_BODY_BYTES}-byte response limit`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 export async function createMcpClient(

@@ -10,11 +10,13 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
+import os from "node:os";
 
 export const CHECKPOINTS_DIR_NAME = "checkpoints";
 export const DEFAULT_MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB
 export const DEFAULT_MAX_FILE_COUNT = 5000;
 export const DEFAULT_KEEP_LAST = 20;
+const CHECKPOINT_ID_RE = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 
 export const EXCLUDED_NAMES = new Set([
   ".git",
@@ -70,11 +72,14 @@ function checkpointRoot(options: CheckpointOptions): string {
   const home =
     options.penguinHome ??
     process.env.PENGUIN_HOME ??
-    path.join(process.env.HOME || require("node:os").homedir(), ".penguin");
+    path.join(process.env.HOME || os.homedir(), ".penguin");
   return path.join(home, CHECKPOINTS_DIR_NAME);
 }
 
 function dirsFor(options: CheckpointOptions, id: string): CheckpointDirs {
+  if (!CHECKPOINT_ID_RE.test(id)) {
+    throw new Error(`Invalid checkpoint id: ${JSON.stringify(id)}`);
+  }
   const root = checkpointRoot(options);
   const dir = path.join(root, id);
   return { root, dir, filesDir: path.join(dir, "files") };
@@ -176,7 +181,9 @@ export class CheckpointStore {
 
   constructor(options: CheckpointOptions) {
     this.options = {
-      penguinHome: options.penguinHome ?? path.join(process.env.HOME || require("node:os").homedir(), ".penguin"),
+      penguinHome:
+        options.penguinHome ??
+        path.join(process.env.HOME || os.homedir(), ".penguin"),
       workspace: options.workspace,
       maxTotalBytes: options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES,
       maxFileCount: options.maxFileCount ?? DEFAULT_MAX_FILE_COUNT,
@@ -201,11 +208,12 @@ export class CheckpointStore {
 
     const metas: CheckpointMeta[] = [];
     for (const id of ids) {
+      if (!CHECKPOINT_ID_RE.test(id)) continue;
       const manifestPath = path.join(root, id, "manifest.json");
       try {
         const raw = await fsPromises.readFile(manifestPath, "utf8");
         const meta = JSON.parse(raw) as CheckpointMeta;
-        if (meta && typeof meta.id === "string") metas.push(meta);
+        if (meta && typeof meta.id === "string") metas.push({ ...meta, id });
       } catch {
         continue;
       }
@@ -274,6 +282,9 @@ export class CheckpointStore {
   }
 
   async rewind(id: string, confirm: string): Promise<void> {
+    if (!CHECKPOINT_ID_RE.test(id)) {
+      throw new Error(`Invalid checkpoint id: ${JSON.stringify(id)}`);
+    }
     if (confirm !== id) {
       throw new Error(`Checkpoint rewind requires confirm === checkpoint id (got "${confirm}" for "${id}")`);
     }
@@ -302,7 +313,12 @@ export class CheckpointStore {
       throw new Error(`Invalid manifest for checkpoint ${id}`);
     }
 
-    const workspace = path.resolve(meta.workspace);
+    const workspace = path.resolve(this.options.workspace);
+    if (path.resolve(meta.workspace) !== workspace) {
+      throw new Error(
+        `Checkpoint ${id} belongs to ${path.resolve(meta.workspace)}, not the current workspace ${workspace}`,
+      );
+    }
     const capturedRelPaths = new Set<string>();
     let capturedFiles: Array<{ rel: string }> = [];
     try {

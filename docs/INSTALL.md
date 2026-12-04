@@ -2,8 +2,9 @@
 
 Code Penguin is distributed as a single dependency-free Node.js CLI. The
 installer is offline-friendly: it builds and packs the local checkout and
-installs the result into a user-owned prefix. It never uses `sudo`, never
-writes to a system prefix, and never changes your global npm configuration.
+installs the result into a user-owned prefix. It never uses `sudo` or changes
+your global npm configuration. The default prefix is user-owned; if you choose
+a custom system prefix, that is your responsibility.
 
 ## Supported platform
 
@@ -41,8 +42,9 @@ PENGUIN_PREFIX="$HOME/penguin" ./install.sh
 ```
 
 The prefix must be writable by your user. Relative prefixes are resolved
-against the current directory. A prefix of `/` is refused. Do not run the
-installer with `sudo`; choose a user-writable prefix instead.
+against the current directory. A prefix of `/` or one containing `..` path
+components is refused. Do not run the installer with `sudo`; choose a
+user-writable prefix instead.
 
 ### Skip the build
 

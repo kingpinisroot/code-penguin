@@ -48,7 +48,7 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   return new Promise((resolve) => {
     // Explicit argv: bash -lc <command>. The executable is fixed, command is an argument — no shell interpolation of the executable.
     const child = spawn("/bin/bash", ["-lc", command], {
-      cwd: resolvedCwd,
+      cwd: resolvedCwd ?? workspace,
       env,
       detached: process.platform !== "win32",
     });
@@ -59,11 +59,13 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
     let closed = false;
 
     let timer: NodeJS.Timeout | null = null;
+    let hardTimer: NodeJS.Timeout | null = null;
 
     const finish = (code: number | null) => {
       if (closed) return;
       closed = true;
       if (timer) clearTimeout(timer);
+      if (hardTimer) clearTimeout(hardTimer);
       resolve({
         stdout: truncate(stdoutBuf),
         stderr: truncate(stderrBuf),
@@ -100,16 +102,11 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
     if (timeout > 0) {
       timer = setTimeout(() => {
         timedOut = true;
+        let termSent = false;
         try {
           // Negative PID targets the detached process group so grandchildren die too.
           process.kill(-child.pid!, "SIGTERM");
-          setTimeout(() => {
-            try {
-              process.kill(-child.pid!, "SIGKILL");
-            } catch {
-              child.kill("SIGKILL");
-            }
-          }, 1000).unref();
+          termSent = true;
         } catch {
           try {
             child.kill("SIGKILL");
@@ -117,7 +114,22 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
             /* already gone */
           }
         }
+        // A descendant that escaped the process group (setsid) can keep the
+        // stdout/stderr pipes open forever. Never leave the model waiting just
+        // because `close` has not fired.
+        hardTimer = setTimeout(() => {
+          if (termSent) {
+            try {
+              process.kill(-child.pid!, "SIGKILL");
+            } catch {
+              child.kill("SIGKILL");
+            }
+          }
+          finish(124);
+        }, 1_100);
+        hardTimer.unref?.();
       }, timeout);
+      timer.unref?.();
     }
   });
 }

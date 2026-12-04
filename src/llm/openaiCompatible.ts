@@ -18,6 +18,7 @@ import {
   ProviderNetworkError,
   ProviderResponseError,
   readResponseText,
+  readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
 
@@ -143,7 +144,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       throw new ProviderHttpError(res.status, safeBody);
     }
 
-    const text = await readResponseText(res, this.apiKey);
+    const text = await readResponseBody(res);
     let data: unknown;
     try {
       data = JSON.parse(text);

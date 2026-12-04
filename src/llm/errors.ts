@@ -31,6 +31,7 @@ export class ProviderResponseError extends Error {
 }
 
 const MAX_BODY_CHARS = 400;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -59,13 +60,54 @@ export function sanitizeSnippet(text: string, secret?: string): string {
     : collapsed;
 }
 
-/** Read a response body, converting transport failures into ProviderNetworkError. */
+/**
+ * Read a bounded response body without sanitizing or truncating valid JSON.
+ * Error snippets use `readResponseText`, which is intentionally much smaller.
+ */
+export async function readResponseBody(
+  res: Response,
+  maxBytes: number = MAX_RESPONSE_BYTES,
+): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ProviderResponseError(
+          `Provider response exceeded the ${maxBytes}-byte limit`,
+          res.status,
+        );
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (error instanceof ProviderResponseError) throw error;
+    throw new ProviderNetworkError(
+      `Network error while reading the response body: ${describeError(error)}`,
+    );
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+/** Read a small response body for diagnostics, converting transport failures. */
 export async function readResponseText(
   res: Response,
   secret?: string,
 ): Promise<string> {
   try {
-    return sanitizeSnippet(await res.text(), secret);
+    return sanitizeSnippet(await readResponseBody(res, 64 * 1024), secret);
   } catch (error) {
     throw new ProviderNetworkError(
       `Network error while reading the response body: ${describeError(error, secret)}`,

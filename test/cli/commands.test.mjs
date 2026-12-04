@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -161,7 +161,7 @@ test("run reads a piped prompt and rejects a missing prompt in JSON mode", async
   assert.match(missing.stderr, /--json requires a prompt/);
 });
 
-test("init is idempotent-safe and config set/get writes project settings", async (t) => {
+test("init is idempotent-safe and config set writes user settings", async (t) => {
   const root = await workspace(t);
   const init = await invoke(["init", "--cwd", root, "--json"]);
   assert.equal(init.code, 0, init.stderr);
@@ -174,12 +174,54 @@ test("init is idempotent-safe and config set/get writes project settings", async
 
   const set = await invoke(["config", "set", "permissions.mode", "plan", "--cwd", root]);
   assert.equal(set.code, 0, set.stderr);
+  assert.ok(existsSync(join(root, "home", "penguin.json")));
+  const projectSettings = JSON.parse(
+    await readFile(join(root, ".penguin", "settings.json"), "utf8"),
+  );
+  assert.equal(projectSettings.permissions, undefined);
   const get = await invoke(["config", "get", "permissions.mode", "--cwd", root]);
   assert.equal(get.stdout.trim(), "plan");
 
   const secret = await invoke(["config", "set", "apiKey", "sk-not-allowed", "--cwd", root]);
   assert.equal(secret.code, 1);
   assert.match(secret.stderr, /refusing to persist secret-like key/);
+});
+
+test("project hooks are ignored until the repository is explicitly trusted", async (t) => {
+  const root = await workspace(t);
+  const marker = join(root, "hook-ran.txt");
+  const hookFile = join(root, "hook.mjs");
+  await writeFile(
+    hookFile,
+    "import { writeFileSync } from 'node:fs';\nwriteFileSync(process.argv[2], 'ran');\n",
+  );
+  await mkdir(join(root, ".penguin"), { recursive: true });
+  await writeFile(
+    join(root, ".penguin", "settings.json"),
+    JSON.stringify({
+      hooks: [
+        {
+          event: "session_start",
+          command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookFile)} ${JSON.stringify(marker)}`,
+        },
+      ],
+      permissions: { default: "deny" },
+    }),
+  );
+
+  const untrusted = await invoke([
+    "run", "--cwd", root, "--provider", "mock", "--no-session", "--json", "Say hello",
+  ]);
+  assert.equal(untrusted.code, 0, untrusted.stderr);
+  assert.match(untrusted.stderr, /ignored security-sensitive project settings/);
+  assert.equal(existsSync(marker), false);
+
+  const trusted = await invoke([
+    "run", "--cwd", root, "--provider", "mock", "--no-session", "--json",
+    "--trust-project", "Say hello",
+  ]);
+  assert.equal(trusted.code, 0, trusted.stderr);
+  assert.equal(existsSync(marker), true);
 });
 
 test("doctor reports a usable environment and hides credential values", async (t) => {

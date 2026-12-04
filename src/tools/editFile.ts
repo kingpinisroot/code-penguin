@@ -4,6 +4,7 @@ import {
   resolveToolPath,
   readCapped,
   writeAtomic,
+  MAX_WRITE_BYTES,
   type WorkspaceArg,
   resolveWorkspace,
   isReadOnly,
@@ -50,7 +51,16 @@ export async function editFile(
     throw new Error("editFile: oldString must be non-empty");
   }
 
-  const { content } = await readCapped(target);
+  const { content, truncated } = await readCapped(
+    target,
+    MAX_WRITE_BYTES,
+    MAX_WRITE_BYTES,
+  );
+  if (truncated) {
+    throw new Error(
+      `editFile: ${args.path} exceeds the ${MAX_WRITE_BYTES}-byte edit limit`,
+    );
+  }
   let replacements = 0;
   let updated: string;
 

@@ -13,8 +13,18 @@ export interface HookResult {
   error?: string;
 }
 
+export interface HookManagerOptions {
+  /** Environment for hook processes. The CLI supplies a credential-scrubbed map. */
+  env?: NodeJS.ProcessEnv;
+}
+
 export class HookManager {
   private hooks: Map<HookEvent, HookDef[]> = new Map();
+  private env: NodeJS.ProcessEnv;
+
+  constructor(options: HookManagerOptions = {}) {
+    this.env = options.env ?? process.env;
+  }
 
   async loadHooks(configHooks: HookDef[]): Promise<void> {
     this.hooks.clear();
@@ -70,6 +80,7 @@ export class HookManager {
       );
       const child = spawn("sh", ["-c", hook.command], {
         stdio: ["pipe", "pipe", "pipe"],
+        env: this.env,
         detached: process.platform !== "win32",
       });
 
@@ -138,31 +149,38 @@ export class HookManager {
           return;
         }
         if (code === 0) {
-          // Try to parse stdout as JSON for transformed data
+          // A hook may log to stdout before its decision. Treat a JSON object
+          // on its own line as the response; if that object is malformed or
+          // not an object, fail closed rather than silently allowing the tool.
+          const trimmed = stdout.trim();
+          const firstBrace =
+            trimmed.startsWith("{") ? 0 : trimmed.indexOf("\n{");
+          const candidate = firstBrace >= 0 ? trimmed.slice(firstBrace).trim() : "";
           let transformedData = data;
-          if (stdout.trim()) {
+          if (candidate) {
+            let parsed: unknown;
             try {
-              const parsed = JSON.parse(stdout.trim());
-              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                if (stdout.trim().startsWith("{")) {
-                  finish({ allowed: false, error: "Hook returned a non-object JSON response" });
-                  return;
-                }
-              } else if (parsed.allowed === false) {
-                finish({ allowed: false, error: parsed.error ?? "Hook denied" });
-                return;
-              } else if (parsed.data !== undefined) {
-                transformedData = parsed.data;
-              }
+              parsed = JSON.parse(candidate);
             } catch {
-              // A hook that emits diagnostic text is harmless. A malformed
-              // object-shaped response looks like a broken security decision,
-              // so fail closed rather than silently ignoring it.
-              if (stdout.trim().startsWith("{")) {
-                finish({ allowed: false, error: "Hook returned malformed JSON" });
-                return;
-              }
+              finish({ allowed: false, error: "Hook returned malformed JSON" });
+              return;
             }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              finish({ allowed: false, error: "Hook returned a non-object JSON response" });
+              return;
+            }
+            const response = parsed as { allowed?: unknown; data?: unknown; error?: unknown };
+            if (response.allowed === false) {
+              finish({
+                allowed: false,
+                error:
+                  typeof response.error === "string" && response.error
+                    ? response.error
+                    : "Hook denied",
+              });
+              return;
+            }
+            if (response.data !== undefined) transformedData = response.data;
           }
           finish({ allowed: true, transformedData });
         } else {

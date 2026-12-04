@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -136,6 +136,17 @@ test("bash cwd is confined to the workspace and env is explicit", async () => {
   }
 });
 
+test("bash defaults to the workspace cwd", async () => {
+  const ws = await workspace();
+  try {
+    const result = await executeTool("bash", { command: "pwd" }, { workspace: ws.dir });
+    assert.equal(result.exitCode, 0);
+    assert.equal(await realpath(result.stdout.trim()), await realpath(ws.dir));
+  } finally {
+    await ws.cleanup();
+  }
+});
+
 test("bash timeout terminates a long command promptly", async () => {
   const ws = await workspace();
   try {
@@ -147,6 +158,25 @@ test("bash timeout terminates a long command promptly", async () => {
     );
     assert.equal(result.timedOut, true);
     assert.ok(Date.now() - started < 3000, "timeout should not wait for the command");
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("bash hard timeout fires even when an escaped child keeps stdout open", async () => {
+  const ws = await workspace();
+  try {
+    const started = Date.now();
+    const result = await executeTool(
+      "bash",
+      { command: "setsid sh -c 'sleep 2' & wait", timeoutMs: 100 },
+      { workspace: ws.dir },
+    );
+    assert.equal(result.timedOut, true);
+    assert.ok(
+      Date.now() - started < 1800,
+      "hard timeout should not wait for an escaped process holding the pipe",
+    );
   } finally {
     await ws.cleanup();
   }

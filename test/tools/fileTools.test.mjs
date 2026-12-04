@@ -213,6 +213,14 @@ test("glob rejects unsafe path", async () => {
     () => glob({ pattern: "*.ts", path: "../evil" }, tmpDir),
     /outside workspace/i,
   );
+  await expectRejects(
+    () => glob({ pattern: "../**/*.ts", path: "." }, tmpDir),
+    /must not traverse outside/i,
+  );
+  await expectRejects(
+    () => glob({ pattern: "/etc/**", path: "." }, tmpDir),
+    /must be relative/i,
+  );
 });
 
 // ---------- grep ----------

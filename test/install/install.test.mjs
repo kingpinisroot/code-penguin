@@ -140,3 +140,22 @@ test("uninstall refuses an empty or root prefix", { timeout: 30_000 }, async (t)
     assert.match(refused.stderr, /error/i);
   }
 });
+
+test("install and uninstall reject parent-directory prefix segments", { timeout: 30_000 }, async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), "penguin-prefix-test-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const home = join(tmp, "home");
+  await mkdir(home, { recursive: true });
+  const prefix = `${join(tmp, "safe")}/../escape`;
+
+  for (const script of [INSTALL, UNINSTALL]) {
+    const refused = run(
+      script,
+      [],
+      childEnv({ HOME: home, PENGUIN_PREFIX: prefix }),
+    );
+    assert.notEqual(refused.status, 0, `${script} must reject a '..' prefix`);
+    assert.match(refused.stderr, /must not contain '\.\.'/i);
+  }
+  assert.equal(existsSync(join(tmp, "escape")), false);
+});

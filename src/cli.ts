@@ -15,8 +15,9 @@ import {
   DEFAULT_CONFIG,
   getConfigValue,
   loadConfig,
-  saveProjectConfig,
+  saveUserConfig,
   setConfigValue,
+  untrustedProjectSettings,
   type PenguinConfig,
   type SandboxMode,
 } from "./config/index.js";
@@ -82,6 +83,7 @@ const BOOLEAN_FLAGS = new Set([
   "continue",
   "all",
   "quiet",
+  "trust-project",
 ]);
 
 /**
@@ -204,6 +206,7 @@ interface Ctx {
   stderr: CliOutput;
   workspace: string;
   penguinHome: string;
+  trustWarned?: boolean;
 }
 
 function stringFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
@@ -303,12 +306,14 @@ export const HELP_TEXT = [
   "  --checkpoint                Capture a workspace checkpoint before running",
   "  --json                      Print one machine-readable result object",
   "  --yes, -y, --yolo           Approve otherwise ask-gated tools (dangerous commands stay denied)",
+  "  --trust-project             Trust project hooks, MCP servers, permissions, sandbox and provider routing",
   "  --no-tty                    Disable interactive prompts and terminal UI",
   "  -m, --message <text>        Add prompt text",
   "",
   "Environment:",
   "  PENGUIN_HOME                State directory (default ~/.penguin)",
   "  PENGUIN_API_KEY             Default API key env var",
+  "  PENGUIN_TRUST_PROJECT=1     Same as --trust-project (only for repositories you trust)",
   "  PENGUIN_LOG=debug           Show stack traces on unexpected errors",
   "",
 ].join("\n");
@@ -318,11 +323,36 @@ export const HELP_TEXT = [
 /* -------------------------------------------------------------------------- */
 
 async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
-  return loadConfig({
+  const trustProject =
+    boolFlag(ctx.flags, "trust-project") ||
+    /^(?:1|true|yes)$/i.test(process.env.PENGUIN_TRUST_PROJECT ?? "");
+  const config = await loadConfig({
     workspace: ctx.workspace,
     penguinHome: ctx.penguinHome,
     profile: stringFlag(ctx.flags, "profile"),
+    trustProject,
   });
+  if (!trustProject && !ctx.trustWarned) {
+    ctx.trustWarned = true;
+    try {
+      const raw = await fsPromises.readFile(
+        path.join(ctx.workspace, ".penguin", "settings.json"),
+        "utf8",
+      );
+      const parsed = JSON.parse(raw) as Partial<PenguinConfig>;
+      const ignored = untrustedProjectSettings(parsed);
+      if (ignored.length > 0) {
+        line(
+          ctx.stderr,
+          `warning: ignored security-sensitive project settings (${ignored.join(", ")}); ` +
+            "use --trust-project only after reviewing this repository",
+        );
+      }
+    } catch {
+      // Missing/malformed project files are handled by loadConfig.
+    }
+  }
+  return config;
 }
 
 function providerSpec(
@@ -404,7 +434,7 @@ async function buildSecurity(
     ctx.workspace,
     config.sandbox?.envAllowlist ?? [],
   );
-  const hooks = new HookManager();
+  const hooks = new HookManager({ env: sandbox.sanitizeEnv(process.env) });
   const validEvents = new Set<HookEvent>([
     "session_start",
     "pre_tool",
@@ -939,7 +969,7 @@ async function initCommand(ctx: Ctx): Promise<number> {
   await fsPromises.mkdir(settingsDir, { recursive: true });
   const project: Partial<PenguinConfig> = {
     version: 1,
-    permissions: { mode: "default", default: "ask" },
+    ui: { theme: "auto" },
   };
   await fsPromises.writeFile(settingsFile, JSON.stringify(project, null, 2) + "\n", "utf8");
   let memoryCreated = false;
@@ -1111,8 +1141,8 @@ async function configCommand(ctx: Ctx): Promise<number> {
       penguinHome: ctx.penguinHome,
       overrides: updated,
     });
-    await saveProjectConfig(ctx.workspace, updated);
-    line(ctx.stdout, `${key} updated in ${projectFile}`);
+    const savedTo = await saveUserConfig(ctx.penguinHome, updated);
+    line(ctx.stdout, `${key} updated in ${savedTo}`);
     return 0;
   }
   throw new Error(`unknown config command: ${sub}`);

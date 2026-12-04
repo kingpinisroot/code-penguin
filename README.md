@@ -64,8 +64,9 @@ Use `--provider openai-compatible --base-url ... --model ...`, `--provider anthr
 See [Providers](#providers) and `penguin config show`.
 
 When a tool needs approval, the CLI asks on a TTY. In non-interactive mode an
-unanswered approval is denied. `--yes` approves ask-gated tools only: the built-in
-dangerous-command denylist still applies, and plan mode stays read-only.
+unanswered approval is denied. `--yes` approves ask-gated tools, but the
+best-effort dangerous-command denylist still applies and plan mode stays
+read-only. That denylist is not a sandbox: run untrusted code in a VM or container.
 
 ## What it does
 
@@ -76,8 +77,9 @@ dangerous-command denylist still applies, and plan mode stays read-only.
 - **Workspace confinement:** relative paths resolve against the workspace,
   traversal and symlink escapes are rejected, and `workspace-write`/`read-only`
   sandbox modes are enforced by the tool layer.
-- **Approval policy:** dangerous shell commands are denied even under `--yes`;
-  safe/ask/deny rules, plan mode, accept-edits, and bypass modes are supported.
+- **Approval policy:** common destructive shell commands are best-effort denied
+  even under `--yes`; safe/ask/deny rules, plan mode, accept-edits, and bypass
+  modes are supported.
 - **Sessions:** JSONL transcripts, resume/continue, list/show/export/delete.
 - **Checkpoints:** snapshot the workspace before changes and rewind a checkpoint
   by its exact id.
@@ -123,6 +125,7 @@ Useful `run` flags:
 | `--session <id>` / `--continue` | Resume saved state |
 | `--no-session` | Do not persist this run |
 | `--checkpoint` | Capture a checkpoint before the run |
+| `--trust-project` | Trust hooks, MCP, and policy settings in this repository's `.penguin/settings.json` |
 | `--json` | Emit one JSON result object |
 | `-y, --yes, --yolo` | Approve ask-gated tools |
 | `--no-tty` | Disable interactive UI and prompts |
@@ -146,12 +149,14 @@ returns one object shaped like:
   "success": true,
   "content": "Done (mock response).",
   "model": "mock",
-  "sessionId": "2026-...",
   "turns": 1,
   "usage": { "promptTokens": 0, "completionTokens": 0 },
   "stopReason": "complete"
 }
 ```
+
+Omit `--no-session` to persist the transcript; a successful run then also
+returns a `sessionId` you can pass to `penguin resume` or `penguin session show`.
 
 Errors in JSON mode are emitted as `{"type":"error","error":"..."}` on stderr.
 
@@ -161,8 +166,8 @@ Configuration is layered, highest priority last:
 
 1. built-in defaults
 2. `$PENGUIN_HOME/penguin.json` (default `~/.penguin/penguin.json`)
-3. `<workspace>/.penguin/settings.json`
-4. the selected profile (`config set ...` / `--profile`)
+3. `<workspace>/.penguin/settings.json` (presentation-only unless `--trust-project`)
+4. a named entry under `profiles` selected with `--profile`
 5. `PENGUIN_<SECTION>__<KEY>` environment overrides
 6. CLI flags
 
@@ -175,11 +180,15 @@ penguin config get model.provider
 ```
 
 `penguin init` creates a minimal `.penguin/settings.json` and `PENGUIN.md`.
-Settings are plain JSON. Credentials are **never** written there: set the
-environment variable named by `model.apiKeyEnv` (default `PENGUIN_API_KEY`; the
-DeepSeek provider also checks `DEEPSEEK_API_KEY`).
+Settings are plain JSON. Provider credentials are **never** written there: set
+the environment variable named by `model.apiKeyEnv` (default `PENGUIN_API_KEY`;
+the DeepSeek provider also checks `DEEPSEEK_API_KEY`). Explicit MCP `env` and
+`headers` values are configuration, not a secret store; prefer environment
+references supported by the server.
 
-Example project settings:
+Example settings. Put this in `~/.penguin/penguin.json`, or in a project's
+`.penguin/settings.json` only when you trust that repository and run with
+`--trust-project` (untrusted projects may set presentation fields only):
 
 ```json
 {
@@ -233,9 +242,10 @@ it is not a real model and only follows a few deterministic prompts used by test
 Code Penguin has two independent layers:
 
 - **Policy:** the permission engine classifies shell commands and ask-gates
-  mutations. A fixed denylist blocks clearly destructive commands (for example
-  recursive deletion of `/` or your home, disk formatting, shutdown, and broad
-  permission changes) even when `--yes` is supplied. Plan mode advertises only
+  mutations. A best-effort denylist blocks common destructive commands (for
+  example recursive deletion of `/` or your home, disk formatting, shutdown,
+  and broad permission changes) even when `--yes` is supplied. Command parsing
+  is heuristic, so this is not a security boundary. Plan mode advertises only
   read-only tools and rejects mutations in the core loop. `--allowed-tools`
   restricts which agent tools are available.
 - **Workspace confinement:** file tools reject `..` traversal, absolute paths
@@ -248,10 +258,13 @@ Important limits:
 
 - Path confinement is not an OS sandbox. A shell command can still access any
   path your user can access. `bwrap` is detected by `doctor` but is not enabled
-  automatically.
-- Project configuration can define hooks and MCP servers, which execute local
-  commands. Review `.penguin/settings.json` before running Code Penguin in a
-  repository you do not trust.
+  automatically. Do not use `--yes` on untrusted prompts or repositories.
+- Project configuration is untrusted by default. Hooks, MCP servers, provider
+  routing, permission policy, and sandbox policy in `.penguin/settings.json`
+  are ignored unless you pass `--trust-project` (or set
+  `PENGUIN_TRUST_PROJECT=1`) after reviewing the repository. Trusted hooks and
+  MCP servers execute local commands; provider/destination settings from a
+  trusted project can still redirect your API key, so review those too.
 - Memory files are instructions, not trusted code; keep them under review.
 - API credentials stay in environment variables. Avoid putting secrets in
   command arguments or project config.

@@ -121,7 +121,14 @@ function sessionsDir(penguinHome: string): string {
   return path.join(penguinHome, DEFAULT_SESSIONS_DIR_NAME);
 }
 
+function validateSessionId(id: string): void {
+  if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(id)) {
+    throw new Error(`Invalid session id: ${JSON.stringify(id)}`);
+  }
+}
+
 function sessionFilePath(penguinHome: string, id: string): string {
+  validateSessionId(id);
   return path.join(sessionsDir(penguinHome), `${id}.jsonl`);
 }
 
@@ -137,16 +144,29 @@ function isSecretKey(key: string): boolean {
   const lk = key.toLowerCase();
   return (
     lk.includes("api_key") ||
+    lk.includes("apikey") ||
     lk.includes("secret") ||
     lk.includes("token") ||
+    lk.includes("authorization") ||
+    lk.includes("credential") ||
     lk === "password" ||
     lk.includes("passwd")
   );
 }
 
-function redactValue(key: string, value: unknown): unknown {
-  if (typeof value === "string" && isSecretKey(key)) {
-    return "[redacted]";
+function redactUnknown(value: unknown, key?: string): unknown {
+  if (typeof value === "string") {
+    if (key && isSecretKey(key)) return "[redacted]";
+    return redactSecretsInString(value);
+  }
+  if (Array.isArray(value)) return value.map((item) => redactUnknown(item));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        k,
+        redactUnknown(v, k),
+      ]),
+    );
   }
   return value;
 }
@@ -158,25 +178,27 @@ function redactEvent(event: SessionEvent): SessionEvent {
   }
   for (const [k, v] of Object.entries(event)) {
     if (k === "content") continue;
-    if (isSecretKey(k)) {
-      (out as Record<string, unknown>)[k] = redactValue(k, v);
-    }
+    (out as Record<string, unknown>)[k] = redactUnknown(v, k);
   }
   if (out.tool_calls) {
     out.tool_calls = out.tool_calls.map((tc) => ({
       name: tc.name,
-      args: Object.fromEntries(
-        Object.entries(tc.args).map(([k, v]) => [k, redactValue(k, v)]),
-      ),
+      args: redactUnknown(tc.args) as Record<string, unknown>,
     }));
   }
   return out;
 }
 
-const SECRET_RE = /(bearer\s+|api[_-]?key[=:]\s*|sk-[A-Za-z0-9]{16,})/gi;
+const AUTH_SECRET_RE = /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+const PROVIDER_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
+const ASSIGNED_SECRET_RE =
+  /((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s*[=:]\s*)(["']?)([^\s"',;]{6,})/gi;
 
 function redactSecretsInString(s: string): string {
-  return s.replace(SECRET_RE, (m) => m.slice(0, 4) + "[redacted]");
+  return s
+    .replace(AUTH_SECRET_RE, "$1[redacted]")
+    .replace(PROVIDER_KEY_RE, "[redacted]")
+    .replace(ASSIGNED_SECRET_RE, '$1$2[redacted]');
 }
 
 function eventToLine(event: SessionEvent): string {
@@ -253,11 +275,12 @@ async function fsyncDir(dir: string): Promise<void> {
 
 async function writeJsonlFile(file: string, lines: string[]): Promise<void> {
   const dir = path.dirname(file);
-  await fsPromises.mkdir(dir, { recursive: true });
+  await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
   const tmp = file + `.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
   const data = lines.join("\n") + (lines.length ? "\n" : "");
-  await fsPromises.writeFile(tmp, data, "utf8");
+  await fsPromises.writeFile(tmp, data, { encoding: "utf8", mode: 0o600 });
   await fsPromises.rename(tmp, file);
+  await fsPromises.chmod(file, 0o600);
   await fsyncDir(dir);
 }
 
@@ -492,10 +515,12 @@ export function exportSessionMarkdown(session: Session): string {
     if (ev.type === "assistant" && ev.tool_calls && ev.tool_calls.length) {
       for (const tc of ev.tool_calls) {
         lines.push(`- Tool: ${tc.name}`);
-        lines.push(`  \`\`\`json\n${JSON.stringify(tc.args, null, 2)}\n\`\`\``);
+        lines.push(
+          `  \`\`\`json\n${JSON.stringify(redactUnknown(tc.args), null, 2)}\n\`\`\``,
+        );
       }
       if (ev.content) {
-        lines.push(ev.content);
+        lines.push(redactSecretsInString(ev.content));
       }
     } else if (ev.content !== undefined) {
       lines.push(redactSecretsInString(ev.content));
@@ -517,9 +542,7 @@ export function sessionToMessages(session: Session): SessionMessage[] {
  */
 export async function deleteSession(options: DeleteSessionOptions): Promise<void> {
   const id = options.id;
-  if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(id)) {
-    throw new Error(`Invalid session id: ${JSON.stringify(id)}`);
-  }
+  validateSessionId(id);
   const home = options.penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const file = sessionFilePath(home, id);
   const root = path.resolve(sessionsDir(home));

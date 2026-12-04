@@ -119,6 +119,41 @@ test("exportSessionMarkdown contains session details and redacted content", asyn
   assert.ok(!md.includes("sk-1234567890abcdef"));
 });
 
+test("session storage redacts bearer tokens and secret-bearing tool arguments", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const session = await makeSession(home, workspace);
+  const secret = "SUPERSECRET_ABC1234567890";
+  await appendSessionEvent(session, {
+    type: "assistant",
+    role: "assistant",
+    content: `Authorization: Bearer ${secret}\ntoken=another-secret-value`,
+    tool_calls: [
+      {
+        name: "bash",
+        args: {
+          command: `curl -H 'Authorization: Bearer ${secret}' https://example.test`,
+          nested: { password: "nested-password-value" },
+        },
+      },
+    ],
+  });
+
+  const file = path.join(home, "sessions", `${session.id}.jsonl`);
+  const raw = await fs.readFile(file, "utf8");
+  assert.ok(!raw.includes(secret));
+  assert.ok(!raw.includes("another-secret-value"));
+  assert.ok(!raw.includes("nested-password-value"));
+  assert.ok(raw.includes("[redacted]"));
+  const mode = (await fs.stat(file)).mode & 0o777;
+  assert.equal(mode, 0o600);
+
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const md = exportSessionMarkdown(loaded);
+  assert.ok(!md.includes(secret));
+  assert.ok(md.includes("[redacted]"));
+});
+
 test("loadSession resumes prior provider-compatible messages", async () => {
   const home = tmpDir();
   const workspace = tmpDir();
@@ -146,4 +181,16 @@ test("session file path is safe filename (no slashes)", async () => {
   const session = await makeSession(home, tmpDir());
   assert.ok(!session.id.includes("/"));
   assert.ok(!session.id.includes(path.sep));
+});
+
+test("loadSession rejects ids that could escape the sessions directory", async () => {
+  const home = tmpDir();
+  await assert.rejects(
+    loadSession({ id: "../../outside", penguinHome: home }),
+    /Invalid session id/,
+  );
+  await assert.rejects(
+    loadSession({ id: "..", penguinHome: home }),
+    /Invalid session id/,
+  );
 });

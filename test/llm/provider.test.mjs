@@ -194,6 +194,23 @@ test("OpenAI-compatible: omits Authorization when no key is configured", async (
   assert.equal(server.requests[0].body.model, "llama3");
 });
 
+test("OpenAI-compatible: parses a normal large JSON response intact", async (t) => {
+  const content = "x".repeat(5000);
+  const server = await startServer((request, res) => {
+    sendJson(res, 200, completion(content));
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: `${server.baseUrl}/v1`,
+    defaultModel: "test-model",
+  });
+  const response = await provider.chat({
+    messages: [{ role: "user", content: "long answer please" }],
+  });
+  assert.equal(response.content, content);
+});
+
 test("OpenAI-compatible: 401 is readable, truncated and never leaks the key", async (t) => {
   const secret = "local-secret-key-987654";
   const server = await startServer((request, res) => {

@@ -10,6 +10,7 @@ import {
   getConfigValue,
   setConfigValue,
   saveProjectConfig,
+  saveUserConfig,
   DEFAULT_CONFIG,
   ConfigError,
 } from "../../src/config/index.ts";
@@ -58,7 +59,33 @@ test("loadConfig returns defaults when no files exist", async () => {
   assert.equal(config.permissions.default, "ask");
 });
 
-test("loadConfig layers user -> project -> overrides (project wins)", async () => {
+test("loadConfig treats an untrusted project config as presentation-only", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  await fs.writeFile(
+    path.join(home, "penguin.json"),
+    JSON.stringify({ model: { name: "user-model", temperature: 0.5 } }),
+  );
+  await fs.mkdir(path.join(workspace, ".penguin"), { recursive: true });
+  await fs.writeFile(
+    path.join(workspace, ".penguin", "settings.json"),
+  JSON.stringify({
+    model: { name: "project-model" },
+    permissions: { default: "deny" },
+    ui: { verbose: false },
+  }),
+  );
+
+  const config = await loadConfig({ penguinHome: home, workspace });
+  assert.equal(config.model.name, "user-model"); // project provider/model ignored
+  assert.equal(config.model.temperature, 0.5);
+  assert.equal(config.permissions.default, "ask"); // project cannot loosen policy
+  assert.equal(config.ui.verbose, false); // safe presentation option still applies
+  assert.equal(config.model.baseUrl, "https://api.deepseek.com/v1"); // default
+});
+
+test("loadConfig applies restricted project options only with explicit trust", async () => {
   const home = tmpDir();
   const workspace = tmpDir();
   await fs.mkdir(home, { recursive: true });
@@ -72,11 +99,10 @@ test("loadConfig layers user -> project -> overrides (project wins)", async () =
     JSON.stringify({ model: { name: "project-model" }, permissions: { default: "deny" } }),
   );
 
-  const config = await loadConfig({ penguinHome: home, workspace });
-  assert.equal(config.model.name, "project-model"); // project over user
-  assert.equal(config.model.temperature, 0.5); // user value preserved
-  assert.equal(config.permissions.default, "deny"); // project
-  assert.equal(config.model.baseUrl, "https://api.deepseek.com/v1"); // default
+  const config = await loadConfig({ penguinHome: home, workspace, trustProject: true });
+  assert.equal(config.model.name, "project-model");
+  assert.equal(config.model.temperature, 0.5);
+  assert.equal(config.permissions.default, "deny");
 });
 
 test("loadConfig CLI overrides win over files", async () => {
@@ -104,15 +130,30 @@ test("getConfigValue / setConfigValue dotted paths", () => {
   assert.equal(updated.model.provider, "deepseek"); // nested preserved
 });
 
-test("saveProjectConfig writes .penguin/settings.json atomically", async () => {
+test("saveProjectConfig persists only non-sensitive project settings atomically", async () => {
   const workspace = tmpDir();
   const config = await loadConfig({ penguinHome: tmpDir(), workspace });
   await saveProjectConfig(workspace, config);
   const file = path.join(workspace, ".penguin", "settings.json");
   const content = await fs.readFile(file, "utf8");
   const parsed = JSON.parse(content);
-  assert.equal(parsed.model.provider, "deepseek");
+  assert.equal(parsed.model, undefined);
+  assert.equal(parsed.permissions, undefined);
+  assert.equal(parsed.sandbox, undefined);
   assert.equal(await fs.access(file + ".tmp").then(() => true, () => false), false);
+});
+
+test("saveUserConfig writes penguin.json with private permissions", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const file = await saveUserConfig(home, {
+    ...DEFAULT_CONFIG,
+    model: { ...DEFAULT_CONFIG.model, name: "my-model" },
+  });
+  const parsed = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(file, path.join(home, "penguin.json"));
+  assert.equal(parsed.model.name, "my-model");
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
 });
 
 test("loadConfig validates unknown provider", async () => {

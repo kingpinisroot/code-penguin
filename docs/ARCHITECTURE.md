@@ -64,11 +64,15 @@ from configuration.
 2. **Path confinement.** File paths resolve against the workspace; `..`,
    absolute paths outside it, and symlink escapes are rejected. Writes are
    atomic and patches roll back on a mismatch.
-3. **Approval is not bypass.** `--yes` skips the ask prompt but not the fixed
-   dangerous-command denylist. Read-only mode rejects mutating tools and bash.
-4. **Secrets are environment-only.** Config accepts the env var name, not its
-   value. Bash and MCP child environments are scrubbed of credential-shaped
-   variables unless explicitly allowlisted.
+3. **Approval is not bypass.** `--yes` skips the ask prompt but not the
+   best-effort dangerous-command denylist. The denylist is heuristic and is not
+   an OS security boundary. Read-only mode rejects mutating tools and bash.
+4. **Provider secrets are environment-only.** Config accepts the env var name,
+   not its value. Bash and MCP child environments are scrubbed of
+   credential-shaped variables unless explicitly allowlisted; explicit MCP
+   `env`/`headers` values are trusted configuration, not a secret store. Session
+   transcripts redact common credential shapes and are written with owner-only
+   permissions.
 5. **Fail closed.** Hook timeouts, hook failures, malformed guard responses,
    invalid matchers, permission errors, and malformed tool arguments deny the
    action instead of silently allowing it.
@@ -76,6 +80,10 @@ from configuration.
    records, checkpoints, and model turns have hard limits.
 7. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
+8. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
+   permission policy, and sandbox policy from `.penguin/settings.json` are
+   ignored unless the user opts in with `--trust-project`. Saving project
+   settings writes only the presentation-safe subset.
 
 Path confinement is enforced by the harness, not an OS container. `bwrap` is
 reported by `doctor` when present but is not enabled automatically.

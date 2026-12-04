@@ -378,6 +378,50 @@ export interface LoadConfigOptions {
   env?: Record<string, string | undefined>;
   /** Named profile from `profiles` to merge before environment/CLI overrides. */
   profile?: string;
+  /**
+   * Trust hooks, MCP servers, provider routing and permission/sandbox changes
+   * from the repository's `.penguin/settings.json`. Projects are untrusted by
+   * default because cloning a repository must not execute code or redirect API
+   * keys without an explicit decision.
+   */
+  trustProject?: boolean;
+}
+
+/**
+ * Repository-controlled settings that can only be enabled with explicit trust.
+ * Safe presentation preferences (model temperature, UI, compaction, budgets)
+ * remain available from an untrusted project.
+ */
+export function filterUntrustedProjectConfig(
+  config: Partial<PenguinConfig>,
+): Partial<PenguinConfig> {
+  const safe: Partial<PenguinConfig> = { version: config.version };
+  if (config.model?.temperature !== undefined) {
+    safe.model = { temperature: config.model.temperature };
+  }
+  if (config.ui !== undefined) safe.ui = config.ui;
+  if (config.compaction !== undefined) safe.compaction = config.compaction;
+  if (config.cost !== undefined) safe.cost = config.cost;
+  return safe;
+}
+
+/** List security-sensitive repository settings that require explicit trust. */
+export function untrustedProjectSettings(
+  config: Partial<PenguinConfig>,
+): string[] {
+  const found: string[] = [];
+  if (config.hooks !== undefined) found.push("hooks");
+  if (config.mcpServers !== undefined) found.push("mcpServers");
+  if (config.permissions !== undefined) found.push("permissions");
+  if (config.sandbox !== undefined) found.push("sandbox");
+  if (config.profiles !== undefined) found.push("profiles");
+  const model = config.model;
+  if (model) {
+    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv"] as const) {
+      if (model[key] !== undefined) found.push(`model.${key}`);
+    }
+  }
+  return found;
 }
 
 export async function loadConfig(options: LoadConfigOptions = {}): Promise<PenguinConfig> {
@@ -387,6 +431,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     overrides,
     env: envMap,
     profile,
+    trustProject = false,
   } = options;
 
   const effectiveEnv = envMap ?? process.env;
@@ -418,7 +463,11 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     if (projectRaw !== undefined) {
       const projectParsed = parseJsonFileForValidation(projectConfigFile, projectRaw);
       validateSecretNotStored(projectParsed, projectConfigFile);
-      merged = deepMerge(merged, projectParsed as Partial<PenguinConfig>);
+      const projectConfig = projectParsed as Partial<PenguinConfig>;
+      merged = deepMerge(
+        merged,
+        trustProject ? projectConfig : filterUntrustedProjectConfig(projectConfig),
+      );
     }
   }
 
@@ -485,6 +534,23 @@ export interface SaveProjectConfigOptions {
   penguinHome?: string;
 }
 
+/** Persist trusted user configuration atomically with owner-only permissions. */
+export async function saveUserConfig(
+  penguinHome: string,
+  config: PenguinConfig,
+): Promise<string> {
+  await fsPromises.mkdir(penguinHome, { recursive: true });
+  const file = path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME);
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fsPromises.writeFile(tmp, JSON.stringify(config, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  await fsPromises.chmod(tmp, 0o600);
+  await fsPromises.rename(tmp, file);
+  return file;
+}
+
 export async function saveProjectConfig(
   workspace: string,
   config: PenguinConfig,
@@ -492,7 +558,14 @@ export async function saveProjectConfig(
   const dir = path.join(workspace, PROJECT_CONFIG_DIR);
   await fsPromises.mkdir(dir, { recursive: true });
   const file = path.join(dir, PROJECT_CONFIG_FILE_NAME);
-  const tmp = file + ".tmp";
-  await fsPromises.writeFile(tmp, JSON.stringify(config, null, 2) + "\n", "utf8");
+  const tmp = `${file}.${process.pid}.tmp`;
+  // A repository file must never inherit the user's hooks, MCP credentials or
+  // provider routing from a merged in-memory configuration.
+  const safe = filterUntrustedProjectConfig(config);
+  await fsPromises.writeFile(tmp, JSON.stringify(safe, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  await fsPromises.chmod(tmp, 0o600);
   await fsPromises.rename(tmp, file);
 }

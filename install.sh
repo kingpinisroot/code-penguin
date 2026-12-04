@@ -75,6 +75,9 @@ case "$PREFIX" in
   /*) ;;
   *) PREFIX="$(pwd -P)/$PREFIX" ;;
 esac
+case "/$PREFIX/" in
+  *"/../"*) die "PENGUIN_PREFIX must not contain '..' path components" ;;
+esac
 
 # --- verify the package sources ------------------------------------------
 

@@ -49,7 +49,7 @@ export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<
   const totalLines = allLines.length;
 
   const startLine = args.offset ?? 1;
-  if (startLine > totalLines && totalLines > 0) {
+  if (startLine > totalLines && totalLines > 0 && !capped) {
     throw new Error(
       `readFile: offset ${startLine} is out of bounds (file has ${totalLines} lines)`,
     );
