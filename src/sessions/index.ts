@@ -328,6 +328,20 @@ async function appendToFile(session: Session, event: SessionEvent): Promise<void
         `Session ${session.id} exceeds ${MAX_EVENTS_PER_SESSION} events`,
       );
     }
+    // Keep the first-line metadata usable for `session list`. Events are the
+    // source of truth; listSessions must not report a stale zero-message count
+    // just because only the initial meta line was written at creation time.
+    const existingEvents = lines
+      .slice(1, -1)
+      .map((raw) => JSON.parse(raw) as SessionEvent);
+    const usage = buildUsage([...existingEvents, event]);
+    const metaRecord = JSON.parse(lines[0]) as Record<string, unknown>;
+    metaRecord.updatedAt = event.timestamp;
+    metaRecord.messageCount = usage.messageCount;
+    metaRecord.toolCallCount = usage.toolCallCount;
+    metaRecord.totalChars = usage.totalChars;
+    lines[0] = JSON.stringify(metaRecord);
+
     const data = lines.join("\n") + "\n";
     if (Buffer.byteLength(data, "utf8") > MAX_SESSION_BYTES) {
       throw new Error(
@@ -340,7 +354,7 @@ async function appendToFile(session: Session, event: SessionEvent): Promise<void
     // Update in-memory state.
     session.events.push(event);
     session.updatedAt = event.timestamp ?? nowIso();
-    session.usage = buildUsage(session.events);
+    session.usage = usage;
   }));
   writeQueues.set(file, queue);
 }

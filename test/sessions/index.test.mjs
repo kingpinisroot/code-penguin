@@ -92,7 +92,10 @@ test("listSessions returns metas sorted by updatedAt", async () => {
   assert.equal(metas.length, 2);
   assert.equal(metas[0].id, s2.id); // most recently updated first
   assert.equal(metas[0].title, "second");
+  assert.equal(metas[0].messageCount, 1);
+  assert.ok(metas[0].updatedAt > metas[0].createdAt);
   assert.equal(metas[1].id, s1.id);
+  assert.equal(metas[1].messageCount, 0);
 
   const wsMetas = await listSessions({ penguinHome: home, workspace });
   assert.equal(wsMetas.length, 2);
