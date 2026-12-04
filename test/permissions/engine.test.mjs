@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { homedir, userInfo } from "node:os";
 
 import { PermissionEngine } from "../../src/permissions/engine.ts";
 
@@ -66,4 +67,142 @@ test("dangerous shell commands cannot be allowed by a wildcard rule", () => {
 
 test("cat is not treated as automatically safe", () => {
   assert.equal(new PermissionEngine().checkTool("bash", { command: "cat .env" }), "ask");
+});
+
+test("denies recursive deletion of root and home targets through quoting/expansion", () => {
+  const engine = new PermissionEngine();
+  const home = process.env.HOME || homedir();
+  const linuxHome = `/home/${userInfo().username}`;
+  for (const command of [
+    'rm -rf "$HOME"',
+    "rm -rf '$HOME'",
+    "rm -rf ${HOME}",
+    `rm -rf ${home}`,
+    `rm -rf ${linuxHome}`,
+    "rm -rf /home",
+    "rm -rf /home/*",
+    "rm -rf /root",
+    "rm -rf /root/.ssh",
+    "rm -rf /*",
+    "rm -rf /./",
+    "rm -rf /tmp/../",
+    "rm -rf /home/user/../other",
+    "rm -r -f /",
+    "rm --recursive --force /",
+    "rm -Rf /",
+    "rm -f /",
+    "rm -rf ~/",
+    'rm -rf "~"',
+    "rm -rf ~/project",
+    "rm -rf ~root",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
+});
+
+test("denies quoted/backslashed destructive commands and device writes", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    '"rm" -rf /',
+    'r"m" -rf /',
+    'r\\m -rf /',
+    '"r""m" -rf "/"',
+    'rm -rf "//"',
+    "rm -rf '/root'",
+    '"sudo" id',
+    's"u"do id',
+    '"shutdown" now',
+    'm"kfs.ext4" /dev/sda1',
+    'd"d" if=/dev/zero of=/dev/sda',
+    'echo x > "/dev/nvme0n1"',
+    "echo x > /dev/mmcblk0",
+    ":(){ :|:& };:",
+    ": ( ) { : | : & } ; :",
+    "bomb(){ bomb|bomb& };bomb",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
+});
+
+test("denies destructive commands inside substitutions and nested shells", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    "echo $(rm -rf /)",
+    'echo "$(rm -rf $HOME)"',
+    "echo `rm -rf ~`",
+    'echo "$(echo $(rm -rf /))"',
+    "echo $(bash -c 'rm -rf /')",
+    'bash -c "rm -rf ~"',
+    "bash -lc 'rm -rf /'",
+    "sh -c 'rm -rf $HOME'",
+    "sh -c 'find / -delete'",
+    'eval "rm -rf /"',
+    "echo $(find / -delete)",
+    "echo `find / -delete`",
+    "echo $(dd if=/dev/zero of=/dev/sda)",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
+});
+
+test("denies find-delete and exec-rm over root and home paths", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    "find / -delete",
+    "find / -type f -delete",
+    "find / -depth -delete",
+    "find ~ -delete",
+    "find $HOME -delete",
+    'find "$HOME" -delete',
+    "find /home/* -delete",
+    "find /root -delete",
+    "find / -exec rm -rf {} +",
+    "find / -exec rm -rf {} \\;",
+    "find / -execdir rm -rf {} +",
+    "find -L / -delete",
+    "find -- / -delete",
+    "find / -exec sh -c 'rm -rf /' \\;",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
+});
+
+test("denies xargs rm -rf invocations", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    "xargs rm -rf",
+    "xargs -0 rm -rf",
+    "xargs -n 1 rm -rf",
+    "xargs -I{} rm -rf {}",
+    "find / -print0 | xargs -0 rm -rf",
+    'echo "$HOME" | xargs rm -rf',
+    "ls | xargs rm -rf",
+    "xargs -0 sh -c 'rm -rf /'",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
+});
+
+test("ordinary non-destructive commands are not denied", () => {
+  const engine = new PermissionEngine();
+  assert.equal(engine.classifyBashCommand("rm file.txt"), "ask");
+  assert.equal(engine.classifyBashCommand("rm -f file.txt"), "ask");
+  assert.equal(engine.classifyBashCommand("rm -rf ./build"), "ask");
+  assert.equal(engine.classifyBashCommand("rm -rf /tmp/penguin-build"), "ask");
+  assert.equal(engine.classifyBashCommand("find . -name x"), "ask");
+  assert.equal(engine.classifyBashCommand("find ./src -name '*.ts'"), "ask");
+  assert.equal(engine.classifyBashCommand("find /tmp -name x"), "ask");
+  assert.equal(engine.classifyBashCommand("find / -name x"), "ask");
+  assert.equal(engine.classifyBashCommand("xargs rm file.txt"), "ask");
+  assert.equal(engine.classifyBashCommand("xargs grep foo"), "ask");
+  assert.equal(engine.classifyBashCommand("echo hi"), "safe");
+  assert.equal(engine.classifyBashCommand('echo "rm -rf /"'), "safe");
+});
+
+test("dangerous variants cannot be allowed by a wildcard rule", () => {
+  const engine = new PermissionEngine([{ tool: "*", decision: "allow" }]);
+  assert.equal(engine.checkTool("bash", { command: 'rm -rf "$HOME"' }), "deny");
+  assert.equal(engine.checkTool("bash", { command: "echo $(rm -rf /)" }), "deny");
+  assert.equal(engine.checkTool("bash", { command: "find / -delete" }), "deny");
+  assert.equal(engine.checkTool("bash", { command: "echo hi" }), "allow");
 });
