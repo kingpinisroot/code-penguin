@@ -4,6 +4,8 @@ import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import {
   resolveToolPath,
+  getPathDenyPredicate,
+  assertPathAllowed,
   ensureParentDir,
   writeAtomic,
   type WorkspaceArg,
@@ -50,6 +52,7 @@ export async function writeFile(
   if (isReadOnly(ctx)) throw new Error("writeFile: denied by read-only context");
   const ws = resolveWorkspace(ctx);
   const target = await resolveToolPath(ws, args.path);
+  assertPathAllowed(target, getPathDenyPredicate(ctx));
 
   let created = false;
   try {

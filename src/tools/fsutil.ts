@@ -65,10 +65,10 @@ async function assertNoSymlinkEscape(
     // Should already be caught by assertWithin; kept as a defensive guard.
     throw new PathSafetyError(`Path outside workspace: ${original}`);
   }
-  const parts = rel.split(path.sep);
   let cur = workspace;
-  for (const part of parts) {
-    cur = path.join(cur, part);
+  const parts = rel.split(path.sep);
+  for (let index = 0; index < parts.length; index++) {
+    cur = path.join(cur, parts[index]);
     let st;
     try {
       st = await fs.lstat(cur);
@@ -76,12 +76,15 @@ async function assertNoSymlinkEscape(
       // Component does not exist (yet): nothing to follow, path is safe so far.
       return;
     }
-    if (!st.isSymbolicLink()) continue;
-    const target = await fs.realpath(cur);
-    assertWithin(workspace, target, original);
-    // Continue the walk from the real target so chained symlinks are all
-    // inspected rather than only the first hop.
-    cur = target;
+    if (st.isSymbolicLink()) {
+      // Tool paths never follow symlinks: a component anywhere in the chain
+      // that is a symlink makes the path unsafe, whether it points inside the
+      // workspace (alias) or outside it (escape). Aliases are rejected so a
+      // symlink to a protected file cannot bypass deny rules by name.
+      throw new PathSafetyError(
+        `Symlink component rejected: ${original} (${cur} -> ${await fs.readlink(cur).catch(() => "?")})`,
+      );
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -131,6 +131,14 @@ test("bash cwd is confined to the workspace and env is explicit", async () => {
       executeTool("bash", { command: "pwd", cwd: "../outside" }, { workspace: ws.dir }),
       /outside|escape|workspace/i,
     );
+    // An intermediate directory symlink that escapes must not become the shell cwd.
+    const outside = await mkdtemp(join(tmpdir(), "penguin-outside-"));
+    await symlink(outside, join(ws.dir, "escape"));
+    await assert.rejects(
+      executeTool("bash", { command: "pwd", cwd: "escape/sub" }, { workspace: ws.dir }),
+      /symlink component rejected/i,
+    );
+    await rm(outside, { recursive: true, force: true });
   } finally {
     await ws.cleanup();
   }

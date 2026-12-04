@@ -1,6 +1,14 @@
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveToolPath, readCapped, MAX_OUTPUT, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
+import {
+  resolveToolPath,
+  readCapped,
+  MAX_OUTPUT,
+  type WorkspaceArg,
+  resolveWorkspace,
+  getPathDenyPredicate,
+  assertPathAllowed,
+} from "./fsutil.js";
 
 export interface ReadFileArgs {
   path: string;
@@ -41,6 +49,7 @@ export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<
     throw new Error("readFile: limit must be a positive integer");
   }
   const target = await resolveToolPath(ws, args.path);
+  assertPathAllowed(target, getPathDenyPredicate(ctx));
   const { content, truncated: capped } = await readCapped(target);
 
   const allLines = content.split("\n");

@@ -41,30 +41,24 @@ export async function resolveSafePath(
     throw new Error(`Path outside workspace: ${filePath}`);
   }
 
-  // Reject symlink escapes: lstat the target; if it's a symlink, readlink and
-  // validate the link target resolves inside the workspace too.
-  let stat: Stats;
-  try {
-    stat = await fs.lstat(resolved);
-  } catch {
-    // If it doesn't exist yet, the parent directory chain must be safe.
-    return validatedWithin(resolved, ws);
-  }
-
-  if (stat.isSymbolicLink()) {
-    const target = await fs.readlink(resolved);
-    const linkResolved = path.resolve(path.dirname(resolved), target);
-    const linkWithin = linkResolved === ws || linkResolved.startsWith(ws + path.sep);
-    if (!linkWithin) {
-      throw new Error(`Symlink escape rejected: ${filePath} -> ${target}`);
+  // Reject any symlink component anywhere in the chain (intermediate or final):
+  // an ancestor symlink could resolve outside the workspace, and a final
+  // symlink could alias a protected file. Never follow symlinks here.
+  let cur = ws;
+  const rel = path.relative(ws, resolved);
+  for (const part of rel === "" ? [] : rel.split(path.sep)) {
+    cur = path.join(cur, part);
+    let stat: Stats;
+    try {
+      stat = await fs.lstat(cur);
+    } catch {
+      // Missing component (e.g. a not-yet-created file): nothing to follow.
+      continue;
     }
-    // Follow the symlink for the real path used by readers.
-    const real = await fs.realpath(resolved);
-    const realWithin = real === ws || real.startsWith(ws + path.sep);
-    if (!realWithin) {
-      throw new Error(`Symlink target outside workspace: ${filePath}`);
+    if (stat.isSymbolicLink()) {
+      const target = await fs.readlink(cur).catch(() => "?");
+      throw new Error(`Symlink component rejected: ${filePath} (${cur} -> ${target})`);
     }
-    return real;
   }
 
   return validatedWithin(resolved, ws);

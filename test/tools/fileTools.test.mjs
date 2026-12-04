@@ -71,6 +71,48 @@ test("resolveToolPath rejects symlink escaping the workspace", async () => {
   fs.rmSync(outsideDir, { recursive: true, force: true });
 });
 
+test("readFile/writeFile deny protected targets via symlink alias", async () => {
+  fs.writeFileSync(p("protected.cfg"), "SECRET=1");
+  fs.symlinkSync(p("protected.cfg"), p("alias.cfg"));
+  const deny = (abs) => path.basename(abs) === "protected.cfg";
+  await expectRejects(
+    () => readFile({ path: "alias.cfg" }, { workspace: tmpDir, isPathDenied: deny }),
+    /symlink component rejected/i,
+  );
+  // Even without the symlink guard, the lexical deny check must block direct access.
+  await expectRejects(
+    () => readFile({ path: "protected.cfg" }, { workspace: tmpDir, isPathDenied: deny }),
+    /access denied to protected/i,
+  );
+  await expectRejects(
+    () => writeFile({ path: "protected.cfg", content: "x" }, { workspace: tmpDir, isPathDenied: deny }),
+    /access denied to protected/i,
+  );
+});
+
+test("resolveToolPath rejects symlink aliases even when they point inside", async () => {
+  fs.writeFileSync(p("real.txt"), "inside");
+  fs.symlinkSync(p("real.txt"), p("alias.txt"));
+  fs.mkdirSync(p("dir"));
+  fs.symlinkSync(p("dir"), p("dir-alias"));
+  await expectRejects(
+    () => resolveToolPath(tmpDir, "alias.txt"),
+    /symlink component rejected/i,
+  );
+  await expectRejects(
+    () => resolveToolPath(tmpDir, "dir-alias/child.txt"),
+    /symlink component rejected/i,
+  );
+  await expectRejects(
+    () => readFile({ path: "alias.txt" }, tmpDir),
+    /symlink component rejected/i,
+  );
+  await expectRejects(
+    () => writeFile({ path: "alias.txt", content: "x" }, tmpDir),
+    /symlink component rejected|read-only/i,
+  );
+});
+
 test("resolveToolPath allows paths inside the workspace", async () => {
   const resolved = await resolveToolPath(tmpDir, "a/b/c.txt");
   assert.equal(resolved, p(path.join("a", "b", "c.txt")));

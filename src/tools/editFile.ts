@@ -8,6 +8,8 @@ import {
   type WorkspaceArg,
   resolveWorkspace,
   isReadOnly,
+  getPathDenyPredicate,
+  assertPathAllowed,
 } from "./fsutil.js";
 
 export interface EditFileArgs {
@@ -46,6 +48,7 @@ export async function editFile(
   if (isReadOnly(ctx)) throw new Error("editFile: denied by read-only context");
   const ws = resolveWorkspace(ctx);
   const target = await resolveToolPath(ws, args.path);
+  assertPathAllowed(target, getPathDenyPredicate(ctx));
 
   if (args.oldString.length === 0) {
     throw new Error("editFile: oldString must be non-empty");

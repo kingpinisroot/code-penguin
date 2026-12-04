@@ -75,7 +75,7 @@ read-only. That denylist is not a sandbox: run untrusted code in a VM or contain
 - **Agent tools:** `bash`, `readFile`, `writeFile`, `editFile`, `applyPatch`
   (Codex-style patch with rollback), `glob`, `grep`, and `listFiles`.
 - **Workspace confinement:** relative paths resolve against the workspace,
-  traversal and symlink escapes are rejected, and `workspace-write`/`read-only`
+  traversal and symlink components are rejected, and `workspace-write`/`read-only`
   sandbox modes are enforced by the tool layer.
 - **Approval policy:** common destructive shell commands are best-effort denied
   even under `--yes`; safe/ask/deny rules, plan mode, accept-edits, and bypass
@@ -249,7 +249,8 @@ Code Penguin has two independent layers:
   read-only tools and rejects mutations in the core loop. `--allowed-tools`
   restricts which agent tools are available.
 - **Workspace confinement:** file tools reject `..` traversal, absolute paths
-  outside the workspace, and symlink escapes. `read-only` blocks mutating tools;
+  outside the workspace, and any symlink component (so an internal alias cannot
+  reach a protected file). `read-only` blocks mutating tools;
   `workspace-write` permits writes only inside the workspace. Bash receives a
   scrubbed environment (credential-looking variables are removed unless
   explicitly allowlisted) and runs with the workspace as its working directory.

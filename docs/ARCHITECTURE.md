@@ -62,7 +62,8 @@ from configuration.
    and sandbox validation before execution. Plan mode removes mutating tools from
    the advertised set and rejects them again at execution time.
 2. **Path confinement.** File paths resolve against the workspace; `..`,
-   absolute paths outside it, and symlink escapes are rejected. Writes are
+   absolute paths outside it, and symlink components are rejected (tool paths
+   never follow symlinks, so aliases cannot bypass deny rules). Writes are
    atomic and patches roll back on a mismatch.
 3. **Approval is not bypass.** `--yes` skips the ask prompt but not the
    best-effort dangerous-command denylist. The denylist is heuristic and is not
