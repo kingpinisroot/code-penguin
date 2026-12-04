@@ -1,0 +1,146 @@
+// PENGUIN: JSONL session store tests.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  createSession,
+  appendSessionEvent,
+  loadSession,
+  listSessions,
+  exportSessionMarkdown,
+} from "../../src/sessions/index.ts";
+
+const tmpDirs = [];
+function tmpDir(prefix = "penguin-session-test-") {
+  const d = path.join(os.tmpdir(), `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  tmpDirs.push(d);
+  return d;
+}
+
+test.after(async () => {
+  for (const d of tmpDirs) {
+    await fs.rm(d, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+async function makeSession(penguinHome, workspace) {
+  return createSession({ workspace, model: "mock", penguinHome, title: "Test Session" });
+}
+
+test("createSession writes meta line and returns session shape", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const session = await makeSession(home, workspace);
+  assert.equal(typeof session.id, "string");
+  assert.equal(session.id.length > 0, true);
+  assert.equal(session.workspace, workspace);
+  assert.equal(session.model, "mock");
+  assert.equal(session.title, "Test Session");
+  assert.equal(session.createdAt, session.updatedAt);
+  assert.deepEqual(session.messages, []);
+  assert.equal(session.events.length, 1);
+  assert.equal(session.events[0].type, "meta");
+  const file = path.join(home, "sessions", `${session.id}.jsonl`);
+  assert.equal(await fs.access(file).then(() => true, () => false), true);
+});
+
+test("appendSessionEvent appends event and loadSession reconstructs messages", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const session = await makeSession(home, workspace);
+
+  await appendSessionEvent(session, { type: "user", role: "user", content: "hello" });
+  await appendSessionEvent(session, {
+    type: "assistant",
+    role: "assistant",
+    content: "hi there",
+    tool_calls: [{ name: "bash", args: { cmd: "echo hi" } }],
+  });
+  await appendSessionEvent(session, {
+    type: "tool",
+    role: "tool",
+    content: "hi",
+    tool_call_id: "tc-1",
+  });
+
+  assert.equal(session.events.length, 4);
+  assert.equal(session.usage.messageCount, 3);
+  assert.equal(session.usage.toolCallCount, 1);
+  assert.notEqual(session.updatedAt, session.createdAt);
+
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  assert.equal(loaded.messages.length, 3);
+  assert.equal(loaded.messages[0].role, "user");
+  assert.equal(loaded.messages[0].content, "hello");
+  assert.equal(loaded.messages[1].role, "assistant");
+  assert.deepEqual(loaded.messages[1].tool_calls, [{ name: "bash", args: { cmd: "echo hi" } }]);
+  assert.equal(loaded.messages[2].role, "tool");
+  assert.equal(loaded.messages[2].tool_call_id, "tc-1");
+});
+
+test("listSessions returns metas sorted by updatedAt", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const s1 = await createSession({ workspace, model: "m1", penguinHome: home, title: "first" });
+  await new Promise((r) => setTimeout(r, 15));
+  const s2 = await createSession({ workspace, model: "m2", penguinHome: home, title: "second" });
+  await appendSessionEvent(s2, { type: "user", role: "user", content: "later" });
+
+  const metas = await listSessions({ penguinHome: home });
+  assert.equal(metas.length, 2);
+  assert.equal(metas[0].id, s2.id); // most recently updated first
+  assert.equal(metas[0].title, "second");
+  assert.equal(metas[1].id, s1.id);
+
+  const wsMetas = await listSessions({ penguinHome: home, workspace });
+  assert.equal(wsMetas.length, 2);
+});
+
+test("exportSessionMarkdown contains session details and redacted content", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const session = await makeSession(home, workspace);
+  await appendSessionEvent(session, {
+    type: "user",
+    role: "user",
+    content: "my key is sk-1234567890abcdef",
+  });
+
+  const md = exportSessionMarkdown(session);
+  assert.ok(md.includes(session.id));
+  assert.ok(md.includes(workspace));
+  assert.ok(md.includes("mock"));
+  assert.ok(md.includes("[redacted]"));
+  assert.ok(!md.includes("sk-1234567890abcdef"));
+});
+
+test("loadSession resumes prior provider-compatible messages", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const session = await makeSession(home, workspace);
+  await appendSessionEvent(session, {
+    type: "user",
+    role: "user",
+    content: "remember this",
+  });
+  await appendSessionEvent(session, {
+    type: "assistant",
+    role: "assistant",
+    content: "I remember",
+  });
+
+  const resumed = await loadSession({ id: session.id, penguinHome: home });
+  const msgs = resumed.messages;
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0].role, "user");
+  assert.equal(msgs[1].role, "assistant");
+});
+
+test("session file path is safe filename (no slashes)", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  assert.ok(!session.id.includes("/"));
+  assert.ok(!session.id.includes(path.sep));
+});

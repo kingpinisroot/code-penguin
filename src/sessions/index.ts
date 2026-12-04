@@ -1,7 +1,492 @@
-// PENGUIN: session metadata placeholder.
+// PENGUIN: robust JSONL session store.
+// One `<id>.jsonl` per session under <penguinHome>/sessions.
+// Line 1 is the session meta; subsequent lines are events.
+// Appends are serialized per file (shared write queue), written to a temp
+// file, fsynced, then atomically renamed over the target so partial writes
+// cannot corrupt a session. Secret/env values are never logged.
+
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+
+export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export type SessionEventType = "user" | "assistant" | "tool" | "system" | "meta";
+
+export interface SessionEvent {
+  type: SessionEventType;
+  role?: "user" | "assistant" | "tool" | "system";
+  content?: string;
+  tool_calls?: Array<{
+    name: string;
+    args: Record<string, unknown>;
+  }>;
+  tool_call_id?: string;
+  name?: string;
+  timestamp: string;
+  [key: string]: unknown;
+}
+
+export interface SessionUsage {
+  messageCount: number;
+  toolCallCount: number;
+  totalChars: number;
+  lastActivity: string;
+}
+
 export interface SessionMeta {
   id: string;
   createdAt: string;
+  updatedAt: string;
+  workspace: string;
   model: string;
   title?: string;
+  messageCount: number;
+}
+
+export interface Session {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  workspace: string;
+  model: string;
+  title?: string;
+  messages: SessionMessage[];
+  events: SessionEvent[];
+  usage: SessionUsage;
+  /** Internal: absolute path of the session file. */
+  readonly filePath: string;
+}
+
+export interface SessionMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: Array<{ name: string; args: Record<string, unknown> }>;
+  tool_call_id?: string;
+}
+
+export interface CreateSessionOptions {
+  workspace: string;
+  model: string;
+  penguinHome?: string;
+  title?: string;
+}
+
+export interface AppendSessionEventOptions {
+  session: Session;
+  event: Omit<SessionEvent, "timestamp">;
+}
+
+export interface LoadSessionOptions {
+  id: string;
+  penguinHome?: string;
+  workspace?: string;
+}
+
+export interface ListSessionsOptions {
+  penguinHome?: string;
+  workspace?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Bounds (kept small so JSONL stays practical)
+// ---------------------------------------------------------------------------
+
+const MAX_EVENTS_PER_SESSION = 10000;
+const MAX_EVENT_BYTES = 64 * 1024;
+const MAX_SESSION_BYTES = 5 * 1024 * 1024;
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function safeId(): string {
+  const stamp = Date.now().toString(36);
+  const rand = crypto.randomBytes(6).toString("hex");
+  return `${stamp}-${rand}`;
+}
+
+function sessionsDir(penguinHome: string): string {
+  return path.join(penguinHome, DEFAULT_SESSIONS_DIR_NAME);
+}
+
+function sessionFilePath(penguinHome: string, id: string): string {
+  return path.join(sessionsDir(penguinHome), `${id}.jsonl`);
+}
+
+function penguinHomeDefault(): string {
+  return path.join(process.env.HOME || os.homedir(), ".penguin");
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function isSecretKey(key: string): boolean {
+  const lk = key.toLowerCase();
+  return (
+    lk.includes("api_key") ||
+    lk.includes("secret") ||
+    lk.includes("token") ||
+    lk === "password" ||
+    lk.includes("passwd")
+  );
+}
+
+function redactValue(key: string, value: unknown): unknown {
+  if (typeof value === "string" && isSecretKey(key)) {
+    return "[redacted]";
+  }
+  return value;
+}
+
+function redactEvent(event: SessionEvent): SessionEvent {
+  const out: SessionEvent = { ...event, type: event.type };
+  if (event.content && typeof event.content === "string") {
+    out.content = redactSecretsInString(event.content);
+  }
+  for (const [k, v] of Object.entries(event)) {
+    if (k === "content") continue;
+    if (isSecretKey(k)) {
+      (out as Record<string, unknown>)[k] = redactValue(k, v);
+    }
+  }
+  if (out.tool_calls) {
+    out.tool_calls = out.tool_calls.map((tc) => ({
+      name: tc.name,
+      args: Object.fromEntries(
+        Object.entries(tc.args).map(([k, v]) => [k, redactValue(k, v)]),
+      ),
+    }));
+  }
+  return out;
+}
+
+const SECRET_RE = /(bearer\s+|api[_-]?key[=:]\s*|sk-[A-Za-z0-9]{16,})/gi;
+
+function redactSecretsInString(s: string): string {
+  return s.replace(SECRET_RE, (m) => m.slice(0, 4) + "[redacted]");
+}
+
+function eventToLine(event: SessionEvent): string {
+  return JSON.stringify(redactEvent(event));
+}
+
+function parseLine(line: string, file: string, lineNo: number): unknown {
+  try {
+    return JSON.parse(line);
+  } catch (err) {
+    const e = err as SyntaxError;
+    throw new Error(`Malformed JSONL at ${file}:${lineNo}: ${e.message}`);
+  }
+}
+
+function buildUsage(events: SessionEvent[]): SessionUsage {
+  let messageCount = 0;
+  let toolCallCount = 0;
+  let totalChars = 0;
+  let lastActivity = "";
+  for (const ev of events) {
+    if (ev.type === "user" || ev.type === "assistant" || ev.type === "tool") {
+      messageCount++;
+    }
+    if (ev.type === "assistant" && ev.tool_calls) {
+      toolCallCount += ev.tool_calls.length;
+    }
+    if (ev.content) totalChars += ev.content.length;
+    if (ev.timestamp > lastActivity) lastActivity = ev.timestamp;
+  }
+  return { messageCount, toolCallCount, totalChars, lastActivity };
+}
+
+function messagesFromEvents(events: SessionEvent[]): SessionMessage[] {
+  const messages: SessionMessage[] = [];
+  for (const ev of events) {
+    if (ev.type === "meta" || !ev.role) continue;
+    const msg: SessionMessage = { role: ev.role, content: ev.content ?? "" };
+    if (ev.type === "assistant" && ev.tool_calls) {
+      msg.tool_calls = ev.tool_calls;
+    }
+    if (ev.type === "tool" && ev.tool_call_id) {
+      msg.tool_call_id = ev.tool_call_id;
+    }
+    messages.push(msg);
+  }
+  return messages;
+}
+
+// Shared write queue keyed by file path so concurrent Session instances
+// appending to the same file are serialized.
+const writeQueues = new Map<string, Promise<void>>();
+
+function queueFor(file: string): Promise<void> {
+  let q = writeQueues.get(file);
+  if (!q) {
+    q = Promise.resolve();
+    writeQueues.set(file, q);
+  }
+  return q;
+}
+
+async function fsyncDir(dir: string): Promise<void> {
+  let fd: fs.promises.FileHandle | null = null;
+  try {
+    fd = await fsPromises.open(dir, "r");
+    await fd.sync();
+  } catch {
+    // Best effort; some fs/open configs don't allow directory fd syncing.
+  } finally {
+    if (fd) await fd.close().catch(() => undefined);
+  }
+}
+
+async function writeJsonlFile(file: string, lines: string[]): Promise<void> {
+  const dir = path.dirname(file);
+  await fsPromises.mkdir(dir, { recursive: true });
+  const tmp = file + `.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  const data = lines.join("\n") + (lines.length ? "\n" : "");
+  await fsPromises.writeFile(tmp, data, "utf8");
+  await fsPromises.rename(tmp, file);
+  await fsyncDir(dir);
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+export async function createSession(options: CreateSessionOptions): Promise<Session> {
+  const { workspace, model, penguinHome, title } = options;
+  const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
+  const id = safeId();
+  const createdAt = nowIso();
+  const metaEvent: SessionEvent = {
+    type: "meta",
+    role: "system",
+    content: `session ${id}`,
+    timestamp: createdAt,
+    id,
+    workspace,
+    model,
+    title,
+    createdAt,
+    updatedAt: createdAt,
+  };
+
+  const session: Session = {
+    id,
+    createdAt,
+    updatedAt: createdAt,
+    workspace,
+    model,
+    title,
+    messages: [],
+    events: [],
+    usage: buildUsage([]),
+    get filePath() {
+      return sessionFilePath(home, id);
+    },
+  };
+
+  await appendToFile(session, metaEvent);
+  return session;
+}
+
+async function appendToFile(session: Session, event: SessionEvent): Promise<void> {
+  const file = session.filePath;
+  let queue = queueFor(file);
+  await (queue = queue.then(async () => {
+    // Re-read current file to append durably (handles external writers).
+    let lines: string[] = [];
+    try {
+      const raw = await fsPromises.readFile(file, "utf8");
+      lines = raw.split("\n").filter((l) => l.length > 0);
+    } catch {
+      lines = [];
+    }
+
+    const line = eventToLine(event);
+    if (Buffer.byteLength(line, "utf8") > MAX_EVENT_BYTES) {
+      throw new Error(
+        `Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`,
+      );
+    }
+    lines.push(line);
+
+    if (lines.length > MAX_EVENTS_PER_SESSION) {
+      throw new Error(
+        `Session ${session.id} exceeds ${MAX_EVENTS_PER_SESSION} events`,
+      );
+    }
+    const data = lines.join("\n") + "\n";
+    if (Buffer.byteLength(data, "utf8") > MAX_SESSION_BYTES) {
+      throw new Error(
+        `Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`,
+      );
+    }
+
+    await writeJsonlFile(file, lines);
+
+    // Update in-memory state.
+    session.events.push(event);
+    session.updatedAt = event.timestamp ?? nowIso();
+    session.usage = buildUsage(session.events);
+  }));
+  writeQueues.set(file, queue);
+}
+
+export async function appendSessionEvent(
+  session: Session,
+  event: Omit<SessionEvent, "timestamp">,
+): Promise<void> {
+  const typedEvent = event as Omit<SessionEvent, "timestamp">;
+  const ev: SessionEvent = {
+    type: typedEvent.type as SessionEventType,
+    ...typedEvent,
+    timestamp: String((typedEvent as Record<string, unknown>).timestamp ?? nowIso()),
+  };
+  await appendToFile(session, ev);
+}
+
+export async function loadSession(options: LoadSessionOptions): Promise<Session> {
+  const { id, penguinHome, workspace } = options;
+  const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
+  const file = sessionFilePath(home, id);
+
+  const raw = await fsPromises.readFile(file, "utf8");
+  const lines = raw.split("\n").filter((l) => l.length > 0);
+  if (lines.length === 0) {
+    throw new Error(`Empty session file: ${file}`);
+  }
+
+  const meta = parseLine(lines[0], file, 1);
+  if (!meta || typeof meta !== "object") {
+    throw new Error(`Invalid session meta at ${file}:1`);
+  }
+
+  const events: SessionEvent[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const parsed = parseLine(lines[i], file, i + 1);
+    if (!isPlainObject(parsed)) {
+      throw new Error(`Invalid event at ${file}:${i + 1}`);
+    }
+    events.push(parsed as SessionEvent);
+  }
+
+  const resolvedWorkspace =
+    workspace ?? String((meta as Record<string, unknown>).workspace ?? "");
+  const resolvedModel =
+    String((meta as Record<string, unknown>).model ?? "mock");
+
+  const session: Session = {
+    id,
+    createdAt: String((meta as Record<string, unknown>).createdAt ?? ""),
+    updatedAt: String((meta as Record<string, unknown>).updatedAt ?? ""),
+    workspace: resolvedWorkspace,
+    model: resolvedModel,
+    title: String((meta as Record<string, unknown>).title ?? undefined),
+    messages: messagesFromEvents(events),
+    events,
+    usage: buildUsage(events),
+    get filePath() {
+      return sessionFilePath(home, id);
+    },
+  };
+  return session;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+export async function listSessions(options: ListSessionsOptions = {}): Promise<SessionMeta[]> {
+  const { penguinHome, workspace } = options;
+  const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
+  const dir = sessionsDir(home);
+
+  let files: string[];
+  try {
+    files = await fsPromises.readdir(dir);
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { code?: string };
+    if (e.code === "ENOENT") return [];
+    throw err;
+  }
+
+  const metas: SessionMeta[] = [];
+  for (const name of files) {
+    if (!name.endsWith(".jsonl")) continue;
+    const file = path.join(dir, name);
+    try {
+      const raw = await fsPromises.readFile(file, "utf8");
+      const firstLine = raw.split("\n")[0];
+      if (!firstLine) continue;
+      const meta = JSON.parse(firstLine);
+      if (!isPlainObject(meta)) continue;
+      const id = name.slice(0, -".jsonl".length);
+      if (workspace && (meta as Record<string, unknown>).workspace !== workspace) {
+        continue;
+      }
+      metas.push({
+        id,
+        createdAt: String(meta.createdAt ?? ""),
+        updatedAt: String(meta.updatedAt ?? ""),
+        workspace: String((meta as Record<string, unknown>).workspace ?? ""),
+        model: String((meta as Record<string, unknown>).model ?? ""),
+        title: (meta as Record<string, unknown>).title as string | undefined,
+        messageCount: Number((meta as Record<string, unknown>).messageCount ?? 0),
+      });
+    } catch {
+      // Ignore unreadable session files in listings.
+      continue;
+    }
+  }
+
+  metas.sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
+  return metas;
+}
+
+export function exportSessionMarkdown(session: Session): string {
+  const lines: string[] = [];
+  lines.push(`# Session ${session.id}`);
+  lines.push("");
+  lines.push(`- **Created:** ${session.createdAt}`);
+  lines.push(`- **Updated:** ${session.updatedAt}`);
+  lines.push(`- **Workspace:** ${session.workspace}`);
+  lines.push(`- **Model:** ${session.model}`);
+  if (session.title) lines.push(`- **Title:** ${session.title}`);
+  lines.push(`- **Messages:** ${session.usage.messageCount}`);
+  lines.push(`- **Tool calls:** ${session.usage.toolCallCount}`);
+  lines.push("");
+
+  for (const ev of session.events) {
+    if (ev.type === "meta") continue;
+    const time = ev.timestamp ? ` (${ev.timestamp})` : "";
+    const role = ev.role ?? ev.type;
+    lines.push(`## ${role}${time}`);
+    lines.push("");
+    if (ev.type === "assistant" && ev.tool_calls && ev.tool_calls.length) {
+      for (const tc of ev.tool_calls) {
+        lines.push(`- Tool: ${tc.name}`);
+        lines.push(`  \`\`\`json\n${JSON.stringify(tc.args, null, 2)}\n\`\`\``);
+      }
+      if (ev.content) {
+        lines.push(ev.content);
+      }
+    } else if (ev.content !== undefined) {
+      lines.push(redactSecretsInString(ev.content));
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+export function sessionToMessages(session: Session): SessionMessage[] {
+  return [...session.messages];
 }

@@ -1,0 +1,182 @@
+// PENGUIN: config layer tests (node:test + assert, imports TS sources directly).
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  loadConfig,
+  deepMerge,
+  getConfigValue,
+  setConfigValue,
+  saveProjectConfig,
+  DEFAULT_CONFIG,
+  ConfigError,
+} from "../../src/config/index.ts";
+
+const tmpDirs = [];
+function tmpDir(prefix = "penguin-config-test-") {
+  const d = path.join(os.tmpdir(), `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  tmpDirs.push(d);
+  return d;
+}
+
+test.after(async () => {
+  for (const d of tmpDirs) {
+    await fs.rm(d, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("deepMerge merges objects and replaces arrays/scalars", () => {
+  const target = { a: { x: 1, y: 2 }, b: [1, 2], c: 3 };
+  const source = { a: { y: 20, z: 30 }, b: [9], c: 4, d: 5 };
+  const result = deepMerge(target, source);
+  assert.deepEqual(result, {
+    a: { x: 1, y: 20, z: 30 },
+    b: [9],
+    c: 4,
+    d: 5,
+  });
+  assert.deepEqual(target, { a: { x: 1, y: 2 }, b: [1, 2], c: 3 });
+});
+
+test("DEFAULT_CONFIG has required defaults", () => {
+  assert.equal(DEFAULT_CONFIG.version, 1);
+  assert.equal(DEFAULT_CONFIG.model.provider, "openai-compatible");
+  assert.equal(DEFAULT_CONFIG.model.baseUrl, "https://api.deepseek.com/v1");
+  assert.equal(DEFAULT_CONFIG.model.name, "deepseek-chat");
+  assert.equal(DEFAULT_CONFIG.model.apiKeyEnv, "PENGUIN_API_KEY");
+  assert.equal(DEFAULT_CONFIG.permissions.default, "ask");
+  assert.equal(DEFAULT_CONFIG.sandbox.mode, "workspace-write");
+  assert.deepEqual(DEFAULT_CONFIG.sandbox.denyPaths, ["~/.ssh", "~/.gnupg", ".env"]);
+});
+
+test("loadConfig returns defaults when no files exist", async () => {
+  const home = tmpDir();
+  const config = await loadConfig({ penguinHome: home });
+  assert.equal(config.model.provider, "openai-compatible");
+  assert.equal(config.permissions.default, "ask");
+});
+
+test("loadConfig layers user -> project -> overrides (project wins)", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  await fs.writeFile(
+    path.join(home, "penguin.json"),
+    JSON.stringify({ model: { name: "user-model", temperature: 0.5 } }),
+  );
+  await fs.mkdir(path.join(workspace, ".penguin"), { recursive: true });
+  await fs.writeFile(
+    path.join(workspace, ".penguin", "settings.json"),
+    JSON.stringify({ model: { name: "project-model" }, permissions: { default: "deny" } }),
+  );
+
+  const config = await loadConfig({ penguinHome: home, workspace });
+  assert.equal(config.model.name, "project-model"); // project over user
+  assert.equal(config.model.temperature, 0.5); // user value preserved
+  assert.equal(config.permissions.default, "deny"); // project
+  assert.equal(config.model.baseUrl, "https://api.deepseek.com/v1"); // default
+});
+
+test("loadConfig CLI overrides win over files", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const config = await loadConfig({
+    penguinHome: home,
+    workspace,
+    overrides: { model: { name: "cli-model" } },
+  });
+  assert.equal(config.model.name, "cli-model");
+  assert.equal(config.model.provider, "openai-compatible");
+});
+
+test("getConfigValue / setConfigValue dotted paths", () => {
+  const config = { ...DEFAULT_CONFIG };
+  assert.equal(getConfigValue(config, "model.provider"), "openai-compatible");
+  assert.equal(getConfigValue(config, "model.missing"), undefined);
+  assert.equal(getConfigValue(config, "nope.deep"), undefined);
+
+  const updated = setConfigValue(config, "model.name", "renamed");
+  assert.notEqual(updated, config); // immutable
+  assert.equal(updated.model.name, "renamed");
+  assert.equal(config.model.name, "deepseek-chat"); // original untouched
+  assert.equal(updated.model.provider, "openai-compatible"); // nested preserved
+});
+
+test("saveProjectConfig writes .penguin/settings.json atomically", async () => {
+  const workspace = tmpDir();
+  const config = await loadConfig({ penguinHome: tmpDir(), workspace });
+  await saveProjectConfig(workspace, config);
+  const file = path.join(workspace, ".penguin", "settings.json");
+  const content = await fs.readFile(file, "utf8");
+  const parsed = JSON.parse(content);
+  assert.equal(parsed.model.provider, "openai-compatible");
+  assert.equal(await fs.access(file + ".tmp").then(() => true, () => false), false);
+});
+
+test("loadConfig validates unknown provider", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  await fs.writeFile(
+    path.join(home, "penguin.json"),
+    JSON.stringify({ model: { provider: "not-a-provider" } }),
+  );
+  await assert.rejects(
+    loadConfig({ penguinHome: home }),
+    (err) => err instanceof ConfigError && String(err).includes("unknown provider"),
+  );
+});
+
+test("loadConfig validates invalid sandbox mode", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  await fs.writeFile(
+    path.join(home, "penguin.json"),
+    JSON.stringify({ sandbox: { mode: "hyper-isolate" } }),
+  );
+  await assert.rejects(loadConfig({ penguinHome: home }), ConfigError);
+});
+
+test("loadConfig validates negative maxTurns", async () => {
+  await assert.rejects(
+    loadConfig({ overrides: { maxTurns: -5 } }),
+    (err) => err instanceof ConfigError,
+  );
+});
+
+test("loadConfig reports malformed JSON with file path", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  await fs.writeFile(path.join(home, "penguin.json"), "{ not valid json");
+  await assert.rejects(
+    loadConfig({ penguinHome: home }),
+    (err) => err instanceof ConfigError && String(err).includes("penguin.json"),
+  );
+});
+
+test("loadConfig does not store secret values (apiKeyEnv only)", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  await fs.writeFile(
+    path.join(home, "penguin.json"),
+    JSON.stringify({ model: { apiKeyEnv: "PENGUIN_API_KEY", secretKey: "sk-actual-secret" } }),
+  );
+  await assert.rejects(
+    loadConfig({ penguinHome: home }),
+    (err) => err instanceof ConfigError && /secret value/.test(String(err)),
+  );
+});
+
+test("loadConfig applies PENGUIN_ env overrides", async () => {
+  const home = tmpDir();
+  const prev = process.env.PENGUIN_MODEL__NAME;
+  process.env.PENGUIN_MODEL__NAME = "env-model";
+  try {
+    const config = await loadConfig({ penguinHome: home });
+    assert.equal(config.model.name, "env-model");
+  } finally {
+    if (prev === undefined) delete process.env.PENGUIN_MODEL__NAME;
+    else process.env.PENGUIN_MODEL__NAME = prev;
+  }
+});
