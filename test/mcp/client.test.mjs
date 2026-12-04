@@ -205,17 +205,17 @@ test("closeAll is idempotent, including after an external disconnect", async () 
 test("a pending request times out, rejects, and clears its pending entry", async () => {
   const client = await createMcpClient(
     { ...server("slow"), args: [fixture, "--hang-call"] },
-    { timeoutMs: 200 },
+    { timeoutMs: 500 },
   );
   try {
     assert.equal(client.connected, true);
     const started = Date.now();
     await assert.rejects(
       client.callTool("echo", { value: "never answered" }),
-      /MCP request timed out after 200ms \(slow\)/,
+      /MCP request timed out after 500ms \(slow\)/,
     );
     const elapsed = Date.now() - started;
-    assert.ok(elapsed >= 150 && elapsed < 5_000, `unexpected timeout duration ${elapsed}ms`);
+    assert.ok(elapsed >= 400 && elapsed < 5_000, `unexpected timeout duration ${elapsed}ms`);
     assert.equal(client.pending.size, 0);
     // The transport is still healthy for non-hanging calls.
     assert.deepEqual((await client.listTools()).map((tool) => tool.name), [
