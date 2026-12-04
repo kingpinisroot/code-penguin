@@ -393,6 +393,7 @@ async function runOneTool(
       workspace: ctx.workspace,
       readOnly: ctx.sandbox.getMode() === "read-only" || ctx.permissionMode === "plan",
       env: ctx.sandbox.sanitizeEnv(ctx.env),
+      isPathDenied: (absolutePath: string) => ctx.sandbox.isPathDenied(absolutePath),
     };
 
     let result: unknown;
@@ -516,7 +517,10 @@ function validateSandbox(
       sandbox.validatePath(resolveInside(workspace, args.cwd));
     }
     if (tool === "applyPatch" && typeof args.patch === "string") {
-      for (const match of args.patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)) {
+      // Include Move to destinations: a move is still a write to the target.
+      for (const match of args.patch.matchAll(
+        /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm,
+      )) {
         const target = match[1].trim();
         if (target) sandbox.validatePath(resolveInside(workspace, target));
       }

@@ -126,20 +126,36 @@ export async function readCapped(
   maxChars: number = MAX_READ_CHARS,
   maxBytes: number = Number.POSITIVE_INFINITY,
 ): Promise<ReadCappedResult> {
-  const stat = await fs.stat(filePath);
-  if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
-  let buf = await fs.readFile(filePath);
-  let truncated = false;
-  if (buf.length > maxBytes) {
-    buf = buf.subarray(0, maxBytes);
-    truncated = true;
+  const handle = await fs.open(filePath, "r");
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+    // Do not fs.readFile() an arbitrarily large file only to slice it. Cap the
+    // allocation, leaving four bytes per requested character for UTF-8.
+    const allocation = Math.max(
+      0,
+      Math.min(stat.size, maxBytes, Math.max(0, maxChars) * 4 + 4),
+    );
+    const buf = Buffer.allocUnsafe(allocation);
+    let bytesRead = 0;
+    while (bytesRead < allocation) {
+      const { bytesRead: n } = await handle.read(
+        buf,
+        bytesRead,
+        allocation - bytesRead,
+        bytesRead,
+      );
+      if (n === 0) break;
+      bytesRead += n;
+    }
+    const after = await handle.stat();
+    let content = buf.subarray(0, bytesRead).toString("utf8");
+    const truncated = after.size > bytesRead || content.length > maxChars;
+    if (content.length > maxChars) content = content.slice(0, maxChars);
+    return { content, truncated, sizeBytes: stat.size };
+  } finally {
+    await handle.close();
   }
-  let content = buf.toString("utf8");
-  if (content.length > maxChars) {
-    content = content.slice(0, maxChars);
-    truncated = true;
-  }
-  return { content, truncated, sizeBytes: stat.size };
 }
 
 export interface WriteAtomicResult {
@@ -188,9 +204,15 @@ export function isIgnoredDir(name: string): boolean {
  * Tool entry points accept either an explicit `workspace` string or a
  * `ToolContext` (whose `workspace` defaults to `process.cwd()`).
  */
+export type PathDenyPredicate = (absolutePath: string) => boolean;
+
 export type WorkspaceArg =
   | string
-  | { workspace?: string; readOnly?: boolean }
+  | {
+      workspace?: string;
+      readOnly?: boolean;
+      isPathDenied?: PathDenyPredicate;
+    }
   | undefined;
 
 export function resolveWorkspace(arg: WorkspaceArg): string {
@@ -204,4 +226,43 @@ export function resolveWorkspace(arg: WorkspaceArg): string {
 /** True when the caller explicitly requested a read-only tool context. */
 export function isReadOnly(arg: WorkspaceArg): boolean {
   return typeof arg === "object" && arg !== null && arg.readOnly === true;
+}
+
+/**
+ * Extract the sandbox deny predicate from a tool context, if one was supplied.
+ * Tools without a predicate keep their previous behavior (core still validates
+ * the primary path, but recursive traversal cannot filter denies).
+ */
+export function getPathDenyPredicate(
+  arg: WorkspaceArg,
+): PathDenyPredicate | undefined {
+  if (typeof arg === "object" && arg !== null && typeof arg.isPathDenied === "function") {
+    return (absolutePath: string) => arg.isPathDenied!(absolutePath);
+  }
+  return undefined;
+}
+
+/** Throw a PathSafetyError when a resolved path is protected by the sandbox. */
+export function assertPathAllowed(
+  resolved: string,
+  isPathDenied?: PathDenyPredicate,
+): void {
+  if (isPathDenied?.(resolved)) {
+    throw new PathSafetyError(`Sandbox: access denied to protected path: ${resolved}`);
+  }
+}
+
+/**
+ * Resolve a tool path inside the workspace and reject sandbox-denied targets.
+ * This is the single enforcement point for tools that recurse or write to
+ * multiple paths (grep/glob/listFiles/applyPatch).
+ */
+export async function resolveAllowedToolPath(
+  workspace: string,
+  inputPath: string,
+  isPathDenied?: PathDenyPredicate,
+): Promise<string> {
+  const resolved = await resolveToolPath(workspace, inputPath);
+  assertPathAllowed(resolved, isPathDenied);
+  return resolved;
 }

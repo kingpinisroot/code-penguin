@@ -10,6 +10,12 @@ export interface ToolContext {
   workspace: string;
   readOnly?: boolean;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Sandbox deny predicate. Receives an absolute path and returns true when
+   * that path is protected (denyPaths/denyBasenames). Recursive tools use it
+   * to omit denied files and directories from their results.
+   */
+  isPathDenied?: (absolutePath: string) => boolean;
 }
 
 export const TOOL_REGISTRY: Map<string, ToolSpec> = new Map();

@@ -3,13 +3,30 @@ import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import {
-  resolveToolPath,
+  resolveAllowedToolPath,
+  getPathDenyPredicate,
+  readCapped,
   writeAtomic,
   ensureParentDir,
+  MAX_WRITE_BYTES,
   type WorkspaceArg,
   resolveWorkspace,
   isReadOnly,
 } from "./fsutil.js";
+
+async function readForPatch(target: string, label: string): Promise<string> {
+  const { content, truncated } = await readCapped(
+    target,
+    MAX_WRITE_BYTES,
+    MAX_WRITE_BYTES,
+  );
+  if (truncated) {
+    throw new Error(
+      `applyPatch: ${label} exceeds the ${MAX_WRITE_BYTES}-byte edit limit`,
+    );
+  }
+  return content;
+}
 
 export interface ApplyPatchArgs {
   patch: string;
@@ -24,7 +41,7 @@ export interface ApplyPatchResult {
 export const applyPatchSpec: ToolSpec = {
   name: "applyPatch",
   description:
-    "Apply a Codex-style patch (*** Begin Patch ... *** End Patch) to workspace files. Multi-file patches are applied atomically: on any mismatch all changes are rolled back.",
+    "Apply a Codex-style patch (*** Begin Patch ... *** End Patch) to workspace files. On a validation or write error, earlier changes are rolled back; this is not crash-atomic across multiple files.",
   inputSchema: {
     type: "object",
     properties: {
@@ -240,6 +257,10 @@ export async function applyPatch(
 ): Promise<ApplyPatchResult> {
   if (isReadOnly(ctx)) throw new Error("applyPatch: denied by read-only context");
   const ws = resolveWorkspace(ctx);
+  const isPathDenied = getPathDenyPredicate(ctx);
+  // Every source and destination (including '*** Move to:') is checked before
+  // any write happens, so a denied target refuses the whole patch.
+  const resolve = (input: string) => resolveAllowedToolPath(ws, input, isPathDenied);
   const patch = args.patch;
   if (typeof patch !== "string" || patch.trim().length === 0) {
     throw new Error("applyPatch: patch must be a non-empty string");
@@ -250,8 +271,8 @@ export async function applyPatch(
   const resolvedPaths = new Map<string, string>();
   for (const op of parsed.ops) {
     const target = op.kind === "update" && op.moveTo ? op.moveTo : op.path;
-    const abs = await resolveToolPath(ws, target);
-    const source = await resolveToolPath(ws, op.path);
+    const abs = await resolve(target);
+    const source = await resolve(op.path);
     if (resolvedPaths.has(abs) || resolvedPaths.has(source)) {
       throw new Error(`applyPatch: duplicate operation for path '${target}'`);
     }
@@ -266,7 +287,7 @@ export async function applyPatch(
     if (op.kind === "add") {
       let exists: boolean;
       try {
-        await fsp.access(await resolveToolPath(ws, op.path));
+        await fsp.access(await resolve(op.path));
         exists = true;
       } catch {
         exists = false;
@@ -274,7 +295,7 @@ export async function applyPatch(
       if (exists) {
         throw new Error(`applyPatch: Add File failed for ${op.path}: file already exists`);
       }
-      const target = await resolveToolPath(ws, op.path);
+      const target = await resolve(op.path);
       rawChanges.push({
         op,
         before: null,
@@ -282,25 +303,25 @@ export async function applyPatch(
         finalPath: target,
       });
     } else if (op.kind === "delete") {
-      const target = await resolveToolPath(ws, op.path);
+      const target = await resolve(op.path);
       let before: string;
       try {
-        before = await fsp.readFile(target, "utf8");
+        before = await readForPatch(target, op.path);
       } catch {
         throw new Error(`applyPatch: Delete File failed for ${op.path}: file not found`);
       }
       deletedTargets.add(target);
       rawChanges.push({ op, before, after: null, finalPath: target });
     } else {
-      const source = await resolveToolPath(ws, op.path);
+      const source = await resolve(op.path);
       let before: string;
       try {
-        before = await fsp.readFile(source, "utf8");
+        before = await readForPatch(source, op.path);
       } catch {
         throw new Error(`applyPatch: Update File failed for ${op.path}: file not found`);
       }
       const after = applyHunks(before, op.hunks, op.path);
-      const finalPath = op.moveTo ? await resolveToolPath(ws, op.moveTo) : source;
+      const finalPath = op.moveTo ? await resolve(op.moveTo) : source;
       rawChanges.push({ op, before, after, finalPath });
     }
   }
@@ -320,20 +341,34 @@ export async function applyPatch(
   const updated: string[] = [];
   const deleted: string[] = [];
 
-  const rollback = async (): Promise<void> => {
+  const rollback = async (): Promise<Error[]> => {
+    const failures: Error[] = [];
     for (const [absPath, snap] of touched.entries()) {
-      if (snap.before === null) {
-        await fsp.unlink(absPath).catch(() => {});
-      } else {
-        await ensureParentDir(absPath);
-        await fsp.writeFile(absPath, snap.before, "utf8").catch(() => {});
+      try {
+        if (snap.before === null) {
+          await fsp.unlink(absPath).catch((err) => {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          });
+        } else {
+          await ensureParentDir(absPath);
+          await writeAtomic(absPath, snap.before);
+        }
+      } catch (rollbackError) {
+        failures.push(
+          new Error(
+            `failed to restore ${absPath}: ${
+              rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+            }`,
+          ),
+        );
       }
     }
+    return failures;
   };
 
   try {
     for (const c of rawChanges) {
-      const source = await resolveToolPath(ws, c.op.path);
+      const source = await resolve(c.op.path);
 
       if (!touched.has(source)) {
         touched.set(source, { before: c.before });
@@ -341,7 +376,7 @@ export async function applyPatch(
       if (c.finalPath !== source && !touched.has(c.finalPath)) {
         let existed: string | null = null;
         try {
-          existed = await fsp.readFile(c.finalPath, "utf8");
+          existed = await readForPatch(c.finalPath, c.op.path);
         } catch {
           existed = null;
         }
@@ -363,7 +398,13 @@ export async function applyPatch(
       }
     }
   } catch (err) {
-    await rollback();
+    const rollbackErrors = await rollback();
+    if (rollbackErrors.length > 0) {
+      throw new AggregateError(
+        [err, ...rollbackErrors],
+        `applyPatch failed and ${rollbackErrors.length} file(s) could not be restored`,
+      );
+    }
     throw err;
   }
 

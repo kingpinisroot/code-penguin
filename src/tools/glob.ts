@@ -2,7 +2,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveToolPath, IGNORE_DIRS, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
+import { resolveAllowedToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
 export interface GlobArgs {
   pattern: string;
@@ -80,6 +80,7 @@ function fallbackGlob(
   rootAbs: string,
   pattern: string,
   cap: number,
+  isPathDenied?: PathDenyPredicate,
 ): Promise<string[]> {
   const matcher = globToRegExp(pattern);
   const out: string[] = [];
@@ -96,6 +97,8 @@ function fallbackGlob(
       const isDir = d.isDirectory();
       if (isDir && IGNORE_DIRS.has(d.name)) continue;
       const childAbs = path.join(abs, d.name);
+      // Omit denied files and do not descend into denied directories.
+      if (isPathDenied?.(childAbs)) continue;
       const rel = path.relative(rootAbs, childAbs).split(path.sep).join("/");
       if (!isDir && matcher.test(rel)) {
         out.push(rel);
@@ -111,12 +114,18 @@ async function nodeGlob(
   rootAbs: string,
   pattern: string,
   cap: number,
+  isPathDenied?: PathDenyPredicate,
 ): Promise<string[] | null> {
   const g = (fsp as unknown as { glob?: unknown }).glob;
   if (typeof g !== "function") return null;
   try {
     const out: string[] = [];
-    const excludeFn = (fileName: string): boolean => hasIgnoredSegment(fileName);
+    const excludeFn = (fileName: string): boolean => {
+      if (hasIgnoredSegment(fileName)) return true;
+      if (!isPathDenied) return false;
+      const abs = path.isAbsolute(fileName) ? fileName : path.resolve(rootAbs, fileName);
+      return isPathDenied(abs);
+    };
     const iter = (g as (p: string, o: object) => AsyncIterable<string>)(
       pattern,
       { cwd: rootAbs, exclude: excludeFn },
@@ -124,6 +133,7 @@ async function nodeGlob(
     for await (const match of iter) {
       const rel = match.split(path.sep).join("/");
       if (hasIgnoredSegment(rel)) continue;
+      if (isPathDenied?.(path.resolve(rootAbs, rel))) continue;
       out.push(rel);
       if (out.length >= cap) break;
     }
@@ -135,14 +145,15 @@ async function nodeGlob(
 
 export async function glob(args: GlobArgs, ctx?: WorkspaceArg): Promise<GlobResult> {
   const ws = resolveWorkspace(ctx);
+  const isPathDenied = getPathDenyPredicate(ctx);
   const cap = args.maxResults !== undefined ? Math.max(1, Math.floor(args.maxResults)) : 500;
-  const base = await resolveToolPath(ws, args.path ?? ".");
+  const base = await resolveAllowedToolPath(ws, args.path ?? ".", isPathDenied);
   const baseRel = path.relative(ws, base).split(path.sep).join("/");
 
   // Read one extra so we can report truncation accurately.
   const raw =
-    (await nodeGlob(base, args.pattern, cap + 1)) ??
-    (await fallbackGlob(base, args.pattern, cap + 1));
+    (await nodeGlob(base, args.pattern, cap + 1, isPathDenied)) ??
+    (await fallbackGlob(base, args.pattern, cap + 1, isPathDenied));
 
   const normalized = baseRel === ""
     ? raw

@@ -45,9 +45,33 @@ export class SandboxManager {
     }
   }
 
-  validatePath(targetPath: string): void {
-    const resolved = path.resolve(targetPath);
+  /**
+   * True when `absoluteOrWorkspaceRelativePath` is protected by the sandbox
+   * deny list. Relative inputs resolve against the workspace root. Used as a
+   * non-throwing predicate by recursive tools (grep/glob/listFiles) so they
+   * can skip denied files instead of failing the whole search.
+   */
+  isPathDenied(absoluteOrWorkspaceRelativePath: string): boolean {
+    const input = absoluteOrWorkspaceRelativePath;
+    if (typeof input !== "string" || input.length === 0) return false;
+    const resolved = input.startsWith("~")
+      ? path.resolve(homedir(), input.slice(1).replace(/^[/\\]+/, ""))
+      : path.resolve(this.workspaceRoot, input);
 
+    // A denied basename protects that file at any depth, and a directory whose
+    // name is denied protects everything below it as well.
+    for (const part of resolved.split(path.sep)) {
+      if (this.denyBasenames.has(part)) return true;
+    }
+    if (this.denyBasenames.has(path.basename(resolved))) return true;
+    for (const denied of this.denyPaths) {
+      if (resolved === denied || resolved.startsWith(denied + path.sep)) return true;
+    }
+    return false;
+  }
+
+  /** Throw when `resolved` matches denyPaths/denyBasenames. */
+  assertPathAllowed(resolved: string): void {
     if (this.denyBasenames.has(path.basename(resolved))) {
       throw new Error(`Sandbox: access denied to protected file: ${path.basename(resolved)}`);
     }
@@ -58,6 +82,11 @@ export class SandboxManager {
         throw new Error(`Sandbox: access denied to protected path: ${resolved}`);
       }
     }
+  }
+
+  validatePath(targetPath: string): void {
+    const resolved = path.resolve(targetPath);
+    this.assertPathAllowed(resolved);
 
     if (this.mode === "off") return;
 

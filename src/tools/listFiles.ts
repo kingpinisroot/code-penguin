@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveToolPath, isIgnoredDir, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
+import { resolveAllowedToolPath, getPathDenyPredicate, isIgnoredDir, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
 export interface ListFilesArgs {
   /** Directory to list, relative to the workspace. Defaults to "." */
@@ -36,6 +36,7 @@ async function walk(
   relDir: string,
   out: string[],
   cap: number,
+  isPathDenied?: PathDenyPredicate,
 ): Promise<boolean> {
   let dirents;
   try {
@@ -47,6 +48,9 @@ async function walk(
   const dirs: Dirent[] = [];
   const files: Dirent[] = [];
   for (const d of dirents) {
+    const childAbs = path.join(absDir, d.name);
+    // Denied entries are omitted entirely; denied directories are not walked.
+    if (isPathDenied?.(childAbs)) continue;
     if (d.isDirectory() && isIgnoredDir(d.name)) continue;
     if (d.isDirectory()) dirs.push(d);
     else if (d.isFile()) files.push(d);
@@ -63,7 +67,7 @@ async function walk(
     if (out.length >= cap) return true;
     const childAbs = path.join(absDir, d.name);
     const childRel = relDir === "" ? d.name : `${relDir}/${d.name}`;
-    const hitCap = await walk(childAbs, childRel, out, cap);
+    const hitCap = await walk(childAbs, childRel, out, cap, isPathDenied);
     if (hitCap) return true;
   }
   return false;
@@ -74,11 +78,12 @@ export async function listFiles(
   ctx?: WorkspaceArg,
 ): Promise<ListFilesResult> {
   const ws = resolveWorkspace(ctx);
+  const isPathDenied = getPathDenyPredicate(ctx);
   const cap = args.maxEntries !== undefined ? Math.max(1, Math.floor(args.maxEntries)) : 500;
-  const target = await resolveToolPath(ws, args.path ?? ".");
+  const target = await resolveAllowedToolPath(ws, args.path ?? ".", isPathDenied);
   const rel = path.relative(ws, target);
   const entries: string[] = [];
-  const truncated = await walk(target, rel === "" ? "" : rel, entries, cap);
+  const truncated = await walk(target, rel === "" ? "" : rel, entries, cap, isPathDenied);
   return { entries, truncated };
 }
 
