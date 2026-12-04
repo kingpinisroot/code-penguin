@@ -1,69 +1,160 @@
-import test from "node:test";
+// Integration tests for the production MemoryFileManager
+// (src/memory/filesystem.ts): project-vs-user precedence, missing files,
+// read failures, and save/load round-trips. User memory is resolved through
+// process.env.HOME at call time, so each test points HOME at a temp dir.
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
-test("MemoryFileManager loads project-level memory files", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-test-"));
-  try {
-    // Create test memory files
-    await fs.writeFile(path.join(tmpDir, "PENGUIN.md"), "# Project Rules\nUse TypeScript.", "utf8");
-    await fs.writeFile(path.join(tmpDir, "AGENTS.md"), "# Agent Instructions\nBe careful.", "utf8");
+import { MemoryFileManager } from "../../src/memory/filesystem.ts";
+import { MEMORY_FILES } from "../../src/memory/index.ts";
 
-    // Simulate loadMemoryFiles
-    const memoryFiles = ["PENGUIN.md", "AGENTS.md"];
-    const result = {};
-    for (const fileName of memoryFiles) {
-      try {
-        const content = await fs.readFile(path.join(tmpDir, fileName), "utf8");
-        result[fileName] = content;
-      } catch {
-        // skip missing
-      }
-    }
+async function tempDir(t, prefix = "penguin-memory-") {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
 
-    assert.equal(result["PENGUIN.md"], "# Project Rules\nUse TypeScript.");
-    assert.equal(result["AGENTS.md"], "# Agent Instructions\nBe careful.");
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
+/** Point HOME at a fresh temp dir for the duration of one test. */
+async function useTempHome(t) {
+  const home = await tempDir(t, "penguin-home-");
+  const savedHome = process.env.HOME;
+  const savedProfile = process.env.USERPROFILE;
+  process.env.HOME = home;
+  delete process.env.USERPROFILE;
+  t.after(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedProfile;
+  });
+  return home;
+}
+
+async function writeUserFile(home, name, content) {
+  await fs.mkdir(path.join(home, ".penguin"), { recursive: true });
+  await fs.writeFile(path.join(home, ".penguin", name), content, "utf8");
+}
+
+test("loadMemoryFiles reads both project files", async (t) => {
+  const project = await tempDir(t);
+  await useTempHome(t);
+  await fs.writeFile(path.join(project, "PENGUIN.md"), "# Project\nUse TypeScript.", "utf8");
+  await fs.writeFile(path.join(project, "AGENTS.md"), "# Agents\nBe careful.", "utf8");
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.deepEqual(files, {
+    "PENGUIN.md": "# Project\nUse TypeScript.",
+    "AGENTS.md": "# Agents\nBe careful.",
+  });
+  assert.deepEqual([...MEMORY_FILES], ["PENGUIN.md", "AGENTS.md"]);
 });
 
-test("MemoryFileManager returns empty for missing files", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-test-"));
-  try {
-    const memoryFiles = ["PENGUIN.md", "AGENTS.md"];
-    const result = {};
-    for (const fileName of memoryFiles) {
-      try {
-        const content = await fs.readFile(path.join(tmpDir, fileName), "utf8");
-        result[fileName] = content;
-      } catch {
-        // skip
-      }
-    }
-    assert.deepEqual(result, {});
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
+test("project memory wins over user memory per file, with user fallback for missing files", async (t) => {
+  const project = await tempDir(t);
+  const home = await useTempHome(t);
+  await fs.writeFile(path.join(project, "PENGUIN.md"), "project penguin", "utf8");
+  await writeUserFile(home, "PENGUIN.md", "user penguin");
+  await writeUserFile(home, "AGENTS.md", "user agents");
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.equal(files["PENGUIN.md"], "project penguin");
+  assert.equal(files["AGENTS.md"], "user agents");
 });
 
-test("MemoryFileManager saves memory files", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-test-"));
-  try {
-    const filePath = path.join(tmpDir, "PENGUIN.md");
-    await fs.writeFile(filePath, "New content", "utf8");
-    const read = await fs.readFile(filePath, "utf8");
-    assert.equal(read, "New content");
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
+test("loadMemoryFiles falls back to ~/.penguin when the project has no files", async (t) => {
+  const project = await tempDir(t);
+  const home = await useTempHome(t);
+  await writeUserFile(home, "PENGUIN.md", "home penguin");
+  await writeUserFile(home, "AGENTS.md", "home agents");
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.deepEqual(files, {
+    "PENGUIN.md": "home penguin",
+    "AGENTS.md": "home agents",
+  });
 });
 
-test("MemoryFileManager getMemoryPath resolves correctly", () => {
-  const projectPath = "/home/user/project";
-  const fileName = "PENGUIN.md";
-  const expected = path.join(projectPath, fileName);
-  assert.equal(path.join(projectPath, fileName), expected);
+test("loadMemoryFiles returns an empty object when nothing exists", async (t) => {
+  const project = await tempDir(t);
+  await useTempHome(t);
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.deepEqual(files, {});
+});
+
+test("a project memory path that cannot be read falls back to user memory", async (t) => {
+  const project = await tempDir(t);
+  const home = await useTempHome(t);
+  // A directory named PENGUIN.md: tryReadFile must swallow the read error.
+  await fs.mkdir(path.join(project, "PENGUIN.md"));
+  await writeUserFile(home, "PENGUIN.md", "user fallback");
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.equal(files["PENGUIN.md"], "user fallback");
+});
+
+test("loadMemoryFiles still loads project files when HOME is unavailable", async (t) => {
+  const project = await tempDir(t);
+  const savedHome = process.env.HOME;
+  const savedProfile = process.env.USERPROFILE;
+  delete process.env.HOME;
+  delete process.env.USERPROFILE;
+  t.after(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedProfile;
+  });
+  await fs.writeFile(path.join(project, "PENGUIN.md"), "project only", "utf8");
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.deepEqual(files, { "PENGUIN.md": "project only" });
+});
+
+test("saveMemoryFile writes and overwrites a project memory file", async (t) => {
+  const project = await tempDir(t);
+  await useTempHome(t);
+  const manager = new MemoryFileManager();
+
+  await manager.saveMemoryFile(project, "first version", "PENGUIN.md");
+  assert.equal(await fs.readFile(path.join(project, "PENGUIN.md"), "utf8"), "first version");
+
+  await manager.saveMemoryFile(project, "second version\nwith newline\n", "PENGUIN.md");
+  const onDisk = await fs.readFile(path.join(project, "PENGUIN.md"), "utf8");
+  assert.equal(onDisk, "second version\nwith newline\n");
+
+  const loaded = await manager.loadMemoryFiles(project);
+  assert.equal(loaded["PENGUIN.md"], onDisk);
+});
+
+test("getMemoryPath composes the project directory with the requested name", async (t) => {
+  const project = await tempDir(t);
+  const manager = new MemoryFileManager();
+
+  assert.equal(manager.getMemoryPath(project, "PENGUIN.md"), path.join(project, "PENGUIN.md"));
+  assert.equal(
+    manager.getMemoryPath(project, "AGENTS.md"),
+    path.join(project, "AGENTS.md"),
+  );
+});
+
+test("loadMemoryFiles preserves large content without truncation", async (t) => {
+  const project = await tempDir(t);
+  await useTempHome(t);
+  const content = "x".repeat(64 * 1024) + "\nend\n";
+  await fs.writeFile(path.join(project, "PENGUIN.md"), content, "utf8");
+
+  const files = await new MemoryFileManager().loadMemoryFiles(project);
+
+  assert.equal(files["PENGUIN.md"].length, content.length);
+  assert.equal(files["PENGUIN.md"], content);
 });
