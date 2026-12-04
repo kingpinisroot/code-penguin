@@ -49,6 +49,11 @@ const MOCK_PATTERNS: MockPattern[] = [
   { trigger: /\bglob\s+"(?<pattern>[^"]+)"/i, tool: "glob", args: { pattern: "$pattern" } },
   // grep: search for "TODO" in project / grep "TODO" in src
   {
+    trigger: /\b(?:search\s+for|grep\s+for)\s+"(?<query>[^"]+)"\s+in\s+project\b/i,
+    tool: "grep",
+    args: { pattern: "$query", path: "." },
+  },
+  {
     trigger: /\bsearch\s+for\s+"(?<query>[^"]+)"\s+in\s+(?<path>\S+)/i,
     tool: "grep",
     args: { pattern: "$query", path: "$path" },

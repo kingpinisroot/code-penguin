@@ -597,6 +597,7 @@ test("mock: deterministic final response and bash/read/write/glob/grep tool prom
     ],
     ['find files matching "**/*.ts"', "glob", { pattern: "**/*.ts" }],
     ['search for "TODO" in src', "grep", { pattern: "TODO", path: "src" }],
+    ['search for "TODO" in project', "grep", { pattern: "TODO", path: "." }],
   ];
   for (const [prompt, tool, args] of cases) {
     const response = await provider.chat({
