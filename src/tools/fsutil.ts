@@ -188,7 +188,10 @@ export function isIgnoredDir(name: string): boolean {
  * Tool entry points accept either an explicit `workspace` string or a
  * `ToolContext` (whose `workspace` defaults to `process.cwd()`).
  */
-export type WorkspaceArg = string | { workspace?: string } | undefined;
+export type WorkspaceArg =
+  | string
+  | { workspace?: string; readOnly?: boolean }
+  | undefined;
 
 export function resolveWorkspace(arg: WorkspaceArg): string {
   if (typeof arg === "string") return arg;
@@ -196,4 +199,9 @@ export function resolveWorkspace(arg: WorkspaceArg): string {
     return arg.workspace;
   }
   return process.cwd();
+}
+
+/** True when the caller explicitly requested a read-only tool context. */
+export function isReadOnly(arg: WorkspaceArg): boolean {
+  return typeof arg === "object" && arg !== null && arg.readOnly === true;
 }

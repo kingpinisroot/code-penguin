@@ -1,29 +1,95 @@
-# Penguin Architecture
+# Code Penguin architecture
 
-Penguin is a single-process CLI agent harness. The TypeScript sources are
-bundled by esbuild into one dependency-free ESM file (`dist/penguin.mjs`)
-that `bin/penguin.js` loads at runtime.
+Code Penguin is a single-process, terminal-first agent harness. TypeScript is
+bundled by esbuild into one dependency-free ESM file (`dist/penguin.mjs`);
+`bin/penguin.js` is the installed launcher. Runtime dependencies are zero.
 
-| Module | Responsibility | Status |
-| --- | --- | --- |
-| `src/cli.ts` | Argument parsing and command dispatch | implemented (stubs) |
-| `src/version.ts` | Version constant | implemented |
-| `src/constants.ts` | Shared filesystem paths and file names | implemented |
-| `src/util/log.ts` | Timestamped, leveled logging | implemented |
-| `src/util/fsx.ts` | Async filesystem helpers | implemented |
-| `src/core/loop.ts` | Agent loop orchestration | placeholder |
-| `src/llm/provider.ts` | LLM provider abstraction and registry | placeholder |
-| `src/tools/index.ts` | Tool registry and specifications | placeholder |
-| `src/permissions/index.ts` | Permission decisions and rules | placeholder |
-| `src/sandbox/index.ts` | Sandbox modes and configuration | placeholder |
-| `src/sessions/index.ts` | Session metadata | placeholder |
-| `src/config/index.ts` | Config schema and defaults | placeholder |
-| `src/memory/index.ts` | Memory file conventions | placeholder |
-| `src/hooks/index.ts` | Session/tool lifecycle hooks | placeholder |
-| `src/mcp/index.ts` | MCP server definitions | placeholder |
-| `src/subagents/index.ts` | Subagent definitions | placeholder |
-| `src/ui/index.ts` | UI event stream abstraction | placeholder |
+## Request flow
 
-Every placeholder module exports a typed stub or interface only; no logic is
-implemented yet. Add real implementations module by module, keeping the
-public interfaces stable where possible.
+```text
+argv / REPL
+   │
+   ├─ parseArgs ── cli command ── loadConfig (defaults → user → project → profile → env → flags)
+   │                              ├─ PermissionEngine
+   │                              ├─ SandboxManager
+   │                              ├─ HookManager
+   │                              ├─ Session / Checkpoint store
+   │                              └─ createConfiguredProvider
+   │
+   └─ runAgentLoop
+        provider.chat(messages, tool schemas)
+          │
+          ├─ no tool calls → final answer
+          └─ tool calls → pre_tool hook
+                          → permission decision / approval callback
+                          → path + sandbox validation
+                          → executeTool or MCP call
+                          → post_tool hook
+                          → tool result message → next provider turn
+```
+
+The loop owns turn limiting, abort handling, message compaction, usage totals,
+session persistence (`onMessage`), UI events, and the final result. It is
+provider-agnostic: tests inject a deterministic provider, production resolves one
+from configuration.
+
+## Modules
+
+| Module | Responsibility |
+| --- | --- |
+| `src/cli.ts` | Commands, argument parsing, layered config, approvals, REPL, JSON mode |
+| `src/core/loop.ts` | Agent loop, history validation, compaction, permission/sandbox integration |
+| `src/llm/provider.ts` | Normalized messages/tool calls/responses and provider contract |
+| `src/llm/openaiCompatible.ts` | OpenAI-compatible HTTP provider, retries, redacted errors |
+| `src/llm/anthropic.ts` | Anthropic Messages provider |
+| `src/llm/localMock.ts` | Deterministic offline provider used by tests |
+| `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
+| `src/permissions/` | Rule matching and dangerous bash classification |
+| `src/sandbox/` | Workspace path confinement, modes, environment scrubbing |
+| `src/config/` | Schema, deep merge, layering, validation, durable settings |
+| `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
+| `src/checkpoints/` | Bounded workspace snapshots and exact-id rewind |
+| `src/memory/` | Project/user `PENGUIN.md` and `AGENTS.md` loading |
+| `src/hooks/` | Lifecycle shell hooks with fail-closed timeout handling |
+| `src/mcp/` | JSON-RPC MCP clients (stdio and HTTP) and namespaced tools |
+| `src/subagents/` | Isolated helper loops with bounded parallel execution |
+| `src/plan/` | Read-only planning-mode tool policy |
+| `src/ui/` | Null/terminal event rendering; status stays on stderr |
+
+## Security invariants
+
+1. **One tool execution path.** Built-in and MCP tools pass hooks, permissions,
+   and sandbox validation before execution. Plan mode removes mutating tools from
+   the advertised set and rejects them again at execution time.
+2. **Path confinement.** File paths resolve against the workspace; `..`,
+   absolute paths outside it, and symlink escapes are rejected. Writes are
+   atomic and patches roll back on a mismatch.
+3. **Approval is not bypass.** `--yes` skips the ask prompt but not the fixed
+   dangerous-command denylist. Read-only mode rejects mutating tools and bash.
+4. **Secrets are environment-only.** Config accepts the env var name, not its
+   value. Bash and MCP child environments are scrubbed of credential-shaped
+   variables unless explicitly allowlisted.
+5. **Fail closed.** Hook timeouts, hook failures, malformed guard responses,
+   invalid matchers, permission errors, and malformed tool arguments deny the
+   action instead of silently allowing it.
+6. **Bounded resources.** Tool output, command runtime, memory files, session
+   records, checkpoints, and model turns have hard limits.
+7. **No network during install.** `install.sh` packs the local checkout and uses
+   a temporary npm cache; the release tarball is installable without npm access.
+
+Path confinement is enforced by the harness, not an OS container. `bwrap` is
+reported by `doctor` when present but is not enabled automatically.
+
+## Testing
+
+Tests import TypeScript sources directly through `tsx` and exercise real child
+processes for bash, hooks, and MCP. Important suites include:
+
+- CLI end-to-end with the mock provider, sessions, approvals, checkpoints, and
+  JSON output (`test/cli/`)
+- agent loop permissions, plan mode, abort, compaction, and history validation
+- provider wire format against a local HTTP server, including error redaction
+- tool traversal/symlink rejection, atomic patch rollback, and command timeout
+- JSONL session and checkpoint lifecycle
+- installer/release through an isolated prefix and real npm pack/install
+- subagent isolation/concurrency and hook fail-closed behavior

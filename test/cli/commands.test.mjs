@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { test } from "node:test";
+
+import { main, parseArgs } from "../../src/cli.ts";
+
+async function invoke(argv, { input = "" } = {}) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  stdin.end(input);
+  const code = await main({ argv, stdin, stdout, stderr });
+  return {
+    code,
+    stdout: stdout.read()?.toString() ?? "",
+    stderr: stderr.read()?.toString() ?? "",
+  };
+}
+
+async function workspace(t) {
+  const root = await mkdtemp(join(tmpdir(), "penguin-cli-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(root, "home");
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+  });
+  return root;
+}
+
+test("parseArgs does not let boolean flags consume prompts and honors --", () => {
+  assert.deepEqual(parseArgs(["run", "--yes", "fix the bug"]), {
+    command: "run",
+    args: ["fix the bug"],
+    flags: { yes: true },
+  });
+  assert.deepEqual(parseArgs(["-C", "/tmp", "run", "-m", "hello", "--", "--literal"]), {
+    command: "run",
+    args: ["--literal"],
+    flags: { cwd: "/tmp", message: "hello" },
+  });
+  assert.deepEqual(parseArgs(["run", "--yolo", "go"]).flags, { yes: true });
+});
+
+test("help and version are successful and identify Code Penguin", async () => {
+  const help = await invoke(["help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /Code Penguin/);
+  assert.match(help.stdout, /Commands:/);
+  const version = await invoke(["--version"]);
+  assert.equal(version.code, 0);
+  assert.match(version.stdout, /penguin version 0\.1\.0/);
+});
+
+test("mock run emits one JSON result and persists a resumable session", async (t) => {
+  const root = await workspace(t);
+  const first = await invoke([
+    "run",
+    "--cwd",
+    root,
+    "--provider",
+    "mock",
+    "--json",
+    "Say hello",
+  ]);
+  assert.equal(first.code, 0, first.stderr);
+  const result = JSON.parse(first.stdout);
+  assert.equal(result.type, "result");
+  assert.equal(result.success, true);
+  assert.equal(result.model, "mock");
+  assert.equal(result.content, "Done (mock response).");
+  assert.ok(result.sessionId);
+  assert.ok(existsSync(join(root, "home", "sessions", `${result.sessionId}.jsonl`)));
+
+  const resumed = await invoke([
+    "resume",
+    result.sessionId,
+    "--cwd",
+    root,
+    "--provider",
+    "mock",
+    "--json",
+    "Again",
+  ]);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(JSON.parse(resumed.stdout).sessionId, result.sessionId);
+
+  const shown = await invoke([
+    "session",
+    "show",
+    result.sessionId,
+    "--cwd",
+    root,
+    "--json",
+  ]);
+  assert.equal(shown.code, 0, shown.stderr);
+  const session = JSON.parse(shown.stdout);
+  assert.deepEqual(
+    session.messages.map((message) => message.role),
+    ["user", "assistant", "user", "assistant"],
+  );
+});
+
+test("mock agent can create a workspace file through approved writeFile", async (t) => {
+  const root = await workspace(t);
+  const result = await invoke([
+    "run",
+    "--cwd",
+    root,
+    "--provider",
+    "mock",
+    "--yes",
+    "--no-session",
+    "--json",
+    'write to "hello.txt" with hello penguin',
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(await readFile(join(root, "hello.txt"), "utf8"), "hello penguin");
+});
+
+test("plan mode refuses writes even when the model requests one", async (t) => {
+  const root = await workspace(t);
+  const result = await invoke([
+    "plan",
+    "--cwd",
+    root,
+    "--provider",
+    "mock",
+    "--yes",
+    "--no-session",
+    "--json",
+    'write to "forbidden.txt" with nope',
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(existsSync(join(root, "forbidden.txt")), false);
+});
+
+test("run reads a piped prompt and rejects a missing prompt in JSON mode", async (t) => {
+  const root = await workspace(t);
+  const piped = await invoke(
+    ["run", "--cwd", root, "--provider", "mock", "--no-session", "--json"],
+    { input: "piped prompt" },
+  );
+  assert.equal(piped.code, 0, piped.stderr);
+  assert.equal(JSON.parse(piped.stdout).content, "Done (mock response).");
+
+  const missing = await invoke([
+    "run",
+    "--cwd",
+    root,
+    "--provider",
+    "mock",
+    "--json",
+  ]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /--json requires a prompt/);
+});
+
+test("init is idempotent-safe and config set/get writes project settings", async (t) => {
+  const root = await workspace(t);
+  const init = await invoke(["init", "--cwd", root, "--json"]);
+  assert.equal(init.code, 0, init.stderr);
+  assert.ok(existsSync(join(root, ".penguin", "settings.json")));
+  assert.ok(existsSync(join(root, "PENGUIN.md")));
+
+  const second = await invoke(["init", "--cwd", root]);
+  assert.equal(second.code, 1);
+  assert.match(second.stderr, /already exists/);
+
+  const set = await invoke(["config", "set", "permissions.mode", "plan", "--cwd", root]);
+  assert.equal(set.code, 0, set.stderr);
+  const get = await invoke(["config", "get", "permissions.mode", "--cwd", root]);
+  assert.equal(get.stdout.trim(), "plan");
+
+  const secret = await invoke(["config", "set", "apiKey", "sk-not-allowed", "--cwd", root]);
+  assert.equal(secret.code, 1);
+  assert.match(secret.stderr, /refusing to persist secret-like key/);
+});
+
+test("doctor reports a usable environment and hides credential values", async (t) => {
+  const root = await workspace(t);
+  const previous = process.env.PENGUIN_API_KEY;
+  process.env.PENGUIN_API_KEY = "sk-super-secret-test-value";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_API_KEY;
+    else process.env.PENGUIN_API_KEY = previous;
+  });
+  const doctor = await invoke(["doctor", "--cwd", root, "--json"]);
+  assert.equal(doctor.code, 0, doctor.stderr);
+  const report = JSON.parse(doctor.stdout);
+  assert.equal(report.ok, true);
+  assert.doesNotMatch(doctor.stdout, /sk-super-secret-test-value/);
+  assert.ok(report.checks.some((check) => check.name === "api-key" && check.status === "ok"));
+});
+
+test("checkpoint create and rewind restore a workspace file", async (t) => {
+  const root = await workspace(t);
+  await writeFile(join(root, "data.txt"), "version-one\n");
+  const created = await invoke(["checkpoint", "create", "--cwd", root, "--json", "--label", "before edit"]);
+  assert.equal(created.code, 0, created.stderr);
+  const checkpoint = JSON.parse(created.stdout);
+
+  await writeFile(join(root, "data.txt"), "version-two\n");
+  const rewound = await invoke([
+    "checkpoint",
+    "rewind",
+    checkpoint.id,
+    "--cwd",
+    root,
+    "--yes",
+  ]);
+  assert.equal(rewound.code, 0, rewound.stderr);
+  assert.equal(await readFile(join(root, "data.txt"), "utf8"), "version-one\n");
+});
+
+test("mcp list is readable with no configured servers", async (t) => {
+  const root = await workspace(t);
+  const listed = await invoke(["mcp", "list", "--cwd", root, "--json"]);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout), []);
+});

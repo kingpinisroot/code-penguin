@@ -42,7 +42,7 @@ test("deepMerge merges objects and replaces arrays/scalars", () => {
 
 test("DEFAULT_CONFIG has required defaults", () => {
   assert.equal(DEFAULT_CONFIG.version, 1);
-  assert.equal(DEFAULT_CONFIG.model.provider, "openai-compatible");
+  assert.equal(DEFAULT_CONFIG.model.provider, "deepseek");
   assert.equal(DEFAULT_CONFIG.model.baseUrl, "https://api.deepseek.com/v1");
   assert.equal(DEFAULT_CONFIG.model.name, "deepseek-chat");
   assert.equal(DEFAULT_CONFIG.model.apiKeyEnv, "PENGUIN_API_KEY");
@@ -54,7 +54,7 @@ test("DEFAULT_CONFIG has required defaults", () => {
 test("loadConfig returns defaults when no files exist", async () => {
   const home = tmpDir();
   const config = await loadConfig({ penguinHome: home });
-  assert.equal(config.model.provider, "openai-compatible");
+  assert.equal(config.model.provider, "deepseek");
   assert.equal(config.permissions.default, "ask");
 });
 
@@ -88,12 +88,12 @@ test("loadConfig CLI overrides win over files", async () => {
     overrides: { model: { name: "cli-model" } },
   });
   assert.equal(config.model.name, "cli-model");
-  assert.equal(config.model.provider, "openai-compatible");
+  assert.equal(config.model.provider, "deepseek");
 });
 
 test("getConfigValue / setConfigValue dotted paths", () => {
   const config = { ...DEFAULT_CONFIG };
-  assert.equal(getConfigValue(config, "model.provider"), "openai-compatible");
+  assert.equal(getConfigValue(config, "model.provider"), "deepseek");
   assert.equal(getConfigValue(config, "model.missing"), undefined);
   assert.equal(getConfigValue(config, "nope.deep"), undefined);
 
@@ -101,7 +101,7 @@ test("getConfigValue / setConfigValue dotted paths", () => {
   assert.notEqual(updated, config); // immutable
   assert.equal(updated.model.name, "renamed");
   assert.equal(config.model.name, "deepseek-chat"); // original untouched
-  assert.equal(updated.model.provider, "openai-compatible"); // nested preserved
+  assert.equal(updated.model.provider, "deepseek"); // nested preserved
 });
 
 test("saveProjectConfig writes .penguin/settings.json atomically", async () => {
@@ -111,7 +111,7 @@ test("saveProjectConfig writes .penguin/settings.json atomically", async () => {
   const file = path.join(workspace, ".penguin", "settings.json");
   const content = await fs.readFile(file, "utf8");
   const parsed = JSON.parse(content);
-  assert.equal(parsed.model.provider, "openai-compatible");
+  assert.equal(parsed.model.provider, "deepseek");
   assert.equal(await fs.access(file + ".tmp").then(() => true, () => false), false);
 });
 
@@ -179,4 +179,16 @@ test("loadConfig applies PENGUIN_ env overrides", async () => {
     if (prev === undefined) delete process.env.PENGUIN_MODEL__NAME;
     else process.env.PENGUIN_MODEL__NAME = prev;
   }
+});
+
+test("config paths reject prototype-pollution keys", () => {
+  const malicious = JSON.parse('{"__proto__":{"polluted":true}}');
+  assert.throws(() => deepMerge({}, malicious), /Unsafe configuration key/);
+  assert.equal({}.polluted, undefined);
+  assert.equal(getConfigValue(DEFAULT_CONFIG, "__proto__.polluted"), undefined);
+  assert.throws(
+    () => setConfigValue(DEFAULT_CONFIG, "constructor.prototype.polluted", true),
+    /Unsafe configuration key/,
+  );
+  assert.equal({}.polluted, undefined);
 });

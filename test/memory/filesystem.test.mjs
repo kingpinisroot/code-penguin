@@ -158,3 +158,28 @@ test("loadMemoryFiles preserves large content without truncation", async (t) => 
   assert.equal(files["PENGUIN.md"].length, content.length);
   assert.equal(files["PENGUIN.md"], content);
 });
+
+test("saveMemoryFile rejects traversal names, oversized content, and symlinks", async (t) => {
+  const project = await tempDir(t);
+  await useTempHome(t);
+  const manager = new MemoryFileManager();
+
+  await assert.rejects(
+    manager.saveMemoryFile(project, "owned", "../outside.txt"),
+    /Unsupported memory file/,
+  );
+  await assert.rejects(
+    manager.saveMemoryFile(project, "x".repeat(128 * 1024 + 1), "PENGUIN.md"),
+    /exceeds 131072 bytes/,
+  );
+
+  const outside = path.join(await tempDir(t), "outside.txt");
+  await fs.writeFile(outside, "do not overwrite", "utf8");
+  await fs.symlink(outside, path.join(project, "PENGUIN.md"));
+  await assert.rejects(
+    manager.saveMemoryFile(project, "new", "PENGUIN.md"),
+    /symlinked memory file/,
+  );
+  assert.equal(await fs.readFile(outside, "utf8"), "do not overwrite");
+  assert.deepEqual(await manager.loadMemoryFiles(project), {});
+});

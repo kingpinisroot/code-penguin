@@ -1,6 +1,13 @@
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveToolPath, readCapped, writeAtomic, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
+import {
+  resolveToolPath,
+  readCapped,
+  writeAtomic,
+  type WorkspaceArg,
+  resolveWorkspace,
+  isReadOnly,
+} from "./fsutil.js";
 
 export interface EditFileArgs {
   path: string;
@@ -35,6 +42,7 @@ export async function editFile(
   args: EditFileArgs,
   ctx?: WorkspaceArg,
 ): Promise<EditFileResult> {
+  if (isReadOnly(ctx)) throw new Error("editFile: denied by read-only context");
   const ws = resolveWorkspace(ctx);
   const target = await resolveToolPath(ws, args.path);
 

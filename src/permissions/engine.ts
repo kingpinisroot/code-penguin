@@ -1,73 +1,102 @@
-// PENGUIN: Permission engine - evaluates tool calls against rules (M3).
+// PENGUIN: permission engine - evaluates tool calls against ordered rules.
 import type { PermissionDecision, PermissionRule } from "./index.js";
 
-export class PermissionEngine {
-  private rules: PermissionRule[];
+const DENY_BASH_PATTERNS: RegExp[] = [
+  /\bsudo\b/,
+  /\b(?:su|doas)\s+(?:-\s*)?(?:root\b)?/,
+  /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)*(?:\/|~\/?|\$HOME\/?)(?:\s|$)/,
+  /\brm\s+[^;&|]*\s\/(?:\s|$|\*)/,
+  /\bdd\b[^;&|]*\bof=\/dev\//,
+  /\bmkfs(?:\.[a-z0-9]+)?\b/,
+  /\b(?:shutdown|reboot|halt|poweroff)\b/,
+  /\bchmod\s+(?:-R\s+)?777\s+\//,
+  /\bchown\s+(?:-R\s+)?[^ ]+\s+\//,
+  />\s*\/dev\/(?:sd|nvme|vd)/,
+  /:\(\)\s*\{\s*:\|:&\s*\};:/,
+];
 
-  constructor(rules: PermissionRule[] = []) {
+const SAFE_BASH_PATTERNS: RegExp[] = [
+  /^(?:ls|head|tail|wc|echo|pwd|date|whoami|id|uname|which|type|file|stat|du|df)\b/,
+  /^git\s+(?:status|log|diff|show|branch|rev-parse|ls-files)\b/,
+  /^(?:node|npm|pnpm|npx|tsc|eslint|prettier)\s+--?version\b/,
+  /^rg\b/,
+  /^grep\b/,
+];
+
+export class PermissionEngine {
+  private readonly rules: PermissionRule[];
+  private readonly fallback: PermissionDecision;
+
+  constructor(rules: PermissionRule[] = [], fallback: PermissionDecision = "ask") {
     this.rules = rules;
+    this.fallback = fallback;
   }
 
-  evaluate(rule: PermissionRule, tool: string, _context: unknown): PermissionDecision {
-    if (rule.tool === "*" || rule.tool === tool) {
-      if (rule.pattern && typeof _context === "string") {
-        try {
-          const re = new RegExp(rule.pattern);
-          if (!re.test(_context)) return "ask";
-        } catch {
-          // invalid regex → fall through to ask
-        }
-      }
-      return rule.decision;
+  evaluate(
+    rule: PermissionRule,
+    tool: string,
+    context: unknown,
+  ): PermissionDecision {
+    if (rule.tool !== "*" && rule.tool !== tool) return "ask";
+    if (!rule.pattern) return rule.decision;
+    const subject = permissionSubject(context);
+    if (subject === undefined) return "ask";
+    try {
+      return new RegExp(rule.pattern).test(subject) ? rule.decision : "ask";
+    } catch {
+      // An invalid security rule must never silently become an allow.
+      return "ask";
     }
-    return "ask";
   }
 
   classifyBashCommand(command: string): "safe" | "ask" | "deny" {
-    const denyPatterns = [
-      /\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?\//,
-      /\brm\s+-rf\s+\//,
-      /\bdd\s+.*of=\/dev\//,
-      /\bmkfs\b/,
-      /\bsudo\b/,
-      /\bchmod\s+777\s+\//,
-      /\bchown\b.*\//,
-      /\bshutdown\b/,
-      /\breboot\b/,
-      /\bhalt\b/,
-      /\bpoweroff\b/,
-      />\s*\/dev\/sd[a-z]/,
-    ];
-    for (const p of denyPatterns) {
-      if (p.test(command)) return "deny";
+    for (const pattern of DENY_BASH_PATTERNS) {
+      if (pattern.test(command)) return "deny";
     }
-    const safePatterns = [
-      /^(ls|cat|head|tail|wc|echo|pwd|date|whoami|id|uname)\b/,
-      /^(git status|git log|git diff|git branch)\b/,
-      /^(node --version|npm --version|pnpm --version)\b/,
-    ];
-    for (const p of safePatterns) {
-      if (p.test(command.trim())) return "safe";
+    const trimmed = command.trim();
+    for (const pattern of SAFE_BASH_PATTERNS) {
+      if (pattern.test(trimmed)) return "safe";
     }
     return "ask";
   }
 
   defaultDecision(rules: PermissionRule[], tool: string): PermissionDecision {
-    for (const r of rules) {
-      if (r.tool === tool || r.tool === "*") {
-        return r.decision;
-      }
+    for (const rule of rules) {
+      if (rule.tool === tool || rule.tool === "*") return rule.decision;
     }
-    return "ask";
+    return this.fallback;
   }
 
   checkTool(tool: string, context?: unknown): PermissionDecision {
-    for (const rule of this.rules) {
-      const decision = this.evaluate(rule, tool, context);
-      if (decision !== "ask" || rule.tool === tool) {
-        return decision;
-      }
+    if (tool === "bash") {
+      const command =
+        typeof context === "string"
+          ? context
+          : typeof context === "object" && context !== null
+            ? String((context as Record<string, unknown>).command ?? "")
+            : "";
+      if (command && this.classifyBashCommand(command) === "deny") return "deny";
     }
-    return this.defaultDecision(this.rules, tool);
+
+    for (const rule of this.rules) {
+      if (rule.tool !== "*" && rule.tool !== tool) continue;
+      const decision = this.evaluate(rule, tool, context);
+      if (!rule.pattern) return decision;
+      if (decision !== "ask") return decision;
+    }
+    return this.fallback;
+  }
+}
+
+function permissionSubject(context: unknown): string | undefined {
+  if (typeof context === "string") return context;
+  if (context === null || typeof context !== "object") return undefined;
+  const record = context as Record<string, unknown>;
+  if (typeof record.command === "string") return record.command;
+  if (typeof record.path === "string") return record.path;
+  try {
+    return JSON.stringify(context);
+  } catch {
+    return undefined;
   }
 }

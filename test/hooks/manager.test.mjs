@@ -94,13 +94,12 @@ test("matcher filters hooks by the JSON form of the event data", async () => {
   assert.equal(bashResult.error, "blocked by fixture");
 });
 
-test("an invalid matcher regex skips that hook instead of crashing", async () => {
+test("an invalid matcher regex is rejected when hooks are loaded", async () => {
   const manager = new HookManager();
-  await manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "[" })]);
-
-  const result = await manager.run("pre_tool", { toolName: "bash", args: {} });
-
-  assert.equal(result.allowed, true);
+  await assert.rejects(
+    manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "[" })]),
+    /Invalid hook matcher/,
+  );
 });
 
 test("pre_tool denial fails closed with the hook error", async () => {
@@ -127,10 +126,7 @@ test("a nonzero hook exit fails closed and reports stderr", async () => {
   assert.match(result.error, /Hook failed \(exit 3\): fixture exploded/);
 });
 
-test("a hook timeout kills the shell and fails closed when the hook stops", async () => {
-  // Actual behavior: spawn({timeout}) signals only the direct `sh` child. The
-  // hook process keeps running and the promise settles when its stdio closes,
-  // so a hook that never exits would leave run() pending indefinitely.
+test("a hook timeout kills the process group and fails closed promptly", async () => {
   const manager = new HookManager();
   await manager.loadHooks([hook("pre_tool", "slow", [], { timeoutMs: 100 })]);
   const started = Date.now();
@@ -139,9 +135,9 @@ test("a hook timeout kills the shell and fails closed when the hook stops", asyn
   const elapsed = Date.now() - started;
 
   assert.equal(result.allowed, false);
-  assert.match(result.error, /Hook failed \(exit null\)/);
-  assert.ok(elapsed >= 100, `hook returned before the timeout window: ${elapsed}ms`);
-  assert.ok(elapsed < 5_000, `hook timeout took ${elapsed}ms`);
+  assert.match(result.error, /Hook timed out after 100ms/);
+  assert.ok(elapsed >= 90, `hook returned before the timeout window: ${elapsed}ms`);
+  assert.ok(elapsed < 1_000, `hook timeout took ${elapsed}ms`);
 });
 
 test("malformed hook stdout is ignored and the original data is preserved", async () => {

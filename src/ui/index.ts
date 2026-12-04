@@ -1,9 +1,61 @@
-// PENGUIN: UI event stream abstraction placeholder.
+// PENGUIN: typed UI event stream shared by TTY, JSON and headless UIs.
+export type UiEventType =
+  | "log"
+  | "tool_start"
+  | "tool_end"
+  | "tool_error"
+  | "agent_thought"
+  | "diff"
+  | "spin"
+  | "stop";
+
+export interface ToolStartData {
+  name: string;
+  args?: Record<string, unknown>;
+}
+
+export interface ToolEndData {
+  tool: string;
+  result?: unknown;
+  durationMs?: number;
+}
+
+export interface ToolErrorData {
+  tool: string;
+  error: unknown;
+}
+
+export interface DiffData {
+  path?: string;
+  before?: string;
+  after?: string;
+}
+
+export interface StopData {
+  reason: string;
+}
+
+export type UiEventData =
+  | string
+  | ToolStartData
+  | ToolEndData
+  | ToolErrorData
+  | DiffData
+  | StopData
+  | Record<string, unknown>;
+
 export interface UiEvent {
-  type: string;
-  data?: unknown;
+  type: UiEventType;
+  data?: UiEventData;
+  ts?: number;
 }
 
 export interface Ui {
   onEvent(ev: UiEvent): Promise<void>;
+}
+
+export class NullUI implements Ui {
+  async onEvent(_ev: UiEvent): Promise<void> {
+    // Intentionally silent; used by --json/headless modes and tests.
+  }
 }

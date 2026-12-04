@@ -94,6 +94,11 @@ export interface ListSessionsOptions {
   workspace?: string;
 }
 
+export interface DeleteSessionOptions {
+  id: string;
+  penguinHome?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Bounds (kept small so JSONL stays practical)
 // ---------------------------------------------------------------------------
@@ -489,4 +494,31 @@ export function exportSessionMarkdown(session: Session): string {
 
 export function sessionToMessages(session: Session): SessionMessage[] {
   return [...session.messages];
+}
+
+/**
+ * Delete one session transcript. Session deletion is deliberately explicit:
+ * the caller must supply the exact ID, and IDs are restricted to a safe slug so
+ * a malformed argument can never address a path outside the sessions folder.
+ */
+export async function deleteSession(options: DeleteSessionOptions): Promise<void> {
+  const id = options.id;
+  if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(id)) {
+    throw new Error(`Invalid session id: ${JSON.stringify(id)}`);
+  }
+  const home = options.penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
+  const file = sessionFilePath(home, id);
+  const root = path.resolve(sessionsDir(home));
+  const resolved = path.resolve(file);
+  if (path.dirname(resolved) !== root || path.extname(resolved) !== ".jsonl") {
+    throw new Error(`Refusing to delete session path outside ${root}`);
+  }
+  try {
+    await fsPromises.unlink(resolved);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`Session not found: ${id}`);
+    }
+    throw err;
+  }
 }

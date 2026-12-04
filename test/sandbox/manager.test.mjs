@@ -1,70 +1,69 @@
-import test from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import path from "path";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
-test("SandboxManager validates paths within workspace", () => {
-  const workspace = "/home/user/project";
-  const denyPaths = ["/home/user/project/.env", "/home/user/project/.git"];
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 
-  function validatePath(targetPath, mode, ws, denied) {
-    const resolved = path.resolve(targetPath);
-    for (const d of denied) {
-      const dr = path.resolve(d);
-      if (resolved === dr || resolved.startsWith(dr + path.sep)) {
-        throw new Error(`denied: ${resolved}`);
-      }
-    }
-    if (mode === "off") return;
-    if (!resolved.startsWith(ws + path.sep) && resolved !== ws) {
-      throw new Error(`outside workspace: ${resolved}`);
-    }
-  }
+const workspace = "/home/leon211/project";
 
-  // Should pass: within workspace
-  assert.doesNotThrow(() => validatePath("/home/user/project/src/index.ts", "workspace-write", workspace, denyPaths));
-
-  // Should fail: outside workspace
-  assert.throws(() => validatePath("/etc/passwd", "workspace-write", workspace, denyPaths), /outside workspace/);
-
-  // Should fail: denied path
-  assert.throws(() => validatePath("/home/user/project/.env", "workspace-write", workspace, denyPaths), /denied/);
-  assert.throws(() => validatePath("/home/user/project/.git/config", "workspace-write", workspace, denyPaths), /denied/);
-
-  // Mode off allows everything
-  assert.doesNotThrow(() => validatePath("/etc/passwd", "off", workspace, denyPaths));
+test("workspace modes constrain file paths to the workspace", () => {
+  const sandbox = new SandboxManager("workspace-write", [], workspace);
+  assert.doesNotThrow(() => sandbox.validatePath(join(workspace, "src/index.ts")));
+  assert.throws(() => sandbox.validatePath("/etc/passwd"), /outside workspace/);
+  assert.doesNotThrow(() => sandbox.validatePath(join(workspace, "anything")));
+  const off = new SandboxManager("off", [], workspace);
+  assert.doesNotThrow(() => off.validatePath("/etc/passwd"));
 });
 
-test("SandboxManager sanitizes environment variables", () => {
-  const sensitiveKeys = ["PENGUIN_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY"];
+test("deny paths expand home and basename patterns at any depth", () => {
+  const sandbox = new SandboxManager("workspace-write", ["~/.ssh", ".env"], workspace);
+  const ssh = join(homedir(), ".ssh/id_rsa");
+  assert.throws(() => sandbox.validatePath(ssh), /protected path/);
+  assert.throws(() => sandbox.validatePath(join(workspace, "nested/.env")), /protected file/);
+  assert.doesNotThrow(() => sandbox.validatePath(join(workspace, "nested/.env.example")));
+});
 
-  function sanitizeEnv(env) {
-    const cleaned = {};
-    for (const [key, value] of Object.entries(env)) {
-      if (!sensitiveKeys.includes(key)) cleaned[key] = value;
-    }
-    return cleaned;
-  }
-
-  const env = {
+test("sandbox environment strips credentials, including unknown providers", () => {
+  const sandbox = new SandboxManager("workspace-write", [], workspace);
+  const cleaned = sandbox.sanitizeEnv({
     HOME: "/home/user",
     PATH: "/usr/bin",
     PENGUIN_API_KEY: "secret123",
     DEEPSEEK_API_KEY: "sk-xxx",
+    OPENROUTER_API_KEY: "or-xxx",
+    NPM_TOKEN: "npm-xxx",
+    AWS_SECRET_ACCESS_KEY: "aws-xxx",
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+    GITHUB_TOKEN: "gh-xxx",
+    PASSWORD: "pw",
     USER: "testuser",
-  };
-
-  const cleaned = sanitizeEnv(env);
+  });
   assert.equal(cleaned.HOME, "/home/user");
   assert.equal(cleaned.USER, "testuser");
-  assert.equal(cleaned.PENGUIN_API_KEY, undefined);
-  assert.equal(cleaned.DEEPSEEK_API_KEY, undefined);
+  for (const key of [
+    "PENGUIN_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "NPM_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "SSH_AUTH_SOCK",
+    "GITHUB_TOKEN",
+    "PASSWORD",
+  ]) {
+    assert.equal(cleaned[key], undefined, key);
+  }
 });
 
-test("SandboxManager canWrite respects mode", () => {
-  function canWrite(mode) {
-    return mode === "workspace-write" || mode === "off";
-  }
-  assert.equal(canWrite("workspace-write"), true);
-  assert.equal(canWrite("off"), true);
-  assert.equal(canWrite("read-only"), false);
+test("environment allowlist can deliberately pass a named variable", () => {
+  const sandbox = new SandboxManager("off", [], workspace, ["NPM_TOKEN"]);
+  const cleaned = sandbox.sanitizeEnv({ TEST_KEY: "1", NPM_TOKEN: "allowed" });
+  assert.equal(cleaned.TEST_KEY, undefined);
+  assert.equal(cleaned.NPM_TOKEN, "allowed");
+});
+
+test("canWrite reflects the sandbox mode", () => {
+  assert.equal(new SandboxManager("workspace-write", [], workspace).canWrite(), true);
+  assert.equal(new SandboxManager("off", [], workspace).canWrite(), true);
+  assert.equal(new SandboxManager("read-only", [], workspace).canWrite(), false);
 });

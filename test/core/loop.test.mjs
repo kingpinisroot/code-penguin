@@ -1,21 +1,258 @@
-// PENGUIN: core loop smoke test via built bundle.
-import test from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-// The built bundle exports main + parseArgs; loop is internal.
-// Test that the bundle loads and the CLI entry works end-to-end.
-test("dist bundle loads without errors", async () => {
-  const mod = await import("../../dist/penguin.mjs");
-  assert.ok(mod.main, "main export exists");
-  assert.ok(mod.parseArgs, "parseArgs export exists");
+import { runAgentLoop, compactMessages } from "../../src/core/loop.ts";
+
+async function workspace() {
+  const dir = await mkdtemp(join(tmpdir(), "penguin-loop-"));
+  return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+function providerFrom(steps, requests = []) {
+  return {
+    id: "fake",
+    async chat(request) {
+      requests.push(structuredClone(request));
+      const step = steps.shift();
+      if (!step) throw new Error("fake provider ran out of steps");
+      return step(request);
+    },
+  };
+}
+
+const final = (content) => () => ({ content, toolCalls: [], finishReason: "stop" });
+
+test("agent loop executes a tool call and feeds its result back to the model", async () => {
+  const ws = await workspace();
+  const requests = [];
+  const saved = [];
+  const uiEvents = [];
+  try {
+    const provider = providerFrom(
+      [
+        () => ({
+          content: "Writing the file",
+          toolCalls: [
+            {
+              id: "call-1",
+              name: "writeFile",
+              args: { path: "nested/out.txt", content: "hello\n" },
+            },
+          ],
+          finishReason: "tool_calls",
+          usage: { promptTokens: 10, completionTokens: 4 },
+        }),
+        () => ({
+          content: "Finished",
+          toolCalls: [],
+          finishReason: "stop",
+          usage: { promptTokens: 20, completionTokens: 5 },
+        }),
+      ],
+      requests,
+    );
+    const result = await runAgentLoop({
+      prompt: "write a file",
+      workspace: ws.dir,
+      provider,
+      permissionMode: "accept-edits",
+      onMessage: (message) => saved.push(message),
+      ui: { onEvent: (event) => uiEvents.push(event) },
+    });
+
+    assert.equal(await readFile(join(ws.dir, "nested/out.txt"), "utf8"), "hello\n");
+    assert.equal(result.finalContent, "Finished");
+    assert.equal(result.turns, 2);
+    assert.deepEqual(result.usage, { promptTokens: 30, completionTokens: 9 });
+    assert.equal(result.stopReason, "complete");
+    assert.equal(requests[0].messages.at(-1).content, "write a file");
+    assert.ok(requests[0].tools.some((tool) => tool.name === "writeFile"));
+    const toolMessage = requests[1].messages.find((message) => message.role === "tool");
+    assert.equal(toolMessage.toolCallId, "call-1");
+    assert.equal(JSON.parse(toolMessage.content).bytes, 6);
+    assert.deepEqual(saved.map((message) => message.role), [
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+    ]);
+    assert.ok(uiEvents.some((event) => event.type === "tool_start"));
+    assert.ok(uiEvents.some((event) => event.type === "tool_end"));
+  } finally {
+    await ws.cleanup();
+  }
 });
 
-test("CLI run command shows not-implemented (loop needs real provider)", async () => {
-  const mod = await import("../../dist/penguin.mjs");
-  const chunks = [];
-  const stdout = { write: (s) => { chunks.push(s); } };
-  const stderr = { write: () => {} };
-  const code = await mod.main({ argv: ["run", "hello"], stdout, stderr });
-  assert.equal(code, 0);
-  assert.ok(chunks.join("").includes("not implemented"));
+test("non-interactive write is denied without an approver", async () => {
+  const ws = await workspace();
+  const requests = [];
+  try {
+    const provider = providerFrom(
+      [
+        () => ({
+          content: "",
+          toolCalls: [
+            { id: "write-1", name: "writeFile", args: { path: "blocked.txt", content: "no" } },
+          ],
+        }),
+        final("stopped"),
+      ],
+      requests,
+    );
+    const result = await runAgentLoop({
+      prompt: "write",
+      workspace: ws.dir,
+      provider,
+      maxTurns: 3,
+    });
+    const tool = requests[1].messages.find((message) => message.role === "tool");
+    assert.match(tool.content, /Permission required|Permission denied/);
+    await assert.rejects(stat(join(ws.dir, "blocked.txt")), /ENOENT/);
+    assert.equal(result.stopReason, "complete");
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("plan mode advertises read-only tools and rejects write calls", async () => {
+  const ws = await workspace();
+  const requests = [];
+  try {
+    const provider = providerFrom(
+      [
+        (request) => {
+          assert.ok(!request.tools.some((tool) => tool.name === "writeFile"));
+          assert.ok(request.tools.some((tool) => tool.name === "readFile"));
+          return {
+            content: "",
+            toolCalls: [
+              { id: "w", name: "writeFile", args: { path: "plan.txt", content: "no" } },
+            ],
+          };
+        },
+        final("planned"),
+      ],
+      requests,
+    );
+    await runAgentLoop({
+      prompt: "plan only",
+      workspace: ws.dir,
+      provider,
+      permissionMode: "plan",
+    });
+    const tool = requests[1].messages.find((message) => message.role === "tool");
+    assert.match(tool.content, /Unknown or disallowed|plan mode/);
+    await assert.rejects(stat(join(ws.dir, "plan.txt")), /ENOENT/);
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("approval callback receives the pending tool and can allow it", async () => {
+  const ws = await workspace();
+  const approvals = [];
+  try {
+    const provider = providerFrom([
+      () => ({
+        content: "",
+        toolCalls: [{ id: "b", name: "bash", args: { command: "printf approved" } }],
+      }),
+      final("done"),
+    ]);
+    await runAgentLoop({
+      prompt: "run it",
+      workspace: ws.dir,
+      provider,
+      approveTool: async (request) => {
+        approvals.push(request);
+        return true;
+      },
+    });
+    assert.equal(approvals.length, 1);
+    assert.equal(approvals[0].tool, "bash");
+    assert.equal(approvals[0].args.command, "printf approved");
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("maxTurns stops an endlessly tool-calling model", async () => {
+  const ws = await workspace();
+  try {
+    const provider = providerFrom([
+      () => ({
+        content: "",
+        toolCalls: [{ id: "a", name: "listFiles", args: {} }],
+      }),
+      () => ({
+        content: "",
+        toolCalls: [{ id: "b", name: "listFiles", args: {} }],
+      }),
+    ]);
+    const result = await runAgentLoop({
+      prompt: "loop",
+      workspace: ws.dir,
+      provider,
+      maxTurns: 2,
+    });
+    assert.equal(result.turns, 2);
+    assert.equal(result.stopReason, "max-turns");
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("aborted signal stops before the first model call", async () => {
+  const ws = await workspace();
+  let calls = 0;
+  const controller = new AbortController();
+  controller.abort();
+  try {
+    const result = await runAgentLoop({
+      prompt: "stop",
+      workspace: ws.dir,
+      provider: {
+        id: "fake",
+        async chat() {
+          calls++;
+          return { content: "", toolCalls: [] };
+        },
+      },
+      signal: controller.signal,
+    });
+    assert.equal(calls, 0);
+    assert.equal(result.turns, 0);
+    assert.equal(result.stopReason, "aborted");
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("compaction keeps the original task and never starts with orphan tool output", () => {
+  const messages = [{ role: "system", content: "system prompt" }];
+  for (let index = 0; index < 8; index++) {
+    messages.push({
+      role: "assistant",
+      content: "",
+      toolCalls: [{ id: `c${index}`, name: "readFile", args: { path: "x" } }],
+    });
+    messages.push({ role: "tool", content: "result", toolCallId: `c${index}` });
+  }
+  const compacted = compactMessages(messages, {
+    prompt: "THE ORIGINAL TASK",
+    compactionThreshold: 4,
+    compactionKeep: 4,
+  });
+  assert.equal(compacted[0].role, "system");
+  assert.match(compacted[1].content, /THE ORIGINAL TASK/);
+  assert.notEqual(compacted[2].role, "tool");
+  assert.ok(compacted.length < messages.length);
+  for (const [index, message] of compacted.entries()) {
+    if (message.role === "tool") {
+      assert.ok(index > 0, "tool result cannot be first");
+    }
+  }
 });

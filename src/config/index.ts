@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { homedir } from "node:os";
 
 export const PENGUIN_CONFIG_FILE_NAME = "penguin.json";
 export const PROJECT_CONFIG_DIR = ".penguin";
@@ -50,10 +51,14 @@ export interface HookDef {
 }
 
 export interface McpServerConfig {
-  transport: "stdio";
-  command: string;
+  transport: "stdio" | "http";
+  command?: string;
   args?: string[];
   env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  disabled?: boolean;
 }
 
 export interface CompactionConfig {
@@ -86,7 +91,7 @@ export interface PenguinConfig {
 export const DEFAULT_CONFIG: PenguinConfig = {
   version: 1,
   model: {
-    provider: "openai-compatible",
+    provider: "deepseek",
     baseUrl: "https://api.deepseek.com/v1",
     name: "deepseek-chat",
     apiKeyEnv: "PENGUIN_API_KEY",
@@ -121,7 +126,7 @@ export function isAbsolutePath(p: string): boolean {
 
 function expandUser(p: string): string {
   if (p.startsWith("~")) {
-    const home = process.env.HOME || require("node:os").homedir();
+    const home = process.env.HOME || homedir();
     return home + p.slice(1);
   }
   return p;
@@ -135,9 +140,18 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+const UNSAFE_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
+
+function assertSafePathSegment(segment: string): void {
+  if (!segment || UNSAFE_PATH_SEGMENTS.has(segment)) {
+    throw new Error(`Unsafe configuration key: ${JSON.stringify(segment)}`);
+  }
+}
+
 export function deepMerge<T>(target: T, source: Partial<T>): T {
   const out: Record<string, unknown> = isPlainObject(target) ? { ...target } : {};
   for (const [key, value] of Object.entries(source ?? {})) {
+    assertSafePathSegment(key);
     if (isPlainObject(value) && isPlainObject(out[key])) {
       out[key] = deepMerge(out[key], value as Record<string, unknown>);
     } else {
@@ -322,16 +336,22 @@ function validateSecretNotStored(config: unknown, source: string): void {
 
 const PENGUIN_ENV_PREFIX = "PENGUIN_";
 
-function envOverrides(): Partial<PenguinConfig> {
+function envOverrides(
+  env: Record<string, string | undefined> = process.env,
+): Partial<PenguinConfig> {
   const out: Partial<PenguinConfig> = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
     if (!key.startsWith(PENGUIN_ENV_PREFIX)) continue;
     const rest = key.slice(PENGUIN_ENV_PREFIX.length);
+    // PENGUIN_HOME and API key variables are runtime inputs, not config fields.
+    if (!rest.includes("__")) continue;
     const parts = rest.split("__");
-    if (parts.length === 0) continue;
+    if (parts.length < 2) continue;
     let cursor: Record<string, unknown> = out;
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i].toLowerCase();
+      if (UNSAFE_PATH_SEGMENTS.has(part)) continue;
       if (i === parts.length - 1) {
         try {
           cursor[part] = JSON.parse(value as string);
@@ -356,6 +376,8 @@ export interface LoadConfigOptions {
   penguinHome?: string;
   overrides?: Partial<PenguinConfig>;
   env?: Record<string, string | undefined>;
+  /** Named profile from `profiles` to merge before environment/CLI overrides. */
+  profile?: string;
 }
 
 export async function loadConfig(options: LoadConfigOptions = {}): Promise<PenguinConfig> {
@@ -364,9 +386,14 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     penguinHome,
     overrides,
     env: envMap,
+    profile,
   } = options;
 
-  const home = penguinHome ?? process.env.PENGUIN_HOME ?? path.join(process.env.HOME || require("node:os").homedir(), ".penguin");
+  const effectiveEnv = envMap ?? process.env;
+  const home =
+    penguinHome ??
+    effectiveEnv.PENGUIN_HOME ??
+    path.join(effectiveEnv.HOME || homedir(), ".penguin");
   const userConfigFile = path.join(home, PENGUIN_CONFIG_FILE_NAME);
 
   let projectConfigFile: string | undefined;
@@ -395,8 +422,19 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     }
   }
 
+  if (profile) {
+    const selected = merged.profiles?.[profile];
+    if (!selected) {
+      throw new ConfigError(
+        `Unknown profile "${profile}". Available: ${Object.keys(merged.profiles ?? {}).join(", ") || "none"}`,
+        "profiles",
+      );
+    }
+    merged = deepMerge(merged, selected);
+  }
+
   // 4. PENGUIN_ env overrides (applied after files)
-  const envOver = envOverrides();
+  const envOver = envOverrides(effectiveEnv);
   if (Object.keys(envOver).length > 0) {
     merged = deepMerge(merged, envOver);
   }
@@ -413,6 +451,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
 export function getConfigValue(config: PenguinConfig, dottedPath: string): unknown {
   let cursor: unknown = config;
   for (const part of dottedPath.split(".")) {
+    if (UNSAFE_PATH_SEGMENTS.has(part)) return undefined;
     if (!isPlainObject(cursor)) return undefined;
     cursor = (cursor as Record<string, unknown>)[part];
   }
@@ -425,6 +464,10 @@ export function setConfigValue(
   value: unknown,
 ): PenguinConfig {
   const parts = dottedPath.split(".");
+  if (!dottedPath || parts.length === 0) {
+    throw new Error("Configuration key must not be empty");
+  }
+  for (const part of parts) assertSafePathSegment(part);
   const clone: Record<string, unknown> = { ...config };
   let cursor: Record<string, unknown> = clone;
   for (let i = 0; i < parts.length - 1; i++) {

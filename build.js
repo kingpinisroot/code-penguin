@@ -21,12 +21,18 @@ const options = {
   write: false,
 };
 
-// esbuild also emits an `export { main, parseArgs }` clause for the entry's
-// exports; the footer re-exports the same names, and a second clause would be
-// a duplicate-export syntax error. Drop the generated clause.
+// esbuild emits its own export clause for the entry module. The footer below
+// deliberately re-exports the stable public names, so drop the generated
+// clause immediately before the footer. Do not hard-code esbuild's formatting:
+// it changed from a multi-line list to different spacing across versions.
 function dropDuplicateExports(text) {
-  const generated = "export {\n  main,\n  parseArgs\n};\n";
-  return text.includes(generated) ? text.replace(generated, "") : text;
+  const footer = "export { main, parseArgs };";
+  const footerAt = text.lastIndexOf(footer);
+  if (footerAt < 0) return text;
+  const before = text
+    .slice(0, footerAt)
+    .replace(/\nexport\s*\{[\s\S]*?\};\s*$/, "\n");
+  return before + footer + text.slice(footerAt + footer.length);
 }
 
 async function emit(result) {

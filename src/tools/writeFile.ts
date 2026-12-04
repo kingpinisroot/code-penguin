@@ -2,7 +2,14 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveToolPath, ensureParentDir, writeAtomic, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
+import {
+  resolveToolPath,
+  ensureParentDir,
+  writeAtomic,
+  type WorkspaceArg,
+  resolveWorkspace,
+  isReadOnly,
+} from "./fsutil.js";
 
 export interface WriteFileArgs {
   path: string;
@@ -40,6 +47,7 @@ export async function writeFile(
   args: WriteFileArgs,
   ctx?: WorkspaceArg,
 ): Promise<WriteFileResult> {
+  if (isReadOnly(ctx)) throw new Error("writeFile: denied by read-only context");
   const ws = resolveWorkspace(ctx);
   const target = await resolveToolPath(ws, args.path);
 

@@ -1,54 +1,69 @@
-import test from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 
-// Import from built bundle or directly from source via tsx
-// For M3 tests, we import the compiled output after build
-// Since tests run against dist/, we need to verify the build first
+import { PermissionEngine } from "../../src/permissions/engine.ts";
 
-test("PermissionEngine classifies bash commands", async () => {
-  // Dynamic import of the built module
-  const mod = await import("../../dist/penguin.mjs");
-  // The engine is internal; we test via CLI integration or direct source
-  // For unit testing, we verify the module loads without error
-  assert.ok(mod, "Module should load");
+test("classifies dangerous shell commands as deny", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    "sudo apt install curl",
+    "rm -rf /",
+    "rm -rf /*",
+    "rm -rf ~",
+    "dd if=/dev/zero of=/dev/sda",
+    "mkfs.ext4 /dev/sda1",
+    "shutdown now",
+    "chmod 777 /",
+    "echo oops > /dev/sda",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
 });
 
-test("PermissionEngine deny patterns catch dangerous commands", async () => {
-  // Test the classifyBashCommand logic by importing source directly
-  // We use a simple inline test since esbuild bundles everything
-  const denyPatterns = [
-    /\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?\//,
-    /\bsudo\b/,
-    /\bmkfs\b/,
-  ];
-  const safePatterns = [
-    /^(ls|cat|head|tail|wc|echo|pwd|date|whoami|id|uname)\b/,
-  ];
-
-  function classify(cmd) {
-    for (const p of denyPatterns) if (p.test(cmd)) return "deny";
-    for (const p of safePatterns) if (p.test(cmd.trim())) return "safe";
-    return "ask";
+test("classifies common read-only inspection commands as safe", () => {
+  const engine = new PermissionEngine();
+  for (const command of ["ls -la", "git status --short", "rg TODO src", "pwd", "wc -l a.txt"]) {
+    assert.equal(engine.classifyBashCommand(command), "safe", command);
   }
-
-  assert.equal(classify("rm -rf /"), "deny");
-  assert.equal(classify("sudo apt install"), "deny");
-  assert.equal(classify("mkfs.ext4 /dev/sda"), "deny");
-  assert.equal(classify("ls -la"), "safe");
-  assert.equal(classify("echo hello"), "safe");
-  assert.equal(classify("npm install express"), "ask");
-  assert.equal(classify("git push origin main"), "ask");
+  for (const command of ["npm install express", "git push origin main", "touch new.txt"]) {
+    assert.equal(engine.classifyBashCommand(command), "ask", command);
+  }
 });
 
-test("PermissionEngine default decision falls back to ask", () => {
-  const rules = [{ tool: "readFile", decision: "allow" }];
-  function defaultDecision(rules, tool) {
-    for (const r of rules) {
-      if (r.tool === tool || r.tool === "*") return r.decision;
-    }
-    return "ask";
-  }
-  assert.equal(defaultDecision(rules, "readFile"), "allow");
-  assert.equal(defaultDecision(rules, "writeFile"), "ask");
-  assert.equal(defaultDecision([], "bash"), "ask");
+test("ordered rules allow specific tools and fall back to the configured default", () => {
+  const engine = new PermissionEngine(
+    [
+      { tool: "readFile", decision: "allow" },
+      { tool: "writeFile", decision: "deny" },
+    ],
+    "ask",
+  );
+  assert.equal(engine.checkTool("readFile", { path: "a.txt" }), "allow");
+  assert.equal(engine.checkTool("writeFile", { path: "a.txt" }), "deny");
+  assert.equal(engine.checkTool("bash", { command: "touch x" }), "ask");
+  assert.equal(new PermissionEngine([], "allow").checkTool("glob", {}), "allow");
+});
+
+test("patterns match command/path context and invalid patterns fail closed", () => {
+  const engine = new PermissionEngine([
+    { tool: "bash", decision: "allow", pattern: "^npm test" },
+    { tool: "readFile", decision: "deny", pattern: "secret" },
+  ]);
+  assert.equal(engine.checkTool("bash", { command: "npm test -- --watch=false" }), "allow");
+  assert.equal(engine.checkTool("bash", { command: "npm install" }), "ask");
+  assert.equal(engine.checkTool("readFile", { path: "/tmp/secret.txt" }), "deny");
+  const invalid = new PermissionEngine([
+    { tool: "bash", decision: "allow", pattern: "[" },
+  ]);
+  assert.equal(invalid.checkTool("bash", { command: "anything" }), "ask");
+});
+
+test("dangerous shell commands cannot be allowed by a wildcard rule", () => {
+  const engine = new PermissionEngine([{ tool: "*", decision: "allow" }]);
+  assert.equal(engine.checkTool("bash", { command: "sudo id" }), "deny");
+  assert.equal(engine.checkTool("bash", { command: "ls" }), "allow");
+});
+
+test("cat is not treated as automatically safe", () => {
+  assert.equal(new PermissionEngine().checkTool("bash", { command: "cat .env" }), "ask");
 });

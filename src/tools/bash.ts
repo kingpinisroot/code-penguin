@@ -30,26 +30,35 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   const workspace = context?.workspace ?? process.cwd();
   const env = context?.env;
 
+  if (typeof command !== "string" || command.trim() === "") {
+    throw new Error("bash: command must be a non-empty string");
+  }
+  if (!Number.isFinite(timeoutMs)) {
+    throw new Error("bash: timeoutMs must be a finite number");
+  }
+  if (cwd !== undefined && typeof cwd !== "string") {
+    throw new Error("bash: cwd must be a string");
+  }
   let resolvedCwd: string | undefined;
   if (cwd !== undefined) {
     resolvedCwd = await resolveSafePath(workspace, cwd, { allowAbsoluteWithinWorkspace: true });
   }
-
-  const timeout = Math.min(Math.max(timeoutMs, 1000), MAX_TIMEOUT_MS);
+  const timeout = Math.min(Math.max(timeoutMs, 100), MAX_TIMEOUT_MS);
 
   return new Promise((resolve) => {
     // Explicit argv: bash -lc <command>. The executable is fixed, command is an argument — no shell interpolation of the executable.
     const child = spawn("/bin/bash", ["-lc", command], {
       cwd: resolvedCwd,
       env,
+      detached: process.platform !== "win32",
     });
 
-    let stdoutBuf = Buffer.alloc(0);
-    let stderrBuf = Buffer.alloc(0);
+    let stdoutBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let stderrBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let timedOut = false;
     let closed = false;
 
-    const cap = (buf: Buffer) => buf.length > MAX_OUTPUT_BYTES ? buf.slice(0, MAX_OUTPUT_BYTES) : buf;
+    let timer: NodeJS.Timeout | null = null;
 
     const finish = (code: number | null) => {
       if (closed) return;
@@ -63,28 +72,50 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
       });
     };
 
-    child.stdout.on("data", (d: Buffer) => { stdoutBuf = Buffer.concat([stdoutBuf, cap(d)]); });
-    child.stderr.on("data", (d: Buffer) => { stderrBuf = Buffer.concat([stderrBuf, cap(d)]); });
+    const appendCapped = (
+      current: Buffer<ArrayBufferLike>,
+      chunk: Buffer<ArrayBufferLike>,
+    ): Buffer<ArrayBufferLike> => {
+      if (current.length >= MAX_OUTPUT_BYTES) return current;
+      const room = MAX_OUTPUT_BYTES - current.length;
+      return Buffer.concat([current, chunk.subarray(0, room)]);
+    };
+    child.stdout.on("data", (d: Buffer) => {
+      stdoutBuf = appendCapped(stdoutBuf, d);
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      stderrBuf = appendCapped(stderrBuf, d);
+    });
 
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
-      finish(1);
       stderrBuf = Buffer.concat([stderrBuf, Buffer.from(String(err.message ?? err))]);
+      finish(1);
     });
 
-    child.on("exit", (code: number | null, signal: string | null) => {
+    child.on("close", (code: number | null) => {
       finish(code);
     });
 
-    let timer: NodeJS.Timeout | null = null;
     if (timeout > 0) {
       timer = setTimeout(() => {
         timedOut = true;
         try {
-          // Kill the process group if possible so the shell and its children die.
-          child.kill("SIGTERM");
+          // Negative PID targets the detached process group so grandchildren die too.
+          process.kill(-child.pid!, "SIGTERM");
+          setTimeout(() => {
+            try {
+              process.kill(-child.pid!, "SIGKILL");
+            } catch {
+              child.kill("SIGKILL");
+            }
+          }, 1000).unref();
         } catch {
-          try { child.kill(); } catch { /* ignore */ }
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* already gone */
+          }
         }
       }, timeout);
     }
@@ -98,7 +129,7 @@ TOOL_REGISTRY.set("bash", {
     type: "object",
     properties: {
       command: { type: "string", description: "The shell command to execute" },
-      timeoutMs: { type: "number", description: "Timeout in milliseconds", default: 30000, minimum: 1000, maximum: 300000 },
+      timeoutMs: { type: "number", description: "Timeout in milliseconds", default: 30000, minimum: 100, maximum: 300000 },
       cwd: { type: "string", description: "Working directory for the command (resolved within workspace)" },
     },
     required: ["command"],

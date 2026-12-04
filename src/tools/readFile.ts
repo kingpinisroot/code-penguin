@@ -34,6 +34,12 @@ export const readFileSpec: ToolSpec = {
 
 export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<ReadFileResult> {
   const ws = resolveWorkspace(ctx);
+  if (args.offset !== undefined && (!Number.isInteger(args.offset) || args.offset < 1)) {
+    throw new Error("readFile: offset must be an integer >= 1");
+  }
+  if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1)) {
+    throw new Error("readFile: limit must be a positive integer");
+  }
   const target = await resolveToolPath(ws, args.path);
   const { content, truncated: capped } = await readCapped(target);
 
@@ -42,13 +48,18 @@ export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<
   if (allLines.length > 0 && allLines[allLines.length - 1] === "") allLines.pop();
   const totalLines = allLines.length;
 
-  const startLine = args.offset !== undefined ? Math.max(1, Math.floor(args.offset)) : 1;
-  const startIndex = Math.min(startLine - 1, totalLines);
+  const startLine = args.offset ?? 1;
+  if (startLine > totalLines && totalLines > 0) {
+    throw new Error(
+      `readFile: offset ${startLine} is out of bounds (file has ${totalLines} lines)`,
+    );
+  }
+  const startIndex = startLine - 1;
   let slice = allLines.slice(startIndex);
   let truncated = capped || startIndex + slice.length < totalLines;
 
   if (args.limit !== undefined) {
-    const limit = Math.max(1, Math.floor(args.limit));
+    const limit = args.limit;
     if (slice.length > limit) {
       slice = slice.slice(0, limit);
       truncated = true;

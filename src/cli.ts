@@ -1,8 +1,64 @@
-// PENGUIN: command-line interface entry point.
-import { execSync } from "child_process";
-import fs from "fs";
-import path from "path";
+// Code Penguin: command-line interface.
+//
+// The CLI is intentionally thin: it loads layered configuration, constructs the
+// security/runtime objects, and delegates the agent loop to src/core/loop.ts.
+// All commands are usable without TTY; write approval is opt-in in headless mode.
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import path from "node:path";
+import { homedir } from "node:os";
+import { constants as fsConstants } from "node:fs";
+import { createInterface } from "node:readline/promises";
+
 import { VERSION } from "./version.js";
+import {
+  DEFAULT_CONFIG,
+  getConfigValue,
+  loadConfig,
+  saveProjectConfig,
+  setConfigValue,
+  type PenguinConfig,
+  type SandboxMode,
+} from "./config/index.js";
+import { runAgentLoop, type AgentLoopOptions, type LoopResult } from "./core/loop.js";
+import {
+  createConfiguredProvider,
+  type LlmProvider,
+  type ProviderSpec,
+} from "./llm/registry.js";
+import type { ChatMessage } from "./llm/provider.js";
+import { PermissionEngine } from "./permissions/engine.js";
+import type { PermissionRule } from "./permissions/index.js";
+import { SandboxManager } from "./sandbox/manager.js";
+import { HookManager } from "./hooks/manager.js";
+import type { HookEvent } from "./hooks/index.js";
+import { MemoryFileManager } from "./memory/filesystem.js";
+import {
+  appendSessionEvent,
+  createSession,
+  deleteSession,
+  exportSessionMarkdown,
+  listSessions,
+  loadSession,
+  type Session,
+  type SessionEvent,
+} from "./sessions/index.js";
+import {
+  createCheckpointStore,
+  type CheckpointMeta,
+  type CheckpointStore,
+} from "./checkpoints/index.js";
+import { McpManager } from "./mcp/client.js";
+import type { McpServerDef } from "./mcp/index.js";
+import { NullUI, type Ui } from "./ui/index.js";
+import { TTYUI } from "./ui/tty.js";
+import type { ToolApprover, PermissionMode } from "./core/loop.js";
+import { SubagentManager } from "./subagents/manager.js";
+import type { SubagentDef } from "./subagents/index.js";
+
+/* -------------------------------------------------------------------------- */
+/* Arguments                                                                   */
+/* -------------------------------------------------------------------------- */
 
 export interface ParsedArgs {
   command: string;
@@ -10,216 +66,1257 @@ export interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
-const HELP_TEXT = [
-  "penguin - an installable agent harness for Linux",
-  "",
-  "Usage: penguin <command> [options] [args]",
-  "",
-  "Commands:",
-  "  run       Run an agent session (not implemented yet)",
-  "  init      Initialize a Penguin workspace (not implemented yet)",
-  "  doctor    Check the environment and configuration (not implemented yet)",
-  "  session   Inspect or resume sessions (not implemented yet)",
-  "  config    Inspect or edit configuration (not implemented yet)",
-  "  mcp       Manage MCP servers (not implemented yet)",
-  "  plan      Plan a task before running it (not implemented yet)",
-  "",
-  "Options:",
-  "  --version  Print the Penguin version",
-  "  --help     Show this help",
-  "",
-  "Environment:",
-  "  PENGUIN_LOG=debug  Enable debug logging",
-  "",
-].join("\n");
-
-const KNOWN_COMMANDS = new Set([
-  "run",
-  "init",
-  "doctor",
-  "session",
-  "config",
-  "mcp",
-  "plan",
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "version",
+  "json",
+  "yes",
+  "yolo",
+  "no-tty",
+  "print",
+  "force",
+  "verbose",
+  "no-session",
+  "no-checkpoint",
+  "checkpoint",
+  "continue",
+  "all",
+  "quiet",
 ]);
 
+/**
+ * Model-facing helpers are deliberately small and bounded. `explore` cannot
+ * mutate, while `general` inherits the parent's approval callback and sandbox.
+ */
+export const DEFAULT_SUBAGENTS: SubagentDef[] = [
+  {
+    name: "explore",
+    description: "Read-only codebase investigator for locating code and explaining behavior",
+    prompt:
+      "Inspect the workspace using readFile, glob, grep and listFiles only. " +
+      "Return a concise map of the relevant files, symbols and behavior. Never modify files.",
+    permissionMode: "plan",
+    allowedTools: ["readFile", "glob", "grep", "listFiles"],
+    maxTurns: 10,
+  },
+  {
+    name: "general",
+    description: "Focused implementation helper for a well-scoped subtask",
+    prompt:
+      "Complete only the delegated subtask. Inspect first, make minimal changes, and verify them. " +
+      "Report files changed, commands run, and any remaining risk.",
+    maxTurns: 12,
+  },
+];
+
+const SHORT_FLAGS: Record<string, string> = {
+  h: "help",
+  V: "version",
+  y: "yes",
+  C: "cwd",
+  m: "message",
+};
+
+function normalizeFlag(name: string): string {
+  return SHORT_FLAGS[name] ?? name;
+}
+
+/**
+ * Parse a command line without guessing at unknown switches. A boolean flag
+ * never consumes the next token, which makes `penguin --yes run ...` safe.
+ * Unknown `--flag` tokens are boolean; unknown `--flag=value` tokens carry a
+ * value. This keeps future flags forward-compatible without breaking prompts.
+ */
 export function parseArgs(argv: string[]): ParsedArgs {
   const flags: Record<string, string | boolean> = {};
   const args: string[] = [];
   let command: string | undefined;
 
+  const addFlag = (rawName: string, value: string | boolean): void => {
+    const name = normalizeFlag(rawName);
+    if (name === "yolo" && value === true) {
+      flags.yes = true;
+      return;
+    }
+    flags[name] = value;
+  };
+
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
-
     if (token === "--") {
-      for (let j = i + 1; j < argv.length; j++) args.push(argv[j]);
+      args.push(...argv.slice(i + 1));
       break;
     }
 
-    if (token.startsWith("-")) {
-      const body = token.replace(/^-+/, "");
+    if (token.startsWith("-") && token !== "-") {
+      const isLong = token.startsWith("--");
+      const body = token.slice(isLong ? 2 : 1);
+      if (!body) continue;
       const equals = body.indexOf("=");
       if (equals >= 0) {
-        flags[body.slice(0, equals)] = body.slice(equals + 1);
-      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) {
-        flags[body] = argv[i + 1];
+        addFlag(body.slice(0, equals), body.slice(equals + 1));
+        continue;
+      }
+      if (!isLong && body.length > 1) {
+        // Support only single-letter short flags; a grouped form such as -yC is
+        // ambiguous and rejected rather than silently treated as a flag name.
+        throw new Error(`unknown short option: -${body}`);
+      }
+      const name = normalizeFlag(body);
+      if (BOOLEAN_FLAGS.has(name)) {
+        addFlag(name, true);
+        continue;
+      }
+      const next = argv[i + 1];
+      if (next !== undefined && !(next.startsWith("-") && !/^-\d/.test(next))) {
+        addFlag(name, next);
         i++;
       } else {
-        flags[body] = true;
+        addFlag(name, true);
       }
       continue;
     }
 
-    if (command === undefined) {
-      command = token;
-    } else {
-      args.push(token);
-    }
+    if (command === undefined) command = token;
+    else args.push(token);
   }
 
   return { command: command ?? "", args, flags };
 }
 
+type CliOutput = NodeJS.WritableStream & { isTTY?: boolean };
+type CliInput = NodeJS.ReadableStream & { isTTY?: boolean };
+
 export interface MainOptions {
   argv?: string[];
-  stdout?: typeof process.stdout;
-  stderr?: typeof process.stderr;
+  stdin?: CliInput;
+  stdout?: CliOutput;
+  stderr?: CliOutput;
+}
+
+interface Ctx {
+  argv: string[];
+  command: string;
+  args: string[];
+  flags: Record<string, string | boolean>;
+  stdin: CliInput;
+  stdout: CliOutput;
+  stderr: CliOutput;
+  workspace: string;
+  penguinHome: string;
+}
+
+function stringFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
+  const value = flags[name];
+  return typeof value === "string" ? value : undefined;
+}
+
+function boolFlag(flags: Record<string, string | boolean>, ...names: string[]): boolean {
+  return names.some((name) => flags[name] === true);
+}
+
+function write(stream: CliOutput, text: string): void {
+  stream.write(text);
+}
+
+function line(stream: CliOutput, text = ""): void {
+  write(stream, text + "\n");
+}
+
+function expandHome(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/")) return path.join(homedir(), value.slice(2));
+  return value;
+}
+
+function workspaceFromFlags(flags: Record<string, string | boolean>): string {
+  const value = stringFlag(flags, "cwd");
+  return path.resolve(value ? expandHome(value) : process.cwd());
+}
+
+function penguinHomeFromEnv(): string {
+  return path.resolve(
+    process.env.PENGUIN_HOME ? expandHome(process.env.PENGUIN_HOME) : path.join(homedir(), ".penguin"),
+  );
+}
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function jsonLine(stream: CliOutput, value: unknown): void {
+  write(stream, JSON.stringify(value) + "\n");
+}
+
+function parseIntegerFlag(
+  flags: Record<string, string | boolean>,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw = stringFlag(flags, name);
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`--${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Help                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export const HELP_TEXT = [
+  "Code Penguin - an installable agent harness for Linux",
+  "",
+  "Usage: penguin <command> [options] [prompt]",
+  "",
+  "Commands:",
+  "  run [prompt]        Run an agent session (interactive when prompt is omitted)",
+  "  plan [prompt]       Read-only planning mode; never edits files",
+  "  resume <session>    Continue a saved session",
+  "  init                Create project settings and a PENGUIN.md memory file",
+  "  doctor              Check platform, tools, config and provider readiness",
+  "  session <cmd>       list | show | export | delete | resume",
+  "  config <cmd>        show | get <key> | set <key> <value> | path",
+  "  mcp <cmd>           list | tools | call | test",
+  "  checkpoint <cmd>    list | create | rewind",
+  "  version             Print the Code Penguin version",
+  "",
+  "Run options:",
+  "  -C, --cwd <dir>             Workspace directory",
+  "  --provider <name>           mock, openai-compatible, deepseek, anthropic, ollama",
+  "  --model <name>              Model name",
+  "  --base-url <url>            OpenAI-compatible/Anthropic endpoint",
+  "  --permission-mode <mode>    default | plan | accept-edits | bypass",
+  "  --sandbox <mode>            off | read-only | workspace-write",
+  "  --max-turns <n>             Maximum model turns (default 20)",
+  "  --allowed-tools <list>      Comma-separated tool allowlist",
+  "  --file <path>               Read the prompt from a file",
+  "  --profile <name>            Named configuration profile",
+  "  --session <id>              Resume this session",
+  "  --continue                  Resume the latest session in this workspace",
+  "  --no-session                Do not persist this conversation",
+  "  --checkpoint                Capture a workspace checkpoint before running",
+  "  --json                      Print one machine-readable result object",
+  "  --yes, -y, --yolo           Approve otherwise ask-gated tools (dangerous commands stay denied)",
+  "  --no-tty                    Disable interactive prompts and terminal UI",
+  "  -m, --message <text>        Add prompt text",
+  "",
+  "Environment:",
+  "  PENGUIN_HOME                State directory (default ~/.penguin)",
+  "  PENGUIN_API_KEY             Default API key env var",
+  "  PENGUIN_LOG=debug           Show stack traces on unexpected errors",
+  "",
+].join("\n");
+
+/* -------------------------------------------------------------------------- */
+/* Config/runtime construction                                                 */
+/* -------------------------------------------------------------------------- */
+
+async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
+  return loadConfig({
+    workspace: ctx.workspace,
+    penguinHome: ctx.penguinHome,
+    profile: stringFlag(ctx.flags, "profile"),
+  });
+}
+
+function providerSpec(
+  ctx: Ctx,
+  config: PenguinConfig,
+): ProviderSpec {
+  const configuredProvider = config.model?.provider;
+  const provider = (stringFlag(ctx.flags, "provider") ??
+    configuredProvider ??
+    DEFAULT_CONFIG.model?.provider) as ProviderSpec["provider"];
+  // A provider override must not silently inherit the configured provider's
+  // endpoint, API-key variable, or model name.
+  const sameProvider = provider === configuredProvider;
+  return {
+    provider,
+    baseUrl: stringFlag(ctx.flags, "base-url") ?? (sameProvider ? config.model?.baseUrl : undefined),
+    model:
+      stringFlag(ctx.flags, "model") ??
+      (provider === "mock" ? "mock" : sameProvider ? config.model?.name : undefined),
+    name: sameProvider ? config.model?.name : undefined,
+    apiKeyEnv: sameProvider ? config.model?.apiKeyEnv : undefined,
+  };
+}
+
+interface PreparedProvider {
+  provider: LlmProvider;
+  model: string;
+}
+
+async function prepareProvider(ctx: Ctx, config: PenguinConfig): Promise<PreparedProvider> {
+  return createConfiguredProvider(providerSpec(ctx, config), process.env);
+}
+
+function permissionMode(ctx: Ctx, config: PenguinConfig): PermissionMode {
+  const value =
+    stringFlag(ctx.flags, "permission-mode") ??
+    stringFlag(ctx.flags, "mode") ??
+    config.permissions?.mode ??
+    "default";
+  if (!["default", "plan", "accept-edits", "bypass"].includes(value)) {
+    throw new Error(`unknown permission mode: ${value}`);
+  }
+  return value as PermissionMode;
+}
+
+function sandboxMode(ctx: Ctx, config: PenguinConfig): SandboxMode {
+  const value =
+    stringFlag(ctx.flags, "sandbox") ??
+    stringFlag(ctx.flags, "sandbox-mode") ??
+    config.sandbox?.mode ??
+    "workspace-write";
+  if (!["off", "read-only", "workspace-write"].includes(value)) {
+    throw new Error(`unknown sandbox mode: ${value}`);
+  }
+  return value as SandboxMode;
+}
+
+interface RuntimeSecurity {
+  permissions: PermissionEngine;
+  sandbox: SandboxManager;
+  hooks: HookManager;
+  memory: MemoryFileManager;
+  mode: PermissionMode;
+  sandboxMode: SandboxMode;
+}
+
+async function buildSecurity(
+  ctx: Ctx,
+  config: PenguinConfig,
+  forcedMode?: PermissionMode,
+): Promise<RuntimeSecurity> {
+  const mode = forcedMode ?? permissionMode(ctx, config);
+  const sMode = sandboxMode(ctx, config);
+  const rules = (config.permissions?.rules ?? []) as PermissionRule[];
+  const permissions = new PermissionEngine(rules, config.permissions?.default ?? "ask");
+  const sandbox = new SandboxManager(
+    sMode,
+    config.sandbox?.denyPaths ?? [],
+    ctx.workspace,
+    config.sandbox?.envAllowlist ?? [],
+  );
+  const hooks = new HookManager();
+  const validEvents = new Set<HookEvent>([
+    "session_start",
+    "pre_tool",
+    "post_tool",
+    "stop",
+    "compact",
+  ]);
+  await hooks.loadHooks(
+    (config.hooks ?? [])
+      .filter((hook) => validEvents.has(hook.event as HookEvent))
+      .map((hook) => ({ ...hook, event: hook.event as HookEvent })),
+  );
+  return {
+    permissions,
+    sandbox,
+    hooks,
+    memory: new MemoryFileManager(),
+    mode,
+    sandboxMode: sMode,
+  };
+}
+
+function mcpDefs(config: PenguinConfig): Record<string, McpServerDef> {
+  const defs: Record<string, McpServerDef> = {};
+  for (const [name, entry] of Object.entries(config.mcpServers ?? {})) {
+    defs[name] = { ...entry, name };
+  }
+  return defs;
+}
+
+async function connectConfiguredMcp(
+  ctx: Ctx,
+  config: PenguinConfig,
+  env: NodeJS.ProcessEnv,
+): Promise<McpManager | undefined> {
+  const defs = mcpDefs(config);
+  if (Object.keys(defs).length === 0) return undefined;
+  const manager = new McpManager();
+  const result = await manager.connectAll(defs, { env });
+  if (result.connected.length === 0) {
+    await manager.closeAll();
+    return undefined;
+  }
+  if (!boolFlag(ctx.flags, "quiet") && !boolFlag(ctx.flags, "json")) {
+    line(ctx.stderr, `MCP connected: ${result.connected.join(", ")}`);
+    for (const failure of result.errors) {
+      line(ctx.stderr, `MCP unavailable: ${failure.server}: ${failure.error}`);
+    }
+  }
+  return manager;
+}
+
+function makeUi(ctx: Ctx): Ui {
+  if (boolFlag(ctx.flags, "json") || boolFlag(ctx.flags, "no-tty")) return new NullUI();
+  if (!ctx.stdout.isTTY && !ctx.stderr.isTTY) return new NullUI();
+  return new TTYUI(ctx.stdout, ctx.stderr);
+}
+
+async function askLine(ctx: Ctx, prompt: string, target: CliOutput = ctx.stdout): Promise<string> {
+  const rl = createInterface({
+    input: ctx.stdin,
+    output: target,
+    terminal: Boolean(ctx.stdin.isTTY && target.isTTY),
+  });
+  try {
+    return await rl.question(prompt);
+  } finally {
+    rl.close();
+  }
+}
+
+function makeApprover(
+  ctx: Ctx,
+  security: RuntimeSecurity,
+): ToolApprover | undefined {
+  if (boolFlag(ctx.flags, "yes") || security.mode === "bypass") {
+    return async () => true;
+  }
+  if (!ctx.stdin.isTTY || boolFlag(ctx.flags, "json") || boolFlag(ctx.flags, "no-tty")) {
+    return undefined;
+  }
+  return async (request) => {
+    const preview = JSON.stringify(request.args);
+    line(ctx.stderr, "");
+    line(ctx.stderr, `Approve ${request.tool}?`);
+    line(ctx.stderr, preview.length > 500 ? preview.slice(0, 500) + "..." : preview);
+    const answer = await askLine(ctx, "  [y/N] ", ctx.stderr);
+    return /^y(es)?$/i.test(answer.trim());
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sessions                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Convert persisted messages into provider-safe history. Tool call IDs were
+ * not part of the original session schema, so deterministic synthetic IDs are
+ * assigned in call order. An interrupted trailing tool batch is dropped: it
+ * cannot be sent to a provider without fabricating results.
+ */
+export function sessionHistory(messages: ReadonlyArray<{
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: Array<{ name: string; args: Record<string, unknown> }>;
+  tool_call_id?: string;
+}>): ChatMessage[] {
+  const result: ChatMessage[] = [];
+  let pending: string[] = [];
+  let groupStart = -1;
+
+  const dropIncomplete = (): void => {
+    if (pending.length > 0 && groupStart >= 0) {
+      result.splice(groupStart);
+      pending = [];
+      groupStart = -1;
+    }
+  };
+
+  for (const message of messages) {
+    if (message.role === "system") continue;
+    if (message.role === "assistant") {
+      dropIncomplete();
+      const calls = (message.tool_calls ?? []).map((call, index) => ({
+        id: `history-${result.length}-${index}`,
+        name: call.name,
+        args: call.args ?? {},
+      }));
+      groupStart = result.length;
+      pending = calls.map((call) => call.id);
+      result.push({
+        role: "assistant",
+        content: message.content,
+        toolCalls: calls.length > 0 ? calls : undefined,
+      });
+      continue;
+    }
+    if (message.role === "tool") {
+      if (pending.length === 0) continue;
+      const id = pending.shift();
+      result.push({
+        role: "tool",
+        content: message.content,
+        toolCallId: id,
+      });
+      continue;
+    }
+    if (message.role === "user") {
+      dropIncomplete();
+      result.push({ role: "user", content: message.content });
+    }
+  }
+  dropIncomplete();
+  return result;
+}
+
+interface SessionContext {
+  session: Session | undefined;
+  history: ChatMessage[];
+}
+
+async function latestSession(ctx: Ctx): Promise<string | undefined> {
+  const sessions = await listSessions({
+    penguinHome: ctx.penguinHome,
+    workspace: ctx.workspace,
+  });
+  return sessions[0]?.id;
+}
+
+async function resolveSession(
+  ctx: Ctx,
+  providerModel: string,
+  prompt: string,
+): Promise<SessionContext> {
+  if (boolFlag(ctx.flags, "no-session")) return { session: undefined, history: [] };
+
+  let id = stringFlag(ctx.flags, "session") ?? stringFlag(ctx.flags, "resume");
+  if (boolFlag(ctx.flags, "continue") && !id) id = await latestSession(ctx);
+  if (id && id !== "new") {
+    const session = await loadSession({
+      id,
+      penguinHome: ctx.penguinHome,
+      workspace: ctx.workspace,
+    });
+    if (session.workspace !== ctx.workspace) {
+      throw new Error(
+        `Session ${session.id} belongs to ${session.workspace}; use --cwd ${session.workspace} to resume it`,
+      );
+    }
+    return { session, history: sessionHistory(session.messages) };
+  }
+
+  const session = await createSession({
+    workspace: ctx.workspace,
+    model: providerModel,
+    penguinHome: ctx.penguinHome,
+    title: prompt.slice(0, 80) || "Code Penguin session",
+  });
+  return { session, history: [] };
+}
+
+function sessionEventFor(message: ChatMessage): Omit<SessionEvent, "timestamp"> {
+  if (message.role === "assistant") {
+    return {
+      type: "assistant",
+      role: "assistant",
+      content: message.content,
+      tool_calls: message.toolCalls?.map((call) => ({ name: call.name, args: call.args })),
+    };
+  }
+  if (message.role === "tool") {
+    return {
+      type: "tool",
+      role: "tool",
+      content: message.content,
+      tool_call_id: message.toolCallId,
+    };
+  }
+  return {
+    type: "user",
+    role: "user",
+    content: message.content,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Run                                                                         */
+/* -------------------------------------------------------------------------- */
+
+interface RunOptions {
+  planOnly?: boolean;
+}
+
+function collectPrompt(ctx: Ctx): string {
+  const file = stringFlag(ctx.flags, "file") ?? stringFlag(ctx.flags, "prompt-file");
+  if (file) {
+    const resolved = path.resolve(ctx.workspace, expandHome(file));
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+      throw new Error(`Prompt file must be a regular file smaller than 2 MiB: ${file}`);
+    }
+    return fs.readFileSync(resolved, "utf8");
+  }
+  const message = stringFlag(ctx.flags, "message");
+  const positional = ctx.args.join(" ").trim();
+  if (message && positional) return `${message}\n\n${positional}`;
+  return (message ?? positional).trim();
+}
+
+async function readStdinPrompt(ctx: Ctx): Promise<string> {
+  let data = "";
+  for await (const chunk of ctx.stdin) {
+    data += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+    if (data.length > 4 * 1024 * 1024) throw new Error("stdin prompt is larger than 4 MiB");
+  }
+  return data.trim();
+}
+
+function resultExitCode(result: LoopResult): number {
+  if (result.stopReason === "aborted") return 130;
+  if (result.stopReason === "max-turns") return 1;
+  return 0;
+}
+
+function printRunResult(
+  ctx: Ctx,
+  result: LoopResult,
+  model: string,
+  session: Session | undefined,
+): void {
+  if (boolFlag(ctx.flags, "json")) {
+    jsonLine(ctx.stdout, {
+      type: "result",
+      success: result.stopReason === "complete",
+      content: result.finalContent,
+      model,
+      sessionId: session?.id,
+      turns: result.turns,
+      usage: result.usage,
+      stopReason: result.stopReason,
+    });
+    return;
+  }
+  if (result.finalContent) line(ctx.stdout, result.finalContent);
+  if (session) line(ctx.stderr, `session: ${session.id}`);
+  if (result.stopReason === "max-turns") {
+    line(ctx.stderr, `stopped after the ${result.turns}-turn limit`);
+  } else if (result.stopReason === "aborted") {
+    line(ctx.stderr, "aborted");
+  }
+}
+
+async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
+  const config = await readConfig(ctx);
+  const prepared = await prepareProvider(ctx, config);
+  const security = await buildSecurity(
+    ctx,
+    config,
+    options.planOnly ? "plan" : undefined,
+  );
+
+  let prompt = collectPrompt(ctx);
+  if (!prompt && !ctx.stdin.isTTY) prompt = await readStdinPrompt(ctx);
+  if (boolFlag(ctx.flags, "json") && !prompt) {
+    throw new Error("--json requires a prompt (interactive mode cannot emit one JSON result)");
+  }
+  if (!prompt && !ctx.stdin.isTTY) {
+    throw new Error("no prompt supplied (pass a prompt or pipe one on stdin)");
+  }
+
+  const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
+  const mcp = await connectConfiguredMcp(
+    ctx,
+    config,
+    security.sandbox.sanitizeEnv(process.env),
+  );
+  const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 20, 1, 500);
+  const temperature = stringFlag(ctx.flags, "temperature")
+    ? Number(stringFlag(ctx.flags, "temperature"))
+    : config.model?.temperature;
+  if (temperature !== undefined && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
+    throw new Error("--temperature must be between 0 and 2");
+  }
+  const allowedTools = stringFlag(ctx.flags, "allowed-tools")
+    ?.split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+  const ui = makeUi(ctx);
+  const approver = makeApprover(ctx, security);
+  const subagents = options.planOnly ? undefined : new SubagentManager();
+  const controller = new AbortController();
+  const onSigint = (): void => controller.abort();
+  process.on("SIGINT", onSigint);
+
+  let history = sessionCtx.history;
+  let checkpoint: CheckpointMeta | undefined;
+  try {
+    if (boolFlag(ctx.flags, "checkpoint")) {
+      const store = await createCheckpointStore({
+        workspace: ctx.workspace,
+        penguinHome: ctx.penguinHome,
+      });
+      checkpoint = await store.capture(`before ${options.planOnly ? "plan" : "run"}: ${prompt.slice(0, 80)}`);
+      if (!boolFlag(ctx.flags, "json")) line(ctx.stderr, `checkpoint: ${checkpoint.id}`);
+    }
+
+    const runOnce = async (task: string): Promise<LoopResult> => {
+      const onMessage = async (message: ChatMessage): Promise<void> => {
+        if (!sessionCtx.session) return;
+        await appendSessionEvent(sessionCtx.session, sessionEventFor(message));
+      };
+      return runAgentLoop({
+        prompt: task,
+        workspace: ctx.workspace,
+        history,
+        provider: prepared.provider,
+        model: prepared.model,
+        maxTurns,
+        temperature,
+        permissionMode: security.mode,
+        permissionEngine: security.permissions,
+        sandboxManager: security.sandbox,
+        hookManager: security.hooks,
+        memoryManager: security.memory,
+        approveTool: approver,
+        ui,
+        mcpManager: mcp,
+        subagentManager: subagents,
+        subagents: subagents ? DEFAULT_SUBAGENTS : undefined,
+        allowedTools,
+        env: process.env,
+        signal: controller.signal,
+        onMessage,
+      });
+    };
+
+    let result: LoopResult;
+    if (prompt) {
+      result = await runOnce(prompt);
+      history = result.messages.filter((message) => message.role !== "system");
+      printRunResult(ctx, result, prepared.model, sessionCtx.session);
+      if (result.stopReason === "aborted") return 130;
+      return resultExitCode(result);
+    }
+
+    if (boolFlag(ctx.flags, "json")) throw new Error("--json cannot be combined with interactive mode");
+    line(ctx.stdout, `Code Penguin ${VERSION} - ${prepared.model}`);
+    line(ctx.stdout, `workspace: ${ctx.workspace}`);
+    if (sessionCtx.session) line(ctx.stdout, `session: ${sessionCtx.session.id}`);
+    line(ctx.stdout, "Type /exit to quit. Ctrl-C aborts the current turn.");
+    line(ctx.stdout, "");
+    while (!controller.signal.aborted) {
+      let task: string;
+      try {
+        task = (await askLine(ctx, "penguin> ")).trim();
+      } catch {
+        break;
+      }
+      if (!task) continue;
+      if (task === "/exit" || task === "/quit") break;
+      result = await runOnce(task);
+      history = result.messages.filter((message) => message.role !== "system");
+      printRunResult(ctx, result, prepared.model, sessionCtx.session);
+      if (result.stopReason === "aborted") return 130;
+    }
+    return 0;
+  } finally {
+    process.off("SIGINT", onSigint);
+    await mcp?.closeAll().catch(() => undefined);
+    if (checkpoint && !boolFlag(ctx.flags, "json")) {
+      line(ctx.stderr, `rewind with: penguin checkpoint rewind ${checkpoint.id} --yes`);
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Doctor                                                                      */
+/* -------------------------------------------------------------------------- */
+
+interface DoctorCheck {
+  name: string;
+  status: "ok" | "warn" | "fail";
+  detail: string;
+}
+
+function commandExists(command: string, envPath = process.env.PATH ?? ""): boolean {
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, command);
+    try {
+      fs.accessSync(candidate, fsConstants.X_OK);
+      return true;
+    } catch {
+      // keep looking
+    }
+  }
+  return false;
+}
+
+async function runDoctor(ctx: Ctx): Promise<number> {
+  const checks: DoctorCheck[] = [];
+  const nodeMajor = Number(process.version.slice(1).split(".")[0]);
+  checks.push({
+    name: "Node.js",
+    status: nodeMajor >= 20 ? "ok" : "fail",
+    detail: `${process.version} (>=20 required)`,
+  });
+  checks.push({
+    name: "Platform",
+    status: process.platform === "linux" && process.arch === "x64" ? "ok" : "fail",
+    detail: `${process.platform}/${process.arch} (linux/x64 supported)`,
+  });
+  for (const tool of ["node", "npm", "git"]) {
+    checks.push({
+      name: `tool:${tool}`,
+      status: commandExists(tool) ? "ok" : "warn",
+      detail: commandExists(tool) ? "found" : "not found on PATH",
+    });
+  }
+  for (const tool of ["rg", "bwrap", "tmux", "curl"]) {
+    checks.push({
+      name: `optional:${tool}`,
+      status: commandExists(tool) ? "ok" : "warn",
+      detail: commandExists(tool) ? "found" : "not found (optional)",
+    });
+  }
+
+  let config: PenguinConfig | undefined;
+  try {
+    config = await readConfig(ctx);
+    checks.push({ name: "config", status: "ok", detail: "valid layered configuration" });
+  } catch (error) {
+    checks.push({ name: "config", status: "fail", detail: messageOf(error) });
+  }
+  if (config) {
+    const keyNames = [
+      config.model?.apiKeyEnv,
+      "PENGUIN_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+    ].filter((name): name is string => Boolean(name));
+    const configured = [...new Set(keyNames)].some((name) => Boolean(process.env[name]));
+    checks.push({
+      name: "api-key",
+      status: configured || config.model?.provider === "ollama" || config.model?.provider === "mock" ? "ok" : "warn",
+      detail: configured
+        ? "credential environment variable is set (value hidden)"
+        : "no credential env var set; mock/ollama do not need one",
+    });
+    checks.push({
+      name: "sandbox",
+      status: "ok",
+      detail: `${config.sandbox?.mode ?? "workspace-write"} file confinement; OS-level bwrap is not enabled by default`,
+    });
+  }
+  try {
+    fs.accessSync(ctx.workspace, fsConstants.W_OK);
+    checks.push({ name: "workspace", status: "ok", detail: `${ctx.workspace} is writable` });
+  } catch {
+    checks.push({ name: "workspace", status: "warn", detail: `${ctx.workspace} is not writable` });
+  }
+
+  if (boolFlag(ctx.flags, "json")) {
+    jsonLine(ctx.stdout, { ok: !checks.some((c) => c.status === "fail"), checks });
+  } else {
+    line(ctx.stdout, "Code Penguin Doctor");
+    line(ctx.stdout, "===================");
+    for (const check of checks) {
+      const marker = check.status === "ok" ? "[OK]" : check.status === "warn" ? "[WARN]" : "[FAIL]";
+      line(ctx.stdout, `${marker.padEnd(7)} ${check.name}: ${check.detail}`);
+    }
+    line(ctx.stdout);
+    line(ctx.stdout, checks.some((c) => c.status === "fail") ? "Result: failures found" : "Result: environment is usable");
+  }
+  return checks.some((c) => c.status === "fail") ? 1 : 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Init / sessions / config / MCP / checkpoints                                */
+/* -------------------------------------------------------------------------- */
+
+async function initCommand(ctx: Ctx): Promise<number> {
+  const settingsDir = path.join(ctx.workspace, ".penguin");
+  const settingsFile = path.join(settingsDir, "settings.json");
+  const memoryFile = path.join(ctx.workspace, "PENGUIN.md");
+  const force = boolFlag(ctx.flags, "force");
+  if (fs.existsSync(settingsFile) && !force) {
+    throw new Error(`${settingsFile} already exists (use --force to replace it)`);
+  }
+  await fsPromises.mkdir(settingsDir, { recursive: true });
+  const project: Partial<PenguinConfig> = {
+    version: 1,
+    permissions: { mode: "default", default: "ask" },
+  };
+  await fsPromises.writeFile(settingsFile, JSON.stringify(project, null, 2) + "\n", "utf8");
+  let memoryCreated = false;
+  if (!fs.existsSync(memoryFile) || force) {
+    await fsPromises.writeFile(
+      memoryFile,
+      [
+        "# PENGUIN.md",
+        "",
+        "Project instructions for Code Penguin. Keep this file concise.",
+        "",
+        "## Build and test",
+        "",
+        "- Add the exact build and test commands here.",
+        "- Never claim a command passed unless it was actually run.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    memoryCreated = true;
+  }
+  if (boolFlag(ctx.flags, "json")) {
+    jsonLine(ctx.stdout, {
+      initialized: true,
+      settings: settingsFile,
+      memory: memoryFile,
+      memoryCreated,
+    });
+  } else {
+    line(ctx.stdout, `initialized ${settingsFile}`);
+    line(ctx.stdout, `${memoryCreated ? "created" : "kept existing"} memory ${memoryFile}`);
+  }
+  return 0;
+}
+
+function formatSessionTable(
+  sessions: Awaited<ReturnType<typeof listSessions>>,
+): string {
+  if (sessions.length === 0) return "no sessions\n";
+  const lines = ["ID                         UPDATED                  MSGS  TITLE"];
+  for (const session of sessions) {
+    lines.push(
+      `${session.id.padEnd(26)} ${session.updatedAt.slice(0, 19).padEnd(24)} ` +
+        `${String(session.messageCount).padStart(4)}  ${session.title ?? ""}`,
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function sessionCommand(ctx: Ctx): Promise<number> {
+  const sub = ctx.args.shift() ?? "list";
+  if (sub === "list" || sub === "ls") {
+    const sessions = await listSessions({
+      penguinHome: ctx.penguinHome,
+      workspace: boolFlag(ctx.flags, "all") ? undefined : ctx.workspace,
+    });
+    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, sessions);
+    else write(ctx.stdout, formatSessionTable(sessions));
+    return 0;
+  }
+  const id = ctx.args.shift();
+  if (!id) throw new Error(`session ${sub} requires a session id`);
+  if (sub === "show") {
+    const session = await loadSession({ id, penguinHome: ctx.penguinHome, workspace: ctx.workspace });
+    if (boolFlag(ctx.flags, "json")) {
+      jsonLine(ctx.stdout, session);
+    } else {
+      line(ctx.stdout, `session ${session.id}`);
+      line(ctx.stdout, `workspace ${session.workspace}`);
+      line(ctx.stdout, `model ${session.model}`);
+      line(ctx.stdout, `events ${session.events.length}`);
+      for (const event of session.events.slice(-20)) {
+        const text = (event.content ?? "").replace(/\s+/g, " ").slice(0, 180);
+        line(ctx.stdout, `${event.type.padEnd(9)} ${text}`);
+      }
+    }
+    return 0;
+  }
+  if (sub === "export") {
+    const session = await loadSession({ id, penguinHome: ctx.penguinHome, workspace: ctx.workspace });
+    const markdown = exportSessionMarkdown(session);
+    const output = stringFlag(ctx.flags, "output");
+    if (output) {
+      const file = path.resolve(ctx.workspace, expandHome(output));
+      await fsPromises.writeFile(file, markdown, "utf8");
+      line(ctx.stdout, file);
+    } else {
+      write(ctx.stdout, markdown);
+    }
+    return 0;
+  }
+  if (sub === "delete" || sub === "rm") {
+    if (!boolFlag(ctx.flags, "yes")) {
+      if (!ctx.stdin.isTTY) throw new Error("session delete requires --yes in non-interactive mode");
+      const answer = await askLine(ctx, `Delete ${id}? type the session id: `);
+      if (answer.trim() !== id) throw new Error("session deletion cancelled");
+    }
+    await deleteSession({ id, penguinHome: ctx.penguinHome });
+    line(ctx.stdout, `deleted ${id}`);
+    return 0;
+  }
+  if (sub === "resume") {
+    ctx.flags.resume = id;
+    ctx.args = ctx.args.slice(0);
+    return runCommand(ctx);
+  }
+  throw new Error(`unknown session command: ${sub}`);
+}
+
+function parseConfigValue(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function assertSafeConfigPath(key: string): void {
+  if (/(?:secret|token|password|passwd|api[_-]?key)(?!env)/i.test(key) && !/apiKeyEnv$/i.test(key)) {
+    throw new Error(
+      `refusing to persist secret-like key "${key}"; store only the environment variable name in model.apiKeyEnv`,
+    );
+  }
+}
+
+async function configCommand(ctx: Ctx): Promise<number> {
+  const sub = ctx.args.shift() ?? "show";
+  const configFile = path.join(ctx.penguinHome, "penguin.json");
+  const projectFile = path.join(ctx.workspace, ".penguin", "settings.json");
+  if (sub === "path" || sub === "paths") {
+    line(ctx.stdout, `user: ${configFile}`);
+    line(ctx.stdout, `project: ${projectFile}`);
+    return 0;
+  }
+  const config = await readConfig(ctx);
+  if (sub === "show" || sub === "list") {
+    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, config);
+    else {
+      const walk = (value: unknown, prefix = ""): void => {
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          for (const [key, child] of Object.entries(value)) walk(child, prefix ? `${prefix}.${key}` : key);
+        } else {
+          line(ctx.stdout, `${prefix} = ${Array.isArray(value) ? JSON.stringify(value) : String(value)}`);
+        }
+      };
+      walk(config);
+    }
+    return 0;
+  }
+  if (sub === "get") {
+    const key = ctx.args.shift();
+    if (!key) throw new Error("config get requires a key");
+    const value = getConfigValue(config, key);
+    if (value === undefined) throw new Error(`config key not found: ${key}`);
+    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, value);
+    else line(ctx.stdout, typeof value === "string" ? value : JSON.stringify(value));
+    return 0;
+  }
+  if (sub === "set") {
+    const key = ctx.args.shift();
+    const raw = ctx.args.join(" ").trim();
+    if (!key || raw === "") throw new Error("config set requires <key> <value>");
+    assertSafeConfigPath(key);
+    const updated = setConfigValue(config, key, parseConfigValue(raw));
+    // Re-run layered loading with the edited object as the final override to
+    // reuse the same validation rules as normal startup.
+    await loadConfig({
+      workspace: ctx.workspace,
+      penguinHome: ctx.penguinHome,
+      overrides: updated,
+    });
+    await saveProjectConfig(ctx.workspace, updated);
+    line(ctx.stdout, `${key} updated in ${projectFile}`);
+    return 0;
+  }
+  throw new Error(`unknown config command: ${sub}`);
+}
+
+async function mcpCommand(ctx: Ctx): Promise<number> {
+  const config = await readConfig(ctx);
+  const defs = mcpDefs(config);
+  const sub = ctx.args.shift() ?? "list";
+  if (sub === "list" || sub === "ls") {
+    const rows = Object.entries(defs).map(([name, def]) => ({
+      name,
+      transport: def.transport,
+      target: def.transport === "stdio" ? [def.command, ...(def.args ?? [])].filter(Boolean).join(" ") : def.url,
+      disabled: Boolean(def.disabled),
+    }));
+    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, rows);
+    else if (rows.length === 0) line(ctx.stdout, "no MCP servers configured");
+    else for (const row of rows) line(ctx.stdout, `${row.disabled ? "off" : "on "} ${row.name} (${row.transport}) ${row.target ?? ""}`);
+    return 0;
+  }
+  if (Object.keys(defs).length === 0) throw new Error("no MCP servers configured");
+
+  const manager = new McpManager();
+  const result = await manager.connectAll(defs);
+  try {
+    for (const failure of result.errors) line(ctx.stderr, `MCP unavailable: ${failure.server}: ${failure.error}`);
+    if (result.connected.length === 0) throw new Error("no MCP servers connected");
+    if (sub === "tools") {
+      const tools = await manager.tools();
+      if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, tools);
+      else for (const tool of tools) line(ctx.stdout, `${tool.name}\t${tool.description}`);
+      return 0;
+    }
+    if (sub === "test") {
+      const name = ctx.args.shift();
+      if (name && !manager.list().includes(name)) throw new Error(`MCP server not connected: ${name}`);
+      line(ctx.stdout, `connected: ${manager.list().join(", ")}`);
+      for (const tool of await manager.tools()) line(ctx.stdout, `  tool ${tool.name}`);
+      return 0;
+    }
+    if (sub === "call") {
+      const tool = ctx.args.shift();
+      const rawArgs = ctx.args.join(" ") || "{}";
+      if (!tool) throw new Error("mcp call requires a qualified tool name");
+      let args: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("object required");
+        args = parsed as Record<string, unknown>;
+      } catch {
+        throw new Error("mcp call arguments must be a JSON object");
+      }
+      const resultValue = await manager.callTool(tool, args);
+      if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, resultValue);
+      else for (const block of resultValue.content) {
+        line(ctx.stdout, block.type === "text" ? block.text : JSON.stringify(block));
+      }
+      return resultValue.isError ? 1 : 0;
+    }
+    throw new Error(`unknown mcp command: ${sub}`);
+  } finally {
+    await manager.closeAll();
+  }
+}
+
+async function checkpointStore(ctx: Ctx): Promise<CheckpointStore> {
+  return createCheckpointStore({
+    workspace: ctx.workspace,
+    penguinHome: ctx.penguinHome,
+  });
+}
+
+async function checkpointCommand(ctx: Ctx): Promise<number> {
+  const sub = ctx.args.shift() ?? "list";
+  const store = await checkpointStore(ctx);
+  if (sub === "list" || sub === "ls") {
+    const checkpoints = (await store.list()).filter(
+      (item) => boolFlag(ctx.flags, "all") || item.workspace === ctx.workspace,
+    );
+    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, checkpoints);
+    else if (checkpoints.length === 0) line(ctx.stdout, "no checkpoints for this workspace");
+    else for (const item of checkpoints) line(ctx.stdout, `${item.id}  ${item.createdAt}  ${item.fileCount} files  ${item.label}`);
+    return 0;
+  }
+  if (sub === "create") {
+    const label = stringFlag(ctx.flags, "label") ?? `manual ${new Date().toISOString()}`;
+    const meta = await store.capture(label);
+    if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, meta);
+    else line(ctx.stdout, `${meta.id} created (${meta.fileCount} files, ${meta.totalBytes} bytes)`);
+    return 0;
+  }
+  if (sub === "rewind" || sub === "restore") {
+    const id = ctx.args.shift();
+    if (!id) throw new Error("checkpoint rewind requires a checkpoint id");
+    if (!boolFlag(ctx.flags, "yes")) {
+      if (!ctx.stdin.isTTY) throw new Error("checkpoint rewind requires --yes in non-interactive mode");
+      const answer = await askLine(ctx, `Restore ${id}? type the checkpoint id: `);
+      if (answer.trim() !== id) throw new Error("checkpoint rewind cancelled");
+    }
+    await store.rewind(id, id);
+    line(ctx.stdout, `restored ${id}`);
+    return 0;
+  }
+  throw new Error(`unknown checkpoint command: ${sub}`);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Main                                                                        */
+/* -------------------------------------------------------------------------- */
+
+async function dispatch(ctx: Ctx): Promise<number> {
+  switch (ctx.command) {
+    case "":
+    case "help":
+      write(ctx.stdout, HELP_TEXT);
+      return 0;
+    case "version":
+      line(ctx.stdout, `penguin version ${VERSION}`);
+      return 0;
+    case "run":
+    case "chat":
+      return runCommand(ctx);
+    case "plan":
+      return runCommand(ctx, { planOnly: true });
+    case "resume": {
+      const id = ctx.args.shift();
+      if (!id) throw new Error("resume requires a session id (or use run --continue)");
+      ctx.flags.resume = id;
+      return runCommand(ctx);
+    }
+    case "doctor":
+      return runDoctor(ctx);
+    case "init":
+      return initCommand(ctx);
+    case "session":
+      return sessionCommand(ctx);
+    case "config":
+      return configCommand(ctx);
+    case "mcp":
+      return mcpCommand(ctx);
+    case "checkpoint":
+      return checkpointCommand(ctx);
+    default:
+      throw new Error(`unknown command: ${ctx.command}`);
+  }
 }
 
 export async function main(opts: MainOptions = {}): Promise<number> {
   const argv = opts.argv ?? [];
-  const stdout = opts.stdout ?? process.stdout;
-  const stderr = opts.stderr ?? process.stderr;
-  const { command, flags } = parseArgs(argv);
+  const stdin = opts.stdin ?? (process.stdin as CliInput);
+  const stdout = opts.stdout ?? (process.stdout as CliOutput);
+  const stderr = opts.stderr ?? (process.stderr as CliOutput);
 
-  if (flags.version === true || command === "version") {
-    stdout.write(`penguin version ${VERSION}\n`);
-    return 0;
-  }
-
-  if (flags.help === true || command === "help" || argv.length === 0) {
-    stdout.write(HELP_TEXT);
-    return 0;
-  }
-
-  if (command === "doctor") {
-    return runDoctor(stdout, stderr);
-  }
-
-  if (KNOWN_COMMANDS.has(command)) {
-    stdout.write(`${command}: not implemented yet\n`);
-    return 0;
-  }
-
-  stderr.write(`unknown command: ${command}\n`);
-  return 1;
-}
-
-function checkCommand(cmd: string): boolean {
+  let parsed: ParsedArgs;
   try {
-    execSync(`which ${cmd}`, { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function runDoctor(stdout: NodeJS.WriteStream, stderr: NodeJS.WriteStream): number {
-  const lines: string[] = [];
-  let warnings = 0;
-
-  lines.push("Penguin Doctor - Environment Health Check");
-  lines.push("==========================================");
-  lines.push("");
-
-  // Node.js version
-  const nodeVer = process.version;
-  const nodeMajor = parseInt(nodeVer.slice(1).split(".")[0], 10);
-  if (nodeMajor >= 20) {
-    lines.push(`  [OK]   Node.js ${nodeVer} (>= 20 required)`);
-  } else {
-    lines.push(`  [FAIL] Node.js ${nodeVer} (>= 20 required)`);
-    warnings++;
+    parsed = parseArgs(argv);
+  } catch (error) {
+    line(stderr, `penguin: ${messageOf(error)}`);
+    return 1;
   }
 
-  // Platform
-  const platform = `${process.platform}/${process.arch}`;
-  if (process.platform === "linux" && process.arch === "x64") {
-    lines.push(`  [OK]   Platform: ${platform}`);
-  } else {
-    lines.push(`  [WARN] Platform: ${platform} (optimized for linux/x64)`);
-    warnings++;
+  if (parsed.flags.version === true) {
+    line(stdout, `penguin version ${VERSION}`);
+    return 0;
+  }
+  if (parsed.flags.help === true && parsed.command && parsed.command !== "help") {
+    write(stdout, HELP_TEXT);
+    return 0;
   }
 
-  // Required tools
-  const requiredTools = ["git", "node"];
-  const optionalTools = ["rg", "tmux", "docker", "bwrap", "sqlite3", "curl"];
+  let workspace: string;
+  try {
+    workspace = workspaceFromFlags(parsed.flags);
+    const stat = fs.statSync(workspace);
+    if (!stat.isDirectory()) throw new Error("not a directory");
+  } catch (error) {
+    line(stderr, `penguin: workspace is not a directory: ${workspaceFromFlags(parsed.flags)} (${messageOf(error)})`);
+    return 1;
+  }
 
-  lines.push("");
-  lines.push("Required tools:");
-  for (const tool of requiredTools) {
-    if (checkCommand(tool)) {
-      lines.push(`  [OK]   ${tool}`);
+  const ctx: Ctx = {
+    argv,
+    command: parsed.command,
+    args: parsed.args,
+    flags: parsed.flags,
+    stdin,
+    stdout,
+    stderr,
+    workspace,
+    penguinHome: penguinHomeFromEnv(),
+  };
+
+  try {
+    return await dispatch(ctx);
+  } catch (error) {
+    if (boolFlag(parsed.flags, "json")) {
+      jsonLine(stderr, { type: "error", error: messageOf(error) });
     } else {
-      lines.push(`  [FAIL] ${tool} not found`);
-      warnings++;
+      line(stderr, `penguin: ${messageOf(error)}`);
     }
-  }
-
-  lines.push("");
-  lines.push("Optional tools:");
-  for (const tool of optionalTools) {
-    if (checkCommand(tool)) {
-      lines.push(`  [OK]   ${tool}`);
-    } else {
-      lines.push(`  [--]   ${tool} not found (optional)`);
+    if (process.env.PENGUIN_LOG === "debug" && error instanceof Error && error.stack) {
+      line(stderr, error.stack);
     }
+    return 1;
   }
-
-  // API key check
-  lines.push("");
-  lines.push("Configuration:");
-  const apiKey = process.env.PENGUIN_API_KEY ?? process.env.DEEPSEEK_API_KEY ?? process.env.OPENAI_API_KEY;
-  if (apiKey) {
-    lines.push("  [OK]   API key detected (value hidden)");
-  } else {
-    lines.push("  [WARN] No API key set (PENGUIN_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY)");
-    warnings++;
-  }
-
-  // Config file
-  const homeDir = process.env.HOME ?? "";
-  const configPath = homeDir ? path.join(homeDir, ".penguin", "config.json") : "";
-  if (configPath && fs.existsSync(configPath)) {
-    lines.push(`  [OK]   Config: ${configPath}`);
-  } else {
-    lines.push("  [--]   No user config found (~/.penguin/config.json), using defaults");
-  }
-
-  // Workspace memory files
-  const cwd = process.cwd();
-  for (const memFile of ["PENGUIN.md", "AGENTS.md"]) {
-    const memPath = path.join(cwd, memFile);
-    if (fs.existsSync(memPath)) {
-      lines.push(`  [OK]   Memory: ${memPath}`);
-    }
-  }
-
-  // Sandbox mode
-  lines.push("");
-  lines.push("Security:");
-  lines.push("  [OK]   Default sandbox: workspace-write");
-  lines.push("  [OK]   Permission engine: loaded");
-  lines.push("  [OK]   Hook manager: loaded");
-
-  lines.push("");
-  if (warnings === 0) {
-    lines.push("Result: All checks passed.");
-  } else {
-    lines.push(`Result: ${warnings} warning(s)/failure(s) found.`);
-  }
-  lines.push("");
-
-  stdout.write(lines.join("\n"));
-  return warnings > 0 ? 1 : 0;
 }

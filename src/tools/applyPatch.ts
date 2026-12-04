@@ -2,7 +2,14 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveToolPath, writeAtomic, ensureParentDir, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
+import {
+  resolveToolPath,
+  writeAtomic,
+  ensureParentDir,
+  type WorkspaceArg,
+  resolveWorkspace,
+  isReadOnly,
+} from "./fsutil.js";
 
 export interface ApplyPatchArgs {
   patch: string;
@@ -88,6 +95,12 @@ function parsePatch(patch: string): ParsedPatch {
     const line = lines[i];
     if (line === END) break;
     if (line.trim() === "") {
+      i += 1;
+      continue;
+    }
+    // Codex's optional end-of-file anchor is a marker, not an operation.
+    // Hunk application works on arrays, so the anchor does not alter matching.
+    if (line === EOF_MARKER) {
       i += 1;
       continue;
     }
@@ -207,7 +220,7 @@ function applyHunks(original: string, hunks: Hunk[], filePath: string): string {
     }
     if (matchAt === -1) {
       throw new Error(
-        `applyPatch: hunk ${JSON.stringify(hunk.header)} does not match file ${filePath} (context/removal lines not found)`,
+        `applyPatch: Unmatched hunk ${JSON.stringify(hunk.header)} in ${filePath}: patch does not match (context/removal lines not found)`,
       );
     }
     // Copy untouched lines up to the match.
@@ -225,6 +238,7 @@ export async function applyPatch(
   args: ApplyPatchArgs,
   ctx?: WorkspaceArg,
 ): Promise<ApplyPatchResult> {
+  if (isReadOnly(ctx)) throw new Error("applyPatch: denied by read-only context");
   const ws = resolveWorkspace(ctx);
   const patch = args.patch;
   if (typeof patch !== "string" || patch.trim().length === 0) {

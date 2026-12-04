@@ -190,10 +190,11 @@ export async function grep(args: GrepArgs, ctx?: WorkspaceArg): Promise<GrepResu
     const sorted = ripgrep.slice(0, cap).sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
     return { matches: sorted, truncated: ripgrep.length > cap, engine: "ripgrep" };
   }
-  const matches = (await fallbackSearch(ws, target, args.pattern, useRegex, cap + 1))
+  const fallback = await fallbackSearch(ws, target, args.pattern, useRegex, cap + 1);
+  const matches = fallback
     .slice(0, cap)
     .sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-  return { matches, truncated: matches.length > cap, engine: "fallback" };
+  return { matches, truncated: fallback.length > cap, engine: "fallback" };
 }
 
 TOOL_REGISTRY.set(grepSpec.name, grepSpec);

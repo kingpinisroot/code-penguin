@@ -77,9 +77,9 @@ Expected version output:
 penguin version 0.1.0
 ```
 
-`penguin doctor` prints the environment report. It exits with status 1 when it
-reports warnings (for example when no API key is configured); the report itself
-is still useful and does not mean the installation failed.
+`penguin doctor` prints the environment report. It exits with status 1 only when
+a required check fails; optional warnings (for example an optional tool or an
+unconfigured API key) do not invalidate the installation.
 
 ## npm global route
 
