@@ -1,85 +1,85 @@
-// PENGUIN: editFile tool - strict string replacement in a file.
-import { promises as fs } from "node:fs";
-import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
-
-const MAX_EDIT_BYTES = 2 * 1024 * 1024; // 2 MiB cap
+import type { ToolSpec } from "./types.js";
+import { TOOL_REGISTRY } from "./types.js";
+import { resolveToolPath, readCapped, writeAtomic, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
 
 export interface EditFileArgs {
   path: string;
-  old_string: string;
-  new_string?: string;
-  replace_all?: boolean;
+  oldString: string;
+  newString: string;
+  /** Replace every occurrence. Defaults to false. */
+  replaceAll?: boolean;
 }
 
 export interface EditFileResult {
-  ok: boolean;
+  path: string;
   replacements: number;
 }
 
-export async function editFile(args: EditFileArgs, context?: ToolContext): Promise<EditFileResult> {
-  if (context?.readOnly) {
-    throw new Error("editFile is not allowed in read-only context");
-  }
-  const workspace = context?.workspace ?? process.cwd();
-  const { path: filePath, old_string, new_string = "", replace_all = false } = args;
-  if (old_string === undefined) {
-    throw new Error("old_string is required");
-  }
-
-  const fullPath = await resolveSafePath(workspace, filePath, { allowAbsoluteWithinWorkspace: true });
-  let data: Buffer;
-  try {
-    data = await fs.readFile(fullPath);
-  } catch {
-    throw new Error(`File not found: ${filePath}`);
-  }
-  if (data.byteLength > MAX_EDIT_BYTES) {
-    throw new Error(`File too large to edit: ${data.byteLength} bytes`);
-  }
-  const text = data.toString("utf8");
-
-  let replacements = 0;
-  let result: string;
-  if (replace_all) {
-    const parts = text.split(old_string);
-    if (parts.length <= 1) {
-      throw new Error(`old_string not found in file: ${filePath}`);
-    }
-    replacements = parts.length - 1;
-    result = parts.join(new_string);
-  } else {
-    const first = text.indexOf(old_string);
-    const last = text.lastIndexOf(old_string);
-    if (first === -1) {
-      throw new Error(`old_string not found in file: ${filePath}`);
-    }
-    if (first !== last) {
-      throw new Error(`old_string appears more than once; set replace_all=true to replace all`);
-    }
-    replacements = 1;
-    result = text.slice(0, first) + new_string + text.slice(first + old_string.length);
-  }
-
-  if (result === text) {
-    throw new Error("No-op edit: old_string equals new_string");
-  }
-
-  await fs.writeFile(fullPath, result, "utf8");
-  return { ok: true, replacements };
-}
-
-TOOL_REGISTRY.set("editFile", {
+export const editFileSpec: ToolSpec = {
   name: "editFile",
-  description: "Replace old_string with new_string in a file. old_string must appear exactly once unless replace_all is true. Refuses no-op edits and missing files.",
+  description:
+    "Replace an exact substring in a workspace file. The match must be unique unless replaceAll is set. The write is atomic.",
   inputSchema: {
     type: "object",
     properties: {
-      path: { type: "string", description: "Path to the file (relative to workspace)" },
-      old_string: { type: "string", description: "String to search for" },
-      new_string: { type: "string", description: "Replacement string (default empty)" },
-      replace_all: { type: "boolean", description: "Replace all occurrences instead of requiring exactly one" },
+      path: { type: "string", description: "File path relative to the workspace." },
+      oldString: { type: "string", description: "Exact text to find." },
+      newString: { type: "string", description: "Replacement text." },
+      replaceAll: { type: "boolean", description: "Replace every occurrence (default false)." },
     },
-    required: ["path", "old_string"],
+    required: ["path", "oldString", "newString"],
   },
-} as ToolSpec);
+};
+
+export async function editFile(
+  args: EditFileArgs,
+  ctx?: WorkspaceArg,
+): Promise<EditFileResult> {
+  const ws = resolveWorkspace(ctx);
+  const target = await resolveToolPath(ws, args.path);
+
+  if (args.oldString.length === 0) {
+    throw new Error("editFile: oldString must be non-empty");
+  }
+
+  const { content } = await readCapped(target);
+  let replacements = 0;
+  let updated: string;
+
+  if (args.replaceAll === true) {
+    const parts = content.split(args.oldString);
+    replacements = parts.length - 1;
+    if (replacements === 0) {
+      throw new Error(
+        `editFile: oldString not found in ${args.path}: ${JSON.stringify(args.oldString)}`,
+      );
+    }
+    updated = parts.join(args.newString);
+  } else {
+    const first = content.indexOf(args.oldString);
+    if (first === -1) {
+      throw new Error(
+        `editFile: oldString not found in ${args.path}: ${JSON.stringify(args.oldString)}`,
+      );
+    }
+    const second = content.indexOf(args.oldString, first + args.oldString.length);
+    if (second !== -1) {
+      throw new Error(
+        `editFile: oldString matches multiple times in ${args.path}; pass replaceAll=true or provide a longer, unique oldString`,
+      );
+    }
+    updated = content.slice(0, first) + args.newString + content.slice(first + args.oldString.length);
+    replacements = 1;
+  }
+
+  if (updated === content) {
+    throw new Error(
+      `editFile: no-op edit for ${args.path} (newString equals oldString or replacement is identical)`,
+    );
+  }
+
+  await writeAtomic(target, updated);
+  return { path: args.path, replacements };
+}
+
+TOOL_REGISTRY.set(editFileSpec.name, editFileSpec);

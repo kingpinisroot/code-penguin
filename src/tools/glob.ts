@@ -1,81 +1,157 @@
-// PENGUIN: glob tool - recursive file glob, deterministic and capped.
-import { promises as fs } from "node:fs";
-import type { Stats } from "node:fs";
-import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
-
-const MAX_GLOB_RESULTS = 500;
-const IGNORE_DIRS = new Set([".git", "node_modules", "dist"]);
+import path from "node:path";
+import fsp from "node:fs/promises";
+import type { ToolSpec } from "./types.js";
+import { TOOL_REGISTRY } from "./types.js";
+import { resolveToolPath, IGNORE_DIRS, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
 
 export interface GlobArgs {
   pattern: string;
-  cwd?: string; // resolved against workspace
+  /** Base directory to search, relative to the workspace. Defaults to "." */
+  path?: string;
+  /** Maximum number of results. Defaults to 500. */
+  maxResults?: number;
 }
 
 export interface GlobResult {
-  files: string[];
+  matches: string[];
+  truncated: boolean;
 }
 
-function matchPattern(name: string, pattern: string): boolean {
-  // Simple glob support: ** matches anything, * matches within a segment, ? single char.
-  const regex = new RegExp("^" + pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, "___GS___")
-    .replace(/\*/g, "[^/]*")
-    .replace(/___GS___/g, ".*")
-    .replace(/\?/g, "[^/]") + "$");
-  return regex.test(name);
-}
-
-async function walk(dir: string, pattern: string, base: string, out: string[]): Promise<void> {
-  if (out.length >= MAX_GLOB_RESULTS) return;
-  let entries: string[];
-  try {
-    entries = await fs.readdir(dir);
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (IGNORE_DIRS.has(entry)) continue;
-    const full = dir + "/" + entry;
-    const rel = base ? base + "/" + entry : entry;
-    let st: Stats;
-    try {
-      st = await fs.lstat(full);
-    } catch {
-      continue;
-    }
-    if (st.isSymbolicLink()) continue; // never follow symlinks in glob
-    if (st.isDirectory()) {
-      await walk(full, pattern, rel, out);
-    } else if (st.isFile()) {
-      if (matchPattern(rel, pattern) || matchPattern(entry, pattern)) {
-        out.push(rel);
-        if (out.length >= MAX_GLOB_RESULTS) return;
-      }
-    }
-  }
-}
-
-export async function globTool(args: GlobArgs, context?: ToolContext): Promise<GlobResult> {
-  const workspace = context?.workspace ?? process.cwd();
-  const cwd = args.cwd ?? ".";
-  const dir = await resolveSafePath(workspace, cwd, { allowAbsoluteWithinWorkspace: true });
-  const out: string[] = [];
-  await walk(dir, args.pattern, "", out);
-  out.sort();
-  return { files: out };
-}
-
-TOOL_REGISTRY.set("glob", {
+export const globSpec: ToolSpec = {
   name: "glob",
-  description: "Recursively find files matching a pattern, resolved against the workspace. Ignores .git, node_modules, dist. Results are sorted and capped at 500. Symlinks are not followed.",
+  description:
+    "Match files in the workspace using a glob pattern (supports *, **, ?). Deterministic and skips .git/node_modules/dist/.penguin.",
   inputSchema: {
     type: "object",
     properties: {
-      pattern: { type: "string", description: "Glob pattern (e.g., **/*.ts)" },
-      cwd: { type: "string", description: "Directory to search in (relative to workspace, default '.')" },
+      pattern: { type: "string", description: "Glob pattern such as '**/*.ts'." },
+      path: { type: "string", description: "Base directory to search (default '.')." },
+      maxResults: { type: "integer", minimum: 1, description: "Maximum results (default 500)." },
     },
     required: ["pattern"],
   },
-} as ToolSpec);
+};
+
+/** Convert a simple glob to a RegExp supporting *, **, ?, and [abc]/[a-z]. */
+function globToRegExp(glob: string): RegExp {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") {
+      if (glob[i + 1] === "*") {
+        if (glob[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 2;
+        } else {
+          re += ".*";
+          i += 1;
+        }
+      } else {
+        re += "[^/]*";
+      }
+    } else if (c === "?") {
+      re += "[^/]";
+    } else if (c === "[") {
+      let j = i + 1;
+      if (glob[j] === "!" || glob[j] === "^") j += 1;
+      if (glob[j] === "]") j += 1;
+      while (j < glob.length && glob[j] !== "]") j += 1;
+      if (j >= glob.length) {
+        re += "\\[";
+      } else {
+        const inner = glob.slice(i + 1, j);
+        re += "[" + (inner.startsWith("!") || inner.startsWith("^") ? "^" + inner.slice(1) : inner) + "]";
+        i = j;
+      }
+    } else if ("\\^$.|+()[]{}".includes(c)) {
+      re += "\\" + c;
+    } else {
+      re += c;
+    }
+  }
+  return new RegExp("^" + re + "$");
+}
+
+function hasIgnoredSegment(p: string): boolean {
+  return p.split("/").some((seg) => IGNORE_DIRS.has(seg));
+}
+
+function fallbackGlob(
+  rootAbs: string,
+  pattern: string,
+  cap: number,
+): Promise<string[]> {
+  const matcher = globToRegExp(pattern);
+  const out: string[] = [];
+  const walk = async (abs: string): Promise<void> => {
+    if (out.length >= cap) return;
+    let dirents;
+    try {
+      dirents = await fsp.readdir(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (out.length >= cap) return;
+      const isDir = d.isDirectory();
+      if (isDir && IGNORE_DIRS.has(d.name)) continue;
+      const childAbs = path.join(abs, d.name);
+      const rel = path.relative(rootAbs, childAbs).split(path.sep).join("/");
+      if (!isDir && matcher.test(rel)) {
+        out.push(rel);
+        if (out.length >= cap) return;
+      }
+      if (isDir && !d.isSymbolicLink()) await walk(childAbs);
+    }
+  };
+  return walk(rootAbs).then(() => out);
+}
+
+async function nodeGlob(
+  rootAbs: string,
+  pattern: string,
+  cap: number,
+): Promise<string[] | null> {
+  const g = (fsp as unknown as { glob?: unknown }).glob;
+  if (typeof g !== "function") return null;
+  try {
+    const out: string[] = [];
+    const excludeFn = (fileName: string): boolean => hasIgnoredSegment(fileName);
+    const iter = (g as (p: string, o: object) => AsyncIterable<string>)(
+      pattern,
+      { cwd: rootAbs, exclude: excludeFn },
+    );
+    for await (const match of iter) {
+      const rel = match.split(path.sep).join("/");
+      if (hasIgnoredSegment(rel)) continue;
+      out.push(rel);
+      if (out.length >= cap) break;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export async function glob(args: GlobArgs, ctx?: WorkspaceArg): Promise<GlobResult> {
+  const ws = resolveWorkspace(ctx);
+  const cap = args.maxResults !== undefined ? Math.max(1, Math.floor(args.maxResults)) : 500;
+  const base = await resolveToolPath(ws, args.path ?? ".");
+  const baseRel = path.relative(ws, base).split(path.sep).join("/");
+
+  // Read one extra so we can report truncation accurately.
+  const raw =
+    (await nodeGlob(base, args.pattern, cap + 1)) ??
+    (await fallbackGlob(base, args.pattern, cap + 1));
+
+  const normalized = baseRel === ""
+    ? raw
+    : raw.map((m) => (m === "" ? baseRel : `${baseRel}/${m}`));
+  const matches = normalized.slice(0, cap).sort((a, b) => a.localeCompare(b));
+  return { matches, truncated: raw.length > cap };
+}
+
+/** Back-compat export name used by the tool index. */
+export const globTool = glob;
+
+TOOL_REGISTRY.set(globSpec.name, globSpec);

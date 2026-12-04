@@ -1,136 +1,199 @@
-// PENGUIN: grep tool - searches file contents via ripgrep spawn, fallback traversal.
-import { promises as fs } from "node:fs";
-import type { Stats } from "node:fs";
+import path from "node:path";
+import fsp from "node:fs/promises";
 import { spawn } from "node:child_process";
-import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
-
-const MAX_GREP_RESULTS = 100;
-const MAX_FILE_BYTES = 2 * 1024 * 1024; // skip files larger than 2 MiB
+import type { ToolSpec } from "./types.js";
+import { TOOL_REGISTRY } from "./types.js";
+import { resolveToolPath, IGNORE_DIRS, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
 
 export interface GrepArgs {
   pattern: string;
-  path?: string;        // directory to search (relative to workspace, default ".")
-  include?: string;     // glob filter for file names
-  literal?: boolean;    // treat pattern as literal string
+  /** Directory or file to search, relative to the workspace. Defaults to "." */
+  path?: string;
+  /** Treat pattern as a regular expression (default true). */
+  regex?: boolean;
+  /** Maximum number of matches. Defaults to 100. */
+  maxResults?: number;
+}
+
+export interface GrepMatch {
+  path: string;
+  line: number;
+  content: string;
 }
 
 export interface GrepResult {
-  matches: Array<{ file: string; line: number; content: string }>;
+  matches: GrepMatch[];
+  truncated: boolean;
+  engine: "ripgrep" | "fallback";
 }
 
-function spawnRg(dir: string, pattern: string, literal: boolean, include?: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const args: string[] = ["--no-heading", "--line-number", "--color=never"];
-    if (literal) args.push("--fixed-strings");
-    if (include) args.push("-g", include);
-    args.push(pattern);
-    args.push(".");
-    const child = spawn("rg", args, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
-    let out = "";
-    child.stdout.on("data", (d: Buffer) => { out += d.toString("utf8"); });
-    child.stderr.on("data", () => { /* ignore rg noise */ });
-    child.on("error", reject);
-    child.on("close", (code: number | null) => {
-      // rg exits 1 when no matches; that's not an error.
-      resolve(out);
+export const grepSpec: ToolSpec = {
+  name: "grep",
+  description:
+    "Search file contents in the workspace with a regex (or literal) pattern. Prefers ripgrep; falls back to a pure-JS traversal.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      pattern: { type: "string", description: "Pattern to search for." },
+      path: { type: "string", description: "Search target (default '.')." },
+      regex: { type: "boolean", description: "Regex mode (default true)." },
+      maxResults: { type: "integer", minimum: 1, description: "Maximum matches (default 100)." },
+    },
+    required: ["pattern"],
+  },
+};
+
+const GREP_TIMEOUT_MS = 10_000;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Spawn `rg --json` and parse matches. Returns null if rg is unavailable. */
+function ripgrepSearch(
+  workspace: string,
+  rootAbs: string,
+  pattern: string,
+  regex: boolean,
+  cap: number,
+): Promise<GrepMatch[] | null> {
+  return new Promise((resolve) => {
+    const args = [
+      "--json",
+      "--no-messages",
+      "--max-count",
+      String(cap),
+      regex ? "-e" : "-F",
+      pattern,
+      rootAbs,
+    ];
+    let proc;
+    try {
+      proc = spawn("rg", args, { stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      resolve(null);
+      return;
+    }
+    const abort = setTimeout(() => {
+      proc.kill("SIGKILL");
+    }, GREP_TIMEOUT_MS);
+
+    let stdout = "";
+    proc.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    proc.on("error", () => {
+      clearTimeout(abort);
+      resolve(null);
+    });
+    proc.on("close", (code) => {
+      clearTimeout(abort);
+      // rg exits 1 when there are no matches, 2 on error.
+      if (code !== 0 && code !== 1) {
+        resolve(null);
+        return;
+      }
+      const matches: GrepMatch[] = [];
+      for (const line of stdout.split("\n")) {
+        if (!line.trim()) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const rec = parsed as { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
+        if (rec.type !== "match" || !rec.data) continue;
+        const filePath = rec.data.path?.text;
+        const lineNum = rec.data.line_number;
+        const text = rec.data.lines?.text ?? "";
+        if (filePath === undefined || lineNum === undefined) continue;
+        matches.push({
+          path: path.relative(workspace, filePath).split(path.sep).join("/"),
+          line: lineNum,
+          content: text.replace(/\n$/, ""),
+        });
+        if (matches.length >= cap) break;
+      }
+      resolve(matches);
     });
   });
 }
 
-async function internalGrep(dir: string, pattern: string, literal: boolean, include?: string): Promise<GrepResult> {
-  const re = literal ? new RegExp(escapeRegExp(pattern)) : new RegExp(pattern);
-  const matches: GrepResult["matches"] = [];
-  await walkGrep(dir, "", re, matches, include);
-  matches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
-  return { matches: matches.slice(0, MAX_GREP_RESULTS) };
-}
-
-async function walkGrep(dir: string, base: string, re: RegExp, out: GrepResult["matches"], include?: string): Promise<void> {
-  if (out.length >= MAX_GREP_RESULTS) return;
-  let entries: string[];
-  try { entries = await fs.readdir(dir); } catch { return; }
-  for (const entry of entries) {
-    if (out.length >= MAX_GREP_RESULTS) return;
-    if (entry === ".git" || entry === "node_modules" || entry === "dist") continue;
-    const full = dir + "/" + entry;
-    const rel = base ? base + "/" + entry : entry;
-    if (include && !matchGlob(rel, include)) continue;
-    let st: Stats;
-    try { st = await fs.lstat(full); } catch { continue; }
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) { await walkGrep(full, rel, re, out, include); continue; }
-    if (!st.isFile()) continue;
-    if (st.size > MAX_FILE_BYTES) continue;
+async function fallbackSearch(
+  workspace: string,
+  rootAbs: string,
+  pattern: string,
+  regex: boolean,
+  cap: number,
+): Promise<GrepMatch[]> {
+  const re = new RegExp(regex ? pattern : escapeRegExp(pattern));
+  const matches: GrepMatch[] = [];
+  const walk = async (abs: string): Promise<void> => {
+    if (matches.length >= cap) return;
+    let dirents;
     try {
-      const data = await fs.readFile(full);
-      const text = data.toString("utf8");
+      dirents = await fsp.readdir(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (matches.length >= cap) return;
+      if (d.isDirectory() && IGNORE_DIRS.has(d.name)) continue;
+      const childAbs = path.join(abs, d.name);
+      if (d.isDirectory()) {
+        if (!d.isSymbolicLink()) await walk(childAbs);
+        continue;
+      }
+      if (!d.isFile() || d.isSymbolicLink()) continue;
+      let stat;
+      try {
+        stat = await fsp.stat(childAbs);
+      } catch {
+        continue;
+      }
+      // Skip likely-binary files by a cheap size guard.
+      if (stat.size > 2 * 1024 * 1024) continue;
+      let buf;
+      try {
+        buf = await fsp.readFile(childAbs);
+      } catch {
+        continue;
+      }
+      if (buf.includes(0)) continue;
+      const text = buf.toString("utf8");
       const lines = text.split("\n");
-      for (let li = 0; li < lines.length; li++) {
-        if (re.test(lines[li])) {
-          out.push({ file: rel, line: li + 1, content: lines[li] });
-          if (out.length >= MAX_GREP_RESULTS) return;
+      for (let i = 0; i < lines.length; i++) {
+        if (re.test(lines[i])) {
+          matches.push({
+            path: path.relative(workspace, childAbs).split(path.sep).join("/"),
+            line: i + 1,
+            content: lines[i],
+          });
+          if (matches.length >= cap) return;
         }
       }
-    } catch {
-      // skip unreadable/binary
     }
+  };
+  await walk(rootAbs);
+  return matches;
+}
+
+export async function grep(args: GrepArgs, ctx?: WorkspaceArg): Promise<GrepResult> {
+  const ws = resolveWorkspace(ctx);
+  const cap = args.maxResults !== undefined ? Math.max(1, Math.floor(args.maxResults)) : 100;
+  const useRegex = args.regex !== false;
+  const target = await resolveToolPath(ws, args.path ?? ".");
+
+  const ripgrep = await ripgrepSearch(ws, target, args.pattern, useRegex, cap + 1);
+  if (ripgrep !== null) {
+    const sorted = ripgrep.slice(0, cap).sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+    return { matches: sorted, truncated: ripgrep.length > cap, engine: "ripgrep" };
   }
+  const matches = (await fallbackSearch(ws, target, args.pattern, useRegex, cap + 1))
+    .slice(0, cap)
+    .sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+  return { matches, truncated: matches.length > cap, engine: "fallback" };
 }
 
-function matchGlob(name: string, pattern: string): boolean {
-  const regex = new RegExp("^" + pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, "___GS___")
-    .replace(/\*/g, "[^/]*")
-    .replace(/___GS___/g, ".*")
-    .replace(/\?/g, "[^/]") + "$");
-  return regex.test(name);
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-export async function grep(args: GrepArgs, context?: ToolContext): Promise<GrepResult> {
-  const workspace = context?.workspace ?? process.cwd();
-  const dir = await resolveSafePath(workspace, args.path ?? ".", { allowAbsoluteWithinWorkspace: true });
-
-  try {
-    const out = await spawnRg(dir, args.pattern, args.literal ?? false, args.include);
-    const matches: GrepResult["matches"] = [];
-    for (const line of out.split("\n")) {
-      if (!line) continue;
-      // rg --line-number output: path:line:content (content may contain colons)
-      const first = line.indexOf(":");
-      const second = line.indexOf(":", first + 1);
-      if (first === -1 || second === -1) continue;
-      let file = line.slice(0, first);
-      // Normalize leading "./" that rg emits when cwd is the search root.
-      if (file.startsWith("./")) file = file.slice(2);
-      const lineNum = Number(line.slice(first + 1, second));
-      const content = line.slice(second + 1);
-      matches.push({ file, line: lineNum, content });
-      if (matches.length >= MAX_GREP_RESULTS) break;
-    }
-    return { matches };
-  } catch {
-    // ripgrep not available or failed: fall back to internal traversal.
-    return internalGrep(dir, args.pattern, args.literal ?? false, args.include);
-  }
-}
-
-TOOL_REGISTRY.set("grep", {
-  name: "grep",
-  description: "Search for a pattern in files. Prefers ripgrep via spawn (no shell interpolation); falls back to internal traversal. Results capped at 100; ignores binary/large files and .git/node_modules/dist.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pattern: { type: "string", description: "Pattern to search for" },
-      path: { type: "string", description: "Directory to search in (relative to workspace, default '.')" },
-      include: { type: "string", description: "Glob filter for file names" },
-      literal: { type: "boolean", description: "Treat pattern as a literal string" },
-    },
-    required: ["pattern"],
-  },
-} as ToolSpec);
+TOOL_REGISTRY.set(grepSpec.name, grepSpec);

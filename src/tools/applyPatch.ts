@@ -1,344 +1,359 @@
-// PENGUIN: applyPatch tool - applies a Codex-like unified patch atomically.
-//
-// Format:
-//   *** Begin Patch
-//   *** Add File: path
-//   <content lines>
-//   *** End of File
-//   *** Update File: path
-//   @@
-//    context line
-//   -removed line
-//   +added line
-//   *** End of File
-//   *** Delete File: path
-//   *** End Patch
-//
-// Hunks use `@@` to start, then lines prefixed with ` ` (context), `-` (remove),
-// `+` (add). Leading prefix char is stripped. Unmatched hunks cause a rollback of
-// all earlier edits in the patch.
-
-import { promises as fs } from "node:fs";
-import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
-
-const MAX_PATCH_FILES = 50;
-const MAX_PATCH_BYTES = 2 * 1024 * 1024;
-
-type PatchOp = { kind: "add"; path: string; content: string }
-  | { kind: "update"; path: string; hunks: Hunk[] }
-  | { kind: "delete"; path: string };
-
-type Hunk = { startLine: number | null; lines: Array<{ type: "ctx" | "del" | "add"; text: string }> };
+import path from "node:path";
+import fsp from "node:fs/promises";
+import type { ToolSpec } from "./types.js";
+import { TOOL_REGISTRY } from "./types.js";
+import { resolveToolPath, writeAtomic, ensureParentDir, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
 
 export interface ApplyPatchArgs {
   patch: string;
 }
 
 export interface ApplyPatchResult {
-  ok: boolean;
-  files: string[];
+  added: string[];
+  updated: string[];
+  deleted: string[];
 }
 
-function parsePatch(patch: string): PatchOp[] {
-  const lines = patch.split("\n");
-  const ops: PatchOp[] = [];
-  let i = 0;
-
-  const expect = (line: string, what: string) => {
-    if (i >= lines.length || lines[i] !== line) {
-      throw new Error(`Expected "${line}" (${what}) at line ${i + 1}, got "${lines[i] ?? "<EOF>"}"`);
-    }
-    i++;
-  };
-
-  expect("*** Begin Patch", "patch opener");
-
-  while (i < lines.length) {
-    const l = lines[i];
-    if (l === "*** End Patch") {
-      i++;
-      break;
-    }
-    if (l.startsWith("*** Add File:")) {
-      const m = /^\*\*\* Add File: (.+)$/.exec(l);
-      if (!m) throw new Error(`Malformed Add File directive at line ${i + 1}`);
-      const path = m[1];
-      i++;
-      const contentLines: string[] = [];
-      while (i < lines.length && lines[i] !== "*** End of File") {
-        contentLines.push(lines[i]);
-        i++;
-      }
-      if (i >= lines.length) throw new Error(`Missing *** End of File for add ${path}`);
-      i++; // consume *** End of File
-      ops.push({ kind: "add", path, content: contentLines.join("\n") });
-    } else if (l.startsWith("*** Delete File:")) {
-      const m = /^\*\*\* Delete File: (.+)$/.exec(l);
-      if (!m) throw new Error(`Malformed Delete File directive at line ${i + 1}`);
-      const path = m[1];
-      i++;
-      // Delete has no content and no trailing *** End of File.
-      ops.push({ kind: "delete", path });
-    } else if (l.startsWith("*** Update File:")) {
-      const m = /^\*\*\* Update File: (.+)$/.exec(l);
-      if (!m) throw new Error(`Malformed Update File directive at line ${i + 1}`);
-      const path = m[1];
-      i++;
-      const hunks: Hunk[] = [];
-      while (i < lines.length && lines[i] !== "*** End of File") {
-        const hunk = parseHunk(lines, i);
-        i = hunk.next;
-        hunks.push(hunk.hunk);
-      }
-      if (i >= lines.length) throw new Error(`Missing *** End of File for update ${path}`);
-      i++; // consume *** End of File
-      ops.push({ kind: "update", path, hunks });
-    } else {
-      throw new Error(`Unknown directive at line ${i + 1}: "${l}"`);
-    }
-    if (ops.length > MAX_PATCH_FILES) throw new Error(`Too many files in patch (max ${MAX_PATCH_FILES})`);
-  }
-
-  return ops;
-}
-
-function parseHunk(lines: string[], start: number): { hunk: Hunk; next: number } {
-  // Hunk header: `@@` optionally followed by range info.
-  const header = lines[start];
-  if (!/^@@/.test(header)) {
-    throw new Error(`Expected hunk header '@@' at line ${start + 1}, got "${header}"`);
-  }
-  const hunkLines: Array<{ type: "ctx" | "del" | "add"; text: string }> = [];
-  let i = start + 1;
-  while (i < lines.length) {
-    const l = lines[i];
-    if (l === "*** End of File") break;
-    if (l.startsWith("*** ")) throw new Error(`Unexpected directive inside hunk at line ${i + 1}: "${l}"`);
-    if (l.startsWith("+")) {
-      hunkLines.push({ type: "add", text: l.slice(1) });
-    } else if (l.startsWith("-")) {
-      hunkLines.push({ type: "del", text: l.slice(1) });
-    } else if (l.startsWith(" ")) {
-      hunkLines.push({ type: "ctx", text: l.slice(1) });
-    } else if (l === "") {
-      hunkLines.push({ type: "ctx", text: "" });
-    } else {
-      throw new Error(`Invalid hunk line at line ${i + 1}: "${l}"`);
-    }
-    i++;
-  }
-  return { hunk: { startLine: null, lines: hunkLines }, next: i };
-}
-
-function applyHunksToText(text: string, hunks: Hunk[]): { result: string; matched: boolean } {
-  let result = text;
-  let matched = true;
-  // Apply hunks in order; each hunk is matched against the current result text.
-  for (const hunk of hunks) {
-    const { result: r, ok } = applyOneHunk(result, hunk);
-    if (!ok) { matched = false; break; }
-    result = r;
-  }
-  return { result, matched };
-}
-
-function applyOneHunk(text: string, hunk: Hunk): { result: string; ok: boolean } {
-  const lines = text.split("\n");
-  // Build a searchable needle from context+del lines; added lines are insertions.
-  const ctxDel = hunk.lines.filter(l => l.type === "ctx" || l.type === "del").map(l => l.text);
-  const addTexts = hunk.lines.filter(l => l.type === "add").map(l => l.text);
-
-  if (ctxDel.length === 0) {
-    // Pure insertion hunk: insert at start (or after previous hunk position handled by order).
-    // Insert at line 0.
-    return { result: [...addTexts, ...lines].join("\n"), ok: true };
-  }
-
-  // Find the position of the ctxDel sequence in lines, allowing del lines to be
-  // present and ctx lines to match exactly.
-  let pos = -1;
-  outer: for (let s = 0; s <= lines.length - ctxDel.length; s++) {
-    let li = s;
-    let d = 0;
-    for (; d < ctxDel.length; d++) {
-      const wanted = ctxDel[d];
-      const hunkType = hunk.lines[d].type;
-      if (hunkType === "del") {
-        // del line must match current line at li
-        if (lines[li] !== wanted) continue outer;
-        li++;
-      } else {
-        // ctx line must match
-        if (lines[li] !== wanted) continue outer;
-        li++;
-      }
-    }
-    pos = s;
-    break;
-  }
-
-  if (pos === -1) return { result: text, ok: false };
-
-  // Reconstruct: walk the hunk, consuming lines from `lines` starting at pos.
-  const out: string[] = [];
-  let li = pos;
-  let di = 0;
-  // prefix before hunk
-  out.push(...lines.slice(0, pos));
-  while (di < hunk.lines.length) {
-    const h = hunk.lines[di];
-    if (h.type === "ctx") {
-      out.push(h.text);
-      li++;
-      di++;
-    } else if (h.type === "del") {
-      // skip the removed line (already matched at lines[li])
-      li++;
-      di++;
-    } else { // add
-      out.push(h.text);
-      di++;
-    }
-  }
-  // append the rest after consumed lines
-  out.push(...lines.slice(li));
-  return { result: out.join("\n"), ok: true };
-}
-
-export async function applyPatch(args: ApplyPatchArgs, context?: ToolContext): Promise<ApplyPatchResult> {
-  if (context?.readOnly) {
-    throw new Error("applyPatch is not allowed in read-only context");
-  }
-  const workspace = context?.workspace ?? process.cwd();
-  const { patch } = args;
-  if (!patch || patch.trim().length === 0) {
-    throw new Error("patch is required");
-  }
-  if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) {
-    throw new Error(`Patch too large`);
-  }
-
-  let ops: PatchOp[];
-  try {
-    ops = parsePatch(patch);
-  } catch (e) {
-    throw new Error(`Invalid patch: ${(e as Error).message}`);
-  }
-
-  // Validate every file path within the workspace before applying anything.
-  const resolvedOps: Array<PatchOp & { resolved: string }> = [];
-  for (const op of ops) {
-    const resolved = await resolveSafePath(workspace, op.path, { allowAbsoluteWithinWorkspace: true });
-    resolvedOps.push({ ...op, resolved });
-  }
-
-  // Back up originals so we can rollback if a later step fails.
-  const backups = new Map<string, { existed: boolean; path: string }>();
-  const applied: string[] = [];
-  const tmpDir = pathJoin(workspace, ".penguin-patch-backups");
-  await fs.mkdir(tmpDir, { recursive: true });
-  let backupCounter = 0;
-  function backupPathFor(resolved: string): string {
-    backupCounter++;
-    return pathJoin(tmpDir, `bak-${process.pid}-${Date.now()}-${backupCounter}`);
-  }
-
-  try {
-    for (const op of resolvedOps) {
-      if (op.kind === "add") {
-        if (await fileExists(op.resolved)) {
-          throw new Error(`File already exists (add): ${op.path}`);
-        }
-        await fs.mkdir(pathDirname(op.resolved), { recursive: true });
-        await fs.writeFile(op.resolved, op.content, "utf8");
-        applied.push(op.path);
-      } else if (op.kind === "delete") {
-        if (!(await fileExists(op.resolved))) {
-          throw new Error(`File not found (delete): ${op.path}`);
-        }
-        backups.set(op.resolved, { existed: true, path: backupPathFor(op.resolved) });
-        await fs.copyFile(op.resolved, backupPathFor(op.resolved));
-        await fs.unlink(op.resolved);
-        applied.push(op.path);
-      } else { // update
-        if (!(await fileExists(op.resolved))) {
-          throw new Error(`File not found (update): ${op.path}`);
-        }
-        const orig = (await fs.readFile(op.resolved)).toString("utf8");
-        const bp = backupPathFor(op.resolved);
-        backups.set(op.resolved, { existed: true, path: bp });
-        await fs.copyFile(op.resolved, bp);
-        const { result, matched } = applyHunksToText(orig, op.hunks);
-        if (!matched) {
-          throw new Error(`Unmatched hunk in update: ${op.path}`);
-        }
-        await fs.writeFile(op.resolved, result, "utf8");
-        applied.push(op.path);
-      }
-    }
-    return { ok: true, files: applied };
-  } catch (e) {
-    // Rollback everything applied so far, in reverse order.
-    for (const p of applied.slice().reverse()) {
-      try {
-        const op = resolvedOps.find(o => o.path === p);
-        if (!op) continue;
-        if (op.kind === "add") {
-          await fs.unlink(op.resolved).catch(() => {});
-        } else if (op.kind === "delete") {
-          const b = backups.get(op.resolved);
-          if (b?.existed) {
-            await fs.copyFile(b.path, op.resolved).catch(() => {});
-            await fs.unlink(b.path).catch(() => {});
-          }
-        } else { // update
-          const b = backups.get(op.resolved);
-          if (b?.existed) {
-            await fs.copyFile(b.path, op.resolved).catch(() => {});
-            await fs.unlink(b.path).catch(() => {});
-          }
-        }
-      } catch {
-        // best effort rollback
-      }
-    }
-    throw e;
-  } finally {
-    try {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function fileExists(p: string): Promise<boolean> {
-  return fs.access(p, fs.constants.F_OK).then(() => true, () => false);
-}
-
-function pathDirname(p: string): string {
-  const i = p.lastIndexOf("/");
-  return i === -1 ? "." : p.slice(0, i);
-}
-
-function pathJoin(a: string, b: string): string {
-  return a + "/" + b;
-}
-
-function baseName(p: string): string {
-  const i = p.lastIndexOf("/");
-  return i === -1 ? p : p.slice(i + 1);
-}
-
-TOOL_REGISTRY.set("applyPatch", {
+export const applyPatchSpec: ToolSpec = {
   name: "applyPatch",
-  description: "Apply a Codex-like patch (add/update/delete files) atomically with rollback. Hunks use @@ with space/-/+ lines. Unmatched hunks roll back earlier edits.",
+  description:
+    "Apply a Codex-style patch (*** Begin Patch ... *** End Patch) to workspace files. Multi-file patches are applied atomically: on any mismatch all changes are rolled back.",
   inputSchema: {
     type: "object",
     properties: {
-      patch: { type: "string", description: "Patch text in the Codex-like custom format" },
+      patch: { type: "string", description: "The full patch text." },
     },
     required: ["patch"],
   },
-} as ToolSpec);
+};
+
+const BEGIN = "*** Begin Patch";
+const END = "*** End Patch";
+const ADD = "*** Add File: ";
+const UPDATE = "*** Update File: ";
+const DELETE = "*** Delete File: ";
+const MOVE = "*** Move to: ";
+const HUNK = "@@ ";
+const EOF_MARKER = "*** End of File";
+
+type Hunk = {
+  header: string;
+  lines: Array<{ type: "ctx" | "del" | "add"; text: string }>;
+};
+
+type PatchOp =
+  | { kind: "add"; path: string; content: string[] }
+  | { kind: "delete"; path: string }
+  | {
+      kind: "update";
+      path: string;
+      moveTo?: string;
+      hunks: Hunk[];
+    };
+
+interface ParsedPatch {
+  ops: PatchOp[];
+}
+
+interface RawChange {
+  op: PatchOp;
+  before: string | null; // null => file did not exist
+  after: string | null; // null => file should not exist after
+  finalPath: string; // resolved path after move (or original)
+}
+
+function isOpHeader(line: string): boolean {
+  return (
+    line === BEGIN ||
+    line === END ||
+    line.startsWith(ADD) ||
+    line.startsWith(UPDATE) ||
+    line.startsWith(DELETE) ||
+    line.startsWith(MOVE) ||
+    line.startsWith(HUNK) ||
+    line === EOF_MARKER
+  );
+}
+
+function parsePatch(patch: string): ParsedPatch {
+  const lines = patch.split("\n");
+  let i = 0;
+  if (lines[0] !== BEGIN) {
+    throw new Error("applyPatch: patch must start with '*** Begin Patch'");
+  }
+  i = 1;
+  const ops: PatchOp[] = [];
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line === END) break;
+    if (line.trim() === "") {
+      i += 1;
+      continue;
+    }
+    if (line.startsWith(ADD)) {
+      const p = line.slice(ADD.length).trim();
+      if (!p) throw new Error("applyPatch: Add File requires a path");
+      i += 1;
+      const content: string[] = [];
+      while (i < lines.length && lines[i] !== END && !isOpHeader(lines[i])) {
+        content.push(lines[i].replace(/^\+/, ""));
+        i += 1;
+      }
+      ops.push({ kind: "add", path: p, content });
+      continue;
+    }
+    if (line.startsWith(DELETE)) {
+      const p = line.slice(DELETE.length).trim();
+      if (!p) throw new Error("applyPatch: Delete File requires a path");
+      ops.push({ kind: "delete", path: p });
+      i += 1;
+      continue;
+    }
+    if (line.startsWith(UPDATE)) {
+      const p = line.slice(UPDATE.length).trim();
+      if (!p) throw new Error("applyPatch: Update File requires a path");
+      i += 1;
+      let moveTo: string | undefined;
+      if (i < lines.length && lines[i].startsWith(MOVE)) {
+        moveTo = lines[i].slice(MOVE.length).trim();
+        if (!moveTo) throw new Error("applyPatch: Move to requires a path");
+        i += 1;
+      }
+      const hunks: Hunk[] = [];
+      while (i < lines.length && lines[i].startsWith(HUNK)) {
+        const header = lines[i];
+        i += 1;
+        const hunkLines: Array<{ type: "ctx" | "del" | "add"; text: string }> = [];
+        while (
+          i < lines.length &&
+          lines[i] !== END &&
+          lines[i] !== EOF_MARKER &&
+          !lines[i].startsWith(HUNK) &&
+          !isOpHeader(lines[i])
+        ) {
+          const raw = lines[i];
+          if (raw.startsWith("+")) hunkLines.push({ type: "add", text: raw.slice(1) });
+          else if (raw.startsWith("-")) hunkLines.push({ type: "del", text: raw.slice(1) });
+          else if (raw.startsWith(" ")) hunkLines.push({ type: "ctx", text: raw.slice(1) });
+          else if (raw === "") hunkLines.push({ type: "ctx", text: "" });
+          else throw new Error(`applyPatch: invalid hunk line: ${JSON.stringify(raw)}`);
+          i += 1;
+        }
+        if (hunkLines.length === 0) {
+          throw new Error(`applyPatch: empty hunk in ${p}`);
+        }
+        hunks.push({ header, lines: hunkLines });
+      }
+      if (hunks.length === 0) {
+        throw new Error(`applyPatch: Update File '${p}' has no hunks`);
+      }
+      ops.push({ kind: "update", path: p, moveTo, hunks });
+      continue;
+    }
+    throw new Error(`applyPatch: unrecognized line in patch: ${JSON.stringify(line)}`);
+  }
+
+  if (ops.length === 0) {
+    throw new Error("applyPatch: patch contains no file operations");
+  }
+  return { ops };
+}
+
+/** Apply hunks sequentially to the given text. Throws on any mismatch. */
+function applyHunks(original: string, hunks: Hunk[], filePath: string): string {
+  const lines = original.split("\n");
+  const out: string[] = [];
+  let consumed = 0; // lines of `lines` consumed so far
+  let cursor = 0;
+
+  for (const hunk of hunks) {
+    // Advance through untouched context lines until we find the first removal/add.
+    // Build the hunk's context+removal sequence to match against the file.
+    const before: string[] = [];
+    const after: string[] = [];
+    let sawChange = false;
+    for (const l of hunk.lines) {
+      if (l.type === "ctx") {
+        before.push(l.text);
+        after.push(l.text);
+      } else if (l.type === "del") {
+        before.push(l.text);
+        sawChange = true;
+      } else {
+        after.push(l.text);
+        sawChange = true;
+      }
+    }
+
+    if (!sawChange) {
+      // Pure-context hunk: anchor must still match.
+    }
+
+    // Try to match `before` starting at cursor.
+    let matchAt = -1;
+    for (let start = cursor; start <= lines.length; start++) {
+      let ok = true;
+      for (let k = 0; k < before.length; k++) {
+        if (lines[start + k] !== before[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matchAt = start;
+        break;
+      }
+    }
+    if (matchAt === -1) {
+      throw new Error(
+        `applyPatch: hunk ${JSON.stringify(hunk.header)} does not match file ${filePath} (context/removal lines not found)`,
+      );
+    }
+    // Copy untouched lines up to the match.
+    for (let k = consumed; k < matchAt; k++) out.push(lines[k]);
+    // Emit the "after" side.
+    out.push(...after);
+    consumed = matchAt + before.length;
+    cursor = consumed;
+  }
+  for (let k = consumed; k < lines.length; k++) out.push(lines[k]);
+  return out.join("\n");
+}
+
+export async function applyPatch(
+  args: ApplyPatchArgs,
+  ctx?: WorkspaceArg,
+): Promise<ApplyPatchResult> {
+  const ws = resolveWorkspace(ctx);
+  const patch = args.patch;
+  if (typeof patch !== "string" || patch.trim().length === 0) {
+    throw new Error("applyPatch: patch must be a non-empty string");
+  }
+  const parsed = parsePatch(patch);
+
+  // Resolve every path first and detect conflicts between operations.
+  const resolvedPaths = new Map<string, string>();
+  for (const op of parsed.ops) {
+    const target = op.kind === "update" && op.moveTo ? op.moveTo : op.path;
+    const abs = await resolveToolPath(ws, target);
+    const source = await resolveToolPath(ws, op.path);
+    if (resolvedPaths.has(abs) || resolvedPaths.has(source)) {
+      throw new Error(`applyPatch: duplicate operation for path '${target}'`);
+    }
+    resolvedPaths.set(abs, abs);
+    resolvedPaths.set(source, source);
+  }
+
+  // Read current state of every touched path into memory before writing.
+  const rawChanges: RawChange[] = [];
+  const deletedTargets = new Set<string>();
+  for (const op of parsed.ops) {
+    if (op.kind === "add") {
+      let exists: boolean;
+      try {
+        await fsp.access(await resolveToolPath(ws, op.path));
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists) {
+        throw new Error(`applyPatch: Add File failed for ${op.path}: file already exists`);
+      }
+      const target = await resolveToolPath(ws, op.path);
+      rawChanges.push({
+        op,
+        before: null,
+        after: op.content.join("\n") + (op.content.length > 0 ? "\n" : ""),
+        finalPath: target,
+      });
+    } else if (op.kind === "delete") {
+      const target = await resolveToolPath(ws, op.path);
+      let before: string;
+      try {
+        before = await fsp.readFile(target, "utf8");
+      } catch {
+        throw new Error(`applyPatch: Delete File failed for ${op.path}: file not found`);
+      }
+      deletedTargets.add(target);
+      rawChanges.push({ op, before, after: null, finalPath: target });
+    } else {
+      const source = await resolveToolPath(ws, op.path);
+      let before: string;
+      try {
+        before = await fsp.readFile(source, "utf8");
+      } catch {
+        throw new Error(`applyPatch: Update File failed for ${op.path}: file not found`);
+      }
+      const after = applyHunks(before, op.hunks, op.path);
+      const finalPath = op.moveTo ? await resolveToolPath(ws, op.moveTo) : source;
+      rawChanges.push({ op, before, after, finalPath });
+    }
+  }
+
+  // Detect add-vs-delete/update collisions on the same path.
+  for (const c of rawChanges) {
+    if (c.op.kind === "add" && deletedTargets.has(c.finalPath)) {
+      throw new Error(
+        `applyPatch: conflicting operations target the same path '${c.op.path}'`,
+      );
+    }
+  }
+
+  // Apply changes, recording what we touched so we can restore on failure.
+  const touched = new Map<string, { before: string | null }>();
+  const added: string[] = [];
+  const updated: string[] = [];
+  const deleted: string[] = [];
+
+  const rollback = async (): Promise<void> => {
+    for (const [absPath, snap] of touched.entries()) {
+      if (snap.before === null) {
+        await fsp.unlink(absPath).catch(() => {});
+      } else {
+        await ensureParentDir(absPath);
+        await fsp.writeFile(absPath, snap.before, "utf8").catch(() => {});
+      }
+    }
+  };
+
+  try {
+    for (const c of rawChanges) {
+      const source = await resolveToolPath(ws, c.op.path);
+
+      if (!touched.has(source)) {
+        touched.set(source, { before: c.before });
+      }
+      if (c.finalPath !== source && !touched.has(c.finalPath)) {
+        let existed: string | null = null;
+        try {
+          existed = await fsp.readFile(c.finalPath, "utf8");
+        } catch {
+          existed = null;
+        }
+        touched.set(c.finalPath, { before: existed });
+      }
+
+      if (c.after === null) {
+        await fsp.unlink(source);
+        deleted.push(c.op.path);
+      } else {
+        await ensureParentDir(c.finalPath);
+        await writeAtomic(c.finalPath, c.after);
+        if (c.finalPath !== source) {
+          await fsp.unlink(source);
+        }
+        if (c.op.kind === "add") added.push(c.op.path);
+        else if (c.op.kind === "update") updated.push(c.op.moveTo ?? c.op.path);
+        else if (c.op.kind === "delete") deleted.push(c.op.path);
+      }
+    }
+  } catch (err) {
+    await rollback();
+    throw err;
+  }
+
+  return { added, updated, deleted };
+}
+
+TOOL_REGISTRY.set(applyPatchSpec.name, applyPatchSpec);

@@ -1,63 +1,67 @@
-// PENGUIN: readFile tool - reads a file from disk with path safety.
-import { promises as fs } from "node:fs";
-import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
-
-const MAX_READ_BYTES = 200 * 1024; // 200 KiB cap
-const MAX_LINES = 5000;
+import type { ToolSpec } from "./types.js";
+import { TOOL_REGISTRY } from "./types.js";
+import { resolveToolPath, readCapped, MAX_OUTPUT, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
 
 export interface ReadFileArgs {
   path: string;
-  offset?: number; // 1-based line offset
-  limit?: number;  // max lines to read
+  /** 1-based line to start reading from. Defaults to 1. */
+  offset?: number;
+  /** Maximum number of lines to return. */
+  limit?: number;
 }
 
 export interface ReadFileResult {
+  path: string;
   content: string;
   truncated: boolean;
+  totalLines: number;
 }
 
-export async function readFile(args: ReadFileArgs, context?: ToolContext): Promise<ReadFileResult> {
-  const workspace = context?.workspace ?? process.cwd();
-  const fullPath = await resolveSafePath(workspace, args.path, { allowAbsoluteWithinWorkspace: true });
-  const stat = await fs.stat(fullPath);
-  if (!stat.isFile()) {
-    throw new Error(`Not a file: ${args.path}`);
-  }
-  const data = await fs.readFile(fullPath);
-  let text = data.toString("utf8");
-
-  const truncated = data.byteLength > MAX_READ_BYTES;
-  if (truncated) {
-    text = data.slice(0, MAX_READ_BYTES).toString("utf8");
-  }
-
-  if (args.offset !== undefined || args.limit !== undefined) {
-    const lines = text.split("\n");
-    const start = Math.max(0, (args.offset ?? 1) - 1);
-    const end = args.limit !== undefined ? start + args.limit : lines.length;
-    if (start >= lines.length) {
-      throw new Error(`Line range out of bounds: offset ${args.offset} exceeds ${lines.length} lines`);
-    }
-    if (args.limit !== undefined && args.limit <= 0) {
-      throw new Error(`limit must be positive, got ${args.limit}`);
-    }
-    text = lines.slice(start, end).join("\n");
-  }
-
-  return { content: text, truncated };
-}
-
-TOOL_REGISTRY.set("readFile", {
+export const readFileSpec: ToolSpec = {
   name: "readFile",
-  description: "Read the contents of a file. Paths are resolved against the tool workspace; paths outside the workspace or symlink escapes are rejected. Optional offset/limit select a line range (1-based). Output is capped at 200 KiB and truncation is reported.",
+  description:
+    "Read a text file inside the workspace, optionally starting at a 1-based offset and limiting the number of lines. Output is capped.",
   inputSchema: {
     type: "object",
     properties: {
-      path: { type: "string", description: "Path to the file to read (relative to workspace, or absolute within workspace)" },
-      offset: { type: "number", description: "1-based line offset to start reading from", minimum: 1 },
-      limit: { type: "number", description: "Maximum number of lines to read", minimum: 1 },
+      path: { type: "string", description: "File path relative to the workspace." },
+      offset: { type: "integer", minimum: 1, description: "1-based starting line." },
+      limit: { type: "integer", minimum: 1, description: "Maximum lines to return." },
     },
     required: ["path"],
   },
-} as ToolSpec);
+};
+
+export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<ReadFileResult> {
+  const ws = resolveWorkspace(ctx);
+  const target = await resolveToolPath(ws, args.path);
+  const { content, truncated: capped } = await readCapped(target);
+
+  const allLines = content.split("\n");
+  // A trailing newline produces an empty final element that is not a line.
+  if (allLines.length > 0 && allLines[allLines.length - 1] === "") allLines.pop();
+  const totalLines = allLines.length;
+
+  const startLine = args.offset !== undefined ? Math.max(1, Math.floor(args.offset)) : 1;
+  const startIndex = Math.min(startLine - 1, totalLines);
+  let slice = allLines.slice(startIndex);
+  let truncated = capped || startIndex + slice.length < totalLines;
+
+  if (args.limit !== undefined) {
+    const limit = Math.max(1, Math.floor(args.limit));
+    if (slice.length > limit) {
+      slice = slice.slice(0, limit);
+      truncated = true;
+    }
+  }
+
+  let text = slice.join("\n");
+  if (text.length > MAX_OUTPUT) {
+    text = text.slice(0, MAX_OUTPUT);
+    truncated = true;
+  }
+
+  return { path: args.path, content: text, truncated, totalLines };
+}
+
+TOOL_REGISTRY.set(readFileSpec.name, readFileSpec);

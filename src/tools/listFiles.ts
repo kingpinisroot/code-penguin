@@ -1,54 +1,85 @@
-// PENGUIN: listFiles tool - deterministic recursive file list.
-import { promises as fs } from "node:fs";
-import type { Stats } from "node:fs";
-import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
-
-const MAX_LIST_RESULTS = 1000;
-const IGNORE_DIRS = new Set([".git", "node_modules", "dist"]);
+import path from "node:path";
+import fsp from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import type { ToolSpec } from "./types.js";
+import { TOOL_REGISTRY } from "./types.js";
+import { resolveToolPath, isIgnoredDir, type WorkspaceArg, resolveWorkspace } from "./fsutil.js";
 
 export interface ListFilesArgs {
-  path?: string; // directory to list (relative to workspace, default ".")
+  /** Directory to list, relative to the workspace. Defaults to "." */
+  path?: string;
+  /** Maximum number of entries to return. Defaults to 500. */
+  maxEntries?: number;
 }
 
 export interface ListFilesResult {
-  files: string[];
+  /** Entries relative to the workspace, depth-first, directories first then files. */
+  entries: string[];
+  truncated: boolean;
 }
 
-async function walk(dir: string, base: string, out: string[]): Promise<void> {
-  if (out.length >= MAX_LIST_RESULTS) return;
-  let entries: string[];
-  try { entries = await fs.readdir(dir); } catch { return; }
-  entries.sort();
-  for (const entry of entries) {
-    if (out.length >= MAX_LIST_RESULTS) return;
-    if (IGNORE_DIRS.has(entry)) continue;
-    const full = dir + "/" + entry;
-    const rel = base ? base + "/" + entry : entry;
-    let st: Stats;
-    try { st = await fs.lstat(full); } catch { continue; }
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) { await walk(full, rel, out); continue; }
-    if (st.isFile()) out.push(rel);
-  }
-}
-
-export async function listFiles(args: ListFilesArgs, context?: ToolContext): Promise<ListFilesResult> {
-  const workspace = context?.workspace ?? process.cwd();
-  const dir = await resolveSafePath(workspace, args.path ?? ".", { allowAbsoluteWithinWorkspace: true });
-  const out: string[] = [];
-  await walk(dir, "", out);
-  return { files: out };
-}
-
-TOOL_REGISTRY.set("listFiles", {
+export const listFilesSpec: ToolSpec = {
   name: "listFiles",
-  description: "Deterministic recursive list of files under a workspace directory. Ignores .git, node_modules, dist. Symlinks are not followed. Capped at 1000 results.",
+  description:
+    "List files and directories under a workspace path, depth-first and deterministically ordered, skipping .git/node_modules/dist/.penguin.",
   inputSchema: {
     type: "object",
     properties: {
-      path: { type: "string", description: "Directory to list (relative to workspace, default '.')" },
+      path: { type: "string", description: "Directory to list (default '.')." },
+      maxEntries: { type: "integer", minimum: 1, description: "Maximum entries (default 500)." },
     },
-    required: [],
   },
-} as ToolSpec);
+};
+
+async function walk(
+  absDir: string,
+  relDir: string,
+  out: string[],
+  cap: number,
+): Promise<boolean> {
+  let dirents;
+  try {
+    dirents = await fsp.readdir(absDir, { withFileTypes: true });
+  } catch {
+    // Unreadable directory: skip silently but keep walking elsewhere.
+    return false;
+  }
+  const dirs: Dirent[] = [];
+  const files: Dirent[] = [];
+  for (const d of dirents) {
+    if (d.isDirectory() && isIgnoredDir(d.name)) continue;
+    if (d.isDirectory()) dirs.push(d);
+    else if (d.isFile()) files.push(d);
+    // Symlinks and special files are skipped for safety.
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => a.name.localeCompare(b.name));
+  for (const d of [...dirs, ...files]) {
+    if (out.length >= cap) return true;
+    const rel = relDir === "" ? d.name : `${relDir}/${d.name}`;
+    out.push(d.isDirectory() ? `${rel}/` : rel);
+  }
+  for (const d of dirs) {
+    if (out.length >= cap) return true;
+    const childAbs = path.join(absDir, d.name);
+    const childRel = relDir === "" ? d.name : `${relDir}/${d.name}`;
+    const hitCap = await walk(childAbs, childRel, out, cap);
+    if (hitCap) return true;
+  }
+  return false;
+}
+
+export async function listFiles(
+  args: ListFilesArgs = {},
+  ctx?: WorkspaceArg,
+): Promise<ListFilesResult> {
+  const ws = resolveWorkspace(ctx);
+  const cap = args.maxEntries !== undefined ? Math.max(1, Math.floor(args.maxEntries)) : 500;
+  const target = await resolveToolPath(ws, args.path ?? ".");
+  const rel = path.relative(ws, target);
+  const entries: string[] = [];
+  const truncated = await walk(target, rel === "" ? "" : rel, entries, cap);
+  return { entries, truncated };
+}
+
+TOOL_REGISTRY.set(listFilesSpec.name, listFilesSpec);

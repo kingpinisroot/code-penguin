@@ -1,0 +1,326 @@
+import { test, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { readFile } from "../../src/tools/readFile.ts";
+import { writeFile } from "../../src/tools/writeFile.ts";
+import { editFile } from "../../src/tools/editFile.ts";
+import { listFiles } from "../../src/tools/listFiles.ts";
+import { glob } from "../../src/tools/glob.ts";
+import { grep } from "../../src/tools/grep.ts";
+import { applyPatch } from "../../src/tools/applyPatch.ts";
+import { resolveToolPath, MAX_OUTPUT } from "../../src/tools/fsutil.ts";
+
+let tmpDir;
+
+beforeEach(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "penguin-filetools-"));
+});
+
+afterEach(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+function p(rel) {
+  return path.join(tmpDir, rel);
+}
+
+async function expectRejects(fn, substr) {
+  await assert.rejects(fn, (err) => {
+    assert.match(err.message, new RegExp(substr));
+    return true;
+  });
+}
+
+// ---------- path safety ----------
+
+test("resolveToolPath rejects ../ traversal", async () => {
+  await expectRejects(
+    () => resolveToolPath(tmpDir, "../evil"),
+    /outside workspace/i,
+  );
+});
+
+test("resolveToolPath rejects absolute path outside workspace", async () => {
+  const outside = path.join(os.tmpdir(), "penguin-elsewhere.txt");
+  await expectRejects(
+    () => resolveToolPath(tmpDir, outside),
+    /outside workspace/i,
+  );
+});
+
+test("resolveToolPath rejects symlink escaping the workspace", async () => {
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "penguin-out-"));
+  const outsideFile = path.join(outsideDir, "secret.txt");
+  fs.writeFileSync(outsideFile, "secret");
+  fs.symlinkSync(outsideFile, p("link.txt"));
+  await expectRejects(
+    () => resolveToolPath(tmpDir, "link.txt"),
+    /outside workspace|symlink/i,
+  );
+  // Chained intermediate symlink escape.
+  fs.mkdirSync(p("sub"));
+  fs.symlinkSync(outsideDir, p("sub/out"));
+  await expectRejects(
+    () => resolveToolPath(tmpDir, "sub/out/secret.txt"),
+    /outside workspace|symlink/i,
+  );
+  fs.rmSync(outsideDir, { recursive: true, force: true });
+});
+
+test("resolveToolPath allows paths inside the workspace", async () => {
+  const resolved = await resolveToolPath(tmpDir, "a/b/c.txt");
+  assert.equal(resolved, p(path.join("a", "b", "c.txt")));
+});
+
+// ---------- readFile ----------
+
+test("readFile honors offset, limit, and reports totalLines/truncation", async () => {
+  const lines = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`);
+  await writeFile({ path: "big.txt", content: lines.join("\n") + "\n" }, tmpDir);
+
+  const full = await readFile({ path: "big.txt" }, tmpDir);
+  assert.equal(full.totalLines, 50);
+  assert.equal(full.truncated, false);
+  assert.equal(full.content.split("\n")[0], "line 1");
+
+  const slice = await readFile({ path: "big.txt", offset: 10, limit: 5 }, tmpDir);
+  assert.equal(slice.content, "line 10\nline 11\nline 12\nline 13\nline 14");
+  assert.equal(slice.truncated, true);
+  assert.equal(slice.totalLines, 50);
+});
+
+test("readFile caps extremely large output", async () => {
+  const huge = "x".repeat(MAX_OUTPUT + 1000);
+  await writeFile({ path: "huge.txt", content: huge }, tmpDir);
+  const r = await readFile({ path: "huge.txt" }, tmpDir);
+  assert.equal(r.truncated, true);
+  assert.ok(r.content.length <= MAX_OUTPUT);
+});
+
+// ---------- writeFile ----------
+
+test("writeFile creates parents and reports created/bytes", async () => {
+  const r = await writeFile({ path: "a/b/c.txt", content: "hello" }, tmpDir);
+  assert.equal(r.created, true);
+  assert.equal(r.bytes, 5);
+  assert.equal(fs.readFileSync(p("a/b/c.txt"), "utf8"), "hello");
+
+  const again = await writeFile({ path: "a/b/c.txt", content: "hello!" }, tmpDir);
+  assert.equal(again.created, false);
+  assert.equal(again.bytes, 6);
+});
+
+test("writeFile rejects path escaping the workspace", async () => {
+  await expectRejects(
+    () => writeFile({ path: "../evil.txt", content: "x" }, tmpDir),
+    /outside workspace/i,
+  );
+  const outside = path.join(os.tmpdir(), "penguin-w-elsewhere.txt");
+  await expectRejects(
+    () => writeFile({ path: outside, content: "x" }, tmpDir),
+    /outside workspace/i,
+  );
+});
+
+// ---------- editFile ----------
+
+test("editFile rejects ambiguous match without replaceAll", async () => {
+  await writeFile({ path: "dup.txt", content: "aaa" }, tmpDir);
+  await expectRejects(
+    () => editFile({ path: "dup.txt", oldString: "a", newString: "b" }, tmpDir),
+    /multiple times/i,
+  );
+});
+
+test("editFile rejects no-op and missing oldString", async () => {
+  await writeFile({ path: "e.txt", content: "hello" }, tmpDir);
+  await expectRejects(
+    () => editFile({ path: "e.txt", oldString: "zzz", newString: "y" }, tmpDir),
+    /not found/i,
+  );
+  await expectRejects(
+    () => editFile({ path: "e.txt", oldString: "hello", newString: "hello" }, tmpDir),
+    /no-op/i,
+  );
+});
+
+test("editFile performs exact replacement and replaceAll", async () => {
+  await writeFile({ path: "e.txt", content: "one fish two fish" }, tmpDir);
+  const r = await editFile(
+    { path: "e.txt", oldString: "one fish", newString: "ONE FISH" },
+    tmpDir,
+  );
+  assert.equal(fs.readFileSync(p("e.txt"), "utf8"), "ONE FISH two fish");
+  assert.equal(r.replacements, 1);
+
+  await writeFile({ path: "f.txt", content: "x x x" }, tmpDir);
+  const r2 = await editFile(
+    { path: "f.txt", oldString: "x", newString: "y", replaceAll: true },
+    tmpDir,
+  );
+  assert.equal(fs.readFileSync(p("f.txt"), "utf8"), "y y y");
+  assert.equal(r2.replacements, 3);
+});
+
+// ---------- listFiles / glob ----------
+
+test("listFiles ignores dist/node_modules/.git and is deterministic", async () => {
+  fs.mkdirSync(p("src"), { recursive: true });
+  fs.mkdirSync(p("dist"), { recursive: true });
+  fs.mkdirSync(p("node_modules"), { recursive: true });
+  fs.mkdirSync(p(".git"), { recursive: true });
+  fs.writeFileSync(p("src/b.ts"), "");
+  fs.writeFileSync(p("src/a.ts"), "");
+  fs.writeFileSync(p("root.ts"), "");
+  fs.writeFileSync(p("dist/out.js"), "");
+  fs.writeFileSync(p("node_modules/dep.js"), "");
+
+  const r = await listFiles({ path: "." }, tmpDir);
+  const ignored = r.entries.filter(
+    (e) => e.includes("dist") || e.includes("node_modules") || e.includes(".git"),
+  );
+  assert.equal(ignored.length, 0);
+  assert.ok(r.entries.includes("root.ts"));
+  assert.ok(r.entries.includes("src/a.ts"));
+  assert.ok(r.entries.includes("src/b.ts"));
+  // Deterministic order across runs.
+  const r2 = await listFiles({ path: "." }, tmpDir);
+  assert.deepEqual(r.entries, r2.entries);
+  assert.ok(r.entries.indexOf("src/a.ts") < r.entries.indexOf("src/b.ts"));
+});
+
+test("glob matches recursively and ignores ignored dirs", async () => {
+  fs.mkdirSync(p("src/nested"), { recursive: true });
+  fs.mkdirSync(p("node_modules/pkg"), { recursive: true });
+  fs.writeFileSync(p("src/nested/deep.ts"), "");
+  fs.writeFileSync(p("src/top.ts"), "");
+  fs.writeFileSync(p("node_modules/pkg/x.ts"), "");
+
+  const r = await glob({ pattern: "**/*.ts", path: "." }, tmpDir);
+  assert.ok(r.matches.includes("src/nested/deep.ts"));
+  assert.ok(r.matches.includes("src/top.ts"));
+  assert.equal(r.matches.filter((m) => m.includes("node_modules")).length, 0);
+  const r2 = await glob({ pattern: "**/*.ts", path: "." }, tmpDir);
+  assert.deepEqual(r.matches, r2.matches);
+});
+
+test("glob rejects unsafe path", async () => {
+  await expectRejects(
+    () => glob({ pattern: "*.ts", path: "../evil" }, tmpDir),
+    /outside workspace/i,
+  );
+});
+
+// ---------- grep ----------
+
+test("grep finds matches with regex mode", async () => {
+  fs.mkdirSync(p("src"), { recursive: true });
+  fs.writeFileSync(p("src/a.ts"), "const alpha = 1;\nconst beta = 2;\n");
+  fs.writeFileSync(p("src/b.ts"), "nothing here\n");
+  const r = await grep({ pattern: "const \\w+ = ", path: "src", regex: true }, tmpDir);
+  assert.equal(r.engine, "ripgrep");
+  assert.equal(r.matches.length, 2);
+  assert.deepEqual(r.matches.map((m) => m.path).sort(), ["src/a.ts", "src/a.ts"]);
+  assert.equal(r.matches[0].line >= 1, true);
+});
+
+test("grep literal mode escapes regex metacharacters", async () => {
+  fs.writeFileSync(p("lit.txt"), "a.b*c\nabc\n");
+  const r = await grep({ pattern: "a.b*c", path: ".", regex: false }, tmpDir);
+  assert.equal(r.matches.length, 1);
+  assert.equal(r.matches[0].line, 1);
+  assert.equal(r.matches[0].content, "a.b*c");
+});
+
+test("grep rejects path escape", async () => {
+  await expectRejects(
+    () => grep({ pattern: "x", path: "../../etc" }, tmpDir),
+    /outside workspace/i,
+  );
+});
+
+// ---------- applyPatch ----------
+
+const MULTI_PATCH = `*** Begin Patch
+*** Add File: new.txt
++brand new content
+*** Update File: existing.txt
+@@ original
+-original line
++replaced line
+*** Delete File: doomed.txt
+*** End Patch`;
+
+test("applyPatch applies a multi-file patch", async () => {
+  fs.writeFileSync(p("existing.txt"), "original line\n");
+  fs.writeFileSync(p("doomed.txt"), "bye\n");
+  const r = await applyPatch({ patch: MULTI_PATCH }, tmpDir);
+  assert.deepEqual(r.added, ["new.txt"]);
+  assert.deepEqual(r.updated, ["existing.txt"]);
+  assert.deepEqual(r.deleted, ["doomed.txt"]);
+  assert.equal(fs.readFileSync(p("new.txt"), "utf8"), "brand new content\n");
+  assert.equal(fs.readFileSync(p("existing.txt"), "utf8"), "replaced line\n");
+  assert.equal(fs.existsSync(p("doomed.txt")), false);
+});
+
+test("applyPatch rolls back every change on unmatched hunk", async () => {
+  fs.writeFileSync(p("a.txt"), "keep\n");
+  fs.writeFileSync(p("b.txt"), "context\n");
+  const bad = `*** Begin Patch
+*** Update File: a.txt
+@@ keep
+-keep
++KEEP
+*** Update File: b.txt
+@@ context
+-nonexistent
++whatever
+*** End Patch`;
+  await expectRejects(() => applyPatch({ patch: bad }, tmpDir), /does not match/i);
+  // a.txt must be restored.
+  assert.equal(fs.readFileSync(p("a.txt"), "utf8"), "keep\n");
+  assert.equal(fs.readFileSync(p("b.txt"), "utf8"), "context\n");
+});
+
+test("applyPatch rejects adding an existing file", async () => {
+  fs.writeFileSync(p("exists.txt"), "x");
+  const patch = `*** Begin Patch
+*** Add File: exists.txt
++dup
+*** End Patch`;
+  await expectRejects(() => applyPatch({ patch: patch }, tmpDir), /already exists/i);
+});
+
+test("applyPatch rejects deleting a missing file and rejects empty patch", async () => {
+  const patch = `*** Begin Patch
+*** Delete File: ghost.txt
+*** End Patch`;
+  await expectRejects(() => applyPatch({ patch: patch }, tmpDir), /not found/i);
+  await expectRejects(() => applyPatch({ patch: "" }, tmpDir), /non-empty/i);
+});
+
+test("applyPatch supports Move to", async () => {
+  fs.writeFileSync(p("old.txt"), "content\n");
+  const patch = `*** Begin Patch
+*** Update File: old.txt
+*** Move to: renamed.txt
+@@ content
+ content
+*** End Patch`;
+  const r = await applyPatch({ patch: patch }, tmpDir);
+  assert.equal(fs.existsSync(p("old.txt")), false);
+  assert.equal(fs.readFileSync(p("renamed.txt"), "utf8"), "content\n");
+  assert.ok(r.updated.includes("renamed.txt"));
+});
+
+test("applyPatch rejects unsafe paths inside the patch", async () => {
+  const patch = `*** Begin Patch
+*** Add File: ../evil.txt
++nope
+*** End Patch`;
+  await expectRejects(() => applyPatch({ patch: patch }, tmpDir), /outside workspace/i);
+});
