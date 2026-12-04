@@ -23,12 +23,13 @@
     "watch": "node build.js --watch",
     "typecheck": "tsc --noEmit",
     "pretest": "node build.js",
-    "test": "node --test test/",
+    "test": "node --test 'test/**/*.test.mjs'",
     "start": "node bin/penguin.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "esbuild": "^0.24.2",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.2"
   }
 }
