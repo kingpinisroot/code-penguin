@@ -1,5 +1,6 @@
 import type { SkillConfig } from "../config/index.js";
 import type { InstalledPlugin } from "../plugins/index.js";
+import { selectedSessionEvents } from "../sessions/variants.js";
 import type { SessionEvent } from "../sessions/index.js";
 
 const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}$/;
@@ -73,9 +74,12 @@ export function chatTimeline(sessionId: string, events: SessionEvent[]) {
   let hasUser = false;
   let assistantEventIndex: number | undefined;
   let pending: NonNullable<NonNullable<ReturnType<typeof chatMessage>>["toolCalls"]> = [];
-  return events.flatMap((event, eventIndex) => {
+  let legacy = false;
+  return selectedSessionEvents(events).flatMap(({ event, eventIndex, variantStage, variants }) => {
     const message = chatMessage(sessionId, event, eventIndex, hasUser);
     if (!message) return [];
+    if (variantStage) message.actions = [];
+    const item = variants ? { ...message, variants } : message;
     if (message.role === "user") {
       hasUser = true;
       assistantEventIndex = undefined;
@@ -84,16 +88,16 @@ export function chatTimeline(sessionId: string, events: SessionEvent[]) {
     if (message.role === "assistant") {
       assistantEventIndex = eventIndex;
       pending = [...(message.toolCalls ?? [])];
+      legacy = Boolean(event.tool_calls?.every((call) => !call.id));
     }
     if (message.role === "tool" && assistantEventIndex !== undefined && pending.length) {
       // Older events lack assistant tool-call IDs, so pair their results in order.
-      const legacy = events[assistantEventIndex]?.tool_calls?.every((call) => !call.id);
       const index = legacy ? 0 : pending.findIndex((call) => call.id === message.toolCallId);
       if (index >= 0) {
         const [call] = pending.splice(index, 1);
         return [{ ...message, toolCallId: call.id, assistantEventIndex }];
       }
     }
-    return [message];
+    return [item];
   });
 }

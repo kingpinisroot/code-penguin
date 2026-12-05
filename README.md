@@ -125,8 +125,8 @@ read-only. That denylist is not a sandbox: run untrusted code in a VM or contain
   even under `--yes`. Allow, ask, and deny rules, plan mode, accept-edits, and bypass
   modes are supported.
 - **Sessions:** JSONL transcripts, resume/continue, list/show/export/delete.
-- **Conversation branches:** fork with a compact hand-off, edit a user message,
-  or regenerate an assistant response without overwriting the original chat.
+- **Conversation branches:** fork with a compact hand-off or edit a user message
+  in a new branch. Regeneration saves selectable response variants in the same chat.
 - **Checkpoints:** snapshot the workspace before changes and rewind a checkpoint
   by its exact id.
 - **Memory:** project `PENGUIN.md` and `AGENTS.md`, with user-level fallback in

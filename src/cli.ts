@@ -35,7 +35,9 @@ import { HookManager } from "./hooks/manager.js";
 import type { HookEvent } from "./hooks/index.js";
 import { MemoryFileManager } from "./memory/filesystem.js";
 import {
+  appendResponseVariant,
   appendSessionEvent,
+  messagesFromEvents,
   createSession,
   deleteSession,
   exportSessionMarkdown,
@@ -202,12 +204,15 @@ export interface MainOptions {
     onSession?: (id: string) => void;
     onMessage?: (message: { event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }) => void;
     onAssistantStart?: (turn: number) => void;
-    onReasoning?: (turn: number) => void;
+    onReasoning?: (turn: number, text: string) => void;
+    onVariant?: (eventIndex: number) => void;
+    onPreviewMessage?: (event: SessionEvent, turn: number) => void;
     command?: SessionEvent["command"];
     agents?: string[];
     tool?: ProviderToolCall;
     listTools?: boolean;
     continueSession?: boolean;
+    regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;
     onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
     providerName?: string;
@@ -655,7 +660,8 @@ async function resolveSession(
         `Session ${session.id} belongs to ${session.workspace}; use --cwd ${session.workspace} to resume it`,
       );
     }
-    return { session, history: sessionHistory(session.messages) };
+    return { session, history: sessionHistory(ctx.desktop?.regenerateAt === undefined
+      ? session.messages : messagesFromEvents(session.events, ctx.desktop.regenerateAt)) };
   }
 
   const session = await createSession({
@@ -829,12 +835,14 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       if (!boolFlag(ctx.flags, "json")) line(ctx.stderr, `checkpoint: ${checkpoint.id}${checkpoint.truncated ? " (partial, restore only)" : ""}`);
     }
 
+    const variantMessages: SessionEvent[] = [];
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
       let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
       const enabledSkills = (config.skills ?? []).filter((skill) => skill.enabled !== false);
-      const explicitSkill = desktop?.command?.skillId ??
-        (desktop?.continueSession ? [...(sessionCtx.session?.events ?? [])].reverse().find((event) => event.type === "user")?.command?.skillId : undefined);
+      const explicitSkill = desktop?.command?.skillId ?? (desktop?.continueSession
+        ? sessionCtx.session?.events.slice(0, desktop.regenerateAt).reverse().find((event) => event.type === "user")?.command?.skillId
+        : undefined);
       const selectedSkill = enabledSkills.find((skill) => skill.id === explicitSkill)?.id;
       if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
       const onMessage = async (message: ChatMessage, response?: { turn: number; reasoning?: string }) => {
@@ -845,6 +853,12 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           if (response?.reasoning) event.reasoning = response.reasoning;
         }
         if (message.role === "user" && desktop?.command) event.command = desktop.command;
+        if (desktop?.regenerateAt !== undefined) {
+          const preview = { ...event, timestamp: new Date().toISOString() } as SessionEvent;
+          variantMessages.push(preview);
+          if (response) desktop.onPreviewMessage?.(preview, response.turn);
+          return;
+        }
         const saved = await appendSessionEvent(sessionCtx.session, event);
         desktop?.onMessage?.({
           ...saved, turn: response?.turn,
@@ -893,8 +907,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     if (prompt || ctx.desktop?.continueSession) {
       result = await runOnce(prompt);
       if (ctx.desktop && sessionCtx.session) {
-        await appendSessionEvent(sessionCtx.session, {
-          type: "meta",
+        const usage: SessionEvent = {
+          type: "meta", timestamp: new Date().toISOString(),
           runUsage: result.usage,
           runUsageDetails: result.usageDetails,
           model: prepared.model,
@@ -908,7 +922,13 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           contextTokensSource: result.contextTokensSource,
           turns: result.turns,
           stopReason: result.stopReason,
-        });
+        };
+        if (ctx.desktop.regenerateAt === undefined) {
+          await appendSessionEvent(sessionCtx.session, usage);
+        } else if (result.stopReason === "complete" && !signal.aborted) {
+          await appendResponseVariant(sessionCtx.session, ctx.desktop.regenerateAt, variantMessages, usage);
+          ctx.desktop.onVariant?.(ctx.desktop.regenerateAt);
+        }
       }
       history = result.messages.filter((message) => message.role !== "system");
       printRunResult(ctx, result, prepared.model, sessionCtx.session);

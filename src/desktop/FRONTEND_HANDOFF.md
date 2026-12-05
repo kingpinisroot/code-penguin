@@ -76,9 +76,23 @@ Session `events` are append-only and their zero-based array positions are the se
 
 - `POST /api/sessions/:id/fork` with `{ eventIndex, title? }` creates a standalone fork through that user or assistant message. The backend uses the source chat's last saved provider profile when it remains available, or the effective workspace provider to summarize the selected prefix. The new session contains one user hand-off message and copies the source project's ID and conversation attachments; it does not copy the old transcript or old usage. Project sources and project memory remain available through the inherited project. A prefix larger than 256 KiB is rejected with 413 so no part of the selected transcript is silently omitted.
 - `POST /api/sessions/:id/edit` with `{ eventIndex, content, title? }` accepts only a user message. It creates a new session with the history before that message and the edited text; the source chat remains unchanged.
-- `POST /api/sessions/:id/regenerate` with `{ eventIndex, title? }` accepts only an assistant message. It creates a new session with the event history before that answer, including the preceding user message.
+- `POST /api/sessions/:id/regenerate` with `{ eventIndex, options? }` streams
+  an alternative response in the same chat using the history before that
+  assistant message. The stream uses the same approval, stop, and message
+  events as `/api/run`. Preview messages carry `preview: true` and a run-scoped
+  `responseId`. `variant_committed` with `{ eventIndex }` confirms the new
+  variant was saved and selected. Reload session details after the stream.
+  Stopping or failing before commit keeps the prior selection. Tools run with
+  the usual permissions and can change the workspace during regeneration.
+- An assistant timeline item with alternatives includes
+  `variants: { selected, count }`. A1 is the original response.
+  `PATCH /api/sessions/:id/variants` with `{ eventIndex, variant }` selects a
+  one-based variant and returns the updated session. Its content, model,
+  reasoning, and tool history appear in the session timeline. Subsequent
+  provider requests use the selected transcript. Older regeneration branches
+  remain readable.
 
-Edit and regenerate return `{ id, projectId, parentSessionId, branchType, branchFromEventIndex, messages, continueSession: true, ... }`. To run the branch without adding another user prompt, call `POST /api/run` with `{ session: id, projectId, prompt: "", continueSession: true }`. Fork returns `continueSession: false`; the next ordinary `/api/run` prompt starts that new chat. A branch's session ID is its identity; never update the source session in place.
+Edit returns `{ id, projectId, parentSessionId, branchType, branchFromEventIndex, messages, continueSession: true, ... }`. To run the branch without adding another user prompt, call `POST /api/run` with `{ session: id, projectId, prompt: "", continueSession: true }`. Fork returns `continueSession: false`; the next ordinary `/api/run` prompt starts that new chat. A branch's session ID is its identity; never update the source session in place.
 
 ## Token usage provenance
 
@@ -127,7 +141,7 @@ MCP remains the existing external-server integration and is not installed or act
 ## Chat renderer contract for GLM
 
 Use `GET /api/sessions/:id` to hydrate the conversation from `timeline`. Edit,
-regenerate, and fork responses include the same timeline shape. A timeline item
+variant selection, and fork responses include the same timeline shape. A timeline item
 has `id`, `sessionId`, `eventIndex`, `role`, `content`, `timestamp`, and
 `actions`. The ID is scoped to the chat, and `eventIndex` is the permanent
 selection key for branch requests. Metadata events can cause gaps in event
@@ -148,8 +162,9 @@ indices. Existing clients can keep reading `events` and `messages`.
 - Use `actions` to render Copy, Edit, Fork, and Regenerate. Copy uses
   `window.penguinDesktop.copyCode(content)` in Electron or the browser
   clipboard. Use the existing branch endpoints for the other three actions.
-  An edit or regeneration opens a new chat. Calling `/api/run` for that
-  branch with an empty prompt and `continueSession: true` starts the response.
+  An edit opens a new chat. Calling `/api/run` for the edit branch with an
+  empty prompt and `continueSession: true` starts the response.
+  Regeneration streams directly into the existing chat.
 
 ### Streaming
 
@@ -161,7 +176,7 @@ payload from `data`.
 | `started` | `{ id, command? }`. The ID addresses Stop and the optional command confirms the resolved submission. |
 | `session` | The chat ID as a string. |
 | `message_start` | `{ responseId, sessionId, role: "assistant" }`. Create a pending assistant item keyed by `responseId`. |
-| `message_reasoning` | `{ responseId }`. Indicates reasoning activity. Read the text from the committed message. |
+| `message_reasoning` | `{ responseId, text }` replaces the pending reasoning text. `{ responseId, delta }` appends text to that same panel. The committed message carries its final reasoning. |
 | `message_delta` | `{ responseId, delta }`. Append the text to that pending item. |
 | `message` | A committed timeline item, with `responseId` when associated with a provider response. Replace the pending assistant using that ID. A saved index is available immediately for the message actions. |
 | `finished` | `{ code, stopped }`. Clear any pending uncommitted item on stop or error. |

@@ -28,6 +28,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   }));
 
   const requests = [];
+  let alternate = 0;
+  let hold = false;
   const provider = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -39,20 +41,23 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
       return;
     }
     const last = input.messages.at(-1);
+    const text = alternate ? `Alternative ${alternate}.` : "Stable answer.";
+    const model = alternate ? `fixture-variant-${alternate}` : "fixture-reported";
     const tool = last.role === "user" && last.content === "Inspect the note.";
     const deltas = tool
       ? [
           { reasoning_content: "The note is relevant." },
           { tool_calls: [{ index: 0, id: "call-note", function: { name: "readFile", arguments: '{"path":"note.txt"}' } }] },
         ]
-      : [{ reasoning_content: "I found context. token=example-private-token" }, { content: "Stable " }, { content: "answer." }];
+      : [{ reasoning_content: "I found context. token=ex" }, { reasoning_content: "ample-private-token" },
+        { content: text.slice(0, 7) }, { content: text.slice(7) }];
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    for (const delta of deltas) response.write(`data: ${JSON.stringify({ model: "fixture-reported", choices: [{ delta }] })}\n\n`);
-    response.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] })}\n\n`);
+    for (const delta of deltas) response.write(`data: ${JSON.stringify({ model, choices: [{ delta }] })}\n\n`);
+    if (!hold) response.end(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] })}\n\n`);
   });
   provider.listen(0, "127.0.0.1");
   await once(provider, "listening");
-  t.after(() => new Promise((resolve) => provider.close(resolve)));
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
   await writeFile(join(home, "penguin.json"), JSON.stringify({
     version: 1, model: { provider: "openai-compatible", name: "fixture",
       baseUrl: `http://127.0.0.1:${provider.address().port}/v1` },
@@ -114,7 +119,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const starts = events.filter(({ type }) => type === "message_start");
   assert.deepEqual(starts.map(({ data }) => data.responseId), [first.responseId, final.responseId]);
   for (const event of events.filter(({ type }) => type === "message_delta")) assert.equal(event.data.responseId, final.responseId);
-  assert.equal(events.filter(({ type }) => type === "message_reasoning").length, 2);
+  assert.deepEqual(events.filter(({ type, data }) => type === "message_reasoning" && data.responseId === final.responseId)
+    .map(({ data }) => data.text), ["I found context. token=[redacted]"]);
   assert.equal(events.filter(({ type }) => type === "delta").map(({ data }) => data).join(""), "Stable answer.");
 
   const saved = await sessionDetails(id);
@@ -136,13 +142,70 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   await run({ prompt: "/continue", session: id });
   assert.equal(requests.at(-1).messages.at(-1).content, "Continue from where you left off.");
 
-  const regen = await (await send(chat + "/regenerate", "POST", { eventIndex: final.eventIndex })).json();
-  assert.equal(regen.continueSession, true);
-  assert.equal(regen.timeline.filter(({ role }) => role === "user").length, 1);
-  await run({ prompt: "/continue", session: regen.id });
-  assert.match(requests.at(-1).messages[0].content, /explicitly invoked the ponytail skill/);
-  assert.equal(requests.at(-1).messages.at(-1).role, "tool");
-  assert.equal((await sessionDetails(regen.id)).timeline.filter(({ role }) => role === "user").length, 1);
+  const before = await sessionDetails(id);
+  const count = (await (await send("/api/sessions?projectId=one")).json()).length;
+  const anchor = (session) => session.timeline.find((item) => item.eventIndex === final.eventIndex);
+  const regenerate = (eventIndex = final.eventIndex) => send(chat + "/regenerate", "POST", { eventIndex });
+  for (const variant of [2, 3]) {
+    alternate = variant;
+    const regen = await regenerate();
+    assert.equal(regen.status, 200);
+    const generated = (await regen.text()).trim().split("\n").map((line) => JSON.parse(line));
+    assert.ok(generated.some(({ type, data }) => type === "variant_committed" && data.eventIndex === final.eventIndex));
+    assert.match(requests.at(-1).messages[0].content, /explicitly invoked the ponytail skill/);
+    assert.equal(requests.at(-1).messages.at(-1).role, "tool");
+    const savedVariant = await sessionDetails(id);
+    assert.equal(savedVariant.id, id);
+    assert.equal(savedVariant.parentSessionId, undefined);
+    assert.equal(anchor(savedVariant).id, final.id);
+    assert.equal(anchor(savedVariant).content, `Alternative ${variant}.`);
+    assert.equal(anchor(savedVariant).responseModel.actualModel, `fixture-variant-${variant}`);
+    assert.deepEqual(anchor(savedVariant).variants, { selected: variant, count: variant });
+    assert.equal(savedVariant.timeline.filter(({ role }) => role === "user").length, 3);
+  }
+  assert.equal((await (await send("/api/sessions?projectId=one")).json()).length, count);
+  const updatedAt = (await sessionDetails(id)).updatedAt;
+  for (const variant of [2, 1, 3, 1]) {
+    const selection = await send(chat + "/variants", "PATCH", { eventIndex: final.eventIndex, variant });
+    assert.equal(selection.status, 200);
+    const reopened = await sessionDetails(id);
+    assert.deepEqual(anchor(reopened).variants, { selected: variant, count: 3 });
+    assert.equal(reopened.updatedAt, updatedAt);
+    assert.equal(anchor(reopened).content, variant === 1 ? final.content : `Alternative ${variant}.`);
+    assert.equal(anchor(reopened).responseModel.actualModel, variant === 1 ? "fixture-reported" : `fixture-variant-${variant}`);
+    assert.equal(anchor(reopened).reasoning, final.reasoning);
+  }
+  assert.deepEqual((await sessionDetails(id)).events.slice(0, before.events.length), before.events);
+  await send(chat + "/variants", "PATCH", { eventIndex: final.eventIndex, variant: 2 });
+  await run({ prompt: "Follow the selected response.", session: id });
+  assert.ok(requests.at(-1).messages.some(({ content }) => content === "Alternative 2."));
+  assert.ok(!requests.at(-1).messages.some(({ content }) => content === "Alternative 3."));
+  assert.equal((await send(chat + "/variants", "PATCH", { eventIndex: final.eventIndex, variant: 4 })).status, 404);
+
+  hold = true;
+  const aborted = await regenerate();
+  const reader = aborted.body.getReader();
+  let start = "";
+  while (!start.includes('"message_reasoning"')) {
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    start += new TextDecoder().decode(value);
+  }
+  const activeRun = start.split("\n").filter(Boolean).map((line) => JSON.parse(line)).find(({ type }) => type === "started");
+  assert.equal((await send("/api/stop", "POST", { id: activeRun.data.id })).status, 200);
+  while (!(await reader.read()).done) { /* wait for the stop to reach the provider */ }
+  hold = false;
+  assert.deepEqual(anchor(await sessionDetails(id)).variants, { selected: 2, count: 3 });
+
+  const withTools = await regenerate(first.eventIndex);
+  assert.equal(withTools.status, 200);
+  assert.match(await withTools.text(), /variant_committed/);
+  const afterTools = await sessionDetails(id);
+  const toolResult = afterTools.timeline.find((item) => item.role === "tool");
+  assert.ok(toolResult);
+  assert.notEqual(toolResult.assistantEventIndex, first.eventIndex);
+  assert.equal(afterTools.timeline.find((item) => item.eventIndex === toolResult.assistantEventIndex).actions.length, 0);
+  assert.deepEqual(afterTools.timeline.find((item) => item.eventIndex === first.eventIndex).variants, { selected: 2, count: 2 });
 
   const empty = await (await send("/api/sessions", "POST", { projectId: "two" })).json();
   const forkedEmpty = await (await send(`/api/sessions/${empty.id}/fork`, "POST", {})).json();

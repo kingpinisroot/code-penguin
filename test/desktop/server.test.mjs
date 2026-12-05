@@ -153,7 +153,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
   }
 });
 
-test("desktop forks, edits, and regenerates conversations without changing the source chat", { timeout: 15_000 }, async (t) => {
+test("desktop forks and edits into new chats and regenerates in place", { timeout: 15_000 }, async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-branches-"));
   const previous = process.env.PENGUIN_HOME;
   process.env.PENGUIN_HOME = join(temp, "state");
@@ -199,13 +199,10 @@ test("desktop forks, edits, and regenerates conversations without changing the s
   for await (const _chunk of editedRun.body) { /* drain the branch run */ }
 
   const regenerated = await send(`/api/sessions/${created.id}/regenerate`, "POST", { eventIndex: assistantIndex });
-  assert.equal(regenerated.status, 201);
-  const regeneratedBranch = await regenerated.json();
-  assert.equal(regeneratedBranch.branchType, "regenerate");
-  assert.deepEqual(regeneratedBranch.messages.map(({ content }) => content), ["Keep the original prompt"]);
-  const regeneratedRun = await send("/api/run", "POST", { session: regeneratedBranch.id, projectId: boot.projectId, prompt: "", continueSession: true });
-  assert.equal(regeneratedRun.status, 200);
-  for await (const _chunk of regeneratedRun.body) { /* drain the branch run */ }
+  assert.equal(regenerated.status, 200);
+  const regenEvents = (await regenerated.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(regenEvents.find(({ type }) => type === "session").data, created.id);
+  assert.ok(regenEvents.some(({ type }) => type === "variant_committed"));
 
   const fork = await send(`/api/sessions/${created.id}/fork`, "POST", { eventIndex: assistantIndex });
   assert.equal(fork.status, 201);
@@ -215,7 +212,9 @@ test("desktop forks, edits, and regenerates conversations without changing the s
   assert.match(forked.messages[0].content, /^Conversation hand-off/);
   assert.ok(!forked.messages[0].content.includes("Keep the original prompt"));
   const originalAfter = await (await send(`/api/sessions/${created.id}`)).json();
-  assert.deepEqual(originalAfter.events, original.events);
+  assert.deepEqual(originalAfter.events.slice(0, original.events.length), original.events);
+  assert.equal(originalAfter.parentSessionId, undefined);
+  assert.deepEqual(originalAfter.timeline.find(({ eventIndex }) => eventIndex === assistantIndex).variants, { selected: 2, count: 2 });
 });
 
 test("desktop plugin APIs install, grant, enable, and uninstall local plugins", { timeout: 15_000 }, async (t) => {

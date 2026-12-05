@@ -109,6 +109,7 @@ function syncControls() {
   $("plugin-controls").disabled = busy;
   for (const id of ["new", "provider", "model", "permission-mode", "rename", "delete", "export"]) $(id).disabled = busy;
   for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = busy;
+  for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = busy || control.hasAttribute("data-variant-boundary");
   if ($("resume-branch")) $("resume-branch").hidden = busy;
   syncDraft();
   $("send").hidden = Boolean(state.run);
@@ -368,7 +369,7 @@ const actionDefs = {
   copy: { icon: "copy", title: "Copy message" },
   edit: { icon: "edit", title: "Edit this message in a new branch" },
   fork: { icon: "fork", title: "Start a new chat from this message" },
-  regenerate: { icon: "regenerate", title: "Generate another reply in a new branch" },
+  regenerate: { icon: "regenerate", title: "Regenerate this response" },
 };
 
 function actionButton(action, sessionId, item) {
@@ -396,10 +397,77 @@ function actionButton(action, sessionId, item) {
     };
   } else if (action === "edit") {
     control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
+  } else if (action === "regenerate") {
+    control.onclick = () => runChat("", true, item.eventIndex);
   } else {
     control.onclick = () => createBranch(sessionId, item.eventIndex, action).catch((error) => notice(error.message));
   }
   return control;
+}
+
+const responseNode = (eventIndex) => $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
+const followingChat = (scroll) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
+
+function responseNavigation(sessionId, item) {
+  const { selected, count } = item.variants;
+  const nav = el("div", undefined, "response-variants");
+  nav.setAttribute("role", "group");
+  nav.setAttribute("aria-label", "Response variants");
+  const arrow = (step, glyph, label) => {
+    const target = selected + step;
+    const control = button(glyph, () => showVariant(sessionId, item.eventIndex, target, step), "msg-action");
+    control.setAttribute("aria-label", label);
+    control.title = label;
+    control.dataset.variantStep = step;
+    control.toggleAttribute("data-variant-boundary", target < 1 || target > count);
+    control.disabled = state.busy || target < 1 || target > count;
+    return control;
+  };
+  const indicator = el("span", `A${selected} / ${count}`);
+  indicator.setAttribute("aria-live", "polite");
+  indicator.setAttribute("aria-label", `Response ${selected} of ${count}`);
+  nav.append(arrow(-1, "‹", "Previous response"), indicator, arrow(1, "›", "Next response"));
+  return nav;
+}
+
+async function showVariant(sessionId, eventIndex, variant, step) {
+  if (state.busy || state.session?.id !== sessionId) return;
+  state.busy = true;
+  state.tracking++;
+  syncControls();
+  try {
+    const session = await request(`/api/sessions/${sessionId}/variants`, "PATCH", { eventIndex, variant });
+    state.session = session;
+    renderMessages(eventIndex);
+    renderModel();
+    renderBranchOrigin();
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    state.busy = false;
+    syncControls();
+    const node = responseNode(eventIndex);
+    const control = node?.querySelector(`[data-variant-step="${step}"]:enabled`) ??
+      node?.querySelector("[data-variant-step]:enabled") ?? node;
+    control?.focus({ preventScroll: true });
+  }
+}
+
+function reasoningState(node) {
+  const details = node?.querySelector(".reasoning");
+  return details && {
+    open: details.open, top: details.lastElementChild.scrollTop,
+    focused: details.firstElementChild === document.activeElement,
+  };
+}
+
+function restoreReasoning(node, state) {
+  const details = node?.querySelector(".reasoning");
+  if (details && state) {
+    details.open = state.open;
+    details.lastElementChild.scrollTop = state.top;
+    if (state.focused) details.firstElementChild.focus({ preventScroll: true });
+  }
 }
 
 function messageNode(item, model) {
@@ -421,10 +489,12 @@ function messageNode(item, model) {
   }
   if (Number.isInteger(item.eventIndex)) {
     item0.dataset.eventIndex = item.eventIndex;
+    item0.dataset.reasoningKey = `${item.id ?? item.eventIndex}:${item.variants?.selected ?? 1}`;
     item0.tabIndex = -1;
     const actions = el("footer", undefined, "message-actions");
     const sessionId = state.session.id;
     for (const action of item.actions ?? []) actions.append(actionButton(action, sessionId, item));
+    if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
     if (actions.children.length) item0.append(actions);
   }
   return item0;
@@ -453,6 +523,7 @@ function savedModels(events = []) {
   const models = new Map();
   let last;
   for (const [index, event] of events.entries()) {
+    if (event.responseVariant || event.variantSelection) continue;
     if (event.role === "user") last = undefined;
     if (event.role === "assistant") {
       last = index;
@@ -471,7 +542,13 @@ function savedModels(events = []) {
   return models;
 }
 
-function renderMessages() {
+function renderMessages(anchorIndex, activeReasoning) {
+  const scroll = $("scroll");
+  const scrollTop = scroll.scrollTop;
+  const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
+  const position = anchor?.getBoundingClientRect().top;
+  const open = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"), (node) =>
+    [node.dataset.reasoningKey, reasoningState(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
   const items = [];
@@ -500,6 +577,15 @@ function renderMessages() {
   for (const tool of openTools.values()) tool.set("Interrupted");
   $("messages").replaceChildren(...items);
   $("empty").hidden = items.length > 0;
+  for (const node of items) {
+    if (node.dataset.reasoningKey) restoreReasoning(node, open.get(node.dataset.reasoningKey));
+  }
+  if (anchorIndex !== undefined) {
+    const current = responseNode(anchorIndex);
+    restoreReasoning(current, activeReasoning);
+    if (current && position !== undefined) scroll.scrollTop += current.getBoundingClientRect().top - position;
+    else scroll.scrollTop = scrollTop;
+  }
 }
 
 const slash = { open: false, active: 0, items: [] };
@@ -1599,22 +1685,30 @@ async function stream(path, input, event) {
   }
 }
 
-async function runChat(prompt, continueSession = false) {
+async function runChat(prompt, continueSession = false, regenerateAt) {
   const projectId = state.session?.projectId ?? activeProject()?.id;
   if (state.busy || !projectId) return;
   state.busy = true;
   state.tracking++;
   const previous = state.session;
+  const regenerating = Number.isInteger(regenerateAt);
+  const preview = regenerating ? el("div", undefined, "response-preview") : null;
+  if (preview) {
+    const anchor = responseNode(regenerateAt);
+    if (!anchor) { state.busy = false; return; }
+    anchor.after(preview);
+  }
   const toolCalls = new Map();
   const pending = new Map();
   let runningTool;
   let frame = 0;
   let sent = false;
   let finished = false;
+  let variantCommitted = false;
   state.logs = [];
   state.liveModel = null;
   renderModel();
-  $("run-status").textContent = "Starting…";
+  $("run-status").textContent = regenerating ? "Regenerating…" : "Starting…";
   $("run-status").dataset.state = "active";
   if (!continueSession) {
     $("prompt").value = "";
@@ -1625,8 +1719,8 @@ async function runChat(prompt, continueSession = false) {
   syncControls();
   function append(item) {
     const scroll = $("scroll");
-    const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
-    if (item) $("messages").append(item);
+    const follow = followingChat(scroll);
+    if (item) (preview ?? $("messages")).append(item);
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   function thinkingLabel(label = "Thinking…") {
@@ -1639,29 +1733,34 @@ async function runChat(prompt, continueSession = false) {
     let entry = pending.get(id);
     if (!entry) {
       const article = el("article", undefined, "message assistant pending");
-      article.append(assistantHeading(state.liveModel));
+      article.append(assistantHeading(modelIdentity(null, state.liveModel)));
       const stage = el("div", undefined, "pending-stage");
       stage.append(thinkingLabel());
       article.append(stage);
-      pending.set(id, entry = { node: article, stage, text: "" });
+      pending.set(id, entry = { node: article, stage, text: "", reasoning: undefined, details: null });
       append(article);
     }
     return entry;
-  }
-  function dropPending(id) {
-    const entry = pending.get(id);
-    if (!entry) return;
-    pending.delete(id);
-    entry.node.remove();
   }
   function scheduleRender() {
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
       const scroll = $("scroll");
-      const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
+      const follow = followingChat(scroll);
       for (const entry of pending.values()) {
-        if (entry.text) entry.stage.replaceChildren(markdown(entry.text));
+        if (entry.text && entry.text !== entry.renderedText) {
+          entry.stage.replaceChildren(markdown(entry.text));
+          entry.renderedText = entry.text;
+        }
+        if (entry.reasoning !== undefined) {
+          if (!entry.details) {
+            entry.details = reasoningBlock(entry.reasoning);
+            entry.stage.after(entry.details);
+          } else if (entry.details.lastElementChild.textContent !== entry.reasoning) {
+            entry.details.lastElementChild.textContent = entry.reasoning;
+          }
+        }
       }
       if (follow) scroll.scrollTop = scroll.scrollHeight;
     });
@@ -1694,7 +1793,7 @@ async function runChat(prompt, continueSession = false) {
       $("breadcrumb").textContent = title;
       $("chat-actions").hidden = state.view !== "chat";
     }
-    if (state.session?.title === "New chat" && !transcript(state.session.events).length && !state.session.renamed) {
+    if (!regenerating && state.session?.title === "New chat" && !transcript(state.session.events).length && !state.session.renamed) {
       const title = prompt.replace(/\s+/g, " ").slice(0, 80);
       await request(`/api/sessions/${state.session.id}`, "PATCH", { title });
       state.session.title = title;
@@ -1703,13 +1802,15 @@ async function runChat(prompt, continueSession = false) {
       renderSessions();
       $("breadcrumb").textContent = title;
     }
-    await stream("/api/run", {
+    const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
+    await stream(runPath, {
       prompt, session: state.session?.id, projectId, continueSession,
+      ...(regenerating ? { eventIndex: regenerateAt } : {}),
       options: { provider: $("provider").value, model: $("model").value, "permission-mode": $("permission-mode").value },
     }, ({ type, data, at }) => {
       if (type === "started") {
         state.run = data.id;
-        $("run-status").textContent = data.command ? `Running /${data.command.name}…` : "Starting…";
+        $("run-status").textContent = data.command ? `Running /${data.command.name}…` : regenerating ? "Regenerating…" : "Starting…";
         syncControls();
       } else if (type === "session" && state.session?.id !== data) {
         state.session = { id: data, projectId, title: prompt.slice(0, 80), events: [] };
@@ -1725,7 +1826,11 @@ async function runChat(prompt, continueSession = false) {
         pendingEntry(data.responseId);
       } else if (type === "message_reasoning") {
         $("run-status").textContent = "Thinking…";
-        pendingEntry(data.responseId);
+        const entry = pendingEntry(data.responseId);
+        if (typeof data.text === "string" || typeof data.delta === "string") {
+          entry.reasoning = data.text ?? ((entry.reasoning ?? "") + data.delta);
+          scheduleRender();
+        }
       } else if (type === "message_delta") {
         $("run-status").textContent = "Generating…";
         const entry = pendingEntry(data.responseId);
@@ -1739,11 +1844,7 @@ async function runChat(prompt, continueSession = false) {
           scheduleRender();
         }
       } else if (type === "message") {
-        if (data.role === "assistant") {
-          dropPending(data.responseId);
-          dropPending("delta");
-          toolCalls.clear();
-        }
+        if (data.role === "assistant") toolCalls.clear();
         if (data.role === "user") {
           sent = true;
           $("run-status").textContent = "Generating…";
@@ -1753,8 +1854,20 @@ async function runChat(prompt, continueSession = false) {
           runningTool = undefined;
           $("run-status").textContent = "Generating…";
         } else {
-          dropPending(data.responseId);
-          append(messageNode(data, state.liveModel));
+          const node = messageNode(data, state.liveModel);
+          const entry = data.role === "assistant" ? pending.get(data.responseId) ?? pending.get("delta") : undefined;
+          if (entry) {
+            const open = reasoningState(entry.node);
+            const scroll = $("scroll");
+            const follow = followingChat(scroll);
+            pending.delete(data.responseId);
+            pending.delete("delta");
+            if (node) {
+              entry.node.replaceWith(node);
+              restoreReasoning(node, open);
+            } else entry.node.remove();
+            if (follow) scroll.scrollTop = scroll.scrollHeight;
+          } else append(node);
           for (const call of data.toolCalls ?? []) getTool(call);
         }
       } else if (type === "tool_start") {
@@ -1804,6 +1917,8 @@ async function runChat(prompt, continueSession = false) {
         if (data.stopReason === "max-turns") notice("The run reached its model turn limit.");
       } else if (type === "error") {
         notice(typeof data === "string" ? data : pretty(data));
+      } else if (type === "variant_committed") {
+        variantCommitted = true;
       } else if (type === "finished") {
         finished = true;
         clearPending();
@@ -1829,13 +1944,17 @@ async function runChat(prompt, continueSession = false) {
       if (!["completed", "failed"].includes(tool.row.dataset.state)) tool.set("Interrupted");
     }
     state.run = null;
+    const previewReply = preview?.querySelector(".message.assistant:last-of-type");
+    const previewReasoning = reasoningState(previewReply);
     try {
       if (state.session?.id) {
         state.session = await request(`/api/sessions/${state.session.id}`);
         const scroll = $("scroll");
-        const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
-        renderMessages();
+        const follow = !regenerating && followingChat(scroll);
+        const top = scroll.scrollTop;
+        renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined);
         if (follow) scroll.scrollTop = scroll.scrollHeight;
+        else if (!regenerating) scroll.scrollTop = top;
       } else state.session = previous;
       state.liveModel = null;
       await refreshSessions();
@@ -1843,7 +1962,8 @@ async function runChat(prompt, continueSession = false) {
         await refreshAgents();
       }
     } catch (error) { notice(error.message); }
-    if (partial) append(activity("Partial reply / Interrupted", partial));
+    preview?.remove();
+    if (partial && !regenerating) append(activity("Partial reply / Interrupted", partial));
     state.busy = false;
     $("stop").disabled = false;
     syncControls();

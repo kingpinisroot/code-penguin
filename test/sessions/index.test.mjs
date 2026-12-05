@@ -152,9 +152,9 @@ test("listSessions returns metas sorted by updatedAt", async () => {
   const home = tmpDir();
   const workspace = tmpDir();
   const s1 = await createSession({ workspace, model: "m1", penguinHome: home, title: "first" });
-  await new Promise((r) => setTimeout(r, 15));
   const s2 = await createSession({ workspace, model: "m2", penguinHome: home, title: "second" });
-  await appendSessionEvent(s2, { type: "user", role: "user", content: "later" });
+  const timestamp = new Date(Date.parse(s2.createdAt) + 1_000).toISOString();
+  await appendSessionEvent(s2, { type: "user", role: "user", content: "later", timestamp });
 
   const metas = await listSessions({ penguinHome: home });
   assert.equal(metas.length, 2);

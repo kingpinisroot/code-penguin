@@ -5,7 +5,7 @@
 // blocks inside a user message. This provider translates the normalized
 // conversation into that shape.
 
-import { MAX_REASONING_CHARS } from "./provider.js";
+import { appendReasoning, MAX_REASONING_CHARS } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -128,12 +128,7 @@ export class AnthropicProvider implements LlmProvider {
       const usage: Record<string, unknown> = {};
       let finish: string | undefined;
       let stopped = false;
-      let reasoningStarted = false;
-      const signalReasoning = () => {
-        if (reasoningStarted) return;
-        reasoningStarted = true;
-        req.onReasoning?.();
-      };
+      let reasoning = "";
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
       for await (const event of readProviderEvents(res)) {
@@ -147,8 +142,8 @@ export class AnthropicProvider implements LlmProvider {
           if (isRecord(block)) {
             content[event.index] = block;
             if (block.type === "thinking" && typeof block.thinking === "string") {
-              block.thinking = block.thinking.slice(0, MAX_REASONING_CHARS);
-              if (block.thinking) signalReasoning();
+              reasoning = appendReasoning(reasoning, block.thinking, req.onReasoning);
+              delete block.thinking;
             }
             if (block.type === "text" && typeof block.text === "string" && block.text) req.onDelta?.(block.text);
           }
@@ -160,8 +155,7 @@ export class AnthropicProvider implements LlmProvider {
             req.onDelta?.(delta.text);
           }
           if (content[event.index].type === "thinking" && typeof delta?.thinking === "string") {
-            if (delta.thinking) signalReasoning();
-            content[event.index].thinking = (String(content[event.index].thinking ?? "") + delta.thinking).slice(0, MAX_REASONING_CHARS);
+            reasoning = appendReasoning(reasoning, delta.thinking, req.onReasoning);
           }
           if (typeof delta?.partial_json === "string") {
             args.set(event.index, (args.get(event.index) ?? "") + delta.partial_json);
@@ -179,6 +173,7 @@ export class AnthropicProvider implements LlmProvider {
           throw new ProviderResponseError("Anthropic returned invalid tool arguments.");
         }
       }
+      if (reasoning) content.push({ type: "thinking", thinking: reasoning });
       return normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status);
     }
     const text = await readResponseBody(res);

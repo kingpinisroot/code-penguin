@@ -24,6 +24,12 @@ export interface ProviderToolCall {
 
 export const MAX_REASONING_CHARS = 8_000;
 
+export function appendReasoning(previous: string, delta: string, notify?: (text: string) => void): string {
+  const next = previous + delta.slice(0, MAX_REASONING_CHARS - previous.length);
+  if (next !== previous) notify?.(next);
+  return next;
+}
+
 /** A normalized completion result. */
 export interface ProviderResponse {
   content: string;
@@ -58,8 +64,8 @@ export interface ChatRequest {
   temperature?: number;
   signal?: AbortSignal;
   onDelta?: (content: string) => void;
-  /** Indicates that a response has started emitting provider reasoning. */
-  onReasoning?: () => void;
+  /** Bounded cumulative readable reasoning for the current response. */
+  onReasoning?: (text: string) => void;
 }
 
 /** A normalized LLM provider. Streaming is optional in v1. */

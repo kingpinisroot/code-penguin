@@ -65,6 +65,8 @@
 [data-theme="system"] { color-scheme: light dark; }
 
 *, *::before, *::after { box-sizing: border-box; }
+* { scrollbar-width: none; }
+*::-webkit-scrollbar { display: none; }
 body, h1, h2, h3, p, dl, dd, pre { margin: 0; }
 [hidden] { display: none !important; }
 button, input, textarea, select { font: inherit; color: inherit; }
@@ -123,7 +125,7 @@ small, .muted { color: var(--muted); }
   white-space: nowrap;
 }
 
-.shell { height: 100dvh; display: grid; grid-template-columns: 246px minmax(0, 1fr); overflow: hidden; }
+.shell { height: 100dvh; display: grid; grid-template-columns: 246px minmax(0, 1fr); overflow: clip; }
 .sidebar {
   min-height: 0;
   display: flex;
@@ -330,10 +332,11 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 }
 
 .view { flex: 1; min-height: 0; }
-.chat { display: flex; flex-direction: column; }
+.chat { display: flex; flex-direction: column; min-width: 0; background: var(--canvas); }
 .branch-origin {
   width: min(calc(100% - 2 * var(--gutter)), var(--content));
   margin-inline: auto;
+  flex: none;
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -352,10 +355,14 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.chat-scroll { flex: 1; min-height: 0; overflow: auto; }
+.chat-scroll { flex: 1; min-width: 0; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
+:where(.chat-scroll, .sidebar-body, #sessions, #project-menu):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .chat-inner, .composer-wrap, .sheet-inner { width: min(calc(100% - 2 * var(--gutter)), var(--content)); margin-inline: auto; }
 .chat:has(.empty:not([hidden])) {
-  justify-content: center;
+  justify-content: safe center;
   overflow: auto;
   padding-block: 20px;
 }
@@ -400,7 +407,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   opacity: .5;
   transition: opacity 120ms ease;
 }
-.message:focus-within .message-actions, .message:hover .message-actions { opacity: 1; }
+.message:focus-within .message-actions, .message:hover .message-actions, .message-actions:has(.response-variants) { opacity: 1; }
 .user .message-actions { justify-content: flex-end; }
 .msg-action {
   display: inline-grid;
@@ -415,6 +422,17 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 }
 .msg-action:hover:enabled, .msg-action:focus-visible { background: var(--raised); color: var(--text); }
 .msg-action.done { color: var(--accent); }
+.response-variants {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.response-variants button { font-size: 16px; }
+.response-preview { display: grid; gap: 15px; min-width: 0; }
 .handoff { border-inline-start: 2px solid var(--accent); padding-inline-start: 12px; }
 .handoff summary { width: fit-content; padding-block: 3px; font-weight: 550; }
 .handoff .markdown { margin-block: 6px; }
@@ -492,7 +510,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .tool-output h3 { font-size: 12px; margin-bottom: 4px; }
 .tool-output pre + h3 { margin-top: 9px; }
 
-.composer-wrap { flex: none; padding-bottom: 12px; }
+.composer-wrap { flex: none; position: relative; padding-block: 8px 12px; background: var(--canvas); }
 .composer { position: relative; background: var(--surface); border: 1px solid var(--control-stroke); border-radius: 12px; padding: 9px 10px 8px; }
 .composer:focus-within { border-color: var(--accent); }
 .composer textarea {
@@ -857,7 +875,7 @@ dialog::backdrop { background: #08111ab8; }
 
 /* Pending assistant responses */
 .pending-stage { min-height: 24px; display: flex; align-items: center; }
-.pending .pending-stage .markdown { color: var(--muted); }
+.pending .pending-stage .markdown { min-width: 0; width: 100%; color: var(--muted); }
 .thinking { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
 .thinking i {
   width: 5px;

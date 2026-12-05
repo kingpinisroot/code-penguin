@@ -12,13 +12,14 @@ import { PROVIDER_ALIASES } from "../llm/registry.js";
 import type { ProviderSpec, ProviderToolCall } from "../llm/provider.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendSessionEvent, createSession, createSessionBranch, deleteSession, exportSessionMarkdown, listSessions, loadSession, renameSession, summarizeTokenUsage, updateSessionAttachments } from "../sessions/index.js";
+import { appendSessionEvent, createSession, createSessionBranch, deleteSession, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments } from "../sessions/index.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
 import { createConfiguredProvider } from "../llm/registry.js";
 import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
+import { selectedSessionEvents } from "../sessions/variants.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -376,7 +377,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const { provider, model } = await createConfiguredProvider(configured);
       const project = `${sourceProject.name} (workspace: ${runWorkspace})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`;
       const attachments = source.attachments.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join("\n") || "none";
-      const transcript = source.events.slice(0, eventCount).map((event) => {
+      const transcript = selectedSessionEvents(source.events, eventCount).map(({ event }) => {
         if (!event.role || !["user", "assistant", "tool"].includes(event.role)) return "";
         const calls = event.type === "assistant" && event.tool_calls?.length
           ? `\nTool calls: ${JSON.stringify(event.tool_calls)}` : "";
@@ -802,7 +803,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { opened: true });
       return;
     }
-    const branchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/(fork|edit|regenerate)$/i);
+    const variantRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/variants$/i);
+    if (variantRoute && request.method === "PATCH") {
+      const { eventIndex, variant } = await bodyOf(request);
+      if (!Number.isInteger(eventIndex) || !Number.isInteger(variant)) throw new RequestError(400, "Choose a response variant.");
+      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      deleting = true;
+      try {
+        const session = await sessionById(variantRoute[1]);
+        if (!await selectResponseVariant(session, Number(eventIndex), Number(variant))) {
+          throw new RequestError(404, "Response variant not found.");
+        }
+        json(response, sessionPayload(session));
+      } finally { deleting = false; }
+      return;
+    }
+    const branchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/(fork|edit)$/i);
     if (branchRoute && request.method === "POST") {
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       const [, id, action] = branchRoute;
@@ -810,18 +826,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const source = await sessionById(id);
       const wholeChat = action === "fork" && input.eventIndex === undefined;
       const index = wholeChat
-        ? source.events.map((event) => event.role === event.type && (event.type === "user" || event.type === "assistant")).lastIndexOf(true)
+        ? source.events.map((event) => event.role === event.type && (event.type === "user" || isResponseAnchor(event))).lastIndexOf(true)
         : input.eventIndex as number;
       const selectedEvent = source.events[index];
-      if (!wholeChat && (!Number.isInteger(index) || selectedEvent?.role !== selectedEvent?.type ||
+      if (!wholeChat && (!Number.isInteger(index) || selectedEvent?.responseVariant || selectedEvent?.role !== selectedEvent?.type ||
           (selectedEvent?.type !== "user" && selectedEvent?.type !== "assistant"))) {
         throw new RequestError(400, "Choose a user or assistant message event index.");
       }
       if (action === "edit" && selectedEvent?.type !== "user") {
         throw new RequestError(400, "Only your own messages can be edited.");
-      }
-      if (action === "regenerate" && selectedEvent?.type !== "assistant") {
-        throw new RequestError(400, "Choose an assistant response to regenerate.");
       }
       if (action === "edit" && (typeof input.content !== "string" || !input.content.trim() || Buffer.byteLength(input.content) > 48 * 1024)) {
         throw new RequestError(400, "Enter replacement text under 48 KiB.");
@@ -833,9 +846,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         type: "user", role: "user", content: input.content, command: selectedEvent?.command,
       })) > 64 * 1024 - 128) {
         throw new RequestError(400, "The edited message exceeds the session event limit.");
-      }
-      if (action === "regenerate" && !source.events.slice(0, index).some((event) => event.role === "user")) {
-        throw new RequestError(400, "The selected response has no preceding user message to regenerate.");
       }
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
@@ -866,19 +876,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           json(response, { ...sessionPayload(branch), continueSession: false }, 201);
           return;
         }
-        const branchType: "edit" | "regenerate" = action === "edit" ? "edit" : "regenerate";
         const branch = await createSessionBranch({
-          source, eventCount: index, branchType, branchFromEventIndex: index, penguinHome,
+          source, eventCount: index, branchType: "edit", branchFromEventIndex: index, penguinHome,
           ...(typeof input.title === "string" ? { title: input.title.trim() } : {}),
         });
-        if (action === "edit") {
-          await appendSessionEvent(branch, {
-            type: "user", role: "user", content: input.content as string, command: selectedEvent?.command,
-          }).catch(async (error: unknown) => {
-            await deleteSession({ id: branch.id, penguinHome });
-            throw error;
-          });
-        }
+        await appendSessionEvent(branch, {
+          type: "user", role: "user", content: input.content as string, command: selectedEvent?.command,
+        }).catch(async (error: unknown) => {
+          await deleteSession({ id: branch.id, penguinHome });
+          throw error;
+        });
         json(response, { ...sessionPayload(branch), continueSession: true }, 201);
       } finally { deleting = false; }
       return;
@@ -936,18 +943,30 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { stopping: true });
       return;
     }
-    if (request.method !== "POST" || !["/api/run", "/api/tool", "/api/tools"].includes(pathname)) {
+    const regenerateRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/regenerate$/i);
+    const isChatRun = pathname === "/api/run" || Boolean(regenerateRoute);
+    if (request.method !== "POST" || !(isChatRun || pathname === "/api/tool" || pathname === "/api/tools")) {
       throw new RequestError(404, "Route not found.");
     }
     const input = await bodyOf(request);
     if (active || deleting) throw new RequestError(409, "Another operation is active in this desktop window.");
-    let continueSession = input.continueSession === true;
-    const requestedSession = pathname === "/api/run" && typeof input.session === "string"
-      ? await sessionById(input.session) : undefined;
+    let continueSession = Boolean(regenerateRoute) || input.continueSession === true;
+    const requestedId = regenerateRoute?.[1] ?? input.session;
+    const requestedSession = isChatRun && typeof requestedId === "string" ? await sessionById(requestedId) : undefined;
+    let regenerateAt: number | undefined;
+    if (regenerateRoute) {
+      if (!Number.isInteger(input.eventIndex) || !requestedSession || !isResponseAnchor(requestedSession.events[Number(input.eventIndex)])) {
+        throw new RequestError(400, "Choose an assistant response to regenerate.");
+      }
+      regenerateAt = Number(input.eventIndex);
+      if (!messagesFromEvents(requestedSession.events, regenerateAt).some((message) => message.role === "user")) {
+        throw new RequestError(400, "The selected response has no preceding user message to regenerate.");
+      }
+    }
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     let command: { name: string; skillId?: string } | undefined;
-    if (pathname === "/api/run") {
+    if (isChatRun) {
       if ((input.prompt !== undefined && typeof input.prompt !== "string") ||
           (typeof input.prompt === "string" && Buffer.byteLength(input.prompt) > 48 * 1024)) {
         throw new RequestError(400, "Enter a prompt under 48 KiB.");
@@ -1018,11 +1037,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     let tool: ProviderToolCall | undefined;
     let attachments: SourceReference[] = [];
-    if (pathname === "/api/run") {
-      if (input.session !== undefined && input.session !== null) {
-        if (typeof input.session !== "string") throw new RequestError(400, "Invalid session.");
+    if (isChatRun) {
+      if (requestedId !== undefined && requestedId !== null) {
+        if (typeof requestedId !== "string") throw new RequestError(400, "Invalid session.");
         attachments = requestedSession?.attachments ?? [];
-        argv.push(`--session=${input.session}`);
+        argv.push(`--session=${requestedId}`);
       } else if (input.attachments !== undefined) {
         attachments = await normalizeSources(input.attachments, 16, 1024);
       }
@@ -1043,10 +1062,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify({ type, data, at: Date.now() }) + "\n");
     };
     response.on("close", () => abort.abort());
-    send("started", { id, command });
+    send("started", { id, command, regenerateAt });
     const responseId = (turn: number) => `${id}:${turn}`;
     let sessionId: string | undefined;
     let assistantEventIndex: number | undefined;
+    let lastReasoning = "";
     const approveTool = (request: ToolApprovalRequest): Promise<boolean> => {
       if (abort.signal.aborted) return Promise.resolve(false);
       return new Promise((resolve) => {
@@ -1107,14 +1127,32 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }),
         desktop: {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
-          approveTool, signal: abort.signal, agents, tool, continueSession, command,
+          approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt,
           listTools: pathname === "/api/tools",
           provider,
           providerName: selected?.label ?? String(selection ?? provider?.provider ?? ""),
           providerProfileId: selected?.id,
           overrides: finalOverrides,
-          onAssistantStart: (turn) => send("message_start", { responseId: responseId(turn), sessionId, role: "assistant" }),
-          onReasoning: (turn) => send("message_reasoning", { responseId: responseId(turn) }),
+          onAssistantStart: (turn) => {
+            lastReasoning = "";
+            send("message_start", { responseId: responseId(turn), sessionId, role: "assistant" });
+          },
+          onReasoning: (turn, text) => {
+            const next = redactStreamingReasoning(text);
+            if (next === lastReasoning) return;
+            const update = lastReasoning && next.startsWith(lastReasoning)
+              ? { delta: next.slice(lastReasoning.length) } : { text: next };
+            lastReasoning = next;
+            send("message_reasoning", { responseId: responseId(turn), ...update });
+          },
+          onVariant: (eventIndex) => send("variant_committed", { eventIndex }),
+          onPreviewMessage: (event, turn) => {
+            if (!sessionId) return;
+            const view = chatMessage(sessionId, redactEvent(event), 0, false);
+            if (!view) return;
+            const { id: _id, eventIndex: _index, ...preview } = view;
+            send("message", { ...preview, actions: [], preview: true, responseId: responseId(turn) });
+          },
           onDelta: (delta, turn) => {
             send("delta", delta);
             send("message_delta", { responseId: responseId(turn), delta });

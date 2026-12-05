@@ -76,7 +76,7 @@ export interface AgentLoopOptions {
   onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string }) => void | Promise<void>;
   onAssistantStart?: (turn: number) => void;
   onDelta?: (content: string, turn: number) => void;
-  onReasoning?: (turn: number) => void;
+  onReasoning?: (turn: number, text: string) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
   trackAgents?: boolean;
   /** Keep only the most recent N non-system messages once the conversation grows. */
@@ -220,7 +220,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         temperature: opts.temperature,
         signal: opts.signal,
         onDelta: opts.onDelta ? (text) => opts.onDelta?.(text, turns) : undefined,
-        onReasoning: opts.onReasoning ? () => opts.onReasoning?.(turns) : undefined,
+        onReasoning: opts.onReasoning ? (text) => opts.onReasoning?.(turns, text) : undefined,
       }).catch((error: unknown) => {
         if (!opts.signal?.aborted) throw error;
         return undefined;

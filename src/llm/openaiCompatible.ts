@@ -3,7 +3,7 @@
 // exposing the POST /chat/completions shape. Runtime dependency-free: uses
 // global fetch and AbortSignal.timeout only.
 
-import { MAX_REASONING_CHARS } from "./provider.js";
+import { appendReasoning, MAX_REASONING_CHARS } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -167,10 +167,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         const delta = choice?.delta;
         finish = choice?.finish_reason ?? finish;
         const thought = reasoningText(delta);
-        if (thought) {
-          if (!reasoning) req.onReasoning?.();
-          reasoning = (reasoning + thought).slice(0, MAX_REASONING_CHARS);
-        }
+        if (thought) reasoning = appendReasoning(reasoning, thought, req.onReasoning);
         const text = normalizeContent(delta?.content);
         if (text) {
           content += text;

@@ -10,6 +10,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { responseVariants, selectedSessionEvents } from "./variants.js";
 import type { SourceReference } from "../sources.js";
 
 export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
@@ -25,6 +26,8 @@ export interface SessionEvent {
   role?: "user" | "assistant" | "tool" | "system";
   content?: string;
   reasoning?: string;
+  responseVariant?: { eventIndex: number; id: string };
+  variantSelection?: { eventIndex: number; id: string };
   command?: { name: string; skillId?: string };
   tool_calls?: Array<{
     id?: string;
@@ -108,7 +111,7 @@ export interface CreateSessionBranchOptions {
   source: Session;
   /** Number of source events to copy, excluding the selected event when branching there. */
   eventCount: number;
-  branchType: "fork" | "edit" | "regenerate";
+  branchType: "fork" | "edit";
   branchFromEventIndex?: number;
   penguinHome?: string;
   title?: string;
@@ -208,7 +211,7 @@ function redactUnknown(value: unknown, key?: string): unknown {
   return value;
 }
 
-function redactEvent(event: SessionEvent): SessionEvent {
+export function redactEvent(event: SessionEvent): SessionEvent {
   const out: SessionEvent = { ...event, type: event.type };
   if (event.content && typeof event.content === "string") {
     out.content = redactSecretsInString(event.content);
@@ -234,11 +237,19 @@ const PROVIDER_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
 const ASSIGNED_SECRET_RE =
   /((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s*[=:]\s*)(["']?)([^\s"',;]{6,})/gi;
 
-function redactSecretsInString(s: string): string {
+export function redactSecretsInString(s: string): string {
   return s
     .replace(AUTH_SECRET_RE, "$1[redacted]")
     .replace(PROVIDER_KEY_RE, "[redacted]")
     .replace(ASSIGNED_SECRET_RE, '$1$2[redacted]');
+}
+
+// A partial provider snapshot can end before a sensitive value reaches its normal redaction threshold.
+export function redactStreamingReasoning(text: string): string {
+  return redactSecretsInString(text)
+    .replace(/\bsk-[A-Za-z0-9_-]*$/i, "[redacted]")
+    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]*$/i, "$1[redacted]")
+    .replace(/((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s*[=:]\s*["']?)[^\s"',;]*$/i, "$1[redacted]");
 }
 
 function eventToLine(event: SessionEvent): string {
@@ -259,7 +270,7 @@ function buildUsage(events: SessionEvent[]): SessionUsage {
   let toolCallCount = 0;
   let totalChars = 0;
   let lastActivity = "";
-  for (const ev of events) {
+  for (const { event: ev } of selectedSessionEvents(events)) {
     if (ev.type === "user" || ev.type === "assistant" || ev.type === "tool") {
       messageCount++;
     }
@@ -272,9 +283,9 @@ function buildUsage(events: SessionEvent[]): SessionUsage {
   return { messageCount, toolCallCount, totalChars, lastActivity };
 }
 
-function messagesFromEvents(events: SessionEvent[]): SessionMessage[] {
+export function messagesFromEvents(events: SessionEvent[], end = events.length): SessionMessage[] {
   const messages: SessionMessage[] = [];
-  for (const ev of events) {
+  for (const { event: ev } of selectedSessionEvents(events, end)) {
     if (ev.type === "meta" || !ev.role) continue;
     const msg: SessionMessage = { role: ev.role, content: ev.content ?? "" };
     if (ev.type === "assistant" && ev.tool_calls) {
@@ -397,8 +408,9 @@ export async function createSessionBranch(options: CreateSessionBranchOptions): 
     branchFromEventIndex,
   });
   try {
-    for (const event of sourceEvents.slice(0, eventCount)) {
-      await appendSessionEvent(branch, { ...event, timestamp: event.timestamp });
+    for (const { event } of selectedSessionEvents(sourceEvents, eventCount)) {
+      const { responseVariant: _variant, ...copied } = event;
+      await appendSessionEvent(branch, copied);
     }
     const updatedAt = nowIso();
     const raw = await fsPromises.readFile(branch.filePath, "utf8");
@@ -446,69 +458,92 @@ export async function renameSession(session: Session, title: string): Promise<vo
   await update;
 }
 
-async function appendToFile(session: Session, event: SessionEvent): Promise<{ event: SessionEvent; eventIndex: number }> {
-  const file = session.filePath;
+async function appendToFile(session: Session, event: SessionEvent) {
   const creating = event.type === "meta" && event.id === session.id && session.events.length === 0;
+  return (await writeSessionEvents(session, () => [event], creating))[0];
+}
+
+async function writeSessionEvents(
+  session: Session,
+  buildEvents: (existing: SessionEvent[]) => SessionEvent[],
+  creating = false,
+) {
+  const file = session.filePath;
   const append = queueFor(file).catch(() => undefined).then(async () => {
     const lines = creating ? [] : (await fsPromises.readFile(file, "utf8")).split("\n").filter(Boolean);
-    const saved = redactEvent(event);
-    let line = JSON.stringify(saved);
-    if (saved.reasoning && Buffer.byteLength(line, "utf8") > MAX_EVENT_BYTES) {
-      // Keep the response and tool calls when optional display text exceeds the event budget.
-      delete saved.reasoning;
-      line = JSON.stringify(saved);
-    }
-    if (Buffer.byteLength(line, "utf8") > MAX_EVENT_BYTES) {
-      throw new Error(
-        `Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`,
-      );
-    }
-    lines.push(line);
+    const existing = lines.slice(1).map((line) => JSON.parse(line) as SessionEvent);
+    const saved = buildEvents(existing).map(redactEvent);
+    if (!saved.length) return [];
+    const firstLine = lines.length;
+    const encode = (event: SessionEvent) => {
+      let line = JSON.stringify(event);
+      if (event.reasoning && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+        delete event.reasoning;
+        line = JSON.stringify(event);
+      }
+      if (Buffer.byteLength(line) > MAX_EVENT_BYTES) throw new Error(`Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`);
+      return line;
+    };
+    lines.push(...saved.map(encode));
+    if (lines.length > MAX_EVENTS_PER_SESSION) throw new Error(`Session ${session.id} exceeds ${MAX_EVENTS_PER_SESSION} events`);
 
-    if (lines.length > MAX_EVENTS_PER_SESSION) {
-      throw new Error(
-        `Session ${session.id} exceeds ${MAX_EVENTS_PER_SESSION} events`,
-      );
-    }
-    // Keep the first-line metadata usable for `session list`. Events are the
-    // source of truth; listSessions must not report a stale zero-message count
-    // just because only the initial meta line was written at creation time.
-    const existingEvents = lines
-      .slice(1, -1)
-      .map((raw) => JSON.parse(raw) as SessionEvent);
-    const events = creating ? [] : [...existingEvents, saved];
+    const events = creating ? [] : [...existing, ...saved];
     const usage = buildUsage(events);
-    const metaRecord = JSON.parse(lines[0]) as Record<string, unknown>;
-    metaRecord.updatedAt = event.timestamp;
-    metaRecord.messageCount = usage.messageCount;
-    metaRecord.toolCallCount = usage.toolCallCount;
-    metaRecord.totalChars = usage.totalChars;
+    const metaRecord = JSON.parse(lines[0]);
+    const isSelectionOnly = saved.length === 1 && saved[0].variantSelection && !saved[0].runUsage;
+    const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
+      ? metaRecord.updatedAt : saved.at(-1)!.timestamp;
+    Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars });
     lines[0] = JSON.stringify(metaRecord);
-
-    let data = lines.join("\n") + "\n";
-    if (saved.reasoning && Buffer.byteLength(data, "utf8") > MAX_SESSION_BYTES) {
-      delete saved.reasoning;
-      lines[lines.length - 1] = JSON.stringify(saved);
-      data = lines.join("\n") + "\n";
+    if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
+      for (const [index, event] of saved.entries()) {
+        if (!event.reasoning) continue;
+        delete event.reasoning;
+        lines[firstLine + index] = JSON.stringify(event);
+      }
+      if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) throw new Error(`Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`);
     }
-    if (Buffer.byteLength(data, "utf8") > MAX_SESSION_BYTES) {
-      throw new Error(
-        `Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`,
-      );
-    }
-
     await writeJsonlFile(file, lines);
 
-    // Update in-memory state.
-    const initialMeta = creating ? saved : session.events.find((item) => item.type === "meta" && item.id === session.id);
+    const initialMeta = creating ? saved[0] : session.events.find((item) => item.type === "meta" && item.id === session.id);
     session.events = initialMeta ? [initialMeta, ...events] : events;
     session.messages = messagesFromEvents(events);
-    session.updatedAt = event.timestamp ?? nowIso();
+    session.updatedAt = updatedAt;
     session.usage = usage;
-    return { event: saved, eventIndex: existingEvents.length };
+    return saved.map((event, index) => ({ event, eventIndex: existing.length + index }));
   });
   writeQueues.set(file, append.then(() => undefined, () => undefined));
   return append;
+}
+
+export async function appendResponseVariant(
+  session: Session, eventIndex: number, messages: SessionEvent[], usage: SessionEvent,
+): Promise<void> {
+  const id = crypto.randomUUID();
+  await writeSessionEvents(session, (events) => {
+    if (!isResponseAnchor(events[eventIndex]) || messages.at(-1)?.type !== "assistant" || messages.at(-1)?.tool_calls?.length) {
+      throw new Error("Cannot save an incomplete response variant.");
+    }
+    return [
+      ...messages.map((event) => ({ ...event, responseVariant: { eventIndex, id } })),
+      { ...usage, variantSelection: { eventIndex, id } },
+    ];
+  });
+}
+
+export function isResponseAnchor(event: SessionEvent | undefined): boolean {
+  return event?.type === "assistant" && event.role === "assistant" && !event.responseVariant;
+}
+
+export async function selectResponseVariant(session: Session, eventIndex: number, variant: number): Promise<boolean> {
+  const id = await writeSessionEvents(session, (events) => {
+    const alternatives = responseVariants(events).get(eventIndex)?.alternatives;
+    if (!alternatives || variant < 1 || variant > alternatives.size + 1) return [];
+    return [{ type: "meta", timestamp: nowIso(), variantSelection: {
+      eventIndex, id: variant === 1 ? "original" : [...alternatives.keys()][variant - 2],
+    } }];
+  });
+  return id.length > 0;
 }
 
 export async function appendSessionEvent(
@@ -686,7 +721,7 @@ export function exportSessionMarkdown(session: Session): string {
   lines.push(`- **Tool calls:** ${session.usage.toolCallCount}`);
   lines.push("");
 
-  for (const ev of session.events) {
+  for (const { event: ev } of selectedSessionEvents(session.events.filter((event) => !(event.type === "meta" && event.id === session.id)))) {
     if (ev.type === "meta") continue;
     const time = ev.timestamp ? ` (${ev.timestamp})` : "";
     const role = ev.role ?? ev.type;

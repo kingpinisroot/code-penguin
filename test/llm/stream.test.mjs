@@ -25,10 +25,10 @@ test("OpenAI stream emits text and assembles tool arguments and usage", async ()
     },
   });
   const deltas = [];
-  let reasoningStarted = 0;
-  const result = await provider.chat({ messages: [], onDelta: (delta) => deltas.push(delta), onReasoning: () => reasoningStarted++ });
+  const reasoning = [];
+  const result = await provider.chat({ messages: [], onDelta: (delta) => deltas.push(delta), onReasoning: (text) => reasoning.push(text) });
   assert.deepEqual(deltas, ["Hello", " world"]);
-  assert.equal(reasoningStarted, 1);
+  assert.deepEqual(reasoning, ["First ", "First check"]);
   assert.equal(result.reasoning, "First check");
   assert.deepEqual(result.toolCalls, [{ id: "call", name: "readFile", args: { path: "a.txt" } }]);
   assert.equal(result.usage.promptTokens, 10);
@@ -53,8 +53,12 @@ test("Anthropic stream emits text and completes a delegated tool call", async ()
     ]),
   });
   const deltas = [];
-  const result = await provider.chat({ messages: [{ role: "user", content: "Explain the project" }], onDelta: (text) => deltas.push(text) });
+  const reasoning = [];
+  const result = await provider.chat({ messages: [{ role: "user", content: "Explain the project" }],
+    onDelta: (text) => deltas.push(text), onReasoning: (text) => reasoning.push(text),
+  });
   assert.deepEqual(deltas, ["One moment"]);
+  assert.deepEqual(reasoning, ["One ", "One step"]);
   assert.equal(result.reasoning, "One step");
   assert.doesNotMatch(JSON.stringify(result), /opaque-example/);
   assert.equal(result.toolCalls[0].args.agent, "explore");
