@@ -16,7 +16,7 @@ test("main --version returns 0 and prints the version", async () => {
   const stdout = new PassThrough();
   const code = await main({ argv: ["--version"], stdout });
   assert.equal(code, 0);
-  assert.match(stdout.read().toString(), /penguin version 0\.2\.0/);
+  assert.match(stdout.read().toString(), /penguin version 0\.2\.1/);
 });
 
 test("main bogus returns 1 and writes the error to stderr", async () => {

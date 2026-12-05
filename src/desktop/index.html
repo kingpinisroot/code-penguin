@@ -218,6 +218,14 @@
       <section id="settings" class="view sheet" aria-labelledby="settings-title" hidden>
         <div class="sheet-inner">
           <div class="section-title"><h1 id="settings-title">Settings</h1><p>Customize Penguin, connect models, and choose how the agent runs.</p></div>
+          <nav id="settings-categories" class="row-actions" aria-label="Settings categories">
+            <button type="button" data-settings="general" aria-pressed="true">General</button>
+            <button type="button" data-settings="agent" aria-pressed="false">Agent Behavior</button>
+            <button type="button" data-settings="prompt" aria-pressed="false">System Prompt</button>
+            <button type="button" data-settings="security" aria-pressed="false">Security &amp; Sandbox</button>
+            <button type="button" data-settings="project" aria-pressed="false">Project Behavior</button>
+          </nav>
+          <div data-settings-panel="general">
           <form id="appearance" class="section-block">
             <h2>Appearance</h2>
             <div class="appearance-layout">
@@ -255,19 +263,76 @@
             <div class="section-actions"><h2>Providers and models</h2><button id="add-provider" class="primary" disabled>Add provider</button></div>
             <div id="providers"></div>
           </section>
+          </div>
+          <div data-settings-panel="agent" hidden>
+            <form id="agent-settings" class="section-block">
+              <h2>Agent Behavior</h2>
+              <fieldset disabled>
+                <label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label>
+                <input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50">
+                <p id="autonomy-description" class="muted"></p>
+                <label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label>
+                <div class="runtime-checks">
+                  <label><input type="checkbox" name="alwaysPlan"> Always plan first</label>
+                  <label><input type="checkbox" name="planComplex"> Automatically plan complex tasks</label>
+                  <label><input type="checkbox" name="clarifyEarly"> Ask early when essential requirements are ambiguous</label>
+                  <label><input type="checkbox" name="implementAfterConfirmation"> Implement after confirmation</label>
+                  <label><input type="checkbox" name="confirmApproach"> Ask before choosing between materially different approaches</label>
+                </div>
+                <button class="primary" type="submit">Save behavior</button>
+              </fieldset>
+            </form>
+          </div>
+          <div data-settings-panel="prompt" hidden>
+            <form id="prompt-settings" class="section-block">
+              <h2>System Prompt</h2>
+              <details><summary id="core-prompt-version">Protected core prompt</summary><pre id="core-prompt"></pre></details>
+              <fieldset disabled>
+                <label>Mode<select name="promptMode"><option value="standard">Standard</option><option value="customize">Customize</option><option value="advanced">Advanced</option></select></label>
+                <label id="custom-instructions">Custom instructions<textarea name="customInstructions" rows="5" maxlength="12000"></textarea></label>
+                <label id="workflow-instructions">Workflow instructions<textarea name="workflowInstructions" rows="5" maxlength="12000"></textarea></label>
+                <div class="row-actions"><button class="primary" type="submit">Save instructions</button><button type="button" id="reset-prompt">Reset to default</button></div>
+              </fieldset>
+            </form>
+          </div>
+          <div data-settings-panel="project" hidden>
+            <form id="project-behavior" class="section-block">
+              <h2>Project Behavior</h2>
+              <p id="runtime-project-folder" class="muted"></p>
+              <fieldset disabled>
+                <label>Project instructions<textarea name="instructions" rows="7" maxlength="12000"></textarea></label>
+                <label class="runtime-checks"><input type="checkbox" name="loadInstructionFiles"> Read project AGENTS.md and PENGUIN.md</label>
+                <button class="primary" type="submit">Save project context</button>
+              </fieldset>
+            </form>
+          </div>
+          <div data-settings-panel="security" hidden>
+            <form id="sandbox-settings" class="section-block">
+              <h2>Security &amp; Sandbox</h2>
+              <p id="runtime-sandbox-summary"></p>
+              <fieldset disabled>
+                <label id="shell-mode-setting">Shell isolation<select name="mode"><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
+                <label>Shell network<select name="network"><option value="blocked">Blocked</option><option value="host">Host network · includes local services</option></select></label>
+                <label>Additional denied workspace paths<textarea name="denyPaths" rows="4" placeholder="One path or basename per line"></textarea></label>
+                <label class="runtime-checks"><input type="checkbox" name="allowExternalMcp"> Allow external MCP tools outside shell isolation</label>
+                <div class="row-actions"><button class="primary" type="submit">Save sandbox policy</button><button id="probe-sandbox" type="button">Test isolation</button></div>
+              </fieldset>
+              <pre id="sandbox-diagnostic" hidden></pre>
+            </form>
           <form id="defaults" class="section-block">
             <h2>Run defaults</h2>
             <div class="fields">
               <label>Default provider<select name="provider" id="default-provider"></select></label>
               <label>Default model<select name="model" id="default-model"></select></label>
               <label>Permission mode<select name="permission"><option value="">From harness settings</option><option value="default">Default Approvals</option><option value="plan">Plan Only</option><option value="accept-edits">Accept Edits</option><option value="bypass">Bypass Approvals</option></select></label>
-              <label>Sandbox<select name="sandbox"><option value="">From harness settings</option><option value="workspace-write">Workspace Write</option><option value="read-only">Read Only</option><option value="off">Off</option></select></label>
+              <label>Desktop shell mode<select name="sandbox"><option value="">From harness settings</option><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
               <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="20"></label>
               <label>Send message with<select name="enterToSend"><option value="false">Ctrl + Enter</option><option value="true">Enter</option></select></label>
             </div>
             <details><summary>Harness policy</summary><pre id="policy"></pre></details>
             <button type="submit" class="primary" disabled>Save defaults</button>
           </form>
+          </div>
         </div>
       </section>
     </main>

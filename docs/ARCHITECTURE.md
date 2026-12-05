@@ -45,7 +45,8 @@ from configuration.
 | `src/llm/localMock.ts` | Deterministic offline provider used by tests |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
-| `src/sandbox/` | Built-in path checks, modes, and environment scrubbing |
+| `src/sandbox/` | Bubblewrap launcher, seccomp, path checks and sandbox diagnostics |
+| `src/runtime/` | Versioned core prompt and separate user, project and task layers |
 | `src/config/` | Schema, deep merge, layering, validation, durable settings |
 | `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
 | `src/checkpoints/` | Private bounded snapshots, completeness tracking, and exact-ID rewind |
@@ -80,8 +81,8 @@ from configuration.
    records, checkpoints, and model turns have hard limits. Checkpoint rewind
    deletes uncaptured files only when the manifest records a complete,
    nonempty capture. Checkpoints exclude default and configured denied paths.
-   Bash tool approval and its initial directory check provide no filesystem
-   confinement for the subprocess. That requires an external OS sandbox.
+   Bash and shell hooks in protected modes use Bubblewrap. A failed launcher
+   never starts the target on the host.
 7. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
 8. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
@@ -89,8 +90,8 @@ from configuration.
    ignored unless the user opts in with `--trust-project`. Saving project
    settings writes only the presentation-safe subset.
 
-Path confinement is enforced by the harness, not an OS container. `bwrap` is
-reported by `doctor` when present but is not enabled automatically.
+See [Linux sandbox and agent runtime](SANDBOX.md) for active namespaces, mounts,
+seccomp, trusted extension boundaries, and the layered prompt contract.
 
 ## Testing
 

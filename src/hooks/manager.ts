@@ -1,5 +1,6 @@
 // PENGUIN: Hook manager - lifecycle hooks for agent events (M3).
 import { spawn } from "child_process";
+import type { SandboxManager } from "../sandbox/manager.js";
 import type { HookEvent, HookDef } from "./index.js";
 
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -16,13 +17,15 @@ export interface HookResult {
 export interface HookManagerOptions {
   /** Environment for hook processes. The CLI supplies a credential-scrubbed map. */
   env?: NodeJS.ProcessEnv;
+  sandbox?: SandboxManager;
+  workspace?: string;
 }
 
 export class HookManager {
   private hooks: Map<HookEvent, HookDef[]> = new Map();
   private env: NodeJS.ProcessEnv;
 
-  constructor(options: HookManagerOptions = {}) {
+  constructor(private readonly options: HookManagerOptions = {}) {
     this.env = options.env ?? process.env;
   }
 
@@ -70,18 +73,19 @@ export class HookManager {
     return { allowed: true, transformedData: currentData };
   }
 
-  private executeHook(hook: HookDef, event: HookEvent, data: unknown): Promise<HookResult> {
+  private async executeHook(hook: HookDef, event: HookEvent, data: unknown): Promise<HookResult> {
+    const timeout = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(hook.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
+    const workspace = this.options.workspace ?? process.cwd();
+    let child;
+    try {
+      child = this.options.sandbox
+        ? await this.options.sandbox.spawn("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe")
+        : spawn("sh", ["-c", hook.command], { stdio: ["pipe", "pipe", "pipe"], env: this.env, detached: process.platform !== "win32" });
+    } catch (error) {
+      return { allowed: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    const stdin = child.stdin!;
     return new Promise((resolve) => {
-      const timeout = Math.min(
-        MAX_TIMEOUT_MS,
-        Math.max(MIN_TIMEOUT_MS, Math.floor(hook.timeoutMs ?? DEFAULT_TIMEOUT_MS)),
-      );
-      const child = spawn("sh", ["-c", hook.command], {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: this.env,
-        detached: process.platform !== "win32",
-      });
-
       let stdout = "";
       let stderr = "";
       let settled = false;
@@ -130,11 +134,10 @@ export class HookManager {
 
       // Send event data as JSON to stdin
       const payload = JSON.stringify({ event, data });
-      child.stdin.on("error", () => {
+      stdin.on("error", () => {
         // EPIPE is expected when a hook exits without reading stdin.
       });
-      child.stdin.write(payload);
-      child.stdin.end();
+      stdin.end(payload);
 
       child.on("close", (code) => {
         if (settled) return;

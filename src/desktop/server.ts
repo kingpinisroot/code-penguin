@@ -6,7 +6,7 @@ import { Writable } from "node:stream";
 import {
   DEFAULT_SUBAGENTS, main, penguinHomeFromEnv, sessionHistory, workspaceFromFlags,
 } from "../cli.js";
-import { loadConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
+import { loadConfig, readUserSettings, saveProjectContext, saveUserConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import { PROVIDER_ALIASES } from "../llm/registry.js";
 import type { ProviderSpec, ProviderToolCall } from "../llm/provider.js";
@@ -17,6 +17,9 @@ import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
+import { SandboxManager } from "../sandbox/manager.js";
+import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
+import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { createConfiguredProvider } from "../llm/registry.js";
 import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
@@ -341,6 +344,64 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
       return commandCatalog(config.skills ?? [], plugins);
     };
+    if (pathname === "/api/runtime/settings" && (request.method === "GET" || request.method === "PATCH")) {
+      const requestedProject = searchParams.get("projectId");
+      const project = requestedProject === null ? activeProject : requireProject(requestedProject);
+      const runWorkspace = project?.workspace ?? workspace;
+      const runPrefs = settings.preferences?.get(runWorkspace) ?? prefs;
+      if (request.method === "PATCH") {
+        const input = await bodyOf(request);
+        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        const fields = ["agent", "projectContext", "sandbox"].filter((field) => Object.hasOwn(input, field));
+        if (fields.length !== 1 || Object.keys(input).length !== 1) throw new RequestError(400, "Update one settings category at a time.");
+        deleting = true;
+        try {
+          if (input.projectContext !== undefined) {
+            if (!project?.workspace) throw new RequestError(409, "Choose a project folder first.");
+            let next;
+            try { next = readRuntimeSettings(undefined, input.projectContext).project; }
+            catch (error) { throw new RequestError(400, (error as Error).message); }
+            await saveProjectContext(project.workspace, next);
+          } else {
+            const user = await readUserSettings(penguinHome);
+            if (input.agent !== undefined) {
+              try { user.agent = readRuntimeSettings({ ...user.agent, ...record(input.agent) }, undefined).agent; }
+              catch (error) { throw new RequestError(400, (error as Error).message); }
+            } else {
+              const sandbox = record(input.sandbox);
+              if (Object.keys(sandbox).some((key) => !["mode", "network", "denyPaths", "allowExternalMcp"].includes(key))) {
+                throw new RequestError(400, "Unknown sandbox setting.");
+              }
+              user.sandbox = { ...user.sandbox, ...sandbox };
+            }
+            try { await loadConfig({ penguinHome, overrides: user }); }
+            catch (error) { throw new RequestError(400, (error as Error).message); }
+            await saveUserConfig(penguinHome, user);
+          }
+        } finally { deleting = false; }
+      }
+      const config = await chatConfig(runWorkspace, runPrefs);
+      const effective = readRuntimeSettings(config.agent, config.projectContext);
+      const mode = runPrefs.defaults?.sandbox || config.sandbox?.mode || "workspace-write";
+      if (mode !== "workspace-write" && mode !== "read-only" && mode !== "off") throw new RequestError(400, "Unknown sandbox mode.");
+      const permissionMode = runPrefs.defaults?.permission || config.permissions?.mode || "default";
+      const effectiveMode = permissionMode === "plan" ? "read-only" : mode;
+      const effectiveNetwork = effectiveMode === "off" ? "host"
+        : permissionMode === "plan" ? "blocked" : config.sandbox?.network ?? "blocked";
+      const sandbox = new SandboxManager(effectiveMode, config.sandbox?.denyPaths ?? [], runWorkspace,
+        config.sandbox?.envAllowlist ?? [], effectiveNetwork, penguinHome,
+        config.sandbox?.allowExternalMcp ?? false);
+      const diagnostic = searchParams.get("probe") === "true" ? await sandbox.diagnose() : null;
+      json(response, {
+        ...effective, autonomyRanges: AUTONOMY_RANGES, core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
+        projectId: project?.id, projectWorkspace: project?.workspace ?? null,
+        sandbox: { mode, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
+          denyPaths: config.sandbox?.denyPaths ?? [], allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
+          externalMcpEnabled: sandbox.permitsExternalMcp(), permissionMode,
+          workspace: runWorkspace, diagnostic },
+      });
+      return;
+    }
     const sessionPayload = (session: Awaited<ReturnType<typeof sessionById>>) => {
       const { filePath: _filePath, ...data } = session;
       const events = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));

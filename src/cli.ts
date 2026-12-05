@@ -15,6 +15,8 @@ import {
   DEFAULT_CONFIG,
   getConfigValue,
   loadConfig,
+  readUserSettings,
+  readProjectSettings,
   saveUserConfig,
   setConfigValue,
   untrustedProjectSettings,
@@ -30,6 +32,7 @@ import {
 import type { ChatMessage, ProviderToolCall } from "./llm/provider.js";
 import { PermissionEngine } from "./permissions/engine.js";
 import type { PermissionRule } from "./permissions/index.js";
+import { readRuntimeSettings } from "./runtime/settings.js";
 import { SandboxManager } from "./sandbox/manager.js";
 import { HookManager } from "./hooks/manager.js";
 import type { HookEvent } from "./hooks/index.js";
@@ -367,11 +370,8 @@ async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
   if (!trustProject && !ctx.trustWarned) {
     ctx.trustWarned = true;
     try {
-      const raw = await fsPromises.readFile(
-        path.join(ctx.workspace, ".penguin", "settings.json"),
-        "utf8",
-      );
-      const parsed = JSON.parse(raw) as Partial<PenguinConfig>;
+      const raw = await readProjectSettings(ctx.workspace);
+      const parsed = raw ? JSON.parse(raw) as Partial<PenguinConfig> : {};
       const ignored = untrustedProjectSettings(parsed);
       if (ignored.length > 0) {
         line(
@@ -457,7 +457,7 @@ async function buildSecurity(
   forcedMode?: PermissionMode,
 ): Promise<RuntimeSecurity> {
   const mode = forcedMode ?? permissionMode(ctx, config);
-  const sMode = sandboxMode(ctx, config);
+  const sMode = mode === "plan" ? "read-only" : sandboxMode(ctx, config);
   const rules = (config.permissions?.rules ?? []) as PermissionRule[];
   const permissions = new PermissionEngine(rules, config.permissions?.default ?? "ask");
   const sandbox = new SandboxManager(
@@ -465,14 +465,18 @@ async function buildSecurity(
     config.sandbox?.denyPaths ?? [],
     ctx.workspace,
     config.sandbox?.envAllowlist ?? [],
+    mode === "plan" ? "blocked" : config.sandbox?.network ?? "blocked",
+    ctx.penguinHome,
+    config.sandbox?.allowExternalMcp ?? false,
   );
-  const hooks = new HookManager({ env: sandbox.sanitizeEnv(process.env) });
+  const hooks = new HookManager({ env: sandbox.sanitizeEnv(process.env), sandbox, workspace: ctx.workspace });
   const validEvents = new Set<HookEvent>([
     "session_start",
     "pre_tool",
     "post_tool",
     "stop",
     "compact",
+    "approval_request",
   ]);
   await hooks.loadHooks(
     (config.hooks ?? [])
@@ -500,12 +504,18 @@ function mcpDefs(config: PenguinConfig): Record<string, McpServerDef> {
 async function connectConfiguredMcp(
   ctx: Ctx,
   config: PenguinConfig,
-  env: NodeJS.ProcessEnv,
+  sandbox: SandboxManager,
 ): Promise<McpManager | undefined> {
   const defs = mcpDefs(config);
-  if (Object.keys(defs).length === 0) return undefined;
+  if (!Object.values(defs).some((entry) => !entry.disabled)) return undefined;
+  if (!sandbox.permitsExternalMcp()) {
+    const detail = "MCP tools are disabled by the sandbox policy. MCP servers run outside shell isolation.";
+    if (ctx.desktop?.ui) await ctx.desktop.ui.onEvent({ type: "log", data: detail });
+    else line(ctx.stderr, detail);
+    return undefined;
+  }
   const manager = new McpManager();
-  const result = await manager.connectAll(defs, { env });
+  const result = await manager.connectAll(defs, { env: sandbox.sanitizeEnv(process.env) });
   if (ctx.desktop?.ui) {
     for (const failure of result.errors) {
       await ctx.desktop.ui.onEvent({ type: "log", data: `MCP unavailable: ${failure.server}: ${failure.error}` });
@@ -783,6 +793,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     return desktopToolCommand(ctx, config);
   }
   const prepared = await prepareProvider(ctx, config);
+  const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const security = await buildSecurity(
     ctx,
     config,
@@ -819,7 +830,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   const controller = new AbortController();
   const signal = ctx.desktop?.signal ?? controller.signal;
   const onSigint = (): void => controller.abort();
-  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox.sanitizeEnv(process.env));
+  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox);
   if (!ctx.desktop) process.on("SIGINT", onSigint);
 
   let history = sessionCtx.history;
@@ -868,6 +879,9 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       return runAgentLoop({
         prompt: task,
         workspace: ctx.workspace,
+        agentSettings: runtime.agent,
+        projectContext: runtime.project,
+        penguinHome: ctx.penguinHome,
         history,
         provider: prepared.provider,
         model: prepared.model,
@@ -968,8 +982,9 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 
 async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<number> {
   const security = await buildSecurity(ctx, config);
+  const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const desktop = ctx.desktop!;
-  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox.sanitizeEnv(process.env));
+  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox);
   try {
     if (desktop.listTools) {
       jsonLine(ctx.stdout, [...TOOL_REGISTRY.values(), ...(await mcp?.tools() ?? [])]);
@@ -979,6 +994,9 @@ async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<numb
     const prepared = call.name === "task" ? await prepareProvider(ctx, config) : undefined;
     const result = await runStandaloneTool(call, {
       workspace: ctx.workspace,
+      agentSettings: runtime.agent,
+      projectContext: runtime.project,
+      penguinHome: ctx.penguinHome,
       sources: desktop.sources,
       prompt: call.name === "task" ? String(call.args.prompt ?? "") : call.name,
       provider: prepared?.provider,
@@ -1048,7 +1066,7 @@ async function runDoctor(ctx: Ctx): Promise<number> {
       detail: commandExists(tool) ? "found" : "not found on PATH",
     });
   }
-  for (const tool of ["rg", "bwrap", "tmux", "curl"]) {
+  for (const tool of ["rg", "tmux", "curl"]) {
     checks.push({
       name: `optional:${tool}`,
       status: commandExists(tool) ? "ok" : "warn",
@@ -1079,10 +1097,13 @@ async function runDoctor(ctx: Ctx): Promise<number> {
         ? "credential environment variable is set (value hidden)"
         : "no credential env var set; mock/ollama do not need one",
     });
+    const { sandbox } = await buildSecurity(ctx, config);
+    const diagnostic = await sandbox.diagnose();
     checks.push({
       name: "sandbox",
-      status: "ok",
-      detail: `${config.sandbox?.mode ?? "workspace-write"} file confinement; OS-level bwrap is not enabled by default`,
+      status: diagnostic.status === "available" ? "ok" : diagnostic.status === "off" ? "warn" : "fail",
+      detail: diagnostic.status === "available" ? `Bubblewrap probe passed in ${diagnostic.mode}; shell network ${diagnostic.network}` :
+        diagnostic.detail || "Bubblewrap could not start.",
     });
   }
   try {
@@ -1286,7 +1307,7 @@ async function configCommand(ctx: Ctx): Promise<number> {
     const raw = ctx.args.join(" ").trim();
     if (!key || raw === "") throw new Error("config set requires <key> <value>");
     assertSafeConfigPath(key);
-    const updated = setConfigValue(config, key, parseConfigValue(raw));
+    const updated = setConfigValue(await readUserSettings(ctx.penguinHome), key, parseConfigValue(raw));
     // Re-run layered loading with the edited object as the final override to
     // reuse the same validation rules as normal startup.
     await loadConfig({

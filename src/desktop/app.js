@@ -75,6 +75,64 @@ function notice(message) {
   $("alert").hidden = false;
 }
 
+let runtimeSettings;
+
+function runtimeSettingsPath(probe = false) {
+  const params = new URLSearchParams();
+  if (activeProject()?.id) params.set("projectId", activeProject().id);
+  if (probe) params.set("probe", "true");
+  return `/api/runtime/settings?${params}`;
+}
+
+function describeAgentSettings() {
+  const autonomy = Number($("autonomy").value);
+  const range = runtimeSettings?.autonomyRanges.find((range) => autonomy <= range.max);
+  $("autonomy-value").textContent = range ? `${autonomy} · ${range.label}` : autonomy;
+  $("autonomy-description").textContent = range?.description ?? "";
+  const mode = $("prompt-settings").elements.promptMode.value;
+  $("custom-instructions").hidden = mode === "standard";
+  $("workflow-instructions").hidden = mode !== "advanced";
+}
+
+function renderRuntimeSettings(data) {
+  runtimeSettings = data;
+  for (const [form, values] of [
+    [$("agent-settings"), data.agent], [$("prompt-settings"), data.agent],
+    [$("project-behavior"), data.project], [$("sandbox-settings"), data.sandbox],
+  ]) {
+    for (const [name, value] of Object.entries(values)) {
+      const field = form.elements.namedItem(name);
+      if (!field) continue;
+      if (field.type === "checkbox") field.checked = value;
+      else field.value = Array.isArray(value) ? value.join("\n") : value;
+    }
+    form.querySelector("fieldset").disabled = form.id === "project-behavior" && !data.projectWorkspace;
+  }
+  $("core-prompt-version").textContent = `Protected core prompt v${data.core.version}`;
+  $("core-prompt").textContent = data.core.text;
+  $("runtime-project-folder").textContent = data.projectWorkspace ?? "Choose a project folder to save project behavior.";
+  $("runtime-sandbox-summary").textContent = data.sandbox.effectiveMode === "off"
+    ? "Shells run on the host. OS isolation is off."
+    : `Bubblewrap required for ${data.sandbox.effectiveMode}. Shell network: ${data.sandbox.effectiveNetwork}. Approvals: ${data.sandbox.permissionMode}.`;
+  $("shell-mode-setting").hidden = Boolean(state.boot?.native);
+  $("sandbox-diagnostic").hidden = !data.sandbox.diagnostic;
+  $("sandbox-diagnostic").textContent = data.sandbox.diagnostic ? pretty(data.sandbox.diagnostic) : "";
+  describeAgentSettings();
+}
+
+async function loadRuntimeSettings(probe = false) {
+  const projectId = activeProject()?.id;
+  const data = await request(runtimeSettingsPath(probe));
+  if (projectId === activeProject()?.id) renderRuntimeSettings(data);
+}
+
+async function saveRuntimeSettings(field, values) {
+  const projectId = activeProject()?.id;
+  const data = await request(runtimeSettingsPath(), "PATCH", { [field]: values });
+  if (projectId === activeProject()?.id) renderRuntimeSettings(data);
+  notice("Settings saved.");
+}
+
 function show(name) {
   state.view = name;
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
@@ -97,6 +155,7 @@ function show(name) {
   }
   if (name === "memory") void refreshMemory();
   if (name === "files") renderSources();
+  if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
   if (name === "plugins" && !state.busy) void refreshPlugins().catch((error) => notice(error.message));
 }
 
@@ -2041,6 +2100,57 @@ $("model").onchange = () => {
   state.selected = { provider: $("provider").value, model: $("model").value };
   renderModel();
 };
+$("settings-categories").onclick = (event) => {
+  const category = event.target.closest("[data-settings]")?.dataset.settings;
+  if (!category) return;
+  for (const control of $("settings-categories").children) {
+    control.setAttribute("aria-pressed", String(control.dataset.settings === category));
+  }
+  for (const panel of document.querySelectorAll("[data-settings-panel]")) panel.hidden = panel.dataset.settingsPanel !== category;
+};
+$("autonomy").oninput = describeAgentSettings;
+$("prompt-settings").elements.promptMode.onchange = describeAgentSettings;
+const saveForm = (id, field, values) => {
+  $(id).onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const fieldset = form.querySelector("fieldset");
+    if (fieldset.disabled) return;
+    const data = values(form.elements);
+    fieldset.disabled = true;
+    try { await saveRuntimeSettings(field, data); }
+    catch (error) { notice(error.message); fieldset.disabled = false; }
+  };
+};
+saveForm("agent-settings", "agent", (fields) => ({
+  autonomy: Number(fields.autonomy.value), communication: fields.communication.value,
+  alwaysPlan: fields.alwaysPlan.checked, planComplex: fields.planComplex.checked,
+  clarifyEarly: fields.clarifyEarly.checked, implementAfterConfirmation: fields.implementAfterConfirmation.checked,
+  confirmApproach: fields.confirmApproach.checked,
+}));
+saveForm("prompt-settings", "agent", (fields) => ({
+  promptMode: fields.promptMode.value, customInstructions: fields.customInstructions.value,
+  workflowInstructions: fields.workflowInstructions.value,
+}));
+saveForm("project-behavior", "projectContext", (fields) => ({
+  instructions: fields.instructions.value, loadInstructionFiles: fields.loadInstructionFiles.checked,
+}));
+saveForm("sandbox-settings", "sandbox", (fields) => ({
+  ...(!state.boot?.native ? { mode: fields.mode.value } : {}),
+  network: fields.network.value, denyPaths: fields.denyPaths.value.split("\n").map((item) => item.trim()).filter(Boolean),
+  allowExternalMcp: fields.allowExternalMcp.checked,
+}));
+$("reset-prompt").onclick = () => {
+  saveRuntimeSettings("agent", { promptMode: "standard", customInstructions: "", workflowInstructions: "" })
+    .catch((error) => notice(error.message));
+};
+$("probe-sandbox").onclick = async () => {
+  const control = $("probe-sandbox");
+  control.disabled = true;
+  try { await loadRuntimeSettings(true); }
+  catch (error) { notice(error.message); }
+  finally { control.disabled = false; }
+};
 $("default-provider").onchange = () => choices($("default-model"), modelOptions($("default-provider").value));
 $("defaults").onsubmit = async (event) => {
   event.preventDefault();
@@ -2049,6 +2159,7 @@ $("defaults").onsubmit = async (event) => {
     state.selected = null;
     state.permission = undefined;
     renderBoot();
+    await loadRuntimeSettings();
     notice("Run defaults saved.");
   } catch (error) { notice(error.message); }
 };

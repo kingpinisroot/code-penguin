@@ -18,6 +18,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
   await mkdir(process.env.PENGUIN_HOME);
   await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
     version: 1,
+    sandbox: { allowExternalMcp: true },
     mcpServers: {
       fixture: {
         transport: "stdio",

@@ -1,0 +1,40 @@
+# Linux sandbox and agent runtime
+
+Code Penguin 0.2.1 uses Bubblewrap for agent-generated Bash commands and configured shell hooks in protected modes. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → Security & Sandbox → Test isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure.
+
+Bubblewrap manages the mount and namespace lifecycle without a privileged
+application helper. Raw `unshare` would leave mount setup and teardown in the
+harness. A seccomp filter by itself can constrain syscalls but cannot define the
+visible project tree. Service managers and container runtimes add host-side
+deployment requirements for a per-command desktop tool.
+
+## Isolation and policy
+
+| Mode | Shell workspace | Network by default |
+| --- | --- | --- |
+| `workspace-write` | Read and write under `/workspace` | Separate network namespace |
+| `read-only` | Read-only under `/workspace` | Separate network namespace |
+| `off` | Host process under the account's permissions | Host network |
+
+Bash starts in `/workspace` or a validated subdirectory of it. Paths passed to built-in tools still resolve against the selected host project. Plan mode removes mutating tools and runs configured hooks with a read-only workspace and a private network namespace. Permission rules, the destructive-command denylist, and required approvals still apply before a model tool runs, including with an isolated shell. A shell timeout or stop terminates the launcher, and its PID namespace ties the descendant lifetime to the launcher. Built-in data tools run inside the application with workspace or explicitly attached source path checks, deny rules, and symlink rejection. Protected modes also reject nonregular and multiply linked files through those tools.
+
+- **Kernel controls.** Bubblewrap creates user, mount, PID, IPC, UTS, and cgroup namespaces. The launcher drops capabilities, sets `no_new_privs`, disables new user namespaces inside the sandbox, creates a new session, and mounts a new `/proc` and minimal `/dev`. The amd64 seccomp filter denies Unix and other non-IP socket creation, keyring syscalls, ptrace, perf, BPF, userfaultfd, io_uring, and namespace entry. Ordinary process and thread creation still works. The filter rejects other syscall ABIs. [Ubuntu Bubblewrap manual](https://manpages.ubuntu.com/manpages/noble/man1/bwrap.1.html)
+- **Mounts and secrets.** Available system runtimes under `/usr` and distro library directories are read-only. The account home, user-installed runtimes in `/usr/local`, and host temp and service directories are absent. A fresh home and temp directory are available inside each shell. The launcher rejects account-home roots, system paths, and projects with nested mounts. It masks existing denied entries, special files, and hard links to files outside the allowed tree. Denied entries include `.env`, `.env.*` except `.env.example`, common authentication files and directories, app state inside the project, and the configured `sandbox.denyPaths`. The isolated shell environment starts from a fixed minimal set. `sandbox.envAllowlist` applies to host-mode environment scrubbing.
+- **Network.** `sandbox.network=blocked` gives the subprocess private loopback and no host or internet connectivity. `host` explicitly exposes the host network, including local TCP services, and makes minimal DNS and certificate paths available. Provider requests are made by the application outside the shell sandbox. Authorized inputs can leave the machine through the configured provider.
+- **Trusted extensions.** Shell hooks follow the selected sandbox mode. MCP servers are separate programs or services with their own permissions. In `workspace-write` they require the user setting `sandbox.allowExternalMcp=true` before agent runs can use them. Read-only and plan runs exclude external MCP tools. Host mode can use configured MCP servers. The administrative CLI MCP commands connect explicitly outside the shell sandbox.
+- **Host requirements.** The Debian package recommends Bubblewrap 0.8 or newer. Ubuntu 24.04 and 26.04 provide versions above that packaging baseline. Ubuntu 22.04 ships an older package. The live probe determines whether the installed executable and host policy support this configuration. [Ubuntu package versions](https://packages.ubuntu.com/bubblewrap) Ubuntu may restrict creation of capability-bearing user namespaces through AppArmor. Install the distro package and have the system administrator review the policy if the probe fails. Code Penguin does not request privileges or change system security policy. [Ubuntu 24.04 release notes](https://documentation.ubuntu.com/release-notes/24.04/) · [Ubuntu AppArmor documentation](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/)
+
+The shell sees a shared live workspace. Existing masked paths are determined at launch. Host processes that change the tree or create new credentials, mounts, or aliases during setup or execution can change what is visible. Use a dedicated checkout with trusted concurrent writers. The kernel and system runtime are shared with the host. This is not a VM, a syscall allowlist, a disk quota, or a CPU, memory, or process-count limit. Data already in allowed files can be read using an approved tool. Explicit attached sources are available to the application's read-only source tools and are not mounted into Bash. Hooks may have the same project access as the sandbox mode allows and should be reviewed before a project is trusted.
+
+Owner settings and explicit CLI choices control shell mode, network access, and MCP opt-in. Trusted project settings may tighten access with read-only mode, blocked networking, or extra denies. They cannot select host execution, enable host networking or external MCP, or replace user agent preferences.
+
+## Agent runtime settings
+
+The [versioned core prompt](../src/runtime/prompt.ts) is maintained in source and shown read-only in Settings. Settings assemble four separate runtime layers.
+
+1. **Core** contains identity, coding behavior, verification and protected boundaries.
+2. **User** contains autonomy, planning, clarification, communication, user instruction files and editable instructions. Standard uses behavior settings and user instruction files. Customize also includes the custom text. Advanced adds the workflow text.
+3. **Project** contains repository context, selected sources, memory guidance and optional project `AGENTS.md` and `PENGUIN.md`. A project with a folder can save its context under `projectContext` in `.penguin/settings.json`.
+4. **Task** contains the permission mode, shell policy, available tools, continuation state, helper role and skill context. The current request is sent as the user message.
+
+User settings persist in `$PENGUIN_HOME/penguin.json` under `agent` and `sandbox`. Omitted settings use defaults, including autonomy 50 and adaptive communication. Autonomy and planning controls influence model behavior. Approval and OS enforcement stay outside the prompt. Desktop and CLI use the same assembly path. Local API clients can read `GET /api/runtime/settings` and patch one of `agent`, `projectContext`, or `sandbox` at a time. The optional `projectId` selects a project and `probe=true` requests a real isolation check.

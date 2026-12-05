@@ -190,6 +190,24 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await openChat();
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
       document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+    await evaluate(`document.querySelector('[data-view="settings"]').click()`);
+    await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
+    await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
+    assert.ok(await evaluate(`document.querySelector('[data-settings-panel="general"]').hidden &&
+      document.querySelector('[data-settings-panel="security"]').hidden`));
+    await evaluate(`(() => {
+      const field = document.querySelector("#autonomy");
+      field.value = 85;
+      field.dispatchEvent(new Event("input"));
+    })()`);
+    assert.match(await evaluate(`document.querySelector("#autonomy-value").textContent`), /85 · Autonomous/);
+    await evaluate(`document.querySelector("#agent-settings").requestSubmit()`);
+    await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Settings saved."`), "saved behavior");
+    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
+    assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
+    await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#probe-sandbox").click()`);
+    await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes('"available"')`), "sandbox diagnostic");
+    await evaluate(`document.querySelector('[data-view="chat"]').click()`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");
     assert.ok(await evaluate(`document.documentElement.scrollHeight === innerHeight &&

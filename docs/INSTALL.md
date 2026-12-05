@@ -10,7 +10,8 @@ a custom system prefix, that is your responsibility.
 
 - Linux x86_64 (Ubuntu and compatible distributions)
 - Node.js >= 20 and the npm version bundled with it
-- No root privileges
+- No root privileges for the CLI installer
+- Distribution Bubblewrap for protected shell execution. See the [sandbox guide](SANDBOX.md).
 
 The installer checks the platform, architecture, Node.js version and npm
 presence before doing any work.
@@ -76,7 +77,7 @@ penguin doctor
 Expected version output:
 
 ```text
-penguin version 0.2.0
+penguin version 0.2.1
 ```
 
 `penguin doctor` prints the environment report. It exits with status 1 only when

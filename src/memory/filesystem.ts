@@ -11,30 +11,23 @@ const BRAIN_NAME = /^[a-z0-9][a-z0-9-]{0,62}\.md$/;
 export class MemoryFileManager {
   constructor(private readonly directory = MEMORY_DIRECTORY) {}
 
-  async loadMemoryFiles(projectPath: string): Promise<Record<string, string>> {
-    const result: Record<string, string> = {};
-    const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? "";
-
-    for (const fileName of MEMORY_FILES) {
-      // Try project-level first
-      const projectFile = path.join(projectPath, fileName);
-      const content = await this.tryReadFile(projectFile);
-      if (content !== null) {
-        result[fileName] = content;
-        continue;
-      }
-
-      // Fallback to user-level (~/.penguin/PENGUIN.md)
-      if (homeDir) {
-        const userFile = path.join(homeDir, ".penguin", fileName);
-        const userContent = await this.tryReadFile(userFile);
-        if (userContent !== null) {
-          result[fileName] = userContent;
-        }
-      }
+  async loadPromptFiles(projectPath: string, penguinHome?: string, readProject = true) {
+    const project: Record<string, string> = {};
+    const user: Record<string, string> = {};
+    const home = process.env.HOME ?? process.env.USERPROFILE;
+    const directory = penguinHome ?? (home ? path.join(home, ".penguin") : undefined);
+    for (const name of MEMORY_FILES) {
+      const projectFile = readProject ? await this.tryReadFile(path.join(projectPath, name)) : null;
+      const userFile = directory ? await this.tryReadFile(path.join(directory, name)) : null;
+      if (projectFile !== null) project[name] = projectFile;
+      if (userFile !== null) user[name] = userFile;
     }
+    return { project, user };
+  }
 
-    return result;
+  async loadMemoryFiles(projectPath: string): Promise<Record<string, string>> {
+    const { user, project } = await this.loadPromptFiles(projectPath);
+    return { ...user, ...project };
   }
 
   async saveMemoryFile(projectPath: string, content: string, name: string): Promise<void> {
@@ -185,9 +178,8 @@ export class MemoryFileManager {
     let handle: fs.FileHandle | undefined;
     try {
       const info = await fs.lstat(filePath);
-      // A memory symlink can point at an unrelated host file. Project memory
-      // must be an ordinary file no larger than the prompt budget.
-      if (!info.isFile() || info.isSymbolicLink()) return null;
+      // Avoid reading instruction files linked to a different host path.
+      if (!info.isFile() || info.nlink > 1) return null;
       if (info.size > MAX_MEMORY_BYTES) {
         handle = await fs.open(filePath, "r");
         const buffer = Buffer.alloc(MAX_MEMORY_BYTES);

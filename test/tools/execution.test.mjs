@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -116,7 +116,7 @@ test("bash returns stdout, stderr, and nonzero exit code", async () => {
   }
 });
 
-test("bash cwd is confined to the workspace and env is explicit", async () => {
+test("isolated bash uses the mounted cwd and a fresh environment", async () => {
   const ws = await workspace();
   try {
     await mkdir(join(ws.dir, "sub"));
@@ -126,7 +126,7 @@ test("bash cwd is confined to the workspace and env is explicit", async () => {
       { workspace: ws.dir, env: { ...process.env, PENGUIN_TEST_ENV: "yes" } },
     );
     assert.equal(result.exitCode, 0);
-    assert.equal(result.stdout, `${join(ws.dir, "sub")}|yes`);
+    assert.equal(result.stdout, "/workspace/sub|");
     await assert.rejects(
       executeTool("bash", { command: "pwd", cwd: "../outside" }, { workspace: ws.dir }),
       /outside|escape|workspace/i,
@@ -149,7 +149,7 @@ test("bash defaults to the workspace cwd", async () => {
   try {
     const result = await executeTool("bash", { command: "pwd" }, { workspace: ws.dir });
     assert.equal(result.exitCode, 0);
-    assert.equal(await realpath(result.stdout.trim()), await realpath(ws.dir));
+    assert.equal(result.stdout.trim(), "/workspace");
   } finally {
     await ws.cleanup();
   }

@@ -55,7 +55,7 @@ Architecture: amd64
 Maintainer: Code Penguin contributors
 Installed-Size: $size
 Depends: libasound2t64 | libasound2, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatspi2.0-0t64 | libatspi2.0-0, libc6, libcairo2, libcups2t64 | libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libnspr4, libnss3, libpango-1.0-0, libudev1, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2
-Recommends: gnome-keyring, libsecret-1-0
+Recommends: bubblewrap (>= 0.8), gnome-keyring, libsecret-1-0
 Description: Code Penguin AI coding workspace
  Chat with coding agents, review workspace actions and connect MCP servers.
  The Electron runtime and Code Penguin agent harness are bundled.
