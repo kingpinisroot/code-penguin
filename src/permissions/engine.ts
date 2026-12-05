@@ -3,26 +3,12 @@ import { homedir, userInfo } from "node:os";
 import { posix } from "node:path";
 import type { PermissionDecision, PermissionRule } from "./index.js";
 
-const DENY_BASH_PATTERNS: RegExp[] = [
-  /\bsudo\b/,
-  /\b(?:su|doas)\s+(?:-\s*)?(?:root\b)?/,
-  /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)*(?:\/|~\/?|\$HOME\/?)(?:\s|$)/,
-  /\brm\s+[^;&|]*\s\/(?:\s|$|\*)/,
-  /\bdd\b[^;&|]*\bof=\/dev\//,
-  /\bmkfs(?:\.[a-z0-9]+)?\b/,
-  /\b(?:shutdown|reboot|halt|poweroff)\b/,
-  /\bchmod\s+(?:-R\s+)?777\s+\//,
-  /\bchown\s+(?:-R\s+)?[^ ]+\s+\//,
-  />\s*\/dev\/(?:sd|nvme|vd)/,
-  /:\(\)\s*\{\s*:\|:&\s*\};:/,
-];
-
 const SAFE_BASH_PATTERNS: RegExp[] = [
-  /^(?:ls|head|tail|wc|echo|pwd|date|whoami|id|uname|which|type|file|stat|du|df)\b/,
-  /^git\s+(?:status|log|diff|show|branch|rev-parse|ls-files)\b/,
-  /^(?:node|npm|pnpm|npx|tsc|eslint|prettier)\s+--?version\b/,
-  /^rg\b/,
-  /^grep\b/,
+  /^(?:ls|head|tail|wc|echo|pwd|date|whoami|id|uname|which|type|file|stat|du|df)(?=\s|$)/,
+  /^git\s+(?:status|log|diff|show|branch|rev-parse|ls-files)(?=\s|$)/,
+  /^(?:node|npm|pnpm|npx|tsc|eslint|prettier)\s+--?version(?=\s|$)/,
+  /^rg(?=\s|$)/,
+  /^grep(?=\s|$)/,
 ];
 
 // Lexical analysis is best-effort: it reasons about shell text, not a real
@@ -91,53 +77,92 @@ export class PermissionEngine {
     tool: string,
     context: unknown,
   ): PermissionDecision {
-    if (rule.tool !== "*" && rule.tool !== tool) return "ask";
+    return this.matchRule(rule, tool, context) ?? "ask";
+  }
+
+  private matchRule(rule: PermissionRule, tool: string, context: unknown): PermissionDecision | undefined {
+    if (rule.tool !== "*" && rule.tool !== tool) return undefined;
     if (!rule.pattern) return rule.decision;
     const subject = permissionSubject(context);
-    if (subject === undefined) return "ask";
+    if (subject === undefined) return undefined;
     try {
-      return new RegExp(rule.pattern).test(subject) ? rule.decision : "ask";
+      const pattern = new RegExp(rule.pattern);
+      const matcher = tool === "bash" ? new RegExp(`^(?:${pattern.source})(?![\\s\\S])`) : pattern;
+      return matcher.test(subject) ? rule.decision : undefined;
     } catch {
-      // An invalid security rule must never silently become an allow.
       return "ask";
     }
   }
 
   classifyBashCommand(command: string): "safe" | "ask" | "deny" {
     if (isDangerousBash(command)) return "deny";
-    const trimmed = command.trim();
-    for (const pattern of SAFE_BASH_PATTERNS) {
-      if (pattern.test(trimmed)) return "safe";
-    }
-    return "ask";
+    const segments = simpleBashSegments(command);
+    return segments?.every((segment) => SAFE_BASH_PATTERNS.some((pattern) => pattern.test(segment)))
+      ? "safe"
+      : "ask";
   }
 
   defaultDecision(rules: PermissionRule[], tool: string): PermissionDecision {
     for (const rule of rules) {
-      if (rule.tool === tool || rule.tool === "*") return rule.decision;
+      if (!rule.pattern && (rule.tool === tool || rule.tool === "*")) return rule.decision;
     }
     return this.fallback;
   }
 
-  checkTool(tool: string, context?: unknown): PermissionDecision {
-    if (tool === "bash") {
-      const command =
-        typeof context === "string"
-          ? context
-          : typeof context === "object" && context !== null
-            ? String((context as Record<string, unknown>).command ?? "")
-            : "";
-      if (command && this.classifyBashCommand(command) === "deny") return "deny";
-    }
+  checkTool(tool: string, context?: unknown, allowByDefault = false): PermissionDecision {
+    const fallback = allowByDefault && this.fallback === "ask" ? "allow" : this.fallback;
+    const firstDecision = (subject: unknown): PermissionDecision => {
+      for (const rule of this.rules) {
+        const decision = this.matchRule(rule, tool, subject);
+        if (decision !== undefined) return decision;
+      }
+      return fallback;
+    };
+    if (tool !== "bash") return firstDecision(context);
 
-    for (const rule of this.rules) {
-      if (rule.tool !== "*" && rule.tool !== tool) continue;
-      const decision = this.evaluate(rule, tool, context);
-      if (!rule.pattern) return decision;
-      if (decision !== "ask") return decision;
-    }
-    return this.fallback;
+    const command = typeof context === "string" ? context :
+      (context as { command?: unknown } | undefined)?.command;
+    if (typeof command !== "string" || !command.trim()) return "ask";
+    if (isDangerousBash(command)) return "deny";
+
+    const simple = simpleBashSegments(command);
+    const decisions = (simple ?? splitShellSegments(command)).map((segment) => firstDecision(segment.trim()));
+    if (decisions.includes("deny")) return "deny";
+    return simple && decisions.every((decision) => decision === "allow") ? "allow" : "ask";
   }
+}
+
+// Allow rules only authorize a list of simple commands. Expansions, redirects,
+// comments, grouping and background jobs require approval.
+function simpleBashSegments(command: string): string[] | undefined {
+  const word = /(?:'[^']*'|"[^"`$\\]*(?:\\[^\n][^"`$\\]*)*"|\\[^\n]|[^\s'"`$\\;|&()<>{}#!*?\[\]~])+/y;
+  const separator = /(?:&&|\|\||[;|\n])/y;
+  const segments: string[] = [];
+  let start = 0;
+  let index = 0;
+  let first = true;
+  while (index < command.length) {
+    if (command[index] === " " || command[index] === "\t") {
+      index++;
+      continue;
+    }
+    word.lastIndex = index;
+    const token = word.exec(command);
+    if (token) {
+      if (first && (SHELL_KEYWORDS.has(token[0]) || isAssignment(token[0]))) return undefined;
+      first = false;
+      index = word.lastIndex;
+      continue;
+    }
+    separator.lastIndex = index;
+    if (first || !separator.test(command)) return undefined;
+    segments.push(command.slice(start, index).trim());
+    first = true;
+    start = index = separator.lastIndex;
+  }
+  if (first) return undefined;
+  segments.push(command.slice(start).trim());
+  return segments;
 }
 
 function permissionSubject(context: unknown): string | undefined {
@@ -171,37 +196,46 @@ function isDangerousBash(command: string, depth = 0): boolean {
   // A deeply nested command is not something we can justify as safe.
   if (depth > MAX_NESTING_DEPTH) return true;
 
-  for (const pattern of DENY_BASH_PATTERNS) {
-    if (pattern.test(command)) return true;
-  }
   if (isForkbomb(command)) return true;
-  if (hasDeviceRedirection(normalizeLexical(command))) return true;
 
   // Command substitutions and backticks run their payload as a command, even
   // when the enclosing word is double-quoted.
-  for (const substitution of extractCommandSubstitutions(command)) {
+  const substitutions: string[] = [];
+  const segments = splitShellSegments(command, substitutions);
+  for (const substitution of substitutions) {
     if (isDangerousBash(substitution, depth + 1)) return true;
   }
 
-  for (const segment of splitShellSegments(command)) {
+  for (const segment of segments) {
     if (isDangerousSegment(segment, depth)) return true;
   }
   return false;
 }
 
 function isDangerousSegment(segment: string, depth: number): boolean {
-  const tokens = tokenizeShellSegment(segment);
-  if (tokens.length === 0) return false;
+  const { tokens, redirects } = tokenizeShellSegment(segment);
+  if (redirects.some((target) => DEVICE_TARGET.test(normalizeTargetPath(target)))) return true;
+  return isDangerousInvocation(tokens, depth);
+}
+
+function isDangerousInvocation(tokens: string[], depth: number): boolean {
+  if (depth > MAX_NESTING_DEPTH) return true;
   const commandIndex = findCommandIndex(tokens);
   if (commandIndex < 0) return false;
 
   const command = commandBasename(tokens[commandIndex]!);
   const args = tokens.slice(commandIndex + 1);
 
+  if (command === "chmod" || command === "chown") {
+    const operands = args.filter((arg) => !arg.startsWith("-") || arg === "-");
+    const broadChange = command === "chown" || /^(?:0?777|a[+=]rwx)$/.test(operands[0] ?? "") ||
+      args.some((arg) => arg === "--recursive" || /^-[^-]*R/.test(arg));
+    return broadChange && operands.slice(1).some(isProtectedPath);
+  }
   if (command === "rm") return isDangerousRm(args);
   if (command === "find") return isDangerousFind(args, depth);
   if (command === "xargs") return isDangerousXargs(args, depth);
-  if (command === "dd") return args.some((arg) => /^of=\/dev\//i.test(arg));
+  if (command === "dd") return args.some((arg) => arg.startsWith("of=") && normalizeTargetPath(arg.slice(3)).startsWith("/dev/"));
   if (/^mkfs(?:\.|$)/.test(command)) return true;
   if (command === "eval") return isDangerousBash(args.join(" "), depth + 1);
   if (SHELL_NAMES.has(command)) return isDangerousShellScript(args, depth);
@@ -241,7 +275,7 @@ function isDangerousRm(args: string[]): boolean {
     }
     if (!endOfOptions && arg.length > 1 && arg.startsWith("-")) {
       if (arg.startsWith("--")) {
-        if (arg.slice(2).split("=")[0] === "recursive") recursive = true;
+        if (arg.startsWith("--rec") && "--recursive".startsWith(arg)) recursive = true;
       } else if (/[rR]/.test(arg.slice(1))) {
         recursive = true;
       }
@@ -252,8 +286,7 @@ function isDangerousRm(args: string[]): boolean {
 
   if (targets.length === 0) return false;
   if (recursive) return targets.some(isProtectedPath);
-  // Preserve the original behavior for unforced `rm /`, `rm ~`, `rm $HOME`.
-  return targets.some(isHomeRootTarget);
+  return targets.some((target) => normalizeTargetPath(target).startsWith("/") && isProtectedPath(target));
 }
 
 function isDangerousFind(args: string[], depth: number): boolean {
@@ -289,11 +322,17 @@ function isDangerousFind(args: string[], depth: number): boolean {
     index++;
   }
 
-  if (!startPaths.some(isProtectedPath)) return false;
-  if (args.includes("-delete")) return true;
+  const protectedSearch = startPaths.length === 0 || startPaths.some((target) =>
+    target === "." || isProtectedPath(target),
+  );
 
-  for (let i = 0; i < args.length; i++) {
+  for (let i = index; i < args.length; i++) {
     const predicate = args[i]!;
+    if (protectedSearch && predicate === "-delete") return true;
+    if (/^-(?:i?(?:name|path|wholename|regex|lname)|type|xtype|user|group|perm|size|printf|fprint|newer)$/.test(predicate)) {
+      i++;
+      continue;
+    }
     if (
       predicate !== "-exec" &&
       predicate !== "-execdir" &&
@@ -308,69 +347,49 @@ function isDangerousFind(args: string[], depth: number): boolean {
       if (token === ";" || token === "+") break;
       execArgs.push(token);
     }
-    if (execArgs.length === 0) continue;
-    const execCommand = commandBasename(execArgs[0]!);
-    if (execCommand === "rm" || execCommand === "unlink" || execCommand === "shred") {
-      return true;
-    }
-    if (SHELL_NAMES.has(execCommand)) {
-      if (isDangerousShellScript(execArgs.slice(1), depth)) return true;
-    } else if (execCommand === "eval") {
-      if (isDangerousBash(execArgs.slice(1).join(" "), depth + 1)) return true;
-    }
+    i += execArgs.length + 1;
+    const commandIndex = findCommandIndex(execArgs);
+    if (commandIndex < 0) continue;
+    const execCommand = commandBasename(execArgs[commandIndex]!);
+    if (protectedSearch && ["rm", "unlink", "shred"].includes(execCommand)) return true;
+    if (isDangerousInvocation(execArgs, depth + 1)) return true;
   }
   return false;
 }
 
 function isDangerousXargs(args: string[], depth: number): boolean {
-  for (let index = 0; index < args.length; index++) {
-    const token = args[index]!;
-    if (token.length > 1 && token.startsWith("-")) continue;
-    const command = commandBasename(token);
-    if (command === "rm") {
-      const rmArgs = args.slice(index + 1);
-      // With xargs the targets are supplied at runtime, so recursive removal
-      // itself is the dangerous part.
-      return isDangerousRm(rmArgs) || hasRecursiveFlag(rmArgs);
+  let index = 0;
+  for (; index < args.length; index++) {
+    const option = args[index]!;
+    if (option === "--") {
+      index++;
+      break;
     }
-    if (SHELL_NAMES.has(command)) {
-      if (isDangerousShellScript(args.slice(index + 1), depth)) return true;
-    } else if (command === "eval") {
-      if (isDangerousBash(args.slice(index + 1).join(" "), depth + 1)) return true;
+    if (!option.startsWith("-") || option === "-") break;
+    if (/^(?:-[aEdILnPs]|--(?:arg-file|max-lines|max-args|max-procs|max-chars|delimiter|process-slot-var))$/.test(option)) {
+      index++;
     }
   }
-  return false;
-}
-
-function hasRecursiveFlag(args: string[]): boolean {
-  return args.some((arg) => {
-    if (arg === "--recursive") return true;
-    return arg.length > 1 && arg.startsWith("-") && !arg.startsWith("--") && /[rR]/.test(arg.slice(1));
-  });
+  const invocation = args.slice(index);
+  const commandIndex = findCommandIndex(invocation);
+  if (commandIndex < 0) return false;
+  const command = commandBasename(invocation[commandIndex]!);
+  if (command === "rm") {
+    const operands = invocation.slice(commandIndex + 1);
+    // xargs supplies targets at runtime, so recursive removal itself is risky.
+    if (operands.some((arg) => arg.startsWith("--rec") && "--recursive".startsWith(arg) ||
+        /^-[^-]*[rR]/.test(arg))) return true;
+  }
+  return isDangerousInvocation(invocation, depth + 1);
 }
 
 function isProtectedPath(value: string): boolean {
-  const normalized = normalizeTargetPath(value);
-  if (!normalized.startsWith("/")) return false;
-  if (normalized === "/") return true;
-
-  const firstSegment = normalized.slice(1).split("/")[0] ?? "";
-  if (firstSegment === "" || /[?*{}\[\]]/.test(firstSegment)) return true;
-  if (firstSegment === "home" || firstSegment === "root") return true;
-  if (HOME_DIR && normalized === HOME_DIR) return true;
-  if (HOME_DIR && normalized.startsWith(`${HOME_DIR}/`)) return true;
-  return false;
-}
-
-function isHomeRootTarget(value: string): boolean {
-  const normalized = normalizeTargetPath(value);
-  if (!normalized.startsWith("/")) return false;
-  if (normalized === "/") return true;
-  if (HOME_DIR && normalized === HOME_DIR) return true;
-  if (normalized === "/home" || normalized === "/root") return true;
-  if (/^\/home\/[^/]+$/.test(normalized)) return true;
-  const firstSegment = normalized.slice(1).split("/")[0] ?? "";
-  return /[?*{}\[\]]/.test(firstSegment);
+  // shortcut: lexical checks cannot determine runtime paths, aliases or symlinks.
+  const expanded = expandHomeReferences(value);
+  if (/[$`*?{}\[\]]/.test(expanded) || expanded.startsWith("~")) return true;
+  if (expanded.split("/").includes("..")) return true;
+  const normalized = normalizeTargetPath(expanded);
+  return normalized.startsWith("/") && !normalized.startsWith("/tmp/");
 }
 
 function normalizeTargetPath(value: string): string {
@@ -415,8 +434,11 @@ function findCommandIndex(tokens: string[]): number {
       index++;
       continue;
     }
-    if (COMMAND_WRAPPERS.has(commandBasename(token))) {
+    const name = commandBasename(token);
+    if (COMMAND_WRAPPERS.has(name)) {
       index++;
+      if ((name === "command" && /^-[p]*[vV]/.test(tokens[index] ?? "")) ||
+          (name === "env" && tokens[index] === "--help")) return -1;
       while (index < tokens.length) {
         const next = tokens[index]!;
         if (isAssignment(next) || (next.length > 1 && next.startsWith("-"))) {
@@ -441,11 +463,23 @@ function commandBasename(token: string): string {
   return slash >= 0 ? token.slice(slash + 1) : token;
 }
 
-function tokenizeShellSegment(segment: string): string[] {
+const DEVICE_TARGET = /^\/dev\/(?:sd|hd|vd|nvme|mmcblk|disk|dm-|md|loop|sr|fd|mapper)/;
+
+function tokenizeShellSegment(segment: string): { tokens: string[]; redirects: string[] } {
   const tokens: string[] = [];
+  const redirects: string[] = [];
+  let redirect: ">" | "<" | undefined;
   let current = "";
   let started = false;
   let quote: "'" | '"' | null = null;
+  const finishWord = (): void => {
+    if (!started) return;
+    if (redirect === ">") redirects.push(current);
+    if (!redirect) tokens.push(current);
+    redirect = undefined;
+    current = "";
+    started = false;
+  };
 
   for (let index = 0; index < segment.length; index++) {
     const char = segment[index]!;
@@ -463,7 +497,10 @@ function tokenizeShellSegment(segment: string): string[] {
         started = true;
       } else if (char === "\\") {
         if (index + 1 < segment.length) {
-          current += segment[++index];
+          const next = segment[++index]!;
+          if (next === "\n") continue;
+          if (!['"', "\\", "$", "`"].includes(next)) current += "\\";
+          current += next;
           started = true;
         }
       } else {
@@ -479,149 +516,102 @@ function tokenizeShellSegment(segment: string): string[] {
     }
     if (char === "\\") {
       if (index + 1 < segment.length) {
-        current += segment[++index];
+        const next = segment[++index]!;
+        if (next === "\n") continue;
+        current += next;
         started = true;
       }
       continue;
     }
-    if (/\s/.test(char)) {
-      if (started) {
-        tokens.push(current);
+    if (char === "#" && !started) break;
+    if (char === "&" && segment[index + 1] === ">") {
+      if (started) finishWord();
+      continue;
+    }
+    if (char === ">" || char === "<") {
+      if (/^[0-9]+$/.test(current) && !redirect) {
         current = "";
         started = false;
       }
+      finishWord();
+      redirect = char;
+      if (segment[index + 1] === char || segment[index + 1] === "|" || segment[index + 1] === "&") index++;
+      continue;
+    }
+    if (/[ \t]/.test(char)) {
+      finishWord();
       continue;
     }
     current += char;
     started = true;
   }
-  if (started) tokens.push(current);
-  return tokens;
+  finishWord();
+  return { tokens, redirects };
 }
 
-function splitShellSegments(command: string): string[] {
+function splitShellSegments(command: string, substitutions: string[] = []): string[] {
   const segments: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
+  let wordStart = true;
 
   for (let index = 0; index < command.length; index++) {
     const char = command[index]!;
+    const next = command[index + 1];
     if (quote === "'") {
       current += char;
       if (char === "'") quote = null;
       continue;
     }
-    if (quote === '"') {
-      current += char;
-      if (char === "\\" && index + 1 < command.length) {
-        current += command[++index];
-      } else if (char === '"') {
-        quote = null;
-      }
+    if (char === "\\") {
+      if (next !== "\n") current += command.slice(index, index + 2);
+      if (next !== undefined) index++;
+      if (next !== "\n") wordStart = false;
       continue;
     }
-    if (char === "\\") {
+    if (char === "`" || (next === "(" && (char === "$" || (!quote && (char === "<" || char === ">"))))) {
+      const substitution = char === "`" ? readBacktick(command, index) : readCommandSubstitution(command, index);
+      if (substitution) {
+        substitutions.push(substitution.content);
+        current += command.slice(index, substitution.end);
+        index = substitution.end - 1;
+        wordStart = false;
+        continue;
+      }
+    }
+    if (quote === '"') {
       current += char;
-      if (index + 1 < command.length) current += command[++index];
+      if (char === '"') quote = null;
       continue;
     }
     if (char === "'" || char === '"') {
       quote = char;
       current += char;
+      wordStart = false;
       continue;
     }
-    if (char === "`") {
+    if (char === "#" && wordStart) {
+      const end = command.indexOf("\n", index);
+      if (end === -1) break;
+      index = end - 1;
+      continue;
+    }
+    if ((char === "&" && next === ">") || ((char === "|" || char === "&") && /[<>]$/.test(current))) {
       current += char;
-      while (index + 1 < command.length) {
-        const next = command[++index]!;
-        current += next;
-        if (next === "\\" && index + 1 < command.length) {
-          current += command[++index];
-          continue;
-        }
-        if (next === "`") break;
-      }
+      wordStart = true;
       continue;
     }
-    if (
-      char === ";" ||
-      char === "\n" ||
-      char === "|" ||
-      char === "&" ||
-      char === "(" ||
-      char === ")"
-    ) {
+    if (";\n|&()".includes(char)) {
       if (current.trim()) segments.push(current);
       current = "";
+      wordStart = true;
       continue;
     }
     current += char;
+    wordStart = " \t<>".includes(char);
   }
   if (current.trim()) segments.push(current);
   return segments;
-}
-
-function extractCommandSubstitutions(command: string): string[] {
-  const found: string[] = [];
-  let quote: "'" | '"' | null = null;
-
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index]!;
-    if (quote === "'") {
-      if (char === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (char === "\\") {
-        index++;
-        continue;
-      }
-      if (char === '"') {
-        quote = null;
-        continue;
-      }
-      if (char === "`") {
-        const backtick = readBacktick(command, index);
-        if (backtick) {
-          found.push(backtick.content);
-          index = backtick.end - 1;
-        }
-        continue;
-      }
-      if (char === "$" && command[index + 1] === "(") {
-        const substitution = readCommandSubstitution(command, index);
-        if (substitution) {
-          found.push(substitution.content);
-          index = substitution.end - 1;
-        }
-      }
-      continue;
-    }
-    if (char === "\\") {
-      index++;
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      continue;
-    }
-    if (char === "`") {
-      const backtick = readBacktick(command, index);
-      if (backtick) {
-        found.push(backtick.content);
-        index = backtick.end - 1;
-      }
-      continue;
-    }
-    if (char === "$" && command[index + 1] === "(") {
-      const substitution = readCommandSubstitution(command, index);
-      if (substitution) {
-        found.push(substitution.content);
-        index = substitution.end - 1;
-      }
-    }
-  }
-  return found;
 }
 
 function readCommandSubstitution(
@@ -692,43 +682,7 @@ function readBacktick(
   return undefined;
 }
 
-function normalizeLexical(command: string): string {
-  let result = "";
-  let quote: "'" | '"' | null = null;
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index]!;
-    if (quote === "'") {
-      if (char === "'") quote = null;
-      else result += char;
-      continue;
-    }
-    if (quote === '"') {
-      if (char === '"') quote = null;
-      else result += char;
-      continue;
-    }
-    if (char === "\\") {
-      if (index + 1 < command.length) result += command[++index];
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      continue;
-    }
-    result += char;
-  }
-  return result.replace(/\s+/g, " ").trim();
-}
-
-function hasDeviceRedirection(command: string): boolean {
-  return />{1,2}\s*\/dev\/(?:sd|hd|vd|nvme|mmcblk|disk|dm-|md|loop|sr|fd|mapper)/.test(command);
-}
-
 function isForkbomb(command: string): boolean {
-  const compact = command.replace(/["'\\\s]+/g, "");
-  if (compact.includes(":(){:|:&};:")) return true;
-  const definition = /([A-Za-z0-9_:.-]+)\(\)\{([^{}]*)\}/.exec(compact);
-  if (!definition) return false;
-  const name = definition[1]!;
-  return definition[2]!.includes(`${name}|${name}&`);
+  const unquoted = command.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\./g, " ");
+  return /(?:^|[;\n&|])\s*([A-Za-z0-9_:.-]+)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&/.test(unquoted);
 }

@@ -3,6 +3,7 @@
 //           -> project <workspace>/.penguin/settings.json -> explicit CLI overrides.
 // API keys are always referenced by env var name; secret values are never stored.
 
+import { DEFAULT_DENY_PATHS } from "../sandbox/manager.js";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
@@ -131,9 +132,16 @@ export const DEFAULT_CONFIG: PenguinConfig = {
   },
   sandbox: {
     mode: "workspace-write",
-    denyPaths: ["~/.ssh", "~/.gnupg", ".env"],
+    denyPaths: [...DEFAULT_DENY_PATHS],
   },
   skills: [
+    {
+      id: "ponytail",
+      name: "Ponytail",
+      description: "Make the smallest complete change and verify it.",
+      instructions: "Find the smallest change that fully solves the user's task. Read the affected code and callers first, reuse existing patterns, and avoid unrelated changes or new abstractions. Preserve safety and validation. Run a focused check and report what you verified and any remaining risk.",
+      enabled: true,
+    },
     {
       id: "code-review",
       name: "Code Review",

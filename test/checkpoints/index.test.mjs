@@ -139,15 +139,119 @@ test("keeps latest keepLast checkpoints (prune)", async () => {
   assert.ok(!list.map((m) => m.id).includes(ids[0]));
 });
 
-test("configurable size cap truncates capture", async () => {
+test("oversized files are skipped and a partial rewind leaves all uncaptured files alone", async () => {
   const home = tmpDir();
   const workspace = tmpDir();
-  const smallCap = 10;
-  const store = new CheckpointStore({ penguinHome: home, workspace, maxTotalBytes: smallCap });
-  await writeFileTree(workspace, { "big.txt": "this is more than ten bytes" });
+  const store = new CheckpointStore({ penguinHome: home, workspace, maxTotalBytes: 10 });
+  await writeFileTree(workspace, { "a-big.txt": "this is more than ten bytes", "z-small.txt": "original" });
   const meta = await store.capture("small-cap");
-  assert.ok(meta.totalBytes <= smallCap || meta.fileCount === 0);
-  assert.equal(meta.maxTotalBytes, smallCap);
+  assert.equal(meta.truncated, true);
+  assert.equal(meta.fileCount, 1);
+  assert.equal(meta.totalBytes, 8);
+  assert.equal(JSON.parse(await fs.readFile(path.join(home, "checkpoints", meta.id, "manifest.json"))).truncated, true);
+
+  await writeFileTree(workspace, { "a-big.txt": "still here", "z-small.txt": "changed", "new.txt": "new" });
+  await store.rewind(meta.id, meta.id);
+  for (const [file, contents] of Object.entries({ "a-big.txt": "still here", "z-small.txt": "original", "new.txt": "new" })) {
+    assert.equal(await fs.readFile(path.join(workspace, file), "utf8"), contents);
+  }
+});
+
+test("a file count cap persists incompleteness and prevents rewind deletion", async () => {
+  const workspace = tmpDir();
+  const store = new CheckpointStore({ penguinHome: tmpDir(), workspace, maxFileCount: 1 });
+  await writeFileTree(workspace, { "a.txt": "a", "b.txt": "b" });
+  const meta = await store.capture("count cap");
+  assert.equal(meta.truncated, true);
+  assert.equal((await store.list())[0].truncated, true);
+  await store.rewind(meta.id, meta.id);
+  assert.deepEqual((await fs.readdir(workspace)).sort(), ["a.txt", "b.txt"]);
+});
+
+test("empty checkpoints and legacy checkpoints never authorize deletion", async () => {
+  const workspace = tmpDir();
+  const home = tmpDir();
+  const store = new CheckpointStore({ penguinHome: home, workspace });
+  await fs.mkdir(workspace);
+  const empty = await store.capture("empty");
+  assert.equal(empty.truncated, false);
+  await writeFileTree(workspace, { "before.txt": "old" });
+  await store.rewind(empty.id, empty.id);
+  const legacy = await store.capture("legacy");
+  const manifestPath = path.join(home, "checkpoints", legacy.id, "manifest.json");
+  const manifest = JSON.parse(await fs.readFile(manifestPath));
+  delete manifest.truncated;
+  await fs.writeFile(manifestPath, JSON.stringify(manifest));
+
+  await writeFileTree(workspace, { "before.txt": "changed", "new.txt": "keep" });
+  await store.rewind(legacy.id, legacy.id);
+  assert.equal(await fs.readFile(path.join(workspace, "before.txt"), "utf8"), "old");
+  assert.equal(await fs.readFile(path.join(workspace, "new.txt"), "utf8"), "keep");
+});
+
+test("secret paths stay out of private storage and stay untouched when the policy changes", async () => {
+  const workspace = tmpDir();
+  const home = tmpDir();
+  const store = new CheckpointStore({ penguinHome: home, workspace, denyPaths: ["private/data", "vault"] });
+  await writeFileTree(workspace, {
+    "nested/.env": "secret", "private/data/key": "secret", "sub/vault/key": "secret",
+    "nested/script": "old", "nested/.env.example": "public",
+  });
+  await fs.chmod(path.join(workspace, "nested/script"), 0o751);
+  const meta = await store.capture("private");
+  const root = path.join(home, "checkpoints");
+  const base = path.join(root, meta.id);
+  const files = path.join(base, "files");
+  for (const dir of [root, base, files, path.join(files, "nested")]) {
+    assert.equal((await fs.stat(dir)).mode & 0o777, 0o700);
+  }
+  for (const file of [path.join(base, "manifest.json"), path.join(files, "nested/script")]) {
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  }
+  assert.deepEqual((await fs.readdir(files)).sort(), ["nested"]);
+  assert.deepEqual((await fs.readdir(path.join(files, "nested"))).sort(), [".env.example", "script"]);
+  await fs.chmod(path.join(workspace, "nested/script"), 0o644);
+  await writeFileTree(workspace, { "nested/.env": "changed", "private/data/key": "changed", "sub/vault/key": "changed" });
+  await new CheckpointStore({ penguinHome: home, workspace }).rewind(meta.id, meta.id);
+  for (const rel of ["nested/.env", "private/data/key", "sub/vault/key"]) {
+    assert.equal(await fs.readFile(path.join(workspace, rel), "utf8"), "changed");
+  }
+  assert.equal((await fs.stat(path.join(workspace, "nested/script"))).mode & 0o777, 0o751);
+});
+
+test("rewind refuses symlinked destination parents and leaves other files alone", async () => {
+  const workspace = tmpDir();
+  const outside = tmpDir();
+  const store = new CheckpointStore({ penguinHome: tmpDir(), workspace });
+  await writeFileTree(workspace, { "nested/a.txt": "snapshot" });
+  await writeFileTree(outside, { "a.txt": "outside" });
+  const meta = await store.capture("before symlink");
+  await fs.rm(path.join(workspace, "nested"), { recursive: true });
+  await fs.symlink(outside, path.join(workspace, "nested"));
+  await writeFileTree(workspace, { "new.txt": "keep" });
+
+  await assert.rejects(store.rewind(meta.id, meta.id), /Symlink component rejected/);
+  assert.equal(await fs.readFile(path.join(outside, "a.txt"), "utf8"), "outside");
+  assert.equal(await fs.readFile(path.join(workspace, "new.txt"), "utf8"), "keep");
+});
+
+test("an incomplete manifest or missing snapshot file cannot authorize deletion", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const store = new CheckpointStore({ penguinHome: home, workspace });
+  await writeFileTree(workspace, { "a.txt": "a", "b.txt": "b" });
+  const meta = await store.capture("before missing data");
+  const base = path.join(home, "checkpoints", meta.id);
+  const manifestPath = path.join(base, "manifest.json");
+  const manifest = JSON.parse(await fs.readFile(manifestPath));
+  await writeFileTree(workspace, { "new.txt": "keep" });
+  await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, files: manifest.files.slice(0, 1) }));
+  await store.rewind(meta.id, meta.id);
+  assert.equal(await fs.readFile(path.join(workspace, "b.txt"), "utf8"), "b");
+  await fs.writeFile(manifestPath, JSON.stringify(manifest));
+  await fs.unlink(path.join(base, "files", "b.txt"));
+  await assert.rejects(store.rewind(meta.id, meta.id), { code: "ENOENT" });
+  assert.equal(await fs.readFile(path.join(workspace, "new.txt"), "utf8"), "keep");
 });
 
 test("total size cap default is 25 MB", () => {

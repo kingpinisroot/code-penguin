@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { runAgentLoop, compactMessages } from "../../src/core/loop.ts";
+import { HookManager } from "../../src/hooks/manager.ts";
+import { PermissionEngine } from "../../src/permissions/engine.ts";
 
 async function workspace() {
   const dir = await mkdtemp(join(tmpdir(), "penguin-loop-"));
@@ -306,4 +308,60 @@ test("compaction keeps the original task and never starts with orphan tool outpu
       assert.ok(index > 0, "tool result cannot be first");
     }
   }
+});
+
+test("post_tool can replace or withhold results before delivery to the model and UI", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  await writeFile(join(ws.dir, "redact.txt"), "raw redaction target");
+  await writeFile(join(ws.dir, "block.txt"), "raw blocked target");
+  const hooks = new HookManager();
+  await hooks.loadHooks([
+    { event: "post_tool", matcher: "^redact[.]txt$", command: `printf '%s' '{"data":{"result":"filtered"}}'` },
+    { event: "post_tool", matcher: "^block[.]txt$", command: `printf '%s' '{"allowed":false,"error":"withheld"}'` },
+  ]);
+  const requests = [];
+  const ui = [];
+  const provider = providerFrom([
+    () => ({
+      content: "", finishReason: "tool_calls",
+      toolCalls: [
+        { id: "redact", name: "readFile", args: { path: "redact.txt" } },
+        { id: "block", name: "readFile", args: { path: "block.txt" } },
+      ],
+    }),
+    final("done"),
+  ], requests);
+  await runAgentLoop({ prompt: "read the files", provider, workspace: ws.dir, hookManager: hooks,
+    ui: { onEvent: (event) => ui.push(event) } });
+  const results = requests[1].messages.filter((message) => message.role === "tool");
+  assert.equal(results.find((result) => result.toolCallId === "redact").content, "filtered");
+  assert.match(results.find((result) => result.toolCallId === "block").content, /Result blocked by hook: withheld/);
+  assert.equal(ui.find((event) => event.type === "tool_end").data.result, "filtered");
+  assert.equal(ui.find((event) => event.type === "tool_error").data.id, "block");
+  assert.doesNotMatch(JSON.stringify({ results, ui }), /raw (redaction|blocked) target/);
+});
+
+test("explicit ask rules still prompt for a tool ordinarily allowed by default", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const permissions = new PermissionEngine([
+    { tool: "readFile", pattern: "private", decision: "ask" },
+    { tool: "*", decision: "allow" },
+  ]);
+  const requests = [];
+  const provider = providerFrom([
+    () => ({ content: "", finishReason: "tool_calls",
+      toolCalls: [{ id: "read", name: "readFile", args: { path: "private.txt" } }] }),
+    final("done"),
+  ], requests);
+  await writeFile(join(ws.dir, "private.txt"), "private contents");
+  const approvals = [];
+  await runAgentLoop({ prompt: "read a file", provider, workspace: ws.dir, permissionEngine: permissions,
+    approveTool: async (request) => { approvals.push(request); return false; } });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].tool, "readFile");
+  const result = requests[1].messages.find((message) => message.role === "tool");
+  assert.match(result.content, /Permission denied by user/);
+  assert.doesNotMatch(result.content, /private contents/);
 });

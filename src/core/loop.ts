@@ -73,8 +73,10 @@ export interface AgentLoopOptions {
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   /** Called for every appended non-system message (session persistence). */
-  onMessage?: (message: ChatMessage) => void | Promise<void>;
-  onDelta?: (content: string) => void;
+  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string }) => void | Promise<void>;
+  onAssistantStart?: (turn: number) => void;
+  onDelta?: (content: string, turn: number) => void;
+  onReasoning?: (turn: number) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
   trackAgents?: boolean;
   /** Keep only the most recent N non-system messages once the conversation grows. */
@@ -82,6 +84,7 @@ export interface AgentLoopOptions {
   compactionKeep?: number;
   /** Enabled skills to inject into the system prompt. */
   skills?: Array<{ id: string; name: string; instructions: string }>;
+  selectedSkill?: string;
 }
 
 export interface LoopResult {
@@ -174,7 +177,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
           sourceInstructions +
           (opts.skills && opts.skills.length > 0
             ? `\n\n---\n\nAvailable skills (invoke by mentioning their name or when relevant):\n` +
-              opts.skills.map((s) => `### ${s.name} (${s.id})\n${s.instructions}`).join("\n\n")
+              opts.skills.map((s) => `### ${s.name} (${s.id})\n${s.instructions}`).join("\n\n") +
+              (opts.selectedSkill ? `\n\nThe user explicitly invoked the ${opts.selectedSkill} skill for this request. Apply its instructions within the existing project and tool policies.` : "")
             : ""),
     },
     ...history,
@@ -208,13 +212,15 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       // Run compact hook before compaction
       await hooks.run("compact", { turns, messageCount: messages.length, workspace, prompt: opts.prompt }).catch(() => undefined);
       const requestMessages = compactMessages(messages, opts);
+      opts.onAssistantStart?.(turns);
       const response = await provider.chat({
         messages: requestMessages,
         tools: toolSpecs.length > 0 ? toolSpecs : undefined,
         model: opts.model,
         temperature: opts.temperature,
         signal: opts.signal,
-        onDelta: opts.onDelta,
+        onDelta: opts.onDelta ? (text) => opts.onDelta?.(text, turns) : undefined,
+        onReasoning: opts.onReasoning ? () => opts.onReasoning?.(turns) : undefined,
       }).catch((error: unknown) => {
         if (!opts.signal?.aborted) throw error;
         return undefined;
@@ -258,7 +264,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
       };
       messages.push(assistant);
-      await notify(opts.onMessage, assistant);
+      await opts.onMessage?.(assistant, { turn: turns, reasoning: response.reasoning });
       if (assistant.content) await emit(opts.ui, { type: "agent_thought", data: assistant.content });
 
       if (response.toolCalls.length === 0) break;
@@ -284,7 +290,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
           toolCallId: call.id,
         };
         messages.push(message);
-        await notify(opts.onMessage, message);
+        await opts.onMessage?.(message, { turn: turns });
       }
       if (opts.signal?.aborted) {
         stopReason = "aborted";
@@ -537,13 +543,19 @@ async function runOneTool(
     } else {
       result = await executeTool(call.name, effective, context);
     }
-    const encoded = typeof result === "string" ? result : JSON.stringify(result);
-    await ctx.hooks.run("post_tool", {
+    const post = await ctx.hooks.run("post_tool", {
       toolName: call.name,
       args: effective,
       result,
       turn: ctx.turns,
     });
+    if (!post.allowed) throw new Error(`Result blocked by hook: ${post.error ?? "denied"}`);
+    const postData = post.transformedData;
+    if (!postData || typeof postData !== "object" || !Object.hasOwn(postData, "result")) {
+      throw new Error("Invalid post_tool hook response: expected data.result");
+    }
+    result = (postData as { result: unknown }).result;
+    const encoded = typeof result === "string" ? result : JSON.stringify(result);
     // Run tool_end hook
     await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }).catch(() => undefined);
     await emit(ctx.opts.ui, {
@@ -632,12 +644,12 @@ async function checkPermission(
     return `Permission denied: ${tool} can modify the workspace but the sandbox is read-only`;
   }
 
-  const decision: PermissionDecision = ctx.permissions.checkTool(tool, args);
+  const allowByDefault = READ_ONLY_TOOLS.has(tool) ||
+    (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
+  const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;
   if (decision === "allow") return "allow";
   if (ctx.permissionMode === "bypass") return "allow";
-  if (READ_ONLY_TOOLS.has(tool)) return "allow";
-  if (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool)) return "allow";
 
   const request: ToolApprovalRequest = {
     tool,

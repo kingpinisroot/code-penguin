@@ -47,7 +47,6 @@ import {
 import {
   createCheckpointStore,
   type CheckpointMeta,
-  type CheckpointStore,
 } from "./checkpoints/index.js";
 import { McpManager } from "./mcp/client.js";
 import type { McpServerDef } from "./mcp/index.js";
@@ -201,14 +200,18 @@ export interface MainOptions {
     approveTool?: ToolApprover;
     signal?: AbortSignal;
     onSession?: (id: string) => void;
-    onMessage?: (message: ChatMessage) => void;
+    onMessage?: (message: { event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }) => void;
+    onAssistantStart?: (turn: number) => void;
+    onReasoning?: (turn: number) => void;
+    command?: SessionEvent["command"];
     agents?: string[];
     tool?: ProviderToolCall;
     listTools?: boolean;
     continueSession?: boolean;
-    onDelta?: (content: string) => void;
+    onDelta?: (content: string, turn: number) => void;
     onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
     providerName?: string;
+    providerProfileId?: string;
     projectId?: string;
     memoryDirectory?: string;
     provider?: ProviderSpec;
@@ -672,7 +675,7 @@ function sessionEventFor(message: ChatMessage): Omit<SessionEvent, "timestamp"> 
       type: "assistant",
       role: "assistant",
       content: message.content,
-      tool_calls: message.toolCalls?.map((call) => ({ name: call.name, args: call.args })),
+      tool_calls: message.toolCalls?.map((call) => ({ id: call.id, name: call.name, args: call.args })),
     };
   }
   if (message.role === "tool") {
@@ -820,23 +823,34 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       const store = await createCheckpointStore({
         workspace: ctx.workspace,
         penguinHome: ctx.penguinHome,
+        denyPaths: config.sandbox?.denyPaths,
       });
       checkpoint = await store.capture(`before ${options.planOnly ? "plan" : "run"}: ${prompt.slice(0, 80)}`);
-      if (!boolFlag(ctx.flags, "json")) line(ctx.stderr, `checkpoint: ${checkpoint.id}`);
+      if (!boolFlag(ctx.flags, "json")) line(ctx.stderr, `checkpoint: ${checkpoint.id}${checkpoint.truncated ? " (partial, restore only)" : ""}`);
     }
 
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
       let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
-      const onMessage = async (message: ChatMessage): Promise<void> => {
-        if (sessionCtx.session) {
-          const event = sessionEventFor(message);
-          if (message.role === "assistant" && responseModel) event.responseModel = responseModel;
-          await appendSessionEvent(sessionCtx.session, event);
+      const enabledSkills = (config.skills ?? []).filter((skill) => skill.enabled !== false);
+      const explicitSkill = desktop?.command?.skillId ??
+        (desktop?.continueSession ? [...(sessionCtx.session?.events ?? [])].reverse().find((event) => event.type === "user")?.command?.skillId : undefined);
+      const selectedSkill = enabledSkills.find((skill) => skill.id === explicitSkill)?.id;
+      if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
+      const onMessage = async (message: ChatMessage, response?: { turn: number; reasoning?: string }) => {
+        if (!sessionCtx.session) return;
+        const event = sessionEventFor(message);
+        if (message.role === "assistant") {
+          if (responseModel) event.responseModel = responseModel;
+          if (response?.reasoning) event.reasoning = response.reasoning;
         }
-        ctx.desktop?.onMessage?.(message);
+        if (message.role === "user" && desktop?.command) event.command = desktop.command;
+        const saved = await appendSessionEvent(sessionCtx.session, event);
+        desktop?.onMessage?.({
+          ...saved, turn: response?.turn,
+          hasPreviousUser: sessionCtx.session.messages.some((item) => item.role === "user"),
+        });
       };
-      const enabledSkills = (config.skills ?? []).filter((s) => s.enabled !== false);
       return runAgentLoop({
         prompt: task,
         workspace: ctx.workspace,
@@ -861,15 +875,16 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         env: process.env,
         signal,
         onMessage,
-        onDelta: ctx.desktop?.onDelta,
-        onResponse: desktop
-          ? (metadata) => {
-              const { providerId, requestedModel, actualModel, modelSource } = metadata;
-              responseModel = { providerId, providerName: desktop.providerName || providerId, requestedModel, actualModel, modelSource };
-              return desktop.onResponse?.({ ...metadata, providerName: responseModel.providerName });
-            }
-          : undefined,
-        trackAgents: Boolean(ctx.desktop),
+        onAssistantStart: desktop?.onAssistantStart,
+        onDelta: desktop?.onDelta,
+        onReasoning: desktop?.onReasoning,
+        onResponse: (metadata) => {
+          const { providerId, requestedModel, actualModel, modelSource } = metadata;
+          responseModel = { providerId, providerName: desktop?.providerName || providerId, requestedModel, actualModel, modelSource };
+          return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
+        },
+        trackAgents: Boolean(desktop),
+        selectedSkill,
         skills: enabledSkills.map((s) => ({ id: s.id, name: s.name, instructions: s.instructions })),
       });
     };
@@ -885,6 +900,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           model: prepared.model,
           provider: result.providerId,
           providerName: ctx.desktop?.providerName ?? result.providerId,
+          providerProfileId: ctx.desktop?.providerProfileId,
           actualModel: result.actualModel,
           modelSource: result.modelSource,
           contextWindow: result.contextWindow,
@@ -1326,30 +1342,29 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
   }
 }
 
-async function checkpointStore(ctx: Ctx): Promise<CheckpointStore> {
-  return createCheckpointStore({
-    workspace: ctx.workspace,
-    penguinHome: ctx.penguinHome,
-  });
-}
-
 async function checkpointCommand(ctx: Ctx): Promise<number> {
   const sub = ctx.args.shift() ?? "list";
-  const store = await checkpointStore(ctx);
+  const config = sub === "list" || sub === "ls" ? undefined : await readConfig(ctx);
+  const store = await createCheckpointStore({
+    workspace: ctx.workspace,
+    penguinHome: ctx.penguinHome,
+    denyPaths: config?.sandbox?.denyPaths,
+  });
   if (sub === "list" || sub === "ls") {
+    const workspace = await fsPromises.realpath(ctx.workspace);
     const checkpoints = (await store.list()).filter(
-      (item) => boolFlag(ctx.flags, "all") || item.workspace === ctx.workspace,
+      (item) => boolFlag(ctx.flags, "all") || item.workspace === workspace || item.workspace === ctx.workspace,
     );
     if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, checkpoints);
     else if (checkpoints.length === 0) line(ctx.stdout, "no checkpoints for this workspace");
-    else for (const item of checkpoints) line(ctx.stdout, `${item.id}  ${item.createdAt}  ${item.fileCount} files  ${item.label}`);
+    else for (const item of checkpoints) line(ctx.stdout, `${item.id}  ${item.createdAt}  ${item.fileCount} files${item.truncated !== false ? " (restore only)" : ""}  ${item.label}`);
     return 0;
   }
   if (sub === "create") {
     const label = stringFlag(ctx.flags, "label") ?? `manual ${new Date().toISOString()}`;
     const meta = await store.capture(label);
     if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, meta);
-    else line(ctx.stdout, `${meta.id} created (${meta.fileCount} files, ${meta.totalBytes} bytes)`);
+    else line(ctx.stdout, `${meta.id} created (${meta.fileCount} files, ${meta.totalBytes} bytes)${meta.truncated ? " (partial, restore only)" : ""}`);
     return 0;
   }
   if (sub === "rewind" || sub === "restore") {

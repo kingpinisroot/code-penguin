@@ -23,6 +23,7 @@ export interface PluginManifest {
   compatibility?: { minPenguinVersion?: string; maxPenguinVersion?: string };
   permissions: string[];
   contributes: Array<"tools" | "commands" | "hooks" | "ui">;
+  commands?: Array<{ name: string; skillId: string; description?: string }>;
 }
 
 interface PluginRecord {
@@ -104,6 +105,24 @@ export function validatePluginManifest(input: unknown): PluginManifest {
       new Set(contributes).size !== contributes.length) {
     invalid(`Plugin contributions must be unique supported values: ${[...CONTRIBUTIONS].join(", ")}.`);
   }
+  let commands: PluginManifest["commands"];
+  if (input.commands !== undefined) {
+    if (!contributes.includes("commands") || !permissions.includes("commands.register") ||
+        !Array.isArray(input.commands) || input.commands.length > 32) {
+      invalid("Command aliases require the commands contribution and commands.register permission (up to 32 aliases).");
+    }
+    const names = new Set<string>();
+    commands = input.commands.map((command: unknown) => {
+      if (!object(command) || typeof command.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(command.name) ||
+          names.has(command.name) || typeof command.skillId !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(command.skillId) ||
+          (command.description !== undefined && !nonempty(command.description, 500))) {
+        invalid("Each command alias needs a unique slash name, a skill ID, and an optional description (up to 500 characters).");
+      }
+      names.add(command.name);
+      return { name: command.name, skillId: command.skillId,
+        ...(typeof command.description === "string" ? { description: command.description.trim() } : {}) };
+    });
+  }
   return {
     manifestVersion: 1,
     id: input.id,
@@ -116,6 +135,7 @@ export function validatePluginManifest(input: unknown): PluginManifest {
     } } : {}),
     permissions: [...permissions] as string[],
     contributes: [...contributes] as PluginManifest["contributes"],
+    ...(commands ? { commands } : {}),
   };
 }
 

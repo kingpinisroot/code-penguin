@@ -5,6 +5,7 @@
 // blocks inside a user message. This provider translates the normalized
 // conversation into that shape.
 
+import { MAX_REASONING_CHARS } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -99,7 +100,7 @@ export class AnthropicProvider implements LlmProvider {
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
-    if (req.onDelta) body.stream = true;
+    if (req.onDelta || req.onReasoning) body.stream = true;
 
     let res: Response;
     try {
@@ -121,12 +122,18 @@ export class AnthropicProvider implements LlmProvider {
       throw new ProviderHttpError(res.status, safeBody);
     }
 
-    if (req.onDelta && res.headers.get("content-type")?.includes("text/event-stream")) {
+    if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
       const content: Array<Record<string, unknown>> = [];
       const args = new Map<number, string>();
       const usage: Record<string, unknown> = {};
       let finish: string | undefined;
       let stopped = false;
+      let reasoningStarted = false;
+      const signalReasoning = () => {
+        if (reasoningStarted) return;
+        reasoningStarted = true;
+        req.onReasoning?.();
+      };
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
       for await (const event of readProviderEvents(res)) {
@@ -139,14 +146,22 @@ export class AnthropicProvider implements LlmProvider {
           const block = event.content_block;
           if (isRecord(block)) {
             content[event.index] = block;
-            if (block.type === "text" && typeof block.text === "string" && block.text) req.onDelta(block.text);
+            if (block.type === "thinking" && typeof block.thinking === "string") {
+              block.thinking = block.thinking.slice(0, MAX_REASONING_CHARS);
+              if (block.thinking) signalReasoning();
+            }
+            if (block.type === "text" && typeof block.text === "string" && block.text) req.onDelta?.(block.text);
           }
         }
         if (event.type === "content_block_delta" && content[event.index]) {
           const delta = event.delta;
           if (typeof delta?.text === "string") {
             content[event.index].text += delta.text;
-            req.onDelta(delta.text);
+            req.onDelta?.(delta.text);
+          }
+          if (content[event.index].type === "thinking" && typeof delta?.thinking === "string") {
+            if (delta.thinking) signalReasoning();
+            content[event.index].thinking = (String(content[event.index].thinking ?? "") + delta.thinking).slice(0, MAX_REASONING_CHARS);
           }
           if (typeof delta?.partial_json === "string") {
             args.set(event.index, (args.get(event.index) ?? "") + delta.partial_json);
@@ -274,12 +289,15 @@ function normalizeAnthropicResponse(
   }
 
   let content = "";
+  let reasoning = "";
   const toolCalls: ProviderToolCall[] = [];
   for (const block of data.content) {
     if (!block || typeof block !== "object" || Array.isArray(block)) continue;
     const b = block as Record<string, unknown>;
     if (b.type === "text" && typeof b.text === "string") {
       content += b.text;
+    } else if (b.type === "thinking" && typeof b.thinking === "string") {
+      reasoning = (reasoning + b.thinking).slice(0, MAX_REASONING_CHARS);
     } else if (b.type === "tool_use") {
       const name = typeof b.name === "string" ? b.name : "";
       if (!name) {
@@ -302,6 +320,7 @@ function normalizeAnthropicResponse(
 
   return {
     content,
+    ...(reasoning.trim() ? { reasoning } : {}),
     toolCalls,
     model: typeof data.model === "string" ? data.model.slice(0, 200) : undefined,
     contextWindow: numOrUndef(data.context_window) ?? numOrUndef(usage?.context_window),

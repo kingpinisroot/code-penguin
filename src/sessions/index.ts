@@ -24,7 +24,10 @@ export interface SessionEvent {
   type: SessionEventType;
   role?: "user" | "assistant" | "tool" | "system";
   content?: string;
+  reasoning?: string;
+  command?: { name: string; skillId?: string };
   tool_calls?: Array<{
+    id?: string;
     name: string;
     args: Record<string, unknown>;
   }>;
@@ -85,7 +88,7 @@ export interface Session {
 export interface SessionMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
-  tool_calls?: Array<{ name: string; args: Record<string, unknown> }>;
+  tool_calls?: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
   tool_call_id?: string;
 }
 
@@ -106,7 +109,7 @@ export interface CreateSessionBranchOptions {
   /** Number of source events to copy, excluding the selected event when branching there. */
   eventCount: number;
   branchType: "fork" | "edit" | "regenerate";
-  branchFromEventIndex: number;
+  branchFromEventIndex?: number;
   penguinHome?: string;
   title?: string;
 }
@@ -218,6 +221,7 @@ function redactEvent(event: SessionEvent): SessionEvent {
   }
   if (out.tool_calls) {
     out.tool_calls = out.tool_calls.map((tc) => ({
+      ...(tc.id ? { id: redactSecretsInString(tc.id) } : {}),
       name: tc.name,
       args: redactUnknown(tc.args) as Record<string, unknown>,
     }));
@@ -376,7 +380,9 @@ export async function createSessionBranch(options: CreateSessionBranchOptions): 
   const { source, eventCount, branchType, branchFromEventIndex, penguinHome, title } = options;
   const sourceEvents = source.events.filter((event) => !(event.type === "meta" && event.id === source.id));
   if (!Number.isInteger(eventCount) || eventCount < 0 || eventCount > sourceEvents.length ||
-      !Number.isInteger(branchFromEventIndex) || branchFromEventIndex < 0 || branchFromEventIndex >= sourceEvents.length) {
+      (branchFromEventIndex === undefined
+        ? branchType !== "fork" || eventCount !== 0
+        : !Number.isInteger(branchFromEventIndex) || branchFromEventIndex < 0 || branchFromEventIndex >= sourceEvents.length)) {
     throw new Error("Invalid session branch position.");
   }
   const branch = await createSession({
@@ -440,20 +446,18 @@ export async function renameSession(session: Session, title: string): Promise<vo
   await update;
 }
 
-async function appendToFile(session: Session, event: SessionEvent): Promise<void> {
+async function appendToFile(session: Session, event: SessionEvent): Promise<{ event: SessionEvent; eventIndex: number }> {
   const file = session.filePath;
-  let queue = queueFor(file);
-  await (queue = queue.then(async () => {
-    // Re-read current file to append durably (handles external writers).
-    let lines: string[] = [];
-    try {
-      const raw = await fsPromises.readFile(file, "utf8");
-      lines = raw.split("\n").filter((l) => l.length > 0);
-    } catch {
-      lines = [];
+  const creating = event.type === "meta" && event.id === session.id && session.events.length === 0;
+  const append = queueFor(file).catch(() => undefined).then(async () => {
+    const lines = creating ? [] : (await fsPromises.readFile(file, "utf8")).split("\n").filter(Boolean);
+    const saved = redactEvent(event);
+    let line = JSON.stringify(saved);
+    if (saved.reasoning && Buffer.byteLength(line, "utf8") > MAX_EVENT_BYTES) {
+      // Keep the response and tool calls when optional display text exceeds the event budget.
+      delete saved.reasoning;
+      line = JSON.stringify(saved);
     }
-
-    const line = eventToLine(event);
     if (Buffer.byteLength(line, "utf8") > MAX_EVENT_BYTES) {
       throw new Error(
         `Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`,
@@ -472,7 +476,8 @@ async function appendToFile(session: Session, event: SessionEvent): Promise<void
     const existingEvents = lines
       .slice(1, -1)
       .map((raw) => JSON.parse(raw) as SessionEvent);
-    const usage = buildUsage([...existingEvents, event]);
+    const events = creating ? [] : [...existingEvents, saved];
+    const usage = buildUsage(events);
     const metaRecord = JSON.parse(lines[0]) as Record<string, unknown>;
     metaRecord.updatedAt = event.timestamp;
     metaRecord.messageCount = usage.messageCount;
@@ -480,7 +485,12 @@ async function appendToFile(session: Session, event: SessionEvent): Promise<void
     metaRecord.totalChars = usage.totalChars;
     lines[0] = JSON.stringify(metaRecord);
 
-    const data = lines.join("\n") + "\n";
+    let data = lines.join("\n") + "\n";
+    if (saved.reasoning && Buffer.byteLength(data, "utf8") > MAX_SESSION_BYTES) {
+      delete saved.reasoning;
+      lines[lines.length - 1] = JSON.stringify(saved);
+      data = lines.join("\n") + "\n";
+    }
     if (Buffer.byteLength(data, "utf8") > MAX_SESSION_BYTES) {
       throw new Error(
         `Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`,
@@ -490,25 +500,28 @@ async function appendToFile(session: Session, event: SessionEvent): Promise<void
     await writeJsonlFile(file, lines);
 
     // Update in-memory state.
-    session.events.push(event);
-    session.messages = messagesFromEvents(session.events);
+    const initialMeta = creating ? saved : session.events.find((item) => item.type === "meta" && item.id === session.id);
+    session.events = initialMeta ? [initialMeta, ...events] : events;
+    session.messages = messagesFromEvents(events);
     session.updatedAt = event.timestamp ?? nowIso();
     session.usage = usage;
-  }));
-  writeQueues.set(file, queue);
+    return { event: saved, eventIndex: existingEvents.length };
+  });
+  writeQueues.set(file, append.then(() => undefined, () => undefined));
+  return append;
 }
 
 export async function appendSessionEvent(
   session: Session,
   event: Omit<SessionEvent, "timestamp">,
-): Promise<void> {
+): Promise<{ event: SessionEvent; eventIndex: number }> {
   const typedEvent = event as Omit<SessionEvent, "timestamp">;
   const ev: SessionEvent = {
     type: typedEvent.type as SessionEventType,
     ...typedEvent,
     timestamp: String((typedEvent as Record<string, unknown>).timestamp ?? nowIso()),
   };
-  await appendToFile(session, ev);
+  return appendToFile(session, ev);
 }
 
 export async function loadSession(options: LoadSessionOptions): Promise<Session> {

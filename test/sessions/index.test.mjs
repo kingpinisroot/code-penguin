@@ -262,3 +262,18 @@ test("loadSession rejects ids that could escape the sessions directory", async (
     /Invalid session id/,
   );
 });
+
+test("committed event positions match disk across handles and optional reasoning respects the event limit", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  const secondHandle = await loadSession({ id: session.id, penguinHome: home });
+  const first = await appendSessionEvent(session, { type: "user", role: "user", content: "Hello" });
+  const second = await appendSessionEvent(secondHandle, {
+    type: "assistant", role: "assistant", content: "x".repeat(60 * 1024), reasoning: "\n".repeat(8000),
+  });
+  const saved = await loadSession({ id: session.id, penguinHome: home });
+  assert.equal(first.eventIndex, 0);
+  assert.equal(second.eventIndex, 1);
+  assert.equal(second.event.reasoning, undefined);
+  assert.deepEqual(saved.events[second.eventIndex], second.event);
+});

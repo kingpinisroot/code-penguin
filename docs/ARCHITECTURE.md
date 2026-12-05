@@ -22,7 +22,7 @@ argv / REPL
           ├─ no tool calls → final answer
           └─ tool calls → pre_tool hook
                           → permission decision / approval callback
-                          → path + sandbox validation
+                          → built-in path validation
                           → executeTool or MCP call
                           → post_tool hook
                           → tool result message → next provider turn
@@ -45,10 +45,10 @@ from configuration.
 | `src/llm/localMock.ts` | Deterministic offline provider used by tests |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
-| `src/sandbox/` | Workspace path confinement, modes, environment scrubbing |
+| `src/sandbox/` | Built-in path checks, modes, and environment scrubbing |
 | `src/config/` | Schema, deep merge, layering, validation, durable settings |
 | `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
-| `src/checkpoints/` | Bounded workspace snapshots and exact-id rewind |
+| `src/checkpoints/` | Private bounded snapshots, completeness tracking, and exact-ID rewind |
 | `src/memory/` | Project/user `PENGUIN.md` and `AGENTS.md` loading |
 | `src/hooks/` | Lifecycle shell hooks with fail-closed timeout handling |
 | `src/mcp/` | JSON-RPC MCP clients (stdio and HTTP) and namespaced tools |
@@ -59,12 +59,11 @@ from configuration.
 ## Security invariants
 
 1. **One tool execution path.** Built-in and MCP tools pass hooks, permissions,
-   and sandbox validation before execution. Plan mode removes mutating tools from
-   the advertised set and rejects them again at execution time.
-2. **Path confinement.** File paths resolve against the workspace; `..`,
-   absolute paths outside it, and symlink components are rejected (tool paths
-   never follow symlinks, so aliases cannot bypass deny rules). Writes are
-   atomic and patches roll back on a mismatch.
+   and built-in path validation before execution. Plan mode removes mutating
+   tools from the advertised set and rejects them again at execution time.
+2. **Path confinement.** File tools resolve paths against the workspace and
+   reject paths that leave it or contain symlink components. Writes are atomic
+   and patches roll back on a mismatch.
 3. **Approval is not bypass.** `--yes` skips the ask prompt but not the
    best-effort dangerous-command denylist. The denylist is heuristic and is not
    an OS security boundary. Read-only mode rejects mutating tools and bash.
@@ -78,7 +77,11 @@ from configuration.
    invalid matchers, permission errors, and malformed tool arguments deny the
    action instead of silently allowing it.
 6. **Bounded resources.** Tool output, command runtime, memory files, session
-   records, checkpoints, and model turns have hard limits.
+   records, checkpoints, and model turns have hard limits. Checkpoint rewind
+   deletes uncaptured files only when the manifest records a complete,
+   nonempty capture. Checkpoints exclude default and configured denied paths.
+   Bash tool approval and its initial directory check provide no filesystem
+   confinement for the subprocess. That requires an external OS sandbox.
 7. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
 8. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,

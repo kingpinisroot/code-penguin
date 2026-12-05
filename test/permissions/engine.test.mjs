@@ -47,7 +47,7 @@ test("ordered rules allow specific tools and fall back to the configured default
 
 test("patterns match command/path context and invalid patterns fail closed", () => {
   const engine = new PermissionEngine([
-    { tool: "bash", decision: "allow", pattern: "^npm test" },
+    { tool: "bash", decision: "allow", pattern: "npm test(?: .*)?" },
     { tool: "readFile", decision: "deny", pattern: "secret" },
   ]);
   assert.equal(engine.checkTool("bash", { command: "npm test -- --watch=false" }), "allow");
@@ -205,4 +205,64 @@ test("dangerous variants cannot be allowed by a wildcard rule", () => {
   assert.equal(engine.checkTool("bash", { command: "echo $(rm -rf /)" }), "deny");
   assert.equal(engine.checkTool("bash", { command: "find / -delete" }), "deny");
   assert.equal(engine.checkTool("bash", { command: "echo hi" }), "allow");
+});
+
+test("first matching ask wins over a later allow, including when tools are allowed by default", () => {
+  const engine = new PermissionEngine([
+    { tool: "readFile", pattern: "private", decision: "ask" },
+    { tool: "bash", pattern: "git status", decision: "ask" },
+    { tool: "*", decision: "allow" },
+  ], "allow");
+  assert.equal(engine.checkTool("readFile", { path: "private.txt" }, true), "ask");
+  assert.equal(engine.checkTool("readFile", { path: "public.txt" }), "allow");
+  assert.equal(engine.checkTool("bash", "git status"), "ask");
+  assert.equal(engine.checkTool("bash", "git status && pwd"), "ask");
+  const invalid = new PermissionEngine([
+    { tool: "bash", pattern: "[", decision: "allow" },
+    { tool: "*", decision: "allow" },
+  ]);
+  assert.equal(invalid.checkTool("bash", "git status"), "ask");
+});
+
+test("shell rules match full commands and authorize every segment independently", () => {
+  const engine = new PermissionEngine([
+    { tool: "bash", pattern: "git status|pwd", decision: "allow" },
+    { tool: "bash", pattern: 'echo "a;b"', decision: "allow" },
+    { tool: "bash", pattern: "curl .*", decision: "deny" },
+  ]);
+  for (const operator of [";", "&&", "||", "|", "\n"]) {
+    assert.equal(engine.checkTool("bash", `git status ${operator} pwd`), "allow", operator);
+    assert.equal(engine.checkTool("bash", `git status ${operator} date`), "ask", operator);
+    assert.equal(engine.checkTool("bash", `git status ${operator} curl example.invalid`), "deny", operator);
+  }
+  for (const command of ["mygit status", "git status-more", "git status --short",
+    "echo git status", "git status > file", "git status & pwd", "(git status)",
+    "git status $OPTION", "git status $(date)", "git status `date`"]) {
+    assert.equal(engine.checkTool("bash", command), "ask", command);
+  }
+  assert.equal(engine.checkTool("bash", 'echo "a;b" && pwd'), "allow");
+  assert.equal(engine.classifyBashCommand("git status; date"), "safe");
+  assert.equal(engine.classifyBashCommand("git status; touch file"), "ask");
+  assert.equal(engine.classifyBashCommand("git status-more"), "ask");
+});
+
+test("shell denylist reasons about commands, not blocked words in data", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    'echo "sudo mkfs reboot rm -rf / > /dev/sda"',
+    "grep shutdown logs", "rg poweroff .", "echo $(echo hello) sudo",
+    "echo hi # ; sudo id", "command -v sudo", "xargs echo rm -rf",
+    "find / -name '-delete'", "echo 'bomb(){ bomb|bomb& };bomb'",
+  ]) {
+    assert.notEqual(engine.classifyBashCommand(command), "deny", command);
+  }
+  for (const command of [
+    "rm -rf /etc", "rm -rf /mnt/data", "rm -rf ..", "rm -rf dir/../../target",
+    'rm -rf "$TARGET"', "rm -rf /tmp/*", "rm --rec /etc", "rm -f /etc/passwd",
+    "find ../ -delete", 'find "$TARGET" -delete', "echo hello >| /dev/sda",
+    "echo hello &> /dev/sda", "> /dev/null sudo id", "xargs -n 1 sudo id",
+    "find ./src -exec sudo id +", "echo ok; sudo id",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
 });

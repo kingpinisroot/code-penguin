@@ -260,6 +260,27 @@ test("checkpoint create and rewind restore a workspace file", async (t) => {
   assert.equal(await readFile(join(root, "data.txt"), "utf8"), "version-one\n");
 });
 
+test("manual and run checkpoints both apply configured deny paths", async (t) => {
+  const root = await workspace(t);
+  await mkdir(process.env.PENGUIN_HOME);
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1, sandbox: { denyPaths: ["secret.txt"] },
+  }));
+  await writeFile(join(root, "safe.txt"), "capture");
+  await writeFile(join(root, "secret.txt"), "exclude");
+  const manual = await invoke(["checkpoint", "create", "--cwd", root, "--json"]);
+  assert.equal(manual.code, 0, manual.stderr);
+  const run = await invoke(["run", "--cwd", root, "--provider", "mock", "--checkpoint", "--json", "say hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  const listed = await invoke(["checkpoint", "list", "--cwd", root, "--json"]);
+  const checkpoints = JSON.parse(listed.stdout);
+  assert.equal(checkpoints.length, 2);
+  for (const checkpoint of checkpoints) {
+    assert.ok(checkpoint.files.some((file) => file.rel === "safe.txt"));
+    assert.ok(checkpoint.files.every((file) => file.rel !== "secret.txt"));
+  }
+});
+
 test("mcp list is readable with no configured servers", async (t) => {
   const root = await workspace(t);
   const listed = await invoke(["mcp", "list", "--cwd", root, "--json"]);

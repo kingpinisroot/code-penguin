@@ -1,16 +1,17 @@
 // PENGUIN: file-snapshot checkpoints independent of git.
 // Captures a small-workspace snapshot (excluding .git, node_modules, dist,
 // Penguin settings and symlinks) to <penguinHome>/checkpoints/<id>/.
-// - manifest.json: captured file -> { size, mtimeMs, mode } plus config caps
+// - manifest.json: captured paths, file metadata, limits, and completeness
 // - files/: byte-for-byte copies of captured files, directory structure preserved
-// rewind(id) restores captured files and removes files created after the
-// checkpoint, never follows symlinks, never deletes outside the workspace.
+// A complete nonempty snapshot can also remove files created after capture.
 
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
+import { DEFAULT_DENY_PATHS, SandboxManager } from "../sandbox/manager.js";
+import { resolveToolPath } from "../tools/fsutil.js";
 
 export const CHECKPOINTS_DIR_NAME = "checkpoints";
 export const DEFAULT_MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -31,6 +32,7 @@ export interface CheckpointOptions {
   maxTotalBytes?: number;
   maxFileCount?: number;
   keepLast?: number;
+  denyPaths?: string[];
 }
 
 export interface CheckpointMeta {
@@ -42,6 +44,20 @@ export interface CheckpointMeta {
   totalBytes: number;
   maxTotalBytes: number;
   maxFileCount: number;
+  truncated: boolean;
+}
+
+interface CapturedFile {
+  rel: string;
+  size: number;
+  mtimeMs: number;
+  mode: number;
+}
+
+interface CheckpointManifest extends CheckpointMeta {
+  files: CapturedFile[];
+  denyPaths?: string[];
+  skippedPaths?: string[];
 }
 
 interface CheckpointDirs {
@@ -60,7 +76,7 @@ function safeId(): string {
 
 function isSubpath(child: string, parent: string): boolean {
   const rel = path.relative(parent, child);
-  return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return !!rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function isExcluded(rel: string): boolean {
@@ -85,95 +101,81 @@ function dirsFor(options: CheckpointOptions, id: string): CheckpointDirs {
   return { root, dir, filesDir: path.join(dir, "files") };
 }
 
-async function readDirRecursive(
+async function* walkWorkspace(
   dir: string,
   base: string,
-  out: Array<{ abs: string; rel: string }>,
-): Promise<void> {
-  let entries: fs.Dirent[];
-  try {
-    entries = await fsPromises.readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
+  isDenied: (abs: string) => boolean,
+): AsyncGenerator<{ rel: string; entry: fs.Dirent }> {
+  const entries = await fsPromises.readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     const abs = path.join(dir, entry.name);
     const rel = path.join(base, entry.name);
-    if (entry.isSymbolicLink()) {
-      // Never follow symlinks; exclude them entirely from snapshots.
-      continue;
-    }
-    if (entry.isDirectory()) {
-      if (rel !== ".penguin" && isExcluded(rel)) continue;
-      await readDirRecursive(abs, rel, out);
-    } else if (entry.isFile()) {
-      if (!isExcluded(rel)) out.push({ abs, rel });
-    }
+    const isMemoryParent = rel === ".penguin" && entry.isDirectory();
+    if (isDenied(abs) || (!isMemoryParent && isExcluded(rel))) continue;
+    if (entry.isDirectory()) yield* walkWorkspace(abs, rel, isDenied);
+    else yield { rel, entry };
   }
 }
 
 async function captureFiles(
   workspace: string,
+  filesDir: string,
   maxTotalBytes: number,
   maxFileCount: number,
-): Promise<{
-  files: Array<{
-    abs: string;
-    rel: string;
-    size: number;
-    mtimeMs: number;
-    mode: number;
-  }>;
-  totalBytes: number;
-  truncated: boolean;
-}> {
-  const entries: Array<{ abs: string; rel: string }> = [];
-  await readDirRecursive(workspace, "", entries);
-
-  const files: Array<{
-    abs: string;
-    rel: string;
-    size: number;
-    mtimeMs: number;
-    mode: number;
-  }> = [];
+  isDenied: (abs: string) => boolean,
+): Promise<{ files: CapturedFile[]; totalBytes: number; truncated: boolean; skippedPaths: string[] }> {
+  const files: CapturedFile[] = [];
+  const skippedPaths: string[] = [];
   let totalBytes = 0;
   let truncated = false;
-
-  for (const { abs, rel } of entries) {
-    if (files.length >= maxFileCount) {
-      truncated = true;
-      break;
+  try {
+    for await (const { rel, entry } of walkWorkspace(workspace, "", isDenied)) {
+      if (!entry.isFile()) {
+        skippedPaths.push(rel);
+        continue;
+      }
+      if (files.length >= maxFileCount) {
+        truncated = true;
+        break;
+      }
+      const source = await fsPromises.open(
+        await resolveToolPath(workspace, path.join(workspace, rel)),
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+      );
+      try {
+        const stat = await source.stat();
+        if (!stat.isFile() || totalBytes + stat.size > maxTotalBytes) {
+          truncated = true;
+          continue;
+        }
+        const data = Buffer.alloc(stat.size + 1);
+        let size = 0;
+        while (size < data.length) {
+          const { bytesRead } = await source.read(data, size, data.length - size, size);
+          if (bytesRead === 0) break;
+          size += bytesRead;
+        }
+        const after = await source.stat();
+        if (size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) {
+          truncated = true;
+          continue;
+        }
+        const dest = path.join(filesDir, rel);
+        await fsPromises.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+        await fsPromises.writeFile(dest, data.subarray(0, size), { flag: "wx", mode: 0o600 });
+        files.push({ rel, size, mtimeMs: stat.mtimeMs, mode: stat.mode & 0o777 });
+        totalBytes += size;
+      } finally {
+        await source.close();
+      }
     }
-    let stat: fs.Stats;
-    try {
-      stat = await fsPromises.lstat(abs);
-    } catch {
-      continue;
-    }
-    if (!stat.isFile()) continue;
-    if (totalBytes + stat.size > maxTotalBytes) {
-      truncated = true;
-      break;
-    }
-    files.push({
-      abs,
-      rel,
-      size: stat.size,
-      mtimeMs: stat.mtimeMs,
-      mode: stat.mode & 0o7777,
-    });
-    totalBytes += stat.size;
+  } catch (error) {
+    // An unreadable or disappearing entry makes absence impossible to prove.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EACCES" && code !== "EPERM" && code !== "ENOENT" && code !== "ELOOP") throw error;
+    truncated = true;
   }
-
-  return { files, totalBytes, truncated };
-}
-
-async function writeManifest(dirs: CheckpointDirs, meta: CheckpointMeta): Promise<void> {
-  await fsPromises.mkdir(dirs.filesDir, { recursive: true });
-  const tmp = path.join(dirs.dir, "manifest.json.tmp");
-  await fsPromises.writeFile(tmp, JSON.stringify(meta, null, 2) + "\n", "utf8");
-  await fsPromises.rename(tmp, path.join(dirs.dir, "manifest.json"));
+  return { files, totalBytes, truncated, skippedPaths };
 }
 
 export class CheckpointStore {
@@ -188,6 +190,7 @@ export class CheckpointStore {
       maxTotalBytes: options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES,
       maxFileCount: options.maxFileCount ?? DEFAULT_MAX_FILE_COUNT,
       keepLast: options.keepLast ?? DEFAULT_KEEP_LAST,
+      denyPaths: [...new Set([...DEFAULT_DENY_PATHS, ...(options.denyPaths ?? [])])],
     };
   }
 
@@ -199,6 +202,7 @@ export class CheckpointStore {
     const root = checkpointRoot(this.options);
     let ids: string[];
     try {
+      await this.protectRoot(root);
       ids = await fsPromises.readdir(root);
     } catch (err) {
       const e = err as NodeJS.ErrnoException & { code?: string };
@@ -209,11 +213,11 @@ export class CheckpointStore {
     const metas: CheckpointMeta[] = [];
     for (const id of ids) {
       if (!CHECKPOINT_ID_RE.test(id)) continue;
-      const manifestPath = path.join(root, id, "manifest.json");
       try {
+        const manifestPath = await resolveToolPath(root, path.join(id, "manifest.json"));
         const raw = await fsPromises.readFile(manifestPath, "utf8");
         const meta = JSON.parse(raw) as CheckpointMeta;
-        if (meta && typeof meta.id === "string") metas.push({ ...meta, id });
+        if (meta && typeof meta.id === "string") metas.push({ ...meta, id, truncated: meta.truncated !== false });
       } catch {
         continue;
       }
@@ -235,50 +239,55 @@ export class CheckpointStore {
   }
 
   async capture(label: string): Promise<CheckpointMeta> {
-    const { workspace, maxTotalBytes, maxFileCount } = this.options;
+    const { maxTotalBytes, maxFileCount, denyPaths } = this.options;
+    const workspace = await fsPromises.realpath(this.options.workspace);
     const id = safeId();
-    const createdAt = nowIso();
-
-    const { files, totalBytes, truncated } = await captureFiles(
-      workspace,
-      maxTotalBytes,
-      maxFileCount,
-    );
-
     const dirs = this.dirsForId(id);
-    await fsPromises.mkdir(dirs.filesDir, { recursive: true });
-
-    // Stage copies into files/ preserving relative paths.
-    for (const f of files) {
-      const dest = path.join(dirs.filesDir, f.rel);
-      await fsPromises.mkdir(path.dirname(dest), { recursive: true });
-      await fsPromises.copyFile(f.abs, dest);
-      try {
-        await fsPromises.chmod(dest, f.mode);
-      } catch {
-        // Best effort.
-      }
+    await fsPromises.mkdir(dirs.root, { recursive: true, mode: 0o700 });
+    await this.protectRoot(dirs.root);
+    await fsPromises.mkdir(dirs.dir, { mode: 0o700 });
+    let meta: CheckpointMeta;
+    try {
+      await fsPromises.mkdir(dirs.filesDir, { mode: 0o700 });
+      const { files, totalBytes, truncated, skippedPaths } = await captureFiles(
+        workspace, dirs.filesDir, maxTotalBytes, maxFileCount, await this.denyPredicate(workspace, denyPaths),
+      );
+      meta = {
+        id,
+        label,
+        createdAt: nowIso(),
+        workspace,
+        fileCount: files.length,
+        totalBytes,
+        maxTotalBytes,
+        maxFileCount,
+        truncated,
+      };
+      const manifest: CheckpointManifest = { ...meta, files, denyPaths, skippedPaths };
+      const tmp = path.join(dirs.dir, "manifest.json.tmp");
+      await fsPromises.writeFile(tmp, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      await fsPromises.rename(tmp, path.join(dirs.dir, "manifest.json"));
+    } catch (error) {
+      await fsPromises.rm(dirs.dir, { recursive: true, force: true });
+      throw error;
     }
-
-    const meta: CheckpointMeta = {
-      id,
-      label,
-      createdAt,
-      workspace,
-      fileCount: files.length,
-      totalBytes,
-      maxTotalBytes,
-      maxFileCount: maxFileCount,
-    };
-
-    const manifestWithFiles = {
-      ...meta,
-      files: files.map((f) => ({ rel: f.rel, size: f.size, mtimeMs: f.mtimeMs, mode: f.mode })),
-    };
-
-    await writeManifest(dirs, manifestWithFiles as CheckpointMeta);
     await this.prune();
     return meta;
+  }
+
+  private async protectRoot(root: string): Promise<void> {
+    const directory = await fsPromises.open(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      if (((await directory.stat()).mode & 0o777) !== 0o700) await directory.chmod(0o700);
+    } finally {
+      await directory.close();
+    }
+  }
+
+  private async denyPredicate(workspace: string, denyPaths: string[]): Promise<(abs: string) => boolean> {
+    const sandbox = new SandboxManager("workspace-write", denyPaths, workspace);
+    const root = await fsPromises.realpath(checkpointRoot(this.options));
+    return (abs) => abs === root || isSubpath(abs, root) || sandbox.isPathDenied(abs);
   }
 
   async rewind(id: string, confirm: string): Promise<void> {
@@ -289,12 +298,11 @@ export class CheckpointStore {
       throw new Error(`Checkpoint rewind requires confirm === checkpoint id (got "${confirm}" for "${id}")`);
     }
 
-    const root = checkpointRoot(this.options);
     const dirs = this.dirsForId(id);
-    const manifestPath = path.join(dirs.dir, "manifest.json");
-
     let raw: string;
     try {
+      await this.protectRoot(dirs.root);
+      const manifestPath = await resolveToolPath(dirs.root, path.join(id, "manifest.json"));
       raw = await fsPromises.readFile(manifestPath, "utf8");
     } catch (err) {
       const e = err as NodeJS.ErrnoException & { code?: string };
@@ -303,103 +311,78 @@ export class CheckpointStore {
       }
       throw err;
     }
-    let meta: CheckpointMeta;
+    let meta: CheckpointManifest;
     try {
-      meta = JSON.parse(raw) as CheckpointMeta;
+      meta = JSON.parse(raw) as CheckpointManifest;
     } catch {
       throw new Error(`Corrupt manifest for checkpoint ${id}`);
     }
-    if (!meta || typeof meta.workspace !== "string") {
+    if (!meta || typeof meta.workspace !== "string" || !Array.isArray(meta.files)) {
       throw new Error(`Invalid manifest for checkpoint ${id}`);
     }
 
-    const workspace = path.resolve(this.options.workspace);
-    if (path.resolve(meta.workspace) !== workspace) {
+    const workspace = await fsPromises.realpath(this.options.workspace);
+    if (path.resolve(meta.workspace) !== workspace &&
+        !(meta.truncated === undefined && path.resolve(meta.workspace) === path.resolve(this.options.workspace))) {
       throw new Error(
         `Checkpoint ${id} belongs to ${path.resolve(meta.workspace)}, not the current workspace ${workspace}`,
       );
     }
+    const isDenied = await this.denyPredicate(workspace, [...this.options.denyPaths, ...(meta.denyPaths ?? [])]);
     const capturedRelPaths = new Set<string>();
-    let capturedFiles: Array<{ rel: string }> = [];
-    try {
-      const manifestMeta = JSON.parse(raw) as {
-        files?: Array<{ rel: string; size: number; mtimeMs: number; mode: number }>;
-      };
-      capturedFiles = (manifestMeta.files ?? []).map((f) => ({ rel: f.rel }));
-      for (const f of capturedFiles) capturedRelPaths.add(f.rel);
-    } catch {
-      // Fall back to scanning files/ if manifest lacks a file list.
+    const restore: Array<{ src: string; dest: string; mode: number }> = [];
+    for (const file of meta.files) {
+      const rel = file?.rel;
+      if (typeof rel !== "string" || path.isAbsolute(rel) || path.normalize(rel) !== rel ||
+          !isSubpath(path.resolve(workspace, rel), workspace) || capturedRelPaths.has(rel)) {
+        throw new Error(`Checkpoint ${id}: invalid or duplicate manifest path`);
+      }
+      capturedRelPaths.add(rel);
+      if (isExcluded(rel) || isDenied(path.resolve(workspace, rel))) continue;
+      const src = await resolveToolPath(dirs.root, path.join(id, "files", rel));
+      const stat = await fsPromises.lstat(src);
+      if (!stat.isFile() || stat.size !== file.size || !Number.isInteger(file.mode)) {
+        throw new Error(`Checkpoint ${id}: invalid snapshot file ${rel}`);
+      }
+      const dest = await resolveToolPath(workspace, path.join(workspace, rel));
+      restore.push({ src, dest, mode: file.mode & 0o777 });
     }
 
-    if (capturedFiles.length === 0) {
-      // Reconstruct file list from the files/ staging directory.
+    for (const { src, dest, mode } of restore) {
+      const parent = path.dirname(dest);
+      await fsPromises.mkdir(parent, { recursive: true });
+      const staging = await fsPromises.mkdtemp(path.join(parent, ".penguin-rewind-"));
       try {
-        const entries = await fsPromises.readdir(dirs.filesDir, {
-          recursive: true,
-          withFileTypes: true,
-        });
-        for (const entry of entries) {
-          if (entry.isFile()) {
-            const abs = path.join(entry.parentPath ?? dirs.filesDir, entry.name);
-            const rel = path.relative(dirs.filesDir, abs);
-            capturedRelPaths.add(rel);
-            capturedFiles.push({ rel });
-          }
-        }
-      } catch {
-        /* ignore */
+        const tmp = path.join(staging, "file");
+        await fsPromises.copyFile(src, tmp);
+        await fsPromises.chmod(tmp, mode);
+        await fsPromises.rename(tmp, dest);
+      } finally {
+        await fsPromises.rm(staging, { recursive: true, force: true });
       }
     }
 
-    // 1. Restore captured files into the workspace (atomic per file via tmp+rename).
-    for (const f of capturedFiles) {
-      const src = path.join(dirs.filesDir, f.rel);
-      const dest = path.join(workspace, f.rel);
+    // Legacy manifests have no completeness marker. Empty captures never authorize deletion.
+    if (meta.truncated !== false || restore.length === 0 ||
+        meta.fileCount !== capturedRelPaths.size || !Array.isArray(meta.skippedPaths)) return;
 
-      // Path traversal guard.
-      if (!isSubpath(dest, workspace)) {
-        throw new Error(`Checkpoint ${id}: path traversal in manifest entry ${f.rel}`);
+    const skipped = new Set(meta.skippedPaths);
+    const isDeletionExcluded = (abs: string) => {
+      if (isDenied(abs)) return true;
+      for (let rel = path.relative(workspace, abs); rel !== "."; rel = path.dirname(rel)) {
+        if (skipped.has(rel)) return true;
       }
-
-      // Never follow symlinks at the destination: remove any existing symlink.
-      try {
-        const lstat = await fsPromises.lstat(dest);
-        if (lstat.isSymbolicLink()) {
-          await fsPromises.unlink(dest);
-        }
-      } catch (err) {
-        if ((err as any)?.code !== "ENOENT") throw err;
-      }
-
-      await fsPromises.mkdir(path.dirname(dest), { recursive: true });
-      const tmp = dest + `.ckpt-tmp-${process.pid}`;
-      await fsPromises.copyFile(src, tmp);
-      await fsPromises.rename(tmp, dest);
-    }
-
-    // 2. Remove files present in the workspace now that were not captured.
-    // Walk workspace without following symlinks.
-    const current: Array<{ abs: string; rel: string }> = [];
-    await readDirRecursive(workspace, "", current);
-
+      return false;
+    };
     const toRemove: string[] = [];
-    for (const { abs, rel } of current) {
-      if (capturedRelPaths.has(rel)) continue;
-      toRemove.push(abs);
+    for await (const { rel, entry } of walkWorkspace(workspace, "", isDeletionExcluded)) {
+      if (entry.isFile() && !capturedRelPaths.has(rel)) toRemove.push(await resolveToolPath(workspace, path.join(workspace, rel)));
     }
-
     for (const abs of toRemove) {
-      if (!isSubpath(abs, workspace)) continue;
-      try {
-        await fsPromises.unlink(abs);
-      } catch {
-        // If it's a directory that became empty, leave directories alone;
-        // only remove captured-or-new files per spec.
-      }
+      await fsPromises.unlink(abs).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") throw err;
+      });
     }
-
-    // Also clean up empty directories created after checkpoint? Spec: remove
-    // files created after checkpoint. Leave dirs intact to avoid surprises.
   }
 }
 

@@ -330,7 +330,14 @@ else {
 
     const open = async (workspace, register = false) => {
       const previous = desktop;
-      desktop = await startDesktop({ cwd: workspace, preferences });
+      desktop = await startDesktop({
+        cwd: workspace,
+        preferences,
+        async openWorkspaceFolder(directory) {
+          const error = await shell.openPath(directory);
+          if (error) throw new Error(error);
+        },
+      });
       const projects = [...(prefs.projects ?? [])];
       let project = projects.find((item) => item.workspace === workspace);
       if (!project && (!projectsConfigured || register)) {

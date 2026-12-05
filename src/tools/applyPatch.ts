@@ -14,8 +14,8 @@ import {
   isReadOnly,
 } from "./fsutil.js";
 
-async function readForPatch(target: string, label: string): Promise<string> {
-  const { content, truncated } = await readCapped(
+async function readForPatch(target: string, label: string): Promise<PatchSnapshot> {
+  const { content, truncated, mode } = await readCapped(
     target,
     MAX_WRITE_BYTES,
     MAX_WRITE_BYTES,
@@ -25,7 +25,7 @@ async function readForPatch(target: string, label: string): Promise<string> {
       `applyPatch: ${label} exceeds the ${MAX_WRITE_BYTES}-byte edit limit`,
     );
   }
-  return content;
+  return { content, mode };
 }
 
 export interface ApplyPatchArgs {
@@ -79,9 +79,14 @@ interface ParsedPatch {
   ops: PatchOp[];
 }
 
+interface PatchSnapshot {
+  content: string;
+  mode: number;
+}
+
 interface RawChange {
   op: PatchOp;
-  before: string | null; // null => file did not exist
+  before: PatchSnapshot | null; // null => file did not exist
   after: string | null; // null => file should not exist after
   finalPath: string; // resolved path after move (or original)
 }
@@ -304,7 +309,7 @@ export async function applyPatch(
       });
     } else if (op.kind === "delete") {
       const target = await resolve(op.path);
-      let before: string;
+      let before: PatchSnapshot;
       try {
         before = await readForPatch(target, op.path);
       } catch {
@@ -314,13 +319,13 @@ export async function applyPatch(
       rawChanges.push({ op, before, after: null, finalPath: target });
     } else {
       const source = await resolve(op.path);
-      let before: string;
+      let before: PatchSnapshot;
       try {
         before = await readForPatch(source, op.path);
       } catch {
         throw new Error(`applyPatch: Update File failed for ${op.path}: file not found`);
       }
-      const after = applyHunks(before, op.hunks, op.path);
+      const after = applyHunks(before.content, op.hunks, op.path);
       const finalPath = op.moveTo ? await resolve(op.moveTo) : source;
       rawChanges.push({ op, before, after, finalPath });
     }
@@ -336,7 +341,7 @@ export async function applyPatch(
   }
 
   // Apply changes, recording what we touched so we can restore on failure.
-  const touched = new Map<string, { before: string | null }>();
+  const touched = new Map<string, PatchSnapshot | null>();
   const added: string[] = [];
   const updated: string[] = [];
   const deleted: string[] = [];
@@ -345,13 +350,13 @@ export async function applyPatch(
     const failures: Error[] = [];
     for (const [absPath, snap] of touched.entries()) {
       try {
-        if (snap.before === null) {
+        if (snap === null) {
           await fsp.unlink(absPath).catch((err) => {
             if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
           });
         } else {
           await ensureParentDir(absPath);
-          await writeAtomic(absPath, snap.before);
+          await writeAtomic(absPath, snap.content, snap.mode);
         }
       } catch (rollbackError) {
         failures.push(
@@ -371,16 +376,16 @@ export async function applyPatch(
       const source = await resolve(c.op.path);
 
       if (!touched.has(source)) {
-        touched.set(source, { before: c.before });
+        touched.set(source, c.before);
       }
       if (c.finalPath !== source && !touched.has(c.finalPath)) {
-        let existed: string | null = null;
+        let existed: PatchSnapshot | null = null;
         try {
           existed = await readForPatch(c.finalPath, c.op.path);
         } catch {
           existed = null;
         }
-        touched.set(c.finalPath, { before: existed });
+        touched.set(c.finalPath, existed);
       }
 
       if (c.after === null) {
@@ -388,7 +393,7 @@ export async function applyPatch(
         deleted.push(c.op.path);
       } else {
         await ensureParentDir(c.finalPath);
-        await writeAtomic(c.finalPath, c.after);
+        await writeAtomic(c.finalPath, c.after, c.before?.mode);
         if (c.finalPath !== source) {
           await fsp.unlink(source);
         }

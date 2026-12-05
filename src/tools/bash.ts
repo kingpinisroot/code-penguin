@@ -1,7 +1,7 @@
 // PENGUIN: bash tool - executes shell commands with explicit argv (no shell interpolation of the executable).
 import { spawn } from "node:child_process";
 import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
-import { resolveSafePath } from "./path.js";
+import { resolveToolPath } from "./fsutil.js";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_OUTPUT_BYTES = 200 * 1024; // 200 KiB per stream
@@ -41,7 +41,7 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   }
   let resolvedCwd: string | undefined;
   if (cwd !== undefined) {
-    resolvedCwd = await resolveSafePath(workspace, cwd, { allowAbsoluteWithinWorkspace: true });
+    resolvedCwd = await resolveToolPath(workspace, cwd || ".");
   }
   const timeout = Math.min(Math.max(timeoutMs, 100), MAX_TIMEOUT_MS);
 
@@ -136,7 +136,7 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
 
 TOOL_REGISTRY.set("bash", {
   name: "bash",
-  description: "Execute a bash command via `spawn('/bin/bash', ['-lc', command])` with explicit argv — the executable is never shell-interpolated. cwd is validated within the workspace. Returns actual stdout, stderr and exitCode (including nonzero output). Timeout kills the process group. Output capped at 200 KiB per stream. readOnly does not block bash; command confinement is handled by core policy, not here.",
+  description: "Execute a bash command via `spawn('/bin/bash', ['-lc', command])` with explicit argv — the executable is never shell-interpolated. cwd is validated within the workspace. Returns actual stdout, stderr and exitCode (including nonzero output). Timeout kills the process group. Output capped at 200 KiB per stream. readOnly does not block bash; the core applies an approval policy. Bash is not filesystem-sandboxed.",
   inputSchema: {
     type: "object",
     properties: {
