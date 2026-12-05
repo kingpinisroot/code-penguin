@@ -3,6 +3,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
+import { VERSION } from "../version.js";
 
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
@@ -72,13 +73,17 @@ abstract class BaseMcpClient implements McpClient {
   protected initialized = false;
   protected readonly timeoutMs: number;
   protected readonly clientVersion: string;
+  private readonly secrets: string[];
 
   constructor(
     readonly serverName: string,
     protected readonly options: McpClientOptions = {},
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.clientVersion = options.clientVersion ?? "0.1.0";
+    this.clientVersion = options.clientVersion ?? VERSION;
+    this.secrets = Object.entries(options.env ?? process.env)
+      .filter(([name, value]) => value && /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i.test(name))
+      .map(([, value]) => value!);
   }
 
   protected abstract sendRequest(method: string, params: unknown): Promise<unknown>;
@@ -87,19 +92,34 @@ abstract class BaseMcpClient implements McpClient {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    const result = await this.sendRequest("initialize", {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: "code-penguin", version: this.clientVersion },
-    });
-    const info = asRecord(result);
-    if (!info || typeof info.protocolVersion !== "string") {
-      throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid initialize result`);
+    try {
+      const result = await this.sendRequest("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "code-penguin", version: this.clientVersion },
+      });
+      const info = asRecord(result);
+      if (!info || typeof info.protocolVersion !== "string") {
+        throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid initialize result`);
+      }
+      await this.sendNotification("notifications/initialized");
+      this.connected = true;
+      this.initialized = true;
+      this.tools = await this.fetchTools();
+    } catch (error) {
+      if (error instanceof McpProtocolError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("ECONNREFUSED") || message.includes("connect")) {
+        throw new McpProtocolError(`MCP server "${this.serverName}" connection refused — is the server running?`);
+      }
+      if (message.includes("ENOENT") || message.includes("not found")) {
+        throw new McpProtocolError(`MCP server "${this.serverName}" executable not found — check the command path`);
+      }
+      if (message.includes("EACCES") || message.includes("permission")) {
+        throw new McpProtocolError(`MCP server "${this.serverName}" permission denied — check executable permissions`);
+      }
+      throw new McpProtocolError(`MCP server "${this.serverName}" initialization failed: ${message}`);
     }
-    await this.sendNotification("notifications/initialized");
-    this.connected = true;
-    this.initialized = true;
-    this.tools = await this.fetchTools();
   }
 
   async listTools(): Promise<ToolSpec[]> {
@@ -113,7 +133,7 @@ abstract class BaseMcpClient implements McpClient {
       throw new McpProtocolError(`Unknown MCP tool "${name}" on server "${this.serverName}"`);
     }
     const raw = await this.sendRequest("tools/call", { name, arguments: args });
-    return normalizeToolResult(raw, this.serverName);
+    return this.redactValue(normalizeToolResult(raw, this.serverName));
   }
 
   async disconnect(): Promise<void> {
@@ -134,14 +154,14 @@ abstract class BaseMcpClient implements McpClient {
     if (envelope.error) {
       pending.reject(
         new McpProtocolError(
-          `MCP error from "${this.serverName}": ${envelope.error.message ?? "unknown error"}`,
+          `MCP error from "${this.serverName}": ${this.redactText(envelope.error.message ?? "unknown error")}`,
           envelope.error.code,
-          envelope.error.data,
+          this.redactValue(envelope.error.data),
         ),
       );
       return;
     }
-    pending.resolve(envelope.result);
+    pending.resolve(this.redactValue(envelope.result));
   }
 
   protected trackRequest(id: RpcId): Promise<unknown> {
@@ -160,6 +180,23 @@ abstract class BaseMcpClient implements McpClient {
       pending.reject(error);
     }
     this.pending.clear();
+  }
+
+  protected addSecrets(values: Array<string | undefined>): void {
+    for (const value of values) if (value) this.secrets.push(value);
+  }
+
+  protected redactText(text: string): string {
+    return this.secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
+  }
+
+  protected redactValue<T>(value: T): T {
+    if (typeof value === "string") return this.redactText(value) as T;
+    if (Array.isArray(value)) return value.map((item) => this.redactValue(item)) as T;
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, this.redactValue(item)])) as T;
+    }
+    return value;
   }
 
   private async fetchTools(): Promise<ToolSpec[]> {
@@ -193,17 +230,28 @@ export class StdioMcpClient extends BaseMcpClient {
 
   constructor(server: McpServerDef, options: McpClientOptions = {}) {
     super(server.name, options);
+    const inheritedEnv = options.env ?? process.env;
+    const authCredential = server.authEnv
+      ? server.env?.[server.authEnv] ?? inheritedEnv[server.authEnv] ?? process.env[server.authEnv]
+      : undefined;
+    if (server.authEnv && !authCredential) {
+      throw new McpProtocolError(`MCP stdio server "${server.name}" credential environment variable is unavailable`);
+    }
+    const envSecrets = Object.entries(server.env ?? {})
+      .filter(([name]) => /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i.test(name))
+      .map(([, value]) => value);
+    this.addSecrets([...envSecrets, authCredential]);
     if (!server.command) throw new McpProtocolError(`MCP stdio server "${server.name}" requires a command`);
     const child = spawn(server.command, server.args ?? [], {
       cwd: server.cwd,
-      env: { ...(options.env ?? process.env), ...(server.env ?? {}) },
+      env: { ...inheritedEnv, ...(server.env ?? {}), ...(server.authEnv ? { [server.authEnv]: authCredential! } : {}) },
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
     this.child = child;
     child.stdout.on("data", (chunk: Buffer) => this.consumeStdout(chunk));
     child.stderr.on("data", (chunk: Buffer) => {
-      this.stderrBuffer = (this.stderrBuffer + chunk.toString("utf8")).slice(-8_000);
+      this.stderrBuffer = this.redactText((this.stderrBuffer + chunk.toString("utf8")).slice(-8_000));
     });
     child.on("error", (error) => {
       this.connected = false;
@@ -288,7 +336,7 @@ export class StdioMcpClient extends BaseMcpClient {
         this.handleMessage(JSON.parse(line));
       } catch {
         // Servers may print logs to stdout. Non-JSON lines are diagnostics, not protocol.
-        this.stderrBuffer = (this.stderrBuffer + `[stdout] ${line}\n`).slice(-8_000);
+        this.stderrBuffer = this.redactText((this.stderrBuffer + `[stdout] ${line}\n`).slice(-8_000));
       }
     }
   }
@@ -303,6 +351,22 @@ export class HttpMcpClient extends BaseMcpClient {
   ) {
     super(server.name, options);
     if (!server.url) throw new McpProtocolError(`MCP HTTP server "${server.name}" requires a url`);
+    let url: URL;
+    try { url = new URL(server.url); }
+    catch { throw new McpProtocolError(`MCP HTTP server "${server.name}" has an invalid url`); }
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw new McpProtocolError(`MCP HTTP server "${server.name}" requires an HTTP or HTTPS url without embedded credentials`);
+    }
+    if (server.authType === "header" && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(server.authHeaderName ?? "")) {
+      throw new McpProtocolError(`MCP HTTP server "${server.name}" requires a valid auth header name`);
+    }
+    this.addSecrets([
+      server.authToken,
+      server.authTokenEnv ? options.env?.[server.authTokenEnv] ?? process.env[server.authTokenEnv] : undefined,
+      ...Object.entries(server.headers ?? {})
+        .filter(([name]) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)/i.test(name))
+        .map(([, value]) => value),
+    ]);
   }
 
   protected async sendRequest(method: string, params: unknown): Promise<unknown> {
@@ -311,12 +375,12 @@ export class HttpMcpClient extends BaseMcpClient {
     const envelope = response as RpcEnvelope;
     if (envelope.error) {
       throw new McpProtocolError(
-        `MCP error from "${this.serverName}": ${envelope.error.message ?? "unknown error"}`,
+        `MCP error from "${this.serverName}": ${this.redactText(envelope.error.message ?? "unknown error")}`,
         envelope.error.code,
-        envelope.error.data,
+        this.redactValue(envelope.error.data),
       );
     }
-    return envelope.result;
+    return this.redactValue(envelope.result);
   }
 
   protected async sendNotification(method: string, params?: unknown): Promise<void> {
@@ -333,17 +397,43 @@ export class HttpMcpClient extends BaseMcpClient {
       Accept: "application/json, text/event-stream",
       ...(this.server.headers ?? {}),
     };
+    const token = this.server.authToken ?? (this.server.authTokenEnv
+      ? this.options.env?.[this.server.authTokenEnv] ?? process.env[this.server.authTokenEnv]
+      : undefined);
+    if (this.server.authType) {
+      if (!token) throw new McpProtocolError(`MCP HTTP server "${this.serverName}" credential is unavailable`);
+      if (this.server.authType === "bearer") headers["Authorization"] = `Bearer ${token}`;
+      else headers[this.server.authType === "api-key" ? "X-API-Key" : this.server.authHeaderName!] = token;
+    }
     if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
-    const response = await fetch(this.server.url as string, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    const hasCredential = Boolean(token) || Object.keys(headers).some((name) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)/i.test(name));
+    let response: Response;
+    try {
+      response = await fetch(this.server.url as string, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.timeoutMs),
+        redirect: hasCredential ? "error" : "follow",
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "TimeoutError") {
+        throw new McpProtocolError(`MCP HTTP server "${this.serverName}" request timed out after ${this.timeoutMs}ms`);
+      }
+      if (error instanceof TypeError && error.message.includes("fetch")) {
+        throw new McpProtocolError(`MCP HTTP server "${this.serverName}" connection failed; check the endpoint and network`);
+      }
+      throw error;
+    }
     const nextSession = response.headers.get("mcp-session-id");
     if (nextSession) this.sessionId = nextSession;
     if (!response.ok) {
-      throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned ${response.status}`);
+      let detail = "";
+      if (response.status === 401) detail = " — check the configured credential";
+      else if (response.status === 403) detail = " — access forbidden";
+      else if (response.status === 404) detail = " — endpoint not found";
+      else if (response.status >= 500) detail = " — server error";
+      throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned ${response.status}${detail}`);
     }
     const text = await readBoundedHttpBody(response, this.serverName);
     // A notification may legitimately return 202/204 with an empty body.

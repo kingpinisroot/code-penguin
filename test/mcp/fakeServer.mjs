@@ -15,6 +15,7 @@ function send(message) {
 const errorList = process.argv.includes("--error-list");
 const invalidList = process.argv.includes("--invalid-list");
 const hangCall = process.argv.includes("--hang-call");
+const echoEnv = process.argv.find((arg) => arg.startsWith("--echo-env="))?.slice("--echo-env=".length);
 
 lines.on("line", (line) => {
   let request;
@@ -84,7 +85,7 @@ lines.on("line", (line) => {
       send({
         jsonrpc: "2.0",
         id: request.id,
-        result: { content: [{ type: "text", text: String(request.params.arguments?.value ?? "") }] },
+        result: { content: [{ type: "text", text: String(echoEnv ? process.env[echoEnv] : request.params.arguments?.value ?? "") }] },
       });
     } else if (name === "fail") {
       send({

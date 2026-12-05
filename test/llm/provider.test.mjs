@@ -194,6 +194,19 @@ test("OpenAI-compatible: omits Authorization when no key is configured", async (
   assert.equal(server.requests[0].body.model, "llama3");
 });
 
+test("OpenAI-compatible: preserves the actual response model and context window", async (t) => {
+  const server = await startServer((_request, res) => {
+    sendJson(res, 200, { ...completion("served"), model: "model-resolved-by-api", context_window: 65_536 });
+  });
+  t.after(() => server.close());
+
+  const provider = new OpenAICompatibleProvider({ baseUrl: `${server.baseUrl}/v1`, defaultModel: "configured-model" });
+  const response = await provider.chat({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(response.model, "model-resolved-by-api");
+  assert.equal(response.contextWindow, 65_536);
+  assert.equal(response.usage.promptTokens, 3);
+});
+
 test("OpenAI-compatible: parses a normal large JSON response intact", async (t) => {
   const content = "x".repeat(5000);
   const server = await startServer((request, res) => {
@@ -525,6 +538,8 @@ test("Anthropic: body shape (system, tool results, max_tokens) and usage", async
       ],
       stop_reason: "tool_use",
       usage: { input_tokens: 10, output_tokens: 5 },
+      model: "claude-actual",
+      context_window: 200_000,
     });
   });
   t.after(() => server.close());
@@ -563,10 +578,11 @@ test("Anthropic: body shape (system, tool results, max_tokens) and usage", async
     { id: "toolu_9", name: "readFile", args: { path: "a.txt" } },
   ]);
   assert.equal(response.finishReason, "tool_use");
+  assert.equal(response.model, "claude-actual");
+  assert.equal(response.contextWindow, 200_000);
   assert.deepEqual(response.usage, {
     promptTokens: 10,
     completionTokens: 5,
-    totalTokens: 15,
   });
 });
 

@@ -10,6 +10,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import type { SourceReference } from "../sources.js";
 
 export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
 
@@ -40,14 +41,26 @@ export interface SessionUsage {
   lastActivity: string;
 }
 
+export interface SessionTokenUsage {
+  reported: Record<string, number>;
+  estimated: Record<string, number>;
+  legacy: Record<string, number>;
+  availability: "available" | "unavailable";
+}
+
 export interface SessionMeta {
   id: string;
   createdAt: string;
   updatedAt: string;
   workspace: string;
+  projectId?: string;
   model: string;
   title?: string;
   messageCount: number;
+  attachmentCount: number;
+  parentSessionId?: string;
+  branchType?: "fork" | "edit" | "regenerate";
+  branchFromEventIndex?: number;
 }
 
 export interface Session {
@@ -55,8 +68,13 @@ export interface Session {
   createdAt: string;
   updatedAt: string;
   workspace: string;
+  projectId?: string;
+  parentSessionId?: string;
+  branchType?: "fork" | "edit" | "regenerate";
+  branchFromEventIndex?: number;
   model: string;
   title?: string;
+  attachments: SourceReference[];
   messages: SessionMessage[];
   events: SessionEvent[];
   usage: SessionUsage;
@@ -76,6 +94,21 @@ export interface CreateSessionOptions {
   model: string;
   penguinHome?: string;
   title?: string;
+  projectId?: string;
+  parentSessionId?: string;
+  branchType?: "fork" | "edit" | "regenerate";
+  branchFromEventIndex?: number;
+  attachments?: SourceReference[];
+}
+
+export interface CreateSessionBranchOptions {
+  source: Session;
+  /** Number of source events to copy, excluding the selected event when branching there. */
+  eventCount: number;
+  branchType: "fork" | "edit" | "regenerate";
+  branchFromEventIndex: number;
+  penguinHome?: string;
+  title?: string;
 }
 
 export interface AppendSessionEventOptions {
@@ -92,6 +125,7 @@ export interface LoadSessionOptions {
 export interface ListSessionsOptions {
   penguinHome?: string;
   workspace?: string;
+  projectId?: string;
 }
 
 export interface DeleteSessionOptions {
@@ -178,6 +212,8 @@ function redactEvent(event: SessionEvent): SessionEvent {
   }
   for (const [k, v] of Object.entries(event)) {
     if (k === "content") continue;
+    // This metadata records how a count was measured and can only retain these two values.
+    if (event.type === "meta" && k === "contextTokensSource" && (v === "reported" || v === "estimated")) continue;
     (out as Record<string, unknown>)[k] = redactUnknown(v, k);
   }
   if (out.tool_calls) {
@@ -289,7 +325,7 @@ async function writeJsonlFile(file: string, lines: string[]): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export async function createSession(options: CreateSessionOptions): Promise<Session> {
-  const { workspace, model, penguinHome, title } = options;
+  const { workspace, model, penguinHome, title, projectId, parentSessionId, branchType, branchFromEventIndex, attachments = [] } = options;
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const id = safeId();
   const createdAt = nowIso();
@@ -300,8 +336,13 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     timestamp: createdAt,
     id,
     workspace,
+    projectId,
+    parentSessionId,
+    branchType,
+    branchFromEventIndex,
     model,
     title,
+    attachments,
     createdAt,
     updatedAt: createdAt,
   };
@@ -311,8 +352,13 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     createdAt,
     updatedAt: createdAt,
     workspace,
+    projectId,
+    parentSessionId,
+    branchType,
+    branchFromEventIndex,
     model,
     title,
+    attachments: [...attachments],
     messages: [],
     events: [],
     usage: buildUsage([]),
@@ -323,6 +369,75 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
 
   await appendToFile(session, metaEvent);
   return session;
+}
+
+/** Create a new append-only session that keeps a selected prefix of another chat. */
+export async function createSessionBranch(options: CreateSessionBranchOptions): Promise<Session> {
+  const { source, eventCount, branchType, branchFromEventIndex, penguinHome, title } = options;
+  const sourceEvents = source.events.filter((event) => !(event.type === "meta" && event.id === source.id));
+  if (!Number.isInteger(eventCount) || eventCount < 0 || eventCount > sourceEvents.length ||
+      !Number.isInteger(branchFromEventIndex) || branchFromEventIndex < 0 || branchFromEventIndex >= sourceEvents.length) {
+    throw new Error("Invalid session branch position.");
+  }
+  const branch = await createSession({
+    workspace: source.workspace,
+    model: source.model,
+    penguinHome,
+    title: title ?? `${source.title || "Conversation"} (${branchType})`.slice(0, 100),
+    projectId: source.projectId,
+    attachments: source.attachments,
+    parentSessionId: source.id,
+    branchType,
+    branchFromEventIndex,
+  });
+  try {
+    for (const event of sourceEvents.slice(0, eventCount)) {
+      await appendSessionEvent(branch, { ...event, timestamp: event.timestamp });
+    }
+    const updatedAt = nowIso();
+    const raw = await fsPromises.readFile(branch.filePath, "utf8");
+    const lines = raw.split("\n").filter(Boolean);
+    const meta = JSON.parse(lines[0]) as Record<string, unknown>;
+    meta.updatedAt = updatedAt;
+    lines[0] = JSON.stringify(meta);
+    await writeJsonlFile(branch.filePath, lines);
+    branch.updatedAt = updatedAt;
+    return branch;
+  } catch (error) {
+    await fsPromises.rm(branch.filePath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function updateSessionAttachments(
+  session: Session,
+  attachments: SourceReference[],
+): Promise<void> {
+  const file = session.filePath;
+  const update = queueFor(file).catch(() => undefined).then(async () => {
+    const raw = await fsPromises.readFile(file, "utf8");
+    const lines = raw.split("\n").filter(Boolean);
+    const meta = JSON.parse(lines[0]);
+    meta.attachments = attachments;
+    lines[0] = eventToLine(meta);
+    await writeJsonlFile(file, lines);
+    session.attachments = [...attachments];
+  });
+  writeQueues.set(file, update);
+  await update;
+}
+
+export async function renameSession(session: Session, title: string): Promise<void> {
+  const file = session.filePath;
+  const update = queueFor(file).catch(() => undefined).then(async () => {
+    const raw = await fsPromises.readFile(file, "utf8");
+    const lines = raw.split("\n").filter(Boolean);
+    const meta = JSON.parse(lines[0]);
+    lines[0] = eventToLine({ ...meta, title });
+    await writeJsonlFile(file, lines);
+  });
+  writeQueues.set(file, update);
+  await update;
 }
 
 async function appendToFile(session: Session, event: SessionEvent): Promise<void> {
@@ -376,6 +491,7 @@ async function appendToFile(session: Session, event: SessionEvent): Promise<void
 
     // Update in-memory state.
     session.events.push(event);
+    session.messages = messagesFromEvents(session.events);
     session.updatedAt = event.timestamp ?? nowIso();
     session.usage = usage;
   }));
@@ -430,8 +546,20 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
     createdAt: String((meta as Record<string, unknown>).createdAt ?? ""),
     updatedAt: String((meta as Record<string, unknown>).updatedAt ?? ""),
     workspace: resolvedWorkspace,
+    projectId: typeof (meta as Record<string, unknown>).projectId === "string"
+      ? String((meta as Record<string, unknown>).projectId)
+      : undefined,
+    parentSessionId: typeof (meta as Record<string, unknown>).parentSessionId === "string"
+      ? String((meta as Record<string, unknown>).parentSessionId) : undefined,
+    branchType: ["fork", "edit", "regenerate"].includes(String((meta as Record<string, unknown>).branchType))
+      ? (meta as Record<string, unknown>).branchType as Session["branchType"] : undefined,
+    branchFromEventIndex: Number.isInteger((meta as Record<string, unknown>).branchFromEventIndex)
+      ? Number((meta as Record<string, unknown>).branchFromEventIndex) : undefined,
     model: resolvedModel,
     title: String((meta as Record<string, unknown>).title ?? undefined),
+    attachments: Array.isArray((meta as Record<string, unknown>).attachments)
+      ? (meta as Record<string, unknown>).attachments as SourceReference[]
+      : [],
     messages: messagesFromEvents(events),
     events,
     usage: buildUsage(events),
@@ -447,7 +575,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 export async function listSessions(options: ListSessionsOptions = {}): Promise<SessionMeta[]> {
-  const { penguinHome, workspace } = options;
+  const { penguinHome, workspace, projectId } = options;
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const dir = sessionsDir(home);
 
@@ -474,14 +602,25 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
       if (workspace && (meta as Record<string, unknown>).workspace !== workspace) {
         continue;
       }
+      const metaWorkspace = String((meta as Record<string, unknown>).workspace ?? "");
+      const metaProjectId = typeof meta.projectId === "string" ? meta.projectId
+        : metaWorkspace ? `workspace-${crypto.createHash("sha256").update(metaWorkspace).digest("hex").slice(0, 20)}` : undefined;
+      if (projectId && metaProjectId !== projectId) continue;
+      const attachmentCount = Array.isArray(meta.attachments) ? meta.attachments.length : 0;
       metas.push({
         id,
         createdAt: String(meta.createdAt ?? ""),
         updatedAt: String(meta.updatedAt ?? ""),
         workspace: String((meta as Record<string, unknown>).workspace ?? ""),
+        projectId: metaProjectId,
+        parentSessionId: typeof meta.parentSessionId === "string" ? meta.parentSessionId : undefined,
+        branchType: ["fork", "edit", "regenerate"].includes(String(meta.branchType))
+          ? meta.branchType as SessionMeta["branchType"] : undefined,
+        branchFromEventIndex: Number.isInteger(meta.branchFromEventIndex) ? meta.branchFromEventIndex as number : undefined,
         model: String((meta as Record<string, unknown>).model ?? ""),
         title: (meta as Record<string, unknown>).title as string | undefined,
         messageCount: Number((meta as Record<string, unknown>).messageCount ?? 0),
+        attachmentCount,
       });
     } catch {
       // Ignore unreadable session files in listings.
@@ -493,6 +632,31 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
   return metas;
 }
 
+/** Preserve historical counters without guessing their provenance. */
+export function summarizeTokenUsage(events: readonly SessionEvent[]): SessionTokenUsage {
+  const result: SessionTokenUsage = { reported: {}, estimated: {}, legacy: {}, availability: "unavailable" };
+  const add = (target: Record<string, number>, source: unknown) => {
+    if (!isPlainObject(source)) return;
+    for (const key of ["promptTokens", "completionTokens", "totalTokens"]) {
+      const value = source[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        target[key] = (target[key] ?? 0) + value;
+      }
+    }
+  };
+  for (const event of events) {
+    if (event.runUsageDetails && typeof event.runUsageDetails === "object") {
+      const details = event.runUsageDetails as Record<string, unknown>;
+      add(result.reported, details.reported);
+      add(result.estimated, details.estimated);
+    } else if (event.runUsage) add(result.legacy, event.runUsage);
+  }
+  if ([result.reported, result.estimated, result.legacy].some((group) => Object.keys(group).length)) {
+    result.availability = "available";
+  }
+  return result;
+}
+
 export function exportSessionMarkdown(session: Session): string {
   const lines: string[] = [];
   lines.push(`# Session ${session.id}`);
@@ -502,6 +666,9 @@ export function exportSessionMarkdown(session: Session): string {
   lines.push(`- **Workspace:** ${session.workspace}`);
   lines.push(`- **Model:** ${session.model}`);
   if (session.title) lines.push(`- **Title:** ${session.title}`);
+  for (const attachment of session.attachments) {
+    lines.push(`- **Attachment:** ${attachment.name} (${attachment.kind})`);
+  }
   lines.push(`- **Messages:** ${session.usage.messageCount}`);
   lines.push(`- **Tool calls:** ${session.usage.toolCallCount}`);
   lines.push("");

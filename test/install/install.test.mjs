@@ -79,6 +79,7 @@ test("installs, verifies and uninstalls Code Penguin in an isolated prefix", {
 
   const bin = join(prefix, "bin", "penguin");
   const aliasBin = join(prefix, "bin", "code-penguin");
+  const desktopBin = join(prefix, "bin", "penguin-desktop");
   const pkgDir = join(prefix, "lib", "node_modules", "penguin-agent-harness");
   assert.ok(existsSync(bin), `expected installed binary at ${bin}`);
   assert.ok(existsSync(pkgDir), `expected installed package at ${pkgDir}`);
@@ -98,6 +99,9 @@ test("installs, verifies and uninstalls Code Penguin in an isolated prefix", {
   assert.match(help.stdout, /Code Penguin|penguin/i);
   assert.match(help.stdout, /Commands:/);
   assert.match(help.stdout, /doctor/);
+  const desktopHelp = run(desktopBin, ["--help"], env);
+  assert.equal(desktopHelp.status, 0, desktopHelp.stderr);
+  assert.match(desktopHelp.stdout, /penguin-desktop/);
 
   // Unrelated files under the prefix must survive uninstall.
   const otherBin = join(prefix, "bin", "other-tool");
@@ -113,6 +117,7 @@ test("installs, verifies and uninstalls Code Penguin in an isolated prefix", {
     `uninstall.sh failed\nstdout:\n${uninstalled.stdout}\nstderr:\n${uninstalled.stderr}`,
   );
   assert.equal(existsSync(bin), false, "uninstall must remove the penguin binary");
+  assert.equal(existsSync(desktopBin), false, "uninstall must remove the desktop launcher");
   assert.equal(existsSync(pkgDir), false, "uninstall must remove the package directory");
   if (aliasInstalled) {
     assert.equal(existsSync(aliasBin), false, "uninstall must remove the package's code-penguin alias");

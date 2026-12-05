@@ -86,6 +86,57 @@ test("agent loop executes a tool call and feeds its result back to the model", a
   }
 });
 
+test("agent loop separates provider-reported usage from estimates and reports the served model", async () => {
+  const ws = await workspace();
+  const responses = [];
+  try {
+    const result = await runAgentLoop({
+      prompt: "say hello",
+      workspace: ws.dir,
+      model: "configured-model",
+      provider: {
+        id: "fixture-provider",
+        async chat() {
+          return {
+            content: "Hello",
+            toolCalls: [],
+            model: "served-model-v2",
+            contextWindow: 32_000,
+            usage: { promptTokens: 7 },
+          };
+        },
+      },
+      onResponse: (metadata) => responses.push(metadata),
+    });
+
+    assert.equal(result.providerId, "fixture-provider");
+    assert.equal(result.requestedModel, "configured-model");
+    assert.equal(result.actualModel, "served-model-v2");
+    assert.equal(result.modelSource, "reported");
+    assert.equal(result.contextWindow, 32_000);
+    assert.deepEqual(result.usageDetails.reported, { promptTokens: 7 });
+    assert.ok(result.usageDetails.estimated.completionTokens > 0);
+    assert.equal(responses[0].contextTokens, 7);
+    assert.equal(responses[0].contextTokensSource, "reported");
+    assert.equal(responses[0].actualModel, "served-model-v2");
+    assert.equal(responses[0].modelSource, "reported");
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("agent loop labels the configured model when the provider omits response identity", async () => {
+  const ws = await workspace();
+  try {
+    const result = await runAgentLoop({
+      prompt: "say hello", workspace: ws.dir, model: "configured-model",
+      provider: { id: "fixture", async chat() { return { content: "Hello", toolCalls: [] }; } },
+    });
+    assert.equal(result.actualModel, undefined);
+    assert.equal(result.modelSource, "requested");
+  } finally { await ws.cleanup(); }
+});
+
 test("non-interactive write is denied without an approver", async () => {
   const ws = await workspace();
   const requests = [];

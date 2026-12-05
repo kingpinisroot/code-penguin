@@ -1,6 +1,6 @@
 // PENGUIN: file-snapshot checkpoints independent of git.
 // Captures a small-workspace snapshot (excluding .git, node_modules, dist,
-// .penguin and symlinks) to <penguinHome>/checkpoints/<id>/.
+// Penguin settings and symlinks) to <penguinHome>/checkpoints/<id>/.
 // - manifest.json: captured file -> { size, mtimeMs, mode } plus config caps
 // - files/: byte-for-byte copies of captured files, directory structure preserved
 // rewind(id) restores captured files and removes files created after the
@@ -65,7 +65,7 @@ function isSubpath(child: string, parent: string): boolean {
 
 function isExcluded(rel: string): boolean {
   const parts = rel.split(path.sep).filter((p) => p.length > 0);
-  return parts.some((p) => EXCLUDED_NAMES.has(p));
+  return parts.some((p, index) => EXCLUDED_NAMES.has(p) && !(p === ".penguin" && parts[index + 1] === "memory"));
 }
 
 function checkpointRoot(options: CheckpointOptions): string {
@@ -104,10 +104,10 @@ async function readDirRecursive(
       continue;
     }
     if (entry.isDirectory()) {
-      if (isExcluded(rel)) continue;
+      if (rel !== ".penguin" && isExcluded(rel)) continue;
       await readDirRecursive(abs, rel, out);
     } else if (entry.isFile()) {
-      out.push({ abs, rel });
+      if (!isExcluded(rel)) out.push({ abs, rel });
     }
   }
 }

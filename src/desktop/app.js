@@ -1,0 +1,1686 @@
+import { marked } from "marked";
+import hljs from "highlight.js/lib/core";
+import javascript from "highlight.js/lib/languages/javascript";
+import typescript from "highlight.js/lib/languages/typescript";
+import python from "highlight.js/lib/languages/python";
+import bash from "highlight.js/lib/languages/bash";
+import json from "highlight.js/lib/languages/json";
+import rust from "highlight.js/lib/languages/rust";
+import xml from "highlight.js/lib/languages/xml";
+import css from "highlight.js/lib/languages/css";
+import { chatTokenUsage, latestModel, contextUsage, responseIdentity, savedResponseModels } from "./model-usage.js";
+
+for (const [name, grammar] of Object.entries({ javascript, typescript, python, bash, json, rust, xml, css })) {
+  hljs.registerLanguage(name, grammar);
+}
+
+const $ = (id) => document.getElementById(id);
+const tokenFromUrl = location.hash.slice(1);
+if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
+  sessionStorage.setItem("penguin-token", tokenFromUrl);
+  history.replaceState(null, "", location.pathname);
+}
+const token = sessionStorage.getItem("penguin-token") ?? "";
+const state = {
+  boot: null, sessions: [], session: null, view: "chat", busy: false, tracking: 0,
+  selected: null, agents: new Map(), agentHistory: [], logs: [],
+  draftAttachments: [], drafts: new Map(), liveModel: null,
+};
+const modeOptions = [["default", "Default approvals"], ["plan", "Plan only"], ["accept-edits", "Accept edits"], ["bypass", "Bypass approvals"]];
+const renderer = new marked.Renderer();
+const escapeText = (text) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+renderer.html = ({ text }) => escapeText(text);
+renderer.image = ({ text }) => escapeText(text);
+
+function el(tag, text, cls) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+}
+
+function button(label, action, cls) {
+  const item = el("button", label, cls);
+  item.type = "button";
+  item.onclick = action;
+  return item;
+}
+
+function pretty(value) {
+  if (typeof value !== "string") return JSON.stringify(value, null, 2);
+  try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
+}
+
+async function request(path, method = "GET", data, raw = false) {
+  const headers = { "X-Penguin-Token": token };
+  if (data !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? `Request failed (${response.status})`);
+  return raw ? response : response.json();
+}
+
+function notice(message) {
+  $("alert").firstElementChild.textContent = message;
+  $("alert").hidden = false;
+}
+
+function show(name) {
+  state.view = name;
+  for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
+  for (const nav of document.querySelectorAll("[data-view]")) {
+    if (nav.dataset.view === name) nav.setAttribute("aria-current", "page");
+    else nav.removeAttribute("aria-current");
+  }
+  $("area").textContent = document.querySelector(`[data-view="${name}"] span:last-of-type`).textContent;
+  $("breadcrumb").textContent = name === "chat" ? state.session?.title ?? "" : "";
+  $("chat-actions").hidden = name !== "chat" || !state.session?.id;
+  $("chat-actions").open = false;
+  $("project-picker").open = false;
+  $("model-picker").open = false;
+  if ($("plugin-nav").querySelector('[aria-current="page"]')) $("plugin-nav").open = true;
+  $("sidebar").classList.remove("open");
+  $("menu").setAttribute("aria-expanded", "false");
+  if (name === "agents") {
+    renderAgents();
+    if (!state.busy) void refreshAgents().catch((error) => notice(error.message));
+  }
+  if (name === "memory") void refreshMemory();
+  if (name === "files") renderSources();
+  if (name === "plugins" && !state.busy) void refreshPlugins().catch((error) => notice(error.message));
+}
+
+function activeProject() {
+  return state.boot?.projects.find(({ id }) => id === state.boot.projectId);
+}
+
+function syncControls() {
+  const busy = state.busy || !state.boot;
+  $("plugin-controls").disabled = busy;
+  for (const id of ["new", "provider", "model", "permission-mode", "rename", "delete", "export"]) $(id).disabled = busy;
+  for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = busy;
+  if ($("resume-branch")) $("resume-branch").hidden = busy;
+  syncDraft();
+  $("send").hidden = Boolean(state.run);
+  $("stop").hidden = !state.run;
+  const project = activeProject();
+  for (const option of $("projects").children) option.disabled = busy || !state.boot?.native;
+  for (const id of ["rename-project", "delete-project", "edit-project-sources", "add-note", "import-note"]) {
+    $(id).disabled = busy || !state.boot?.native || !project;
+  }
+  $("new").disabled = $("edit-attachments").disabled = $("attach").disabled = busy || !project;
+  $("files-open").disabled = $("memory-open").disabled = !project;
+  $("discover").disabled = busy || !project || !state.boot?.mcp.some((item) => !item.disabled);
+  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,[data-edit],.session")) {
+    node.disabled = busy || (!node.matches(".session") && !state.boot?.native) ||
+      (node.matches("#add-note,#import-note") && !project);
+  }
+  syncAppearance();
+}
+
+function syncDraft() {
+  const ready = activeProject() && !state.busy;
+  const drafted = Boolean($("prompt").value.trim());
+  $("send").disabled = !ready || !drafted;
+  for (const button of document.querySelectorAll("[data-prompt]")) button.disabled = !ready || drafted;
+}
+
+function renderSessions() {
+  const term = $("search").value.trim().toLowerCase();
+  const items = state.sessions.filter((item) => (item.title ?? "").toLowerCase().includes(term));
+  $("sessions").replaceChildren(...items.map((item) => {
+    const row = button("", () => openSession(item.id), "session");
+    row.append(el("span", item.title || "New chat"), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
+    if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
+    row.title = item.title || "New chat";
+    if (item.parentSessionId) row.classList.add("branch-session");
+    if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
+    row.disabled = state.busy;
+    return row;
+  }));
+  if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
+}
+
+async function refreshSessions() {
+  const id = activeProject()?.id;
+  const sessions = id ? await request(`/api/sessions?projectId=${encodeURIComponent(id)}`) : [];
+  if (id !== activeProject()?.id) return;
+  state.sessions = sessions;
+  renderSessions();
+  renderBranchOrigin();
+}
+
+function copyButton(text) {
+  const copy = button("Copy", async () => {
+    try {
+      if (window.penguinDesktop) await window.penguinDesktop.copyCode(text);
+      else await navigator.clipboard.writeText(text);
+      copy.textContent = "Copied";
+      setTimeout(() => { copy.textContent = "Copy"; }, 1200);
+    } catch { notice("Select the text to copy it manually."); }
+  });
+  return copy;
+}
+
+const allowedTags = new Set("P BR H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE HR PRE CODE EM STRONG DEL TABLE THEAD TBODY TR TH TD A".split(" "));
+function markdown(text) {
+  const body = el("div", undefined, "markdown");
+  const documentFragment = new DOMParser().parseFromString(marked.parse(text, { renderer }), "text/html").body;
+  function clean(source) {
+    if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.textContent);
+    if (!allowedTags.has(source.tagName)) return document.createTextNode(source.getAttribute?.("alt") ?? source.textContent);
+    if (source.tagName === "PRE" && source.firstElementChild?.tagName === "CODE") {
+      const codeSource = source.firstElementChild;
+      const language = codeSource.className.match(/^language-([\w+-]{1,30})$/)?.[1];
+      const codeText = codeSource.textContent;
+      const block = el("div", undefined, "code-block");
+      const heading = el("div", undefined, "code-head");
+      heading.append(el("span", language ?? "Code"), copyButton(codeText));
+      const pre = el("pre");
+      const code = el("code", codeText);
+      if (language && hljs.getLanguage(language)) code.innerHTML = hljs.highlight(codeText, { language, ignoreIllegals: true }).value;
+      pre.append(code);
+      block.append(heading, pre);
+      return block;
+    }
+    const node = el(source.tagName.toLowerCase());
+    if (source.tagName === "A") {
+      const link = source.getAttribute("href") ?? "";
+      if (/^https?:\/\//i.test(link)) {
+        node.href = link;
+        node.target = "_blank";
+        node.rel = "noopener noreferrer";
+      }
+    }
+    if (source.tagName === "OL" && /^\d+$/.test(source.getAttribute("start") ?? "")) node.start = +source.getAttribute("start");
+    node.append(...Array.from(source.childNodes, clean));
+    return node;
+  }
+  body.append(...Array.from(documentFragment.childNodes, clean));
+  return body;
+}
+
+function activity(label, value, error = false) {
+  const item = el("details", undefined, "activity");
+  if (error) item.dataset.error = "";
+  item.append(el("summary", label), el("pre", pretty(value) ?? ""));
+  return item;
+}
+
+function toolActivity(call = {}) {
+  const row = el("details", undefined, "tool-status");
+  const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
+  const status = el("span", "Queued", "tool-state");
+  const output = el("div", undefined, "tool-output");
+  row.append(el("summary"), output);
+  row.firstElementChild.append(el("span", name, "tool-label"), status);
+  if (call.args !== undefined) output.append(el("h3", "Arguments"), el("pre", pretty(call.args)));
+  return {
+    row,
+    set(label, content, failed = false) {
+      status.textContent = label;
+      row.dataset.state = failed ? "failed" : label.toLowerCase();
+      if (content !== undefined && !output.querySelector(".tool-result")) {
+        output.append(el("h3", failed ? "Error" : "Result"), el("pre", pretty(content), "tool-result"));
+      }
+    },
+  };
+}
+
+function finishTool(tool, content) {
+  let error;
+  try { error = JSON.parse(content)?.error; } catch { /* Older sessions may have plain-text tool results. */ }
+  tool.set(error ? "Failed" : "Completed", error || content, Boolean(error));
+}
+
+function messageNode(message, model, eventIndex) {
+  if (!message.content) return null;
+  const item = el("article", undefined, `message ${message.role}`);
+  const heading = el("header", message.role === "user" ? "You" : "Code Penguin");
+  if (message.role === "assistant") {
+    const mark = el("img");
+    mark.src = "/penguin.svg";
+    mark.alt = "";
+    heading.prepend(mark);
+    if (model) heading.append(el("small", responseIdentity(model), "response-model"));
+  }
+  if (state.session?.branchType === "fork" && eventIndex === 0 && message.role === "user") {
+    item.className = "message handoff";
+    const details = el("details");
+    details.append(el("summary", "Conversation hand-off"), markdown(message.content));
+    item.append(details);
+  } else {
+    item.append(heading, message.role === "user" ? el("div", message.content, "markdown") : markdown(message.content));
+  }
+  if (Number.isInteger(eventIndex)) {
+    item.dataset.eventIndex = eventIndex;
+    item.tabIndex = -1;
+    const actions = el("footer", undefined, "message-actions");
+    const sessionId = state.session.id;
+    actions.append(copyButton(message.content));
+    const addAction = (label, action, title) => {
+      const control = button(label, action);
+      control.title = title;
+      control.dataset.branchAction = "";
+      control.disabled = state.busy;
+      actions.append(control);
+    };
+    if (message.type === "user" && message.role === "user") {
+      addAction("Edit", () => editMessage(sessionId, eventIndex, message.content), "Edit this message in a new branch");
+    } else if (message.type === "assistant" && message.role === "assistant") {
+      addAction("Regenerate", () => createBranch(sessionId, eventIndex, "regenerate").catch((error) => notice(error.message)), "Generate another reply in a new branch");
+    }
+    addAction("Fork", () => createBranch(sessionId, eventIndex, "fork").catch((error) => notice(error.message)), "Start a new chat with a hand-off through this message");
+    item.append(actions);
+  }
+  return item;
+}
+
+function transcript(events = []) {
+  return events.filter((event) => ["assistant", "user", "tool"].includes(event.role));
+}
+
+function renderMessages() {
+  const events = state.session?.events ?? [];
+  const models = savedResponseModels(events);
+  const items = [];
+  const pending = [];
+  for (const [eventIndex, message] of events.entries()) {
+    if (!["user", "assistant", "tool"].includes(message.role)) continue;
+    if (message.role === "tool") {
+      let tool = pending.shift();
+      if (!tool) {
+        tool = toolActivity();
+        items.push(tool.row);
+      }
+      finishTool(tool, message.content);
+      continue;
+    }
+    if (pending.length) {
+      for (const tool of pending.splice(0)) tool.set("Interrupted");
+    }
+    const node = messageNode(message, models.get(message), eventIndex);
+    if (node) items.push(node);
+    for (const call of message.tool_calls ?? []) {
+      const tool = toolActivity(call);
+      pending.push(tool);
+      items.push(tool.row);
+    }
+  }
+  for (const tool of pending) tool.set("Interrupted");
+  $("messages").replaceChildren(...items);
+  $("empty").hidden = items.length > 0;
+}
+
+function renderBranchOrigin() {
+  const origin = $("branch-origin");
+  const session = state.session;
+  origin.hidden = !session?.parentSessionId;
+  origin.replaceChildren();
+  if (origin.hidden) return;
+  const label = { fork: "Forked from", edit: "Edited from", regenerate: "Regenerated from" }[session.branchType];
+  origin.append(el("span", label ?? "Branched from"));
+  const parent = state.sessions.find(({ id }) => id === session.parentSessionId);
+  if (parent) {
+    const link = button(parent.title || "Untitled chat", () => openSession(parent.id, session.branchFromEventIndex), "quiet-button");
+    link.title = "Open the source message";
+    link.disabled = state.busy;
+    origin.append(link);
+  } else {
+    const missing = el("span", "an unavailable chat");
+    missing.title = session.parentSessionId;
+    origin.append(missing);
+  }
+  if (["edit", "regenerate"].includes(session.branchType) && ["user", "tool"].includes(session.messages?.at(-1)?.role)) {
+    const resume = button("Generate reply", () => runChat("", true), "quiet-button");
+    resume.id = "resume-branch";
+    resume.hidden = state.busy;
+    origin.append(resume);
+  }
+}
+
+function renderChat() {
+  renderMessages();
+  renderBranchOrigin();
+  renderSessions();
+  renderSources();
+  renderModel();
+  show("chat");
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+}
+
+function selectSession(session) {
+  if (state.session?.id !== session.id) {
+    const prompt = $("prompt");
+    if (state.session?.id) {
+      if (prompt.value) state.drafts.set(state.session.id, prompt.value);
+      prompt.value = "";
+    }
+    if (!prompt.value) prompt.value = state.drafts.get(session.id) ?? "";
+    state.drafts.delete(session.id);
+  }
+  state.session = session;
+  state.liveModel = null;
+  state.logs = [];
+  $("run-status").textContent = "";
+  renderChat();
+  syncDraft();
+}
+
+async function openSession(id, eventIndex) {
+  if (state.busy) return;
+  const generation = ++state.tracking;
+  try {
+    const session = await request(`/api/sessions/${id}`);
+    if (generation !== state.tracking) return;
+    selectSession(session);
+    if (Number.isInteger(eventIndex)) {
+      const message = $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
+      message?.focus({ preventScroll: true });
+      message?.scrollIntoView({ block: "center" });
+    }
+  } catch (error) { notice(error.message); }
+}
+
+function editMessage(sessionId, eventIndex, content) {
+  const body = field("Message", "content", content, { multiline: true, rows: 6, required: true });
+  modal("Edit message", "Send in new branch", (form) =>
+    createBranch(sessionId, eventIndex, "edit", form.get("content")), [body],
+  "Penguin will answer your edited message in a new conversation.");
+  body.lastElementChild.focus();
+}
+
+async function createBranch(sessionId, eventIndex, action, content) {
+  if (state.busy || state.session?.id !== sessionId) throw new Error("Reopen the message in its conversation.");
+  state.tracking++;
+  state.busy = true;
+  syncControls();
+  $("run-status").textContent = action === "fork" ? "Preparing hand-off…" : "Creating branch…";
+  let branch;
+  try {
+    branch = await request(`/api/sessions/${sessionId}/${action}`, "POST", { eventIndex, content });
+    // Load the persisted event positions before enabling actions on the new chat.
+    try {
+      selectSession(await request(`/api/sessions/${branch.id}`));
+    } catch (error) {
+      notice(`Branch created. Reopen “${branch.title}” from Conversations. ${error.message}`);
+    }
+    await refreshSessions().catch((error) => notice(error.message));
+  } finally {
+    $("run-status").textContent = "";
+    state.busy = false;
+    syncControls();
+  }
+  if (state.session?.id === branch.id) {
+    if (branch.continueSession) void runChat("", true);
+    else $("prompt").focus();
+  }
+}
+
+function newChat() {
+  if (state.busy || !activeProject()) return;
+  resetChat();
+  $("prompt").focus();
+}
+
+function resetChat() {
+  state.tracking++;
+  state.session = null;
+  state.liveModel = null;
+  state.logs = [];
+  state.draftAttachments = [];
+  $("prompt").value = "";
+  $("run-status").textContent = "";
+  renderChat();
+  syncControls();
+}
+
+function modal(title, action, submit, fields = [], description) {
+  const form = $("dialog-form");
+  $("dialog-title").textContent = title;
+  $("confirm").textContent = action;
+  $("cancel").hidden = false;
+  $("dialog-error").hidden = true;
+  $("dialog-body").replaceChildren(...fields);
+  if (description) $("dialog-body").prepend(el("p", description, "muted"));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if ($("confirm").disabled) return;
+    $("confirm").disabled = true;
+    $("dialog-error").hidden = true;
+    $("dialog-x").disabled = $("cancel").disabled = true;
+    try {
+      if (await submit(new FormData(form)) !== false) $("dialog").close();
+    } catch (error) {
+      $("dialog-error").textContent = error.message;
+      $("dialog-error").hidden = false;
+    } finally {
+      $("confirm").disabled = $("dialog-x").disabled = $("cancel").disabled = false;
+    }
+  };
+  if ($("dialog").open) $("dialog-title").focus();
+  else $("dialog").showModal();
+}
+
+function field(label, name, value = "", opts = {}) {
+  const wrap = el("label", label);
+  const control = el(opts.choices ? "select" : opts.multiline ? "textarea" : "input");
+  if (opts.choices) control.replaceChildren(...opts.choices.map(([key, text]) => new Option(text, key)));
+  else if (opts.multiline) control.rows = opts.rows ?? 3;
+  else control.type = opts.type ?? "text";
+  control.name = name;
+  if (opts.type === "checkbox") control.checked = Boolean(value);
+  else control.value = value;
+  control.required = opts.required ?? false;
+  control.placeholder = opts.placeholder ?? "";
+  control.autocomplete = "off";
+  for (const attr of ["min", "max", "pattern", "title"]) {
+    if (opts[attr] !== undefined) control.setAttribute(attr, opts[attr]);
+  }
+  wrap.append(control);
+  return wrap;
+}
+
+function browsePath(input, choices) {
+  const pick = window.penguinDesktop?.chooseSources;
+  if (!pick) return [];
+  const controls = el("div", undefined, "source-controls");
+  for (const [kind, label] of choices) {
+    controls.append(button(label, async () => {
+      try {
+        const [path] = await pick(kind, false) ?? [];
+        if (path && input.isConnected) {
+          input.value = path;
+          input.focus();
+        }
+      } catch (error) {
+        $("dialog-error").textContent = error.message;
+        $("dialog-error").hidden = false;
+      }
+    }));
+  }
+  return [controls];
+}
+
+async function changeProject(path, method, data) {
+  if (state.busy || !state.boot?.native) return;
+  state.tracking++;
+  state.busy = true;
+  syncControls();
+  try {
+    await request(path, method, data);
+    const previous = activeProject()?.id;
+    await reloadBoot();
+    if (activeProject()?.id !== previous) {
+      state.sessions = [];
+      state.agents.clear();
+      state.agentHistory = [];
+      $("mcp-result").replaceChildren();
+      $("memory-count").textContent = "";
+      $("memory-directory").textContent = "";
+      $("memory-files").replaceChildren();
+      resetChat();
+      await Promise.all([refreshSessions(), refreshMemory()]);
+    }
+  } finally {
+    $("project-picker").open = false;
+    state.busy = false;
+    syncControls();
+  }
+}
+
+function projectEditor(project) {
+  const name = field("Project name", "name", project?.name, { required: true });
+  name.lastElementChild.maxLength = 80;
+  const fields = [name];
+  if (!project) {
+    const workspace = field("Working folder (optional)", "workspace", "", { placeholder: "Use the desktop working folder" });
+    fields.push(workspace, ...browsePath(workspace.lastElementChild, [["folder", "Choose folder…"]]));
+  }
+  modal(project ? "Rename project" : "New project", project ? "Save name" : "Create project", (form) =>
+    changeProject(project ? `/api/projects/${project.id}` : "/api/projects", project ? "PATCH" : "POST", Object.fromEntries(form)), fields);
+}
+
+function renderProjects(projects) {
+  $("projects").replaceChildren(...projects.map((project) => {
+    const item = button(project.name, async () => {
+      try {
+        if (!project.active) await changeProject("/api/projects/active", "PUT", { id: project.id });
+      } catch (error) { notice(error.message); }
+      finally {
+        $("project-picker").open = false;
+        $("workspace").focus();
+      }
+    }, "quiet-button project-option");
+    if (project.workspace) {
+      item.title = project.workspace;
+      item.append(el("small", project.workspace));
+    }
+    if (project.active) item.setAttribute("aria-current", "true");
+    return item;
+  }));
+}
+
+function chatAttachments() {
+  return state.session ? state.session.attachments ?? [] : state.draftAttachments;
+}
+
+function sourceList(sources, empty, remove) {
+  if (!sources.length) return el("p", empty, "empty-row");
+  const list = el("ul", undefined, "source-list");
+  for (const [index, source] of sources.entries()) {
+    const row = el("li");
+    const name = source.name || source.path.split("/").filter(Boolean).at(-1) || source.path;
+    const label = el("div", undefined, "source-label");
+    label.append(el("strong", name), el("small", source.path));
+    row.append(label);
+    if (source.kind) row.append(el("span", source.kind === "folder" ? "Folder" : "File", "source-kind"));
+    if (remove) {
+      const control = button("Remove", () => remove(index), "quiet-button");
+      control.setAttribute("aria-label", `Remove ${name}`);
+      row.append(control);
+    }
+    list.append(row);
+  }
+  return list;
+}
+
+function renderSources() {
+  const project = activeProject();
+  const attachments = chatAttachments();
+  $("source-count").textContent = project?.sources.length || "";
+  $("project-path").textContent = project?.workspace ?? (project ? "Runs use the desktop working folder." : "");
+  $("project-sources").replaceChildren(sourceList(project?.sources ?? [], "No project sources added."));
+  $("chat-attachments").replaceChildren(sourceList(attachments, "No attachments for this chat."));
+  $("attach").textContent = attachments.length ? `${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : "Attach…";
+  $("attach").title = attachments.length ? attachments.map(({ path }) => path).join("\n") : "Attach files or folders to this chat";
+}
+
+function sourceEditor(forProject) {
+  const project = activeProject();
+  if (state.busy || !project) return;
+  const session = state.session;
+  const selected = [...(forProject ? project.sources : chatAttachments())];
+  const list = el("div");
+  const controls = el("div", undefined, "source-controls");
+  const nativePicker = window.penguinDesktop?.chooseSources;
+  const pathField = nativePicker ? null : field("Absolute paths, one per line", "paths", "", { multiline: true });
+  const refresh = () => {
+    list.replaceChildren(sourceList(selected, "No files or folders selected.", (index) => {
+      selected.splice(index, 1);
+      refresh();
+      const remaining = list.querySelectorAll("button");
+      (remaining[Math.min(index, remaining.length - 1)] ?? controls.firstElementChild).focus();
+    }));
+  };
+  const addPaths = (paths, kind) => {
+    for (const path of paths) {
+      if (path && !selected.some((source) => source.path === path)) selected.push(kind ? { path, kind } : { path });
+    }
+    refresh();
+  };
+  if (nativePicker) {
+    for (const [kind, label] of [["file", "Add files…"], ["folder", "Add folders…"]]) {
+      controls.append(button(label, async () => {
+        const errorBox = $("dialog-error");
+        errorBox.hidden = true;
+        const buttons = [...controls.querySelectorAll("button"), $("confirm")];
+        for (const control of buttons) control.disabled = true;
+        try { addPaths(await nativePicker(kind) ?? [], kind); }
+        catch (error) {
+          errorBox.textContent = error.message;
+          errorBox.hidden = false;
+        } finally {
+          for (const control of buttons) control.disabled = false;
+          if ($("dialog").open) buttons[kind === "file" ? 0 : 1].focus();
+        }
+      }));
+    }
+  } else {
+    controls.append(button("Add paths", () => {
+      addPaths(pathField.lastElementChild.value.split("\n").map((path) => path.trim()));
+      pathField.lastElementChild.value = "";
+      pathField.lastElementChild.focus();
+    }));
+  }
+  refresh();
+  const fields = pathField ? [pathField, controls, list] : [controls, list];
+  modal(forProject ? "Project sources" : "Chat attachments", forProject ? "Save sources" : "Save attachments", async () => {
+    if (activeProject()?.id !== project.id || (!forProject && state.session !== session)) {
+      throw new Error("Reopen the source editor for the current conversation.");
+    }
+    if (pathField) addPaths(pathField.lastElementChild.value.split("\n").map((path) => path.trim()));
+    if (forProject) {
+      const { sources } = await request(`/api/projects/${project.id}/sources`, "PUT", { sources: selected });
+      project.sources = sources;
+    } else if (session?.id) {
+      const { attachments } = await request(`/api/sessions/${session.id}/sources`, "PUT", { attachments: selected });
+      session.attachments = attachments;
+      const row = state.sessions.find(({ id }) => id === session.id);
+      if (row) row.attachmentCount = attachments.length;
+      renderSessions();
+    } else {
+      state.draftAttachments = selected;
+    }
+    renderSources();
+  }, fields, forProject ? "These files and folders are available to every chat in this project." :
+    "These files and folders are available only in this chat.");
+}
+
+async function refreshMemory() {
+  const id = activeProject()?.id;
+  if (!id) return;
+  const status = $("memory-status");
+  status.textContent = "Reading project notes…";
+  try {
+    const { directory, files } = await request(`/api/memory?projectId=${encodeURIComponent(id)}`);
+    if (activeProject()?.id !== id) return;
+    $("memory-directory").textContent = directory + "/";
+    $("memory-count").textContent = files.length || "";
+    $("memory-open").setAttribute("aria-label", `Project memory (${files.length} ${files.length === 1 ? "note" : "notes"})`);
+    $("memory-files").replaceChildren(...files.map((name) => {
+      const row = el("li");
+      row.append(button(name, () => readNote(id, name), "note-file"));
+      return row;
+    }));
+    status.textContent = files.length ? "" : state.boot?.native
+      ? "No project notes yet. Add a note to capture a decision or convention."
+      : "No project notes yet. Add a Markdown file in the memory directory to get started.";
+  } catch (error) {
+    if (activeProject()?.id === id) status.textContent = error.message;
+  }
+}
+
+async function readNote(id, name) {
+  try {
+    const note = await request(`/api/memory?${new URLSearchParams({ projectId: id, name })}`);
+    if (activeProject()?.id !== id || state.view !== "memory" || $("dialog").open) return;
+    const preview = markdown(note.content);
+    if (!note.content.trim()) preview.append(el("p", "This note is empty.", "muted"));
+    const fields = [el("code", $("memory-directory").textContent + name, "note-path"), preview];
+    if (state.boot.native && !state.busy) {
+      fields.push(button("Edit Markdown", () => noteEditor(name, note)));
+    }
+    modal(name, "Done", () => {}, fields);
+    $("cancel").hidden = true;
+  } catch (error) { notice(error.message); }
+}
+
+function noteEditor(name, note) {
+  const projectId = activeProject()?.id;
+  const filename = field("Filename", "name", name, {
+    required: true, placeholder: "architecture.md", pattern: "[a-z0-9][a-z0-9\\-]{0,62}\\.md",
+    title: "Use lowercase letters, numbers and hyphens, followed by .md.",
+  });
+  filename.lastElementChild.readOnly = Boolean(name);
+  const body = field("Markdown", "content", note?.content, { multiline: true, rows: 11 });
+  body.lastElementChild.className = "note-editor";
+  const fields = name ? [el("code", $("memory-directory").textContent + name, "note-path"), body] : [filename, body];
+  modal(name ? `Edit ${name}` : "New project note", "Save note", async (form) => {
+    await request("/api/memory", "PUT", {
+      projectId, name: name ?? form.get("name"), content: form.get("content"), revision: note?.revision ?? null,
+    });
+    await refreshMemory();
+    $("memory-status").textContent = "Note saved.";
+  }, fields);
+  (name ? body : filename).lastElementChild.focus();
+}
+
+function importNote() {
+  const projectId = activeProject()?.id;
+  const path = field("Markdown file", "path", "", { required: true });
+  modal("Import Markdown", "Import note", async (form) => {
+    const note = await request("/api/memory/import", "POST", { projectId, path: form.get("path").trim() });
+    await refreshMemory();
+    $("memory-status").textContent = `Imported ${note.name}.`;
+  }, [path, ...browsePath(path.lastElementChild, [["file", "Choose Markdown file…"]])],
+  "Penguin copies the Markdown into this project's memory.");
+}
+
+const appearanceFields = ["theme", "accent", "systemColor"];
+
+function syncAppearance() {
+  const form = $("appearance");
+  const preview = $("appearance-preview");
+  for (const key of appearanceFields) preview.dataset[key] = form.elements[key].value;
+  const saved = state.boot?.appearance;
+  form.querySelector("button").disabled = state.busy || !state.boot?.native || form.querySelector("fieldset").disabled ||
+    appearanceFields.every((key) => form.elements[key].value === saved?.[key]);
+}
+
+const providerKinds = [["openai-compatible", "OpenAI-compatible"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["anthropic", "Anthropic"], ["ollama", "Ollama"], ["mock", "Offline mock"]];
+const profiles = () => state.boot?.preferences.providers ?? [];
+function providerOptions() {
+  const { cliProvider } = state.boot.defaults;
+  return [["", cliProvider ?? "Harness provider"], ...profiles().map((p) => [p.id, p.label])];
+}
+function modelOptions(provider) {
+  const modelList = profiles().find((item) => item.id === provider)?.models;
+  return modelList?.map((id) => [id, id]) ?? [["", state.boot.defaults.cliModel || "Provider default"]];
+}
+function choices(select, values, preferred) {
+  select.replaceChildren(...values.map(([id, label]) => new Option(label, id)));
+  if (values.some(([id]) => id === preferred)) select.value = preferred;
+}
+
+const formatTokens = new Intl.NumberFormat();
+const formatPercent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+const tokenLabels = [["promptTokens", "Input"], ["completionTokens", "Output"], ["totalTokens", "Total"]];
+
+function usageTable(rows) {
+  const table = el("dl", undefined, "usage");
+  for (const [label, value] of rows) table.append(el("dt", label), el("dd", value));
+  return table;
+}
+
+function tokenUsageTable(detailed = false) {
+  const totals = chatTokenUsage(state.session?.events, state.liveModel, state.session?.tokenUsage);
+  if (totals.availability === "unavailable") return usageTable([["Chat tokens", "Unavailable"]]);
+
+  const table = el("table", undefined, "token-usage");
+  table.createCaption().textContent = "Chat tokens";
+  const head = table.createTHead().insertRow();
+  for (const name of ["Source", ...tokenLabels.map(([, label]) => label)]) {
+    const th = el("th", name);
+    th.scope = "col";
+    head.append(th);
+  }
+  const body = table.createTBody();
+  for (const [key, name, description] of [
+    ["reported", "Reported", "Returned by the provider"],
+    ["estimated", "Estimated", "Counted locally"],
+    ["legacy", "Legacy", "Historical totals from older runs"],
+  ]) {
+    const counts = totals[key];
+    if (!Object.keys(counts).length) continue;
+    const row = body.insertRow();
+    const source = el("th", name);
+    source.scope = "row";
+    source.title = description;
+    if (detailed || key === "legacy") source.append(el("small", detailed ? description : "Historical totals"));
+    row.append(source);
+    for (const [field] of tokenLabels) {
+      const cell = row.insertCell();
+      cell.textContent = counts[field] === undefined ? "—" : formatTokens.format(counts[field]);
+      if (counts[field] === undefined) cell.setAttribute("aria-label", "Unavailable");
+    }
+  }
+  return table;
+}
+
+function renderModel() {
+  if (!state.boot) return;
+  const provider = $("provider").selectedOptions[0]?.textContent || state.boot.model?.providerName ||
+    state.boot.model?.provider || "Provider";
+  const model = $("model").selectedOptions[0]?.textContent || state.boot.model?.requested || "Provider default";
+  const metadata = latestModel(state.session?.events, state.liveModel);
+  const providerKind = profiles().find(({ id }) => id === $("provider").value)?.kind ?? state.boot.defaults.cliProvider;
+  const currentResponse = Boolean(state.liveModel) || (metadata?.providerId === providerKind && metadata?.requestedModel === model);
+  const activeModel = currentResponse && metadata?.actualModel ? metadata.actualModel : model;
+  $("provider-label").textContent = provider === activeModel ? "" : provider;
+  $("model-label").textContent = activeModel;
+  const summary = $("model-picker").firstElementChild;
+  summary.title = `${provider} / ${activeModel}. Models and token usage`;
+  const context = contextUsage(metadata);
+  const indicator = $("context-indicator");
+  indicator.hidden = !context;
+  if (context) {
+    const percent = formatPercent.format(context.utilization);
+    indicator.textContent = context.source === "estimated" ? `≈${percent}` : percent;
+    indicator.title = `Last response used ${percent} of the context window (${context.source})`;
+    indicator.setAttribute("aria-label", indicator.title);
+  }
+  summary.setAttribute("aria-label", context ? `${summary.title}. ${indicator.title}` : summary.title);
+
+  const usage = $("model-usage");
+  usage.replaceChildren();
+  if (metadata) {
+    const modelName = metadata.actualModel ?? metadata.requestedModel;
+    if (modelName || metadata.providerId) {
+      const last = responseIdentity(metadata);
+      usage.append(el("p", `Last response used ${last}`, "last-model"));
+      if (metadata.actualModel && metadata.requestedModel && metadata.actualModel !== metadata.requestedModel) {
+        usage.append(el("p", `Requested ${metadata.requestedModel}`, "muted"));
+      }
+    }
+  }
+  if (context) {
+    const fill = el("meter");
+    fill.min = 0;
+    fill.max = context.window;
+    fill.value = Math.min(context.tokens, context.window);
+    const count = `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens`;
+    fill.setAttribute("aria-label", `${count} (${context.source})`);
+    usage.append(fill, el("p", `${count} (${context.source})`, "muted"));
+  }
+  usage.append(tokenUsageTable());
+}
+
+function renderBoot() {
+  const data = state.boot;
+  const project = activeProject();
+  $("workspace-name").textContent = project?.name ?? "Choose a project";
+  $("workspace").title = project?.workspace ?? "";
+  const empty = $("empty-project");
+  empty.textContent = project ? "Start a conversation in " : "Create a project to start a conversation.";
+  if (project) empty.append(el("strong", project.name), ".");
+  $("empty-add-project").hidden = Boolean(project) || !data.native;
+  $("composer").hidden = !project;
+  $("send-hint").hidden = !project;
+  renderProjects(data.projects ?? []);
+  $("version").textContent = `Code Penguin ${data.version}`;
+  choices($("provider"), providerOptions(), state.selected?.provider ?? data.preferences.defaults?.provider);
+  choices($("model"), modelOptions($("provider").value), state.selected?.model ?? data.preferences.defaults?.model);
+  choices($("permission-mode"), modeOptions, state.permission ?? data.defaults.permission ?? "default");
+  const shortcut = data.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
+  $("send-hint").textContent = `${shortcut} to send`;
+  $("send").title = `Send message (${shortcut})`;
+  $("policy").textContent = pretty({ sandbox: data.defaults.sandbox, approvals: data.permissions, projectTrusted: data.trustProject });
+  choices($("default-provider"), providerOptions(), data.preferences.defaults?.provider);
+  choices($("default-model"), modelOptions($("default-provider").value), data.preferences.defaults?.model);
+  for (const key of ["sandbox", "permission", "maxTurns"]) {
+    $("defaults").elements[key].value = data.preferences.defaults?.[key] ?? "";
+  }
+  $("defaults").elements.enterToSend.value = String(data.defaults.enterToSend);
+  for (const key of appearanceFields) {
+    $("appearance").elements[key].value = data.appearance[key];
+    document.documentElement.dataset[key] = data.appearance[key];
+  }
+  const roster = $("agent-roster");
+  roster.replaceChildren(...data.agents.map((helper) => record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy")));
+  renderProviders();
+  renderPlugins();
+  renderServers();
+  renderSkills();
+  renderHooks();
+  const tools = data.plugins.find(({ kind }) => kind === "builtin")?.capabilities ?? [];
+  const descriptions = new Map(data.tools.map(({ name, description }) => [name, description]));
+  $("builtin-tools").replaceChildren(...tools.map((name) => record(name, descriptions.get(name))));
+  renderSources();
+  renderModel();
+  syncControls();
+}
+async function reloadBoot() {
+  state.boot = await request("/api/bootstrap");
+  renderBoot();
+}
+async function save(update) {
+  await request("/api/preferences", "PUT", update);
+  await reloadBoot();
+}
+
+function record(title, description, actions = [], status) {
+  const row = el("div", undefined, "record");
+  const copy = el("div");
+  copy.append(el("h3", title));
+  if (description) copy.append(el("p", description));
+  row.append(copy);
+  if (status) row.append(el("span", status, status === "Enabled" ? "status enabled" : "status"));
+  if (actions.length) {
+    const controls = el("div", undefined, "row-actions");
+    controls.append(...actions);
+    row.append(controls);
+  }
+  return row;
+}
+
+function editorButton(label, action, cls) {
+  const item = button(label, action, cls);
+  item.dataset.edit = "";
+  return item;
+}
+
+async function changePlugin(path, method, data) {
+  if (state.busy) throw new Error("Wait for the current operation to finish.");
+  state.busy = true;
+  syncControls();
+  try {
+    const { plugin, id } = await request(path, method, data);
+    state.boot.plugins = state.boot.plugins.filter((item) => item.kind !== "penguin" || item.id !== (plugin?.id ?? id));
+    if (plugin) state.boot.plugins.push(plugin);
+    renderPlugins();
+  } finally {
+    state.busy = false;
+    syncControls();
+  }
+}
+
+async function refreshPlugins() {
+  const previous = state.boot?.plugins;
+  if (!previous) return;
+  const inventory = await request("/api/plugins");
+  if (state.boot.plugins !== previous) return;
+  state.boot.plugins = inventory;
+  renderPlugins();
+}
+
+function installPlugin() {
+  const path = field("Plugin folder", "path", "", { required: true, placeholder: "Absolute folder path" });
+  modal("Install plugin", "Install plugin", (form) =>
+    changePlugin("/api/plugins/install", "POST", { path: form.get("path").trim() }),
+  [path, ...browsePath(path.lastElementChild, [["folder", "Choose folder…"]])],
+  "Choose the folder containing penguin-plugin.json. New plugins start disabled.");
+}
+
+const permissionNames = {
+  "tools.register": "Register tools", "commands.register": "Register commands",
+  "hooks.register": "Register hooks", "ui.register": "Register interface elements",
+  "filesystem.read": "Read files", "filesystem.write": "Write files",
+  network: "Access the network", "shell.execute": "Run shell commands",
+};
+
+function pluginPermissions(plugin) {
+  const fields = plugin.permissions.map((permission) => {
+    const label = field(permissionNames[permission] ?? permission, "granted", plugin.grantedPermissions.includes(permission), { type: "checkbox" });
+    label.lastElementChild.value = permission;
+    label.prepend(label.lastElementChild);
+    label.append(el("small", permission));
+    label.className = "plugin-permission";
+    return label;
+  });
+  modal(`Permissions for ${plugin.name}`, "Save permissions", (form) =>
+    changePlugin(`/api/plugins/${plugin.id}/permissions`, "PUT", { granted: form.getAll("granted") }), fields,
+  plugin.enabled ? "Revoking a requested permission also disables this plugin." : "Grant every requested permission to enable this plugin.");
+}
+
+function renderPlugins() {
+  const installed = state.boot.plugins.filter(({ kind }) => kind === "penguin").sort((a, b) => a.name.localeCompare(b.name));
+  const list = $("plugin-list");
+  list.replaceChildren(...installed.map((plugin) => {
+    const path = `/api/plugins/${plugin.id}`;
+    const toggle = button(plugin.enabled ? "Disable" : "Enable", () =>
+      changePlugin(path, "PATCH", { enabled: !plugin.enabled }).catch((error) => notice(error.message)));
+    const granted = plugin.permissions.filter((permission) => plugin.grantedPermissions.includes(permission)).length;
+    toggle.disabled = !plugin.enabled && (!plugin.compatible || granted !== plugin.permissions.length);
+    if (toggle.disabled) toggle.title = plugin.compatibilityError || "Grant every requested permission to enable this plugin.";
+    const actions = [toggle];
+    if (plugin.permissions.length) actions.push(button("Permissions…", () => pluginPermissions(plugin)));
+    actions.push(button("Uninstall", () => modal(`Uninstall ${plugin.name}?`, "Uninstall plugin", () =>
+      changePlugin(path, "DELETE"), [], "Remove the installed copy and its saved permissions from Penguin."), "danger"));
+    const status = plugin.error ? "Unavailable" : !plugin.compatible ? "Incompatible" : plugin.enabled ? "Enabled" : "Disabled";
+    const row = record(plugin.name, plugin.description, actions, status);
+    const details = row.firstElementChild;
+    if (!plugin.error) {
+      details.firstElementChild.append(" ", el("span", `v${plugin.version}`, "plugin-version"));
+      details.append(el("small", plugin.permissions.length ? `${granted} of ${plugin.permissions.length} permissions granted` : "No permissions requested"));
+    }
+    if (plugin.compatibilityError) details.append(el("p", plugin.compatibilityError, "plugin-issue"));
+    return row;
+  }));
+  if (!installed.length) list.append(el("p", "No Penguin plugins installed. Choose a local plugin folder to get started.", "empty-row"));
+}
+
+function renderProviders() {
+  const container = $("providers");
+  container.replaceChildren(...profiles().map((profile) => record(profile.label,
+    `${profile.models.join(", ")}${profile.hasKey ? " / Key saved" : ""}`,
+    [editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
+      modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")])));
+  if (!profiles().length) container.append(el("p", "Add the providers and models you want available in chat.", "empty-row"));
+}
+
+function providerDialog(item) {
+  const editing = Boolean(item);
+  const id = item?.id ?? "profile-" + crypto.randomUUID();
+  const fields = [
+    field("Name", "label", item?.label, { required: true, placeholder: "My model provider" }),
+    field("Provider type", "protocol", item?.kind ?? "openai-compatible", { choices: providerKinds }),
+    field("Base URL", "baseUrl", item?.baseUrl, { type: "url", placeholder: "Provider default" }),
+    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" }),
+    field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Use environment when blank" }),
+  ];
+  if (item?.hasKey) fields.push(field("Clear saved API key", "clearKey", false, { type: "checkbox" }));
+  modal(editing ? "Edit provider" : "Add provider", "Save provider", (form) =>
+    save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") }),
+  fields, state.boot.keyStorage ? "API keys are stored in the system keyring." : "Unlock a system keyring to save a key, or launch with an environment key.");
+}
+
+const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
+
+function renderServers() {
+  const container = $("servers");
+  container.replaceChildren(...state.boot.mcp.map((server) => {
+    const remote = server.transport === "http";
+    const endpoint = remote && URL.canParse(server.url) ? new URL(server.url) : null;
+    const transport = endpoint ? endpoint.protocol.slice(0, -1).toUpperCase() : remote ? "HTTP(S)" : "Local process";
+    const auth = remote
+      ? server.authHeaderName || httpAuthOptions.find(([value]) => value === server.authType)?.[1]
+      : server.authEnv;
+    const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, server.custom ? [
+      editorButton("Edit", () => mcpDialog(server)),
+      editorButton(server.disabled ? "Enable" : "Disable", () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice(error.message))),
+      editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], server.name), "danger"),
+    ] : [], server.disabled ? "Disabled" : server.custom ? "Enabled" : "From harness");
+    if (server.hasAuth) row.firstElementChild.append(el("small", `Credential saved${auth ? ` for ${auth}` : ""}`));
+    return row;
+  }));
+  if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
+}
+
+function renderSkills() {
+  const container = $("skills-list");
+  const empty = $("skills-empty");
+  const skills = state.boot.skills ?? [];
+  container.replaceChildren(...skills.map((skill) => record(skill.name,
+    skill.description,
+    [
+      editorButton(skill.enabled === false ? "Enable" : "Disable", () => save({ kind: "toggleSkill", id: skill.id }).catch((error) => notice(error.message))),
+      editorButton("Edit", () => skillDialog(skill)),
+      editorButton("Remove", () => modal("Remove skill?", "Remove skill", () => save({ kind: "removeSkill", id: skill.id }), [], skill.name), "danger"),
+    ], skill.enabled === false ? "Disabled" : "Enabled")));
+  empty.hidden = skills.length > 0;
+}
+
+function skillDialog(item) {
+  const id = item?.id ?? "skill-" + crypto.randomUUID();
+  const fields = [
+    field("Name", "name", item?.name, { required: true, placeholder: "Code Review" }),
+    field("Description", "description", item?.description, { placeholder: "What this skill does" }),
+    field("Instructions", "instructions", item?.instructions, { multiline: true, rows: 7, required: true }),
+    field("Tags", "tags", item?.tags?.join(", "), { placeholder: "review, quality" }),
+    field("Enabled", "enabled", item?.enabled ?? true, { type: "checkbox" }),
+  ];
+  modal(item ? "Edit skill" : "Add skill", "Save skill", (form) =>
+    save({ ...Object.fromEntries(form), kind: "skill", id }), fields);
+}
+
+function importSkill() {
+  const path = field("SKILL.md or skill folder", "path", "", { required: true });
+  modal("Import skill", "Preview skill", async (form) => {
+    const selected = form.get("path").trim();
+    const { skill, revision } = await request("/api/skills/import", "POST", { path: selected, preview: true });
+    const fields = [el("h3", skill.name)];
+    if (skill.description) fields.push(el("p", skill.description, "muted"));
+    if (skill.tags.length) fields.push(el("p", skill.tags.join(", "), "muted"));
+    fields.push(markdown(skill.instructions));
+    modal("Review skill", "Import and enable", async () => {
+      await request("/api/skills/import", "POST", { path: selected, revision });
+      await reloadBoot();
+      notice(`Imported ${skill.name}.`);
+    }, fields, "Enabled skills guide the agent on each run.");
+    return false;
+  }, [path, ...browsePath(path.lastElementChild, [["file", "Choose SKILL.md…"], ["folder", "Choose folder…"]])],
+  "Penguin imports the instructions from SKILL.md. Folder resources stay on disk.");
+}
+
+const hookEvents = [
+  ["session_start", "Session starts"], ["agent_start", "Agent starts"], ["agent_end", "Agent ends"],
+  ["tool_start", "Tool starts"], ["pre_tool", "Before tool execution"], ["post_tool", "After tool execution"],
+  ["tool_end", "Tool ends"], ["approval_request", "Approval requested"], ["stop", "Run ends"],
+  ["compact", "Context is compacted"],
+];
+
+function renderHooks() {
+  const container = $("hooks-list");
+  const empty = $("hooks-empty");
+  const hooks = state.boot.hooks ?? [];
+  const labels = new Map(hookEvents);
+  const rows = hooks.map((hook) => {
+    const row = record(labels.get(hook.event) ?? hook.event,
+      hook.matcher ? `Matches ${hook.matcher} / ${hook.timeoutMs ?? 5000} ms timeout` : `${hook.timeoutMs ?? 5000} ms timeout`, [
+      editorButton("Edit", () => hookDialog(hook)),
+      editorButton("Remove", () => modal("Remove hook?", "Remove hook", () => save({ kind: "removeHook", event: hook.event, command: hook.command }), [], hook.command), "danger"),
+    ]);
+    row.firstElementChild.append(el("code", hook.command));
+    return row;
+  });
+  container.replaceChildren(...rows);
+  empty.hidden = hooks.length > 0;
+}
+
+function hookDialog(item) {
+  const event = field("Run when", "event", item?.event ?? "pre_tool", { choices: hookEvents });
+  const command = field("Shell command", "command", item?.command, { required: true, multiline: true });
+  const matcher = field("Matcher (optional regex)", "matcher", item?.matcher);
+  const timeout = field("Timeout (ms)", "timeoutMs", item?.timeoutMs ?? 5000, { type: "number", required: true, min: 50, max: 60000 });
+  modal(item ? "Edit hook" : "Add hook", "Save hook", (form) =>
+    save({ ...Object.fromEntries(form), kind: "hook", previous: item && { event: item.event, command: item.command } }),
+  [event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
+}
+
+function mcpDialog(item) {
+  const name = field("Server name", "name", item?.name, { required: true, placeholder: "workspace-tools" });
+  name.lastElementChild.readOnly = Boolean(item);
+  const transport = field("Connection", "transport", item?.transport ?? "stdio", { choices: [["stdio", "Local process (stdio)"], ["http", "Remote server (HTTP or HTTPS)"]] });
+  const command = field("Executable", "command", item?.command, { placeholder: "/path/to/server" });
+  const args = field("Arguments", "args", item?.args?.join("\n"), { multiline: true, placeholder: "One argument per line" });
+  const url = field("Server URL", "url", item?.url, { type: "url", placeholder: "https://server.example/mcp" });
+  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType : "", { choices: httpAuthOptions });
+  const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
+  const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv, {
+    placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
+  });
+  const authToken = field("Credential", "authToken", "", { type: "password" });
+  const credential = authToken.lastElementChild;
+  const help = el("p", undefined, "mcp-auth-help muted");
+  help.id = "mcp-auth-help";
+  credential.setAttribute("aria-describedby", help.id);
+  credential.autocomplete = "new-password";
+  const update = () => {
+    const http = transport.lastElementChild.value === "http";
+    const method = authType.lastElementChild.value;
+    const envName = authEnv.lastElementChild.value.trim();
+    const saved = item?.hasAuth && item.transport === transport.lastElementChild.value && (http
+      ? method === item.authType && url.lastElementChild.value.trim() === item.url &&
+        (method !== "header" || authHeaderName.lastElementChild.value.trim() === item.authHeaderName)
+      : envName === item.authEnv && command.lastElementChild.value.trim() === item.command &&
+        JSON.stringify(args.lastElementChild.value.trim().split("\n").filter(Boolean)) === JSON.stringify(item.args ?? []));
+    command.hidden = args.hidden = http;
+    url.hidden = !http;
+    authType.hidden = !http;
+    authHeaderName.hidden = !http || method !== "header";
+    authEnv.hidden = http;
+    authToken.hidden = http ? !method : !envName;
+    command.lastElementChild.required = !http;
+    url.lastElementChild.required = http;
+    authEnv.lastElementChild.disabled = http;
+    command.lastElementChild.disabled = args.lastElementChild.disabled = http;
+    url.lastElementChild.disabled = authType.lastElementChild.disabled = !http;
+    authHeaderName.lastElementChild.disabled = authHeaderName.hidden;
+    authHeaderName.lastElementChild.required = !authHeaderName.hidden;
+    credential.disabled = authToken.hidden;
+    credential.required = !credential.disabled && !saved;
+    credential.placeholder = saved ? "••••••••" : "";
+    if (authToken.hidden) {
+      help.textContent = item?.hasAuth ? "Saving will remove the stored credential." : http ? "" : "Penguin passes the credential only to this server’s process.";
+    } else if (saved) {
+      help.textContent = "Leave this blank to keep the saved credential.";
+    } else {
+      help.textContent = state.boot.keyStorage ? "Penguin encrypts this credential using the system keyring." : "Unlock your system keyring to save a new credential.";
+    }
+    help.hidden = !help.textContent;
+  };
+  transport.lastElementChild.onchange = authType.lastElementChild.onchange = () => {
+    credential.value = "";
+    update();
+  };
+  for (const input of [authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
+  update();
+  modal(item ? "Edit MCP server" : "Add MCP server", "Save server", (form) =>
+    save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? false }),
+  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, help]);
+  (item ? transport : name).lastElementChild.focus();
+}
+
+function renderAgents() {
+  const running = [...state.agents.values()];
+  $("agent-count").textContent = running.filter((agent) => !agent.done).length || "";
+  const live = $("agent-live");
+  live.replaceChildren(...running.map((agent) => agentRow(agent, true)));
+  $("agent-history").replaceChildren(...state.agentHistory.map((agent) => agentRow(agent)));
+  if (!running.length && !state.agentHistory.length) $("agent-history").append(el("p", "Delegated tasks appear here as your chats run.", "empty-row"));
+}
+
+function agentRow(agent, live = false) {
+  const row = el("div", undefined, "record");
+  const detail = el("details");
+  const name = agent.name ?? agent.agent;
+  detail.append(el("summary", `${name} / ${!live || agent.done ? agent.success ? "Completed" : "Unsuccessful" : "Running"}`));
+  if (agent.prompt) detail.append(el("p", agent.prompt));
+  if (agent.output || agent.error || live) {
+    const output = el("pre", agent.output || agent.error || agent.partial || "");
+    if (live) output.dataset.agentOutput = agent.id;
+    output.hidden = !output.textContent;
+    detail.append(output);
+  }
+  if (agent.toolsUsed?.length) detail.append(el("p", agent.toolsUsed.join(", ")));
+  for (const event of agent.events ?? []) detail.append(el("pre", event));
+  row.append(detail);
+  if (agent.session) row.append(button("Open chat", () => openSession(agent.session)));
+  return row;
+}
+
+async function refreshAgents() {
+  const projectId = activeProject()?.id;
+  const history = projectId ? await request(`/api/agents?projectId=${encodeURIComponent(projectId)}`) : [];
+  if (projectId !== activeProject()?.id) return;
+  state.agentHistory = history;
+  for (const [id, agent] of state.agents) {
+    if (agent.done && state.agentHistory.some((item) => item.session === agent.session &&
+        item.agent === agent.name && item.output === agent.output)) state.agents.delete(id);
+  }
+  renderAgents();
+}
+
+function approve(data) {
+  if (state.view !== "chat") show("chat");
+  const panel = el("section", undefined, "approval");
+  panel.append(el("h3", `Allow ${data.tool}?`), el("pre", pretty(data.args)));
+  const controls = el("div", undefined, "row-actions");
+  for (const [label, allow] of [["Deny", false], ["Allow once", true]]) {
+    controls.append(button(label, async () => {
+      for (const child of controls.children) child.disabled = true;
+      try { await request("/api/approval", "POST", { id: data.id, allow }); }
+      catch (error) { notice(error.message); for (const child of controls.children) child.disabled = false; }
+    }, allow ? "primary" : ""));
+  }
+  panel.append(controls);
+  $("approval").replaceChildren(panel);
+}
+async function stream(path, input, event) {
+  const response = await request(path, "POST", input, true);
+  let buffer = "";
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) if (line) event(JSON.parse(line));
+  }
+}
+
+async function runChat(prompt, continueSession = false) {
+  const projectId = state.session?.projectId ?? activeProject()?.id;
+  if (state.busy || !projectId) return;
+  state.busy = true;
+  state.tracking++;
+  const previous = state.session;
+  const toolCalls = new Map();
+  let runningTool;
+  let incoming;
+  let text = "";
+  let frame = 0;
+  let sent = false;
+  let finished = false;
+  state.logs = [];
+  state.liveModel = null;
+  renderModel();
+  $("run-status").textContent = "Starting…";
+  $("run-status").dataset.state = "active";
+  if (!continueSession) $("prompt").value = "";
+  $("empty").hidden = true;
+  syncControls();
+  function append(item) {
+    const scroll = $("scroll");
+    const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
+    if (item) $("messages").append(item);
+    if (follow) scroll.scrollTop = scroll.scrollHeight;
+  }
+  function finishDelta() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    incoming?.remove();
+    incoming = null;
+    text = "";
+  }
+  function getTool(call) {
+    let tool = toolCalls.get(call.id);
+    if (!tool) {
+      tool = toolActivity(call);
+      toolCalls.set(call.id, tool);
+      append(tool.row);
+    }
+    return tool;
+  }
+  try {
+    if (!state.session && state.draftAttachments.length) {
+      const title = prompt.replace(/\s+/g, " ").slice(0, 80);
+      const { id, attachments } = await request("/api/sessions", "POST", {
+        title, model: $("model").value, projectId, attachments: state.draftAttachments,
+      });
+      state.session = { id, title, projectId, events: [], attachments };
+      state.draftAttachments = [];
+      $("breadcrumb").textContent = title;
+      $("chat-actions").hidden = state.view !== "chat";
+    }
+    if (state.session?.title === "New chat" && !transcript(state.session.events).length && !state.session.renamed) {
+      const title = prompt.replace(/\s+/g, " ").slice(0, 80);
+      await request(`/api/sessions/${state.session.id}`, "PATCH", { title });
+      state.session.title = title;
+      const current = state.sessions.find(({ id }) => id === state.session.id);
+      if (current) current.title = title;
+      renderSessions();
+      $("breadcrumb").textContent = title;
+    }
+    await stream("/api/run", {
+      prompt, session: state.session?.id, projectId, continueSession,
+      options: { provider: $("provider").value, model: $("model").value, "permission-mode": $("permission-mode").value },
+    }, ({ type, data, at }) => {
+      if (type === "started") {
+        state.run = data.id;
+        syncControls();
+      } else if (type === "session" && state.session?.id !== data) {
+        state.session = { id: data, projectId, title: prompt.slice(0, 80), events: [] };
+        state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
+        renderSessions();
+        $("breadcrumb").textContent = state.session.title;
+        $("chat-actions").hidden = state.view !== "chat";
+      } else if (type === "model_usage") {
+        state.liveModel = data;
+        renderModel();
+      } else if (type === "delta") {
+        $("run-status").textContent = "Generating…";
+        text += data;
+        if (!frame) frame = requestAnimationFrame(() => {
+          frame = 0;
+          const scroll = $("scroll");
+          const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
+          if (!incoming) {
+            incoming = messageNode({ role: "assistant", content: text });
+            append(incoming);
+          } else incoming.querySelector(".markdown").replaceWith(markdown(text));
+          if (follow) scroll.scrollTop = scroll.scrollHeight;
+        });
+      } else if (type === "message") {
+        if (data.role === "assistant") {
+          finishDelta();
+          toolCalls.clear();
+        }
+        if (data.role === "user") {
+          sent = true;
+          $("run-status").textContent = "Generating…";
+        }
+        if (data.role === "tool") {
+          finishTool(getTool({ id: data.toolCallId }), data.content);
+          runningTool = undefined;
+          $("run-status").textContent = "Generating…";
+        } else {
+          append(messageNode(data, state.liveModel));
+          for (const call of data.toolCalls ?? []) getTool(call);
+        }
+      } else if (type === "tool_start") {
+        runningTool = getTool(data);
+        runningTool.set("Running");
+        $("run-status").textContent = `Running ${data.name}…`;
+      } else if (type === "tool_end") {
+        toolCalls.get(data.id)?.set("Completed");
+      } else if (type === "tool_error") {
+        toolCalls.get(data.id)?.set("Failed", data.error, true);
+      } else if (type === "approval") {
+        $("run-status").textContent = "Waiting for approval";
+        $("run-status").dataset.state = "approval";
+        runningTool?.set("Needs approval");
+        approve(data);
+      } else if (type === "approval_closed") {
+        $("approval").replaceChildren();
+        $("run-status").dataset.state = "active";
+        $("run-status").textContent = "Running tool…";
+        runningTool?.set("Running");
+      } else if (type === "agent_started") {
+        state.agents.set(data.id, { ...data, at, session: state.session?.id, events: [] });
+        renderAgents();
+      } else if (type === "agent_event") {
+        const agent = state.agents.get(data.id);
+        const { type: kind, data: payload } = data.event;
+        if (agent && ["tool_start", "tool_end", "tool_error"].includes(kind)) {
+          agent.events.push(`${kind === "tool_start" ? "Running" : kind === "tool_end" ? "Finished" : "Error"} ${payload.name ?? payload.tool}`);
+          if (agent.events.length > 40) agent.events.shift();
+          renderAgents();
+        }
+      } else if (type === "agent_delta") {
+        const agent = state.agents.get(data.id);
+        if (agent) {
+          agent.partial = ((agent.partial ?? "") + data.text).slice(-20000);
+          const output = document.querySelector(`[data-agent-output="${CSS.escape(data.id)}"]`);
+          if (output) {
+            output.hidden = false;
+            output.textContent = agent.partial;
+          }
+        }
+      } else if (type === "agent_finished") {
+        const agent = state.agents.get(data.id);
+        state.agents.set(data.id, { ...agent, ...data, done: true });
+        renderAgents();
+      } else if (type === "result") {
+        if (data.stopReason === "max-turns") notice("The run reached its model turn limit.");
+      } else if (type === "error") {
+        notice(typeof data === "string" ? data : pretty(data));
+      } else if (type === "finished") {
+        finished = true;
+        $("run-status").textContent = data.stopped ? "Stopped" : data.code ? "Run failed" : "";
+      }
+      if (["log", "tool_start", "tool_end", "tool_error", "approval_closed", "error"].includes(type)) {
+        state.logs.push({ type, data, at });
+        if (state.logs.length > 100) state.logs.shift();
+      }
+    });
+    if (!finished) throw new Error("The connection closed before the run ended.");
+  } catch (error) {
+    notice(error.message);
+    $("run-status").textContent = "Run interrupted";
+    if (!sent && !continueSession && !$("prompt").value) $("prompt").value = prompt;
+  } finally {
+    const partial = text;
+    finishDelta();
+    $("approval").replaceChildren();
+    delete $("run-status").dataset.state;
+    for (const tool of toolCalls.values()) {
+      if (!["completed", "failed"].includes(tool.row.dataset.state)) tool.set("Interrupted");
+    }
+    state.run = null;
+    try {
+      if (state.session?.id) {
+        state.session = await request(`/api/sessions/${state.session.id}`);
+        const scroll = $("scroll");
+        const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
+        renderMessages();
+        if (follow) scroll.scrollTop = scroll.scrollHeight;
+      } else state.session = previous;
+      state.liveModel = null;
+      await refreshSessions();
+      if (state.view === "agents") {
+        await refreshAgents();
+      }
+    } catch (error) { notice(error.message); }
+    if (partial) append(activity("Partial reply / Interrupted", partial));
+    state.busy = false;
+    $("stop").disabled = false;
+    syncControls();
+    $("empty").hidden = $("messages").children.length > 0;
+    renderModel();
+    renderSources();
+    void refreshMemory();
+  }
+}
+
+async function discover() {
+  state.busy = true;
+  syncControls();
+  const result = $("mcp-result");
+  const status = el("p", "Checking configured servers…", "muted");
+  result.replaceChildren(status);
+  let hasResults = false;
+  try {
+    await stream("/api/tools", { projectId: activeProject()?.id }, ({ type, data }) => {
+      if (type === "tools") {
+        hasResults = true;
+        const tools = data.filter((tool) => tool.name.startsWith("mcp__"));
+        status.textContent = tools.length ? `${tools.length} MCP tool${tools.length === 1 ? "" : "s"} available` : "No MCP tools were returned.";
+        for (const tool of tools) result.append(activity(tool.name, tool.description));
+      } else if (type === "error" || type === "log") {
+        result.append(el("p", typeof data === "string" ? data : pretty(data), "connection-issue"));
+      }
+    });
+    if (!hasResults) status.textContent = "Connection check ended before returning tools.";
+  } catch (error) { status.textContent = error.message; }
+  finally { state.busy = false; syncControls(); }
+}
+
+for (const nav of document.querySelectorAll("[data-view]")) nav.onclick = () => show(nav.dataset.view);
+$("menu").onclick = () => $("menu").setAttribute("aria-expanded", $("sidebar").classList.toggle("open"));
+$("new").onclick = newChat;
+$("search").oninput = renderSessions;
+$("refresh-memory").onclick = refreshMemory;
+$("add-note").onclick = () => noteEditor();
+$("import-note").onclick = importNote;
+$("prompt").oninput = syncDraft;
+for (const starter of document.querySelectorAll("[data-prompt]")) {
+  starter.onclick = () => {
+    $("prompt").value = starter.dataset.prompt;
+    $("prompt").focus();
+    syncDraft();
+  };
+}
+$("alert").lastElementChild.onclick = () => { $("alert").hidden = true; };
+$("dialog-x").onclick = $("cancel").onclick = () => $("dialog").close();
+$("dialog").addEventListener("cancel", (event) => {
+  if ($("cancel").disabled) event.preventDefault();
+});
+$("add-project").onclick = $("empty-add-project").onclick = () => projectEditor();
+$("rename-project").onclick = () => projectEditor(activeProject());
+$("delete-project").onclick = () => {
+  const project = activeProject();
+  modal("Delete project?", "Delete project", () => changeProject(`/api/projects/${project.id}`, "DELETE"), [],
+    `Remove “${project.name}” from the project list. Its source files, notes and conversations remain on disk.`);
+};
+$("attach").onclick = $("edit-attachments").onclick = () => sourceEditor(false);
+$("edit-project-sources").onclick = () => sourceEditor(true);
+$("provider").onchange = () => {
+  choices($("model"), modelOptions($("provider").value));
+  state.selected = { provider: $("provider").value, model: $("model").value };
+  renderModel();
+};
+$("model").onchange = () => {
+  state.selected = { provider: $("provider").value, model: $("model").value };
+  renderModel();
+};
+$("default-provider").onchange = () => choices($("default-model"), modelOptions($("default-provider").value));
+$("defaults").onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
+    state.selected = null;
+    state.permission = undefined;
+    renderBoot();
+    notice("Run defaults saved.");
+  } catch (error) { notice(error.message); }
+};
+$("appearance").onchange = () => {
+  $("appearance-status").textContent = "";
+  syncAppearance();
+};
+$("appearance").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (form.querySelector("button").disabled) return;
+  const appearance = Object.fromEntries(new FormData(form));
+  const controls = [...form.querySelectorAll("fieldset")];
+  for (const group of controls) group.disabled = true;
+  form.querySelector("button").disabled = true;
+  try {
+    await request("/api/preferences", "PUT", { ...appearance, kind: "appearance" });
+    state.boot.appearance = appearance;
+    for (const key of appearanceFields) document.documentElement.dataset[key] = appearance[key];
+    $("appearance-status").textContent = "Appearance saved.";
+  } catch (error) { $("appearance-status").textContent = error.message; }
+  finally {
+    for (const group of controls) group.disabled = false;
+    syncAppearance();
+  }
+};
+$("add-provider").onclick = () => providerDialog();
+$("install-plugin").onclick = installPlugin;
+$("add-mcp").onclick = () => mcpDialog();
+$("add-skill").onclick = () => skillDialog();
+$("import-skill").onclick = importSkill;
+$("add-hook").onclick = () => hookDialog();
+$("discover").onclick = discover;
+$("composer").onsubmit = (event) => {
+  event.preventDefault();
+  const prompt = $("prompt").value.trim();
+  if (prompt) void runChat(prompt);
+};
+$("stop").onclick = async () => {
+  $("stop").disabled = true;
+  try { await request("/api/stop", "POST", { id: state.run }); }
+  catch (error) { notice(error.message); $("stop").disabled = false; }
+};
+$("rename").onclick = () => {
+  const { title, id } = state.session;
+  const name = field("Chat name", "title", title, { required: true });
+  name.lastElementChild.maxLength = 100;
+  modal("Rename chat", "Rename chat", async (form) => {
+    await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
+    await openSession(id);
+    state.session.renamed = true;
+    await refreshSessions();
+  }, [name]);
+};
+$("delete").onclick = () => {
+  const { title, id } = state.session;
+  modal("Delete chat?", "Delete chat", async () => {
+    await request(`/api/sessions/${id}`, "DELETE");
+    state.session = null;
+    state.liveModel = null;
+    state.draftAttachments = [];
+    renderChat();
+    await refreshSessions();
+  }, [], `Permanently delete “${title}” and its transcript.`);
+};
+$("export").onclick = async () => {
+  try {
+    const { id } = state.session;
+    const response = await request(`/api/sessions/${id}/export`, "GET", undefined, true);
+    const url = URL.createObjectURL(await response.blob());
+    const link = el("a");
+    link.href = url;
+    link.download = `penguin-${id}.md`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1200);
+  } catch (error) { notice(error.message); }
+};
+$("usage-open").onclick = $("usage-details").onclick = () => {
+  const events = transcript(state.session?.events);
+  const usage = usageTable([["Messages", events.length], ["Tool calls", events.filter((item) => item.role === "tool").length]]);
+  const logs = state.logs.length ? [activity("Latest run log", state.logs)] : [];
+  $("model-picker").open = false;
+  $("chat-actions").open = false;
+  modal("Chat usage", "Done", () => {}, [usage, tokenUsageTable(true), ...logs]);
+  $("cancel").hidden = true;
+};
+const transientMenus = ["chat-actions", "project-picker", "model-picker"].map($);
+document.addEventListener("keydown", (event) => {
+  if ($("dialog").open) return;
+  const openMenu = transientMenus.find((menu) => menu.open);
+  if (event.key === "Escape" && openMenu) {
+    openMenu.open = false;
+    openMenu.firstElementChild.focus();
+    return;
+  }
+  if (event.key === "Escape" && $("sidebar").classList.contains("open")) {
+    $("menu").click();
+    $("menu").focus();
+  }
+  if (!(event.ctrlKey || event.metaKey)) return;
+  if (event.key.toLowerCase() === "n") { event.preventDefault(); newChat(); }
+});
+$("prompt").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || state.busy) return;
+  const modified = event.ctrlKey || event.metaKey;
+  if (modified !== Boolean(state.boot?.defaults.enterToSend)) {
+    event.preventDefault();
+    $("composer").requestSubmit();
+  }
+});
+document.addEventListener("click", (event) => {
+  for (const menu of transientMenus) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+  if ($("sidebar").classList.contains("open") && !$("sidebar").contains(event.target) && !$("menu").contains(event.target)) {
+    $("menu").click();
+  }
+});
+
+$("permission-mode").onchange = () => {
+  state.permission = $("permission-mode").value;
+};
+
+document.addEventListener("contextmenu", (event) => {
+  const showMenu = window.penguinDesktop?.showContextMenu;
+  if (!showMenu || !(event.target instanceof Element)) return;
+  const field = event.target.closest("textarea, input");
+  const textField = field && !field.disabled && (field instanceof HTMLTextAreaElement ||
+    ["text", "search", "url", "tel", "email", "password", "number"].includes(field.type));
+  const editable = (textField && !field.readOnly) || event.target.isContentEditable;
+  const roles = editable ? ["cut", "copy", "paste", "selectAll"] : ["copy", "selectAll"];
+  const actions = roles.map((role) => ({ role }));
+  event.preventDefault();
+  if (textField) field.focus();
+  let { clientX: x, clientY: y } = event;
+  if (!x && !y) {
+    const bounds = event.target.getBoundingClientRect();
+    x = bounds.left;
+    y = bounds.bottom;
+  }
+  void showMenu({ x, y, actions }).catch((error) => notice(error.message));
+});
+
+void reloadBoot().then(() => Promise.all([refreshSessions(), refreshMemory()])).catch((error) => notice(error.message));

@@ -6,10 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   createSession,
+  createSessionBranch,
   appendSessionEvent,
   loadSession,
   listSessions,
   exportSessionMarkdown,
+  updateSessionAttachments,
+  summarizeTokenUsage,
 } from "../../src/sessions/index.ts";
 
 const tmpDirs = [];
@@ -78,6 +81,71 @@ test("appendSessionEvent appends event and loadSession reconstructs messages", a
   assert.deepEqual(loaded.messages[1].tool_calls, [{ name: "bash", args: { cmd: "echo hi" } }]);
   assert.equal(loaded.messages[2].role, "tool");
   assert.equal(loaded.messages[2].tool_call_id, "tc-1");
+});
+
+test("conversation attachments persist in session metadata and remain editable", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const attachments = [{ id: "source-1", name: "shared", path: tmpDir(), kind: "folder" }];
+  const session = await createSession({ workspace, model: "mock", penguinHome: home, attachments });
+  assert.deepEqual((await loadSession({ id: session.id, penguinHome: home })).attachments, attachments);
+  assert.equal((await listSessions({ penguinHome: home }))[0].attachmentCount, 1);
+
+  await updateSessionAttachments(session, []);
+  const updated = await loadSession({ id: session.id, penguinHome: home });
+  assert.deepEqual(updated.attachments, []);
+  assert.equal((await listSessions({ penguinHome: home }))[0].attachmentCount, 0);
+});
+
+test("project chats are filterable and keep conversation attachments separate", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const source = { id: "chat-only", name: "note", path: tmpDir(), kind: "file" };
+  const first = await createSession({ workspace, model: "mock", penguinHome: home, projectId: "project-one", attachments: [source] });
+  const second = await createSession({ workspace, model: "mock", penguinHome: home, projectId: "project-two" });
+
+  assert.equal((await loadSession({ id: first.id, penguinHome: home })).projectId, "project-one");
+  assert.deepEqual((await loadSession({ id: first.id, penguinHome: home })).attachments, [source]);
+  assert.deepEqual((await loadSession({ id: second.id, penguinHome: home })).attachments, []);
+  assert.deepEqual((await listSessions({ penguinHome: home, projectId: "project-one" })).map(({ id }) => id), [first.id]);
+  assert.deepEqual((await listSessions({ penguinHome: home, projectId: "project-two" })).map(({ id }) => id), [second.id]);
+});
+
+test("session branches copy only a selected prefix and preserve parent metadata", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir();
+  const source = await createSession({ workspace, model: "mock", penguinHome: home, projectId: "project-one", title: "Parent" });
+  await appendSessionEvent(source, { type: "user", role: "user", content: "First prompt" });
+  await appendSessionEvent(source, { type: "assistant", role: "assistant", content: "First answer" });
+  await appendSessionEvent(source, { type: "user", role: "user", content: "Original second prompt" });
+  await appendSessionEvent(source, { type: "assistant", role: "assistant", content: "Original second answer" });
+
+  const branch = await createSessionBranch({ source, eventCount: 2, branchType: "edit", branchFromEventIndex: 2, penguinHome: home });
+  await appendSessionEvent(branch, { type: "user", role: "user", content: "Edited second prompt" });
+  const saved = await loadSession({ id: branch.id, penguinHome: home });
+  assert.deepEqual(saved.messages.map(({ content }) => content), ["First prompt", "First answer", "Edited second prompt"]);
+  assert.equal(saved.parentSessionId, source.id);
+  assert.equal(saved.branchType, "edit");
+  assert.equal(saved.branchFromEventIndex, 2);
+  assert.deepEqual((await listSessions({ penguinHome: home })).find(({ id }) => id === branch.id).parentSessionId, source.id);
+  assert.deepEqual((await loadSession({ id: source.id, penguinHome: home })).messages.map(({ content }) => content), [
+    "First prompt", "First answer", "Original second prompt", "Original second answer",
+  ]);
+  await assert.rejects(createSessionBranch({ source, eventCount: 99, branchType: "fork", branchFromEventIndex: 2, penguinHome: home }), /Invalid session branch position/);
+});
+
+test("token usage keeps historical provenance unknown and reports unavailable separately", () => {
+  assert.deepEqual(summarizeTokenUsage([
+    { type: "meta", timestamp: "2026-01-01", runUsage: { promptTokens: 7, completionTokens: 2 } },
+    { type: "meta", timestamp: "2026-01-02", runUsageDetails: {
+      reported: { promptTokens: 11 }, estimated: { completionTokens: 3 },
+    } },
+  ]), {
+    reported: { promptTokens: 11 }, estimated: { completionTokens: 3 }, legacy: { promptTokens: 7, completionTokens: 2 }, availability: "available",
+  });
+  assert.deepEqual(summarizeTokenUsage([{ type: "user", timestamp: "2026-01-01", content: "hi" }]), {
+    reported: {}, estimated: {}, legacy: {}, availability: "unavailable",
+  });
 });
 
 test("listSessions returns metas sorted by updatedAt", async () => {

@@ -23,6 +23,7 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
+import { readProviderEvents, requestSignal } from "./stream.js";
 
 export interface AnthropicOptions {
   baseUrl?: string;
@@ -98,6 +99,7 @@ export class AnthropicProvider implements LlmProvider {
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
+    if (req.onDelta) body.stream = true;
 
     let res: Response;
     try {
@@ -105,7 +107,7 @@ export class AnthropicProvider implements LlmProvider {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: requestSignal(this.timeoutMs, req.signal),
       });
     } catch (error) {
       if (isAbortError(error)) throw error;
@@ -119,6 +121,51 @@ export class AnthropicProvider implements LlmProvider {
       throw new ProviderHttpError(res.status, safeBody);
     }
 
+    if (req.onDelta && res.headers.get("content-type")?.includes("text/event-stream")) {
+      const content: Array<Record<string, unknown>> = [];
+      const args = new Map<number, string>();
+      const usage: Record<string, unknown> = {};
+      let finish: string | undefined;
+      let stopped = false;
+      let actualModel: string | undefined;
+      let contextWindow: number | undefined;
+      for await (const event of readProviderEvents(res)) {
+        if (event.type === "message_start") {
+          Object.assign(usage, event.message?.usage);
+          if (typeof event.message?.model === "string") actualModel = event.message.model;
+          contextWindow = numOrUndef(event.message?.context_window) ?? contextWindow;
+        }
+        if (event.type === "content_block_start" && Number.isInteger(event.index)) {
+          const block = event.content_block;
+          if (isRecord(block)) {
+            content[event.index] = block;
+            if (block.type === "text" && typeof block.text === "string" && block.text) req.onDelta(block.text);
+          }
+        }
+        if (event.type === "content_block_delta" && content[event.index]) {
+          const delta = event.delta;
+          if (typeof delta?.text === "string") {
+            content[event.index].text += delta.text;
+            req.onDelta(delta.text);
+          }
+          if (typeof delta?.partial_json === "string") {
+            args.set(event.index, (args.get(event.index) ?? "") + delta.partial_json);
+          }
+        }
+        if (event.type === "message_delta") {
+          finish = event.delta?.stop_reason;
+          Object.assign(usage, event.usage);
+        }
+        if (event.type === "message_stop") stopped = true;
+      }
+      if (!stopped) throw new ProviderResponseError("Anthropic stream ended before the turn finished.");
+      for (const [index, raw] of args) {
+        try { content[index].input = JSON.parse(raw); } catch {
+          throw new ProviderResponseError("Anthropic returned invalid tool arguments.");
+        }
+      }
+      return normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status);
+    }
     const text = await readResponseBody(res);
     let data: Record<string, unknown>;
     try {
@@ -256,15 +303,16 @@ function normalizeAnthropicResponse(
   return {
     content,
     toolCalls,
+    model: typeof data.model === "string" ? data.model.slice(0, 200) : undefined,
+    contextWindow: numOrUndef(data.context_window) ?? numOrUndef(usage?.context_window),
     finishReason: typeof data.stop_reason === "string" ? data.stop_reason : "stop",
     usage: usage
       ? {
           promptTokens,
           completionTokens,
-          totalTokens:
-            promptTokens !== undefined && completionTokens !== undefined
-              ? promptTokens + completionTokens
-              : undefined,
+          ...(numOrUndef(usage.total_tokens) !== undefined
+            ? { totalTokens: numOrUndef(usage.total_tokens) }
+            : {}),
         }
       : undefined,
   };

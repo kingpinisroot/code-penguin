@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en" data-theme="system" data-accent="green" data-system-color="penguin">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Code Penguin</title>
+  <link rel="icon" href="/penguin.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+      <div class="brand"><img src="/penguin.svg" alt="" width="32" height="32"><strong>Code Penguin</strong></div>
+      <div class="sidebar-body">
+        <div class="workspace-picker">
+          <span id="project-label" class="rail-label">Project</span>
+          <details id="project-picker">
+            <summary id="workspace" aria-labelledby="project-label workspace-name"><span class="folder" aria-hidden="true">▱</span><span id="workspace-name">Connecting…</span><span aria-hidden="true">⌄</span></summary>
+            <div class="action-menu" id="project-menu">
+              <div id="projects"></div>
+              <button id="add-project" class="quiet-button" type="button" data-edit disabled>New project…</button>
+              <button id="rename-project" class="quiet-button" type="button" disabled>Rename project…</button>
+              <button id="delete-project" class="quiet-button danger" type="button" disabled>Delete project…</button>
+            </div>
+          </details>
+          <nav class="project-nav" aria-label="Project views">
+            <button id="files-open" data-view="files" disabled><span class="nav-icon" aria-hidden="true">▱</span><span>Files and sources</span><small id="source-count"></small></button>
+            <button id="memory-open" data-view="memory" disabled><span class="nav-icon" aria-hidden="true">▧</span><span>Project memory</span><small id="memory-count"></small></button>
+          </nav>
+        </div>
+        <button id="new" class="new" type="button" disabled><span aria-hidden="true">+</span> New chat <kbd>Ctrl N</kbd></button>
+        <div class="history">
+          <label class="rail-label" for="search">Conversations</label>
+          <input id="search" type="search" placeholder="Search chats">
+          <div id="sessions"></div>
+        </div>
+      </div>
+      <details id="plugin-nav" class="plugin-nav">
+        <summary><span class="nav-icon" aria-hidden="true">⌘</span>Plugins</summary>
+        <nav aria-label="Plugins">
+          <button data-view="plugins"><span>Installed plugins</span></button>
+          <button data-view="mcp"><span>MCP servers</span></button>
+          <button data-view="builtin"><span>Built-in tools</span></button>
+          <button data-view="skills"><span>Skills</span></button>
+          <button data-view="agents"><span>Agents</span><small id="agent-count"></small></button>
+          <button data-view="hooks"><span>Hooks</span></button>
+        </nav>
+      </details>
+      <footer class="workspace-footer">
+        <nav aria-label="Workspace views">
+          <button data-view="chat" aria-current="page"><span class="nav-icon" aria-hidden="true">▤</span><span>Chat</span></button>
+          <button data-view="settings"><span class="nav-icon" aria-hidden="true">⚙</span><span>Settings</span></button>
+        </nav>
+        <div id="version"></div>
+      </footer>
+    </aside>
+    <main>
+      <header class="titlebar">
+        <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">☰</button>
+        <div class="trail"><span id="area">Chat</span><span id="breadcrumb"></span></div>
+        <div class="titlebar-actions">
+          <span id="run-status" role="status"></span>
+          <details id="chat-actions" hidden>
+            <summary class="icon" aria-label="Conversation actions" title="Conversation actions">⋯</summary>
+            <div class="action-menu">
+              <button id="usage-open" class="quiet-button">View usage</button>
+              <button id="rename" class="quiet-button">Rename chat</button>
+              <button id="export" class="quiet-button">Export Markdown</button>
+              <button id="delete" class="quiet-button danger">Delete chat</button>
+            </div>
+          </details>
+        </div>
+      </header>
+      <div id="alert" role="status" hidden><span></span><button aria-label="Dismiss message">×</button></div>
+      <section id="chat" class="view chat" aria-label="Chat">
+        <div id="branch-origin" class="branch-origin" hidden></div>
+        <div id="scroll" class="chat-scroll">
+          <div class="chat-inner">
+            <div id="empty" class="empty">
+              <div class="empty-mark"><img src="/penguin.svg" alt="" width="64" height="64"></div>
+              <div>
+                <h1>What are we working on?</h1>
+                <p id="empty-project">Choose a project to start a conversation.</p>
+                <button id="empty-add-project" type="button" data-edit hidden>New project…</button>
+              </div>
+            </div>
+            <div id="messages" role="log" aria-label="Conversation"></div>
+          </div>
+        </div>
+        <div class="composer-wrap">
+          <div id="approval" aria-live="polite"></div>
+          <form id="composer" class="composer">
+            <label class="sr-only" for="prompt">Message Code Penguin</label>
+            <textarea id="prompt" placeholder="Ask Code Penguin…" rows="2" maxlength="48000" required></textarea>
+            <div class="composer-controls">
+              <button id="attach" type="button" class="quiet-button" disabled>Attach files</button>
+              <details id="model-picker">
+                <summary title="Models and token usage"><span id="provider-label"></span><span id="model-label">Model</span><span id="context-indicator" hidden></span><span aria-hidden="true">⌄</span></summary>
+                <div class="model-popover">
+                  <label for="provider">Provider</label><select id="provider" disabled></select>
+                  <label for="model">Model</label><select id="model" disabled></select>
+                  <div id="model-usage"></div>
+                  <button id="usage-details" type="button" class="quiet-button">Chat usage</button>
+                </div>
+              </details>
+              <label class="sr-only" for="permission-mode">Permission mode</label>
+              <select id="permission-mode" title="Permission mode for new runs"></select>
+              <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled>↑</button>
+              <button id="stop" type="button" class="stop" hidden>Stop</button>
+            </div>
+          </form>
+          <div class="compose-meta"><span id="send-hint"></span></div>
+          <div class="starters" aria-label="Suggested prompts">
+            <button type="button" data-prompt="Give me a tour of this codebase. Where should I start?">Explore the codebase</button>
+            <button type="button" data-prompt="Review my working changes and flag anything I should address.">Review my changes</button>
+            <button type="button" data-prompt="Help me plan a change. I want to ">Plan a change</button>
+          </div>
+        </div>
+      </section>
+      <section id="files" class="view sheet" aria-labelledby="files-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="files-title">Files and sources</h1><p id="project-path"></p></div>
+          <section aria-labelledby="project-sources-title">
+            <div class="section-actions"><h2 id="project-sources-title">Project sources</h2><button id="edit-project-sources" type="button" disabled>Edit sources</button></div>
+            <p class="muted">Available to every chat in this project.</p>
+            <div id="project-sources"></div>
+          </section>
+          <section class="section-block" aria-labelledby="attachments-title">
+            <div class="section-actions"><h2 id="attachments-title">Chat attachments</h2><button id="edit-attachments" type="button" disabled>Edit attachments</button></div>
+            <p class="muted">Available only in this conversation.</p>
+            <div id="chat-attachments"></div>
+          </section>
+        </div>
+      </section>
+      <section id="memory" class="view sheet" aria-labelledby="memory-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions">
+            <div><h1 id="memory-title">Project memory</h1><p>Save decisions and conventions Penguin can find in future chats.</p></div>
+            <div class="row-actions">
+              <button id="import-note" type="button" data-edit disabled>Import Markdown…</button>
+              <button id="add-note" type="button" class="primary" data-edit disabled>New note</button>
+            </div>
+          </div>
+          <div class="section-actions memory-toolbar">
+            <code id="memory-directory"></code>
+            <button id="refresh-memory" type="button" class="quiet-button">Refresh</button>
+          </div>
+          <p id="memory-status" class="empty-row" role="status"></p>
+          <ul id="memory-files" aria-label="Project notes"></ul>
+        </div>
+      </section>
+      <section id="plugins" class="view sheet" aria-labelledby="plugins-title" hidden>
+        <fieldset id="plugin-controls" class="sheet-inner" aria-labelledby="plugins-title" disabled>
+          <div class="section-title section-actions">
+            <div><h1 id="plugins-title">Installed plugins</h1><p>Manage local packages and their permissions. Plugin execution is unavailable in Penguin 0.2.</p></div>
+            <button id="install-plugin" type="button" class="primary">Install plugin…</button>
+          </div>
+          <div id="plugin-list"></div>
+        </fieldset>
+      </section>
+      <section id="builtin" class="view sheet" aria-labelledby="builtin-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="builtin-title">Built-in tools</h1><p>Capabilities provided by Code Penguin.</p></div>
+          <div id="builtin-tools"></div>
+        </div>
+      </section>
+      <section id="agents" class="view sheet" aria-labelledby="agents-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="agents-title">Agents</h1><p>Follow the work Code Penguin delegates in this workspace.</p></div>
+          <div id="agent-live"></div>
+          <div id="agent-history"></div>
+          <section class="section-block"><h2>Available helpers</h2><p>Code Penguin chooses a helper when a task can be delegated.</p><div id="agent-roster"></div></section>
+        </div>
+      </section>
+      <section id="mcp" class="view sheet" aria-labelledby="mcp-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions"><div><h1 id="mcp-title">MCP servers</h1><p>Connect external tools to this workspace.</p></div><button id="add-mcp" class="primary" disabled>Add server</button></div>
+          <div id="servers"></div>
+          <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result" aria-live="polite"></div></div>
+        </div>
+      </section>
+      <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Enabled skills guide the agent on each run.</p></div><div class="row-actions"><button id="import-skill" type="button" data-edit disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
+          <div>
+            <div id="skills-list"></div>
+            <p id="skills-empty" class="empty-row" hidden>No skills available. Add a skill to get started.</p>
+          </div>
+        </div>
+      </section>
+      <section id="hooks" class="view sheet" aria-labelledby="hooks-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title section-actions"><div><h1 id="hooks-title">Hooks</h1><p>Run a shell command when a specific event occurs.</p></div><button id="add-hook" class="primary" disabled>Add hook</button></div>
+          <div>
+            <div id="hooks-list"></div>
+            <p id="hooks-empty" class="empty-row" hidden>Add a hook and choose when it runs, such as when a tool starts or asks for approval.</p>
+          </div>
+        </div>
+      </section>
+      <section id="settings" class="view sheet" aria-labelledby="settings-title" hidden>
+        <div class="sheet-inner">
+          <div class="section-title"><h1 id="settings-title">Settings</h1><p>Customize Penguin, connect models, and choose how the agent runs.</p></div>
+          <form id="appearance" class="section-block">
+            <h2>Appearance</h2>
+            <div class="appearance-layout">
+              <div>
+                <fieldset class="theme-options">
+                  <legend>Theme</legend>
+                  <label><input type="radio" name="theme" value="system" checked><span>System</span></label>
+                  <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+                  <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+                </fieldset>
+                <fieldset class="accent-options">
+                  <legend>Accent color</legend>
+                  <label data-accent="green" title="Penguin green"><input type="radio" name="accent" value="green" aria-label="Penguin green" checked><span></span></label>
+                  <label data-accent="blue" title="Blue"><input type="radio" name="accent" value="blue" aria-label="Blue"><span></span></label>
+                  <label data-accent="purple" title="Purple"><input type="radio" name="accent" value="purple" aria-label="Purple"><span></span></label>
+                  <label data-accent="orange" title="Orange"><input type="radio" name="accent" value="orange" aria-label="Orange"><span></span></label>
+                  <label data-accent="rose" title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose"><span></span></label>
+                </fieldset>
+                <fieldset class="theme-options">
+                  <legend>System color</legend>
+                  <label><input type="radio" name="systemColor" value="penguin" checked><span>Penguin</span></label>
+                  <label><input type="radio" name="systemColor" value="slate"><span>Slate</span></label>
+                  <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
+                  <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
+                </fieldset>
+              </div>
+              <div id="appearance-preview" data-theme="system" data-accent="green" data-system-color="penguin" aria-hidden="true">
+                <div class="preview-rail"><img src="/penguin.svg" width="23" height="23" alt=""><i></i><i></i></div>
+                <div class="preview-main"><strong>Chat</strong><div class="preview-composer"><span>Ask Code Penguin…</span><b>↑</b></div></div>
+              </div>
+            </div>
+            <div class="appearance-actions"><button type="submit" class="primary" disabled>Save appearance</button><span id="appearance-status" role="status"></span></div>
+          </form>
+          <section class="section-block">
+            <div class="section-actions"><h2>Providers and models</h2><button id="add-provider" class="primary" disabled>Add provider</button></div>
+            <div id="providers"></div>
+          </section>
+          <form id="defaults" class="section-block">
+            <h2>Run defaults</h2>
+            <div class="fields">
+              <label>Default provider<select name="provider" id="default-provider"></select></label>
+              <label>Default model<select name="model" id="default-model"></select></label>
+              <label>Permission mode<select name="permission"><option value="">From harness settings</option><option value="default">Default Approvals</option><option value="plan">Plan Only</option><option value="accept-edits">Accept Edits</option><option value="bypass">Bypass Approvals</option></select></label>
+              <label>Sandbox<select name="sandbox"><option value="">From harness settings</option><option value="workspace-write">Workspace Write</option><option value="read-only">Read Only</option><option value="off">Off</option></select></label>
+              <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="20"></label>
+              <label>Send message with<select name="enterToSend"><option value="false">Ctrl + Enter</option><option value="true">Enter</option></select></label>
+            </div>
+            <details><summary>Harness policy</summary><pre id="policy"></pre></details>
+            <button type="submit" class="primary" disabled>Save defaults</button>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="dialog-form">
+      <div class="section-actions"><h2 id="dialog-title" tabindex="-1"></h2><button class="icon" id="dialog-x" type="button" aria-label="Close dialog">×</button></div>
+      <div id="dialog-body"></div>
+      <p id="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" id="cancel">Cancel</button><button type="submit" id="confirm" class="primary"></button></div>
+    </form>
+  </dialog>
+</body>
+</html>

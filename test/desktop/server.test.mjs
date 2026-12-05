@@ -1,0 +1,571 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { startDesktop } from "../../dist/desktop/server.mjs";
+
+test("desktop serves its assets and uses the harness for sessions, approvals and tools", { timeout: 15_000 }, async () => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-desktop-test-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "project");
+  await mkdir(workspace);
+  await mkdir(process.env.PENGUIN_HOME);
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1,
+    mcpServers: {
+      fixture: {
+        transport: "stdio",
+        command: process.execPath,
+        args: [fileURLToPath(new URL("../mcp/fakeServer.mjs", import.meta.url))],
+      },
+    },
+  }));
+  const { url, server } = await startDesktop({ cwd: workspace });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+
+  function send(path, method = "GET", data, override = {}) {
+    return fetch(origin + path, { method, headers: { ...headers, ...override }, body: JSON.stringify(data) });
+  }
+
+  async function run(path, data, onEvent = async () => {}) {
+    const response = await send(path, "POST", { options: { provider: "mock" }, ...data });
+    assert.equal(response.status, 200);
+    const events = [];
+    let buffer = "";
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        events.push(event);
+        await onEvent(event);
+      }
+    }
+    assert.equal(events.at(-1).type, "finished");
+    return events;
+  }
+
+  const eventOf = (events, type) => events.find((event) => event.type === type)?.data;
+  try {
+    assert.match(await (await fetch(origin)).text(), /<title>Code Penguin<\/title>/);
+    assert.match((await fetch(origin + "/app.mjs")).headers.get("content-type"), /javascript/);
+    assert.equal((await fetch(origin + "/api/bootstrap")).status, 401);
+    assert.equal((await send("/api/run", "POST", {}, { Origin: "https://example.invalid" })).status, 403);
+    const boot = await (await send("/api/bootstrap")).json();
+    assert.equal(boot.workspace, workspace);
+    assert.deepEqual(boot.appearance, { theme: "system", accent: "green", systemColor: "penguin" });
+    assert.ok(boot.providers.includes("mock"));
+    assert.ok(boot.agents.some((agent) => agent.name === "explore"));
+
+    const prompt = 'write to "approved.txt" with penguin';
+    const deny = await run("/api/run", { prompt }, async (event) => {
+      if (event.type === "approval") {
+        assert.equal(event.data.tool, "writeFile");
+        assert.equal((await send("/api/approval", "POST", { id: event.data.id, allow: false })).status, 200);
+      }
+    });
+    const id = eventOf(deny, "session");
+    assert.ok(id);
+    assert.match(eventOf(deny, "result").content, /mock response/);
+    await assert.rejects(readFile(join(workspace, "approved.txt")), { code: "ENOENT" });
+
+    const allow = await run("/api/run", { prompt, session: id }, async (event) => {
+      if (event.type === "approval") {
+        const concurrent = await send("/api/tool", "POST", { name: "listFiles", args: {} });
+        assert.equal(concurrent.status, 409);
+        assert.equal((await send("/api/approval", "POST", { id: event.data.id, allow: true })).status, 200);
+        assert.equal((await send("/api/approval", "POST", { id: event.data.id, allow: true })).status, 409);
+      }
+    });
+    assert.equal(eventOf(allow, "session"), id);
+    assert.equal(await readFile(join(workspace, "approved.txt"), "utf8"), "penguin");
+    const saved = await (await send(`/api/sessions/${id}`)).json();
+    const savedRuns = saved.events.filter((event) => event.runUsage);
+    assert.equal(savedRuns.length, 2);
+    const lastUsage = (events) => events.findLast((event) => event.type === "model_usage").data;
+    assert.equal(lastUsage(deny).providerId, "mock");
+    assert.equal(lastUsage(deny).modelSource, "requested");
+    assert.deepEqual(savedRuns.map((event) => event.contextTokensSource),
+      [lastUsage(deny).contextTokensSource, lastUsage(allow).contextTokensSource]);
+    const replies = saved.events.filter(({ role }) => role === "assistant");
+    const modelEvents = [...deny, ...allow].filter(({ type }) => type === "model_usage");
+    assert.ok(modelEvents.length > 2);
+    assert.deepEqual(replies.map(({ responseModel }) => responseModel), modelEvents.map(({ data }) => ({
+      providerId: data.providerId, providerName: data.providerName, requestedModel: data.requestedModel,
+      ...(data.actualModel ? { actualModel: data.actualModel } : {}), modelSource: data.modelSource,
+    })));
+    assert.equal(saved.usage.toolCallCount, 2);
+    assert.equal((await send(`/api/sessions/${id}`, "PATCH", { title: "Renamed desktop chat" })).status, 200);
+    assert.equal((await (await send("/api/sessions")).json())[0].title, "Renamed desktop chat");
+    assert.match(await (await send(`/api/sessions/${id}/export`)).text(), /approved\.txt/);
+
+    let activeId;
+    const stopped = await run("/api/run", {
+      prompt: 'write to "stopped.txt" with penguin', session: id,
+    }, async (event) => {
+      if (event.type === "started") activeId = event.data.id;
+      if (event.type === "approval") {
+        assert.equal((await send("/api/stop", "POST", { id: activeId })).status, 200);
+      }
+    });
+    assert.equal(eventOf(stopped, "result").stopReason, "aborted");
+    await assert.rejects(readFile(join(workspace, "stopped.txt")), { code: "ENOENT" });
+
+    const files = await run("/api/tool", { name: "listFiles", args: { path: "." } });
+    assert.match(eventOf(files, "tool_result").content, /approved\.txt/);
+    const denied = await run("/api/tool", {
+      options: { "permission-mode": "plan" },
+      name: "writeFile", args: { path: "plan.txt", content: "blocked" },
+    });
+    assert.match(eventOf(denied, "tool_result").error, /plan mode/);
+    const helper = await run("/api/tool", { name: "task", args: { agent: "explore", prompt: "Say hello" } }, async (event) => {
+      if (event.type === "approval") await send("/api/approval", "POST", { id: event.data.id, allow: true });
+    });
+    assert.equal(JSON.parse(eventOf(helper, "tool_result").content).agent, "explore");
+    const tools = await run("/api/tools", {});
+    assert.ok(eventOf(tools, "tools").some((tool) => tool.name === "mcp__fixture__echo"));
+    const echo = await run("/api/tool", {
+      name: "mcp__fixture__echo", args: { value: "Hello from Code Penguin" },
+    }, async (event) => {
+      if (event.type === "approval") {
+        assert.equal((await send("/api/approval", "POST", { id: event.data.id, allow: true })).status, 200);
+      }
+    });
+    assert.match(eventOf(echo, "tool_result").content, /Hello from Code Penguin/);
+    assert.equal((await send(`/api/sessions/${id}`, "DELETE")).status, 200);
+    assert.deepEqual(await (await send("/api/sessions")).json(), []);
+  } finally {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("desktop forks, edits, and regenerates conversations without changing the source chat", { timeout: 15_000 }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-branches-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "project");
+  await mkdir(workspace);
+  await mkdir(process.env.PENGUIN_HOME);
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "mock", name: "mock" },
+  }));
+  const { url, server } = await startDesktop({ cwd: workspace });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", data) => fetch(origin + path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  const boot = await (await send("/api/bootstrap")).json();
+  const created = await (await send("/api/sessions", "POST", { projectId: boot.projectId, title: "Branch source" })).json();
+  const response = await send("/api/run", "POST", { prompt: "Keep the original prompt", session: created.id, projectId: boot.projectId });
+  assert.equal(response.status, 200);
+  for await (const _chunk of response.body) { /* drain the run stream */ }
+
+  const original = await (await send(`/api/sessions/${created.id}`)).json();
+  const userIndex = original.events.findIndex((event) => event.role === "user");
+  const assistantIndex = original.events.findIndex((event) => event.role === "assistant");
+  const usage = await (await send(`/api/sessions/${created.id}/usage`)).json();
+  assert.equal(usage.tokenUsage.availability, "available");
+  assert.ok(Object.keys(usage.tokenUsage.estimated).length > 0);
+
+  const edited = await send(`/api/sessions/${created.id}/edit`, "POST", { eventIndex: userIndex, content: "Edited prompt" });
+  assert.equal(edited.status, 201);
+  const editedBranch = await edited.json();
+  assert.equal(editedBranch.branchType, "edit");
+  assert.deepEqual(editedBranch.messages.map(({ content }) => content), ["Edited prompt"]);
+  const editedRun = await send("/api/run", "POST", { session: editedBranch.id, projectId: boot.projectId, prompt: "", continueSession: true });
+  assert.equal(editedRun.status, 200);
+  for await (const _chunk of editedRun.body) { /* drain the branch run */ }
+
+  const regenerated = await send(`/api/sessions/${created.id}/regenerate`, "POST", { eventIndex: assistantIndex });
+  assert.equal(regenerated.status, 201);
+  const regeneratedBranch = await regenerated.json();
+  assert.equal(regeneratedBranch.branchType, "regenerate");
+  assert.deepEqual(regeneratedBranch.messages.map(({ content }) => content), ["Keep the original prompt"]);
+  const regeneratedRun = await send("/api/run", "POST", { session: regeneratedBranch.id, projectId: boot.projectId, prompt: "", continueSession: true });
+  assert.equal(regeneratedRun.status, 200);
+  for await (const _chunk of regeneratedRun.body) { /* drain the branch run */ }
+
+  const fork = await send(`/api/sessions/${created.id}/fork`, "POST", { eventIndex: assistantIndex });
+  assert.equal(fork.status, 201);
+  const forked = await fork.json();
+  assert.equal(forked.branchType, "fork");
+  assert.equal(forked.messages.length, 1);
+  assert.match(forked.messages[0].content, /^Conversation hand-off/);
+  assert.ok(!forked.messages[0].content.includes("Keep the original prompt"));
+  const originalAfter = await (await send(`/api/sessions/${created.id}`)).json();
+  assert.deepEqual(originalAfter.events, original.events);
+});
+
+test("desktop plugin APIs install, grant, enable, and uninstall local plugins", { timeout: 15_000 }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-plugin-api-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "project");
+  const source = join(temp, "plugin-source");
+  await mkdir(workspace);
+  await mkdir(source);
+  await mkdir(process.env.PENGUIN_HOME);
+  await writeFile(join(source, "penguin-plugin.json"), JSON.stringify({
+    manifestVersion: 1, id: "local-sample", name: "Local Sample", version: "1.0.0",
+    permissions: ["tools.register"], contributes: ["tools"],
+  }));
+  await writeFile(join(source, "main.js"), "export {};\n");
+  const { url, server } = await startDesktop({ cwd: workspace });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", data) => fetch(origin + path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  const installed = await send("/api/plugins/install", "POST", { path: source });
+  assert.equal(installed.status, 201);
+  assert.equal((await installed.json()).plugin.enabled, false);
+  assert.equal((await send("/api/plugins/local-sample", "PATCH", { enabled: true })).status, 409);
+  const granted = await send("/api/plugins/local-sample/permissions", "PUT", { granted: ["tools.register"] });
+  assert.equal(granted.status, 200);
+  assert.equal((await send("/api/plugins/local-sample", "PATCH", { enabled: true })).status, 200);
+  assert.equal((await (await send("/api/plugins")).json()).find(({ id }) => id === "local-sample").kind, "penguin");
+  assert.equal((await send("/api/plugins/local-sample", "DELETE")).status, 200);
+  assert.equal((await send("/api/plugins/local-sample")).status, 404);
+  assert.equal(await readFile(join(source, "main.js"), "utf8"), "export {};\n");
+});
+
+test("desktop project notes use workspace Markdown and reject stale edits", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "penguin-notes-"));
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: { get: () => ({}) },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    await rm(workspace, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const path = origin + "/api/memory";
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const list = async () => (await fetch(path, { headers })).json();
+  const save = (content, revision, name = "architecture.md", requestHeaders = headers) =>
+    fetch(path, { method: "PUT", headers: requestHeaders, body: JSON.stringify({ name, content, revision }) });
+
+  assert.equal((await fetch(path)).status, 401);
+  const projectId = `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
+  assert.deepEqual(await list(), { projectId, directory: ".penguin/memory", files: [] });
+  assert.equal((await save("Outside", null, "outside.md", { ...headers, Origin: "https://example.test" })).status, 403);
+  assert.equal((await save("Outside", null, "../outside.md")).ok, false);
+  assert.equal((await save("# Architecture\n", null)).status, 200);
+  assert.deepEqual((await list()).files, ["architecture.md"]);
+  const note = await (await fetch(path + "?name=architecture.md", { headers })).json();
+  assert.equal(note.content, "# Architecture\n");
+  assert.equal((await save("Replacement", null)).status, 409);
+  assert.equal((await save("# Updated\n", note.revision)).status, 200);
+  const importFile = join(workspace, "My Notes.md");
+  await writeFile(importFile, "# Imported\n\nKeep this Markdown.\n");
+  const imported = await fetch(origin + "/api/memory/import", {
+    method: "POST", headers, body: JSON.stringify({ projectId, path: importFile }),
+  });
+  assert.equal(imported.status, 201);
+  assert.deepEqual(await imported.json(), {
+    projectId, name: "my-notes.md", directory: ".penguin/memory",
+  });
+  assert.equal((await list()).files.includes("my-notes.md"), true);
+  assert.equal((await (await fetch(path + "?name=my-notes.md", { headers })).json()).content, "# Imported\n\nKeep this Markdown.\n");
+  const file = join(workspace, ".penguin", "memory", "architecture.md");
+  assert.equal(await readFile(file, "utf8"), "# Updated\n");
+  const current = await (await fetch(path + "?name=architecture.md", { headers })).json();
+  await writeFile(file, "# Edited elsewhere\n");
+  assert.equal((await save("Stale text", current.revision)).status, 409);
+  assert.equal(await readFile(file, "utf8"), "# Edited elsewhere\n");
+});
+
+test("desktop bootstrap exposes MCP credential metadata without the stored value", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-mcp-bootstrap-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "harness");
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { url, server } = await startDesktop({
+    cwd: temp,
+    preferences: {
+      get: () => ({ appearance: { theme: "light", accent: "purple" }, mcp: { testRemote: {
+        transport: "http", url: "https://example.test/mcp", authType: "bearer", authToken: "fixture-encrypted-value",
+      } } }),
+      keyStorage: () => true,
+    },
+  });
+  try {
+    const { origin, hash } = new URL(url);
+    const response = await fetch(origin + "/api/bootstrap", { headers: { "X-Penguin-Token": hash.slice(1) } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.doesNotMatch(body, /fixture-encrypted-value|authToken/);
+    const boot = JSON.parse(body);
+    assert.deepEqual(boot.appearance, { theme: "light", accent: "purple", systemColor: "penguin" });
+    assert.deepEqual(boot.mcp.find((server) => server.name === "testRemote"), {
+      name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
+      hasAuth: true, disabled: false, custom: true,
+    });
+  } finally {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
+});
+
+test("desktop exposes project sources, conversation attachments and installed capabilities", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-project-sources-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "harness");
+  const workspace = join(temp, "project");
+  const shared = join(temp, "shared");
+  const attachment = join(temp, "context.md");
+  await mkdir(workspace);
+  await mkdir(shared);
+  await writeFile(join(shared, "design.md"), "shared project source\n");
+  await writeFile(attachment, "conversation attachment\n");
+  const project = {
+    path: workspace, name: "Project", sources: [{ id: "shared", name: "Shared", path: shared, kind: "folder" }],
+  };
+  let saved;
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects: [project], mcp: { docsServer: { transport: "http", url: "https://example.test/mcp", disabled: true } } }),
+      save: async (update) => { saved = update; },
+      key: async () => undefined,
+      keyStorage: () => true,
+      mcpAuthToken: async () => undefined,
+    },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", data) => fetch(origin + path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+
+  const projects = await (await send("/api/projects")).json();
+  assert.deepEqual(projects, [{
+    id: `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`,
+    workspace, path: workspace, name: "Project", sources: project.sources, sourceCount: 1, active: true,
+  }]);
+  const sourceList = await (await send("/api/sources/project")).json();
+  assert.equal(sourceList.sources[0].path, shared);
+  assert.equal((await send("/api/sources/project", "PUT", { sources: [{ path: attachment }] })).status, 200);
+  assert.equal(saved.kind, "projectSources");
+  assert.equal(saved.sources[0].kind, "file");
+
+  const pluginResponse = await (await send("/api/plugins")).json();
+  assert.ok(pluginResponse.find((plugin) => plugin.id === "penguin-tools").capabilities.includes("sourceRead"));
+  assert.deepEqual(pluginResponse.find((plugin) => plugin.id === "mcp-docsServer").capabilities, ["tools"]);
+  const toolResponse = await send("/api/tool", "POST", {
+    options: { provider: "mock" }, name: "sourceRead", args: { sourceId: "project-shared", path: "design.md" },
+  });
+  assert.equal(toolResponse.status, 200);
+  const toolEvents = (await toolResponse.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.match(toolEvents.find((event) => event.type === "tool_result").data.content, /shared project source/);
+
+  const created = await (await send("/api/sessions", "POST", {
+    title: "Attached context", model: "mock", attachments: [{ path: attachment }],
+  })).json();
+  const savedSession = await (await send(`/api/sessions/${created.id}`)).json();
+  assert.equal(savedSession.attachments[0].path, attachment);
+  assert.equal((await (await send(`/api/sessions/${created.id}/sources`)).json()).attachments.length, 1);
+  assert.equal((await send(`/api/sessions/${created.id}/sources`, "PUT", { attachments: [] })).status, 200);
+  assert.deepEqual((await (await send(`/api/sessions/${created.id}/sources`)).json()).attachments, []);
+});
+
+test("desktop imports individual and directory skills from SKILL.md frontmatter", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-skill-import-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "harness");
+  const workspace = join(temp, "workspace");
+  const skillDir = join(temp, "review-skill");
+  await mkdir(workspace);
+  await mkdir(skillDir);
+  const skillFile = join(skillDir, "SKILL.md");
+  await writeFile(skillFile, "---\nname: Project Reviewer\ndescription: >\n  Reviews changes\n  with focused feedback.\ntags:\n  - review\n  - security\nlicense: MIT\n---\n\n# Instructions\n\nRead the diff first.\n");
+  let saved;
+  const prefs = { skills: [] };
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => prefs,
+      save: async (update) => { saved = update; if (update.kind === "skill") prefs.skills.push(update); },
+    },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    await rm(temp, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const importPath = origin + "/api/skills/import";
+  const send = (body) => fetch(importPath, { method: "POST", headers, body: JSON.stringify(body) });
+  const preview = await send({ path: skillDir, preview: true });
+  assert.equal(preview.status, 200);
+  const draft = await preview.json();
+  assert.equal(draft.skill.name, "Project Reviewer");
+  assert.equal(saved, undefined);
+  assert.deepEqual(prefs.skills, []);
+  const stale = await send({ path: skillDir, revision: "stale" });
+  assert.equal(stale.status, 409);
+  assert.equal(saved, undefined);
+  const directoryImport = await send({ path: skillDir, revision: draft.revision });
+  assert.equal(directoryImport.status, 201);
+  const result = await directoryImport.json();
+  assert.equal(result.skill.name, "Project Reviewer");
+  assert.equal(result.skill.description, "Reviews changes with focused feedback.");
+  assert.equal(result.skill.instructions, "# Instructions\n\nRead the diff first.");
+  assert.deepEqual(result.skill.tags, ["review", "security"]);
+  assert.equal(saved.id, result.skill.id);
+  assert.equal(saved.enabled, "true");
+
+  const fileImport = await fetch(importPath, { method: "POST", headers, body: JSON.stringify({ path: skillFile }) });
+  assert.equal(fileImport.status, 201);
+  assert.notEqual((await fileImport.json()).skill.id, result.skill.id);
+  const invalid = await fetch(importPath, { method: "POST", headers, body: JSON.stringify({ path: workspace }) });
+  assert.equal(invalid.status, 400);
+});
+
+test("projects keep sources and chats while metadata can be renamed and deleted", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-projects-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "harness");
+  const workspace = join(temp, "workspace");
+  const sharedFolder = join(temp, "shared");
+  const singleFile = join(temp, "reference.md");
+  await mkdir(workspace);
+  await mkdir(sharedFolder);
+  await writeFile(join(sharedFolder, "design.md"), "project source text\n");
+  await writeFile(singleFile, "conversation attachment text\n");
+  const prefs = { projects: [] };
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => prefs,
+      save: async (update) => {
+        if (update.kind === "projectCreate") {
+          prefs.projects.push(update.project);
+          prefs.activeProjectId = update.project.id;
+        } else if (update.kind === "projectUpdate") {
+          prefs.projects[prefs.projects.findIndex((item) => item.id === update.project.id)] = update.project;
+        } else if (update.kind === "projectSources") {
+          prefs.projects.find((item) => item.id === update.id).sources = update.sources;
+        } else if (update.kind === "projectActivate") prefs.activeProjectId = update.id;
+        else if (update.kind === "projectDelete") prefs.projects = prefs.projects.filter((item) => item.id !== update.id);
+      },
+      key: async () => undefined,
+      keyStorage: () => true,
+      mcpAuthToken: async () => undefined,
+    },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    await rm(temp, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (route, method = "GET", body) => fetch(origin + route, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const createdResponse = await send("/api/projects", "POST", {
+    name: "Research", sources: [{ path: sharedFolder }, { path: singleFile }],
+  });
+  assert.equal(createdResponse.status, 201);
+  const project = await createdResponse.json();
+  assert.equal(project.workspace, null);
+  assert.equal(project.sources.length, 2);
+  const sources = await (await send(`/api/projects/${project.id}/sources`)).json();
+  assert.deepEqual(sources.sources.map((source) => source.kind).sort(), ["file", "folder"]);
+
+  const listed = await (await send("/api/projects")).json();
+  assert.equal(listed.find((item) => item.id === project.id).active, true);
+  assert.equal((await send(`/api/projects/${project.id}/active`, "PUT", {})).status, 404);
+  assert.equal((await send("/api/projects/active", "PUT", { id: project.id })).status, 200);
+  assert.equal((await send(`/api/projects/${project.id}`, "PATCH", { name: "Research Notes" })).status, 200);
+
+  const projectMemory = await (await send(`/api/memory?projectId=${project.id}`)).json();
+  assert.equal(projectMemory.directory, `.penguin/projects/${project.id}/memory`);
+  assert.equal((await send("/api/memory", "PUT", {
+    projectId: project.id, name: "decisions.md", content: "# Decision\n\nUse separate sources.\n", revision: null,
+  })).status, 200);
+  assert.equal(await readFile(join(workspace, ".penguin", "projects", project.id, "memory", "decisions.md"), "utf8"), "# Decision\n\nUse separate sources.\n");
+
+  const sourceId = sources.sources.find((source) => source.kind === "folder").id;
+  const read = await send("/api/tool", "POST", {
+    projectId: project.id, options: { provider: "mock" }, name: "sourceRead",
+    args: { sourceId: `project-${sourceId}`, path: "design.md" },
+  });
+  const toolEvents = (await read.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.match(toolEvents.find((event) => event.type === "tool_result").data.content, /project source text/);
+  const memoryRead = await send("/api/tool", "POST", {
+    projectId: project.id, options: { provider: "mock" }, name: "memoryRead", args: { name: "decisions.md" },
+  });
+  const memoryEvents = (await memoryRead.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.match(memoryEvents.find((event) => event.type === "tool_result").data.content, /Use separate sources/);
+
+  const session = await (await send("/api/sessions", "POST", {
+    title: "Project chat", model: "mock", projectId: project.id, attachments: [{ path: singleFile }],
+  })).json();
+  const saved = await (await send(`/api/sessions/${session.id}`)).json();
+  assert.equal(saved.projectId, project.id);
+  assert.equal(saved.attachments.length, 1);
+  assert.deepEqual((await (await send(`/api/sessions?projectId=${project.id}`)).json()).map(({ id }) => id), [session.id]);
+
+  assert.equal((await send(`/api/projects/${project.id}`, "DELETE")).status, 200);
+  assert.deepEqual(await (await send("/api/projects")).json(), []);
+  assert.equal((await readFile(join(sharedFolder, "design.md"), "utf8")), "project source text\n");
+  assert.equal((await (await send(`/api/sessions?projectId=${project.id}`)).json()).length, 1);
+  assert.equal((await (await send(`/api/sessions/${session.id}`)).json()).attachments.length, 1);
+});

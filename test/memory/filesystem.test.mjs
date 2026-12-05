@@ -10,6 +10,7 @@ import path from "node:path";
 
 import { MemoryFileManager } from "../../src/memory/filesystem.ts";
 import { MEMORY_FILES } from "../../src/memory/index.ts";
+import { executeTool } from "../../src/tools/index.ts";
 
 async function tempDir(t, prefix = "penguin-memory-") {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -182,4 +183,54 @@ test("saveMemoryFile rejects traversal names, oversized content, and symlinks", 
   );
   assert.equal(await fs.readFile(outside, "utf8"), "do not overwrite");
   assert.deepEqual(await manager.loadMemoryFiles(project), {});
+});
+
+test("agent memory tools create, search, read and safely update curated Markdown", async (t) => {
+  const project = await tempDir(t);
+  const context = { workspace: project };
+
+  await executeTool("memoryWrite", {
+    name: "architecture.md",
+    content: "# Architecture\n\nThe session store uses append-only JSONL files.",
+  }, context);
+  await executeTool("memoryWrite", {
+    name: "commands.md",
+    content: "# Commands\n\nRun the CLI with npm start.",
+  }, context);
+
+  const results = await executeTool("memorySearch", { query: "append-only session store" }, context);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].path, ".penguin/memory/architecture.md");
+  assert.match(results[0].matches.join("\n"), /append-only JSONL/);
+  assert.match((await executeTool("memoryRead", { name: "architecture.md" }, context)).content, /session store/);
+
+  await executeTool("memoryWrite", { name: "architecture.md", content: "# Architecture\n\nUpdated fact." }, context);
+  assert.equal(await fs.readFile(path.join(project, ".penguin/memory/architecture.md"), "utf8"), "# Architecture\n\nUpdated fact.");
+  assert.deepEqual(await executeTool("memorySearch", { query: "" }, context), [
+    { path: ".penguin/memory/architecture.md", matches: [] },
+    { path: ".penguin/memory/commands.md", matches: [] },
+  ]);
+  await assert.rejects(executeTool("memoryWrite", { name: "../outside.md", content: "bad" }, context), /Invalid memory note name/);
+  await assert.rejects(executeTool("memoryWrite", { name: "new.md", content: "bad" }, { ...context, readOnly: true }), /read-only/);
+});
+
+test("Markdown Brain refuses symlinked storage directories and note files", async (t) => {
+  const project = await tempDir(t);
+  const outside = await tempDir(t);
+  const manager = new MemoryFileManager();
+  await fs.mkdir(path.join(project, ".penguin", "memory"), { recursive: true });
+  await fs.writeFile(path.join(outside, "linked.md"), "protected", "utf8");
+  await fs.symlink(path.join(outside, "linked.md"), path.join(project, ".penguin", "memory", "linked.md"));
+  await assert.rejects(manager.readBrainFile(project, "linked.md"), /regular file/);
+  await assert.rejects(manager.writeBrainFile(project, "changed", "linked.md"), /non-regular/);
+  assert.equal(await fs.readFile(path.join(outside, "linked.md"), "utf8"), "protected");
+});
+
+test("Markdown Brain supports a distinct safe directory per project", async (t) => {
+  const workspace = await tempDir(t);
+  const manager = new MemoryFileManager(".penguin/projects/project-one/memory");
+  await manager.writeBrainFile(workspace, "# One", "one.md");
+  assert.equal(await manager.readBrainFile(workspace, "one.md"), "# One");
+  assert.deepEqual(await manager.listBrainFiles(workspace), ["one.md"]);
+  assert.equal(manager.getBrainPath("one.md"), ".penguin/projects/project-one/memory/one.md");
 });

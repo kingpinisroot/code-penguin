@@ -179,6 +179,27 @@ test("loadConfig validates invalid sandbox mode", async () => {
   await assert.rejects(loadConfig({ penguinHome: home }), ConfigError);
 });
 
+test("MCP credentials use environment references in config, never plaintext values", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const file = path.join(home, "penguin.json");
+  await fs.writeFile(file, JSON.stringify({ mcpServers: {
+    remote: {
+      transport: "http", url: "https://example.test/mcp", authType: "header",
+      authHeaderName: "X-Project-Key", authTokenEnv: "REMOTE_MCP_TOKEN",
+    },
+    local: { transport: "stdio", command: "node", authEnv: "LOCAL_MCP_TOKEN" },
+  } }));
+  const config = await loadConfig({ penguinHome: home });
+  assert.equal(config.mcpServers.remote.authTokenEnv, "REMOTE_MCP_TOKEN");
+  assert.equal(config.mcpServers.local.authEnv, "LOCAL_MCP_TOKEN");
+
+  await fs.writeFile(file, JSON.stringify({ mcpServers: {
+    remote: { transport: "http", url: "https://example.test/mcp", authType: "bearer", authToken: "plain-secret" },
+  } }));
+  await assert.rejects(loadConfig({ penguinHome: home }), /use authTokenEnv or the encrypted desktop credential store/);
+});
+
 test("loadConfig validates negative maxTurns", async () => {
   await assert.rejects(
     loadConfig({ overrides: { maxTurns: -5 } }),

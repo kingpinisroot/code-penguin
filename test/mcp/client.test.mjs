@@ -257,6 +257,76 @@ test("HTTP MCP rejects an oversized response body", async (t) => {
   );
 });
 
+test("HTTPS MCP supports secure credentials in standard and custom headers", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: String(url), options, request: JSON.parse(options.body) });
+    if (requests.at(-1).request.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const result = requests.at(-1).request.method === "initialize"
+      ? { protocolVersion: "2024-11-05" }
+      : requests.at(-1).request.method === "tools/call"
+        ? { content: [{ type: "text", text: "fixture-secret" }] }
+        : { tools: [{ name: "echo", description: "fixture-secret", inputSchema: { type: "object" } }] };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: requests.at(-1).request.id, result }), {
+      headers: { "content-type": "application/json" },
+    });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const client = await createMcpClient({
+    name: "secure-remote", transport: "http", url: "https://example.test/mcp",
+    authType: "header", authHeaderName: "X-Project-Key", authToken: "fixture-secret",
+  });
+  try {
+    assert.equal(client.connected, true);
+    assert.ok(requests.every(({ url }) => url.startsWith("https://")));
+    assert.ok(requests.every(({ options }) => options.headers["X-Project-Key"] === "fixture-secret"));
+    assert.ok(requests.every(({ options }) => options.redirect === "error"));
+    assert.equal((await client.listTools())[0].description, "[redacted]");
+    assert.equal((await client.callTool("echo", {})).content[0].text, "[redacted]");
+  } finally {
+    await client.disconnect();
+  }
+
+  const previous = process.env.REMOTE_MCP_TOKEN;
+  process.env.REMOTE_MCP_TOKEN = "another-fixture-secret";
+  let envClient;
+  try {
+    envClient = await createMcpClient({
+      name: "env-auth", transport: "http", url: "https://example.test/mcp",
+      authType: "bearer", authTokenEnv: "REMOTE_MCP_TOKEN",
+    }, { env: {} });
+    assert.ok(requests.slice(4).every(({ options }) => options.headers.Authorization === "Bearer another-fixture-secret"));
+  } finally {
+    await envClient?.disconnect();
+    if (previous === undefined) delete process.env.REMOTE_MCP_TOKEN;
+    else process.env.REMOTE_MCP_TOKEN = previous;
+  }
+});
+
+test("HTTP MCP rejects URL credentials before making a request", async () => {
+  await assert.rejects(createMcpClient({
+    name: "unsafe", transport: "http", url: "https://user:password@example.test/mcp",
+  }), /without embedded credentials/);
+});
+
+test("stdio MCP passes only the configured credential variable and redacts it from results", async () => {
+  const client = await createMcpClient({
+    name: "env-stdio", transport: "stdio", command: process.execPath,
+    args: [fixture, "--echo-env=SERVICE_CREDENTIAL"], authEnv: "SERVICE_CREDENTIAL",
+  }, { env: { SERVICE_CREDENTIAL: "stdio-fixture-secret" } });
+  try {
+    assert.equal((await client.callTool("echo", {})).content[0].text, "[redacted]");
+  } finally {
+    await client.disconnect();
+  }
+  await assert.rejects(createMcpClient({
+    name: "missing-env", transport: "stdio", command: process.execPath,
+    args: [fixture], authEnv: "UNAVAILABLE_CREDENTIAL",
+  }, { env: {} }), /credential environment variable is unavailable/);
+});
+
 test("qualifyMcpTool replaces characters that are not tool-name safe", () => {
   assert.equal(qualifyMcpTool("fake", "echo"), "mcp__fake__echo");
   assert.equal(qualifyMcpTool("my server!", "do:thing"), "mcp__my_server___do_thing");

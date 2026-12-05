@@ -60,7 +60,7 @@ function requireApiKey(
   env: EnvLike,
   fallbacks: string[],
 ): string {
-  const key = readApiKey(env, spec.apiKeyEnv, fallbacks);
+  const key = spec.apiKey ?? readApiKey(env, spec.apiKeyEnv, fallbacks);
   if (key) return key;
   const names = keyNames(spec.apiKeyEnv, fallbacks);
   const hint = names.length > 0 ? ` Set ${names.join(" or ")}.` : "";
@@ -91,7 +91,7 @@ function openAICompatibleFactory(defaults: OpenAICompatibleDefaults) {
     const baseUrl = spec.baseUrl ?? envValue(env, ...defaults.baseUrlEnvs) ?? defaults.defaultBaseUrl;
     const apiKey = defaults.requiredKey
       ? requireApiKey(defaults.id, spec, env, defaults.keyFallbacks)
-      : readApiKey(env, spec.apiKeyEnv, defaults.keyFallbacks);
+      : spec.apiKey ?? readApiKey(env, spec.apiKeyEnv, defaults.keyFallbacks);
     const model = modelName(spec, env, defaults.modelEnv, defaults.defaultModel);
     const provider = new OpenAICompatibleProvider({
       id: defaults.id,

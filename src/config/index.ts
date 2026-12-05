@@ -58,7 +58,33 @@ export interface McpServerConfig {
   cwd?: string;
   url?: string;
   headers?: Record<string, string>;
+  /** For HTTP: API key or bearer token (stored encrypted) */
+  authToken?: string;
+  /** Runtime HTTP credential source; ordinary configs store only the environment variable name. */
+  authTokenEnv?: string;
+  /** HTTP credential use: standard Bearer, the legacy X-API-Key header, or a named header. */
+  authType?: "bearer" | "api-key" | "header";
+  authHeaderName?: string;
+  /** Stdio credential variable name; CLI reads it from the environment, desktop stores its value encrypted. */
+  authEnv?: string;
   disabled?: boolean;
+}
+
+export interface SkillConfig {
+  /** Unique skill identifier */
+  id: string;
+  /** Human-readable name */
+  name: string;
+  /** Description of what this skill does */
+  description: string;
+  /** Skill instructions/prompt content */
+  instructions: string;
+  /** Optional: file references or resources */
+  resources?: string[];
+  /** Whether this skill is enabled */
+  enabled?: boolean;
+  /** Optional: tags for categorization */
+  tags?: string[];
 }
 
 export interface CompactionConfig {
@@ -73,6 +99,8 @@ export interface CostConfig {
 export interface UiConfig {
   theme?: string;
   verbose?: boolean;
+  /** Whether Enter sends the message (false = Ctrl+Enter required) */
+  enterToSend?: boolean;
 }
 
 export interface PenguinConfig {
@@ -82,6 +110,7 @@ export interface PenguinConfig {
   sandbox?: SandboxConfig;
   hooks?: HookDef[];
   mcpServers?: Record<string, McpServerConfig>;
+  skills?: SkillConfig[];
   compaction?: CompactionConfig;
   cost?: CostConfig;
   ui?: UiConfig;
@@ -103,6 +132,36 @@ export const DEFAULT_CONFIG: PenguinConfig = {
   sandbox: {
     mode: "workspace-write",
     denyPaths: ["~/.ssh", "~/.gnupg", ".env"],
+  },
+  skills: [
+    {
+      id: "code-review",
+      name: "Code Review",
+      description: "Review code changes for quality, security, and best practices",
+      instructions: "You are an expert code reviewer. Analyze the provided code for:\n- Correctness and logic errors\n- Security vulnerabilities\n- Performance issues\n- Code style and maintainability\n- Test coverage\nProvide specific, actionable feedback with examples.",
+      enabled: true,
+      tags: ["review", "quality"],
+    },
+    {
+      id: "debug-assist",
+      name: "Debug Assistant",
+      description: "Help diagnose and fix bugs systematically",
+      instructions: "You are a debugging expert. When given a bug report or error:\n1. Reproduce the issue mentally\n2. Identify the most likely root causes\n3. Suggest specific debugging steps (logs, breakpoints, tests)\n4. Propose fixes with explanations\nBe methodical and ask clarifying questions when needed.",
+      enabled: true,
+      tags: ["debug", "troubleshooting"],
+    },
+    {
+      id: "refactor",
+      name: "Refactoring",
+      description: "Improve code structure without changing behavior",
+      instructions: "You are a refactoring specialist. When asked to refactor:\n- Identify code smells and technical debt\n- Apply established patterns (extract method, rename, etc.)\n- Preserve all existing behavior\n- Improve readability and maintainability\n- Suggest tests to ensure safety\nExplain each change and its benefit.",
+      enabled: true,
+      tags: ["refactor", "maintenance"],
+    },
+  ],
+  ui: {
+    theme: "auto",
+    enterToSend: false,
   },
 };
 
@@ -305,6 +364,37 @@ function validateConfig(
   if (maxTurns !== undefined && (typeof maxTurns !== "number" || maxTurns < 0)) {
     throw new ConfigError(`${source}: "maxTurns" must be a non-negative number`, source);
   }
+  const mcpServers = (config as unknown as PenguinConfig).mcpServers;
+  if (mcpServers !== undefined) {
+    if (!isPlainObject(mcpServers)) throw new ConfigError(`${source}: "mcpServers" must be an object`, source);
+    for (const [name, raw] of Object.entries(mcpServers)) {
+      if (!isPlainObject(raw)) throw new ConfigError(`${source}: MCP server "${name}" must be an object`, source);
+      const server = raw as unknown as McpServerConfig;
+      if (!["stdio", "http"].includes(server.transport)) {
+        throw new ConfigError(`${source}: MCP server "${name}" has an unsupported transport`, source);
+      }
+      if (server.authType !== undefined && !["bearer", "api-key", "header"].includes(server.authType)) {
+        throw new ConfigError(`${source}: MCP server "${name}" has an unsupported authType`, source);
+      }
+      if (server.authType && server.transport !== "http") {
+        throw new ConfigError(`${source}: MCP server "${name}" HTTP authentication requires transport "http"`, source);
+      }
+      if (server.authTokenEnv && (!server.authType || server.transport !== "http")) {
+        throw new ConfigError(`${source}: MCP server "${name}" authTokenEnv requires HTTP authentication`, source);
+      }
+      if (server.authEnv && server.transport !== "stdio") {
+        throw new ConfigError(`${source}: MCP server "${name}" authEnv requires transport "stdio"`, source);
+      }
+      for (const field of ["authTokenEnv", "authEnv"] as const) {
+        if (server[field] !== undefined && (typeof server[field] !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(server[field]!))) {
+          throw new ConfigError(`${source}: MCP server "${name}" ${field} must be an environment variable name`, source);
+        }
+      }
+      if (server.authHeaderName !== undefined && (typeof server.authHeaderName !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(server.authHeaderName))) {
+        throw new ConfigError(`${source}: MCP server "${name}" authHeaderName is invalid`, source);
+      }
+    }
+  }
 }
 
 function validateSecretNotStored(config: unknown, source: string): void {
@@ -325,6 +415,17 @@ function validateSecretNotStored(config: unknown, source: string): void {
             `${source}.model.${k}`,
           );
         }
+      }
+    }
+  }
+  const servers = (config as { mcpServers?: unknown }).mcpServers;
+  if (isPlainObject(servers)) {
+    for (const [name, server] of Object.entries(servers)) {
+      if (isPlainObject(server) && typeof server.authToken === "string" && server.authToken) {
+        throw new ConfigError(
+          `${source}: secret value detected for "mcpServers.${name}.authToken"; use authTokenEnv or the encrypted desktop credential store`,
+          `${source}.mcpServers.${name}.authToken`,
+        );
       }
     }
   }
@@ -399,7 +500,7 @@ export function filterUntrustedProjectConfig(
   if (config.model?.temperature !== undefined) {
     safe.model = { temperature: config.model.temperature };
   }
-  if (config.ui !== undefined) safe.ui = config.ui;
+  if (config.ui !== undefined) safe.ui = { ...config.ui, theme: config.ui.theme, enterToSend: config.ui.enterToSend };
   if (config.compaction !== undefined) safe.compaction = config.compaction;
   if (config.cost !== undefined) safe.cost = config.cost;
   return safe;

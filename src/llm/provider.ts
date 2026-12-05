@@ -28,6 +28,9 @@ export interface ProviderResponse {
   toolCalls: ProviderToolCall[];
   finishReason?: string;
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+  /** Model and context limit reported by the provider for this response, when available. */
+  model?: string;
+  contextWindow?: number;
 }
 
 /** Minimal shape of a tool the provider can advertise (see src/tools/types.ts ToolSpec). */
@@ -49,6 +52,8 @@ export interface ChatRequest {
   tools?: LlmProviderTool[];
   model?: string;
   temperature?: number;
+  signal?: AbortSignal;
+  onDelta?: (content: string) => void;
 }
 
 /** A normalized LLM provider. Streaming is optional in v1. */
@@ -91,6 +96,7 @@ export interface ProviderSpec {
   name?: string;
   /** Name of the environment variable holding the API key. */
   apiKeyEnv?: string;
+  apiKey?: string;
 }
 
 export type EnvLike = Record<string, string | undefined>;

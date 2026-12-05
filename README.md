@@ -1,4 +1,22 @@
-# Code Penguin
+<h1 align="center">Code Penguin</h1>
+
+<p align="center">
+  <strong>A careful coding agent for your terminal and desktop.</strong>
+  <br />
+  <sub>Bring your own model, keep project knowledge in Markdown, and review tool actions before they run.</sub>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
+  <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
+  <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
+  <img src="https://img.shields.io/badge/Version-0.2.0-blue?style=for-the-badge" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
+  <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
+  <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
+</p>
+
+---
 
 Code Penguin (`penguin`) is an installable AI coding-agent harness for Linux
 Ubuntu x86_64. It brings the useful parts of modern agent CLIs into one small,
@@ -9,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early release (`0.1.x`). The permission layer is enforced by the
+> Status: early release (`0.2.0`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -44,6 +62,32 @@ For release tarballs, offline installs, the npm route, custom prefixes, and
 uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Quick start
+
+### Desktop
+
+Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
+
+```sh
+sudo apt install ./code-penguin-desktop_0.2.0_amd64.deb
+```
+
+The installed app bundles Electron and the harness. From a checkout, use
+Node.js 22.12 or newer and `librsvg2-bin`. Run `npm ci`, then build the package with
+`npm run package:deb`. The result is under `dist/packages/`.
+
+Use the sidebar workspace picker to open a project. Settings lets you add
+provider profiles, enter model IDs and set permission and sandbox defaults.
+Enter an API key to protect it with the Linux keyring. With a custom endpoint,
+add an explicit key if authentication is required. The Harness default option
+uses the CLI's configuration and environment. Add an Offline mock provider
+with model ID `mock` to try the app without network access.
+
+The desktop shares the CLI's saved chats. It stores provider profiles and
+desktop defaults separately. Chat shows tool calls and approvals as they
+happen. Agents lists delegated tasks and their results. MCP Servers loads
+configured connectors and lets you add workspace-specific servers.
+
+### Command line
 
 ```sh
 # Code Penguin reads credentials from the environment; it never stores them
@@ -81,16 +125,24 @@ read-only. That denylist is not a sandbox: run untrusted code in a VM or contain
   even under `--yes`; safe/ask/deny rules, plan mode, accept-edits, and bypass
   modes are supported.
 - **Sessions:** JSONL transcripts, resume/continue, list/show/export/delete.
+- **Conversation branches:** fork with a compact hand-off, edit a user message,
+  or regenerate an assistant response without overwriting the original chat.
 - **Checkpoints:** snapshot the workspace before changes and rewind a checkpoint
   by its exact id.
 - **Memory:** project `PENGUIN.md` and `AGENTS.md`, with user-level fallback in
-  `~/.penguin/`.
-- **MCP:** stdio and HTTP servers, namespaced tools, startup diagnostics.
+  `~/.penguin/`; curated project notes live in `.penguin/memory/*.md` and are
+  managed by the `memorySearch`, `memoryRead`, and `memoryWrite` tools.
+- **MCP:** stdio and HTTP/HTTPS servers, namespaced tools, startup diagnostics,
+  environment-based CLI credentials, and encrypted desktop credentials.
+- **Desktop appearance:** System, Light, and Dark modes with independent green,
+  blue, purple, orange, and rose accents saved between launches.
 - **Subagents:** the model can delegate through a `task` tool to a read-only
   `explore` helper or a scoped `general` helper. Helpers have fresh context,
   isolated prompts, one-level depth, and return structured results.
 - **Hooks:** shell hooks for session start, pre/post tool, compact, and stop;
   a failing or timed-out guard hook fails closed.
+- **Plugin core:** local manifest-based install, permission grants, compatibility
+  checks, and lifecycle state. Extension contributions are not executed yet.
 - **Automation:** one JSON result object on stdout in `--json` mode; progress and
   tool output go to stderr.
 - **No runtime dependency tree:** the release bundle is one JS file.
@@ -300,7 +352,16 @@ penguin mcp test
 
 MCP tools are exposed as `mcp__<server>__<tool>` and pass through the same
 approval path as built-in tools. Configure servers under `mcpServers` in layered
-settings.
+settings. For HTTP authentication, set `authType` to `bearer`, `api-key`, or
+`header` (with `authHeaderName`) and store the credential in `authTokenEnv`.
+CLI credentials use named environment variables; `authEnv` passes a stdio
+credential to only that server. The desktop stores credentials encrypted and
+supports custom HTTP headers and stdio environment credentials.
+
+Agents can search and update durable project knowledge through the memory tools.
+Notes are ordinary Markdown files in `.penguin/memory/`, so they can be reviewed,
+edited, and committed like other project files. Agents should preserve useful
+decisions and facts, not conversation transcripts.
 
 ## Hooks
 

@@ -12,6 +12,8 @@ export { grep, type GrepArgs, type GrepResult } from "./grep.js";
 export { listFiles, type ListFilesArgs, type ListFilesResult } from "./listFiles.js";
 export { editFile, type EditFileArgs, type EditFileResult } from "./editFile.js";
 export { applyPatch, type ApplyPatchArgs, type ApplyPatchResult } from "./applyPatch.js";
+export { memorySearch, memoryRead, memoryWrite } from "./memory.js";
+export { sourceList, sourceRead, sourceListSpec, sourceReadSpec } from "./sources.js";
 
 // Import tool implementations to populate registry (side effect of imports)
 import "./bash.js";
@@ -22,6 +24,8 @@ import "./grep.js";
 import "./listFiles.js";
 import "./editFile.js";
 import "./applyPatch.js";
+import "./memory.js";
+import "./sources.js";
 
 // Tool execution dispatcher. context.workspace defaults to process.cwd().
 export async function executeTool(name: string, args: unknown, context?: ToolContext): Promise<unknown> {
@@ -42,6 +46,16 @@ export async function executeTool(name: string, args: unknown, context?: ToolCon
       return editFileImpl(args as import("./editFile.js").EditFileArgs, context);
     case "applyPatch":
       return applyPatchImpl(args as import("./applyPatch.js").ApplyPatchArgs, context);
+    case "memorySearch":
+      return memorySearchImpl(args, context ?? { workspace: process.cwd() });
+    case "memoryRead":
+      return memoryReadImpl(args, context ?? { workspace: process.cwd() });
+    case "memoryWrite":
+      return memoryWriteImpl(args, context ?? { workspace: process.cwd() });
+    case "sourceList":
+      return sourceListImpl(args as import("./sources.js").SourceListArgs, context?.sources ?? [], context?.isPathDenied);
+    case "sourceRead":
+      return sourceReadImpl(args as import("./sources.js").SourceReadArgs, context?.sources ?? [], context?.isPathDenied);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -55,3 +69,5 @@ import { grep as grepImpl } from "./grep.js";
 import { listFiles as listFilesImpl } from "./listFiles.js";
 import { editFile as editFileImpl } from "./editFile.js";
 import { applyPatch as applyPatchImpl } from "./applyPatch.js";
+import { memorySearch as memorySearchImpl, memoryRead as memoryReadImpl, memoryWrite as memoryWriteImpl } from "./memory.js";
+import { sourceList as sourceListImpl, sourceRead as sourceReadImpl } from "./sources.js";

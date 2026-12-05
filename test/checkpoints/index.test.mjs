@@ -31,7 +31,7 @@ async function writeFileTree(root, files) {
   }
 }
 
-test("capture snapshots files, excludes .git/node_modules/dist/.penguin/symlinks", async () => {
+test("capture snapshots project files, excludes configs and generated directories, and includes Markdown memory", async () => {
   const home = tmpDir();
   const workspace = tmpDir();
   const store = new CheckpointStore({ penguinHome: home, workspace });
@@ -43,25 +43,27 @@ test("capture snapshots files, excludes .git/node_modules/dist/.penguin/symlinks
     "node_modules/pkg/index.js": "should be excluded",
     "dist/bundle.js": "should be excluded",
     ".penguin/settings.json": "{}",
+    ".penguin/memory/architecture.md": "# Keep this note in snapshots",
   });
   await fs.symlink(path.join(workspace, "keep.txt"), path.join(workspace, "link.txt"));
 
   const meta = await store.capture("before-edit");
   assert.equal(meta.label, "before-edit");
   assert.equal(meta.workspace, path.resolve(workspace));
-  assert.equal(meta.fileCount, 2);
+  assert.equal(meta.fileCount, 3);
   assert.ok(meta.totalBytes > 0);
   assert.ok(meta.totalBytes <= DEFAULT_MAX_TOTAL_BYTES);
   assert.equal(meta.maxFileCount, DEFAULT_MAX_FILE_COUNT);
 
   const manifest = JSON.parse(await fs.readFile(path.join(home, "checkpoints", meta.id, "manifest.json"), "utf8"));
-  assert.equal(manifest.fileCount, 2);
+  assert.equal(manifest.fileCount, 3);
   assert.ok(manifest.files.some((f) => f.rel === "keep.txt"));
   assert.ok(manifest.files.some((f) => f.rel === "sub/deep.txt"));
   assert.ok(!manifest.files.some((f) => f.rel.includes(".git")));
   assert.ok(!manifest.files.some((f) => f.rel.includes("node_modules")));
   assert.ok(!manifest.files.some((f) => f.rel.includes("dist")));
-  assert.ok(!manifest.files.some((f) => f.rel.includes(".penguin")));
+  assert.ok(!manifest.files.some((f) => f.rel === ".penguin/settings.json"));
+  assert.ok(manifest.files.some((f) => f.rel === ".penguin/memory/architecture.md"));
   assert.ok(!manifest.files.some((f) => f.rel === "link.txt"));
 });
 
@@ -80,21 +82,28 @@ test("list returns checkpoints newest first", async () => {
   assert.equal(list[1].id, m1.id);
 });
 
-test("rewind restores original and removes new file", async () => {
+test("rewind restores project and memory files and removes new files", async () => {
   const home = tmpDir();
   const workspace = tmpDir();
   const store = new CheckpointStore({ penguinHome: home, workspace });
 
-  await writeFileTree(workspace, { "original.txt": "ORIGINAL" });
+  await writeFileTree(workspace, {
+    "original.txt": "ORIGINAL",
+    ".penguin/memory/architecture.md": "ORIGINAL KNOWLEDGE",
+  });
   const cp = await store.capture("checkpoint");
 
   await fs.writeFile(path.join(workspace, "original.txt"), "MODIFIED");
   await fs.writeFile(path.join(workspace, "new.txt"), "NEW FILE");
+  await fs.writeFile(path.join(workspace, ".penguin/memory/architecture.md"), "MODIFIED KNOWLEDGE");
+  await fs.writeFile(path.join(workspace, ".penguin/memory/new.md"), "NEW KNOWLEDGE");
 
   await store.rewind(cp.id, cp.id);
 
   assert.equal(await fs.readFile(path.join(workspace, "original.txt"), "utf8"), "ORIGINAL");
+  assert.equal(await fs.readFile(path.join(workspace, ".penguin/memory/architecture.md"), "utf8"), "ORIGINAL KNOWLEDGE");
   assert.equal(await fs.access(path.join(workspace, "new.txt")).then(() => true, () => false), false);
+  assert.equal(await fs.access(path.join(workspace, ".penguin/memory/new.md")).then(() => true, () => false), false);
 });
 
 test("rewind requires explicit confirm matching id", async () => {

@@ -5,6 +5,10 @@ export type UiEventType =
   | "tool_end"
   | "tool_error"
   | "agent_thought"
+  | "agent_started"
+  | "agent_event"
+  | "agent_delta"
+  | "agent_finished"
   | "diff"
   | "spin"
   | "stop";

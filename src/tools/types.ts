@@ -8,6 +8,8 @@ export interface ToolSpec {
 
 export interface ToolContext {
   workspace: string;
+  sources?: Array<import("../sources.js").AgentSource>;
+  memoryDirectory?: string;
   readOnly?: boolean;
   env?: NodeJS.ProcessEnv;
   /**

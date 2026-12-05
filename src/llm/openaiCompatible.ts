@@ -21,6 +21,7 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
+import { readProviderEvents, requestSignal } from "./stream.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
 
@@ -87,6 +88,10 @@ export class OpenAICompatibleProvider implements LlmProvider {
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
+    if (req.onDelta) {
+      body.stream = true;
+      if (this.id === "openai" || this.id === "deepseek") body.stream_options = { include_usage: true };
+    }
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -100,9 +105,9 @@ export class OpenAICompatibleProvider implements LlmProvider {
     let attempt = 0;
     for (;;) {
       try {
-        return await this.postOnce(url, headers, body);
+        return await this.postOnce(url, headers, body, req);
       } catch (error) {
-        if (!isRetryable(error)) throw this.finalizeError(error, attempt);
+        if (req.signal?.aborted || !isRetryable(error)) throw this.finalizeError(error, attempt);
         if (attempt >= this.maxRetries) throw this.finalizeError(error, attempt);
         await sleep(this.retryDelayMs * (attempt + 1));
         attempt++;
@@ -123,6 +128,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     url: string,
     headers: Record<string, string>,
     body: Record<string, unknown>,
+    req: ChatRequest,
   ): Promise<ProviderResponse> {
     let res: Response;
     try {
@@ -130,7 +136,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: requestSignal(this.timeoutMs, req.signal),
       });
     } catch (error) {
       if (isAbortError(error)) throw error;
@@ -144,6 +150,38 @@ export class OpenAICompatibleProvider implements LlmProvider {
       throw new ProviderHttpError(res.status, safeBody);
     }
 
+    if (req.onDelta && res.headers.get("content-type")?.includes("text/event-stream")) {
+      let content = "";
+      let usage;
+      let finish: string | undefined;
+      let actualModel: string | undefined;
+      let contextWindow: number | undefined;
+      const calls = new Map<number, { id: string; function: { name: string; arguments: string } }>();
+      for await (const event of readProviderEvents(res)) {
+        if (typeof event.model === "string") actualModel = event.model;
+        contextWindow = numOrUndef(event.context_window) ?? contextWindow;
+        usage = event.usage ?? usage;
+        const choice = event.choices?.[0];
+        const delta = choice?.delta;
+        finish = choice?.finish_reason ?? finish;
+        const text = normalizeContent(delta?.content);
+        if (text) {
+          content += text;
+          req.onDelta(text);
+        }
+        for (const part of delta?.tool_calls ?? []) {
+          if (!Number.isInteger(part.index)) continue;
+          const call = calls.get(part.index) ?? { id: "", function: { name: "", arguments: "" } };
+          call.id = part.id ?? call.id;
+          call.function.name += part.function?.name ?? "";
+          call.function.arguments += part.function?.arguments ?? "";
+          calls.set(part.index, call);
+        }
+      }
+      if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.");
+      const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
+      return normalizeResponse({ choices: [{ message: { content, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status);
+    }
     const text = await readResponseBody(res);
     let data: unknown;
     try {
@@ -238,6 +276,8 @@ function normalizeResponse(
   return {
     content,
     toolCalls,
+    model: typeof root.model === "string" ? root.model.slice(0, 200) : undefined,
+    contextWindow: numOrUndef(root.context_window) ?? numOrUndef(usage?.context_window),
     finishReason:
       typeof choice.finish_reason === "string" ? choice.finish_reason : "stop",
     usage: usage

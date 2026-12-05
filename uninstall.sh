@@ -40,7 +40,6 @@ case "/$PREFIX/" in
 esac
 
 BIN="$PREFIX/bin/penguin"
-BIN_ALIAS="$PREFIX/bin/code-penguin"
 PKG_DIR="$PREFIX/lib/node_modules/penguin-agent-harness"
 PKG_DIR64="$PREFIX/lib64/node_modules/penguin-agent-harness"
 REMOVED=0
@@ -54,18 +53,20 @@ if [ -f "$BIN" ] || [ -L "$BIN" ]; then
   REMOVED=1
 fi
 
-# The package also declares a "code-penguin" alias. Remove it only when it is
-# the symlink npm created for this package; never touch a user's own file.
-if [ -L "$BIN_ALIAS" ]; then
-  ALIAS_TARGET=$(readlink "$BIN_ALIAS" 2>/dev/null || true)
-  case "$ALIAS_TARGET" in
-    *penguin-agent-harness*)
-      rm -f "$BIN_ALIAS" || die "could not remove $BIN_ALIAS"
-      note "removed binary: $BIN_ALIAS"
-      REMOVED=1
-      ;;
-  esac
-fi
+# Remove additional launchers only when they point to the installed package.
+for launcher in code-penguin penguin-desktop; do
+  EXTRA_BIN="$PREFIX/bin/$launcher"
+  if [ -L "$EXTRA_BIN" ]; then
+    LINK_TARGET=$(readlink "$EXTRA_BIN" 2>/dev/null || true)
+    case "$LINK_TARGET" in
+      *penguin-agent-harness*)
+        rm -f "$EXTRA_BIN" || die "could not remove $EXTRA_BIN"
+        note "removed binary: $EXTRA_BIN"
+        REMOVED=1
+        ;;
+    esac
+  fi
+done
 
 for dir in "$PKG_DIR" "$PKG_DIR64"; do
   [ -d "$dir" ] || continue

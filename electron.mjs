@@ -1,0 +1,411 @@
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startDesktop } from "./dist/desktop/server.mjs";
+
+app.setName("Code Penguin");
+app.setDesktopName("code-penguin.desktop");
+app.commandLine.appendSwitch("class", "code-penguin");
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  let window;
+  app.on("second-instance", () => { if (window?.isMinimized()) window.restore(); window?.focus(); });
+  app.on("window-all-closed", () => app.quit());
+
+  async function main() {
+    await app.whenReady();
+    let desktop;
+    const store = join(app.getPath("userData"), "preferences.json");
+    let prefs;
+    try { prefs = JSON.parse(await readFile(store, "utf8")); }
+    catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      prefs = {};
+    }
+    const projectsConfigured = Array.isArray(prefs.projects);
+    const projectIdForWorkspace = (workspace) => `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
+    prefs.projects = (prefs.projects ?? []).map((project) => {
+      const workspace = project.workspace ?? project.path ?? null;
+      return {
+        id: project.id ?? (workspace ? projectIdForWorkspace(workspace) : randomUUID()),
+        name: project.name ?? (workspace ? basename(workspace) : "Project"),
+        workspace,
+        sources: project.sources ?? [],
+      };
+    });
+
+    async function persist(value) {
+      await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
+      const temp = store + ".tmp";
+      await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
+      await rename(temp, store);
+      prefs = value;
+    }
+    const keyStorage = () => safeStorage.isEncryptionAvailable() &&
+      !["basic_text", "unknown"].includes(safeStorage.getSelectedStorageBackend());
+    const identifier = /^[a-z0-9][a-z0-9_-]{0,62}$/i;
+    const kinds = new Set(["openai", "openai-compatible", "deepseek", "anthropic", "ollama", "mock"]);
+    const field = (value, limit = 1000) => {
+      if (typeof value !== "string" || value.length > limit) throw new Error("A setting is missing or too long.");
+      return value.trim();
+    };
+    function endpoint(value, required = false) {
+      const text = field(value);
+      if (!text && !required) return "";
+      const parsed = new URL(text);
+      if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+        throw new Error("Enter an HTTP or HTTPS address without credentials, a query or a fragment.");
+      }
+      return text;
+    }
+    async function normalizeSources(value) {
+      if (!Array.isArray(value) || value.length > 64) throw new Error("Choose up to 64 sources.");
+      const sources = [];
+      const paths = new Set();
+      for (const raw of value) {
+        if (!raw || typeof raw !== "object" || typeof raw.path !== "string" || !raw.path.startsWith("/")) {
+          throw new Error("Each source needs an absolute file or folder path.");
+        }
+        const sourcePath = await realpath(raw.path);
+        const info = await stat(sourcePath);
+        const kind = info.isDirectory() ? "folder" : info.isFile() ? "file" : undefined;
+        if (!kind || kind !== raw.kind || typeof raw.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/i.test(raw.id) || typeof raw.name !== "string") {
+          throw new Error("Sources must be named regular files or folders.");
+        }
+        if (paths.has(sourcePath)) throw new Error("A source was selected more than once.");
+        paths.add(sourcePath);
+        sources.push({ id: field(raw.id, 63), name: field(raw.name, 100), path: sourcePath, kind });
+      }
+      return sources;
+    }
+
+    const preferences = {
+      get(workspace = prefs.workspace) {
+        return {
+          providers: (prefs.providers ?? []).map(({ encrypted, ...item }) => ({ ...item, hasKey: Boolean(encrypted) })),
+          defaults: prefs.defaults,
+          appearance: {
+            theme: prefs.appearance?.theme ?? "system",
+            accent: prefs.appearance?.accent ?? "green",
+            systemColor: prefs.appearance?.systemColor ?? "penguin",
+          },
+          mcp: prefs.mcp?.[workspace],
+          skills: prefs.skills,
+          hooks: prefs.hooks,
+          activeProjectId: prefs.activeProjectId,
+          projects: structuredClone(prefs.projects ?? []),
+        };
+      },
+      keyStorage,
+      async key(id) {
+        const encrypted = prefs.providers?.find((item) => item.id === id)?.encrypted;
+        if (!encrypted) return undefined;
+        if (!keyStorage()) throw new Error("Unlock the desktop keyring to use the saved API key.");
+        return safeStorage.decryptString(Buffer.from(encrypted, "base64"));
+      },
+      async mcpAuthToken(serverName, workspace = prefs.workspace) {
+        const server = prefs.mcp?.[workspace]?.[serverName];
+        if (!server?.authToken) return undefined;
+        if (!keyStorage()) throw new Error("Unlock the desktop keyring to use the saved MCP auth token.");
+        return safeStorage.decryptString(Buffer.from(server.authToken, "base64"));
+      },
+      async save(update, workspace, config) {
+        const next = structuredClone(prefs);
+        if (update.kind === "appearance") {
+          const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
+          const theme = update.theme === undefined ? previous.theme : field(update.theme);
+          const accent = update.accent === undefined ? previous.accent : field(update.accent);
+          const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
+          if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose"].includes(accent) ||
+              !["penguin", "slate", "ocean", "sand"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
+          next.appearance = { theme, accent, systemColor };
+        } else if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
+          next.projects ??= [];
+          if (update.kind === "projectCreate" || update.kind === "projectUpdate") {
+            const project = update.project;
+            if (!project || typeof project !== "object" || typeof project.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/i.test(project.id)) {
+              throw new Error("Invalid project.");
+            }
+            const name = field(project.name, 80);
+            if (!name) throw new Error("Enter a project name.");
+            const index = next.projects.findIndex((item) => item.id === project.id);
+            if (update.kind === "projectCreate" && index >= 0) throw new Error("This project already exists.");
+            if (update.kind === "projectUpdate" && index < 0) throw new Error("This project no longer exists.");
+            let projectWorkspace = project.workspace ?? null;
+            if (projectWorkspace !== null && next.projects[index]?.workspace !== projectWorkspace) {
+              projectWorkspace = await realpath(field(projectWorkspace, 4096));
+              if (!(await stat(projectWorkspace)).isDirectory()) throw new Error("Project workspace must be a directory.");
+            }
+            const sources = update.kind === "projectCreate" ? await normalizeSources(project.sources ?? []) : next.projects[index].sources;
+            const entry = { id: project.id, name, workspace: projectWorkspace, sources };
+            if (index >= 0) next.projects[index] = entry;
+            else next.projects.push(entry);
+            if (update.kind === "projectCreate") next.activeProjectId = entry.id;
+          } else if (update.kind === "projectSources") {
+            const id = field(update.id, 63);
+            const project = next.projects.find((item) => item.id === id);
+            if (!project) throw new Error("This project no longer exists.");
+            project.sources = await normalizeSources(update.sources);
+          } else if (update.kind === "projectActivate") {
+            const id = field(update.id, 63);
+            if (!next.projects.some((item) => item.id === id)) throw new Error("This project no longer exists.");
+            next.activeProjectId = id;
+          } else {
+            const id = field(update.id, 63);
+            if (!next.projects.some((item) => item.id === id)) throw new Error("This project no longer exists.");
+            next.projects = next.projects.filter((item) => item.id !== id);
+            if (next.activeProjectId === id) next.activeProjectId = next.projects[0]?.id;
+          }
+        } else if (update.kind === "defaults") {
+          const permission = field(update.permission);
+          const sandbox = field(update.sandbox);
+          const maxTurns = field(update.maxTurns);
+          const provider = field(update.provider);
+          const model = field(update.model);
+          if (!["", "default", "plan", "accept-edits", "bypass"].includes(permission) ||
+              !["", "off", "read-only", "workspace-write"].includes(sandbox) ||
+              (maxTurns && (!/^\d+$/.test(maxTurns) || +maxTurns < 1 || +maxTurns > 500))) {
+            throw new Error("Choose a supported permission mode, sandbox and turn limit.");
+          }
+          if (provider && !prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
+            throw new Error("Choose a saved provider and model.");
+          }
+          next.defaults = { ...next.defaults, provider, model, permission, sandbox, maxTurns };
+          if (update.enterToSend !== undefined) next.defaults.enterToSend = update.enterToSend === "true";
+        } else if (update.kind === "provider" || update.kind === "removeProvider") {
+          const id = field(update.id, 63);
+          if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
+          const list = next.providers ?? [];
+          const index = list.findIndex((item) => item.id === id);
+          if (update.kind === "removeProvider") {
+            if (index >= 0) list.splice(index, 1);
+          } else {
+            const label = field(update.label, 80);
+            const kind = field(update.protocol);
+            const baseUrl = endpoint(update.baseUrl);
+            const models = [...new Set(field(update.models, 8000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
+            const apiKey = field(update.key, 4000);
+            if (!label || !models.length || !kinds.has(kind)) throw new Error("Enter a name, provider type and at least one model ID.");
+            const previous = list[index];
+            let encrypted = previous?.kind === kind && previous?.baseUrl === baseUrl ? previous.encrypted : undefined;
+            if (update.clearKey) encrypted = undefined;
+            if (apiKey) {
+              if (!keyStorage()) throw new Error("Unlock a system keyring to save an API key, or launch with an environment key.");
+              encrypted = safeStorage.encryptString(apiKey).toString("base64");
+            }
+            const entry = { id, label, kind, baseUrl, models, encrypted };
+            if (index >= 0) list[index] = entry;
+            else list.push(entry);
+          }
+          next.providers = list;
+          if (next.defaults?.provider === id && !list.some((item) => item.id === id && item.models.includes(next.defaults.model))) {
+            delete next.defaults.provider;
+            delete next.defaults.model;
+          }
+        } else if (["mcp", "removeMcp", "toggleMcp"].includes(update.kind)) {
+          const name = field(update.name, 63);
+          if (!identifier.test(name) || ["constructor", "prototype"].includes(name)) throw new Error("Use letters, numbers, underscores or hyphens for the server name.");
+          next.mcp ??= {};
+          const servers = next.mcp[workspace] ??= {};
+          if (update.kind === "removeMcp") delete servers[name];
+          else if (update.kind === "toggleMcp") {
+            if (!Object.hasOwn(servers, name)) throw new Error("This server is managed by the harness configuration.");
+            servers[name].disabled = !servers[name].disabled;
+          } else {
+            const transport = field(update.transport);
+            if (!["http", "stdio"].includes(transport)) throw new Error("Choose a transport.");
+            const command = transport === "stdio" ? field(update.command) : undefined;
+            if (transport === "stdio" && !command) throw new Error("Enter the server executable.");
+            const args = transport === "stdio" ? field(update.args, 8000).split("\n").filter(Boolean) : undefined;
+            const url = transport === "http" ? endpoint(update.url, true) : undefined;
+            const serverConfig = transport === "http"
+              ? { transport, url, disabled: update.disabled === true }
+              : { transport, command, args, cwd: workspace, disabled: update.disabled === true };
+            const authType = transport === "http" ? field(update.authType) : "";
+            const authHeaderName = authType === "header" ? field(update.authHeaderName, 100) : "";
+            const authEnv = transport === "stdio" ? field(update.authEnv, 100) : "";
+            const authToken = field(update.authToken ?? "", 4000);
+            if (authType && !["bearer", "api-key", "header"].includes(authType)) throw new Error("Choose Bearer, API key or custom header authentication.");
+            if (authType === "header" && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(authHeaderName)) throw new Error("Enter a valid authentication header name.");
+            if (authEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(authEnv)) throw new Error("Enter a valid environment variable name.");
+            if ((authType || authEnv) && authToken) {
+              if (!keyStorage()) throw new Error("Unlock a system keyring to save an MCP credential.");
+              serverConfig.authToken = safeStorage.encryptString(authToken).toString("base64");
+            } else if (authType || authEnv) {
+              const previous = servers[name];
+              const sameEndpoint = transport === "http"
+                ? previous?.url === url && previous?.authType === authType && previous?.authHeaderName === (authHeaderName || undefined)
+                : previous?.command === command && JSON.stringify(previous?.args ?? []) === JSON.stringify(args ?? []) && previous?.authEnv === authEnv;
+              if (!previous?.authToken || previous.transport !== transport || !sameEndpoint) {
+                throw new Error("Enter a credential for this server and authentication method.");
+              }
+              serverConfig.authToken = previous.authToken;
+            } else if (authToken) throw new Error("Choose an authentication method for this credential.");
+            if (authType) {
+              serverConfig.authType = authType;
+              if (authType === "header") serverConfig.authHeaderName = authHeaderName;
+            }
+            if (authEnv) serverConfig.authEnv = authEnv;
+            servers[name] = serverConfig;
+          }
+        } else if (["skill", "removeSkill", "toggleSkill"].includes(update.kind)) {
+          const id = field(update.id, 63);
+          if (!/^[a-z0-9-]+$/.test(id)) throw new Error("Skill ID must be lowercase letters, numbers, and hyphens only.");
+          next.skills ??= structuredClone(config?.skills ?? []);
+          const skills = next.skills;
+          const index = skills.findIndex((item) => item.id === id);
+          if (update.kind === "removeSkill") {
+            if (index >= 0) skills.splice(index, 1);
+          } else if (update.kind === "toggleSkill") {
+            if (index >= 0) skills[index].enabled = skills[index].enabled === false;
+          } else {
+            const name = field(update.name, 80);
+            const description = field(update.description, 500);
+            const instructions = field(update.instructions, 10000);
+            if (!name || !instructions) throw new Error("Enter a skill name and instructions.");
+            const tags = Array.isArray(update.tags) ? update.tags.map((t) => field(t, 50)).filter(Boolean) :
+              field(update.tags, 500).split(",").map((t) => t.trim()).filter(Boolean);
+            const enabled = update.enabled === "on" || update.enabled === "true";
+            const entry = { id, name, description, instructions, tags, enabled };
+            if (index >= 0) skills[index] = entry;
+            else skills.push(entry);
+          }
+        } else if (["hook", "removeHook"].includes(update.kind)) {
+          const event = field(update.event);
+          const validEvents = new Set(["session_start", "pre_tool", "post_tool", "stop", "compact",
+            "agent_start", "agent_end", "tool_start", "tool_end", "approval_request"]);
+          if (!validEvents.has(event)) throw new Error("Choose a valid hook event.");
+          const command = field(update.command, 4000);
+          if (!command) throw new Error("Enter a shell command for the hook.");
+          next.hooks ??= structuredClone(config?.hooks ?? []);
+          const hooks = next.hooks;
+          const index = hooks.findIndex((item) => item.event === event && item.command === command);
+          if (update.kind === "removeHook") {
+            if (index >= 0) hooks.splice(index, 1);
+          } else {
+            const matcher = update.matcher ? field(update.matcher, 200) : undefined;
+            const timeoutMs = Number(field(update.timeoutMs, 10));
+            if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 60000) throw new Error("Timeout must be between 50 and 60000 ms.");
+            const entry = { event, command, ...(matcher ? { matcher } : {}), timeoutMs };
+            const previousIndex = update.previous
+              ? hooks.findIndex((item) => item.event === update.previous.event && item.command === update.previous.command)
+              : index;
+            if (update.previous && previousIndex < 0) throw new Error("This hook no longer exists.");
+            if (index >= 0 && index !== previousIndex) throw new Error("A hook already uses this event and command.");
+            if (previousIndex >= 0) hooks[previousIndex] = entry;
+            else hooks.push(entry);
+          }
+        } else throw new Error("Unknown settings change.");
+        await persist(next);
+      },
+    };
+    const icon = fileURLToPath(new URL("./icon.png", import.meta.url));
+    window = new BrowserWindow({
+      width: 1360, height: 900, minWidth: 520, minHeight: 540,
+      show: false, backgroundColor: "#141d27", title: "Code Penguin",
+      ...(existsSync(icon) ? { icon } : {}),
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
+        sandbox: true, contextIsolation: true, nodeIntegration: false,
+        spellcheck: false, webviewTag: false,
+      },
+    });
+    let localOrigin;
+    window.webContents.on("will-navigate", (event) => event.preventDefault());
+    window.webContents.on("will-redirect", (event) => event.preventDefault());
+    window.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url) && new URL(url).origin !== localOrigin) {
+        void shell.openExternal(url);
+      }
+      return { action: "deny" };
+    });
+    window.webContents.session.setPermissionRequestHandler((_content, _permission, done) => done(false));
+    window.webContents.session.setPermissionCheckHandler(() => false);
+    window.once("ready-to-show", () => window.show());
+
+    const open = async (workspace, register = false) => {
+      const previous = desktop;
+      desktop = await startDesktop({ cwd: workspace, preferences });
+      const projects = [...(prefs.projects ?? [])];
+      let project = projects.find((item) => item.workspace === workspace);
+      if (!project && (!projectsConfigured || register)) {
+        project = { id: projectIdForWorkspace(workspace), workspace, name: basename(workspace), sources: [] };
+        projects.push(project);
+      }
+      const activeProjectId = !register && projects.some(({ id }) => id === prefs.activeProjectId)
+        ? prefs.activeProjectId : project?.id;
+      try { await persist({ ...prefs, workspace, projects, activeProjectId }); }
+      catch (error) { desktop.server.close(); desktop = previous; throw error; }
+      localOrigin = new URL(desktop.url).origin;
+      await window.loadURL(desktop.url);
+      previous?.server.closeAllConnections();
+      previous?.server.close();
+    };
+    const flag = process.argv.indexOf("--workspace");
+    const workspace = flag >= 0 && process.argv[flag + 1] ? resolve(process.argv[flag + 1]) : prefs.workspace ?? homedir();
+    try { await open(workspace, flag >= 0); }
+    catch (error) {
+      if (error.code !== "ENOENT" || workspace === homedir()) throw error;
+      await open(homedir());
+    }
+    const fromWindow = (event) => event.sender === window.webContents &&
+      event.senderFrame === window.webContents.mainFrame &&
+      new URL(event.senderFrame.url).origin === localOrigin;
+    ipcMain.handle("copy-code", (event, text) => {
+      if (fromWindow(event) && typeof text === "string" && text.length <= 8 * 1024 * 1024) clipboard.writeText(text);
+    });
+    ipcMain.handle("choose-workspace", async (event) => {
+      if (!fromWindow(event)) return;
+      const selection = await dialog.showOpenDialog(window, {
+        title: "Open a project folder", properties: ["openDirectory"], defaultPath: prefs.workspace,
+      });
+      if (!selection.canceled) {
+        await open(selection.filePaths[0], true);
+        return selection.filePaths[0];
+      }
+    });
+    ipcMain.handle("choose-sources", async (event, kind, multiple = true) => {
+      if (!fromWindow(event)) return [];
+      if (kind !== "file" && kind !== "folder") return [];
+      const selection = await dialog.showOpenDialog(window, {
+        title: kind === "file" ? "Select files" : "Select folders",
+        defaultPath: prefs.workspace,
+        properties: multiple === false ? [kind === "file" ? "openFile" : "openDirectory"]
+          : [kind === "file" ? "openFile" : "openDirectory", "multiSelections"],
+      });
+      return selection.canceled ? [] : selection.filePaths;
+    });
+    ipcMain.handle("open-workspace", async (event, workspace) => {
+      if (!fromWindow(event)) return;
+      if (typeof workspace !== "string" || !prefs.projects?.some((project) => project.workspace === workspace)) {
+        throw new Error("Choose a project from the saved project list.");
+      }
+      await open(workspace);
+    });
+    ipcMain.handle("show-context-menu", async (event, options) => {
+      if (!fromWindow(event)) return;
+      const { x, y, actions } = options ?? {};
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Array.isArray(actions) || !actions.length || actions.length > 8) return;
+      const editRoles = new Set(["cut", "copy", "paste", "selectAll"]);
+      const menu = actions.map((action, index) => editRoles.has(action.role) ? { role: action.role } : ({
+        label: String(action.label ?? ""),
+        click: () => {
+          event.sender.send("context-menu-action", action.id ?? index);
+        },
+        enabled: !action.disabled,
+      }));
+      const popup = Menu.buildFromTemplate(menu);
+      popup.popup({ window, x: Math.round(x), y: Math.round(y) });
+    });
+  }
+
+  main().catch((error) => {
+    dialog.showErrorBox("Code Penguin could not start", error.message);
+    app.quit();
+  });
+}

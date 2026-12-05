@@ -21,13 +21,13 @@ import {
   type PenguinConfig,
   type SandboxMode,
 } from "./config/index.js";
-import { runAgentLoop, type AgentLoopOptions, type LoopResult } from "./core/loop.js";
+import { runAgentLoop, runStandaloneTool, type LoopResult, type ResponseMetadata } from "./core/loop.js";
 import {
   createConfiguredProvider,
   type LlmProvider,
   type ProviderSpec,
 } from "./llm/registry.js";
-import type { ChatMessage } from "./llm/provider.js";
+import type { ChatMessage, ProviderToolCall } from "./llm/provider.js";
 import { PermissionEngine } from "./permissions/engine.js";
 import type { PermissionRule } from "./permissions/index.js";
 import { SandboxManager } from "./sandbox/manager.js";
@@ -56,6 +56,8 @@ import { TTYUI } from "./ui/tty.js";
 import type { ToolApprover, PermissionMode } from "./core/loop.js";
 import { SubagentManager } from "./subagents/manager.js";
 import type { SubagentDef } from "./subagents/index.js";
+import { TOOL_REGISTRY } from "./tools/index.js";
+import type { AgentSource, SourceReference } from "./sources.js";
 
 /* -------------------------------------------------------------------------- */
 /* Arguments                                                                   */
@@ -194,6 +196,26 @@ export interface MainOptions {
   stdin?: CliInput;
   stdout?: CliOutput;
   stderr?: CliOutput;
+  desktop?: {
+    ui?: Ui;
+    approveTool?: ToolApprover;
+    signal?: AbortSignal;
+    onSession?: (id: string) => void;
+    onMessage?: (message: ChatMessage) => void;
+    agents?: string[];
+    tool?: ProviderToolCall;
+    listTools?: boolean;
+    continueSession?: boolean;
+    onDelta?: (content: string) => void;
+    onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
+    providerName?: string;
+    projectId?: string;
+    memoryDirectory?: string;
+    provider?: ProviderSpec;
+    sources?: AgentSource[];
+    attachments?: SourceReference[];
+    overrides?: Partial<PenguinConfig>;
+  };
 }
 
 interface Ctx {
@@ -207,6 +229,7 @@ interface Ctx {
   workspace: string;
   penguinHome: string;
   trustWarned?: boolean;
+  desktop?: MainOptions["desktop"];
 }
 
 function stringFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
@@ -232,12 +255,12 @@ function expandHome(value: string): string {
   return value;
 }
 
-function workspaceFromFlags(flags: Record<string, string | boolean>): string {
+export function workspaceFromFlags(flags: Record<string, string | boolean>): string {
   const value = stringFlag(flags, "cwd");
   return path.resolve(value ? expandHome(value) : process.cwd());
 }
 
-function penguinHomeFromEnv(): string {
+export function penguinHomeFromEnv(): string {
   return path.resolve(
     process.env.PENGUIN_HOME ? expandHome(process.env.PENGUIN_HOME) : path.join(homedir(), ".penguin"),
   );
@@ -331,6 +354,7 @@ async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
     penguinHome: ctx.penguinHome,
     profile: stringFlag(ctx.flags, "profile"),
     trustProject,
+    overrides: ctx.desktop?.overrides,
   });
   if (!trustProject && !ctx.trustWarned) {
     ctx.trustWarned = true;
@@ -383,7 +407,7 @@ interface PreparedProvider {
 }
 
 async function prepareProvider(ctx: Ctx, config: PenguinConfig): Promise<PreparedProvider> {
-  return createConfiguredProvider(providerSpec(ctx, config), process.env);
+  return createConfiguredProvider(ctx.desktop?.provider ?? providerSpec(ctx, config), process.env);
 }
 
 function permissionMode(ctx: Ctx, config: PenguinConfig): PermissionMode {
@@ -451,7 +475,7 @@ async function buildSecurity(
     permissions,
     sandbox,
     hooks,
-    memory: new MemoryFileManager(),
+    memory: new MemoryFileManager(ctx.desktop?.memoryDirectory),
     mode,
     sandboxMode: sMode,
   };
@@ -474,6 +498,11 @@ async function connectConfiguredMcp(
   if (Object.keys(defs).length === 0) return undefined;
   const manager = new McpManager();
   const result = await manager.connectAll(defs, { env });
+  if (ctx.desktop?.ui) {
+    for (const failure of result.errors) {
+      await ctx.desktop.ui.onEvent({ type: "log", data: `MCP unavailable: ${failure.server}: ${failure.error}` });
+    }
+  }
   if (result.connected.length === 0) {
     await manager.closeAll();
     return undefined;
@@ -617,9 +646,8 @@ async function resolveSession(
     const session = await loadSession({
       id,
       penguinHome: ctx.penguinHome,
-      workspace: ctx.workspace,
     });
-    if (session.workspace !== ctx.workspace) {
+    if (session.workspace !== ctx.workspace && !ctx.desktop) {
       throw new Error(
         `Session ${session.id} belongs to ${session.workspace}; use --cwd ${session.workspace} to resume it`,
       );
@@ -632,6 +660,8 @@ async function resolveSession(
     model: providerModel,
     penguinHome: ctx.penguinHome,
     title: prompt.slice(0, 80) || "Code Penguin session",
+    projectId: ctx.desktop?.projectId,
+    attachments: ctx.desktop?.attachments,
   });
   return { session, history: [] };
 }
@@ -711,9 +741,20 @@ function printRunResult(
       success: result.stopReason === "complete",
       content: result.finalContent,
       model,
+      provider: result.providerId,
+      providerName: ctx.desktop?.providerName ?? result.providerId,
+      actualModel: result.actualModel,
+      modelSource: result.modelSource,
       sessionId: session?.id,
       turns: result.turns,
       usage: result.usage,
+      usageDetails: result.usageDetails,
+      contextWindow: result.contextWindow,
+      contextUsage: {
+        promptTokens: result.contextTokens,
+        promptTokensSource: result.contextTokensSource,
+        windowTokens: result.contextWindow,
+      },
       stopReason: result.stopReason,
     });
     return;
@@ -729,6 +770,9 @@ function printRunResult(
 
 async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   const config = await readConfig(ctx);
+  if (ctx.desktop?.tool || ctx.desktop?.listTools) {
+    return desktopToolCommand(ctx, config);
+  }
   const prepared = await prepareProvider(ctx, config);
   const security = await buildSecurity(
     ctx,
@@ -737,20 +781,16 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   );
 
   let prompt = collectPrompt(ctx);
-  if (!prompt && !ctx.stdin.isTTY) prompt = await readStdinPrompt(ctx);
-  if (boolFlag(ctx.flags, "json") && !prompt) {
+  if (!prompt && !ctx.desktop?.continueSession && !ctx.stdin.isTTY) prompt = await readStdinPrompt(ctx);
+  if (boolFlag(ctx.flags, "json") && !prompt && !ctx.desktop?.continueSession) {
     throw new Error("--json requires a prompt (interactive mode cannot emit one JSON result)");
   }
-  if (!prompt && !ctx.stdin.isTTY) {
+  if (!prompt && !ctx.stdin.isTTY && !ctx.desktop?.continueSession) {
     throw new Error("no prompt supplied (pass a prompt or pipe one on stdin)");
   }
 
   const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
-  const mcp = await connectConfiguredMcp(
-    ctx,
-    config,
-    security.sandbox.sanitizeEnv(process.env),
-  );
+  if (sessionCtx.session) ctx.desktop?.onSession?.(sessionCtx.session.id);
   const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 20, 1, 500);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))
@@ -763,12 +803,15 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     .map((item) => item.trim())
     .filter(Boolean);
 
-  const ui = makeUi(ctx);
-  const approver = makeApprover(ctx, security);
+  const ui = ctx.desktop?.ui ?? makeUi(ctx);
+  const approver = ctx.desktop?.approveTool ?? makeApprover(ctx, security);
   const subagents = options.planOnly ? undefined : new SubagentManager();
+  const defs = DEFAULT_SUBAGENTS.filter((def) => ctx.desktop?.agents?.includes(def.name) ?? true);
   const controller = new AbortController();
+  const signal = ctx.desktop?.signal ?? controller.signal;
   const onSigint = (): void => controller.abort();
-  process.on("SIGINT", onSigint);
+  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox.sanitizeEnv(process.env));
+  if (!ctx.desktop) process.on("SIGINT", onSigint);
 
   let history = sessionCtx.history;
   let checkpoint: CheckpointMeta | undefined;
@@ -783,16 +826,24 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     }
 
     const runOnce = async (task: string): Promise<LoopResult> => {
+      const desktop = ctx.desktop;
+      let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
       const onMessage = async (message: ChatMessage): Promise<void> => {
-        if (!sessionCtx.session) return;
-        await appendSessionEvent(sessionCtx.session, sessionEventFor(message));
+        if (sessionCtx.session) {
+          const event = sessionEventFor(message);
+          if (message.role === "assistant" && responseModel) event.responseModel = responseModel;
+          await appendSessionEvent(sessionCtx.session, event);
+        }
+        ctx.desktop?.onMessage?.(message);
       };
+      const enabledSkills = (config.skills ?? []).filter((s) => s.enabled !== false);
       return runAgentLoop({
         prompt: task,
         workspace: ctx.workspace,
         history,
         provider: prepared.provider,
         model: prepared.model,
+        sources: ctx.desktop?.sources,
         maxTurns,
         temperature,
         permissionMode: security.mode,
@@ -800,21 +851,49 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         sandboxManager: security.sandbox,
         hookManager: security.hooks,
         memoryManager: security.memory,
+        memoryDirectory: ctx.desktop?.memoryDirectory,
         approveTool: approver,
         ui,
         mcpManager: mcp,
         subagentManager: subagents,
-        subagents: subagents ? DEFAULT_SUBAGENTS : undefined,
+        subagents: subagents ? defs : undefined,
         allowedTools,
         env: process.env,
-        signal: controller.signal,
+        signal,
         onMessage,
+        onDelta: ctx.desktop?.onDelta,
+        onResponse: desktop
+          ? (metadata) => {
+              const { providerId, requestedModel, actualModel, modelSource } = metadata;
+              responseModel = { providerId, providerName: desktop.providerName || providerId, requestedModel, actualModel, modelSource };
+              return desktop.onResponse?.({ ...metadata, providerName: responseModel.providerName });
+            }
+          : undefined,
+        trackAgents: Boolean(ctx.desktop),
+        skills: enabledSkills.map((s) => ({ id: s.id, name: s.name, instructions: s.instructions })),
       });
     };
 
     let result: LoopResult;
-    if (prompt) {
+    if (prompt || ctx.desktop?.continueSession) {
       result = await runOnce(prompt);
+      if (ctx.desktop && sessionCtx.session) {
+        await appendSessionEvent(sessionCtx.session, {
+          type: "meta",
+          runUsage: result.usage,
+          runUsageDetails: result.usageDetails,
+          model: prepared.model,
+          provider: result.providerId,
+          providerName: ctx.desktop?.providerName ?? result.providerId,
+          actualModel: result.actualModel,
+          modelSource: result.modelSource,
+          contextWindow: result.contextWindow,
+          contextTokens: result.contextTokens,
+          contextTokensSource: result.contextTokensSource,
+          turns: result.turns,
+          stopReason: result.stopReason,
+        });
+      }
       history = result.messages.filter((message) => message.role !== "system");
       printRunResult(ctx, result, prepared.model, sessionCtx.session);
       if (result.stopReason === "aborted") return 130;
@@ -848,6 +927,44 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     if (checkpoint && !boolFlag(ctx.flags, "json")) {
       line(ctx.stderr, `rewind with: penguin checkpoint rewind ${checkpoint.id} --yes`);
     }
+  }
+}
+
+async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<number> {
+  const security = await buildSecurity(ctx, config);
+  const desktop = ctx.desktop!;
+  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox.sanitizeEnv(process.env));
+  try {
+    if (desktop.listTools) {
+      jsonLine(ctx.stdout, [...TOOL_REGISTRY.values(), ...(await mcp?.tools() ?? [])]);
+      return 0;
+    }
+    const call = desktop.tool!;
+    const prepared = call.name === "task" ? await prepareProvider(ctx, config) : undefined;
+    const result = await runStandaloneTool(call, {
+      workspace: ctx.workspace,
+      sources: desktop.sources,
+      prompt: call.name === "task" ? String(call.args.prompt ?? "") : call.name,
+      provider: prepared?.provider,
+      model: prepared?.model,
+      temperature: config.model?.temperature,
+      permissionMode: security.mode,
+      permissionEngine: security.permissions,
+      sandboxManager: security.sandbox,
+      hookManager: security.hooks,
+      memoryManager: security.memory,
+      memoryDirectory: desktop.memoryDirectory,
+      mcpManager: mcp,
+      subagentManager: prepared ? new SubagentManager() : undefined,
+      subagents: prepared ? DEFAULT_SUBAGENTS : undefined,
+      approveTool: desktop.approveTool,
+      signal: desktop.signal,
+      ui: desktop.ui,
+    });
+    jsonLine(ctx.stdout, { type: "tool_result", tool: call.name, ...result });
+    return result.error ? 1 : 0;
+  } finally {
+    await mcp?.closeAll().catch(() => undefined);
   }
 }
 
@@ -1334,6 +1451,7 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     stderr,
     workspace,
     penguinHome: penguinHomeFromEnv(),
+    desktop: opts.desktop,
   };
 
   try {
