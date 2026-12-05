@@ -66,7 +66,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 body, h1, h2, h3, p, dl, dd, pre { margin: 0; }
-idden] { display: none !important; }
+[hidden] { display: none !important; }
 button, input, textarea, select { font: inherit; color: inherit; }
 button, input, select, textarea { border: 1px solid var(--stroke); border-radius: 7px; }
 button {
@@ -354,13 +354,13 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 }
 .chat-scroll { flex: 1; min-height: 0; overflow: auto; }
 .chat-inner, .composer-wrap, .sheet-inner { width: min(calc(100% - 2 * var(--gutter)), var(--content)); margin-inline: auto; }
-.chat:has(.empty:not(idden])) {
+.chat:has(.empty:not([hidden])) {
   justify-content: center;
   overflow: auto;
   padding-block: 20px;
 }
-.chat:has(.empty:not(idden])) .chat-scroll { flex: none; overflow: visible; }
-.chat:has(.empty:not(idden])) #messages { display: none; }
+.chat:has(.empty:not([hidden])) .chat-scroll { flex: none; overflow: visible; }
+.chat:has(.empty:not([hidden])) #messages { display: none; }
 .empty { display: flex; align-items: center; gap: 20px; margin-bottom: 29px; }
 .empty p { margin-top: 8px; max-width: 55ch; color: var(--muted); overflow-wrap: anywhere; }
 .empty strong { color: var(--accent); font-weight: 540; }
@@ -576,7 +576,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .stop { color: var(--bad); }
 .compose-meta { text-align: right; color: var(--muted); padding: 5px 2px 0; font-size: 11px; }
 .starters { display: none; gap: 7px; flex-wrap: wrap; padding-top: 13px; }
-.chat:has(.empty:not(idden])) .starters { display: flex; }
+.chat:has(.empty:not([hidden])) .starters { display: flex; }
 .starters button { font-size: 12px; min-height: 30px; background: transparent; color: var(--muted); }
 .starters button:hover:enabled { color: var(--text); }
 .approval {
@@ -792,7 +792,7 @@ dialog::backdrop { background: #08111ab8; }
   #run-status { max-width: 39vw; }
 }
 @media (max-height: 570px) {
-  .chat:has(.empty:not(idden])) { justify-content: safe center; }
+  .chat:has(.empty:not([hidden])) { justify-content: safe center; }
   .brand { margin-bottom: 12px; }
   .workspace-picker { margin-bottom: 8px; }
   .history { margin-top: 12px; }
