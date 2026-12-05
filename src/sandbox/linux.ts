@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
+import { constants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -9,7 +10,6 @@ import type { SandboxMode, SandboxNetwork } from "./index.js";
 const BWRAP = "/usr/bin/bwrap";
 const VISIBLE_WORKSPACE = "/workspace";
 const MAX_ENTRIES = 150_000;
-const MAX_MASKS = 2_000;
 
 export const LINUX_ISOLATION = {
   namespaces: ["user", "mount", "PID", "IPC", "UTS", "cgroup"],
@@ -55,6 +55,7 @@ interface LinuxSandboxOptions {
   cwd: string;
   mode: Exclude<SandboxMode, "off">;
   network: SandboxNetwork;
+  toolEnvironment?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   denied: (absolute: string, relative: string) => boolean;
 }
@@ -74,6 +75,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
   const workspace = await dedicatedWorkspace(options.workspace);
+  const workspaceInfo = await fs.stat(workspace, { bigint: true });
+  if (!workspaceInfo.isDirectory()) throw new Error("The project must be a directory.");
   const cwd = await fs.realpath(options.cwd);
   if (!inside(workspace, cwd) || options.denied(workspace, ".")) throw new Error("The project or command working directory is protected.");
   const mounts = (await fs.readFile("/proc/self/mountinfo", "utf8")).split("\n");
@@ -85,12 +88,15 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
   const args = [
     "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
     ...(options.network !== "host" ? ["--unshare-net"] : []),
-    "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--seccomp", "3",
+    "--new-session", "--die-with-parent", "--hostname", "code-penguin", "--cap-drop", "ALL", "--seccomp", "3",
     "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
     "--setenv", "HOME", "/tmp/penguin-home", "--setenv", "TMPDIR", "/tmp",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/penguin-home",
     "--ro-bind", "/usr", "/usr",
   ];
+  if (await fs.stat("/usr/lib/os-release").then((info) => info.isFile(), () => false)) {
+    args.push("--symlink", "/usr/lib/os-release", "/etc/os-release");
+  }
   for (const directory of ["/bin", "/sbin", "/lib", "/lib64"]) {
     const info = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
@@ -111,43 +117,76 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
   args.push(options.mode === "workspace-write" ? "--bind" : "--ro-bind", workspace, VISIBLE_WORKSPACE);
 
   let entries = 0;
-  let masks = 0;
   const hardlinks = new Map<string, { links: number; paths: string[] }>();
+  const directories = new Map<string, string[]>();
   function mask(relative: string, directory: boolean) {
-    if (++masks > MAX_MASKS) throw new Error("Workspace exceeds the sandbox mount limit.");
     if (inside(path.join(workspace, relative), cwd)) throw new Error("The command working directory is protected.");
     const mount = path.join(VISIBLE_WORKSPACE, relative);
     if (directory) args.push("--tmpfs", mount, "--remount-ro", mount);
     else args.push("--ro-bind", "/dev/null", mount);
   }
-  async function maskProtected(directory: string): Promise<void> {
-    for (const entry of await fs.readdir(path.join(workspace, directory), { withFileTypes: true })) {
-      options.signal?.throwIfAborted();
-      if (++entries > MAX_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
-      const relative = path.join(directory, entry.name);
-      const denied = options.denied(path.join(workspace, relative), relative);
-      if (entry.isSymbolicLink()) {
-        // Never resolve attacker-controlled mount destinations through symlinks.
-        if (denied) throw new Error(`Protected workspace path is a symlink: ${relative}`);
-        continue;
+  async function maskProtected(entryPath: string, directory: string, expected: BigIntStats): Promise<void> {
+    const handle = await fs.open(entryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
+      if (directory && error.code === "ENOENT") return;
+      throw error;
+    });
+    if (!handle) return;
+    try {
+      const current = await handle.stat({ bigint: true });
+      if (current.dev !== expected.dev || current.ino !== expected.ino) {
+        throw new Error("A project directory was replaced during sandbox setup. Retry when the directory is stable.");
       }
-      if (denied || !entry.isDirectory() && !entry.isFile()) mask(relative, entry.isDirectory());
-      else if (entry.isDirectory()) await maskProtected(relative);
-      else {
-        const info = await fs.lstat(path.join(workspace, relative), { bigint: true });
-        if (!info.isFile()) throw new Error("Workspace changed during sandbox inspection.");
-        if (info.nlink > 1n) {
+      // Keep directory traversal anchored to the inspected parent even if it is renamed.
+      const openedDirectory = `/proc/self/fd/${handle.fd}`;
+      const children: string[] = [];
+      for (const name of await fs.readdir(openedDirectory)) {
+        options.signal?.throwIfAborted();
+        if (++entries > MAX_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
+        const relative = path.join(directory, name);
+        children.push(relative);
+        const childPath = path.join(openedDirectory, name);
+        // Editors and build tools may replace ordinary entries between readdir and lstat.
+        const info = await fs.lstat(childPath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (!info) continue;
+        const denied = options.denied(path.join(workspace, relative), relative);
+        if (info.isSymbolicLink()) {
+          if (denied) throw new Error(`Protected workspace path is a symlink: ${relative}`);
+          continue;
+        }
+        if (denied || !info.isDirectory() && !info.isFile()) mask(relative, info.isDirectory());
+        else if (info.isDirectory()) await maskProtected(childPath, relative, info);
+        else if (info.nlink > 1n) {
           const key = `${info.dev}:${info.ino}`;
           const group = hardlinks.get(key) ?? { links: Number(info.nlink), paths: [] };
           group.paths.push(relative);
           hardlinks.set(key, group);
         }
       }
+      directories.set(directory, children);
+    } finally {
+      await handle.close();
     }
   }
-  await maskProtected("");
+  await maskProtected(workspace, "", workspaceInfo);
+  const linkMasks = new Map<string, boolean>();
   for (const { links, paths } of hardlinks.values()) {
-    if (links !== paths.length) for (const relative of paths) mask(relative, false);
+    if (links !== paths.length) for (const relative of paths) linkMasks.set(relative, false);
+  }
+  if (linkMasks.size > 1_000) {
+    // Per-file mounts are costly in dependency stores full of external hard links.
+    for (const [directory, children] of directories) {
+      if (!directory || !children.length || inside(path.join(workspace, directory), cwd) ||
+          !children.every((child) => linkMasks.has(child))) continue;
+      for (const child of children) linkMasks.delete(child);
+      linkMasks.set(directory, true);
+    }
+  }
+  for (const [relative, directory] of linkMasks) mask(relative, directory);
+  const currentWorkspace = await fs.lstat(workspace, { bigint: true });
+  if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
+    throw new Error("The project directory was replaced during sandbox setup. Reopen the project and retry.");
   }
   args.push("--remount-ro", "/", "--chdir", path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd)), "--");
   return args;
@@ -160,8 +199,15 @@ export async function spawnIsolated(
 ): Promise<ToolChild> {
   const args = await linuxSandboxArgs(options);
   options.signal?.throwIfAborted();
-  const child = spawn(BWRAP, [...args, command, ...argv], {
-    stdio: [stdin, "pipe", "pipe", "pipe"],
+  const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
+    if (value === undefined) return [];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0")) {
+      throw new Error("Invalid environment for isolated tool.");
+    }
+    return ["--setenv", name, value];
+  });
+  const child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
+    stdio: [stdin, "pipe", "pipe", "pipe", "pipe"],
     env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
     detached: true,
   }) as ToolChild;
@@ -169,6 +215,10 @@ export async function spawnIsolated(
   // The launcher cannot run the target until it successfully loads the filter.
   filter.on("error", () => {});
   filter.end(seccompFilter());
+  // Keep the mount list below argv limits and pass any tool credentials out of band.
+  const config = child.stdio[4] as Writable;
+  config.on("error", () => {});
+  config.end([...args.slice(0, -1), ...variables].join("\0") + "\0");
   await once(child, "spawn");
   return child;
 }

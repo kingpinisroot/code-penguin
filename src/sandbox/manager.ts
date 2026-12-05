@@ -5,6 +5,7 @@ import { lstatSync } from "node:fs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
+import type { SandboxConfig } from "../config/index.js";
 import { dedicatedWorkspace, LINUX_ISOLATION, spawnIsolated, type ToolChild } from "./linux.js";
 
 export const DEFAULT_DENY_PATHS = [
@@ -23,6 +24,12 @@ const SENSITIVE_ENV_KEYS = [
 ];
 
 const SENSITIVE_ENV_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
+
+export function createRuntimeSandbox(config: SandboxConfig | undefined, workspace: string, stateDirectory: string,
+  plan: boolean, mode: SandboxMode = config?.mode ?? "workspace-write"): SandboxManager {
+  return new SandboxManager(plan ? "read-only" : mode, config?.denyPaths ?? [], workspace, config?.envAllowlist ?? [],
+    plan ? "blocked" : config?.network ?? "blocked", stateDirectory, config?.allowExternalMcp ?? false);
+}
 
 export class SandboxManager {
   private mode: SandboxMode;
@@ -132,23 +139,35 @@ export class SandboxManager {
 
   async spawn(
     command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, stdin: "ignore" | "pipe", signal?: AbortSignal,
+    toolEnvironment?: NodeJS.ProcessEnv,
   ): Promise<ToolChild> {
     signal?.throwIfAborted();
     if (this.mode === "off") {
       const child = spawn(command, args, {
-        cwd, env: this.sanitizeEnv(env), stdio: [stdin, "pipe", "pipe"], detached: process.platform !== "win32",
+        cwd, env: { ...this.sanitizeEnv(env), ...toolEnvironment }, stdio: [stdin, "pipe", "pipe"], detached: process.platform !== "win32",
       }) as ToolChild;
       await once(child, "spawn");
       return child;
     }
     try {
       return await spawnIsolated(command, args, {
-        workspace: this.workspaceRoot, cwd, mode: this.mode, network: this.network, signal,
+        workspace: this.workspaceRoot, cwd, mode: this.mode, network: this.network, signal, toolEnvironment,
         denied: (absolute, relative) => this.isPathDenied(absolute) || this.isPathDenied(relative),
       }, stdin);
     } catch (error) {
       throw new Error(`Sandbox setup failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  async spawnMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,
+    toolEnvironment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<ToolChild> {
+    if (!this.permitsExternalMcp()) throw new Error("MCP is disabled by the sandbox policy.");
+    const projectPath = (value: string) => {
+      if (this.mode === "off" || !path.isAbsolute(value)) return value;
+      const relative = path.relative(this.workspaceRoot, value);
+      return relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) ? value : path.join("/workspace", relative);
+    };
+    return this.spawn(projectPath(command), args.map(projectPath), cwd ?? this.workspaceRoot, env, "pipe", signal, toolEnvironment);
   }
 
   async validateWorkspace(): Promise<void> {
@@ -171,7 +190,7 @@ export class SandboxManager {
         const timer = setTimeout(() => {
           child.kill("SIGKILL");
           resolve("Bubblewrap probe timed out.");
-        }, 5_000);
+        }, 30_000);
         child.stdout.resume();
         child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1200); });
         child.once("error", (error) => { clearTimeout(timer); resolve(error.message); });

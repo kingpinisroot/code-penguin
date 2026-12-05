@@ -19,6 +19,7 @@ export const PROJECT_CONFIG_FILE_NAME = "settings.json";
 
 export type ProviderKind =
   | "openai-compatible"
+  | "openai"
   | "anthropic"
   | "deepseek"
   | "ollama"
@@ -34,6 +35,7 @@ export interface ModelConfig {
   name?: string;
   apiKeyEnv?: string;
   temperature?: number;
+  fallbacks?: Array<Omit<ModelConfig, "fallbacks" | "temperature">>;
 }
 
 export interface PermissionsConfig {
@@ -185,6 +187,7 @@ export const DEFAULT_CONFIG: PenguinConfig = {
 };
 
 const KNOWN_PROVIDERS: Set<ProviderKind> = new Set([
+  "openai",
   "openai-compatible",
   "anthropic",
   "deepseek",
@@ -327,6 +330,18 @@ function validateConfig(
     const temperature = (model as ModelConfig).temperature;
     if (temperature !== undefined && typeof temperature !== "number") {
       throw new ConfigError(`${source}: "model.temperature" must be a number`, source);
+    }
+    if (model.fallbacks !== undefined) {
+      if (!Array.isArray(model.fallbacks) || model.fallbacks.length > 10) {
+        throw new ConfigError(`${source}: "model.fallbacks" must contain up to 10 provider targets`, source);
+      }
+      for (const target of model.fallbacks) {
+        if (!isPlainObject(target) || !target.provider ||
+            Object.keys(target).some((key) => !["provider", "baseUrl", "name", "apiKeyEnv"].includes(key))) {
+          throw new ConfigError(`${source}: invalid fallback provider target`, source);
+        }
+        validateConfig({ model: target }, `${source}.model.fallbacks`);
+      }
     }
   }
 
@@ -544,7 +559,7 @@ export function untrustedProjectSettings(
   if (config.profiles !== undefined) found.push("profiles");
   const model = config.model;
   if (model) {
-    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv"] as const) {
+    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv", "fallbacks"] as const) {
       if (model[key] !== undefined) found.push(`model.${key}`);
     }
   }

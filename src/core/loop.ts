@@ -8,6 +8,7 @@ import {
   type LlmProvider,
   type ProviderToolCall,
   type ProviderToolSpec,
+  type ProviderRoute,
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
@@ -21,7 +22,7 @@ import { MemoryFileManager } from "../memory/filesystem.js";
 import { PlanMode, type PlanPermissionMode } from "../plan/index.js";
 import type { Ui, UiEvent } from "../ui/index.js";
 import type { McpManager } from "../mcp/client.js";
-import type { SubagentDef } from "../subagents/index.js";
+import { subagentPolicy, type SubagentDef } from "../subagents/index.js";
 import type { SubagentManager } from "../subagents/manager.js";
 import type { AgentSource } from "../sources.js";
 import "../llm/registry.js";
@@ -99,6 +100,8 @@ export interface LoopResult {
   usage: { promptTokens: number; completionTokens: number };
   usageDetails: { reported: TokenUsage; estimated: TokenUsage };
   providerId: string;
+  providerName?: string;
+  providerProfileId?: string;
   requestedModel?: string;
   actualModel?: string;
   modelSource: "reported" | "requested";
@@ -117,6 +120,7 @@ export interface TokenUsage {
 export interface ResponseMetadata {
   providerId: string;
   providerName?: string;
+  providerProfileId?: string;
   requestedModel?: string;
   actualModel?: string;
   modelSource: "reported" | "requested";
@@ -184,6 +188,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const usage = { promptTokens: 0, completionTokens: 0 };
   const usageDetails: { reported: TokenUsage; estimated: TokenUsage } = { reported: {}, estimated: {} };
   let actualModel: string | undefined;
+  let route: ProviderRoute | undefined;
   let modelSource: ResponseMetadata["modelSource"] = "requested";
   let contextWindow: number | undefined;
   let contextTokens: number | undefined;
@@ -235,14 +240,19 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
       usage.promptTokens += reportedPrompt ?? 0;
       usage.completionTokens += reportedCompletion ?? 0;
+      if (route && (route.id !== response.route?.id || route.profileId !== response.route?.profileId ||
+          route.model !== response.route?.model)) contextWindow = undefined;
+      route = response.route;
       actualModel = response.model;
       modelSource = actualModel ? "reported" : "requested";
       contextWindow = response.contextWindow ?? contextWindow;
       contextTokens = reportedPrompt ?? estimateTokens(JSON.stringify(requestMessages));
       contextTokensSource = reportedPrompt === undefined ? "estimated" : "reported";
       await opts.onResponse?.({
-        providerId: provider.id,
-        requestedModel: opts.model,
+        providerId: route?.id ?? provider.id,
+        providerName: route?.name,
+        providerProfileId: route?.profileId,
+        requestedModel: route?.model ?? opts.model,
         actualModel,
         modelSource,
         contextWindow,
@@ -251,18 +261,26 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         usage: structuredClone(usageDetails),
       });
 
+      const calls = new Map<string, ProviderToolCall>();
+      for (const call of response.toolCalls) {
+        const previous = calls.get(call.id);
+        if (previous && (previous.name !== call.name || JSON.stringify(previous.args) !== JSON.stringify(call.args))) {
+          throw new Error("Provider returned conflicting calls with the same tool call ID.");
+        }
+        calls.set(call.id, call);
+      }
       const assistant: ChatMessage = {
         role: "assistant",
         content: response.content ?? "",
-        toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+        toolCalls: calls.size ? [...calls.values()] : undefined,
       };
       messages.push(assistant);
       await opts.onMessage?.(assistant, { turn: turns, reasoning: response.reasoning });
       if (assistant.content) await emit(opts.ui, { type: "agent_thought", data: assistant.content });
 
-      if (response.toolCalls.length === 0) break;
+      if (!calls.size) break;
 
-      for (const call of response.toolCalls) {
+      for (const call of calls.values()) {
         const toolResult = await runOneTool(call, {
           opts,
           workspace,
@@ -306,7 +324,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       break;
     }
   }
-  return { messages, turns, finalContent, usage, usageDetails, providerId: provider.id, requestedModel: opts.model, actualModel, modelSource, contextWindow, contextTokens, contextTokensSource, stopReason };
+  return { messages, turns, finalContent, usage, usageDetails,
+    providerId: route?.id ?? provider.id, providerName: route?.name, providerProfileId: route?.profileId,
+    requestedModel: route?.model ?? opts.model, actualModel, modelSource, contextWindow, contextTokens, contextTokensSource, stopReason };
 }
 
 function addUsage(target: TokenUsage, key: keyof TokenUsage, value: number | undefined): void {
@@ -611,9 +631,9 @@ async function runSubagentTask(
     projectContext: ctx.opts.projectContext,
     penguinHome: ctx.opts.penguinHome,
     model: ctx.opts.model,
-    maxTurns: def.maxTurns ?? Math.min(ctx.opts.maxTurns ?? 20, 20),
+    maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
     temperature: ctx.opts.temperature,
-    permissionMode: def.permissionMode ?? ctx.permissionMode,
+    ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
     permissionEngine: ctx.permissions,
     sandboxManager: ctx.sandbox,
     hookManager: ctx.hooks,
@@ -626,7 +646,6 @@ async function runSubagentTask(
       void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
     } : undefined,
     mcpManager: ctx.opts.mcpManager,
-    allowedTools: def.allowedTools,
     env: ctx.opts.env,
     signal: ctx.opts.signal,
   });

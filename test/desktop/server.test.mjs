@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,6 +15,8 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
   process.env.PENGUIN_HOME = join(temp, "state");
   const workspace = join(temp, "project");
   await mkdir(workspace);
+  const fixture = join(workspace, "mcp-fixture.mjs");
+  await copyFile(fileURLToPath(new URL("../mcp/fakeServer.mjs", import.meta.url)), fixture);
   await mkdir(process.env.PENGUIN_HOME);
   await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
     version: 1,
@@ -23,7 +25,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
       fixture: {
         transport: "stdio",
         command: process.execPath,
-        args: [fileURLToPath(new URL("../mcp/fakeServer.mjs", import.meta.url))],
+        args: [fixture],
       },
     },
   }));

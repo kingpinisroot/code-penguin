@@ -107,7 +107,8 @@ test("runtime settings persist and assemble protected, user, project and task la
   assert.ok(requests[0].tools.every((tool) => !tool.function.name.includes("external")));
 
   await send(route, "PATCH", { agent: { promptMode: "standard", customInstructions: "", workflowInstructions: "" } });
-  await send(route, "PATCH", { projectContext: { instructions: "Project setting example.", loadInstructionFiles: false } });
+  const updatedProject = await (await send(route, "PATCH", { projectContext: { loadInstructionFiles: false } })).json();
+  assert.deepEqual(updatedProject.project, { instructions: "Project setting example.", loadInstructionFiles: false });
   await (await send("/api/run", "POST", { prompt: "Check reset" })).text();
   const reset = requests.at(-1).messages[0].content;
   assert.match(reset, /Core system prompt v1/);

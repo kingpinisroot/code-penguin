@@ -212,6 +212,12 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.equal(forkedEmpty.parentSessionId, empty.id);
   assert.deepEqual(forkedEmpty.timeline, []);
   assert.equal(forkedEmpty.workspaceFolder, otherWorkspace);
+
+  const planning = await run({ prompt: "/plan add a regression test", options: { "permission-mode": "bypass", sandbox: "off" } });
+  const planned = planning.find(({ type, data }) => type === "message" && data.role === "user").data;
+  assert.equal(planned.command.name, "plan");
+  assert.match(requests.at(-1).messages[0].content, /Permission mode: plan.*read-only/);
+  assert.ok(requests.at(-1).tools.every(({ function: tool }) => !["bash", "writeFile", "task"].includes(tool.name)));
 });
 
 test("legacy tool results are linked to their assistant by event order", () => {

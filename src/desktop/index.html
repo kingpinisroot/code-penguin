@@ -251,6 +251,17 @@
                   <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
                   <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
                 </fieldset>
+                <fieldset class="palette-editor">
+                  <legend>Custom colors</legend>
+                  <label>Color role<select id="palette-role"><option value="background">Background</option><option value="surface">Surface</option><option value="text">Text</option><option value="accent">Accent</option></select></label>
+                  <label>HEX<input id="palette-hex" placeholder="#17262c" maxlength="7" spellcheck="false"></label>
+                  <div class="palette-hsb">
+                    <label>Hue<input id="palette-hue" type="number" min="0" max="359" step="1"></label>
+                    <label>Saturation %<input id="palette-saturation" type="number" min="0" max="100" step="1"></label>
+                    <label>Brightness %<input id="palette-brightness" type="number" min="0" max="100" step="1"></label>
+                  </div>
+                  <button type="button" id="palette-reset">Use preset color</button>
+                </fieldset>
               </div>
               <div id="appearance-preview" data-theme="system" data-accent="green" data-system-color="penguin" aria-hidden="true">
                 <div class="preview-rail"><img src="/penguin.svg" width="23" height="23" alt=""><i></i><i></i></div>
@@ -260,7 +271,7 @@
             <div class="appearance-actions"><button type="submit" class="primary" disabled>Save appearance</button><span id="appearance-status" role="status"></span></div>
           </form>
           <section class="section-block">
-            <div class="section-actions"><h2>Providers and models</h2><button id="add-provider" class="primary" disabled>Add provider</button></div>
+            <div class="section-actions"><h2>Providers and models</h2><div class="row-actions"><button id="edit-fallbacks" data-edit disabled>Fallback order…</button><button id="add-provider" class="primary" disabled>Add provider</button></div></div>
             <div id="providers"></div>
           </section>
           </div>
@@ -274,10 +285,10 @@
                 <label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label>
                 <div class="runtime-checks">
                   <label><input type="checkbox" name="alwaysPlan"> Always plan first</label>
-                  <label><input type="checkbox" name="planComplex"> Automatically plan complex tasks</label>
-                  <label><input type="checkbox" name="clarifyEarly"> Ask early when essential requirements are ambiguous</label>
-                  <label><input type="checkbox" name="implementAfterConfirmation"> Implement after confirmation</label>
-                  <label><input type="checkbox" name="confirmApproach"> Ask before choosing between materially different approaches</label>
+                  <label><input type="checkbox" name="planComplex" checked> Automatically plan complex tasks</label>
+                  <label><input type="checkbox" name="clarifyEarly" checked> Ask early when essential requirements are ambiguous</label>
+                  <label><input type="checkbox" name="implementAfterConfirmation" checked> Implement after confirmation</label>
+                  <label><input type="checkbox" name="confirmApproach" checked> Ask before choosing between materially different approaches</label>
                 </div>
                 <button class="primary" type="submit">Save behavior</button>
               </fieldset>
@@ -301,7 +312,7 @@
               <p id="runtime-project-folder" class="muted"></p>
               <fieldset disabled>
                 <label>Project instructions<textarea name="instructions" rows="7" maxlength="12000"></textarea></label>
-                <label class="runtime-checks"><input type="checkbox" name="loadInstructionFiles"> Read project AGENTS.md and PENGUIN.md</label>
+                <label class="runtime-checks"><input type="checkbox" name="loadInstructionFiles" checked> Read project AGENTS.md and PENGUIN.md</label>
                 <button class="primary" type="submit">Save project context</button>
               </fieldset>
             </form>
@@ -314,7 +325,7 @@
                 <label id="shell-mode-setting">Shell isolation<select name="mode"><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
                 <label>Shell network<select name="network"><option value="blocked">Blocked</option><option value="host">Host network · includes local services</option></select></label>
                 <label>Additional denied workspace paths<textarea name="denyPaths" rows="4" placeholder="One path or basename per line"></textarea></label>
-                <label class="runtime-checks"><input type="checkbox" name="allowExternalMcp"> Allow external MCP tools outside shell isolation</label>
+                <label class="runtime-checks"><input type="checkbox" name="allowExternalMcp"> Enable configured MCP integrations in workspace-write mode</label>
                 <div class="row-actions"><button class="primary" type="submit">Save sandbox policy</button><button id="probe-sandbox" type="button">Test isolation</button></div>
               </fieldset>
               <pre id="sandbox-diagnostic" hidden></pre>

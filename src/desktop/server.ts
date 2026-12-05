@@ -8,21 +8,24 @@ import {
 } from "../cli.js";
 import { loadConfig, readUserSettings, saveProjectContext, saveUserConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
-import { PROVIDER_ALIASES } from "../llm/registry.js";
-import type { ProviderSpec, ProviderToolCall } from "../llm/provider.js";
+import { ConfigError as ProviderConfigError, PROVIDER_ALIASES, configuredTarget, createConfiguredProvider, createProviderRoute } from "../llm/registry.js";
+import type { ProviderToolCall } from "../llm/provider.js";
+import type { ProviderTarget } from "../llm/routing.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
 import { appendSessionEvent, createSession, createSessionBranch, deleteSession, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments } from "../sessions/index.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
-import { PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
-import { SandboxManager } from "../sandbox/manager.js";
+import { activePluginComponents, PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
+import { parseSkillMarkdown } from "../plugins/markdown.js";
+import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
-import { createConfiguredProvider } from "../llm/registry.js";
 import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
+import type { ThemePalette } from "./theme.js";
+export { normalizePalette } from "./theme.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -134,45 +137,6 @@ function slug(value: string, fallback = "imported-skill"): string {
   return result || fallback;
 }
 
-function yamlScalar(value: string): string {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try { return JSON.parse(trimmed); } catch { throw new RequestError(400, "Invalid quoted skill frontmatter."); }
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return trimmed.slice(1, -1).replace(/''/g, "'");
-  return trimmed.replace(/\s+#.*$/, "").trim();
-}
-
-function parseSkillMarkdown(content: string, fallbackName: string) {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/);
-  if (!match) throw new RequestError(400, "SKILL.md needs YAML frontmatter between --- lines.");
-  const lines = match[1].split(/\r?\n/);
-  const frontmatter: Record<string, string | string[]> = {};
-  for (let i = 0; i < lines.length; i++) {
-    const entry = lines[i].match(/^([A-Za-z][\w-]*):(?:\s*(.*))?$/);
-    if (!entry) continue;
-    const [, key, raw = ""] = entry;
-    if (raw === "|" || raw === "|-" || raw === ">" || raw === ">-") {
-      const block: string[] = [];
-      while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || !lines[i + 1].trim())) block.push(lines[++i].trim());
-      frontmatter[key] = raw.startsWith(">") ? block.join(" ").trim() : block.join("\n").trim();
-    } else if (key === "tags" && raw === "") {
-      const tags: string[] = [];
-      while (i + 1 < lines.length && /^\s+-\s*/.test(lines[i + 1])) tags.push(yamlScalar(lines[++i].replace(/^\s+-\s*/, "")));
-      frontmatter.tags = tags;
-    } else if (key === "tags" && raw.trim().startsWith("[")) {
-      frontmatter.tags = raw.trim().slice(1, -1).split(",").map(yamlScalar).filter(Boolean);
-    } else frontmatter[key] = yamlScalar(raw);
-  }
-  const instructions = content.slice(match[0].length).trim();
-  if (!instructions) throw new RequestError(400, "SKILL.md instructions are empty.");
-  if (instructions.length > 10_000) throw new RequestError(400, "Skill instructions exceed the 10,000 character limit.");
-  const name = typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : fallbackName;
-  const description = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
-  const tags = Array.isArray(frontmatter.tags) ? frontmatter.tags.slice(0, 32).map((tag) => tag.slice(0, 50)) : [];
-  return { name: name.slice(0, 80), description: description.slice(0, 500), instructions, tags };
-}
-
 async function importedSkill(input: unknown) {
   if (typeof input !== "string" || !path.isAbsolute(input) || input.length > 4096) {
     throw new RequestError(400, "Choose an absolute SKILL.md path or skill directory.");
@@ -191,7 +155,8 @@ async function importedSkill(input: unknown) {
     throw new RequestError(400, "SKILL.md must be a regular file no larger than 256 KiB.");
   }
   const content = await readFile(file, "utf8");
-  return parseSkillMarkdown(content, path.basename(path.dirname(file)));
+  try { return parseSkillMarkdown(content, path.basename(path.dirname(file))); }
+  catch (error) { throw new RequestError(400, (error as Error).message); }
 }
 
 function pluginInventory(config: PenguinConfig, installed: InstalledPlugin[] = []) {
@@ -236,13 +201,47 @@ interface DesktopOptions {
 
 export interface DesktopPreferences {
   providers?: Array<{ id: string; label: string; kind: string; baseUrl: string; models: string[]; hasKey?: boolean }>;
-  defaults?: { provider?: string; model?: string; permission?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
-  appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand" };
+  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
+  appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
   skills?: SkillConfig[];
   hooks?: HookDef[];
   activeProjectId?: string;
   projects?: Array<{ id?: string; path?: string; workspace?: string | null; name: string; sources: SourceReference[] }>;
+}
+
+type ProviderProfile = NonNullable<DesktopPreferences["providers"]>[number];
+
+export async function discoverProviderModels(kind: string, baseUrl: string, apiKey?: string) {
+  const { provider } = await createConfiguredProvider({
+    provider: kind, baseUrl: baseUrl || undefined, apiKey: apiKey ?? (baseUrl ? "" : undefined),
+  });
+  if (!provider.listModels) throw new Error("This provider requires manual model IDs.");
+  const models = await provider.listModels();
+  if (!models.length) throw new Error("The provider did not return any model IDs.");
+  return models;
+}
+
+function desktopTarget(profile: ProviderProfile, model: string | undefined, key?: (id: string) => Promise<string | undefined>): ProviderTarget {
+  const spec = { provider: profile.kind, baseUrl: profile.baseUrl || undefined, model: model || profile.models[0] };
+  return {
+    id: profile.kind, name: profile.label, profileId: profile.id, model: spec.model,
+    async resolve() {
+      let apiKey: string | undefined;
+      try { apiKey = await key?.(profile.id); }
+      catch { throw new ProviderConfigError("Unlock the desktop keyring to use the saved API key."); }
+      return configuredTarget({ ...spec, apiKey: apiKey ?? (profile.baseUrl ? "" : undefined) }).resolve();
+    },
+  };
+}
+
+function desktopFallbacks(prefs: DesktopPreferences, primary: ProviderTarget | undefined, key?: (id: string) => Promise<string | undefined>) {
+  if (!prefs.defaults?.fallbacks) return undefined;
+  return prefs.defaults.fallbacks.flatMap(({ provider, model }) => {
+    const profile = prefs.providers?.find((item) => item.id === provider && item.models.includes(model));
+    if (!profile || (primary?.profileId === provider && primary.model === model)) return [];
+    return [desktopTarget(profile, model, key)];
+  });
 }
 
 interface DesktopProject { id: string; name: string; workspace: string | null; sources: SourceReference[] }
@@ -359,7 +358,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           if (input.projectContext !== undefined) {
             if (!project?.workspace) throw new RequestError(409, "Choose a project folder first.");
             let next;
-            try { next = readRuntimeSettings(undefined, input.projectContext).project; }
+            try {
+              const previous = await chatConfig(runWorkspace, runPrefs);
+              next = readRuntimeSettings(undefined, { ...previous.projectContext, ...record(input.projectContext) }).project;
+            }
             catch (error) { throw new RequestError(400, (error as Error).message); }
             await saveProjectContext(project.workspace, next);
           } else {
@@ -385,12 +387,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const mode = runPrefs.defaults?.sandbox || config.sandbox?.mode || "workspace-write";
       if (mode !== "workspace-write" && mode !== "read-only" && mode !== "off") throw new RequestError(400, "Unknown sandbox mode.");
       const permissionMode = runPrefs.defaults?.permission || config.permissions?.mode || "default";
-      const effectiveMode = permissionMode === "plan" ? "read-only" : mode;
-      const effectiveNetwork = effectiveMode === "off" ? "host"
-        : permissionMode === "plan" ? "blocked" : config.sandbox?.network ?? "blocked";
-      const sandbox = new SandboxManager(effectiveMode, config.sandbox?.denyPaths ?? [], runWorkspace,
-        config.sandbox?.envAllowlist ?? [], effectiveNetwork, penguinHome,
-        config.sandbox?.allowExternalMcp ?? false);
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permissionMode === "plan", mode);
+      const effectiveMode = sandbox.getMode();
+      const effectiveNetwork = effectiveMode === "off" ? "host" : sandbox.network;
       const diagnostic = searchParams.get("probe") === "true" ? await sandbox.diagnose() : null;
       json(response, {
         ...effective, autonomyRanges: AUTONOMY_RANGES, core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
@@ -426,16 +425,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const historicalModel = typeof lastRun?.model === "string" ? lastRun.model : undefined;
       const previous = runPrefs.providers?.find((item) => item.id === lastRun?.providerProfileId && item.kind === historicalProvider);
       const providerProfile = previous ?? selected;
-      const configured = providerProfile ? {
-        provider: providerProfile.kind,
-        baseUrl: providerProfile.baseUrl || undefined,
-        model: (historicalModel && providerProfile.models.includes(historicalModel) ? historicalModel : undefined) ||
+      const target = providerProfile ? desktopTarget(providerProfile,
+        (historicalModel && providerProfile.models.includes(historicalModel) ? historicalModel : undefined) ||
           (providerProfile.id === selected?.id ? runPrefs.defaults?.model : undefined) || providerProfile.models[0],
-        apiKey: await settings.preferences?.key(providerProfile.id) ?? (providerProfile.baseUrl ? "" : undefined),
-      } : historicalProvider && !lastRun?.providerProfileId && historicalProvider === "mock"
+        settings.preferences?.key) : configuredTarget(historicalProvider && !lastRun?.providerProfileId && historicalProvider === "mock"
         ? { provider: historicalProvider, model: historicalModel }
-        : config.model;
-      const { provider, model } = await createConfiguredProvider(configured);
+        : config.model);
+      const { provider, model } = await createProviderRoute(target,
+        desktopFallbacks(runPrefs, target, settings.preferences?.key) ?? (config.model?.fallbacks ?? []).map(configuredTarget));
       const project = `${sourceProject.name} (workspace: ${runWorkspace})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`;
       const attachments = source.attachments.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join("\n") || "none";
       const transcript = selectedSessionEvents(source.events, eventCount).map(({ event }) => {
@@ -688,6 +685,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "GET" && pathname === "/api/bootstrap") {
       const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
+      const installed = await pluginRegistry.list();
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
@@ -698,6 +696,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           theme: prefs.appearance?.theme ?? "system",
           accent: prefs.appearance?.accent ?? "green",
           systemColor: prefs.appearance?.systemColor ?? "penguin",
+          ...(Object.keys(prefs.appearance?.palette ?? {}).length ? { palette: prefs.appearance?.palette } : {}),
         },
         keyStorage: settings.preferences?.keyStorage(),
         defaults: {
@@ -718,10 +717,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           actual: null,
           contextWindow: null,
         },
-        agents: DEFAULT_SUBAGENTS.map(({ name, description, permissionMode, maxTurns }) =>
-          ({ name, description, permissionMode, maxTurns })),
+        agents: [...DEFAULT_SUBAGENTS, ...activePluginComponents(installed).agents]
+          .map(({ name, description, permissionMode, maxTurns }) => ({ name, description, permissionMode, maxTurns })),
         tools: [...TOOL_REGISTRY.values()],
-        plugins: pluginInventory(config, await pluginRegistry.list()),
+        plugins: pluginInventory(config, installed),
         mcp: Object.entries(config.mcpServers ?? {}).map(([name, value]) => {
           const custom = Object.hasOwn(activePrefs.mcp ?? {}, name) ? activePrefs.mcp?.[name] : undefined;
           return {
@@ -1027,6 +1026,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     let command: { name: string; skillId?: string } | undefined;
+    const resumedCommand = continueSession && requestedSession
+      ? selectedSessionEvents(requestedSession.events, regenerateAt).reverse().find(({ event }) => event.type === "user")?.event.command?.name
+      : undefined;
+    let readOnlyCommand = resumedCommand === "plan" || resumedCommand === "review";
     if (isChatRun) {
       if ((input.prompt !== undefined && typeof input.prompt !== "string") ||
           (typeof input.prompt === "string" && Buffer.byteLength(input.prompt) > 48 * 1024)) {
@@ -1048,6 +1051,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             }
             continueSession = !slash.args && history.at(-1)?.role !== "assistant";
             prompt = slash.args || (continueSession ? "" : "Continue from where you left off.");
+            const previous = selectedSessionEvents(requestedSession!.events).reverse().find(({ event }) => event.type === "user")?.event.command?.name;
+            readOnlyCommand = previous === "plan" || previous === "review";
+            if (readOnlyCommand) command.name = previous!;
+          } else if (selectedCommand.kind === "plan" || selectedCommand.kind === "review") {
+            readOnlyCommand = true;
+            if (!slash.args && !requestedSession?.messages.some(({ role }) => role === "user")) {
+              throw new RequestError(400, `Enter a task or scope after /${slash.name}.`);
+            }
+            prompt = selectedCommand.kind === "plan"
+              ? `Prepare an implementation plan. Ask about essential ambiguities and list verification steps.\n\n${slash.args || "Plan the current task."}`
+              : `Review the requested code for defects and regressions. Report actionable findings with file references.\n\n${slash.args || "Review the code discussed in this conversation."}`;
           } else {
             prompt = slash.args || `Apply the ${selectedCommand.label} skill to the current conversation and workspace.`;
           }
@@ -1069,18 +1083,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       "permission-mode": runPrefs.defaults?.permission, sandbox: runPrefs.defaults?.sandbox,
       "max-turns": runPrefs.defaults?.maxTurns, ...record(input.options ?? {}),
     } as Record<string, unknown>;
-    let provider: ProviderSpec | undefined;
+    if (readOnlyCommand) overrides["permission-mode"] = "plan";
+    let providerTarget: ProviderTarget | undefined;
     const selection = overrides.provider ?? runPrefs.defaults?.provider;
     const selected = runPrefs.providers?.find((item) => item.id === selection);
     if (selected) {
       if (overrides.model && !selected.models.includes(String(overrides.model))) {
         throw new RequestError(400, "Choose a saved model for this provider.");
       }
-      provider = {
-        provider: selected.kind, baseUrl: selected.baseUrl || undefined,
-        model: String(overrides.model || (runPrefs.defaults?.provider === selected.id && runPrefs.defaults.model) || selected.models[0]),
-        apiKey: await settings.preferences?.key(selected.id) ?? (selected.baseUrl ? "" : undefined),
-      };
+      providerTarget = desktopTarget(selected,
+        String(overrides.model || (runPrefs.defaults?.provider === selected.id && runPrefs.defaults.model) || selected.models[0]),
+        settings.preferences?.key);
       delete overrides.provider;
       delete overrides.model;
     }
@@ -1091,7 +1104,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       argv.push(`--${flag}=${value}`);
     }
 
-    const names = new Set(DEFAULT_SUBAGENTS.map(({ name }) => name));
+    const names = new Set([...DEFAULT_SUBAGENTS, ...activePluginComponents(await pluginRegistry.list()).agents].map(({ name }) => name));
     const agents = input.agents;
     if (agents !== undefined && (!Array.isArray(agents) || agents.some((name) => !names.has(name)))) {
       throw new RequestError(400, "Unknown helper agent.");
@@ -1190,9 +1203,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
           approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt,
           listTools: pathname === "/api/tools",
-          provider,
-          providerName: selected?.label ?? String(selection ?? provider?.provider ?? ""),
-          providerProfileId: selected?.id,
+          providerTarget,
+          fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
+          providerName: selected?.label,
           overrides: finalOverrides,
           onAssistantStart: (turn) => {
             lastReasoning = "";

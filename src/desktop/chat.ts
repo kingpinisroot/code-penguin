@@ -3,11 +3,11 @@ import type { InstalledPlugin } from "../plugins/index.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import type { SessionEvent } from "../sessions/index.js";
 
-const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}$/;
+const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?$/;
 
 export interface ChatCommand {
   name: string;
-  kind: "continue" | "skill";
+  kind: "continue" | "skill" | "plan" | "review";
   label: string;
   description: string;
   requiresSession: boolean;
@@ -21,6 +21,10 @@ export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]
     name: "continue", kind: "continue", label: "Continue conversation",
     description: "Resume the current chat, optionally with a follow-up.", requiresSession: true,
   });
+  commands.set("plan", { name: "plan", kind: "plan", label: "Plan a task",
+    description: "Inspect the project and propose a plan with read-only tools.", requiresSession: false });
+  commands.set("review", { name: "review", kind: "review", label: "Review code",
+    description: "Review the requested code and report findings with read-only tools.", requiresSession: false });
   const enabled = new Map(skills.filter((skill) => skill.enabled !== false).map((skill) => [skill.id, skill]));
   for (const [id, skill] of enabled) {
     if (COMMAND_NAME.test(id) && !commands.has(id)) {
@@ -30,6 +34,11 @@ export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]
   for (const plugin of [...plugins].sort((a, b) => a.id.localeCompare(b.id))) {
     if (!plugin.enabled || !plugin.grantedPermissions.includes("commands.register") ||
         !plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission))) continue;
+    for (const skill of plugin.skills ?? []) {
+      if (!COMMAND_NAME.test(skill.id) || commands.has(skill.id)) continue;
+      commands.set(skill.id, { name: skill.id, kind: "skill", label: skill.name, description: skill.description,
+        requiresSession: false, skillId: skill.id, pluginId: plugin.id });
+    }
     for (const alias of plugin.commands ?? []) {
       const skill = enabled.get(alias.skillId);
       if (!skill || commands.has(alias.name)) continue;
@@ -44,7 +53,7 @@ export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]
 
 export function parseSlashPrompt(prompt: string) {
   const text = prompt.trimStart();
-  const match = /^\/([a-z][a-z0-9-]{0,62})(?=\s|$)/i.exec(text);
+  const match = /^\/([a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?)(?=\s|$)/i.exec(text);
   return match && { name: match[1].toLowerCase(), args: text.slice(match[0].length).trim() };
 }
 

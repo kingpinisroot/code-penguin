@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { link, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,49 @@ async function setup(t) {
   return { temp, workspace };
 }
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+test("sandbox startup tolerates ordinary file removal and replacement during a directory listing", async (t) => {
+  const { workspace } = await setup(t);
+  const removed = join(workspace, "removed.tmp");
+  const replaced = join(workspace, "replaced.tmp");
+  await writeFile(removed, "obsolete");
+  await writeFile(replaced, "temporary output");
+  const readdir = fs.readdir;
+  const scan = t.mock.method(fs, "readdir", async (directory, ...options) => {
+    const entries = await readdir(directory, ...options);
+    if (await fs.realpath(directory) === workspace) {
+      await rm(removed, { force: true });
+      await rm(replaced, { recursive: true, force: true });
+      await mkdir(replaced);
+    }
+    return entries;
+  });
+  const sandbox = new SandboxManager("workspace-write", [], workspace);
+  const result = await bash({ command: "set -eu; test -d replaced.tmp; test ! -e removed.tmp; uname -s; grep '^ID=' /etc/os-release; test -x /usr/bin/git" },
+    { workspace, sandbox });
+  assert.ok(scan.mock.callCount() > 0);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.match(result.stdout, /^Linux\nID=/);
+  assert.equal(result.isolation, "bubblewrap-required");
+});
+
+test("workspaces with thousands of protected hard links can launch without exposing them", async (t) => {
+  const { temp, workspace } = await setup(t);
+  const outside = join(temp, "outside.txt");
+  await writeFile(outside, "outside");
+  const dependencies = join(workspace, "dependencies");
+  await mkdir(dependencies);
+  await writeFile(join(dependencies, "local.txt"), "usable");
+  for (let offset = 0; offset < 2050; offset += 50) {
+    await Promise.all(Array.from({ length: 50 }, (_, index) => link(outside,
+      join(dependencies, `package-file-${offset + index}-with-a-long-fixture-name.txt`))));
+  }
+  const result = await bash({ timeoutMs: 120_000,
+    command: "set -eu; test ! -s dependencies/package-file-0-with-a-long-fixture-name.txt; test ! -s dependencies/package-file-2049-with-a-long-fixture-name.txt; cat dependencies/local.txt; test -x /usr/bin/git" }, { workspace });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout, "usable");
+  assert.equal(await readFile(outside, "utf8"), "outside");
+});
 
 test("Bubblewrap masks protected files and aliases and only writes to the configured project", async (t) => {
   const { temp, workspace } = await setup(t);

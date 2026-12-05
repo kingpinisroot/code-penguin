@@ -110,8 +110,13 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       responseModel: { actualModel: "fixture-original", modelSource: "reported" },
     });
 
+    let appearance;
     const { url, server } = await startDesktop({ cwd: workspace,
-      preferences: { get: () => ({ projects, activeProjectId: projectId }), keyStorage: () => false },
+      preferences: { get: () => ({ projects, activeProjectId: projectId, appearance }), keyStorage: () => false,
+        async save(update) {
+          assert.equal(update.kind, "appearance");
+          appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
+        } },
     });
     t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
@@ -193,6 +198,8 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector('[data-view="settings"]').click()`);
     await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#agent-settings input[type="checkbox"]'), input => input.checked)`),
+      [false, true, true, true, true]);
     assert.ok(await evaluate(`document.querySelector('[data-settings-panel="general"]').hidden &&
       document.querySelector('[data-settings-panel="security"]').hidden`));
     await evaluate(`(() => {
@@ -207,6 +214,37 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
     await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#probe-sandbox").click()`);
     await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes('"available"')`), "sandbox diagnostic");
+    await evaluate(`document.querySelector('[data-settings="general"]').click();
+      const field = document.querySelector("#palette-hex");
+      field.value = "#123456";
+      field.dispatchEvent(new Event("input", { bubbles: true }));`);
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector("#appearance-preview")).backgroundColor`), "rgb(18, 52, 86)");
+    assert.notEqual(await evaluate(`getComputedStyle(document.documentElement).backgroundColor`), "rgb(18, 52, 86)");
+    await evaluate(`(() => {
+      const role = document.querySelector("#palette-role");
+      role.value = "accent";
+      role.dispatchEvent(new Event("input", { bubbles: true }));
+      const fields = ["hue", "saturation", "brightness"].map(part => document.querySelector("#palette-" + part));
+      [120, 100, 100].forEach((value, index) => { fields[index].value = value; });
+      fields[2].dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(await evaluate(`document.querySelector("#palette-hex").value`), "#00ff00");
+    await evaluate(`document.querySelector("#appearance").requestSubmit()`);
+    await waitFor(() => evaluate(`getComputedStyle(document.documentElement).backgroundColor === "rgb(18, 52, 86)"`), "saved theme");
+    assert.deepEqual(appearance.palette, { background: "#123456", accent: "#00ff00" });
+    await evaluate("window.previousPage = true");
+    await send("Page.reload");
+    await waitFor(() => evaluate("!window.previousPage"), "theme reload");
+    await openChat();
+    assert.equal(await evaluate(`getComputedStyle(document.documentElement).backgroundColor`), "rgb(18, 52, 86)");
+    await evaluate(`(() => {
+      const row = Array.from(document.querySelectorAll(".session-row")).find(node => node.textContent.includes("Saved conversation 3"));
+      row.querySelector("summary").click();
+      Array.from(row.querySelectorAll("button")).find(node => node.textContent === "Delete chat").click();
+    })()`);
+    await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
+    await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
+    assert.ok(await evaluate(`document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="chat"]').click()`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");

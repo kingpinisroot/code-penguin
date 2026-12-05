@@ -4,6 +4,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
 import { VERSION } from "../version.js";
+import type { SandboxManager } from "../sandbox/manager.js";
+import { requestSignal } from "../llm/stream.js";
 
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
@@ -37,6 +39,8 @@ export interface McpClientOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   clientVersion?: string;
+  sandbox?: SandboxManager;
+  signal?: AbortSignal;
 }
 
 export class McpProtocolError extends Error {
@@ -74,6 +78,7 @@ abstract class BaseMcpClient implements McpClient {
   protected readonly timeoutMs: number;
   protected readonly clientVersion: string;
   private readonly secrets: string[];
+  private closing?: Promise<void>;
 
   constructor(
     readonly serverName: string,
@@ -136,12 +141,21 @@ abstract class BaseMcpClient implements McpClient {
     return this.redactValue(normalizeToolResult(raw, this.serverName));
   }
 
-  async disconnect(): Promise<void> {
+  disconnect(): Promise<void> {
+    this.options.signal?.removeEventListener("abort", this.abort);
+    if (this.closing) return this.closing;
     this.connected = false;
     this.initialized = false;
     this.rejectAll(new McpProtocolError(`MCP server "${this.serverName}" disconnected`));
-    await this.closeTransport();
+    return this.closing = this.closeTransport();
   }
+
+  watchCancellation(): void {
+    this.options.signal?.addEventListener("abort", this.abort, { once: true });
+    if (this.options.signal?.aborted) this.abort();
+  }
+
+  private readonly abort = () => { void this.disconnect().catch(() => undefined); };
 
   protected handleMessage(message: unknown): void {
     const envelope = asRecord(message) as RpcEnvelope | undefined;
@@ -230,6 +244,15 @@ export class StdioMcpClient extends BaseMcpClient {
 
   constructor(server: McpServerDef, options: McpClientOptions = {}) {
     super(server.name, options);
+    this.server = server;
+  }
+
+  private readonly server: McpServerDef;
+
+  async initialize(): Promise<void> {
+    const { server, options } = this;
+    options.signal?.throwIfAborted();
+    if (this.child) return super.initialize();
     const inheritedEnv = options.env ?? process.env;
     const authCredential = server.authEnv
       ? server.env?.[server.authEnv] ?? inheritedEnv[server.authEnv] ?? process.env[server.authEnv]
@@ -242,13 +265,17 @@ export class StdioMcpClient extends BaseMcpClient {
       .map(([, value]) => value);
     this.addSecrets([...envSecrets, authCredential]);
     if (!server.command) throw new McpProtocolError(`MCP stdio server "${server.name}" requires a command`);
-    const child = spawn(server.command, server.args ?? [], {
+    const toolEnvironment = { ...server.env, ...(server.authEnv ? { [server.authEnv]: authCredential! } : {}) };
+    const child = options.sandbox ? await options.sandbox.spawnMcp(server.command, server.args ?? [],
+      server.cwd, inheritedEnv, toolEnvironment, options.signal) as ChildProcessWithoutNullStreams
+      : spawn(server.command, server.args ?? [], {
       cwd: server.cwd,
-      env: { ...inheritedEnv, ...(server.env ?? {}), ...(server.authEnv ? { [server.authEnv]: authCredential! } : {}) },
+      env: { ...inheritedEnv, ...toolEnvironment },
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
     this.child = child;
+    child.stdin.on("error", (error) => this.rejectAll(error));
     child.stdout.on("data", (chunk: Buffer) => this.consumeStdout(chunk));
     child.stderr.on("data", (chunk: Buffer) => {
       this.stderrBuffer = this.redactText((this.stderrBuffer + chunk.toString("utf8")).slice(-8_000));
@@ -267,6 +294,9 @@ export class StdioMcpClient extends BaseMcpClient {
         ),
       );
     });
+    this.watchCancellation();
+    options.signal?.throwIfAborted();
+    return super.initialize();
   }
 
   protected sendRequest(method: string, params: unknown): Promise<unknown> {
@@ -392,6 +422,7 @@ export class HttpMcpClient extends BaseMcpClient {
   }
 
   private async post(payload: Record<string, unknown>): Promise<unknown> {
+    this.options.signal?.throwIfAborted();
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
@@ -406,15 +437,14 @@ export class HttpMcpClient extends BaseMcpClient {
       else headers[this.server.authType === "api-key" ? "X-API-Key" : this.server.authHeaderName!] = token;
     }
     if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
-    const hasCredential = Boolean(token) || Object.keys(headers).some((name) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)/i.test(name));
     let response: Response;
     try {
       response = await fetch(this.server.url as string, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(this.timeoutMs),
-        redirect: hasCredential ? "error" : "follow",
+        signal: requestSignal(this.timeoutMs, this.options.signal),
+        redirect: "error",
       });
     } catch (error) {
       if (error instanceof DOMException && error.name === "TimeoutError") {
@@ -485,12 +515,18 @@ export async function createMcpClient(
   server: McpServerDef,
   options: McpClientOptions = {},
 ): Promise<McpClient> {
-  const client: McpClient =
+  options?.signal?.throwIfAborted();
+  if (options?.sandbox && !options.sandbox.permitsExternalMcp()) {
+    throw new McpProtocolError("MCP is disabled by the sandbox policy.");
+  }
+  const client =
     server.transport === "stdio"
       ? new StdioMcpClient(server, options)
       : new HttpMcpClient(server, options);
   try {
     await client.initialize();
+    if (client instanceof HttpMcpClient) client.watchCancellation();
+    options?.signal?.throwIfAborted();
     return client;
   } catch (error) {
     await client.disconnect().catch(() => undefined);
@@ -509,6 +545,7 @@ export class McpManager {
     const connected: string[] = [];
     const errors: Array<{ server: string; error: string }> = [];
     for (const [name, config] of Object.entries(servers)) {
+      if (options.signal?.aborted) break;
       if (config.disabled) continue;
       try {
         const client = await createMcpClient({ ...config, name: config.name ?? name }, options);
@@ -522,29 +559,25 @@ export class McpManager {
   }
 
   async tools(): Promise<Array<ToolSpec & { server: string; originalName: string }>> {
-    const result: Array<ToolSpec & { server: string; originalName: string }> = [];
+    const result = new Map<string, ToolSpec & { server: string; originalName: string }>();
+    const ambiguous = new Set<string>();
     for (const [server, client] of this.clients) {
+      if (!client.connected) continue;
       for (const tool of await client.listTools()) {
-        result.push({
-          ...tool,
-          name: qualifyMcpTool(server, tool.name),
-          server,
-          originalName: tool.name,
-        });
+        const name = qualifyMcpTool(server, tool.name);
+        if (ambiguous.has(name)) continue;
+        if (result.delete(name)) ambiguous.add(name);
+        else result.set(name, { ...tool, name, server, originalName: tool.name });
       }
     }
-    return result;
+    return [...result.values()];
   }
 
   async callTool(qualifiedName: string, args: Record<string, unknown>): Promise<McpToolResult> {
-    for (const [server, client] of this.clients) {
-      for (const tool of await client.listTools()) {
-        if (qualifyMcpTool(server, tool.name) === qualifiedName) {
-          return client.callTool(tool.name, args);
-        }
-      }
-    }
-    throw new McpProtocolError(`Unknown MCP tool "${qualifiedName}"`);
+    const tool = (await this.tools()).find(({ name }) => name === qualifiedName);
+    const client = tool && this.clients.get(tool.server);
+    if (!tool || !client) throw new McpProtocolError(`Unknown MCP tool "${qualifiedName}"`);
+    return client.callTool(tool.originalName, args);
   }
 
   get(server: string): McpClient | undefined {

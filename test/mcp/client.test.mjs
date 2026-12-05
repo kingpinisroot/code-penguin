@@ -4,9 +4,12 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 import {
   createMcpClient,
   McpManager,
@@ -25,6 +28,38 @@ function server(name = "fake", extraArgs = []) {
     args: [fixture, ...extraArgs],
   };
 }
+
+test("run-scoped stdio MCP shares Bubblewrap isolation and aborts in-flight calls", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "penguin-mcp-sandbox-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const workspace = path.join(root, "project");
+  await mkdir(workspace);
+  const privateFile = path.join(root, "private.txt");
+  await writeFile(privateFile, "outside the workspace");
+  const projectFixture = path.join(workspace, "fixture.mjs");
+  await copyFile(fixture, projectFixture);
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, true);
+  const script = [
+    "test \"$PWD\" = /workspace && test \"$HOME\" = /tmp/penguin-home",
+    "test \"$FIXTURE_AUTH\" = fixture-secret",
+    "test ! -e \"$1\"",
+    'exec /usr/bin/node "$2" --hang-call',
+  ].join(" && ");
+  const definition = { name: "sandboxed", transport: "stdio", command: "/bin/bash",
+    args: ["-c", script, "--", privateFile, projectFixture], authEnv: "FIXTURE_AUTH",
+    env: { FIXTURE_AUTH: "fixture-secret" } };
+  await assert.rejects(createMcpClient(definition, { sandbox: new SandboxManager("workspace-write", [], workspace) }), /disabled/);
+  const controller = new AbortController();
+  const client = await createMcpClient(definition, { sandbox, signal: controller.signal, timeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  assert.equal((await client.listTools())[0].name, "echo");
+  const pending = client.callTool("echo", { value: "wait" });
+  controller.abort();
+  await assert.rejects(pending, /disconnected/);
+  await client.disconnect();
+  assert.equal(client.connected, false);
+  await assert.rejects(createMcpClient(definition, { sandbox, signal: controller.signal }), { name: "AbortError" });
+});
 
 test("stdio MCP client initializes, lists tools and calls a tool", async () => {
   const client = await createMcpClient(server(), { timeoutMs: 5000 });
@@ -87,6 +122,18 @@ test("McpManager namespaces tools and routes calls", async () => {
     assert.ok(tools.every((tool) => tool.name.startsWith("mcp__fake__")));
     const result = await manager.callTool(tools[0].name, { value: "routed" });
     assert.equal(result.content[0].text, "routed");
+  } finally {
+    await manager.closeAll();
+  }
+});
+
+test("colliding MCP identities do not expose an ambiguous tool", async () => {
+  const manager = new McpManager();
+  try {
+    const status = await manager.connectAll({ "alpha.beta": server(), alpha_beta: server() }, { timeoutMs: 5_000 });
+    assert.equal(status.connected.length, 2);
+    assert.deepEqual(await manager.tools(), []);
+    await assert.rejects(manager.callTool("mcp__alpha_beta__echo", {}), /Unknown MCP tool/);
   } finally {
     await manager.closeAll();
   }

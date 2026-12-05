@@ -9,6 +9,7 @@ import rust from "highlight.js/lib/languages/rust";
 import xml from "highlight.js/lib/languages/xml";
 import css from "highlight.js/lib/languages/css";
 import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
+import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
 
 for (const [name, grammar] of Object.entries({ javascript, typescript, python, bash, json, rust, xml, css })) {
   hljs.registerLanguage(name, grammar);
@@ -257,6 +258,7 @@ function sessionMenu(item) {
   if (state.boot?.capabilities?.openWorkspaceFolder) {
     body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id)));
   }
+  body.append(sessionMenuItem("Delete chat", () => confirmDeleteSession(item)));
   menu.append(summary, body);
   return menu;
 }
@@ -692,7 +694,7 @@ function closeSlash() {
 function updateSlash() {
   const input = $("prompt");
   const caret = input.selectionStart ?? input.value.length;
-  const match = /^\s*\/([a-z0-9-]{0,62})$/i.exec(input.value.slice(0, caret));
+  const match = /^\s*\/([a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?)$/i.exec(input.value.slice(0, caret));
   if (!match) {
     closeSlash();
     return;
@@ -745,7 +747,7 @@ function moveSlashActive(step) {
 function completeSlash(command) {
   const input = $("prompt");
   const caret = input.selectionStart ?? input.value.length;
-  const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,62}$/i, `$1/${command.name} `);
+  const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?$/i, `$1/${command.name} `);
   const after = input.value.slice(caret);
   input.value = before + after;
   input.setSelectionRange(before.length, before.length);
@@ -758,7 +760,7 @@ function completeSlash(command) {
 function updateCommandHint() {
   const hint = $("command-hint");
   const text = $("prompt").value;
-  const match = /^\s*\/([a-z][a-z0-9-]*)(?=\s|$)/i.exec(text);
+  const match = /^\s*\/([a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)?)(?=\s|$)/i.exec(text);
   const settled = !match || /\s/.test(text.trimStart().slice(1 + match[1].length));
   if (!match || (!settled && slash.open)) {
     hint.hidden = true;
@@ -1212,14 +1214,36 @@ function importNote() {
 }
 
 const appearanceFields = ["theme", "accent", "systemColor"];
+const paletteVariables = { background: "--canvas", surface: "--surface", text: "--text", accent: "--accent" };
+const hsbFields = ["palette-hue", "palette-saturation", "palette-brightness"];
+let draftPalette = {};
+
+function applyPalette(node, palette) {
+  for (const [role, variable] of Object.entries(paletteVariables)) {
+    if (palette[role]) node.style.setProperty(variable, palette[role]);
+    else node.style.removeProperty(variable);
+  }
+  if (palette.accent) node.style.setProperty("--ink", accentInk(palette.accent));
+  else node.style.removeProperty("--ink");
+}
+
+function showPaletteColor() {
+  const color = draftPalette[$("palette-role").value] ?? "";
+  $("palette-hex").value = color;
+  $("palette-hex").setCustomValidity("");
+  const values = color ? hexToHsb(color) : [0, 0, 50];
+  hsbFields.forEach((id, index) => { $(id).value = values[index]; });
+}
 
 function syncAppearance() {
   const form = $("appearance");
   const preview = $("appearance-preview");
   for (const key of appearanceFields) preview.dataset[key] = form.elements[key].value;
+  applyPalette(preview, draftPalette);
   const saved = state.boot?.appearance;
-  form.querySelector("button").disabled = state.busy || !state.boot?.native || form.querySelector("fieldset").disabled ||
-    appearanceFields.every((key) => form.elements[key].value === saved?.[key]);
+  form.querySelector('button[type="submit"]').disabled = state.busy || !state.boot?.native || !form.checkValidity() ||
+    (appearanceFields.every((key) => form.elements[key].value === saved?.[key]) &&
+      Object.keys(paletteVariables).every((key) => draftPalette[key] === saved?.palette?.[key]));
 }
 
 const providerKinds = [["openai-compatible", "OpenAI-compatible"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["anthropic", "Anthropic"], ["ollama", "Ollama"], ["mock", "Offline mock"]];
@@ -1360,6 +1384,9 @@ function renderBoot() {
     $("appearance").elements[key].value = data.appearance[key];
     document.documentElement.dataset[key] = data.appearance[key];
   }
+  draftPalette = { ...data.appearance.palette };
+  applyPalette(document.documentElement, draftPalette);
+  showPaletteColor();
   const roster = $("agent-roster");
   roster.replaceChildren(...data.agents.map((helper) => record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy")));
   renderProviders();
@@ -1502,13 +1529,26 @@ function providerDialog(item) {
     field("Name", "label", item?.label, { required: true, placeholder: "My model provider" }),
     field("Provider type", "protocol", item?.kind ?? "openai-compatible", { choices: providerKinds }),
     field("Base URL", "baseUrl", item?.baseUrl, { type: "url", placeholder: "Provider default" }),
-    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" }),
+    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, placeholder: "Leave blank to discover, or enter one model ID per line" }),
     field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Use environment when blank" }),
   ];
   if (item?.hasKey) fields.push(field("Clear saved API key", "clearKey", false, { type: "checkbox" }));
+  if (editing) fields.push(field("Refresh model list from provider", "discover", false, { type: "checkbox" }));
   modal(editing ? "Edit provider" : "Add provider", "Save provider", (form) =>
-    save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") }),
+    save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey"), discover: form.has("discover") }),
   fields, state.boot.keyStorage ? "API keys are stored in the system keyring." : "Unlock a system keyring to save a key, or launch with an environment key.");
+}
+
+function editFallbacks() {
+  const targets = profiles().flatMap((profile) => profile.models.map((model) =>
+    [JSON.stringify({ provider: profile.id, model }), `${profile.label} / ${model}`]));
+  const choices = [["", "None"], ...targets];
+  const saved = state.boot.preferences.defaults?.fallbacks ?? [];
+  const fields = Array.from({ length: 10 }, (_, index) =>
+    field(`Fallback ${index + 1}`, "fallback", saved[index] ? JSON.stringify(saved[index]) : "", { choices }));
+  modal("Provider fallback order", "Save fallback order", (form) =>
+    save({ kind: "providerFallbacks", fallbacks: form.getAll("fallback").filter(Boolean).map((value) => JSON.parse(value)) }),
+  fields, "The agent tries these models in order when its selected provider fails before displaying output.");
 }
 
 const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
@@ -2163,22 +2203,49 @@ $("defaults").onsubmit = async (event) => {
     notice("Run defaults saved.");
   } catch (error) { notice(error.message); }
 };
-$("appearance").onchange = () => {
+$("appearance").oninput = () => {
   $("appearance-status").textContent = "";
+  syncAppearance();
+};
+$("palette-role").oninput = showPaletteColor;
+$("palette-hex").oninput = (event) => {
+  const field = event.currentTarget;
+  const value = field.value.trim().toLowerCase();
+  const valid = /^#[\da-f]{6}$/.test(value);
+  field.setCustomValidity(!value || valid ? "" : "Enter a six-digit HEX color.");
+  if (valid) {
+    draftPalette[$("palette-role").value] = value;
+    hexToHsb(value).forEach((number, index) => { $(hsbFields[index]).value = number; });
+  } else if (!value) delete draftPalette[$("palette-role").value];
+};
+for (const id of hsbFields) {
+  $(id).oninput = () => {
+    if (hsbFields.some((key) => !$(key).checkValidity() || $(key).value === "")) return;
+    const color = hsbToHex(...hsbFields.map((key) => $(key).valueAsNumber));
+    draftPalette[$("palette-role").value] = color;
+    $("palette-hex").value = color;
+    $("palette-hex").setCustomValidity("");
+  };
+}
+$("palette-reset").onclick = () => {
+  delete draftPalette[$("palette-role").value];
+  showPaletteColor();
   syncAppearance();
 };
 $("appearance").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
-  if (form.querySelector("button").disabled) return;
-  const appearance = Object.fromEntries(new FormData(form));
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit.disabled) return;
+  const appearance = { ...Object.fromEntries(new FormData(form)), palette: { ...draftPalette } };
   const controls = [...form.querySelectorAll("fieldset")];
   for (const group of controls) group.disabled = true;
-  form.querySelector("button").disabled = true;
+  submit.disabled = true;
   try {
     await request("/api/preferences", "PUT", { ...appearance, kind: "appearance" });
     state.boot.appearance = appearance;
     for (const key of appearanceFields) document.documentElement.dataset[key] = appearance[key];
+    applyPalette(document.documentElement, appearance.palette);
     $("appearance-status").textContent = "Appearance saved.";
   } catch (error) { $("appearance-status").textContent = error.message; }
   finally {
@@ -2187,6 +2254,7 @@ $("appearance").onsubmit = async (event) => {
   }
 };
 $("add-provider").onclick = () => providerDialog();
+$("edit-fallbacks").onclick = editFallbacks;
 $("install-plugin").onclick = installPlugin;
 $("add-mcp").onclick = () => mcpDialog();
 $("add-skill").onclick = () => skillDialog();
@@ -2215,17 +2283,20 @@ $("rename").onclick = () => {
     await refreshSessions();
   }, [name]);
 };
-$("delete").onclick = () => {
-  const { title, id } = state.session;
+function confirmDeleteSession({ title, id }) {
   modal("Delete chat?", "Delete chat", async () => {
     await request(`/api/sessions/${id}`, "DELETE");
-    state.session = null;
-    state.liveModel = null;
-    state.draftAttachments = [];
-    renderChat();
+    state.drafts.delete(id);
+    if (state.session?.id === id) {
+      state.session = null;
+      state.liveModel = null;
+      state.draftAttachments = [];
+      renderChat();
+    }
     await refreshSessions();
   }, [], `Permanently delete “${title}” and its transcript.`);
-};
+}
+$("delete").onclick = () => { if (state.session) confirmDeleteSession(state.session); };
 $("export").onclick = async () => {
   try {
     const { id } = state.session;

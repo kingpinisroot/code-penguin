@@ -23,6 +23,8 @@ import {
   sanitizeSnippet,
 } from "./errors.js";
 import { readProviderEvents, requestSignal } from "./stream.js";
+import { retryProviderRequest } from "./routing.js";
+import { listModels } from "./models.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
 
@@ -44,14 +46,6 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_DELAY_MS = 200;
 
-/** Statuses that indicate a transient server-side condition worth retrying. */
-const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
-
-function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export class OpenAICompatibleProvider implements LlmProvider {
   id: string;
   private baseUrl: string;
@@ -72,6 +66,12 @@ export class OpenAICompatibleProvider implements LlmProvider {
     this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
     this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
+  }
+
+  listModels(signal?: AbortSignal): Promise<string[]> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+    return listModels(this.fetchImpl, `${this.baseUrl}/models`, headers, this.apiKey, signal);
   }
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
@@ -103,26 +103,11 @@ export class OpenAICompatibleProvider implements LlmProvider {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
 
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.postOnce(url, headers, body, req);
-      } catch (error) {
-        if (req.signal?.aborted || !isRetryable(error)) throw this.finalizeError(error, attempt);
-        if (attempt >= this.maxRetries) throw this.finalizeError(error, attempt);
-        await sleep(this.retryDelayMs * (attempt + 1));
-        attempt++;
-      }
-    }
-  }
-
-  private finalizeError(error: unknown, attemptsUsed: number): unknown {
-    if (error instanceof ProviderNetworkError && attemptsUsed > 0) {
-      return new ProviderNetworkError(
-        `${error.message}; gave up after ${attemptsUsed + 1} attempts`,
-      );
-    }
-    return error;
+    return retryProviderRequest((markVisible) => this.postOnce(url, headers, body, {
+      ...req,
+      onDelta: req.onDelta && ((text) => { if (text) markVisible(); req.onDelta!(text); }),
+      onReasoning: req.onReasoning && ((text) => { if (text) markVisible(); req.onReasoning!(text); }),
+    }), this.maxRetries, this.retryDelayMs, req.signal);
   }
 
   private async postOnce(
@@ -137,6 +122,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "error",
         signal: requestSignal(this.timeoutMs, req.signal),
       });
     } catch (error) {
@@ -198,12 +184,6 @@ export class OpenAICompatibleProvider implements LlmProvider {
     }
     return normalizeResponse(data, this.id, res.status);
   }
-}
-
-function isRetryable(error: unknown): boolean {
-  if (error instanceof ProviderNetworkError) return true;
-  if (error instanceof ProviderHttpError) return RETRYABLE_STATUS.has(error.status);
-  return false;
 }
 
 function toWireMessage(m: ChatMessage): Record<string, unknown> {

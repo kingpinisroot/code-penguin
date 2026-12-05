@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { startDesktop } from "./dist/desktop/server.mjs";
+import { discoverProviderModels, normalizePalette, startDesktop } from "./dist/desktop/server.mjs";
 
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
@@ -92,6 +92,7 @@ else {
             theme: prefs.appearance?.theme ?? "system",
             accent: prefs.appearance?.accent ?? "green",
             systemColor: prefs.appearance?.systemColor ?? "penguin",
+            palette: normalizePalette(prefs.appearance?.palette),
           },
           mcp: prefs.mcp?.[workspace],
           skills: prefs.skills,
@@ -122,7 +123,8 @@ else {
           const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
           if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose"].includes(accent) ||
               !["penguin", "slate", "ocean", "sand"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
-          next.appearance = { theme, accent, systemColor };
+          next.appearance = { theme, accent, systemColor,
+            palette: normalizePalette(update.palette ?? previous.palette) };
         } else if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
           next.projects ??= [];
           if (update.kind === "projectCreate" || update.kind === "projectUpdate") {
@@ -176,6 +178,20 @@ else {
           }
           next.defaults = { ...next.defaults, provider, model, permission, sandbox, maxTurns };
           if (update.enterToSend !== undefined) next.defaults.enterToSend = update.enterToSend === "true";
+        } else if (update.kind === "providerFallbacks") {
+          if (!Array.isArray(update.fallbacks) || update.fallbacks.length > 10) throw new Error("Choose up to 10 fallback models.");
+          const seen = new Set();
+          const fallbacks = update.fallbacks.map((target) => {
+            const provider = field(target?.provider, 63);
+            const model = field(target?.model, 200);
+            const key = JSON.stringify([provider, model]);
+            if (seen.has(key) || !prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
+              throw new Error("Choose a different saved model for each fallback.");
+            }
+            seen.add(key);
+            return { provider, model };
+          });
+          next.defaults = { ...next.defaults, fallbacks };
         } else if (update.kind === "provider" || update.kind === "removeProvider") {
           const id = field(update.id, 63);
           if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
@@ -187,9 +203,9 @@ else {
             const label = field(update.label, 80);
             const kind = field(update.protocol);
             const baseUrl = endpoint(update.baseUrl);
-            const models = [...new Set(field(update.models, 8000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
+            let models = [...new Set(field(update.models, 250_000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
             const apiKey = field(update.key, 4000);
-            if (!label || !models.length || !kinds.has(kind)) throw new Error("Enter a name, provider type and at least one model ID.");
+            if (!label || !kinds.has(kind)) throw new Error("Enter a name and a supported provider type.");
             const previous = list[index];
             let encrypted = previous?.kind === kind && previous?.baseUrl === baseUrl ? previous.encrypted : undefined;
             if (update.clearKey) encrypted = undefined;
@@ -197,11 +213,21 @@ else {
               if (!keyStorage()) throw new Error("Unlock a system keyring to save an API key, or launch with an environment key.");
               encrypted = safeStorage.encryptString(apiKey).toString("base64");
             }
+            if (!models.length || update.discover === true) {
+              try {
+                const secret = apiKey || (encrypted && keyStorage() ? safeStorage.decryptString(Buffer.from(encrypted, "base64")) : undefined);
+                models = await discoverProviderModels(kind, baseUrl, secret);
+              } catch {
+                throw new Error("Model discovery failed. Check the endpoint and credential, or enter model IDs manually.");
+              }
+            }
             const entry = { id, label, kind, baseUrl, models, encrypted };
             if (index >= 0) list[index] = entry;
             else list.push(entry);
           }
           next.providers = list;
+          if (next.defaults?.fallbacks) next.defaults.fallbacks = next.defaults.fallbacks.filter(
+            (target) => list.some((item) => item.id === target.provider && item.models.includes(target.model)));
           if (next.defaults?.provider === id && !list.some((item) => item.id === id && item.models.includes(next.defaults.model))) {
             delete next.defaults.provider;
             delete next.defaults.model;
@@ -354,11 +380,20 @@ else {
       previous?.server.close();
     };
     const flag = process.argv.indexOf("--workspace");
-    const workspace = flag >= 0 && process.argv[flag + 1] ? resolve(process.argv[flag + 1]) : prefs.workspace ?? homedir();
-    try { await open(workspace, flag >= 0); }
+    const openScratch = async () => {
+      const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
+      await mkdir(scratch, { recursive: true, mode: 0o700 });
+      await open(scratch, !prefs.projects.some((item) => item.workspace === scratch) ||
+        prefs.projects.some((item) => item.id === prefs.activeProjectId && item.workspace === homedir()));
+    };
+    const workspace = flag >= 0 && process.argv[flag + 1] ? resolve(process.argv[flag + 1]) : prefs.workspace;
+    try {
+      if (!workspace || (flag < 0 && workspace === homedir())) await openScratch();
+      else await open(workspace, flag >= 0);
+    }
     catch (error) {
-      if (error.code !== "ENOENT" || workspace === homedir()) throw error;
-      await open(homedir());
+      if (error.code !== "ENOENT" || !workspace) throw error;
+      await openScratch();
     }
     const fromWindow = (event) => event.sender === window.webContents &&
       event.senderFrame === window.webContents.mainFrame &&

@@ -1,4 +1,4 @@
-# Frontend handoff: Code Penguin 0.2.2
+# Frontend handoff: Code Penguin 0.2.3
 
 This document describes the desktop backend contract. The chat renderer contract below covers the conversation, composer, and sidebar changes for GLM.
 

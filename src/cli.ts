@@ -25,17 +25,19 @@ import {
 } from "./config/index.js";
 import { runAgentLoop, runStandaloneTool, type LoopResult, type ResponseMetadata } from "./core/loop.js";
 import {
-  createConfiguredProvider,
+  configuredTarget,
+  createProviderRoute,
   type LlmProvider,
   type ProviderSpec,
 } from "./llm/registry.js";
 import type { ChatMessage, ProviderToolCall } from "./llm/provider.js";
+import type { ProviderTarget } from "./llm/routing.js";
 import { PermissionEngine } from "./permissions/engine.js";
 import type { PermissionRule } from "./permissions/index.js";
 import { readRuntimeSettings } from "./runtime/settings.js";
-import { SandboxManager } from "./sandbox/manager.js";
+import { createRuntimeSandbox, type SandboxManager } from "./sandbox/manager.js";
 import { HookManager } from "./hooks/manager.js";
-import type { HookEvent } from "./hooks/index.js";
+import { HOOK_EVENTS, type HookDef, type HookEvent } from "./hooks/index.js";
 import { MemoryFileManager } from "./memory/filesystem.js";
 import {
   appendResponseVariant,
@@ -62,6 +64,7 @@ import { SubagentManager } from "./subagents/manager.js";
 import type { SubagentDef } from "./subagents/index.js";
 import { TOOL_REGISTRY } from "./tools/index.js";
 import type { AgentSource, SourceReference } from "./sources.js";
+import { activePluginComponents, PluginRegistry } from "./plugins/index.js";
 
 /* -------------------------------------------------------------------------- */
 /* Arguments                                                                   */
@@ -219,10 +222,11 @@ export interface MainOptions {
     onDelta?: (content: string, turn: number) => void;
     onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
     providerName?: string;
-    providerProfileId?: string;
     projectId?: string;
     memoryDirectory?: string;
     provider?: ProviderSpec;
+    providerTarget?: ProviderTarget;
+    fallbackTargets?: ProviderTarget[];
     sources?: AgentSource[];
     attachments?: SourceReference[];
     overrides?: Partial<PenguinConfig>;
@@ -415,7 +419,8 @@ interface PreparedProvider {
 }
 
 async function prepareProvider(ctx: Ctx, config: PenguinConfig): Promise<PreparedProvider> {
-  return createConfiguredProvider(ctx.desktop?.provider ?? providerSpec(ctx, config), process.env);
+  return createProviderRoute(ctx.desktop?.providerTarget ?? configuredTarget(ctx.desktop?.provider ?? providerSpec(ctx, config)),
+    ctx.desktop?.fallbackTargets ?? (config.model?.fallbacks ?? []).map(configuredTarget));
 }
 
 function permissionMode(ctx: Ctx, config: PenguinConfig): PermissionMode {
@@ -455,31 +460,16 @@ async function buildSecurity(
   ctx: Ctx,
   config: PenguinConfig,
   forcedMode?: PermissionMode,
+  pluginHooks: HookDef[] = [],
 ): Promise<RuntimeSecurity> {
   const mode = forcedMode ?? permissionMode(ctx, config);
-  const sMode = mode === "plan" ? "read-only" : sandboxMode(ctx, config);
   const rules = (config.permissions?.rules ?? []) as PermissionRule[];
   const permissions = new PermissionEngine(rules, config.permissions?.default ?? "ask");
-  const sandbox = new SandboxManager(
-    sMode,
-    config.sandbox?.denyPaths ?? [],
-    ctx.workspace,
-    config.sandbox?.envAllowlist ?? [],
-    mode === "plan" ? "blocked" : config.sandbox?.network ?? "blocked",
-    ctx.penguinHome,
-    config.sandbox?.allowExternalMcp ?? false,
-  );
+  const sandbox = createRuntimeSandbox(config.sandbox, ctx.workspace, ctx.penguinHome, mode === "plan", sandboxMode(ctx, config));
   const hooks = new HookManager({ env: sandbox.sanitizeEnv(process.env), sandbox, workspace: ctx.workspace });
-  const validEvents = new Set<HookEvent>([
-    "session_start",
-    "pre_tool",
-    "post_tool",
-    "stop",
-    "compact",
-    "approval_request",
-  ]);
+  const validEvents = new Set<HookEvent>(HOOK_EVENTS);
   await hooks.loadHooks(
-    (config.hooks ?? [])
+    [...(config.hooks ?? []), ...pluginHooks]
       .filter((hook) => validEvents.has(hook.event as HookEvent))
       .map((hook) => ({ ...hook, event: hook.event as HookEvent })),
   );
@@ -489,7 +479,7 @@ async function buildSecurity(
     hooks,
     memory: new MemoryFileManager(ctx.desktop?.memoryDirectory),
     mode,
-    sandboxMode: sMode,
+    sandboxMode: sandbox.getMode(),
   };
 }
 
@@ -505,17 +495,18 @@ async function connectConfiguredMcp(
   ctx: Ctx,
   config: PenguinConfig,
   sandbox: SandboxManager,
+  signal?: AbortSignal,
 ): Promise<McpManager | undefined> {
   const defs = mcpDefs(config);
   if (!Object.values(defs).some((entry) => !entry.disabled)) return undefined;
   if (!sandbox.permitsExternalMcp()) {
-    const detail = "MCP tools are disabled by the sandbox policy. MCP servers run outside shell isolation.";
+    const detail = "MCP tools are disabled by the active sandbox policy.";
     if (ctx.desktop?.ui) await ctx.desktop.ui.onEvent({ type: "log", data: detail });
     else line(ctx.stderr, detail);
     return undefined;
   }
   const manager = new McpManager();
-  const result = await manager.connectAll(defs, { env: sandbox.sanitizeEnv(process.env) });
+  const result = await manager.connectAll(defs, { env: sandbox.sanitizeEnv(process.env), sandbox, signal });
   if (ctx.desktop?.ui) {
     for (const failure of result.errors) {
       await ctx.desktop.ui.onEvent({ type: "log", data: `MCP unavailable: ${failure.server}: ${failure.error}` });
@@ -759,9 +750,9 @@ function printRunResult(
       type: "result",
       success: result.stopReason === "complete",
       content: result.finalContent,
-      model,
+      model: result.requestedModel ?? model,
       provider: result.providerId,
-      providerName: ctx.desktop?.providerName ?? result.providerId,
+      providerName: result.providerName ?? ctx.desktop?.providerName ?? result.providerId,
       actualModel: result.actualModel,
       modelSource: result.modelSource,
       sessionId: session?.id,
@@ -794,10 +785,12 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   }
   const prepared = await prepareProvider(ctx, config);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
+  const plugins = activePluginComponents(await new PluginRegistry(ctx.penguinHome).list());
   const security = await buildSecurity(
     ctx,
     config,
     options.planOnly ? "plan" : undefined,
+    plugins.hooks,
   );
 
   let prompt = collectPrompt(ctx);
@@ -826,16 +819,17 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   const ui = ctx.desktop?.ui ?? makeUi(ctx);
   const approver = ctx.desktop?.approveTool ?? makeApprover(ctx, security);
   const subagents = options.planOnly ? undefined : new SubagentManager();
-  const defs = DEFAULT_SUBAGENTS.filter((def) => ctx.desktop?.agents?.includes(def.name) ?? true);
+  const defs = [...DEFAULT_SUBAGENTS, ...plugins.agents].filter((def) => ctx.desktop?.agents?.includes(def.name) ?? true);
   const controller = new AbortController();
   const signal = ctx.desktop?.signal ?? controller.signal;
   const onSigint = (): void => controller.abort();
-  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox);
   if (!ctx.desktop) process.on("SIGINT", onSigint);
 
   let history = sessionCtx.history;
   let checkpoint: CheckpointMeta | undefined;
+  let mcp: McpManager | undefined;
   try {
+    mcp = await connectConfiguredMcp(ctx, config, security.sandbox, signal);
     if (boolFlag(ctx.flags, "checkpoint")) {
       const store = await createCheckpointStore({
         workspace: ctx.workspace,
@@ -850,7 +844,9 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
       let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
-      const enabledSkills = (config.skills ?? []).filter((skill) => skill.enabled !== false);
+      const skills = new Map(plugins.skills.map((skill) => [skill.id, skill]));
+      for (const skill of config.skills ?? []) skills.set(skill.id, skill);
+      const enabledSkills = [...skills.values()].filter((skill) => skill.enabled !== false);
       const explicitSkill = desktop?.command?.skillId ?? (desktop?.continueSession
         ? sessionCtx.session?.events.slice(0, desktop.regenerateAt).reverse().find((event) => event.type === "user")?.command?.skillId
         : undefined);
@@ -908,7 +904,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         onReasoning: desktop?.onReasoning,
         onResponse: (metadata) => {
           const { providerId, requestedModel, actualModel, modelSource } = metadata;
-          responseModel = { providerId, providerName: desktop?.providerName || providerId, requestedModel, actualModel, modelSource };
+          responseModel = { providerId, providerName: metadata.providerName || desktop?.providerName || providerId, requestedModel, actualModel, modelSource };
           return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
         },
         trackAgents: Boolean(desktop),
@@ -925,10 +921,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           type: "meta", timestamp: new Date().toISOString(),
           runUsage: result.usage,
           runUsageDetails: result.usageDetails,
-          model: prepared.model,
+          model: result.requestedModel ?? prepared.model,
           provider: result.providerId,
-          providerName: ctx.desktop?.providerName ?? result.providerId,
-          providerProfileId: ctx.desktop?.providerProfileId,
+          providerName: result.providerName ?? ctx.desktop?.providerName ?? result.providerId,
+          providerProfileId: result.providerProfileId,
           actualModel: result.actualModel,
           modelSource: result.modelSource,
           contextWindow: result.contextWindow,
@@ -981,10 +977,11 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 }
 
 async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<number> {
-  const security = await buildSecurity(ctx, config);
+  const plugins = activePluginComponents(await new PluginRegistry(ctx.penguinHome).list());
+  const security = await buildSecurity(ctx, config, undefined, plugins.hooks);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const desktop = ctx.desktop!;
-  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox);
+  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox, desktop.signal);
   try {
     if (desktop.listTools) {
       jsonLine(ctx.stdout, [...TOOL_REGISTRY.values(), ...(await mcp?.tools() ?? [])]);
@@ -1010,7 +1007,7 @@ async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<numb
       memoryDirectory: desktop.memoryDirectory,
       mcpManager: mcp,
       subagentManager: prepared ? new SubagentManager() : undefined,
-      subagents: prepared ? DEFAULT_SUBAGENTS : undefined,
+      subagents: prepared ? [...DEFAULT_SUBAGENTS, ...plugins.agents] : undefined,
       approveTool: desktop.approveTool,
       signal: desktop.signal,
       ui: desktop.ui,
@@ -1340,9 +1337,17 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
   }
   if (Object.keys(defs).length === 0) throw new Error("no MCP servers configured");
 
+  const plugins = activePluginComponents(await new PluginRegistry(ctx.penguinHome).list());
+  const security = await buildSecurity(ctx, config, undefined, plugins.hooks);
+  if (!security.sandbox.permitsExternalMcp()) throw new Error("MCP is disabled by the sandbox policy.");
   const manager = new McpManager();
-  const result = await manager.connectAll(defs);
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  process.on("SIGINT", interrupt);
   try {
+    const result = await manager.connectAll(defs, {
+      env: security.sandbox.sanitizeEnv(process.env), sandbox: security.sandbox, signal: controller.signal,
+    });
     for (const failure of result.errors) line(ctx.stderr, `MCP unavailable: ${failure.server}: ${failure.error}`);
     if (result.connected.length === 0) throw new Error("no MCP servers connected");
     if (sub === "tools") {
@@ -1370,7 +1375,13 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
       } catch {
         throw new Error("mcp call arguments must be a JSON object");
       }
-      const resultValue = await manager.callTool(tool, args);
+      const call = await runStandaloneTool({ id: "mcp-cli", name: tool, args }, {
+        workspace: ctx.workspace, prompt: tool, permissionMode: security.mode, permissionEngine: security.permissions,
+        sandboxManager: security.sandbox, hookManager: security.hooks, mcpManager: manager, memoryManager: security.memory,
+        approveTool: makeApprover(ctx, security), signal: controller.signal,
+      });
+      if (call.error) throw new Error(call.error);
+      const resultValue = JSON.parse(call.content);
       if (boolFlag(ctx.flags, "json")) jsonLine(ctx.stdout, resultValue);
       else for (const block of resultValue.content) {
         line(ctx.stdout, block.type === "text" ? block.text : JSON.stringify(block));
@@ -1379,6 +1390,7 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
     }
     throw new Error(`unknown mcp command: ${sub}`);
   } finally {
+    process.off("SIGINT", interrupt);
     await manager.closeAll();
   }
 }
