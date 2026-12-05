@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
-import { runAgentLoop, compactMessages } from "../../src/core/loop.ts";
+import { runAgentLoop, runStandaloneTool, compactMessages } from "../../src/core/loop.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
 import { PermissionEngine } from "../../src/permissions/engine.ts";
 
@@ -365,3 +366,40 @@ test("explicit ask rules still prompt for a tool ordinarily allowed by default",
   assert.match(result.content, /Permission denied by user/);
   assert.doesNotMatch(result.content, /private contents/);
 });
+
+for (const stage of ["pre_tool", "post_tool"]) {
+  test(`cancellation during ${stage} stops the tool lifecycle`, async (t) => {
+    const ws = await workspace();
+    const controller = new AbortController();
+    t.after(() => { controller.abort(); return ws.cleanup(); });
+    const ready = join(ws.dir, "ready");
+    const file = join(ws.dir, "result.txt");
+    const end = join(ws.dir, "tool-end");
+    const stop = join(ws.dir, "stop");
+    const hooks = new HookManager();
+    const events = [];
+    await hooks.loadHooks([
+      { event: stage, command: `printf ready > '${ready}'; sleep 30` },
+      { event: "tool_end", command: `touch '${end}'` },
+      { event: "stop", command: `touch '${stop}'` },
+    ]);
+
+    const result = runStandaloneTool({ id: "cancel", name: "writeFile", args: { path: "result.txt", content: "written" } }, {
+      prompt: "write a file", workspace: ws.dir, permissionMode: "accept-edits", hookManager: hooks,
+      signal: controller.signal, ui: { onEvent: (event) => events.push(event) },
+    });
+    let started = false;
+    for (let attempt = 0; attempt < 200 && !started; attempt++) {
+      started = await readFile(ready, "utf8").catch(() => "") === "ready";
+      if (!started) await delay(10);
+    }
+    assert.ok(started, `${stage} did not start`);
+    controller.abort();
+    assert.equal((await result).error, "Run stopped");
+    if (stage === "pre_tool") await assert.rejects(readFile(file), { code: "ENOENT" });
+    else assert.equal(await readFile(file, "utf8"), "written");
+    await assert.rejects(readFile(end), { code: "ENOENT" });
+    await assert.rejects(readFile(stop), { code: "ENOENT" });
+    assert.ok(!events.some((event) => event.type === "tool_end"));
+  });
+}

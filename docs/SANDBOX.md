@@ -1,6 +1,6 @@
 # Linux sandbox and agent runtime
 
-Code Penguin 0.2.1 uses Bubblewrap for agent-generated Bash commands and configured shell hooks in protected modes. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → Security & Sandbox → Test isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure.
+Code Penguin 0.2.2 uses Bubblewrap for agent-generated Bash commands and configured shell hooks in protected modes. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → Security & Sandbox → Test isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure.
 
 Bubblewrap manages the mount and namespace lifecycle without a privileged
 application helper. Raw `unshare` would leave mount setup and teardown in the
@@ -27,6 +27,12 @@ Bash starts in `/workspace` or a validated subdirectory of it. Paths passed to b
 The shell sees a shared live workspace. Existing masked paths are determined at launch. Host processes that change the tree or create new credentials, mounts, or aliases during setup or execution can change what is visible. Use a dedicated checkout with trusted concurrent writers. The kernel and system runtime are shared with the host. This is not a VM, a syscall allowlist, a disk quota, or a CPU, memory, or process-count limit. Data already in allowed files can be read using an approved tool. Explicit attached sources are available to the application's read-only source tools and are not mounted into Bash. Hooks may have the same project access as the sandbox mode allows and should be reviewed before a project is trusted.
 
 Owner settings and explicit CLI choices control shell mode, network access, and MCP opt-in. Trusted project settings may tighten access with read-only mode, blocked networking, or extra denies. They cannot select host execution, enable host networking or external MCP, or replace user agent preferences.
+
+Run cancellation skips unstarted lifecycle hooks and terminates the running hook
+group. Bubblewrap's PID namespace also contains its descendants. In explicit
+host mode, a descendant that starts a separate process group is outside that
+group's kill scope. Cancelling during a post-tool hook suppresses the tool
+result and leaves any effects the tool already performed.
 
 ## Agent runtime settings
 

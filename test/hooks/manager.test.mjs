@@ -2,12 +2,15 @@
 // Hooks are real child processes spawned through `sh -c`, so the wire format
 // (event/data as JSON on stdin, JSON reply on stdout) is exercised end to end.
 import { test } from "node:test";
+import { getEventListeners } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -155,9 +158,11 @@ test("a nonzero hook exit fails closed and reports stderr", async () => {
 test("a hook timeout kills the process group and fails closed promptly", async () => {
   const manager = new HookManager();
   await manager.loadHooks([hook("pre_tool", "slow", [], { timeoutMs: 100 })]);
+  const { signal } = new AbortController();
   const started = Date.now();
 
-  const result = await manager.run("pre_tool", { toolName: "bash", args: {} });
+  const result = await manager.run("pre_tool", { toolName: "bash", args: {} }, signal);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
   const elapsed = Date.now() - started;
 
   assert.equal(result.allowed, false);
@@ -199,4 +204,65 @@ test("session, post-tool and compact events dispatch only their registered hooks
     "post_tool",
     "compact",
   ]);
+});
+
+async function waitFor(check) {
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const value = await check();
+    if (value) return value;
+    await delay(10);
+  }
+  assert.fail("Timed out waiting for hook process state");
+}
+
+test("an already-aborted signal refuses hooks even if none are registered", async (t) => {
+  const marker = path.join(await tempDir(t), "ran");
+  const manager = new HookManager();
+  const signal = AbortSignal.abort(new Error("custom reason"));
+  const expected = { allowed: false, error: "Hook aborted" };
+  assert.deepEqual(await manager.run("pre_tool", {}, signal), expected);
+  await manager.loadHooks([hook("pre_tool", "record", [marker])]);
+  assert.deepEqual(await manager.run("pre_tool", {}, signal), expected);
+  await assert.rejects(fs.access(marker), { code: "ENOENT" });
+});
+
+test("aborting a running hook kills its subprocess group and skips later hooks", async (t) => {
+  const directory = await tempDir(t);
+  const ready = path.join(directory, "pids");
+  const later = path.join(directory, "later");
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const manager = new HookManager();
+  await manager.loadHooks([
+    { event: "pre_tool", command: `sleep 30 & printf '%s %s\n' "$$" "$!" > '${ready}'; wait` },
+    hook("pre_tool", "record", [later]),
+  ]);
+  const result = manager.run("pre_tool", {}, controller.signal);
+  const pids = (await waitFor(() => fs.readFile(ready, "utf8").catch(() => undefined))).trim().split(" ");
+  assert.equal(pids.length, 2);
+  controller.abort();
+  assert.deepEqual(await result, { allowed: false, error: "Hook aborted" });
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  for (const pid of pids) {
+    await waitFor(async () => {
+      const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch((error) => {
+        if (error.code === "ENOENT" || error.code === "ESRCH") return "";
+        throw error;
+      });
+      return stat === "" || /\) Z /.test(stat);
+    });
+  }
+  await assert.rejects(fs.access(later), { code: "ENOENT" });
+});
+
+test("a running sandboxed hook receives the signal without changing its execution mode", async (t) => {
+  const directory = await tempDir(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const manager = new HookManager({ workspace: directory, sandbox: new SandboxManager("workspace-write", [], directory) });
+  await manager.loadHooks([{ event: "post_tool", command: "printf '%s' \"$PWD\" > ready; sleep 30" }]);
+  const result = manager.run("post_tool", {}, controller.signal);
+  assert.equal(await waitFor(() => fs.readFile(path.join(directory, "ready"), "utf8").catch(() => undefined)), "/workspace");
+  controller.abort();
+  assert.deepEqual(await result, { allowed: false, error: "Hook aborted" });
 });

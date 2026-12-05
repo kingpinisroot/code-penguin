@@ -14,6 +14,8 @@ export interface HookResult {
   error?: string;
 }
 
+const ABORTED_HOOK: HookResult = { allowed: false, error: "Hook aborted" };
+
 export interface HookManagerOptions {
   /** Environment for hook processes. The CLI supplies a credential-scrubbed map. */
   env?: NodeJS.ProcessEnv;
@@ -47,7 +49,8 @@ export class HookManager {
     }
   }
 
-  async run(event: HookEvent, data: unknown): Promise<HookResult> {
+  async run(event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
+    if (signal?.aborted) return { ...ABORTED_HOOK };
     const eventHooks = this.hooks.get(event) ?? [];
     if (eventHooks.length === 0) {
       return { allowed: true, transformedData: data };
@@ -61,7 +64,8 @@ export class HookManager {
         if (!matchesStringValue(matcher, currentData) && !matcher.test(JSON.stringify(currentData) ?? "")) continue;
       }
 
-      const result = await this.executeHook(hook, event, currentData);
+      const result = await this.executeHook(hook, event, currentData, signal);
+      if (signal?.aborted) return { ...ABORTED_HOOK };
       if (!result.allowed) {
         return result;
       }
@@ -70,32 +74,33 @@ export class HookManager {
       }
     }
 
-    return { allowed: true, transformedData: currentData };
+    return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: true, transformedData: currentData };
   }
 
-  private async executeHook(hook: HookDef, event: HookEvent, data: unknown): Promise<HookResult> {
+  private async executeHook(hook: HookDef, event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
+    if (signal?.aborted) return { ...ABORTED_HOOK };
     const timeout = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(hook.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
     const workspace = this.options.workspace ?? process.cwd();
     let child;
     try {
       child = this.options.sandbox
-        ? await this.options.sandbox.spawn("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe")
+        ? await this.options.sandbox.spawn("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe", signal)
         : spawn("sh", ["-c", hook.command], { stdio: ["pipe", "pipe", "pipe"], env: this.env, detached: process.platform !== "win32" });
     } catch (error) {
-      return { allowed: false, error: error instanceof Error ? error.message : String(error) };
+      return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: false, error: error instanceof Error ? error.message : String(error) };
     }
     const stdin = child.stdin!;
     return new Promise((resolve) => {
       let stdout = "";
       let stderr = "";
       let settled = false;
-      let timedOut = false;
       let outputLimitExceeded = false;
 
       const finish = (result: HookResult): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         resolve(result);
       };
 
@@ -109,8 +114,12 @@ export class HookManager {
         }
       };
 
+      const onAbort = (): void => {
+        killGroup();
+        finish({ ...ABORTED_HOOK });
+      };
+
       const timer = setTimeout(() => {
-        timedOut = true;
         killGroup();
         finish({ allowed: false, error: `Hook timed out after ${timeout}ms` });
       }, timeout);
@@ -132,19 +141,12 @@ export class HookManager {
       child.stdout.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
       child.stderr.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
 
-      // Send event data as JSON to stdin
-      const payload = JSON.stringify({ event, data });
       stdin.on("error", () => {
         // EPIPE is expected when a hook exits without reading stdin.
       });
-      stdin.end(payload);
 
       child.on("close", (code) => {
         if (settled) return;
-        if (timedOut) {
-          finish({ allowed: false, error: `Hook timed out after ${timeout}ms` });
-          return;
-        }
         if (outputLimitExceeded) {
           finish({ allowed: false, error: `Hook output exceeded ${MAX_HOOK_OUTPUT} bytes` });
           return;
@@ -195,6 +197,11 @@ export class HookManager {
       child.on("error", (err) => {
         finish({ allowed: false, error: `Hook error: ${err.message}` });
       });
+
+      // Cancellation can arrive while awaiting sandbox setup.
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      else stdin.end(JSON.stringify({ event, data }));
     });
   }
 

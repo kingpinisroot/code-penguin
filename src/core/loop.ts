@@ -179,7 +179,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   if (opts.prompt) {
     await notify(opts.onMessage, { role: "user", content: opts.prompt });
   }
-  await runStartHook(hooks, { workspace, prompt: opts.prompt });
+  await runStartHook(hooks, { workspace, prompt: opts.prompt }, opts.signal);
 
   const usage = { promptTokens: 0, completionTokens: 0 };
   const usageDetails: { reported: TokenUsage; estimated: TokenUsage } = { reported: {}, estimated: {} };
@@ -199,7 +199,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
       turns++;
       // Run compact hook before compaction
-      await hooks.run("compact", { turns, messageCount: messages.length, workspace, prompt: opts.prompt }).catch(() => undefined);
+      await hooks.run("compact", { turns, messageCount: messages.length, workspace, prompt: opts.prompt }, opts.signal).catch(() => undefined);
+      if (opts.signal?.aborted) {
+        stopReason = "aborted";
+        break;
+      }
       const requestMessages = compactMessages(messages, opts);
       opts.onAssistantStart?.(turns);
       const response = await provider.chat({
@@ -291,9 +295,10 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
     }
   } finally {
-    await hooks.run("stop", { turns, workspace }).catch(() => undefined);
+    await hooks.run("stop", { turns, workspace }, opts.signal).catch(() => undefined);
   }
 
+  if (opts.signal?.aborted) stopReason = "aborted";
   let finalContent = "";
   for (let index = messages.length - 1; index >= 0; index--) {
     if (messages[index].role === "assistant") {
@@ -467,7 +472,7 @@ export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopO
   const hooks = opts.hookManager ?? new HookManager();
   const sandbox = opts.sandboxManager ?? new SandboxManager("workspace-write", [], workspace);
   const tools = await prepareTools(opts, sandbox);
-  await runStartHook(hooks, { workspace, prompt: opts.prompt });
+  await runStartHook(hooks, { workspace, prompt: opts.prompt }, opts.signal);
   try {
     return await runOneTool(call, {
       opts,
@@ -484,7 +489,7 @@ export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopO
       memory: opts.memoryManager ?? new MemoryFileManager(opts.memoryDirectory),
     });
   } finally {
-    await hooks.run("stop", { turns: 1, workspace }).catch(() => undefined);
+    await hooks.run("stop", { turns: 1, workspace }, opts.signal).catch(() => undefined);
   }
 }
 
@@ -492,11 +497,13 @@ async function runOneTool(
   call: ProviderToolCall,
   ctx: ToolRunContext,
 ): Promise<{ content: string; error?: string }> {
-  if (ctx.opts.signal?.aborted) return toolError(call, "Run stopped");
+  const { signal } = ctx.opts;
+  if (signal?.aborted) return toolError(call, "Run stopped");
   const started = Date.now();
   await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args } });
   // Run tool_start hook
-  await ctx.hooks.run("tool_start", { toolName: call.name, args: call.args, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }).catch(() => undefined);
+  await ctx.hooks.run("tool_start", { toolName: call.name, args: call.args, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
+  if (signal?.aborted) return toolError(call, "Run stopped");
   try {
     const tool = ctx.tools.find((item) => item.spec.name === call.name);
     if (!tool) return toolError(call, `Unknown or disallowed tool: ${call.name}`);
@@ -505,17 +512,19 @@ async function runOneTool(
       toolName: call.name,
       args: call.args,
       turn: ctx.turns,
-    });
+    }, signal);
+    if (signal?.aborted) return toolError(call, "Run stopped");
     if (!pre.allowed) return toolError(call, `Blocked by hook: ${pre.error ?? "denied"}`);
     const effective = extractTransformedArgs(pre.transformedData) ?? call.args;
 
     const permission = await checkPermission(call.name, effective, ctx);
+    if (signal?.aborted) return toolError(call, "Run stopped");
     if (permission !== "allow") return toolError(call, permission);
-    if (ctx.opts.signal?.aborted) return toolError(call, "Run stopped");
 
     if (tool.source === "builtin" && !["sourceList", "sourceRead"].includes(call.name)) {
       await ctx.sandbox.validateWorkspace();
     }
+    if (signal?.aborted) return toolError(call, "Run stopped");
     const sandboxError = validateSandbox(call.name, effective, ctx.workspace, ctx.sandbox, ctx.opts.memoryDirectory);
     if (sandboxError) return toolError(call, sandboxError);
 
@@ -538,27 +547,31 @@ async function runOneTool(
     } else {
       result = await executeTool(call.name, effective, context);
     }
+    if (signal?.aborted) return toolError(call, "Run stopped");
     const post = await ctx.hooks.run("post_tool", {
       toolName: call.name,
       args: effective,
       result,
       turn: ctx.turns,
-    });
+    }, signal);
+    if (signal?.aborted) return toolError(call, "Run stopped");
     if (!post.allowed) throw new Error(`Result blocked by hook: ${post.error ?? "denied"}`);
     const postData = post.transformedData;
     if (!postData || typeof postData !== "object" || !Object.hasOwn(postData, "result")) {
       throw new Error("Invalid post_tool hook response: expected data.result");
     }
     result = (postData as { result: unknown }).result;
-    const encoded = typeof result === "string" ? result : JSON.stringify(result);
     // Run tool_end hook
-    await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }).catch(() => undefined);
+    await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
+    if (signal?.aborted) return toolError(call, "Run stopped");
+    const encoded = typeof result === "string" ? result : JSON.stringify(result);
     await emit(ctx.opts.ui, {
       type: "tool_end",
       data: { id: call.id, tool: call.name, result, durationMs: Date.now() - started },
     });
     return { content: encoded };
   } catch (error) {
+    if (signal?.aborted) return toolError(call, "Run stopped");
     const message = error instanceof Error ? error.message : String(error);
     await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message } });
     return toolError(call, message);
@@ -586,7 +599,8 @@ async function runSubagentTask(
     );
   }
   // Run agent_start hook
-  await ctx.hooks.run("agent_start", { agent: def.name, prompt: args.prompt, workspace: ctx.workspace }).catch(() => undefined);
+  await ctx.hooks.run("agent_start", { agent: def.name, prompt: args.prompt, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
+  ctx.opts.signal?.throwIfAborted();
   if (ctx.opts.trackAgents) await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: args.prompt } });
   const result = await manager.spawn(def, args.prompt, {
     workspace: ctx.workspace,
@@ -625,7 +639,8 @@ async function runSubagentTask(
     ...(result.error ? { error: result.error } : {}),
   };
   // Run agent_end hook
-  await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }).catch(() => undefined);
+  await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
+  ctx.opts.signal?.throwIfAborted();
   if (ctx.opts.trackAgents) await emit(ctx.opts.ui, { type: "agent_finished", data: { id, ...detail } });
   return detail;
 }
@@ -656,7 +671,8 @@ async function checkPermission(
     turn: ctx.turns,
   };
   // Run approval_request hook
-  const approvalHook = await ctx.hooks.run("approval_request", { tool, args, turn: ctx.turns, workspace: ctx.workspace });
+  const approvalHook = await ctx.hooks.run("approval_request", { tool, args, turn: ctx.turns, workspace: ctx.workspace }, ctx.opts.signal);
+  if (ctx.opts.signal?.aborted) return "Run stopped";
   if (approvalHook && !approvalHook.allowed) {
     return `Blocked by hook: ${approvalHook.error ?? "denied"}`;
   }
@@ -709,8 +725,10 @@ function resolveInside(workspace: string, target: string): string {
 async function runStartHook(
   hooks: HookManager,
   data: { workspace: string; prompt: string },
+  signal?: AbortSignal,
 ): Promise<void> {
-  const result = await hooks.run("session_start", data);
+  const result = await hooks.run("session_start", data, signal);
+  if (signal?.aborted) return;
   if (!result.allowed) throw new Error(`session_start hook failed: ${result.error ?? "denied"}`);
 }
 
