@@ -229,7 +229,8 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
   await mkdir(process.env.PENGUIN_HOME);
   await writeFile(join(source, "penguin-plugin.json"), JSON.stringify({
     manifestVersion: 1, id: "local-sample", name: "Local Sample", version: "1.0.0",
-    permissions: ["tools.register"], contributes: ["tools"],
+    permissions: ["tools.register", "commands.register"], contributes: ["tools", "commands"],
+    commands: [{ name: "small-change", skillId: "ponytail" }],
   }));
   await writeFile(join(source, "main.js"), "export {};\n");
   const { url, server } = await startDesktop({ cwd: workspace });
@@ -249,10 +250,23 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
   assert.equal(installed.status, 201);
   assert.equal((await installed.json()).plugin.enabled, false);
   assert.equal((await send("/api/plugins/local-sample", "PATCH", { enabled: true })).status, 409);
-  const granted = await send("/api/plugins/local-sample/permissions", "PUT", { granted: ["tools.register"] });
+  const commands = async () => (await (await send("/api/commands")).json()).commands;
+  assert.ok((await commands()).every(({ name }) => name !== "small-change"));
+  const granted = await send("/api/plugins/local-sample/permissions", "PUT", { granted: ["tools.register", "commands.register"] });
   assert.equal(granted.status, 200);
   assert.equal((await send("/api/plugins/local-sample", "PATCH", { enabled: true })).status, 200);
   assert.equal((await (await send("/api/plugins")).json()).find(({ id }) => id === "local-sample").kind, "penguin");
+  const contributed = (await commands()).find(({ name }) => name === "small-change");
+  assert.equal(contributed.skillId, "ponytail");
+  assert.equal(contributed.pluginId, "local-sample");
+  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "mock" } });
+  assert.equal(run.status, 200);
+  const messages = (await run.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(messages.find(({ type, data }) => type === "message" && data.role === "user").data.command,
+    { name: "small-change", skillId: "ponytail" });
+  assert.equal((await send("/api/plugins/local-sample/permissions", "PUT", { granted: ["tools.register"] })).status, 200);
+  assert.ok((await commands()).every(({ name }) => name !== "small-change"));
+  assert.equal((await send("/api/run", "POST", { prompt: "/small-change say hello" })).status, 400);
   assert.equal((await send("/api/plugins/local-sample", "DELETE")).status, 200);
   assert.equal((await send("/api/plugins/local-sample")).status, 404);
   assert.equal(await readFile(join(source, "main.js"), "utf8"), "export {};\n");

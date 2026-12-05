@@ -15,6 +15,8 @@ test("OpenAI stream emits text and assembles tool arguments and usage", async ()
     fetchImpl: async (_url, init) => {
       assert.equal(JSON.parse(init.body).stream, true);
       return sse([
+        { choices: [{ delta: { reasoning_content: "First " } }] },
+        { choices: [{ delta: { reasoning_content: "check" } }] },
         { choices: [{ delta: { content: "Hello" } }] },
         { choices: [{ delta: { content: " world", tool_calls: [{ index: 0, id: "call", function: { name: "readFile", arguments: '{"pa' } }] } }] },
         { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"a.txt"}' } }] }, finish_reason: "tool_calls" }] },
@@ -23,8 +25,11 @@ test("OpenAI stream emits text and assembles tool arguments and usage", async ()
     },
   });
   const deltas = [];
-  const result = await provider.chat({ messages: [], onDelta: (delta) => deltas.push(delta) });
+  let reasoningStarted = 0;
+  const result = await provider.chat({ messages: [], onDelta: (delta) => deltas.push(delta), onReasoning: () => reasoningStarted++ });
   assert.deepEqual(deltas, ["Hello", " world"]);
+  assert.equal(reasoningStarted, 1);
+  assert.equal(result.reasoning, "First check");
   assert.deepEqual(result.toolCalls, [{ id: "call", name: "readFile", args: { path: "a.txt" } }]);
   assert.equal(result.usage.promptTokens, 10);
   assert.equal(result.model, "streamed-model");
@@ -37,6 +42,10 @@ test("Anthropic stream emits text and completes a delegated tool call", async ()
       { type: "message_start", message: { model: "claude-streamed", context_window: 200_000, usage: { input_tokens: 8 } } },
       { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
       { type: "content_block_delta", index: 0, delta: { text: "One moment" } },
+      { type: "content_block_start", index: 2, content_block: { type: "thinking", thinking: "One " } },
+      { type: "content_block_delta", index: 2, delta: { type: "thinking_delta", thinking: "step" } },
+      { type: "content_block_delta", index: 2, delta: { type: "signature_delta", signature: "opaque-example" } },
+      { type: "content_block_start", index: 3, content_block: { type: "redacted_thinking", data: "opaque-example" } },
       { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "task-1", name: "task", input: {} } },
       { type: "content_block_delta", index: 1, delta: { partial_json: '{"agent":"explore","prompt":"Describe the project"}' } },
       { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } },
@@ -46,8 +55,33 @@ test("Anthropic stream emits text and completes a delegated tool call", async ()
   const deltas = [];
   const result = await provider.chat({ messages: [{ role: "user", content: "Explain the project" }], onDelta: (text) => deltas.push(text) });
   assert.deepEqual(deltas, ["One moment"]);
+  assert.equal(result.reasoning, "One step");
+  assert.doesNotMatch(JSON.stringify(result), /opaque-example/);
   assert.equal(result.toolCalls[0].args.agent, "explore");
   assert.equal(result.usage.completionTokens, 3);
   assert.equal(result.model, "claude-streamed");
   assert.equal(result.contextWindow, 200_000);
+});
+
+test("non-streaming providers normalize only explicitly returned readable reasoning", async () => {
+  const request = { messages: [{ role: "user", content: "Hello" }] };
+  const openai = new OpenAICompatibleProvider({
+    baseUrl: "http://localhost",
+    fetchImpl: async () => Response.json({
+      choices: [{ message: { content: "answer", reasoning: "review", reasoning_details: [{ type: "reasoning.encrypted", data: "opaque" }] } }],
+    }),
+  });
+  const anthropic = new AnthropicProvider({
+    fetchImpl: async () => Response.json({ content: [
+      { type: "thinking", thinking: "review", signature: "opaque" },
+      { type: "redacted_thinking", data: "opaque" },
+      { type: "text", text: "answer" },
+    ] }),
+  });
+  for (const provider of [openai, anthropic]) {
+    const result = await provider.chat(request);
+    assert.equal(result.content, "answer");
+    assert.equal(result.reasoning, "review");
+    assert.doesNotMatch(JSON.stringify(result), /opaque/);
+  }
 });

@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import path from "node:path";
 import { Writable } from "node:stream";
 import {
-  DEFAULT_SUBAGENTS, main, penguinHomeFromEnv, workspaceFromFlags,
+  DEFAULT_SUBAGENTS, main, penguinHomeFromEnv, sessionHistory, workspaceFromFlags,
 } from "../cli.js";
 import { loadConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
@@ -18,6 +18,7 @@ import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
 import { createConfiguredProvider } from "../llm/registry.js";
+import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -219,6 +220,7 @@ interface DesktopOptions {
   cwd?: string;
   profile?: string;
   trustProject?: boolean;
+  openWorkspaceFolder?: (directory: string) => Promise<void>;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -259,6 +261,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   let approval: { id: string; decide: (allow: boolean) => void } | undefined;
   let deleting = false;
   const sessionById = async (id: string) => {
+    if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(id)) throw new RequestError(400, "Invalid session ID.");
     const session = await loadSession({ id, penguinHome }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") throw new RequestError(404, "Session not found.");
       throw error;
@@ -309,53 +312,77 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       manager: new MemoryFileManager(project.workspace ? MEMORY_DIRECTORY : `.penguin/projects/${project.id}/memory`),
       workspace: project.workspace ?? fallbackWorkspace,
     });
-    const summarizeFork = async (source: Awaited<ReturnType<typeof sessionById>>, eventIndex: number) => {
-      const sourceProject = source.projectId ? projectById(source.projectId) : undefined;
-      const runWorkspace = sourceProject?.workspace ?? source.workspace ?? workspace;
-      const runPrefs = settings.preferences?.get(runWorkspace) ?? prefs;
-      const config = await loadConfig({
-        workspace: runWorkspace, penguinHome, profile: settings.profile,
-        overrides: {
-          ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-          ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
-          ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
-        },
-      });
+    const chatContext = (requestedProject: unknown, session?: Awaited<ReturnType<typeof sessionById>>) => {
+      if (requestedProject !== undefined && typeof requestedProject !== "string") {
+        throw new RequestError(400, "Invalid project ID.");
+      }
+      if (session?.projectId && requestedProject !== undefined && session.projectId !== requestedProject) {
+        throw new RequestError(409, "This chat belongs to another project.");
+      }
+      const historicalProjectId = session?.projectId ?? (session?.workspace
+        ? projects.find((item) => item.workspace === session.workspace)?.id ?? legacyProjectId(session.workspace) : undefined);
+      const projectId = requestedProject ?? historicalProjectId ?? selectedProjectId ?? "";
+      const project = projectById(projectId) ?? (session && historicalProjectId === projectId
+        ? { id: projectId, name: "Archived workspace", workspace: session.workspace, sources: [] }
+        : requireProject(projectId));
+      const runWorkspace = project.workspace || session?.workspace || workspace;
+      return { project, projectId, runWorkspace, runPrefs: settings.preferences?.get(runWorkspace) ?? prefs };
+    };
+    const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
+      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject,
+      overrides: {
+        ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
+        ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
+        ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
+      },
+    });
+    const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
+      const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
+      return commandCatalog(config.skills ?? [], plugins);
+    };
+    const sessionPayload = (session: Awaited<ReturnType<typeof sessionById>>) => {
+      const { filePath: _filePath, ...data } = session;
+      const events = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+      return {
+        ...data, events, timeline: chatTimeline(session.id, events), tokenUsage: summarizeTokenUsage(events),
+        workspaceFolder: chatContext(undefined, session).runWorkspace,
+      };
+    };
+    if (request.method === "GET" && pathname === "/api/commands") {
+      const sessionId = searchParams.get("session");
+      const session = sessionId === null ? undefined : await sessionById(sessionId);
+      const { projectId, runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      json(response, { projectId, commands: await commandsFor(runWorkspace, runPrefs) });
+      return;
+    }
+    const summarizeFork = async (source: Awaited<ReturnType<typeof sessionById>>, eventCount: number) => {
+      const { project: sourceProject, runWorkspace, runPrefs } = chatContext(undefined, source);
+      const config = await chatConfig(runWorkspace, runPrefs);
       const selected = runPrefs.providers?.find((item) => item.id === runPrefs.defaults?.provider);
       const lastRun = [...source.events].reverse().find((event) => event.type === "meta" && event.runUsage);
       const historicalProvider = typeof lastRun?.provider === "string" ? lastRun.provider : undefined;
       const historicalModel = typeof lastRun?.model === "string" ? lastRun.model : undefined;
-      const providerProfile = historicalProvider
-        ? runPrefs.providers?.find((item) => item.kind === historicalProvider) ??
-          (selected?.kind === historicalProvider ? selected : undefined)
-        : selected;
-      const configured = historicalProvider
-        ? {
-            provider: providerProfile?.kind ?? historicalProvider,
-            baseUrl: providerProfile?.baseUrl || (config.model?.provider === historicalProvider ? config.model?.baseUrl : undefined),
-            model: historicalModel || runPrefs.defaults?.model || source.model || "",
-            apiKey: providerProfile ? await settings.preferences?.key(providerProfile.id) ?? (providerProfile.baseUrl ? "" : undefined) : undefined,
-          }
-        : providerProfile
-          ? {
-              provider: providerProfile.kind,
-              baseUrl: providerProfile.baseUrl || undefined,
-              model: runPrefs.defaults?.model || source.model || providerProfile.models[0],
-              apiKey: await settings.preferences?.key(providerProfile.id) ?? (providerProfile.baseUrl ? "" : undefined),
-            }
-          : config.model;
+      const previous = runPrefs.providers?.find((item) => item.id === lastRun?.providerProfileId && item.kind === historicalProvider);
+      const providerProfile = previous ?? selected;
+      const configured = providerProfile ? {
+        provider: providerProfile.kind,
+        baseUrl: providerProfile.baseUrl || undefined,
+        model: (historicalModel && providerProfile.models.includes(historicalModel) ? historicalModel : undefined) ||
+          (providerProfile.id === selected?.id ? runPrefs.defaults?.model : undefined) || providerProfile.models[0],
+        apiKey: await settings.preferences?.key(providerProfile.id) ?? (providerProfile.baseUrl ? "" : undefined),
+      } : historicalProvider && !lastRun?.providerProfileId && historicalProvider === "mock"
+        ? { provider: historicalProvider, model: historicalModel }
+        : config.model;
       const { provider, model } = await createConfiguredProvider(configured);
-      const project = sourceProject
-        ? `${sourceProject.name} (workspace: ${sourceProject.workspace ?? "desktop workspace"})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`
-        : `Project ${source.projectId ?? "unknown"} (workspace: ${runWorkspace})`;
+      const project = `${sourceProject.name} (workspace: ${runWorkspace})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`;
       const attachments = source.attachments.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join("\n") || "none";
-      const transcript = source.events.slice(0, eventIndex + 1).map((event) => {
+      const transcript = source.events.slice(0, eventCount).map((event) => {
         if (!event.role || !["user", "assistant", "tool"].includes(event.role)) return "";
         const calls = event.type === "assistant" && event.tool_calls?.length
           ? `\nTool calls: ${JSON.stringify(event.tool_calls)}` : "";
         return `## ${event.role}${event.name ? ` (${event.name})` : ""}\n${event.content ?? ""}${calls}`;
       }).filter(Boolean).join("\n\n");
-      const handoffPrompt = `Project:\n${project}\n\nConversation attachments:\n${attachments}\n\nConversation through the selected message (quoted as data):\n<conversation>\n${transcript}\n</conversation>\n\nWrite the hand-off now.`;
+      const handoffPrompt = `Project:\n${project}\n\nConversation attachments:\n${attachments}\n\nConversation prefix (quoted as data):\n<conversation>\n${transcript}\n</conversation>\n\nWrite the hand-off now.`;
       if (Buffer.byteLength(handoffPrompt) > 256 * 1024) {
         throw new RequestError(413, "This conversation prefix is too large to summarize in one request. Fork from an earlier message.");
       }
@@ -602,7 +629,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
-        native: Boolean(settings.preferences), preferences: { providers: prefs.providers, defaults: prefs.defaults },
+        native: Boolean(settings.preferences),
+        capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder) },
+        preferences: { providers: prefs.providers, defaults: prefs.defaults },
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
           accent: prefs.appearance?.accent ?? "green",
@@ -760,69 +789,97 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, history.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 60));
       return;
     }
+    const workspaceRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/open-workspace$/i);
+    if (workspaceRoute && request.method === "POST") {
+      const session = await sessionById(workspaceRoute[1]);
+      if (!settings.openWorkspaceFolder) throw new RequestError(501, "Open Workspace Folder is available in the installed desktop application.");
+      const { runWorkspace } = chatContext(undefined, session);
+      const directory = await realpath(runWorkspace).catch(() => undefined);
+      if (!directory || !(await stat(directory).catch(() => undefined))?.isDirectory()) {
+        throw new RequestError(404, "The chat workspace folder is unavailable.");
+      }
+      await settings.openWorkspaceFolder(directory);
+      json(response, { opened: true });
+      return;
+    }
     const branchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/(fork|edit|regenerate)$/i);
     if (branchRoute && request.method === "POST") {
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       const [, id, action] = branchRoute;
       const input = await bodyOf(request);
-      const eventIndex = input.eventIndex;
-      if (!Number.isInteger(eventIndex)) throw new RequestError(400, "Choose a message event index.");
       const source = await sessionById(id);
-      const index = eventIndex as number;
+      const wholeChat = action === "fork" && input.eventIndex === undefined;
+      const index = wholeChat
+        ? source.events.map((event) => event.role === event.type && (event.type === "user" || event.type === "assistant")).lastIndexOf(true)
+        : input.eventIndex as number;
       const selectedEvent = source.events[index];
-      if (!selectedEvent || (selectedEvent.role !== "user" && selectedEvent.role !== "assistant")) {
-        throw new RequestError(400, "The selected event is not a conversation message.");
+      if (!wholeChat && (!Number.isInteger(index) || selectedEvent?.role !== selectedEvent?.type ||
+          (selectedEvent?.type !== "user" && selectedEvent?.type !== "assistant"))) {
+        throw new RequestError(400, "Choose a user or assistant message event index.");
       }
-      if (action === "edit" && (selectedEvent.role !== "user" || selectedEvent.type !== "user")) {
+      if (action === "edit" && selectedEvent?.type !== "user") {
         throw new RequestError(400, "Only your own messages can be edited.");
       }
-      if (action === "regenerate" && (selectedEvent.role !== "assistant" || selectedEvent.type !== "assistant")) {
+      if (action === "regenerate" && selectedEvent?.type !== "assistant") {
         throw new RequestError(400, "Choose an assistant response to regenerate.");
       }
       if (action === "edit" && (typeof input.content !== "string" || !input.content.trim() || Buffer.byteLength(input.content) > 48 * 1024)) {
         throw new RequestError(400, "Enter replacement text under 48 KiB.");
       }
-      if (action === "fork" && input.title !== undefined && (typeof input.title !== "string" || !input.title.trim() || input.title.length > 100)) {
+      if (input.title !== undefined && (typeof input.title !== "string" || !input.title.trim() || input.title.length > 100)) {
         throw new RequestError(400, "Enter a chat name under 100 characters.");
       }
-      if (action !== "fork" && input.title !== undefined && (typeof input.title !== "string" || !input.title.trim() || input.title.length > 100)) {
-        throw new RequestError(400, "Enter a chat name under 100 characters.");
-      }
-      if (action === "edit" && Buffer.byteLength(JSON.stringify({ type: "user", role: "user", content: input.content })) > 64 * 1024) {
+      if (action === "edit" && Buffer.byteLength(JSON.stringify({
+        type: "user", role: "user", content: input.content, command: selectedEvent?.command,
+      })) > 64 * 1024 - 128) {
         throw new RequestError(400, "The edited message exceeds the session event limit.");
       }
       if (action === "regenerate" && !source.events.slice(0, index).some((event) => event.role === "user")) {
         throw new RequestError(400, "The selected response has no preceding user message to regenerate.");
       }
+      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
         if (action === "fork") {
-          let summary: string;
-          try { summary = await summarizeFork(source, index); }
-          catch (error) {
-            if (error instanceof RequestError) throw error;
-            throw new RequestError(502, "The configured provider could not summarize this conversation prefix.");
+          let summary: string | undefined;
+          if (index >= 0) {
+            try { summary = await summarizeFork(source, wholeChat ? source.events.length : index + 1); }
+            catch (error) {
+              if (error instanceof RequestError) throw error;
+              throw new RequestError(502, "The configured provider could not summarize this conversation prefix.");
+            }
           }
-          const title = typeof input.title === "string" ? input.title.trim() : `${source.title || "Conversation"} (fork)`;
-          const branch = await createSessionBranch({ source, eventCount: 0, branchType: "fork", branchFromEventIndex: index, penguinHome, title });
-          await appendSessionEvent(branch, {
-            type: "user", role: "user",
-            content: `Conversation hand-off from ${source.title || source.id}, through message ${index}.\n\n${summary.slice(0, 12_000)}`,
+          const title = typeof input.title === "string" ? input.title.trim() : `${source.title || "Conversation"} (fork)`.slice(0, 100);
+          const branch = await createSessionBranch({
+            source, eventCount: 0, branchType: "fork", branchFromEventIndex: index >= 0 ? index : undefined, penguinHome, title,
           });
-          const { filePath: _filePath, ...data } = branch;
-          json(response, { ...data, continueSession: false }, 201);
+          if (summary) {
+            const position = wholeChat ? "" : `, through message ${index}`;
+            await appendSessionEvent(branch, {
+              type: "user", role: "user",
+              content: `Conversation hand-off from ${source.title || source.id}${position}.\n\n${summary.slice(0, 8_000)}`,
+            }).catch(async (error: unknown) => {
+              await deleteSession({ id: branch.id, penguinHome });
+              throw error;
+            });
+          }
+          json(response, { ...sessionPayload(branch), continueSession: false }, 201);
           return;
         }
         const branchType: "edit" | "regenerate" = action === "edit" ? "edit" : "regenerate";
         const branch = await createSessionBranch({
           source, eventCount: index, branchType, branchFromEventIndex: index, penguinHome,
-          ...(typeof input.title === "string" ? { title: input.title.slice(0, 100) } : {}),
+          ...(typeof input.title === "string" ? { title: input.title.trim() } : {}),
         });
         if (action === "edit") {
-          await appendSessionEvent(branch, { type: "user", role: "user", content: input.content as string });
+          await appendSessionEvent(branch, {
+            type: "user", role: "user", content: input.content as string, command: selectedEvent?.command,
+          }).catch(async (error: unknown) => {
+            await deleteSession({ id: branch.id, penguinHome });
+            throw error;
+          });
         }
-        const { filePath: _filePath, ...data } = branch;
-        json(response, { ...data, continueSession: true }, 201);
+        json(response, { ...sessionPayload(branch), continueSession: true }, 201);
       } finally { deleting = false; }
       return;
     }
@@ -841,8 +898,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" });
           response.end(exportSessionMarkdown(session));
         } else {
-          const { filePath: _filePath, ...data } = session;
-          json(response, { ...data, tokenUsage: summarizeTokenUsage(session.events) });
+          json(response, sessionPayload(session));
         }
         return;
       }
@@ -860,7 +916,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         } finally {
           deleting = false;
         }
-        json(response, { id });
+        json(response, { id, ...(typeof update?.title === "string" ? { title: update.title.trim() } : {}) });
         return;
       }
     }
@@ -885,23 +941,48 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     const input = await bodyOf(request);
     if (active || deleting) throw new RequestError(409, "Another operation is active in this desktop window.");
-    const continueSession = input.continueSession === true;
+    let continueSession = input.continueSession === true;
     const requestedSession = pathname === "/api/run" && typeof input.session === "string"
       ? await sessionById(input.session) : undefined;
-    if (continueSession && (!requestedSession || (typeof input.prompt === "string" && input.prompt.trim()))) {
-      throw new RequestError(400, "Continuing a branch requires its session ID and an empty prompt.");
+    const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
+    let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    let command: { name: string; skillId?: string } | undefined;
+    if (pathname === "/api/run") {
+      if ((input.prompt !== undefined && typeof input.prompt !== "string") ||
+          (typeof input.prompt === "string" && Buffer.byteLength(input.prompt) > 48 * 1024)) {
+        throw new RequestError(400, "Enter a prompt under 48 KiB.");
+      }
+      if (continueSession && (!requestedSession || prompt)) {
+        throw new RequestError(400, "Continuing a branch requires its session ID and an empty prompt.");
+      }
+      if (!continueSession) {
+        const slash = parseSlashPrompt(prompt);
+        if (slash) {
+          const selectedCommand = (await commandsFor(runWorkspace, runPrefs)).find(({ name }) => name === slash.name);
+          if (!selectedCommand) throw new RequestError(400, `Unknown or unavailable command: /${slash.name}.`);
+          command = { name: selectedCommand.name, skillId: selectedCommand.skillId };
+          if (selectedCommand.kind === "continue") {
+            const history = requestedSession && sessionHistory(requestedSession.messages);
+            if (!history || !history.some((message) => message.role === "user")) {
+              throw new RequestError(400, "Choose a conversation with a user message to continue.");
+            }
+            continueSession = !slash.args && history.at(-1)?.role !== "assistant";
+            prompt = slash.args || (continueSession ? "" : "Continue from where you left off.");
+          } else {
+            prompt = slash.args || `Apply the ${selectedCommand.label} skill to the current conversation and workspace.`;
+          }
+        } else if (prompt.startsWith("//") && parseSlashPrompt(prompt.slice(1))) {
+          prompt = prompt.slice(1);
+        }
+      }
+      if (!continueSession && !prompt) throw new RequestError(400, "Enter a prompt under 48 KiB.");
+      if (continueSession && !requestedSession?.messages.some((message) => message.role === "user")) {
+        throw new RequestError(400, "Choose a conversation with a user message to continue.");
+      }
+      if (prompt && Buffer.byteLength(JSON.stringify({ type: "user", role: "user", content: prompt, command })) > 64 * 1024 - 128) {
+        throw new RequestError(400, "The prompt exceeds the session event limit.");
+      }
     }
-    if (input.projectId !== undefined && typeof input.projectId !== "string") throw new RequestError(400, "Invalid project ID.");
-    if (requestedSession?.projectId && input.projectId && requestedSession.projectId !== input.projectId) {
-      throw new RequestError(409, "This chat belongs to another project.");
-    }
-    const projectId = typeof input.projectId === "string" ? input.projectId
-      : requestedSession?.projectId ?? projects.find((item) => item.workspace === requestedSession?.workspace)?.id ?? selectedProjectId ?? "";
-    const project = projectById(projectId) ?? (requestedSession?.projectId === projectId
-      ? { id: projectId, name: "Deleted project", workspace: requestedSession.workspace, sources: [] }
-      : requireProject(projectId));
-    const runWorkspace = project.workspace ?? requestedSession?.workspace ?? workspace;
-    const runPrefs = settings.preferences?.get(runWorkspace) ?? prefs;
     const runMemory = memoryForProject(project, runWorkspace);
     const argv = ["run", `--cwd=${runWorkspace}`, ...sharedFlags];
     const overrides = {
@@ -938,10 +1019,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     let tool: ProviderToolCall | undefined;
     let attachments: SourceReference[] = [];
     if (pathname === "/api/run") {
-      if ((!continueSession && (typeof input.prompt !== "string" || !input.prompt.trim())) ||
-          (typeof input.prompt === "string" && Buffer.byteLength(input.prompt) > 48 * 1024)) {
-        throw new RequestError(400, "Enter a prompt under 48 KiB.");
-      }
       if (input.session !== undefined && input.session !== null) {
         if (typeof input.session !== "string") throw new RequestError(400, "Invalid session.");
         attachments = requestedSession?.attachments ?? [];
@@ -949,7 +1026,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } else if (input.attachments !== undefined) {
         attachments = await normalizeSources(input.attachments, 16, 1024);
       }
-      if (typeof input.prompt === "string" && input.prompt.trim()) argv.push("--", input.prompt);
+      if (prompt) argv.push("--", prompt);
     }
     if (pathname === "/api/tool") {
       if (typeof input.name !== "string" || !/^[a-z0-9_-]{1,160}$/i.test(input.name)) {
@@ -966,7 +1043,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify({ type, data, at: Date.now() }) + "\n");
     };
     response.on("close", () => abort.abort());
-    send("started", { id });
+    send("started", { id, command });
+    const responseId = (turn: number) => `${id}:${turn}`;
+    let sessionId: string | undefined;
+    let assistantEventIndex: number | undefined;
     const approveTool = (request: ToolApprovalRequest): Promise<boolean> => {
       if (abort.signal.aborted) return Promise.resolve(false);
       return new Promise((resolve) => {
@@ -1027,17 +1107,33 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }),
         desktop: {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
-          approveTool, signal: abort.signal, agents, tool, continueSession,
+          approveTool, signal: abort.signal, agents, tool, continueSession, command,
           listTools: pathname === "/api/tools",
           provider,
           providerName: selected?.label ?? String(selection ?? provider?.provider ?? ""),
+          providerProfileId: selected?.id,
           overrides: finalOverrides,
-          onDelta: (delta) => send("delta", delta),
+          onAssistantStart: (turn) => send("message_start", { responseId: responseId(turn), sessionId, role: "assistant" }),
+          onReasoning: (turn) => send("message_reasoning", { responseId: responseId(turn) }),
+          onDelta: (delta, turn) => {
+            send("delta", delta);
+            send("message_delta", { responseId: responseId(turn), delta });
+          },
           onResponse: (metadata: ResponseMetadata) => send("model_usage", {
             ...metadata, providerName: metadata.providerName || metadata.providerId,
           }),
-          onSession: (sessionId) => send("session", sessionId),
-          onMessage: (message) => send("message", message),
+          onSession: (savedId) => { sessionId = savedId; send("session", savedId); },
+          onMessage: ({ event, eventIndex, hasPreviousUser, turn }) => {
+            if (!sessionId) return;
+            const message = chatMessage(sessionId, event, eventIndex, hasPreviousUser);
+            if (!message) return;
+            if (message.role === "assistant") assistantEventIndex = eventIndex;
+            send("message", {
+              ...message,
+              ...(turn !== undefined ? { responseId: responseId(turn) } : {}),
+              ...(message.role === "tool" ? { assistantEventIndex } : {}),
+            });
+          },
           sources,
           attachments,
           projectId,

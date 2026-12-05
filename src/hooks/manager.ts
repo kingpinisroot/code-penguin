@@ -53,11 +53,9 @@ export class HookManager {
     let currentData = data;
 
     for (const hook of eventHooks) {
-      // If matcher is specified, only run on matching data
-      if (hook.matcher && typeof currentData === "object" && currentData !== null) {
-        const dataStr = JSON.stringify(currentData);
-        const re = new RegExp(hook.matcher);
-        if (!re.test(dataStr)) continue;
+      if (hook.matcher) {
+        const matcher = new RegExp(hook.matcher);
+        if (!matchesStringValue(matcher, currentData) && !matcher.test(JSON.stringify(currentData) ?? "")) continue;
       }
 
       const result = await this.executeHook(hook, event, currentData);
@@ -200,4 +198,12 @@ export class HookManager {
   hasHooks(event: HookEvent): boolean {
     return (this.hooks.get(event)?.length ?? 0) > 0;
   }
+}
+
+
+// Retain JSON matchers and also test original values before JSON escaping.
+function matchesStringValue(matcher: RegExp, data: unknown): boolean {
+  if (typeof data === "string") return matcher.test(data);
+  return data !== null && typeof data === "object" &&
+    Object.values(data).some((value) => matchesStringValue(matcher, value));
 }

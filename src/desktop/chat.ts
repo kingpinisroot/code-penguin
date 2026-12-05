@@ -1,0 +1,99 @@
+import type { SkillConfig } from "../config/index.js";
+import type { InstalledPlugin } from "../plugins/index.js";
+import type { SessionEvent } from "../sessions/index.js";
+
+const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}$/;
+
+export interface ChatCommand {
+  name: string;
+  kind: "continue" | "skill";
+  label: string;
+  description: string;
+  requiresSession: boolean;
+  skillId?: string;
+  pluginId?: string;
+}
+
+export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]): ChatCommand[] {
+  const commands = new Map<string, ChatCommand>();
+  commands.set("continue", {
+    name: "continue", kind: "continue", label: "Continue conversation",
+    description: "Resume the current chat, optionally with a follow-up.", requiresSession: true,
+  });
+  const enabled = new Map(skills.filter((skill) => skill.enabled !== false).map((skill) => [skill.id, skill]));
+  for (const [id, skill] of enabled) {
+    if (COMMAND_NAME.test(id) && !commands.has(id)) {
+      commands.set(id, { name: id, kind: "skill", label: skill.name, description: skill.description, requiresSession: false, skillId: id });
+    }
+  }
+  for (const plugin of [...plugins].sort((a, b) => a.id.localeCompare(b.id))) {
+    if (!plugin.enabled || !plugin.grantedPermissions.includes("commands.register") ||
+        !plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission))) continue;
+    for (const alias of plugin.commands ?? []) {
+      const skill = enabled.get(alias.skillId);
+      if (!skill || commands.has(alias.name)) continue;
+      commands.set(alias.name, {
+        name: alias.name, kind: "skill", label: skill.name, description: alias.description ?? skill.description,
+        requiresSession: false, skillId: skill.id, pluginId: plugin.id,
+      });
+    }
+  }
+  return [...commands.values()];
+}
+
+export function parseSlashPrompt(prompt: string) {
+  const text = prompt.trimStart();
+  const match = /^\/([a-z][a-z0-9-]{0,62})(?=\s|$)/i.exec(text);
+  return match && { name: match[1].toLowerCase(), args: text.slice(match[0].length).trim() };
+}
+
+export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: number, hasPreviousUser: boolean) {
+  if (event.role !== event.type || (event.type !== "user" && event.type !== "assistant" && event.type !== "tool")) return;
+  const actions: Array<"copy" | "edit" | "fork" | "regenerate"> = [];
+  if (event.type !== "tool") {
+    if (event.content) actions.push("copy");
+    if (event.type === "user") actions.push("edit");
+    actions.push("fork");
+    if (event.type === "assistant" && hasPreviousUser) actions.push("regenerate");
+  }
+  return {
+    id: `${sessionId}:${eventIndex}`,
+    sessionId, eventIndex, role: event.type, content: event.content ?? "", timestamp: event.timestamp, actions,
+    ...(event.type === "assistant" ? {
+      reasoning: typeof event.reasoning === "string" ? event.reasoning : undefined,
+      responseModel: event.responseModel,
+      toolCalls: event.tool_calls?.map((call, index) => ({ ...call, id: call.id || `history-${eventIndex}-${index}` })),
+    } : {}),
+    ...(event.type === "tool" ? { toolCallId: event.tool_call_id } : {}),
+    ...(event.type === "user" && event.command ? { command: event.command } : {}),
+  };
+}
+
+export function chatTimeline(sessionId: string, events: SessionEvent[]) {
+  let hasUser = false;
+  let assistantEventIndex: number | undefined;
+  let pending: NonNullable<NonNullable<ReturnType<typeof chatMessage>>["toolCalls"]> = [];
+  return events.flatMap((event, eventIndex) => {
+    const message = chatMessage(sessionId, event, eventIndex, hasUser);
+    if (!message) return [];
+    if (message.role === "user") {
+      hasUser = true;
+      assistantEventIndex = undefined;
+      pending = [];
+    }
+    if (message.role === "assistant") {
+      assistantEventIndex = eventIndex;
+      pending = [...(message.toolCalls ?? [])];
+    }
+    if (message.role === "tool" && assistantEventIndex !== undefined && pending.length) {
+      // Older events lack assistant tool-call IDs, so pair their results in order.
+      const legacy = events[assistantEventIndex]?.tool_calls?.every((call) => !call.id);
+      const index = legacy ? 0 : pending.findIndex((call) => call.id === message.toolCallId);
+      if (index >= 0) {
+        const [call] = pending.splice(index, 1);
+        return [{ ...message, toolCallId: call.id, assistantEventIndex }];
+      }
+    }
+    return [message];
+  });
+}

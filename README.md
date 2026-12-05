@@ -20,7 +20,7 @@
 
 Code Penguin (`penguin`) is an installable AI coding-agent harness for Linux
 Ubuntu x86_64. It brings the useful parts of modern agent CLIs into one small,
-auditable tool: a real model/tool loop, a permission and path sandbox, persistent
+auditable tool: a real model/tool loop, a permission policy and workspace path checks, persistent
 sessions, checkpoints, project memory, MCP tools, subagents, lifecycle hooks, and
 a headless JSON mode for CI.
 
@@ -118,11 +118,11 @@ read-only. That denylist is not a sandbox: run untrusted code in a VM or contain
   a deterministic mock provider.
 - **Agent tools:** `bash`, `readFile`, `writeFile`, `editFile`, `applyPatch`
   (Codex-style patch with rollback), `glob`, `grep`, and `listFiles`.
-- **Workspace confinement:** relative paths resolve against the workspace,
-  traversal and symlink components are rejected, and `workspace-write`/`read-only`
-  sandbox modes are enforced by the tool layer.
+- **Workspace confinement:** file tools resolve paths against the workspace and
+  reject paths that leave it or contain symlink components. `read-only` blocks
+  mutating file tools and Bash.
 - **Approval policy:** common destructive shell commands are best-effort denied
-  even under `--yes`; safe/ask/deny rules, plan mode, accept-edits, and bypass
+  even under `--yes`. Allow, ask, and deny rules, plan mode, accept-edits, and bypass
   modes are supported.
 - **Sessions:** JSONL transcripts, resume/continue, list/show/export/delete.
 - **Conversation branches:** fork with a compact hand-off, edit a user message,
@@ -255,7 +255,7 @@ Example settings. Put this in `~/.penguin/penguin.json`, or in a project's
     "mode": "default",
     "default": "ask",
     "rules": [
-      { "tool": "bash", "pattern": "^git status", "decision": "allow" }
+      { "tool": "bash", "pattern": "git status(?: --short)?", "decision": "allow" }
     ]
   },
   "sandbox": {
@@ -295,32 +295,51 @@ Code Penguin has two independent layers:
 
 - **Policy:** the permission engine classifies shell commands and ask-gates
   mutations. A best-effort denylist blocks common destructive commands (for
-  example recursive deletion of `/` or your home, disk formatting, shutdown,
-  and broad permission changes) even when `--yes` is supplied. Command parsing
-  is heuristic, so this is not a security boundary. Plan mode advertises only
+  example recursive deletion targeting protected absolute paths such as `/`,
+  `/etc` and `/mnt/data`, parent traversal, unresolved recursive targets, and
+  disk formatting) even when `--yes` is supplied. Plan mode advertises only
   read-only tools and rejects mutations in the core loop. `--allowed-tools`
   restricts which agent tools are available.
-- **Workspace confinement:** file tools reject `..` traversal, absolute paths
-  outside the workspace, and any symlink component (so an internal alias cannot
-  reach a protected file). `read-only` blocks mutating tools;
-  `workspace-write` permits writes only inside the workspace. Bash receives a
-  scrubbed environment (credential-looking variables are removed unless
-  explicitly allowlisted) and runs with the workspace as its working directory.
+- **Permission rules:** the first matching rule wins, including `ask`. A Bash
+  pattern is a regular expression matched against an entire command segment.
+  For example, `git status` covers that exact command, and
+  `git status(?: --short)?` also covers `git status --short`. Bash segments
+  joined by `;`, `&&`, `||`, or pipes are evaluated individually. Every
+  segment must allow for automatic approval, and any deny blocks the call.
+  Redirects, substitutions, shell expansions, and other complex syntax
+  require approval unless already denied. Explicit `ask` rules also apply to
+  tools that normally run without a prompt.
+- **Workspace confinement:** file tools reject paths outside the workspace and
+  symlink components. `read-only` blocks mutating tools. `workspace-write`
+  restricts built-in file writes to the workspace. Bash receives a scrubbed
+  environment (credential-looking variables are removed unless explicitly
+  allowlisted) and starts in the workspace or a validated `cwd`.
 
 Important limits:
 
-- Path confinement is not an OS sandbox. A shell command can still access any
-  path your user can access. `bwrap` is detected by `doctor` but is not enabled
-  automatically. Do not use `--yes` on untrusted prompts or repositories.
+- `sandbox.denyPaths` applies to built-in path checks, including Bash's starting
+  directory. Once Bash is running, it can read and write anywhere your account
+  can unless you run it in an external filesystem sandbox. `doctor` can detect
+  `bwrap`. Code Penguin does not activate it. The shell checks use lexical
+  heuristics and cannot resolve runtime variables, aliases, symlinks, scripts,
+  or other programs that execute commands. Use OS isolation for untrusted code.
 - Project configuration is untrusted by default. Hooks, MCP servers, provider
   routing, permission policy, and sandbox policy in `.penguin/settings.json`
   are ignored unless you pass `--trust-project` (or set
   `PENGUIN_TRUST_PROJECT=1`) after reviewing the repository. Trusted hooks and
   MCP servers execute local commands; provider/destination settings from a
   trusted project can still redirect your API key, so review those too.
-- Memory files are instructions, not trusted code; keep them under review.
+- Hook matchers check raw string values as well as serialized event data.
+  A `post_tool` hook can return `data.result` to replace the result or
+  `allowed: false` to withhold it from the model and interface. The tool has
+  already run by that point, so withholding the result does not undo its effects.
+- Memory files can influence model behavior. Keep them under review.
 - API credentials stay in environment variables. Avoid putting secrets in
-  command arguments or project config.
+  command arguments or project config. The optional `penguin-desktop` browser
+  launcher passes a private temporary HTML file to the browser. The file is
+  removed after the first authenticated request or launcher shutdown. With
+  `--no-open` or if opening fails, the terminal shows the authenticated URL
+  for manual use.
 
 ## Sessions, checkpoints, and memory
 
@@ -334,8 +353,15 @@ penguin run --continue "continue latest"
 ```
 
 Sessions are JSONL files under `$PENGUIN_HOME/sessions/`. Checkpoints are stored
-under `$PENGUIN_HOME/checkpoints/` and are bounded (file count and total size).
-Rewinding requires the exact checkpoint id and `--yes` in non-interactive mode.
+under `$PENGUIN_HOME/checkpoints/` with owner-only directory permissions. New
+snapshots skip default protected paths such as `.env` at any depth and honor
+configured `sandbox.denyPaths`. The manifest records incomplete snapshots,
+including those that hit the file count or byte limit. Incomplete, empty, and
+older checkpoints without a completeness marker restore captured eligible files
+without deleting uncaptured files. A complete, nonempty checkpoint may remove
+files created after capture. Capture and rewind operate on a live filesystem.
+Avoid concurrent edits during either operation. Rewinding requires the exact
+checkpoint ID and `--yes` in non-interactive mode.
 
 `PENGUIN.md` and `AGENTS.md` are loaded from the workspace (with a per-file
 fallback to `~/.penguin/`) and injected as project instructions. Keep them short:

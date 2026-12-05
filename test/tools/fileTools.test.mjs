@@ -374,3 +374,15 @@ test("applyPatch rejects unsafe paths inside the patch", async () => {
 *** End Patch`;
   await expectRejects(() => applyPatch({ patch: patch }, tmpDir), /outside workspace/i);
 });
+
+test("replacing or moving a file preserves its permission bits", async () => {
+  fs.writeFileSync(p("script.sh"), "original\n", { mode: 0o751 });
+  await writeFile({ path: "script.sh", content: "updated\n" }, tmpDir);
+  assert.equal(fs.statSync(p("script.sh")).mode & 0o777, 0o751);
+  await editFile({ path: "script.sh", oldString: "updated", newString: "edited" }, tmpDir);
+  assert.equal(fs.statSync(p("script.sh")).mode & 0o777, 0o751);
+  const patch = ["*** Begin Patch", "*** Update File: script.sh", "*** Move to: moved.sh",
+    "@@ edited", "-edited", "+moved", "*** End Patch"].join("\n");
+  await applyPatch({ patch }, tmpDir);
+  assert.equal(fs.statSync(p("moved.sh")).mode & 0o777, 0o751);
+});

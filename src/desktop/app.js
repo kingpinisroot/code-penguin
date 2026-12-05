@@ -8,13 +8,23 @@ import json from "highlight.js/lib/languages/json";
 import rust from "highlight.js/lib/languages/rust";
 import xml from "highlight.js/lib/languages/xml";
 import css from "highlight.js/lib/languages/css";
-import { chatTokenUsage, latestModel, contextUsage, responseIdentity, savedResponseModels } from "./model-usage.js";
+import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 
 for (const [name, grammar] of Object.entries({ javascript, typescript, python, bash, json, rust, xml, css })) {
   hljs.registerLanguage(name, grammar);
 }
 
 const $ = (id) => document.getElementById(id);
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon-svg");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
 const tokenFromUrl = location.hash.slice(1);
 if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
   sessionStorage.setItem("penguin-token", tokenFromUrl);
@@ -25,6 +35,7 @@ const state = {
   boot: null, sessions: [], session: null, view: "chat", busy: false, tracking: 0,
   selected: null, agents: new Map(), agentHistory: [], logs: [],
   draftAttachments: [], drafts: new Map(), liveModel: null,
+  commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
 const modeOptions = [["default", "Default approvals"], ["plan", "Plan only"], ["accept-edits", "Accept edits"], ["bypass", "Bypass approvals"]];
 const renderer = new marked.Renderer();
@@ -114,6 +125,7 @@ function syncControls() {
     node.disabled = busy || (!node.matches(".session") && !state.boot?.native) ||
       (node.matches("#add-note,#import-note") && !project);
   }
+  for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = busy;
   syncAppearance();
 }
 
@@ -128,16 +140,104 @@ function renderSessions() {
   const term = $("search").value.trim().toLowerCase();
   const items = state.sessions.filter((item) => (item.title ?? "").toLowerCase().includes(term));
   $("sessions").replaceChildren(...items.map((item) => {
-    const row = button("", () => openSession(item.id), "session");
-    row.append(el("span", item.title || "New chat"), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
-    if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
+    const row = el("div", undefined, "session-row");
+    const open = button("", () => openSession(item.id), "session");
+    open.append(el("span", item.title || "New chat"), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
     row.title = item.title || "New chat";
+    if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) row.classList.add("branch-session");
     if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
-    row.disabled = state.busy;
+    open.disabled = state.busy;
+    row.append(open, sessionMenu(item));
     return row;
   }));
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
+}
+
+function sessionMenuItem(label, action, title) {
+  const item = button(label, action);
+  if (title) item.title = title;
+  item.dataset.sessionControl = "";
+  return item;
+}
+
+function sessionMenu(item) {
+  const menu = el("details", undefined, "session-menu");
+  const summary = el("summary", undefined, "kebab");
+  summary.title = "Chat options";
+  summary.setAttribute("aria-label", `Options for ${item.title || "New chat"}`);
+  summary.append(icon("kebab"));
+  const body = el("div", undefined, "action-menu");
+  const place = () => {
+    // The chat list scrolls, so anchor the open menu to the viewport instead of the row.
+    if (!menu.open) {
+      body.style.position = "";
+      body.style.inset = "";
+      return;
+    }
+    const rect = summary.getBoundingClientRect();
+    body.style.position = "fixed";
+    body.style.top = `${rect.bottom + 4}px`;
+    body.style.right = "auto";
+    body.style.left = `${Math.max(8, Math.min(rect.right - body.offsetWidth, window.innerWidth - body.offsetWidth - 8))}px`;
+    if (rect.bottom + body.offsetHeight + 8 > window.innerHeight) {
+      body.style.top = `${Math.max(8, rect.top - body.offsetHeight - 4)}px`;
+    }
+  };
+  summary.addEventListener("click", () => {
+    for (const other of document.querySelectorAll("details.session-menu[open]")) {
+      if (other !== menu) other.open = false;
+    }
+    requestAnimationFrame(place);
+  });
+  body.append(
+    sessionMenuItem("Rename", () => renameSession(item)),
+    sessionMenuItem("Fork chat", () => forkSession(item.id), "Create a standalone copy of this chat"),
+  );
+  if (state.boot?.capabilities?.openWorkspaceFolder) {
+    body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id)));
+  }
+  menu.append(summary, body);
+  return menu;
+}
+
+function renameSession(item) {
+  const name = field("Chat name", "title", item.title === "New chat" ? "" : item.title, { required: true, placeholder: "New chat" });
+  name.lastElementChild.maxLength = 100;
+  modal("Rename chat", "Save name", async (form) => {
+    const title = form.get("title").trim();
+    await request(`/api/sessions/${item.id}`, "PATCH", { title });
+    item.title = title;
+    if (state.session?.id === item.id) {
+      state.session.title = title;
+      state.session.renamed = true;
+      $("breadcrumb").textContent = title;
+    }
+    renderSessions();
+  }, [name]);
+}
+
+async function forkSession(id) {
+  if (state.busy) return;
+  state.busy = true;
+  syncControls();
+  $("run-status").textContent = "Forking chat…";
+  let branch;
+  try {
+    branch = await request(`/api/sessions/${id}/fork`, "POST", {});
+    await refreshSessions().catch(() => {});
+  } catch (error) { notice(error.message); }
+  finally {
+    $("run-status").textContent = "";
+    state.busy = false;
+    syncControls();
+  }
+  if (branch) await openSession(branch.id);
+}
+
+async function openWorkspaceFolder(id) {
+  try { await request(`/api/sessions/${id}/open-workspace`, "POST", {}); }
+  catch (error) { notice(error.message); }
 }
 
 async function refreshSessions() {
@@ -232,83 +332,308 @@ function finishTool(tool, content) {
   tool.set(error ? "Failed" : "Completed", error || content, Boolean(error));
 }
 
-function messageNode(message, model, eventIndex) {
-  if (!message.content) return null;
-  const item = el("article", undefined, `message ${message.role}`);
-  const heading = el("header", message.role === "user" ? "You" : "Code Penguin");
-  if (message.role === "assistant") {
-    const mark = el("img");
-    mark.src = "/penguin.svg";
-    mark.alt = "";
-    heading.prepend(mark);
-    if (model) heading.append(el("small", responseIdentity(model), "response-model"));
-  }
-  if (state.session?.branchType === "fork" && eventIndex === 0 && message.role === "user") {
-    item.className = "message handoff";
-    const details = el("details");
-    details.append(el("summary", "Conversation hand-off"), markdown(message.content));
-    item.append(details);
+function assistantHeading(model) {
+  const heading = el("header");
+  const mark = el("img");
+  mark.src = "/penguin.svg";
+  mark.alt = "";
+  heading.append(mark, el("span", "Code Penguin", "author"));
+  if (model) heading.append(el("small", model, "response-model"));
+  return heading;
+}
+
+function modelIdentity(item, fallback) {
+  const raw = item?.responseModel ?? fallback;
+  if (!raw) return "";
+  return typeof raw === "string" ? raw : responseIdentity(raw);
+}
+
+function commandChip(command) {
+  const chip = el("span", undefined, "command-chip");
+  chip.append(el("code", `/${command.name}`));
+  const known = state.commands.find(({ name }) => name === command.name);
+  if (known?.label) chip.append(el("span", known.label, "chip-label"));
+  return chip;
+}
+
+function reasoningBlock(text) {
+  const details = el("details", undefined, "reasoning");
+  const summary = el("summary");
+  summary.append(icon("reason"), el("span", "Reasoning"));
+  details.append(summary, el("div", text, "reasoning-body"));
+  return details;
+}
+
+const actionDefs = {
+  copy: { icon: "copy", title: "Copy message" },
+  edit: { icon: "edit", title: "Edit this message in a new branch" },
+  fork: { icon: "fork", title: "Start a new chat from this message" },
+  regenerate: { icon: "regenerate", title: "Generate another reply in a new branch" },
+};
+
+function actionButton(action, sessionId, item) {
+  const def = actionDefs[action];
+  if (!def) return el("span");
+  const control = el("button", undefined, "msg-action");
+  control.type = "button";
+  control.title = def.title;
+  control.setAttribute("aria-label", def.title);
+  control.dataset.branchAction = "";
+  control.disabled = state.busy;
+  control.append(icon(def.icon));
+  if (action === "copy") {
+    control.onclick = async () => {
+      try {
+        if (window.penguinDesktop) await window.penguinDesktop.copyCode(item.content);
+        else await navigator.clipboard.writeText(item.content);
+        control.replaceChildren(icon("check"));
+        control.classList.add("done");
+        setTimeout(() => {
+          control.replaceChildren(icon("copy"));
+          control.classList.remove("done");
+        }, 1200);
+      } catch { notice("Select the text to copy it manually."); }
+    };
+  } else if (action === "edit") {
+    control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
   } else {
-    item.append(heading, message.role === "user" ? el("div", message.content, "markdown") : markdown(message.content));
+    control.onclick = () => createBranch(sessionId, item.eventIndex, action).catch((error) => notice(error.message));
   }
-  if (Number.isInteger(eventIndex)) {
-    item.dataset.eventIndex = eventIndex;
-    item.tabIndex = -1;
+  return control;
+}
+
+function messageNode(item, model) {
+  const isAssistant = item.role === "assistant";
+  const hasBody = Boolean(item.content);
+  if (!hasBody && !isAssistant) return null;
+  if (isAssistant && !hasBody && !item.reasoning && !(item.toolCalls ?? []).length) return null;
+  const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user";
+  const item0 = el("article", undefined, isHandoff ? "message handoff" : `message ${item.role}`);
+  if (isHandoff) {
+    const details = el("details");
+    details.append(el("summary", "Conversation hand-off"), markdown(item.content));
+    item0.append(details);
+  } else {
+    if (isAssistant) item0.append(assistantHeading(modelIdentity(item, model)));
+    if (item.command) item0.append(commandChip(item.command));
+    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
+    if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning));
+  }
+  if (Number.isInteger(item.eventIndex)) {
+    item0.dataset.eventIndex = item.eventIndex;
+    item0.tabIndex = -1;
     const actions = el("footer", undefined, "message-actions");
     const sessionId = state.session.id;
-    actions.append(copyButton(message.content));
-    const addAction = (label, action, title) => {
-      const control = button(label, action);
-      control.title = title;
-      control.dataset.branchAction = "";
-      control.disabled = state.busy;
-      actions.append(control);
-    };
-    if (message.type === "user" && message.role === "user") {
-      addAction("Edit", () => editMessage(sessionId, eventIndex, message.content), "Edit this message in a new branch");
-    } else if (message.type === "assistant" && message.role === "assistant") {
-      addAction("Regenerate", () => createBranch(sessionId, eventIndex, "regenerate").catch((error) => notice(error.message)), "Generate another reply in a new branch");
-    }
-    addAction("Fork", () => createBranch(sessionId, eventIndex, "fork").catch((error) => notice(error.message)), "Start a new chat with a hand-off through this message");
-    item.append(actions);
+    for (const action of item.actions ?? []) actions.append(actionButton(action, sessionId, item));
+    if (actions.children.length) item0.append(actions);
   }
-  return item;
+  return item0;
 }
 
 function transcript(events = []) {
   return events.filter((event) => ["assistant", "user", "tool"].includes(event.role));
 }
 
-function renderMessages() {
-  const events = state.session?.events ?? [];
-  const models = savedResponseModels(events);
+function timelineFallback(events = []) {
   const items = [];
-  const pending = [];
-  for (const [eventIndex, message] of events.entries()) {
-    if (!["user", "assistant", "tool"].includes(message.role)) continue;
-    if (message.role === "tool") {
-      let tool = pending.shift();
+  let hasUser = false;
+  for (const [eventIndex, event] of events.entries()) {
+    if (!["user", "assistant", "tool"].includes(event.role)) continue;
+    const actions = [];
+    if (event.content) actions.push("copy");
+    if (event.role === "user") { actions.push("edit"); hasUser = true; }
+    actions.push("fork");
+    if (event.role === "assistant" && hasUser) actions.push("regenerate");
+    items.push({ ...event, eventIndex, actions });
+  }
+  return items;
+}
+
+function savedModels(events = []) {
+  const models = new Map();
+  let last;
+  for (const [index, event] of events.entries()) {
+    if (event.role === "user") last = undefined;
+    if (event.role === "assistant") {
+      last = index;
+      if (event.responseModel) {
+        models.set(index, typeof event.responseModel === "string" ? event.responseModel : responseIdentity(event.responseModel));
+      }
+    }
+    if (event.runUsageDetails || event.runUsage) {
+      if (last !== undefined && !models.has(last)) {
+        const identity = responseIdentity(latestModel([event]) ?? {});
+        if (identity) models.set(last, identity);
+      }
+      last = undefined;
+    }
+  }
+  return models;
+}
+
+function renderMessages() {
+  const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
+  const models = savedModels(state.session?.events ?? []);
+  const items = [];
+  const openTools = new Map();
+  for (const item of timeline) {
+    if (item.role === "tool") {
+      let tool = item.toolCallId !== undefined ? openTools.get(item.toolCallId) : undefined;
       if (!tool) {
-        tool = toolActivity();
+        const call = timeline.find((owner) => owner.role === "assistant" && owner.eventIndex === item.assistantEventIndex)
+          ?.toolCalls?.find((entry) => entry.id === item.toolCallId);
+        tool = toolActivity(call ?? (item.toolCallId !== undefined ? { id: item.toolCallId } : {}));
         items.push(tool.row);
       }
-      finishTool(tool, message.content);
+      finishTool(tool, item.content);
+      if (item.toolCallId !== undefined) openTools.delete(item.toolCallId);
       continue;
     }
-    if (pending.length) {
-      for (const tool of pending.splice(0)) tool.set("Interrupted");
-    }
-    const node = messageNode(message, models.get(message), eventIndex);
+    const node = messageNode(item, models.get(item.eventIndex));
     if (node) items.push(node);
-    for (const call of message.tool_calls ?? []) {
+    for (const call of item.toolCalls ?? []) {
       const tool = toolActivity(call);
-      pending.push(tool);
+      if (call.id) openTools.set(call.id, tool);
       items.push(tool.row);
     }
   }
-  for (const tool of pending) tool.set("Interrupted");
+  for (const tool of openTools.values()) tool.set("Interrupted");
   $("messages").replaceChildren(...items);
   $("empty").hidden = items.length > 0;
+}
+
+const slash = { open: false, active: 0, items: [] };
+
+async function loadCommands() {
+  const session = state.session?.id;
+  const projectId = state.session?.projectId ?? activeProject()?.id;
+  if (!session && !projectId) {
+    state.commands = [];
+    state.commandsKey = "";
+    return;
+  }
+  const key = session ? `session:${session}` : `project:${projectId}`;
+  if (state.commandsKey === key) return;
+  if (state.commandsLoading) {
+    state.commandsPending = key;
+    return;
+  }
+  state.commandsKey = key;
+  state.commandsLoading = true;
+  try {
+    const url = session
+      ? `/api/commands?session=${encodeURIComponent(session)}`
+      : `/api/commands?projectId=${encodeURIComponent(projectId)}`;
+    const { commands } = await request(url);
+    state.commands = commands;
+  } catch { state.commands = []; }
+  finally {
+    state.commandsLoading = false;
+    if (state.commandsPending && state.commandsPending !== state.commandsKey) {
+      state.commandsPending = "";
+      void loadCommands();
+    } else state.commandsPending = "";
+  }
+  if (slash.open) updateSlash();
+  updateCommandHint();
+}
+
+function closeSlash() {
+  slash.open = false;
+  slash.items = [];
+  $("slash-palette").hidden = true;
+}
+
+function updateSlash() {
+  const input = $("prompt");
+  const caret = input.selectionStart ?? input.value.length;
+  const match = /^\s*\/([a-z0-9-]{0,62})$/i.exec(input.value.slice(0, caret));
+  if (!match) {
+    closeSlash();
+    return;
+  }
+  const query = match[1].toLowerCase();
+  const palette = $("slash-palette");
+  slash.open = true;
+  slash.active = 0;
+  slash.items = state.commands.filter(({ name, label }) =>
+    !query || name.includes(query) || label.toLowerCase().includes(query));
+  palette.replaceChildren();
+  palette.hidden = false;
+  if (!state.commands.length && state.commandsLoading) {
+    palette.append(el("p", "Loading commands…", "slash-note"));
+  } else if (!slash.items.length) {
+    palette.append(el("p", "No matching command.", "slash-empty"));
+    palette.append(el("p", "Enter sends your text as-is. Prefix with // to send a leading slash literally.", "slash-note"));
+  } else {
+    slash.items.forEach((command, index) => {
+      const row = button("", () => completeSlash(command), "slash-item");
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", index === slash.active ? "true" : "false");
+      row.addEventListener("mousedown", (event) => event.preventDefault());
+      const first = el("span", undefined, "slash-row1");
+      const kind = command.kind === "continue" ? "Built-in" : command.pluginId ? "Plugin" : "Skill";
+      first.append(
+        el("code", `/${command.name}`, "slash-name"),
+        el("span", kind, "slash-kind"),
+        el("span", command.label, "slash-label"),
+      );
+      if (command.requiresSession && !state.session?.id) first.append(el("span", "needs a chat", "slash-req"));
+      row.append(first);
+      if (command.description) row.append(el("span", command.description, "slash-desc"));
+      palette.append(row);
+    });
+    palette.append(el("p", "↑↓ browse · Enter or Tab completes · Esc dismisses", "slash-note slash-foot"));
+  }
+}
+
+function moveSlashActive(step) {
+  if (!slash.items.length) return;
+  const count = slash.items.length;
+  slash.active = (slash.active + step + count) % count;
+  [...$("slash-palette").querySelectorAll(".slash-item")].forEach((row, index) => {
+    row.setAttribute("aria-selected", index === slash.active ? "true" : "false");
+    if (index === slash.active) row.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function completeSlash(command) {
+  const input = $("prompt");
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,62}$/i, `$1/${command.name} `);
+  const after = input.value.slice(caret);
+  input.value = before + after;
+  input.setSelectionRange(before.length, before.length);
+  closeSlash();
+  input.focus();
+  syncDraft();
+  updateCommandHint();
+}
+
+function updateCommandHint() {
+  const hint = $("command-hint");
+  const text = $("prompt").value;
+  const match = /^\s*\/([a-z][a-z0-9-]*)(?=\s|$)/i.exec(text);
+  const settled = !match || /\s/.test(text.trimStart().slice(1 + match[1].length));
+  if (!match || (!settled && slash.open)) {
+    hint.hidden = true;
+    hint.replaceChildren();
+    return;
+  }
+  const name = match[1].toLowerCase();
+  const command = state.commands.find((item) => item.name === name);
+  const chip = el("span", undefined, "command-chip");
+  chip.append(el("code", `/${name}`));
+  hint.replaceChildren(chip);
+  hint.hidden = false;
+  if (command) {
+    chip.append(el("span", command.label, "chip-label"));
+    if (command.description) hint.append(el("span", command.description, "hint-desc"));
+    if (command.requiresSession && !state.session?.id) hint.append(el("span", "Needs an existing chat", "hint-warn"));
+  } else {
+    chip.classList.add("unknown");
+    hint.append(el("span", "Unknown command. Prefix with // to send it as plain text.", "hint-warn"));
+  }
 }
 
 function renderBranchOrigin() {
@@ -363,6 +688,8 @@ function selectSession(session) {
   state.logs = [];
   $("run-status").textContent = "";
   renderChat();
+  void loadCommands();
+  updateCommandHint();
   syncDraft();
 }
 
@@ -431,6 +758,9 @@ function resetChat() {
   $("prompt").value = "";
   $("run-status").textContent = "";
   renderChat();
+  closeSlash();
+  void loadCommands();
+  updateCommandHint();
   syncControls();
 }
 
@@ -872,7 +1202,7 @@ function renderBoot() {
   choices($("model"), modelOptions($("provider").value), state.selected?.model ?? data.preferences.defaults?.model);
   choices($("permission-mode"), modeOptions, state.permission ?? data.defaults.permission ?? "default");
   const shortcut = data.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
-  $("send-hint").textContent = `${shortcut} to send`;
+  $("send-hint").textContent = `${shortcut} to send · / for commands`;
   $("send").title = `Send message (${shortcut})`;
   $("policy").textContent = pretty({ sandbox: data.defaults.sandbox, approvals: data.permissions, projectTrusted: data.trustProject });
   choices($("default-provider"), providerOptions(), data.preferences.defaults?.provider);
@@ -897,9 +1227,11 @@ function renderBoot() {
   $("builtin-tools").replaceChildren(...tools.map((name) => record(name, descriptions.get(name))));
   renderSources();
   renderModel();
+  void loadCommands();
   syncControls();
 }
 async function reloadBoot() {
+  state.commandsKey = "";
   state.boot = await request("/api/bootstrap");
   renderBoot();
 }
@@ -1274,9 +1606,8 @@ async function runChat(prompt, continueSession = false) {
   state.tracking++;
   const previous = state.session;
   const toolCalls = new Map();
+  const pending = new Map();
   let runningTool;
-  let incoming;
-  let text = "";
   let frame = 0;
   let sent = false;
   let finished = false;
@@ -1285,7 +1616,11 @@ async function runChat(prompt, continueSession = false) {
   renderModel();
   $("run-status").textContent = "Starting…";
   $("run-status").dataset.state = "active";
-  if (!continueSession) $("prompt").value = "";
+  if (!continueSession) {
+    $("prompt").value = "";
+    closeSlash();
+    updateCommandHint();
+  }
   $("empty").hidden = true;
   syncControls();
   function append(item) {
@@ -1294,12 +1629,50 @@ async function runChat(prompt, continueSession = false) {
     if (item) $("messages").append(item);
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
-  function finishDelta() {
-    cancelAnimationFrame(frame);
-    frame = 0;
-    incoming?.remove();
-    incoming = null;
-    text = "";
+  function thinkingLabel(label = "Thinking…") {
+    const item = el("span", undefined, "thinking");
+    for (const _ of [0, 1, 2]) item.append(el("i"));
+    item.append(el("span", label));
+    return item;
+  }
+  function pendingEntry(id) {
+    let entry = pending.get(id);
+    if (!entry) {
+      const article = el("article", undefined, "message assistant pending");
+      article.append(assistantHeading(state.liveModel));
+      const stage = el("div", undefined, "pending-stage");
+      stage.append(thinkingLabel());
+      article.append(stage);
+      pending.set(id, entry = { node: article, stage, text: "" });
+      append(article);
+    }
+    return entry;
+  }
+  function dropPending(id) {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    entry.node.remove();
+  }
+  function scheduleRender() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const scroll = $("scroll");
+      const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
+      for (const entry of pending.values()) {
+        if (entry.text) entry.stage.replaceChildren(markdown(entry.text));
+      }
+      if (follow) scroll.scrollTop = scroll.scrollHeight;
+    });
+  }
+  function clearPending() {
+    for (const entry of pending.values()) entry.node.remove();
+    pending.clear();
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
   }
   function getTool(call) {
     let tool = toolCalls.get(call.id);
@@ -1336,6 +1709,7 @@ async function runChat(prompt, continueSession = false) {
     }, ({ type, data, at }) => {
       if (type === "started") {
         state.run = data.id;
+        $("run-status").textContent = data.command ? `Running /${data.command.name}…` : "Starting…";
         syncControls();
       } else if (type === "session" && state.session?.id !== data) {
         state.session = { id: data, projectId, title: prompt.slice(0, 80), events: [] };
@@ -1346,22 +1720,28 @@ async function runChat(prompt, continueSession = false) {
       } else if (type === "model_usage") {
         state.liveModel = data;
         renderModel();
-      } else if (type === "delta") {
+      } else if (type === "message_start") {
         $("run-status").textContent = "Generating…";
-        text += data;
-        if (!frame) frame = requestAnimationFrame(() => {
-          frame = 0;
-          const scroll = $("scroll");
-          const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 110;
-          if (!incoming) {
-            incoming = messageNode({ role: "assistant", content: text });
-            append(incoming);
-          } else incoming.querySelector(".markdown").replaceWith(markdown(text));
-          if (follow) scroll.scrollTop = scroll.scrollHeight;
-        });
+        pendingEntry(data.responseId);
+      } else if (type === "message_reasoning") {
+        $("run-status").textContent = "Thinking…";
+        pendingEntry(data.responseId);
+      } else if (type === "message_delta") {
+        $("run-status").textContent = "Generating…";
+        const entry = pendingEntry(data.responseId);
+        entry.text += data.delta;
+        scheduleRender();
+      } else if (type === "delta") {
+        // Legacy text stream: consume it only when no identified message stream is active.
+        if (pending.size <= (pending.has("delta") ? 1 : 0)) {
+          const entry = pendingEntry("delta");
+          entry.text += data;
+          scheduleRender();
+        }
       } else if (type === "message") {
         if (data.role === "assistant") {
-          finishDelta();
+          dropPending(data.responseId);
+          dropPending("delta");
           toolCalls.clear();
         }
         if (data.role === "user") {
@@ -1373,6 +1753,7 @@ async function runChat(prompt, continueSession = false) {
           runningTool = undefined;
           $("run-status").textContent = "Generating…";
         } else {
+          dropPending(data.responseId);
           append(messageNode(data, state.liveModel));
           for (const call of data.toolCalls ?? []) getTool(call);
         }
@@ -1425,6 +1806,7 @@ async function runChat(prompt, continueSession = false) {
         notice(typeof data === "string" ? data : pretty(data));
       } else if (type === "finished") {
         finished = true;
+        clearPending();
         $("run-status").textContent = data.stopped ? "Stopped" : data.code ? "Run failed" : "";
       }
       if (["log", "tool_start", "tool_end", "tool_error", "approval_closed", "error"].includes(type)) {
@@ -1438,8 +1820,9 @@ async function runChat(prompt, continueSession = false) {
     $("run-status").textContent = "Run interrupted";
     if (!sent && !continueSession && !$("prompt").value) $("prompt").value = prompt;
   } finally {
-    const partial = text;
-    finishDelta();
+    let partial = "";
+    for (const entry of pending.values()) if (entry.text && !partial) partial = entry.text;
+    clearPending();
     $("approval").replaceChildren();
     delete $("run-status").dataset.state;
     for (const tool of toolCalls.values()) {
@@ -1501,12 +1884,18 @@ $("search").oninput = renderSessions;
 $("refresh-memory").onclick = refreshMemory;
 $("add-note").onclick = () => noteEditor();
 $("import-note").onclick = importNote;
-$("prompt").oninput = syncDraft;
+$("prompt").oninput = () => {
+  syncDraft();
+  updateSlash();
+  updateCommandHint();
+};
 for (const starter of document.querySelectorAll("[data-prompt]")) {
   starter.onclick = () => {
     $("prompt").value = starter.dataset.prompt;
     $("prompt").focus();
     syncDraft();
+    updateSlash();
+    updateCommandHint();
   };
 }
 $("alert").lastElementChild.onclick = () => { $("alert").hidden = true; };
@@ -1575,6 +1964,7 @@ $("add-hook").onclick = () => hookDialog();
 $("discover").onclick = discover;
 $("composer").onsubmit = (event) => {
   event.preventDefault();
+  closeSlash();
   const prompt = $("prompt").value.trim();
   if (prompt) void runChat(prompt);
 };
@@ -1635,6 +2025,16 @@ document.addEventListener("keydown", (event) => {
     openMenu.firstElementChild.focus();
     return;
   }
+  if (event.key === "Escape") {
+    for (const menu of document.querySelectorAll("details.session-menu[open]")) {
+      menu.open = false;
+      menu.querySelector("summary")?.focus();
+    }
+    if (slash.open) {
+      closeSlash();
+      $("prompt").focus();
+    }
+  }
   if (event.key === "Escape" && $("sidebar").classList.contains("open")) {
     $("menu").click();
     $("menu").focus();
@@ -1643,6 +2043,24 @@ document.addEventListener("keydown", (event) => {
   if (event.key.toLowerCase() === "n") { event.preventDefault(); newChat(); }
 });
 $("prompt").addEventListener("keydown", (event) => {
+  if (slash.open) {
+    if (event.key === "ArrowDown") { event.preventDefault(); moveSlashActive(1); return; }
+    if (event.key === "ArrowUp") { event.preventDefault(); moveSlashActive(-1); return; }
+    if (event.key === "Tab" || event.key === "Enter") {
+      const command = slash.items[slash.active];
+      if (command) {
+        event.preventDefault();
+        completeSlash(command);
+        return;
+      }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        closeSlash();
+        return;
+      }
+    }
+    if (event.key === "Escape") { event.preventDefault(); closeSlash(); return; }
+  }
   if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || state.busy) return;
   const modified = event.ctrlKey || event.metaKey;
   if (modified !== Boolean(state.boot?.defaults.enterToSend)) {
@@ -1654,6 +2072,10 @@ document.addEventListener("click", (event) => {
   for (const menu of transientMenus) {
     if (!menu.contains(event.target)) menu.open = false;
   }
+  for (const menu of document.querySelectorAll("details.session-menu[open]")) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+  if (slash.open && !$("composer").contains(event.target) && !event.target.closest?.("[data-prompt]")) closeSlash();
   if ($("sidebar").classList.contains("open") && !$("sidebar").contains(event.target) && !$("menu").contains(event.target)) {
     $("menu").click();
   }

@@ -22,9 +22,13 @@ export interface ProviderToolCall {
   args: Record<string, unknown>;
 }
 
+export const MAX_REASONING_CHARS = 8_000;
+
 /** A normalized completion result. */
 export interface ProviderResponse {
   content: string;
+  /** Display text explicitly returned by the provider in a reasoning field. */
+  reasoning?: string;
   toolCalls: ProviderToolCall[];
   finishReason?: string;
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
@@ -54,6 +58,8 @@ export interface ChatRequest {
   temperature?: number;
   signal?: AbortSignal;
   onDelta?: (content: string) => void;
+  /** Indicates that a response has started emitting provider reasoning. */
+  onReasoning?: () => void;
 }
 
 /** A normalized LLM provider. Streaming is optional in v1. */

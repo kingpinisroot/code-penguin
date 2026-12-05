@@ -21,7 +21,9 @@ test("deny paths expand home and basename patterns at any depth", () => {
   const ssh = join(homedir(), ".ssh/id_rsa");
   assert.throws(() => sandbox.validatePath(ssh), /protected path/);
   assert.throws(() => sandbox.validatePath(join(workspace, "nested/.env")), /protected file/);
+  assert.throws(() => sandbox.validatePath(join(workspace, "nested/.env/child")), /protected path/);
   assert.doesNotThrow(() => sandbox.validatePath(join(workspace, "nested/.env.example")));
+  assert.ok(new SandboxManager("off", ["/"], workspace).isPathDenied("/etc/passwd"));
 });
 
 test("sandbox environment strips credentials, including unknown providers", () => {

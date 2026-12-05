@@ -40,20 +40,7 @@ function realpathOrSelf(target: string): Promise<string> {
     .catch(() => target);
 }
 
-function assertWithin(workspace: string, resolved: string, original: string): void {
-  if (resolved === workspace || resolved.startsWith(workspace + path.sep)) return;
-  throw new PathSafetyError(
-    `Path outside workspace: ${original} (resolved ${resolved}, workspace ${workspace})`,
-  );
-}
-
-/**
- * Walk every component of `resolved` (relative to `workspace`) with `lstat`.
- * Any component that is a symlink is followed with `realpath`; if the real
- * target is not inside the workspace the whole path is rejected. This catches
- * both intermediate-directory symlink escapes and a final symlink whose target
- * lies outside the workspace, so it is safe to use before writes as well.
- */
+/** Reject symlinks in existing components, including the final one. */
 async function assertNoSymlinkEscape(
   workspace: string,
   resolved: string,
@@ -61,10 +48,6 @@ async function assertNoSymlinkEscape(
 ): Promise<void> {
   const rel = path.relative(workspace, resolved);
   if (rel === "" || rel === ".") return;
-  if (rel === ".." || rel.startsWith(`..${path.sep}`)) {
-    // Should already be caught by assertWithin; kept as a defensive guard.
-    throw new PathSafetyError(`Path outside workspace: ${original}`);
-  }
   let cur = workspace;
   const parts = rel.split(path.sep);
   for (let index = 0; index < parts.length; index++) {
@@ -72,9 +55,9 @@ async function assertNoSymlinkEscape(
     let st;
     try {
       st = await fs.lstat(cur);
-    } catch {
-      // Component does not exist (yet): nothing to follow, path is safe so far.
-      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
     }
     if (st.isSymbolicLink()) {
       // Tool paths never follow symlinks: a component anywhere in the chain
@@ -102,7 +85,10 @@ export async function resolveToolPath(
   }
   const wsReal = await realpathOrSelf(workspace);
   const resolved = path.resolve(wsReal, inputPath);
-  assertWithin(wsReal, resolved, inputPath);
+  const rel = path.relative(wsReal, resolved);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new PathSafetyError(`Path outside workspace: ${inputPath} (resolved ${resolved}, workspace ${wsReal})`);
+  }
   await assertNoSymlinkEscape(wsReal, resolved, inputPath);
   return resolved;
 }
@@ -118,6 +104,7 @@ export interface ReadCappedResult {
   content: string;
   truncated: boolean;
   sizeBytes: number;
+  mode: number;
 }
 
 /**
@@ -155,7 +142,7 @@ export async function readCapped(
     let content = buf.subarray(0, bytesRead).toString("utf8");
     const truncated = after.size > bytesRead || content.length > maxChars;
     if (content.length > maxChars) content = content.slice(0, maxChars);
-    return { content, truncated, sizeBytes: stat.size };
+    return { content, truncated, sizeBytes: stat.size, mode: stat.mode & 0o777 };
   } finally {
     await handle.close();
   }
@@ -173,12 +160,19 @@ export interface WriteAtomicResult {
 export async function writeAtomic(
   filePath: string,
   content: string | Buffer,
+  mode?: number,
 ): Promise<WriteAtomicResult> {
   const data = typeof content === "string" ? Buffer.from(content, "utf8") : content;
   if (data.length > MAX_WRITE_BYTES) {
     throw new Error(
       `Refusing to write ${data.length} bytes (limit ${MAX_WRITE_BYTES})`,
     );
+  }
+  if (mode === undefined) {
+    const stat = await fs.lstat(filePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (stat?.isFile()) mode = stat.mode & 0o777;
   }
   const dir = path.dirname(filePath);
   const tmp = path.join(
@@ -188,8 +182,14 @@ export async function writeAtomic(
       .toString(36)
       .slice(2, 8)}.tmp`,
   );
+  const handle = await fs.open(tmp, "wx", mode === undefined ? 0o666 : 0o600);
   try {
-    await fs.writeFile(tmp, data);
+    try {
+      await handle.writeFile(data);
+      if (mode !== undefined) await handle.chmod(mode & 0o777);
+    } finally {
+      await handle.close();
+    }
     await fs.rename(tmp, filePath);
   } catch (err) {
     await fs.unlink(tmp).catch(() => {});

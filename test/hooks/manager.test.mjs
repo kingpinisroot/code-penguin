@@ -101,7 +101,7 @@ test("sequential hooks receive each other's transformed data", async () => {
   assert.equal(result.transformedData.args.secondSawTransformed, true);
 });
 
-test("matcher filters hooks by the JSON form of the event data", async () => {
+test("matcher filters hooks by event data", async () => {
   const manager = new HookManager();
   await manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "bash" })]);
 
@@ -111,6 +111,13 @@ test("matcher filters hooks by the JSON form of the event data", async () => {
   const bashResult = await manager.run("pre_tool", { toolName: "bash", args: { command: "ls" } });
   assert.equal(bashResult.allowed, false);
   assert.equal(bashResult.error, "blocked by fixture");
+});
+
+test("matchers see original string values with quotes before JSON escaping", async () => {
+  const manager = new HookManager();
+  await manager.loadHooks([hook("pre_tool", "deny", [], { matcher: '^rm "file name"$' })]);
+  assert.equal((await manager.run("pre_tool", { args: { command: 'rm "file name"' } })).allowed, false);
+  assert.equal((await manager.run("pre_tool", { args: { command: 'ls "file name"' } })).allowed, true);
 });
 
 test("an invalid matcher regex is rejected when hooks are loaded", async () => {

@@ -3,6 +3,7 @@
 // exposing the POST /chat/completions shape. Runtime dependency-free: uses
 // global fetch and AbortSignal.timeout only.
 
+import { MAX_REASONING_CHARS } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -88,7 +89,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
-    if (req.onDelta) {
+    if (req.onDelta || req.onReasoning) {
       body.stream = true;
       if (this.id === "openai" || this.id === "deepseek") body.stream_options = { include_usage: true };
     }
@@ -150,8 +151,9 @@ export class OpenAICompatibleProvider implements LlmProvider {
       throw new ProviderHttpError(res.status, safeBody);
     }
 
-    if (req.onDelta && res.headers.get("content-type")?.includes("text/event-stream")) {
+    if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
       let content = "";
+      let reasoning = "";
       let usage;
       let finish: string | undefined;
       let actualModel: string | undefined;
@@ -164,10 +166,15 @@ export class OpenAICompatibleProvider implements LlmProvider {
         const choice = event.choices?.[0];
         const delta = choice?.delta;
         finish = choice?.finish_reason ?? finish;
+        const thought = reasoningText(delta);
+        if (thought) {
+          if (!reasoning) req.onReasoning?.();
+          reasoning = (reasoning + thought).slice(0, MAX_REASONING_CHARS);
+        }
         const text = normalizeContent(delta?.content);
         if (text) {
           content += text;
-          req.onDelta(text);
+          req.onDelta?.(text);
         }
         for (const part of delta?.tool_calls ?? []) {
           if (!Number.isInteger(part.index)) continue;
@@ -180,7 +187,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       }
       if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.");
       const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
-      return normalizeResponse({ choices: [{ message: { content, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status);
+      return normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status);
     }
     const text = await readResponseBody(res);
     let data: unknown;
@@ -273,8 +280,10 @@ function normalizeResponse(
   }
 
   const usage = asRecord(root.usage);
+  const reasoning = reasoningText(message).slice(0, MAX_REASONING_CHARS);
   return {
     content,
+    ...(reasoning.trim() ? { reasoning } : {}),
     toolCalls,
     model: typeof root.model === "string" ? root.model.slice(0, 200) : undefined,
     contextWindow: numOrUndef(root.context_window) ?? numOrUndef(usage?.context_window),
@@ -288,6 +297,13 @@ function normalizeResponse(
         }
       : undefined,
   };
+}
+
+function reasoningText(message: Record<string, unknown> | undefined): string {
+  for (const value of [message?.reasoning_content, message?.reasoning]) {
+    if (typeof value === "string" && value) return value;
+  }
+  return "";
 }
 
 function normalizeContent(content: unknown): string {

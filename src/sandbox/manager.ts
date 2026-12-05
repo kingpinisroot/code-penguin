@@ -3,6 +3,8 @@ import path from "path";
 import { homedir } from "node:os";
 import type { SandboxMode } from "./index.js";
 
+export const DEFAULT_DENY_PATHS = ["~/.ssh", "~/.gnupg", ".env"];
+
 const SENSITIVE_ENV_KEYS = [
   "PENGUIN_API_KEY",
   "DEEPSEEK_API_KEY",
@@ -63,9 +65,8 @@ export class SandboxManager {
     for (const part of resolved.split(path.sep)) {
       if (this.denyBasenames.has(part)) return true;
     }
-    if (this.denyBasenames.has(path.basename(resolved))) return true;
     for (const denied of this.denyPaths) {
-      if (resolved === denied || resolved.startsWith(denied + path.sep)) return true;
+      if (resolved === denied || resolved.startsWith(denied.endsWith(path.sep) ? denied : denied + path.sep)) return true;
     }
     return false;
   }
@@ -76,11 +77,8 @@ export class SandboxManager {
       throw new Error(`Sandbox: access denied to protected file: ${path.basename(resolved)}`);
     }
 
-    // Check deny list
-    for (const denied of this.denyPaths) {
-      if (resolved === denied || resolved.startsWith(denied + path.sep)) {
-        throw new Error(`Sandbox: access denied to protected path: ${resolved}`);
-      }
+    if (this.isPathDenied(resolved)) {
+      throw new Error(`Sandbox: access denied to protected path: ${resolved}`);
     }
   }
 

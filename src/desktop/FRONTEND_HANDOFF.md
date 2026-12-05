@@ -1,6 +1,6 @@
 # Frontend handoff: Code Penguin 0.2.0
 
-This document describes the backend contract for Sol's desktop integration. The current renderer remains in place; this round adds backend APIs and persistence for the next renderer.
+This document describes the desktop backend contract. The chat renderer contract below covers the conversation, composer, and sidebar changes for GLM.
 
 ## Projects and chats
 
@@ -74,7 +74,7 @@ Keep the current vanilla JavaScript helpers and authenticated `request()`/`strea
 
 Session `events` are append-only and their zero-based array positions are the selection keys. `GET /api/sessions/:id` includes the persisted `events`, session lineage (`parentSessionId`, `branchType`, `branchFromEventIndex`) and a normalized `tokenUsage` object.
 
-- `POST /api/sessions/:id/fork` with `{ eventIndex, title? }` creates a standalone fork through that user or assistant message. The backend asks the currently configured provider (or the source chat's last reported provider/model) to summarize the selected prefix. The new session contains one user hand-off message and copies the source project's ID and conversation attachments; it does not copy the old transcript or old usage. Project sources and project memory remain available through the inherited project. A prefix larger than 256 KiB is rejected with 413 so no part of the selected transcript is silently omitted.
+- `POST /api/sessions/:id/fork` with `{ eventIndex, title? }` creates a standalone fork through that user or assistant message. The backend uses the source chat's last saved provider profile when it remains available, or the effective workspace provider to summarize the selected prefix. The new session contains one user hand-off message and copies the source project's ID and conversation attachments; it does not copy the old transcript or old usage. Project sources and project memory remain available through the inherited project. A prefix larger than 256 KiB is rejected with 413 so no part of the selected transcript is silently omitted.
 - `POST /api/sessions/:id/edit` with `{ eventIndex, content, title? }` accepts only a user message. It creates a new session with the history before that message and the edited text; the source chat remains unchanged.
 - `POST /api/sessions/:id/regenerate` with `{ eventIndex, title? }` accepts only an assistant message. It creates a new session with the event history before that answer, including the preceding user message.
 
@@ -114,7 +114,7 @@ Installed Penguin plugins use a separate registry under `$PENGUIN_HOME/plugins/`
 }
 ```
 
-Version bounds are inclusive `X.Y.Z` values. Supported permission identifiers are `tools.register`, `commands.register`, `hooks.register`, `ui.register`, `filesystem.read`, `filesystem.write`, `network` and `shell.execute`. Contribution declarations are metadata for future extension points; this release does not load or execute plugin code.
+Version bounds are inclusive `X.Y.Z` values. Supported permission identifiers are `tools.register`, `commands.register`, `hooks.register`, `ui.register`, `filesystem.read`, `filesystem.write`, `network` and `shell.execute`. Contribution declarations are metadata. The composer can dispatch declarative command aliases to enabled skills. Plugin code stays outside the runtime.
 
 - `POST /api/plugins/install` with `{ path }` copies a local plugin directory into the registry. It rejects symlinks, packages over 25 MiB or 2,000 directory entries, and duplicate IDs. New plugins start disabled with no granted permissions.
 - `PUT /api/plugins/:id/permissions` with `{ granted: [...] }` records a subset of the manifest's requested permissions. Enabling requires all declared permissions to be granted.
@@ -123,3 +123,92 @@ Version bounds are inclusive `X.Y.Z` values. Supported permission identifiers ar
 - `GET /api/plugins/:id` reads one entry. `GET /api/plugins` and `bootstrap.plugins` include registry metadata, compatibility, permissions and declared contributions.
 
 MCP remains the existing external-server integration and is not installed or activated through the Penguin plugin registry. Plugin lifecycle and permission state are persisted in the Penguin home, separate from Electron appearance/provider preferences.
+
+## Chat renderer contract for GLM
+
+Use `GET /api/sessions/:id` to hydrate the conversation from `timeline`. Edit,
+regenerate, and fork responses include the same timeline shape. A timeline item
+has `id`, `sessionId`, `eventIndex`, `role`, `content`, `timestamp`, and
+`actions`. The ID is scoped to the chat, and `eventIndex` is the permanent
+selection key for branch requests. Metadata events can cause gaps in event
+indices. Existing clients can keep reading `events` and `messages`.
+
+- User items can have `command: { name, skillId? }`. Their content is the task
+  sent to the model. Render the command name separately if needed.
+- Assistant items can have `responseModel`, `reasoning`, and `toolCalls`.
+  Keep an assistant item if it has tools or reasoning even when answer text is
+  empty. The optional reasoning is readable text returned by the provider,
+  redacted and bounded before delivery. Encrypted blocks, signatures, and
+  providers without readable reasoning produce no reasoning section. Reasoning
+  is display metadata. It is omitted from provider replay, hand-offs, and
+  Markdown exports.
+- Tool result items use `toolCallId` and, when matched, `assistantEventIndex`.
+  Key tool cards by the owning assistant and call ID. Older sessions receive
+  generated call IDs paired in transcript order.
+- Use `actions` to render Copy, Edit, Fork, and Regenerate. Copy uses
+  `window.penguinDesktop.copyCode(content)` in Electron or the browser
+  clipboard. Use the existing branch endpoints for the other three actions.
+  An edit or regeneration opens a new chat. Calling `/api/run` for that
+  branch with an empty prompt and `continueSession: true` starts the response.
+
+### Streaming
+
+`POST /api/run` keeps the authenticated NDJSON transport. Read an event's
+payload from `data`.
+
+| Event | Payload and handling |
+| --- | --- |
+| `started` | `{ id, command? }`. The ID addresses Stop and the optional command confirms the resolved submission. |
+| `session` | The chat ID as a string. |
+| `message_start` | `{ responseId, sessionId, role: "assistant" }`. Create a pending assistant item keyed by `responseId`. |
+| `message_reasoning` | `{ responseId }`. Indicates reasoning activity. Read the text from the committed message. |
+| `message_delta` | `{ responseId, delta }`. Append the text to that pending item. |
+| `message` | A committed timeline item, with `responseId` when associated with a provider response. Replace the pending assistant using that ID. A saved index is available immediately for the message actions. |
+| `finished` | `{ code, stopped }`. Clear any pending uncommitted item on stop or error. |
+
+The old `delta` event still carries the same text without an ID. A renderer
+using `message_delta` should consume that as its sole delta stream. Existing
+`model_usage`, tool, and approval events still apply. The saved assistant
+message is authoritative for completed text, model identity, and reasoning.
+
+### Composer commands
+
+Fetch `GET /api/commands?projectId=:id` before a new chat, or use
+`GET /api/commands?session=:id` for a saved chat. When both are supplied, a
+project mismatch returns 409. The result is `{ projectId, commands }` with
+`{ name, kind, label, description, requiresSession, skillId?, pluginId? }`
+items. The name omits the slash. Fetch again when the project, skills, or plugin
+permissions change. The backend resolves the command again when it receives
+the original slash text as the `prompt` for `POST /api/run`.
+
+- `/ponytail [task]` selects the Ponytail skill in the default configuration.
+  Other enabled skills with suitable IDs are available the same way. A skill
+  invocation is scoped to the request and follows the ordinary provider,
+  project, permissions, and approval paths.
+- `/continue [follow-up]` needs an existing chat with a user message. A bare
+  command resumes pending history without adding a user message. After a
+  completed answer it adds a short continuation prompt. A supplied follow-up
+  becomes the next user message.
+- Unknown or disabled commands return 400 before starting the stream. Prefix
+  a command-like prompt with a second slash to send it as literal text.
+- An enabled Penguin plugin can contribute declarative aliases in its
+  manifest. For example, with `"contributes": ["commands"]` and
+  `"permissions": ["commands.register"]`, add
+  `"commands": [{"name": "small-change", "skillId": "ponytail"}]`. The plugin
+  must hold its grants and the target skill must be enabled in the chat's
+  effective configuration. Built-ins take precedence, followed by skill IDs,
+  then plugins ordered by ID. Alias contributions execute the selected
+  skill's existing prompt flow without loading plugin code.
+
+### Sidebar actions
+
+- Rename with `PATCH /api/sessions/:id` and `{ title }`. The response includes
+  the saved title.
+- Fork the whole chat with `POST /api/sessions/:id/fork` and `{}` or
+  `{ title }`. The response is the new chat. An empty chat forks without
+  requesting a provider summary. Message-level Fork still sends `eventIndex`.
+- Open the workspace folder with `POST /api/sessions/:id/open-workspace`.
+  The server resolves the directory from the chat and saved project. Check
+  `bootstrap.capabilities.openWorkspaceFolder` to show the native action.
+  The browser server returns 501. Session details include `workspaceFolder`
+  for a browser copy-path fallback. A missing native workspace returns 404.
