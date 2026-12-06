@@ -5,8 +5,6 @@ import { statSync } from "node:fs";
 import { dirname } from "node:path";
 
 const OUTFILE = "dist/penguin.mjs";
-const FOOTER = "export { main, parseArgs };";
-
 const options = {
   entryPoints: ["src/cli.ts"],
   outfile: OUTFILE,
@@ -16,7 +14,6 @@ const options = {
   bundle: true,
   sourcemap: true,
   banner: { js: "#!/usr/bin/env node" },
-  footer: { js: FOOTER },
   logLevel: "info",
   write: false,
 };
@@ -55,27 +52,10 @@ for (const font of ["geist", "geist-mono"]) {
   );
 }
 
-// esbuild emits its own export clause for the entry module. The footer below
-// deliberately re-exports the stable public names, so drop the generated
-// clause immediately before the footer. Do not hard-code esbuild's formatting:
-// it changed from a multi-line list to different spacing across versions.
-function dropDuplicateExports(text) {
-  const footer = "export { main, parseArgs };";
-  const footerAt = text.lastIndexOf(footer);
-  if (footerAt < 0) return text;
-  const before = text
-    .slice(0, footerAt)
-    .replace(/\nexport\s*\{[\s\S]*?\};\s*$/, "\n");
-  return before + footer + text.slice(footerAt + footer.length);
-}
-
 async function emit(result) {
   for (const file of result.outputFiles ?? []) {
-    const text = file.path.endsWith(".mjs")
-      ? dropDuplicateExports(file.text)
-      : file.text;
     await mkdir(dirname(file.path), { recursive: true });
-    await writeFile(file.path, text);
+    await writeFile(file.path, file.text);
   }
   console.log(`penguin: built ${OUTFILE} (${statSync(OUTFILE).size} bytes)`);
 }

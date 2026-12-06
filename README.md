@@ -71,8 +71,9 @@ Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 sudo apt install ./code-penguin-desktop_0.2.4_amd64.deb
 ```
 
-The installed app bundles Electron and the harness. From a checkout, use
-Node.js 22.12 or newer and `librsvg2-bin`. Run `npm ci`, then build the package with
+The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
+with Node.js 20+ and Bun 1.4.5+ on `PATH`. Desktop runs with its bundled Electron runtime.
+From a checkout, use Node.js 22.12+, Bun 1.4.5+, and `librsvg2-bin`. Run `npm ci`, then build with
 `npm run package:deb`. The result is under `dist/packages/`.
 
 Use the sidebar workspace picker to open a project. Settings lets you add

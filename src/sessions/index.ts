@@ -10,6 +10,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { withFileLock } from "../util/fileLock.js";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
 import type { ReasoningMode } from "../llm/reasoning.js";
 import type { SourceReference } from "../sources.js";
@@ -147,6 +148,7 @@ export interface ListSessionsOptions {
   penguinHome?: string;
   workspace?: string;
   projectId?: string;
+  projects?: readonly { id: string; workspace: string | null }[];
 }
 
 export interface DeleteSessionOptions {
@@ -447,7 +449,7 @@ export async function updateSessionAttachments(
   attachments: SourceReference[],
 ): Promise<void> {
   const file = session.filePath;
-  const update = queueFor(file).catch(() => undefined).then(async () => {
+  const update = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
     const raw = await fsPromises.readFile(file, "utf8");
     const lines = raw.split("\n").filter(Boolean);
     const meta = JSON.parse(lines[0]);
@@ -455,20 +457,20 @@ export async function updateSessionAttachments(
     lines[0] = eventToLine(meta);
     await writeJsonlFile(file, lines);
     session.attachments = [...attachments];
-  });
+  }));
   writeQueues.set(file, update);
   await update;
 }
 
 export async function renameSession(session: Session, title: string): Promise<void> {
   const file = session.filePath;
-  const update = queueFor(file).catch(() => undefined).then(async () => {
+  const update = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
     const raw = await fsPromises.readFile(file, "utf8");
     const lines = raw.split("\n").filter(Boolean);
     const meta = JSON.parse(lines[0]);
     lines[0] = eventToLine({ ...meta, title });
     await writeJsonlFile(file, lines);
-  });
+  }));
   writeQueues.set(file, update);
   await update;
 }
@@ -485,7 +487,7 @@ async function writeSessionEvents(
   retain?: (events: SessionEvent[]) => SessionEvent[],
 ) {
   const file = session.filePath;
-  const append = queueFor(file).catch(() => undefined).then(async () => {
+  const append = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
     const lines = creating ? [] : (await fsPromises.readFile(file, "utf8")).split("\n").filter(Boolean);
     let existing = lines.slice(1).map((line) => JSON.parse(line) as SessionEvent);
     if (retain) {
@@ -531,7 +533,7 @@ async function writeSessionEvents(
     session.updatedAt = updatedAt;
     session.usage = usage;
     return saved.map((event, index) => ({ event, eventIndex: existing.length + index }));
-  });
+  }));
   writeQueues.set(file, append.then(() => undefined, () => undefined));
   return append;
 }
@@ -660,7 +662,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 export async function listSessions(options: ListSessionsOptions = {}): Promise<SessionMeta[]> {
-  const { penguinHome, workspace, projectId } = options;
+  const { penguinHome, workspace, projectId, projects } = options;
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const dir = sessionsDir(home);
 
@@ -689,7 +691,8 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
       }
       const metaWorkspace = String((meta as Record<string, unknown>).workspace ?? "");
       const metaProjectId = typeof meta.projectId === "string" ? meta.projectId
-        : metaWorkspace ? `workspace-${crypto.createHash("sha256").update(metaWorkspace).digest("hex").slice(0, 20)}` : undefined;
+        : metaWorkspace ? projects?.find((project) => project.workspace === metaWorkspace)?.id
+          ?? `workspace-${crypto.createHash("sha256").update(metaWorkspace).digest("hex").slice(0, 20)}` : undefined;
       if (projectId && metaProjectId !== projectId) continue;
       const attachmentCount = Array.isArray(meta.attachments) ? meta.attachments.length : 0;
       metas.push({
@@ -803,7 +806,7 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
     throw new Error(`Refusing to delete session path outside ${root}`);
   }
   try {
-    await fsPromises.unlink(resolved);
+    await withFileLock(resolved + ".lock", async () => fsPromises.unlink(resolved));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(`Session not found: ${id}`);

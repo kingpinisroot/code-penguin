@@ -26,6 +26,7 @@ import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
+import { claimSessionRun } from "../application/sessionRunLease.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 
@@ -327,6 +328,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     });
     return session;
   };
+  const claimSession = async (sessionId: string, runId: string) => {
+    const lease = await claimSessionRun(penguinHome, sessionId, runId);
+    if (!lease.acquired) throw new RequestError(409, "This session already has an active run.");
+    return lease.release;
+  };
 
   const serve = async (request: IncomingMessage, response: ServerResponse) => {
     response.setHeader("Cache-Control", "no-store");
@@ -540,7 +546,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         ? { provider: historicalProvider, model: historicalModel }
         : config.model);
       const { provider, model } = await createProviderRoute(target,
-        desktopFallbacks(runPrefs, target, settings.preferences?.key) ?? (config.model?.fallbacks ?? []).map(configuredTarget));
+        desktopFallbacks(runPrefs, target, settings.preferences?.key) ?? (config.model?.fallbacks ?? []).map((fallback) => configuredTarget(fallback)));
       const project = `${sourceProject.name} (workspace: ${runWorkspace})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`;
       const attachments = source.attachments.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join("\n") || "none";
       const transcript = selectedSessionEvents(source.events, eventCount).map(({ event }) => {
@@ -864,7 +870,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         return;
       }
       if (section === "sessions" && request.method === "GET") {
-        json(response, await listSessions({ penguinHome, projectId: id }));
+        json(response, await listSessions({ penguinHome, projectId: id, projects }));
         return;
       }
     }
@@ -1017,7 +1023,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "GET" && pathname === "/api/sessions") {
       const projectId = searchParams.get("projectId");
-      json(response, await listSessions(projectId ? { penguinHome, projectId } : scope));
+      json(response, await listSessions(projectId ? { penguinHome, projectId, projects } : scope));
       return;
     }
     if (request.method === "POST" && pathname === "/api/sessions") {
@@ -1054,7 +1060,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "GET" && pathname === "/api/agents") {
       const projectId = searchParams.get("projectId") ?? selectedProjectId;
-      const sessions = projectId ? (await listSessions({ penguinHome, projectId })).slice(0, 25) : [];
+      const sessions = projectId ? (await listSessions({ penguinHome, projectId, projects })).slice(0, 25) : [];
       const history = [];
       for (const meta of sessions) {
         const session = await sessionById(meta.id).catch(() => undefined);
@@ -1137,7 +1143,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             typeof input.title === "string" ? input.title.trim() : undefined);
           json(response, { ...sessionPayload(branch), continueSession: false }, 201);
         } else {
-          await editSessionMessage(source, index, input.content as string);
+          const release = await claimSession(id, randomUUID());
+          try { await editSessionMessage(source, index, input.content as string); }
+          finally { await release(); }
           json(response, { ...sessionPayload(source), continueSession: true });
         }
       } finally { deleting = false; }
@@ -1172,7 +1180,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         try {
           const session = await sessionById(id);
           if (typeof update?.title === "string") await renameSession(session, update.title.trim());
-          else await deleteSession({ id, penguinHome });
+          else {
+            const release = await claimSession(id, randomUUID());
+            try { await deleteSession({ id, penguinHome }); }
+            finally { await release(); }
+          }
         } finally {
           deleting = false;
         }
@@ -1358,66 +1370,70 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const id = randomUUID();
     const abort = new AbortController();
     active = { id, abort };
-    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
     const send = (type: string, data?: unknown) => {
       if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify({ type, data, at: Date.now() }) + "\n");
     };
     response.on("close", () => abort.abort());
-    send("started", { id, command, regenerateAt });
-    const responseId = (turn: number) => `${id}:${turn}`;
-    let sessionId: string | undefined;
-    let assistantEventIndex: number | undefined;
-    let lastReasoning = "";
-    const approveTool = (request: ToolApprovalRequest): Promise<boolean> => {
-      if (abort.signal.aborted) return Promise.resolve(false);
-      return new Promise((resolve) => {
-        const approvalId = randomUUID();
-        const deny = () => decide(false);
-        const timeout = setTimeout(deny, 300_000);
-        function decide(allow: boolean) {
-          clearTimeout(timeout);
-          abort.signal.removeEventListener("abort", deny);
-          approval = undefined;
-          send("approval_closed", { id: approvalId, allow });
-          resolve(allow);
-        }
-        approval = { id: approvalId, decide };
-        abort.signal.addEventListener("abort", deny, { once: true });
-        send("approval", { id: approvalId, ...request });
-      });
-    };
+    let release: (() => Promise<void>) | undefined;
+    let code: number;
+    try {
+      if (requestedSession) release = await claimSession(requestedSession.id, id);
+      if (response.destroyed) return;
+      response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
+      send("started", { id, command, regenerateAt });
+      const responseId = (turn: number) => `${id}:${turn}`;
+      let sessionId: string | undefined;
+      let assistantEventIndex: number | undefined;
+      let lastReasoning = "";
+      const approveTool = (request: ToolApprovalRequest): Promise<boolean> => {
+        if (abort.signal.aborted) return Promise.resolve(false);
+        return new Promise((resolve) => {
+          const approvalId = randomUUID();
+          const deny = () => decide(false);
+          const timeout = setTimeout(deny, 300_000);
+          function decide(allow: boolean) {
+            clearTimeout(timeout);
+            abort.signal.removeEventListener("abort", deny);
+            approval = undefined;
+            send("approval_closed", { id: approvalId, allow });
+            resolve(allow);
+          }
+          approval = { id: approvalId, decide };
+          abort.signal.addEventListener("abort", deny, { once: true });
+          send("approval", { id: approvalId, ...request });
+        });
+      };
 
-    // Decrypt MCP credentials only when preparing the runtime connection.
-    const runOverrides: Partial<PenguinConfig> = {
-      ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-      ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
-      ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
-    };
-    const mcpServers = { ...runOverrides.mcpServers };
-    if (settings.preferences) {
-      for (const [name, server] of Object.entries(mcpServers)) {
-        const httpAuth = server.transport === "http" && server.authType;
-        const stdioAuth = server.transport === "stdio" && server.authEnv;
-        if (!server.disabled && server.authToken && (httpAuth || stdioAuth)) {
-          try {
-            const decrypted = await settings.preferences.mcpAuthToken(name, runWorkspace);
-            if (!decrypted) throw new Error("Save a credential for this server.");
-            mcpServers[name] = httpAuth
-              ? { ...server, authToken: decrypted }
-              : { ...server, authToken: undefined, env: { ...server.env, [server.authEnv!]: decrypted } };
-          } catch {
-            mcpServers[name] = { ...server, authToken: undefined, disabled: true };
-            if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
-            send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
+      // Decrypt MCP credentials only when preparing the runtime connection.
+      const runOverrides: Partial<PenguinConfig> = {
+        ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
+        ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
+        ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
+      };
+      const mcpServers = { ...runOverrides.mcpServers };
+      if (settings.preferences) {
+        for (const [name, server] of Object.entries(mcpServers)) {
+          const httpAuth = server.transport === "http" && server.authType;
+          const stdioAuth = server.transport === "stdio" && server.authEnv;
+          if (!server.disabled && server.authToken && (httpAuth || stdioAuth)) {
+            try {
+              const decrypted = await settings.preferences.mcpAuthToken(name, runWorkspace);
+              if (!decrypted) throw new Error("Save a credential for this server.");
+              mcpServers[name] = httpAuth
+                ? { ...server, authToken: decrypted }
+                : { ...server, authToken: undefined, env: { ...server.env, [server.authEnv!]: decrypted } };
+            } catch {
+              mcpServers[name] = { ...server, authToken: undefined, disabled: true };
+              if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
+              send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
+            }
           }
         }
       }
-    }
-    const finalOverrides = { ...runOverrides, mcpServers };
-    const sources = agentSources(project.sources, attachments);
+      const finalOverrides = { ...runOverrides, mcpServers };
+      const sources = agentSources(project.sources, attachments);
 
-    try {
-      const code = await main({
+      code = await main({
         argv,
         stdout: output((line) => {
           const message = parseLine(line);
@@ -1464,7 +1480,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           onResponse: (metadata: ResponseMetadata) => send("model_usage", {
             ...metadata, providerName: metadata.providerName || metadata.providerId,
           }),
-          onSession: (savedId) => { sessionId = savedId; send("session", savedId); },
+          onSession: async (savedId) => {
+            release ??= await claimSession(savedId, id);
+            sessionId = savedId;
+            send("session", savedId);
+          },
           onMessage: ({ event, eventIndex, hasPreviousUser, turn }) => {
             if (!sessionId) return;
             const message = chatMessage(sessionId, event, eventIndex, hasPreviousUser);
@@ -1482,14 +1502,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           memoryDirectory: runMemory.manager.getBrainPath(),
         },
       });
-      send("finished", { code, stopped: abort.signal.aborted });
     } catch (error) {
+      if (!response.headersSent) throw error;
       send("error", error instanceof Error ? error.message : String(error));
-      send("finished", { code: 1, stopped: abort.signal.aborted });
+      code = 1;
     } finally {
-      active = undefined;
-      response.end();
+      try { await release?.(); }
+      finally { active = undefined; }
     }
+    send("finished", { code, stopped: abort.signal.aborted });
+    response.end();
   };
 
   const server = createServer((request, response) => {

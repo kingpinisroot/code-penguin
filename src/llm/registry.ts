@@ -185,11 +185,11 @@ export async function createConfiguredProvider(
   return { provider: resolved.provider, model: resolved.model };
 }
 
-export function configuredTarget(spec: ProviderSpec | undefined): ProviderTarget {
+export function configuredTarget(spec: ProviderSpec | undefined, env: NodeJS.ProcessEnv = process.env): ProviderTarget {
   return {
     id: spec?.provider ?? "openai-compatible",
     model: spec?.model ?? spec?.name,
-    resolve: () => createConfiguredProvider(spec),
+    resolve: () => createConfiguredProvider(spec, env),
   };
 }
 

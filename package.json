@@ -30,6 +30,7 @@
     "test": "tsx --test 'test/**/*.test.mjs'",
     "start": "node bin/penguin.js",
     "desktop": "electron electron.mjs",
+    "package:linux-tui": "bash scripts/package-tui.sh",
     "package:deb": "bash scripts/build-deb.sh"
   },
   "devDependencies": {

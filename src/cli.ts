@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { constants as fsConstants } from "node:fs";
 import { createInterface } from "node:readline/promises";
@@ -67,6 +68,8 @@ import type { SubagentDef } from "./subagents/index.js";
 import { TOOL_REGISTRY } from "./tools/index.js";
 import type { AgentSource, SourceReference } from "./sources.js";
 import { activePluginComponents, PluginRegistry } from "./plugins/index.js";
+import { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "./projects/index.js";
+import { runApplicationHost } from "./application/host.js";
 
 /* -------------------------------------------------------------------------- */
 /* Arguments                                                                   */
@@ -205,11 +208,14 @@ export interface MainOptions {
   stdin?: CliInput;
   stdout?: CliOutput;
   stderr?: CliOutput;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  penguinHome?: string;
   desktop?: {
     ui?: Ui;
     approveTool?: ToolApprover;
     signal?: AbortSignal;
-    onSession?: (id: string) => void;
+    onSession?: (id: string) => void | Promise<void>;
     onMessage?: (message: { event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }) => void;
     onAssistantStart?: (turn: number) => void;
     onReasoning?: (turn: number, text: string) => void;
@@ -248,6 +254,7 @@ interface Ctx {
   stderr: CliOutput;
   workspace: string;
   penguinHome: string;
+  env: Record<string, string | undefined>;
   trustWarned?: boolean;
   desktop?: MainOptions["desktop"];
 }
@@ -269,20 +276,25 @@ function line(stream: CliOutput, text = ""): void {
   write(stream, text + "\n");
 }
 
-function expandHome(value: string): string {
-  if (value === "~") return homedir();
-  if (value.startsWith("~/")) return path.join(homedir(), value.slice(2));
+function expandHome(value: string, env: Record<string, string | undefined> = process.env): string {
+  const home = env.HOME || homedir();
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return path.join(home, value.slice(2));
   return value;
 }
 
-export function workspaceFromFlags(flags: Record<string, string | boolean>): string {
+export function workspaceFromFlags(
+  flags: Record<string, string | boolean>,
+  cwd = process.cwd(),
+  env: Record<string, string | undefined> = process.env,
+): string {
   const value = stringFlag(flags, "cwd");
-  return path.resolve(value ? expandHome(value) : process.cwd());
+  return path.resolve(value ? expandHome(value, env) : cwd);
 }
 
-export function penguinHomeFromEnv(): string {
+export function penguinHomeFromEnv(env: Record<string, string | undefined> = process.env): string {
   return path.resolve(
-    process.env.PENGUIN_HOME ? expandHome(process.env.PENGUIN_HOME) : path.join(homedir(), ".penguin"),
+    env.PENGUIN_HOME ? expandHome(env.PENGUIN_HOME, env) : path.join(env.HOME || homedir(), ".penguin"),
   );
 }
 
@@ -330,6 +342,7 @@ export const HELP_TEXT = [
   "  config <cmd>        show | get <key> | set <key> <value> | path",
   "  mcp <cmd>           list | tools | call | test",
   "  checkpoint <cmd>    list | create | rewind",
+  "  tui                 Open the full-screen terminal interface (requires Bun)",
   "  version             Print the Code Penguin version",
   "",
   "Run options:",
@@ -368,13 +381,14 @@ export const HELP_TEXT = [
 async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
   const trustProject =
     boolFlag(ctx.flags, "trust-project") ||
-    /^(?:1|true|yes)$/i.test(process.env.PENGUIN_TRUST_PROJECT ?? "");
+    /^(?:1|true|yes)$/i.test(ctx.env.PENGUIN_TRUST_PROJECT ?? "");
   const config = await loadConfig({
     workspace: ctx.workspace,
     penguinHome: ctx.penguinHome,
     profile: stringFlag(ctx.flags, "profile"),
     trustProject,
     overrides: ctx.desktop?.overrides,
+    env: ctx.env,
   });
   if (!trustProject && !ctx.trustWarned) {
     ctx.trustWarned = true;
@@ -424,8 +438,9 @@ interface PreparedProvider {
 }
 
 async function prepareProvider(ctx: Ctx, config: PenguinConfig): Promise<PreparedProvider> {
-  return createProviderRoute(ctx.desktop?.providerTarget ?? configuredTarget(ctx.desktop?.provider ?? providerSpec(ctx, config)),
-    ctx.desktop?.fallbackTargets ?? (config.model?.fallbacks ?? []).map(configuredTarget));
+  const env = ctx.env as NodeJS.ProcessEnv;
+  return createProviderRoute(ctx.desktop?.providerTarget ?? configuredTarget(ctx.desktop?.provider ?? providerSpec(ctx, config), env),
+    ctx.desktop?.fallbackTargets ?? (config.model?.fallbacks ?? []).map((target) => configuredTarget(target, env)));
 }
 
 function permissionMode(ctx: Ctx, config: PenguinConfig): PermissionMode {
@@ -469,9 +484,9 @@ async function buildSecurity(
 ): Promise<RuntimeSecurity> {
   const mode = forcedMode ?? permissionMode(ctx, config);
   const rules = (config.permissions?.rules ?? []) as PermissionRule[];
-  const permissions = new PermissionEngine(rules, config.permissions?.default ?? "ask");
+  const permissions = new PermissionEngine(rules, config.permissions?.default ?? "ask", ctx.env as NodeJS.ProcessEnv);
   const sandbox = createRuntimeSandbox(config.sandbox, ctx.workspace, ctx.penguinHome, mode === "plan", sandboxMode(ctx, config));
-  const hooks = new HookManager({ env: sandbox.sanitizeEnv(process.env), sandbox, workspace: ctx.workspace });
+  const hooks = new HookManager({ env: sandbox.sanitizeEnv(ctx.env as NodeJS.ProcessEnv), sandbox, workspace: ctx.workspace });
   const validEvents = new Set<HookEvent>(HOOK_EVENTS);
   await hooks.loadHooks(
     [...(config.hooks ?? []), ...pluginHooks]
@@ -514,7 +529,7 @@ async function connectConfiguredMcp(
     return undefined;
   }
   const manager = new McpManager();
-  const result = await manager.connectAll(defs, { env: sandbox.sanitizeEnv(process.env), sandbox, signal });
+  const result = await manager.connectAll(defs, { env: sandbox.sanitizeEnv(ctx.env as NodeJS.ProcessEnv), sandbox, signal });
   if (ctx.desktop?.listTools) {
     for (const name of result.connected) ctx.desktop.onMcpConnection?.(name, "connected");
     for (const { server } of result.errors) ctx.desktop.onMcpConnection?.(server, "unavailable");
@@ -818,7 +833,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 
   const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
   const savedChat = chatSettings(sessionCtx.session?.events ?? []);
-  if (sessionCtx.session) ctx.desktop?.onSession?.(sessionCtx.session.id);
+  if (sessionCtx.session) await ctx.desktop?.onSession?.(sessionCtx.session.id);
   const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 20, 1, 500);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))
@@ -915,7 +930,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         subagentManager: subagents,
         subagents: subagents ? defs : undefined,
         allowedTools,
-        env: process.env,
+        env: ctx.env as NodeJS.ProcessEnv,
         signal,
         onMessage,
         onAssistantStart: desktop?.onAssistantStart,
@@ -1062,6 +1077,42 @@ function commandExists(command: string, envPath = process.env.PATH ?? ""): boole
   return false;
 }
 
+async function tuiCommand(ctx: Ctx): Promise<number> {
+  if (!ctx.stdin.isTTY || !ctx.stdout.isTTY) throw new Error("The TUI requires an interactive terminal.");
+  const bunVersion = spawnSync("bun", ["--version"], { env: ctx.env, encoding: "utf8" });
+  const [major, minor, patch] = (bunVersion.stdout ?? "").trim().split(".").map(Number);
+  if (bunVersion.status !== 0 || !(major > 1 || major === 1 && (minor > 4 || minor === 4 && patch >= 5))) {
+    throw new Error("Install Bun 1.4.5 or newer to use penguin tui.");
+  }
+  const invoked = process.argv[1] ? fs.realpathSync(path.resolve(process.argv[1])) : path.resolve("bin/penguin.js");
+  const parent = path.resolve(path.dirname(invoked), "..");
+  const installedTui = path.join(ctx.penguinHome, "tui");
+  const tuiRoot = ctx.env.PENGUIN_TUI_ROOT ??
+    (fs.existsSync(path.join(installedTui, "src", "main.tsx")) ? installedTui : path.join(parent, "tui"));
+  const entry = path.join(tuiRoot, "src", "main.tsx");
+  const backend = ctx.env.PENGUIN_BACKEND_ENTRY ?? path.join(parent, "bin", "penguin.js");
+  if (!fs.existsSync(entry) || !fs.existsSync(backend)) throw new Error("TUI files are missing; install the Code Penguin TUI add-on and rebuild the CLI.");
+  const child = spawn("bun", ["run", entry], {
+    cwd: ctx.workspace,
+    env: { ...ctx.env, PENGUIN_HOME: ctx.penguinHome, PENGUIN_BACKEND_ENTRY: backend },
+    stdio: "inherit",
+  });
+  const forwardInterrupt = () => child.kill("SIGINT");
+  const forwardTerminate = () => child.kill("SIGTERM");
+  const cleanup = () => {
+    process.off("SIGINT", forwardInterrupt);
+    process.off("SIGTERM", forwardTerminate);
+    process.off("exit", forwardTerminate);
+  };
+  process.on("SIGINT", forwardInterrupt);
+  process.on("SIGTERM", forwardTerminate);
+  process.on("exit", forwardTerminate);
+  return new Promise((resolve, reject) => {
+    child.once("error", (error) => { cleanup(); reject(error); });
+    child.once("close", (code, signal) => { cleanup(); resolve(signal ? 130 : code ?? 1); });
+  });
+}
+
 async function runDoctor(ctx: Ctx): Promise<number> {
   const checks: DoctorCheck[] = [];
   const nodeMajor = Number(process.version.slice(1).split(".")[0]);
@@ -1078,15 +1129,15 @@ async function runDoctor(ctx: Ctx): Promise<number> {
   for (const tool of ["node", "npm", "git"]) {
     checks.push({
       name: `tool:${tool}`,
-      status: commandExists(tool) ? "ok" : "warn",
-      detail: commandExists(tool) ? "found" : "not found on PATH",
+      status: commandExists(tool, ctx.env.PATH ?? "") ? "ok" : "warn",
+      detail: commandExists(tool, ctx.env.PATH ?? "") ? "found" : "not found on PATH",
     });
   }
   for (const tool of ["rg", "tmux", "curl"]) {
     checks.push({
       name: `optional:${tool}`,
-      status: commandExists(tool) ? "ok" : "warn",
-      detail: commandExists(tool) ? "found" : "not found (optional)",
+      status: commandExists(tool, ctx.env.PATH ?? "") ? "ok" : "warn",
+      detail: commandExists(tool, ctx.env.PATH ?? "") ? "found" : "not found (optional)",
     });
   }
 
@@ -1105,7 +1156,7 @@ async function runDoctor(ctx: Ctx): Promise<number> {
       "OPENAI_API_KEY",
       "ANTHROPIC_API_KEY",
     ].filter((name): name is string => Boolean(name));
-    const configured = [...new Set(keyNames)].some((name) => Boolean(process.env[name]));
+    const configured = [...new Set(keyNames)].some((name) => Boolean(ctx.env[name]));
     checks.push({
       name: "api-key",
       status: configured || config.model?.provider === "ollama" || config.model?.provider === "mock" ? "ok" : "warn",
@@ -1330,6 +1381,7 @@ async function configCommand(ctx: Ctx): Promise<number> {
       workspace: ctx.workspace,
       penguinHome: ctx.penguinHome,
       overrides: updated,
+      env: ctx.env,
     });
     const savedTo = await saveUserConfig(ctx.penguinHome, updated);
     line(ctx.stdout, `${key} updated in ${savedTo}`);
@@ -1365,7 +1417,7 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
   process.on("SIGINT", interrupt);
   try {
     const result = await manager.connectAll(defs, {
-      env: security.sandbox.sanitizeEnv(process.env), sandbox: security.sandbox, signal: controller.signal,
+      env: security.sandbox.sanitizeEnv(ctx.env as NodeJS.ProcessEnv), sandbox: security.sandbox, signal: controller.signal,
     });
     for (const failure of result.errors) line(ctx.stderr, `MCP unavailable: ${failure.server}: ${failure.error}`);
     if (result.connected.length === 0) throw new Error("no MCP servers connected");
@@ -1490,6 +1542,13 @@ async function dispatch(ctx: Ctx): Promise<number> {
       return mcpCommand(ctx);
     case "checkpoint":
       return checkpointCommand(ctx);
+    case "tui-backend":
+      return runApplicationHost({
+        stdin: ctx.stdin, stdout: ctx.stdout, stderr: ctx.stderr,
+        cwd: ctx.workspace, env: ctx.env as NodeJS.ProcessEnv, penguinHome: ctx.penguinHome,
+      }, main);
+    case "tui":
+      return tuiCommand(ctx);
     default:
       throw new Error(`unknown command: ${ctx.command}`);
   }
@@ -1520,7 +1579,7 @@ export async function main(opts: MainOptions = {}): Promise<number> {
 
   let workspace: string;
   try {
-    workspace = workspaceFromFlags(parsed.flags);
+    workspace = workspaceFromFlags(parsed.flags, opts.cwd ?? process.cwd(), opts.env ?? process.env);
     const stat = fs.statSync(workspace);
     if (!stat.isDirectory()) throw new Error("not a directory");
   } catch (error) {
@@ -1537,7 +1596,8 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     stdout,
     stderr,
     workspace,
-    penguinHome: penguinHomeFromEnv(),
+    penguinHome: opts.penguinHome ?? penguinHomeFromEnv(opts.env ?? process.env),
+    env: opts.env ?? process.env,
     desktop: opts.desktop,
   };
 
@@ -1549,9 +1609,11 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     } else {
       line(stderr, `penguin: ${messageOf(error)}`);
     }
-    if (process.env.PENGUIN_LOG === "debug" && error instanceof Error && error.stack) {
+    if (ctx.env.PENGUIN_LOG === "debug" && error instanceof Error && error.stack) {
       line(stderr, error.stack);
     }
     return 1;
   }
 }
+
+export { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry };

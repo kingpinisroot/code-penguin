@@ -1,11 +1,12 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { modelsForProviderUpdate, pinnedProviderModels, normalizePalette, startDesktop } from "./dist/desktop/server.mjs";
+import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
@@ -20,23 +21,38 @@ else {
     await app.whenReady();
     let desktop;
     const store = join(app.getPath("userData"), "preferences.json");
+    const penguinHome = penguinHomeFromEnv();
     let prefs;
     try { prefs = JSON.parse(await readFile(store, "utf8")); }
     catch (error) {
       if (error.code !== "ENOENT") throw error;
       prefs = {};
     }
-    const projectsConfigured = Array.isArray(prefs.projects);
+    let projectsConfigured = Array.isArray(prefs.projects);
     const projectIdForWorkspace = (workspace) => `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
     prefs.projects = (prefs.projects ?? []).map((project) => {
       const workspace = project.workspace ?? project.path ?? null;
       return {
         id: project.id ?? (workspace ? projectIdForWorkspace(workspace) : randomUUID()),
-        name: project.name ?? (workspace ? basename(workspace) : "Project"),
+        name: project.name ?? projectNameForWorkspace(workspace ?? ""),
         workspace,
         sources: project.sources ?? [],
       };
     });
+    const sharedProjects = await importDesktopProjects(penguinHome, prefs.projects, prefs.activeProjectId);
+    prefs.projects = sharedProjects.projects;
+    prefs.activeProjectId = sharedProjects.activeProjectId;
+    projectsConfigured ||= sharedProjects.projects.length > 0;
+
+    function refreshProjectPrefs() {
+      try {
+        const shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8"));
+        if (Array.isArray(shared.projects)) prefs.projects = shared.projects;
+        prefs.activeProjectId = shared.activeProjectId;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
 
     async function persist(value) {
       await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
@@ -85,6 +101,7 @@ else {
 
     const preferences = {
       get(workspace = prefs.workspace) {
+        refreshProjectPrefs();
         return {
           providers: (prefs.providers ?? []).map(({ encrypted, ...item }) => ({ ...item, hasKey: Boolean(encrypted) })),
           defaults: prefs.defaults,
@@ -115,6 +132,7 @@ else {
         return safeStorage.decryptString(Buffer.from(server.authToken, "base64"));
       },
       async save(update, workspace, config) {
+        refreshProjectPrefs();
         const next = structuredClone(prefs);
         if (update.kind === "appearance") {
           const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
@@ -129,7 +147,7 @@ else {
           next.projects ??= [];
           if (update.kind === "projectCreate" || update.kind === "projectUpdate") {
             const project = update.project;
-            if (!project || typeof project !== "object" || typeof project.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/i.test(project.id)) {
+            if (!project || typeof project !== "object" || typeof project.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(project.id)) {
               throw new Error("Invalid project.");
             }
             const name = field(project.name, 80);
@@ -339,6 +357,35 @@ else {
             else hooks.push(entry);
           }
         } else throw new Error("Unknown settings change.");
+        if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
+          const shared = await updateProjectRegistry(penguinHome, (current) => {
+            if (update.kind === "projectCreate") {
+              const entry = next.projects.find((item) => item.id === update.project.id);
+              if (!entry || current.projects.some((item) => item.id === entry.id)) throw new Error("This project already exists.");
+              current.projects.push(entry);
+              current.activeProjectId = entry.id;
+            } else if (update.kind === "projectUpdate") {
+              const index = current.projects.findIndex((item) => item.id === update.project.id);
+              if (index < 0) throw new Error("This project no longer exists.");
+              current.projects[index] = next.projects.find((item) => item.id === update.project.id);
+            } else if (update.kind === "projectSources") {
+              const project = current.projects.find((item) => item.id === update.id);
+              if (!project) throw new Error("This project no longer exists.");
+              project.sources = next.projects.find((item) => item.id === update.id).sources;
+            } else if (update.kind === "projectActivate") {
+              const id = field(update.id, 63);
+              if (!current.projects.some((item) => item.id === id)) throw new Error("This project no longer exists.");
+              current.activeProjectId = id;
+            } else {
+              const id = field(update.id, 63);
+              if (!current.projects.some((item) => item.id === id)) throw new Error("This project no longer exists.");
+              current.projects = current.projects.filter((item) => item.id !== id);
+              if (current.activeProjectId === id) current.activeProjectId = current.projects[0]?.id;
+            }
+          });
+          next.projects = shared.registry.projects;
+          next.activeProjectId = shared.registry.activeProjectId;
+        }
         await persist(next);
       },
     };
@@ -368,6 +415,7 @@ else {
     window.once("ready-to-show", () => window.show());
 
     const open = async (workspace, register = false) => {
+      refreshProjectPrefs();
       const previous = desktop;
       desktop = await startDesktop({
         cwd: workspace,
@@ -380,12 +428,16 @@ else {
       const projects = [...(prefs.projects ?? [])];
       let project = projects.find((item) => item.workspace === workspace);
       if (!project && (!projectsConfigured || register)) {
-        project = { id: projectIdForWorkspace(workspace), workspace, name: basename(workspace), sources: [] };
+        project = { id: projectIdForWorkspace(workspace), workspace, name: projectNameForWorkspace(workspace), sources: [] };
         projects.push(project);
       }
       const activeProjectId = !register && projects.some(({ id }) => id === prefs.activeProjectId)
         ? prefs.activeProjectId : project?.id;
-      try { await persist({ ...prefs, workspace, projects, activeProjectId }); }
+      const shared = await updateProjectRegistry(penguinHome, (current) => {
+        for (const item of projects) if (!current.projects.some((candidate) => candidate.id === item.id)) current.projects.push(item);
+        if (activeProjectId && current.projects.some((item) => item.id === activeProjectId)) current.activeProjectId = activeProjectId;
+      });
+      try { await persist({ ...prefs, workspace, projects: shared.registry.projects, activeProjectId: shared.registry.activeProjectId }); }
       catch (error) { desktop.server.close(); desktop = previous; throw error; }
       localOrigin = new URL(desktop.url).origin;
       await window.loadURL(desktop.url);
