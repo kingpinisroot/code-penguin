@@ -50,6 +50,7 @@ export interface SandboxConfig {
   allowExternalMcp?: boolean;
   denyPaths?: string[];
   envAllowlist?: string[];
+  runtimeExecutables?: string[];
 }
 
 export interface HookDef {
@@ -146,6 +147,7 @@ export const DEFAULT_CONFIG: PenguinConfig = {
     network: "blocked",
     allowExternalMcp: false,
     denyPaths: [...DEFAULT_DENY_PATHS],
+    runtimeExecutables: [],
   },
   skills: [
     {
@@ -391,11 +393,15 @@ function validateConfig(
     if (sandbox.allowExternalMcp !== undefined && typeof sandbox.allowExternalMcp !== "boolean") {
       throw new ConfigError(`${source}: sandbox.allowExternalMcp must be a boolean.`, source);
     }
-    for (const field of ["denyPaths", "envAllowlist"] as const) {
+    for (const field of ["denyPaths", "envAllowlist", "runtimeExecutables"] as const) {
       const value = sandbox[field];
       if (value !== undefined && (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry || entry.includes("\0")))) {
         throw new ConfigError(`${source}: sandbox.${field} must contain nonempty strings.`, source);
       }
+    }
+    const runtimeExecutables = (sandbox as unknown as SandboxConfig).runtimeExecutables;
+    if (runtimeExecutables?.some((entry) => !path.isAbsolute(entry) && !entry.startsWith("~/"))) {
+      throw new ConfigError(`${source}: sandbox.runtimeExecutables entries must be absolute paths or start with ~/.`, source);
     }
   }
 

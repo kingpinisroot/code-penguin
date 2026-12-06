@@ -46,7 +46,7 @@ from configuration.
 | `src/llm/localMock.ts` | Deterministic offline provider used by tests |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
-| `src/sandbox/` | Bubblewrap launcher, seccomp, path checks and sandbox diagnostics |
+| `src/sandbox/` | Immutable execution policy, provider contract, runtime grants, and Bubblewrap enforcement |
 | `src/runtime/` | Versioned core prompt and separate user, project and task layers |
 | `src/config/` | Schema, deep merge, layering, validation, durable settings |
 | `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
@@ -82,15 +82,22 @@ from configuration.
 5. **Fail closed.** Hook timeouts, hook failures, malformed guard responses,
    invalid matchers, permission errors, and malformed tool arguments deny the
    action instead of silently allowing it.
-6. **Bounded resources.** Tool output, command runtime, memory files, session
+6. **One process contract.** Bash, stdio MCP, lifecycle and plugin hooks, and
+   subagents use the active `SandboxManager` policy and an enforcement provider.
+   Bubblewrap is the protected Linux provider; host execution is a separate,
+   explicitly selected mode and reports partial enforcement. Missing policy or
+   backend never falls through to a direct host spawn.
+7. **Bounded resources.** Tool output, command runtime, memory files, session
    records, checkpoints, and model turns have hard limits. Checkpoint rewind
    deletes uncaptured files only when the manifest records a complete,
    nonempty capture. Checkpoints exclude default and configured denied paths.
-   Bash, shell hooks and local MCP in protected modes use Bubblewrap. A failed launcher
-   never starts the target on the host.
-7. **No network during install.** `install.sh` packs the local checkout and uses
+8. **Separate network owners.** Bubblewrap controls subprocess networking.
+   HTTP MCP uses application `fetch()` and reports application networking as
+   partial; `sandbox.network` does not constrain those requests. External MCP
+   approval remains a separate explicit setting.
+9. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
-8. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
+10. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
    permission policy, and sandbox policy from `.penguin/settings.json` are
    ignored unless the user opts in with `--trust-project`. Saving project
    settings writes only the presentation-safe subset.

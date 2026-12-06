@@ -371,7 +371,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               catch (error) { throw new RequestError(400, (error as Error).message); }
             } else {
               const sandbox = record(input.sandbox);
-              if (Object.keys(sandbox).some((key) => !["mode", "network", "denyPaths", "allowExternalMcp"].includes(key))) {
+              if (Object.keys(sandbox).some((key) => !["mode", "network", "denyPaths", "allowExternalMcp", "runtimeExecutables"].includes(key))) {
                 throw new RequestError(400, "Unknown sandbox setting.");
               }
               user.sandbox = { ...user.sandbox, ...sandbox };
@@ -396,6 +396,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         projectId: project?.id, projectWorkspace: project?.workspace ?? null,
         sandbox: { mode, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
           denyPaths: config.sandbox?.denyPaths ?? [], allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
+          runtimeExecutables: config.sandbox?.runtimeExecutables ?? [],
           externalMcpEnabled: sandbox.permitsExternalMcp(), permissionMode,
           workspace: runWorkspace, diagnostic },
       });

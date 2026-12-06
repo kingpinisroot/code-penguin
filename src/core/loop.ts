@@ -148,10 +148,10 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const permissionMode = opts.permissionMode ?? "default";
   const permissions = opts.permissionEngine ?? new PermissionEngine();
   const sandbox = opts.sandboxManager ?? new SandboxManager("workspace-write", [], workspace);
-  const hooks = opts.hookManager ?? new HookManager();
+  const env = { ...process.env, ...(opts.env ?? {}) };
+  const hooks = opts.hookManager ?? new HookManager({ workspace, sandbox, env: sandbox.sanitizeEnv(env) });
   const memory = opts.memoryManager ?? new MemoryFileManager(opts.memoryDirectory);
   const plan = new PlanMode();
-  const env = { ...process.env, ...(opts.env ?? {}) };
 
   const files = await memory.loadPromptFiles(workspace, opts.penguinHome, opts.projectContext?.loadInstructionFiles !== false);
   const provider = await resolveLoopProvider(opts, env);
@@ -489,8 +489,9 @@ interface ToolRunContext {
 
 export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopOptions) {
   const { workspace } = opts;
-  const hooks = opts.hookManager ?? new HookManager();
   const sandbox = opts.sandboxManager ?? new SandboxManager("workspace-write", [], workspace);
+  const env = { ...process.env, ...(opts.env ?? {}) };
+  const hooks = opts.hookManager ?? new HookManager({ workspace, sandbox, env: sandbox.sanitizeEnv(env) });
   const tools = await prepareTools(opts, sandbox);
   await runStartHook(hooks, { workspace, prompt: opts.prompt }, opts.signal);
   try {
@@ -502,7 +503,7 @@ export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopO
       plan: new PlanMode(),
       sandbox,
       hooks,
-      env: { ...process.env, ...opts.env },
+      env,
       tools,
       turns: 1,
       provider: opts.provider,

@@ -1,10 +1,11 @@
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
 // Protocol: JSON-RPC 2.0, MCP 2024-11-05. Stdio uses one JSON object per line.
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
 import { VERSION } from "../version.js";
 import type { SandboxManager } from "../sandbox/manager.js";
+import type { EnforcementReport } from "../sandbox/contract.js";
 import { requestSignal } from "../llm/stream.js";
 
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
@@ -28,6 +29,7 @@ export interface McpToolResult {
 
 export interface McpClient {
   readonly serverName: string;
+  readonly enforcement: EnforcementReport;
   connected: boolean;
   initialize(): Promise<void>;
   listTools(): Promise<ToolSpec[]>;
@@ -71,6 +73,7 @@ interface RpcEnvelope {
 
 abstract class BaseMcpClient implements McpClient {
   connected = false;
+  enforcement: EnforcementReport;
   protected nextId = 1;
   protected pending = new Map<RpcId, Pending>();
   protected tools: ToolSpec[] = [];
@@ -86,6 +89,11 @@ abstract class BaseMcpClient implements McpClient {
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.clientVersion = options.clientVersion ?? VERSION;
+    this.enforcement = options.sandbox?.enforcement() ?? {
+      provider: "none", status: "unavailable", mode: "workspace-write", network: "blocked",
+      required: ["explicit sandbox context"], enforced: [], missing: ["explicit sandbox context"],
+      limitations: ["MCP execution requires an explicit sandbox context."],
+    };
     this.secrets = Object.entries(options.env ?? process.env)
       .filter(([name, value]) => value && /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i.test(name))
       .map(([, value]) => value!);
@@ -252,6 +260,7 @@ export class StdioMcpClient extends BaseMcpClient {
   async initialize(): Promise<void> {
     const { server, options } = this;
     options.signal?.throwIfAborted();
+    if (!options.sandbox) throw new McpProtocolError("MCP execution requires an explicit sandbox context.");
     if (this.child) return super.initialize();
     const inheritedEnv = options.env ?? process.env;
     const authCredential = server.authEnv
@@ -266,14 +275,10 @@ export class StdioMcpClient extends BaseMcpClient {
     this.addSecrets([...envSecrets, authCredential]);
     if (!server.command) throw new McpProtocolError(`MCP stdio server "${server.name}" requires a command`);
     const toolEnvironment = { ...server.env, ...(server.authEnv ? { [server.authEnv]: authCredential! } : {}) };
-    const child = options.sandbox ? await options.sandbox.spawnMcp(server.command, server.args ?? [],
-      server.cwd, inheritedEnv, toolEnvironment, options.signal) as ChildProcessWithoutNullStreams
-      : spawn(server.command, server.args ?? [], {
-      cwd: server.cwd,
-      env: { ...inheritedEnv, ...toolEnvironment },
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-    });
+    const execution = await options.sandbox.executeMcp(server.command, server.args ?? [],
+      server.cwd, inheritedEnv, toolEnvironment, options.signal);
+    this.enforcement = execution.enforcement;
+    const child = execution.child as ChildProcessWithoutNullStreams;
     this.child = child;
     child.stdin.on("error", (error) => this.rejectAll(error));
     child.stdout.on("data", (chunk: Buffer) => this.consumeStdout(chunk));
@@ -380,6 +385,8 @@ export class HttpMcpClient extends BaseMcpClient {
     options: McpClientOptions = {},
   ) {
     super(server.name, options);
+    if (!options.sandbox) throw new McpProtocolError("MCP execution requires an explicit sandbox context.");
+    if (!options.sandbox.permitsExternalMcp()) throw new McpProtocolError("MCP is disabled by the sandbox policy.");
     if (!server.url) throw new McpProtocolError(`MCP HTTP server "${server.name}" requires a url`);
     let url: URL;
     try { url = new URL(server.url); }
@@ -397,6 +404,7 @@ export class HttpMcpClient extends BaseMcpClient {
         .filter(([name]) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)/i.test(name))
         .map(([, value]) => value),
     ]);
+    this.enforcement = options.sandbox?.applicationNetworkEnforcement() ?? this.enforcement;
   }
 
   protected async sendRequest(method: string, params: unknown): Promise<unknown> {
@@ -516,7 +524,8 @@ export async function createMcpClient(
   options: McpClientOptions = {},
 ): Promise<McpClient> {
   options?.signal?.throwIfAborted();
-  if (options?.sandbox && !options.sandbox.permitsExternalMcp()) {
+  if (!options?.sandbox) throw new McpProtocolError("MCP execution requires an explicit sandbox context.");
+  if (!options.sandbox.permitsExternalMcp()) {
     throw new McpProtocolError("MCP is disabled by the sandbox policy.");
   }
   const client =

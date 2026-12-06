@@ -2178,6 +2178,7 @@ saveForm("project-behavior", "projectContext", (fields) => ({
 saveForm("sandbox-settings", "sandbox", (fields) => ({
   ...(!state.boot?.native ? { mode: fields.mode.value } : {}),
   network: fields.network.value, denyPaths: fields.denyPaths.value.split("\n").map((item) => item.trim()).filter(Boolean),
+  runtimeExecutables: fields.runtimeExecutables.value.split("\n").map((item) => item.trim()).filter(Boolean),
   allowExternalMcp: fields.allowExternalMcp.checked,
 }));
 $("reset-prompt").onclick = () => {

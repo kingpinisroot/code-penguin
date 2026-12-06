@@ -15,6 +15,8 @@ async function setup(t) {
   t.after(() => rm(temp, { recursive: true, force: true }));
   const workspace = join(temp, "project");
   await mkdir(workspace);
+  const diagnostic = await new SandboxManager("workspace-write", [], workspace).diagnose();
+  if (diagnostic.status !== "available") t.skip(`Bubblewrap unavailable: ${diagnostic.detail}`);
   return { temp, workspace };
 }
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -162,4 +164,24 @@ test("configured shell hooks execute within the same OS sandbox", async (t) => {
     command: `test ! -e ${quote(target)} && test "$PWD" = /workspace && printf '%s' '{"allowed":false,"error":"blocked by sandboxed hook"}'`,
   }]);
   assert.equal((await hooks.run("pre_tool", { toolName: "bash" })).error, "blocked by sandboxed hook");
+});
+
+test("explicit runtime grants expose only a user-local executable to Bash and hooks", async (t) => {
+  const { temp, workspace } = await setup(t);
+  const bin = join(temp, "profile/.local/bin");
+  const executable = join(bin, "penguin-user-tool");
+  await mkdir(bin, { recursive: true });
+  await writeFile(executable, "#!/bin/sh\nprintf user-local-tool\n", { mode: 0o755 });
+  const ungranted = await bash({ command: "penguin-user-tool" }, { workspace });
+  assert.notEqual(ungranted.exitCode, 0);
+  assert.match(ungranted.stderr, /not found|No such file/);
+
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, false, [executable]);
+  const granted = await bash({ command: "penguin-user-tool" }, { workspace, sandbox });
+  assert.equal(granted.exitCode, 0, granted.stderr);
+  assert.equal(granted.stdout, "user-local-tool");
+
+  const hooks = new HookManager({ workspace, sandbox });
+  await hooks.loadHooks([{ event: "pre_tool", command: "penguin-user-tool" }]);
+  assert.equal((await hooks.run("pre_tool", { toolName: "bash" })).allowed, true);
 });

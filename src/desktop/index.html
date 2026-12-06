@@ -325,6 +325,8 @@
                 <label id="shell-mode-setting">Shell isolation<select name="mode"><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
                 <label>Shell network<select name="network"><option value="blocked">Blocked</option><option value="host">Host network · includes local services</option></select></label>
                 <label>Additional denied workspace paths<textarea name="denyPaths" rows="4" placeholder="One path or basename per line"></textarea></label>
+                <label>Read-only runtime executable grants<textarea name="runtimeExecutables" rows="3" placeholder="/home/user/.local/bin/tool"></textarea></label>
+                <p>Each grant exposes only that executable and the package files needed to run it. Paths can be absolute or start with ~/.</p>
                 <label class="runtime-checks"><input type="checkbox" name="allowExternalMcp"> Enable configured MCP integrations in workspace-write mode</label>
                 <div class="row-actions"><button class="primary" type="submit">Save sandbox policy</button><button id="probe-sandbox" type="button">Test isolation</button></div>
               </fieldset>

@@ -15,6 +15,8 @@ import { HookManager } from "../../src/hooks/manager.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "fixture-hook.mjs");
+const hostSandbox = () => new SandboxManager("off", []);
+const hostHooks = (options = {}) => new HookManager({ ...options, sandbox: hostSandbox() });
 
 function hook(event, mode, extraArgs = [], extra = {}) {
   const args = [fixture, mode, ...extraArgs]
@@ -30,7 +32,7 @@ async function tempDir(t) {
 }
 
 test("run passes data through when no hooks are registered", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   const data = { toolName: "bash", args: { command: "ls" } };
   const result = await manager.run("pre_tool", data);
 
@@ -39,7 +41,7 @@ test("run passes data through when no hooks are registered", async () => {
 });
 
 test("loadHooks groups hooks by event and clears the previous registry", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([
     hook("pre_tool", "deny"),
     hook("pre_tool", "fail"),
@@ -59,7 +61,7 @@ test("loadHooks groups hooks by event and clears the previous registry", async (
 });
 
 test("run sends {event,data} as JSON on stdin and applies transformed data", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "transform")]);
   const data = { toolName: "bash", args: { command: "ls" }, turn: 1 };
 
@@ -75,7 +77,7 @@ test("run sends {event,data} as JSON on stdin and applies transformed data", asy
 });
 
 test("hooks receive only the explicitly supplied credential-scrubbed environment", async () => {
-  const manager = new HookManager({
+  const manager = hostHooks({
     env: { PATH: process.env.PATH },
   });
   await manager.loadHooks([hook("pre_tool", "env")]);
@@ -86,7 +88,7 @@ test("hooks receive only the explicitly supplied credential-scrubbed environment
 });
 
 test("a JSON decision after diagnostic output still fails closed", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "diagnostic-deny")]);
   const result = await manager.run("pre_tool", { toolName: "bash", args: {} });
   assert.equal(result.allowed, false);
@@ -94,7 +96,7 @@ test("a JSON decision after diagnostic output still fails closed", async () => {
 });
 
 test("sequential hooks receive each other's transformed data", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "transform"), hook("pre_tool", "transform-second")]);
 
   const result = await manager.run("pre_tool", { toolName: "bash", args: { command: "ls" } });
@@ -105,7 +107,7 @@ test("sequential hooks receive each other's transformed data", async () => {
 });
 
 test("matcher filters hooks by event data", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "bash" })]);
 
   const readResult = await manager.run("pre_tool", { toolName: "readFile", args: {} });
@@ -117,14 +119,14 @@ test("matcher filters hooks by event data", async () => {
 });
 
 test("matchers see original string values with quotes before JSON escaping", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "deny", [], { matcher: '^rm "file name"$' })]);
   assert.equal((await manager.run("pre_tool", { args: { command: 'rm "file name"' } })).allowed, false);
   assert.equal((await manager.run("pre_tool", { args: { command: 'ls "file name"' } })).allowed, true);
 });
 
 test("an invalid matcher regex is rejected when hooks are loaded", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await assert.rejects(
     manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "[" })]),
     /Invalid hook matcher/,
@@ -132,21 +134,29 @@ test("an invalid matcher regex is rejected when hooks are loaded", async () => {
 });
 
 test("pre_tool denial fails closed with the hook error", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "deny")]);
   const result = await manager.run("pre_tool", { toolName: "bash", args: {} });
   assert.equal(result.allowed, false);
   assert.equal(result.error, "blocked by fixture");
 
-  const defaultManager = new HookManager();
+  const defaultManager = hostHooks();
   await defaultManager.loadHooks([hook("pre_tool", "deny-no-error")]);
   const defaultResult = await defaultManager.run("pre_tool", { toolName: "bash", args: {} });
   assert.equal(defaultResult.allowed, false);
   assert.equal(defaultResult.error, "Hook denied");
 });
 
-test("a nonzero hook exit fails closed and reports stderr", async () => {
+test("configured hooks without sandbox context fail closed", async () => {
   const manager = new HookManager();
+  await manager.loadHooks([hook("pre_tool", "deny")]);
+  const result = await manager.run("pre_tool", { toolName: "bash" });
+  assert.equal(result.allowed, false);
+  assert.match(result.error, /explicit sandbox context/);
+});
+
+test("a nonzero hook exit fails closed and reports stderr", async () => {
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "fail")]);
 
   const result = await manager.run("pre_tool", { toolName: "bash", args: {} });
@@ -156,7 +166,7 @@ test("a nonzero hook exit fails closed and reports stderr", async () => {
 });
 
 test("a hook timeout kills the process group and fails closed promptly", async () => {
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "slow", [], { timeoutMs: 100 })]);
   const { signal } = new AbortController();
   const started = Date.now();
@@ -173,7 +183,7 @@ test("a hook timeout kills the process group and fails closed promptly", async (
 
 test("malformed hook stdout is ignored and the original data is preserved", async () => {
   // Current implementation treats non-JSON stdout as noise, not as a failure.
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([hook("pre_tool", "bad-stdout")]);
   const data = { toolName: "bash", args: { command: "ls" } };
 
@@ -186,7 +196,7 @@ test("malformed hook stdout is ignored and the original data is preserved", asyn
 test("session, post-tool and compact events dispatch only their registered hooks", async (t) => {
   const dir = await tempDir(t);
   const log = path.join(dir, "events.log");
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([
     hook("session_start", "record", [log]),
     hook("post_tool", "record", [log]),
@@ -217,7 +227,7 @@ async function waitFor(check) {
 
 test("an already-aborted signal refuses hooks even if none are registered", async (t) => {
   const marker = path.join(await tempDir(t), "ran");
-  const manager = new HookManager();
+  const manager = hostHooks();
   const signal = AbortSignal.abort(new Error("custom reason"));
   const expected = { allowed: false, error: "Hook aborted" };
   assert.deepEqual(await manager.run("pre_tool", {}, signal), expected);
@@ -232,7 +242,7 @@ test("aborting a running hook kills its subprocess group and skips later hooks",
   const later = path.join(directory, "later");
   const controller = new AbortController();
   t.after(() => controller.abort());
-  const manager = new HookManager();
+  const manager = hostHooks();
   await manager.loadHooks([
     { event: "pre_tool", command: `sleep 30 & printf '%s %s\n' "$$" "$!" > '${ready}'; wait` },
     hook("pre_tool", "record", [later]),

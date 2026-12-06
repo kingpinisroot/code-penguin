@@ -1,5 +1,6 @@
 // PENGUIN: bash tool - executes shell commands with explicit argv (no shell interpolation of the executable).
 import { SandboxManager } from "../sandbox/manager.js";
+import type { EnforcementReport } from "../sandbox/contract.js";
 import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
 import { resolveToolPath } from "./fsutil.js";
 
@@ -19,6 +20,7 @@ export interface BashResult {
   exitCode: number;
   timedOut: boolean;
   isolation: "bubblewrap-required" | "off";
+  enforcement: EnforcementReport;
 }
 
 function truncate(buf: Buffer): string {
@@ -47,8 +49,9 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   const timeout = Math.min(Math.max(timeoutMs, 100), MAX_TIMEOUT_MS);
 
   const sandbox = context?.sandbox ?? new SandboxManager(context?.readOnly ? "read-only" : "workspace-write", [], workspace);
-  const child = await sandbox.spawn("/bin/bash", ["--noprofile", "--norc", "-c", command],
+  const execution = await sandbox.execute("/bin/bash", ["--noprofile", "--norc", "-c", command],
     resolvedCwd ?? workspace, env ?? process.env, "ignore", context?.signal);
+  const child = execution.child;
   return new Promise((resolve) => {
     let stdoutBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let stderrBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
@@ -70,6 +73,7 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
         exitCode: code ?? 1,
         timedOut,
         isolation: sandbox.getMode() === "off" ? "off" : "bubblewrap-required",
+        enforcement: execution.enforcement,
       });
     };
 

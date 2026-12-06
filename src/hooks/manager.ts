@@ -1,5 +1,4 @@
 // PENGUIN: Hook manager - lifecycle hooks for agent events (M3).
-import { spawn } from "child_process";
 import type { SandboxManager } from "../sandbox/manager.js";
 import type { HookEvent, HookDef } from "./index.js";
 
@@ -83,9 +82,8 @@ export class HookManager {
     const workspace = this.options.workspace ?? process.cwd();
     let child;
     try {
-      child = this.options.sandbox
-        ? await this.options.sandbox.spawn("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe", signal)
-        : spawn("sh", ["-c", hook.command], { stdio: ["pipe", "pipe", "pipe"], env: this.env, detached: process.platform !== "win32" });
+      if (!this.options.sandbox) throw new Error("Hook execution requires an explicit sandbox context.");
+      child = (await this.options.sandbox.execute("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe", signal)).child;
     } catch (error) {
       return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: false, error: error instanceof Error ? error.message : String(error) };
     }

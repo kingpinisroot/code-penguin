@@ -7,7 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { runAgentLoop, runStandaloneTool, compactMessages } from "../../src/core/loop.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { PermissionEngine } from "../../src/permissions/engine.ts";
+import { SubagentManager } from "../../src/subagents/manager.ts";
 
 async function workspace() {
   const dir = await mkdtemp(join(tmpdir(), "penguin-loop-"));
@@ -87,6 +89,32 @@ test("agent loop executes a tool call and feeds its result back to the model", a
   } finally {
     await ws.cleanup();
   }
+});
+
+test("subagents inherit the active sandbox provider", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const requests = [];
+  const provider = providerFrom([
+    () => ({ content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "delegate", name: "task", args: { agent: "worker", prompt: "run a command" } },
+    ] }),
+    () => ({ content: "", finishReason: "tool_calls", toolCalls: [
+      { id: "child-bash", name: "bash", args: { command: "printf child" } },
+    ] }),
+    final("child complete"),
+    final("parent complete"),
+  ], requests);
+  const sandbox = new SandboxManager("off", [], ws.dir);
+  await runAgentLoop({
+    prompt: "delegate a command", workspace: ws.dir, provider, permissionMode: "bypass",
+    sandboxManager: sandbox, subagentManager: new SubagentManager(),
+    subagents: [{ name: "worker", description: "Runs a command.", prompt: "Follow the task." }],
+    allowedTools: ["task", "bash"],
+  });
+  const childToolResult = requests[2].messages.find((message) => message.role === "tool");
+  assert.equal(JSON.parse(childToolResult.content).enforcement.provider, "host");
+  assert.equal(JSON.parse(childToolResult.content).enforcement.status, "partial");
 });
 
 test("agent loop separates provider-reported usage from estimates and reports the served model", async () => {
@@ -316,7 +344,8 @@ test("post_tool can replace or withhold results before delivery to the model and
   t.after(ws.cleanup);
   await writeFile(join(ws.dir, "redact.txt"), "raw redaction target");
   await writeFile(join(ws.dir, "block.txt"), "raw blocked target");
-  const hooks = new HookManager();
+  const sandbox = new SandboxManager("off", [], ws.dir);
+  const hooks = new HookManager({ workspace: ws.dir, sandbox });
   await hooks.loadHooks([
     { event: "post_tool", matcher: "^redact[.]txt$", command: `printf '%s' '{"data":{"result":"filtered"}}'` },
     { event: "post_tool", matcher: "^block[.]txt$", command: `printf '%s' '{"allowed":false,"error":"withheld"}'` },
@@ -334,6 +363,7 @@ test("post_tool can replace or withhold results before delivery to the model and
     final("done"),
   ], requests);
   await runAgentLoop({ prompt: "read the files", provider, workspace: ws.dir, hookManager: hooks,
+    sandboxManager: sandbox,
     ui: { onEvent: (event) => ui.push(event) } });
   const results = requests[1].messages.filter((message) => message.role === "tool");
   assert.equal(results.find((result) => result.toolCallId === "redact").content, "filtered");
@@ -376,7 +406,8 @@ for (const stage of ["pre_tool", "post_tool"]) {
     const file = join(ws.dir, "result.txt");
     const end = join(ws.dir, "tool-end");
     const stop = join(ws.dir, "stop");
-    const hooks = new HookManager();
+    const sandbox = new SandboxManager("off", [], ws.dir);
+    const hooks = new HookManager({ workspace: ws.dir, sandbox });
     const events = [];
     await hooks.loadHooks([
       { event: stage, command: `printf ready > '${ready}'; sleep 30` },
@@ -385,7 +416,7 @@ for (const stage of ["pre_tool", "post_tool"]) {
     ]);
 
     const result = runStandaloneTool({ id: "cancel", name: "writeFile", args: { path: "result.txt", content: "written" } }, {
-      prompt: "write a file", workspace: ws.dir, permissionMode: "accept-edits", hookManager: hooks,
+      prompt: "write a file", workspace: ws.dir, permissionMode: "accept-edits", sandboxManager: sandbox, hookManager: hooks,
       signal: controller.signal, ui: { onEvent: (event) => events.push(event) },
     });
     let started = false;

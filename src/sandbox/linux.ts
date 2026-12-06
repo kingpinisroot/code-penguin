@@ -1,11 +1,13 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
-import { constants, type BigIntStats } from "node:fs";
+import { accessSync, constants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
+import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
+import { SandboxFailure } from "./contract.js";
 
 const BWRAP = "/usr/bin/bwrap";
 const VISIBLE_WORKSPACE = "/workspace";
@@ -57,6 +59,9 @@ interface LinuxSandboxOptions {
   network: SandboxNetwork;
   toolEnvironment?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  runtimeMounts?: readonly RuntimeMount[];
+  runtimeLinks?: readonly RuntimeLink[];
+  runtimePathDirs?: readonly string[];
   denied: (absolute: string, relative: string) => boolean;
 }
 
@@ -89,7 +94,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
     "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
     ...(options.network !== "host" ? ["--unshare-net"] : []),
     "--new-session", "--die-with-parent", "--hostname", "code-penguin", "--cap-drop", "ALL", "--seccomp", "3",
-    "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+    "--clearenv", "--setenv", "PATH", ["/usr/bin", "/bin", ...(options.runtimePathDirs ?? [])].join(":"), "--setenv", "LANG", "C.UTF-8",
     "--setenv", "HOME", "/tmp/penguin-home", "--setenv", "TMPDIR", "/tmp",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/penguin-home",
     "--ro-bind", "/usr", "/usr",
@@ -188,6 +193,30 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
   if (!currentWorkspace.isDirectory() || currentWorkspace.dev !== workspaceInfo.dev || currentWorkspace.ino !== workspaceInfo.ino) {
     throw new Error("The project directory was replaced during sandbox setup. Reopen the project and retry.");
   }
+  const runtimeDirectories = new Set<string>();
+  const addParents = (target: string, includeTarget = false) => {
+    let current = includeTarget ? target : path.dirname(target);
+    while (current !== "/") {
+      runtimeDirectories.add(current);
+      current = path.dirname(current);
+    }
+  };
+  for (const mount of options.runtimeMounts ?? []) addParents(mount.destination, mount.directory);
+  for (const link of options.runtimeLinks ?? []) addParents(link.destination);
+  for (const directory of options.runtimePathDirs ?? []) addParents(directory, true);
+  const existingDirectories = new Set([
+    "/tmp", "/tmp/penguin-home", "/proc", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/workspace",
+    "/usr/local", "/usr/lib/wsl", "/etc",
+  ]);
+  for (const directory of [...runtimeDirectories].sort((a, b) => a.split(path.sep).length - b.split(path.sep).length)) {
+    if (!existingDirectories.has(directory)) args.push("--dir", directory);
+  }
+  for (const [index, mount] of (options.runtimeMounts ?? []).entries()) {
+    if (mount.directory) args.push("--dir", mount.destination);
+    else args.push("--file", "5", mount.destination);
+    args.push("--ro-bind-fd", String(6 + index), mount.destination);
+  }
+  for (const link of options.runtimeLinks ?? []) args.push("--symlink", link.target, link.destination);
   args.push("--remount-ro", "/", "--chdir", path.join(VISIBLE_WORKSPACE, path.relative(workspace, cwd)), "--");
   return args;
 }
@@ -197,28 +226,92 @@ export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>
 export async function spawnIsolated(
   command: string, argv: string[], options: LinuxSandboxOptions, stdin: "ignore" | "pipe",
 ): Promise<ToolChild> {
-  const args = await linuxSandboxArgs(options);
-  options.signal?.throwIfAborted();
-  const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
-    if (value === undefined) return [];
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0")) {
-      throw new Error("Invalid environment for isolated tool.");
+  const runtimeHandles = [] as Awaited<ReturnType<typeof fs.open>>[];
+  let child: ToolChild | undefined;
+  try {
+    for (const mount of options.runtimeMounts ?? []) {
+      const handle = await fs.open(mount.source,
+        constants.O_RDONLY | constants.O_NOFOLLOW | (mount.directory ? constants.O_DIRECTORY : 0));
+      const info = await handle.stat({ bigint: true });
+      if (info.dev.toString() !== mount.dev || info.ino.toString() !== mount.ino ||
+          (mount.directory ? !info.isDirectory() : !info.isFile())) {
+        await handle.close();
+        throw new Error(`Sandbox runtime path changed during setup: ${mount.source}`);
+      }
+      runtimeHandles.push(handle);
     }
-    return ["--setenv", name, value];
-  });
-  const child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
-    stdio: [stdin, "pipe", "pipe", "pipe", "pipe"],
-    env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-    detached: true,
-  }) as ToolChild;
-  const filter = child.stdio[3] as Writable;
-  // The launcher cannot run the target until it successfully loads the filter.
-  filter.on("error", () => {});
-  filter.end(seccompFilter());
-  // Keep the mount list below argv limits and pass any tool credentials out of band.
-  const config = child.stdio[4] as Writable;
-  config.on("error", () => {});
-  config.end([...args.slice(0, -1), ...variables].join("\0") + "\0");
-  await once(child, "spawn");
-  return child;
+    const args = await linuxSandboxArgs(options);
+    options.signal?.throwIfAborted();
+    const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
+      if (value === undefined) return [];
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || value.includes("\0")) {
+        throw new Error("Invalid environment for isolated tool.");
+      }
+      return ["--setenv", name, value];
+    });
+    for (const directory of options.runtimePathDirs ?? []) {
+      if (!path.isAbsolute(directory) || directory.includes("\0") || directory.includes(":")) {
+        throw new Error("Invalid sandbox runtime PATH directory.");
+      }
+    }
+    child = spawn(BWRAP, ["--args", "4", "--", command, ...argv], {
+      stdio: [stdin, "pipe", "pipe", "pipe", "pipe", "pipe", ...runtimeHandles.map(({ fd }) => fd)],
+      env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
+      detached: true,
+    }) as ToolChild;
+    const filter = child.stdio[3] as Writable;
+    // The launcher cannot run the target until it successfully loads the filter.
+    filter.on("error", () => {});
+    filter.end(seccompFilter());
+    const config = child.stdio[4] as Writable;
+    config.on("error", () => {});
+    config.end([...args.slice(0, -1), ...variables].join("\0") + "\0");
+    const emptyFile = (child.stdio as unknown as Array<Writable | Readable | null | undefined>)[5] as Writable;
+    emptyFile.on("error", () => {});
+    emptyFile.end();
+    await once(child, "spawn");
+    return child;
+  } finally {
+    await Promise.all(runtimeHandles.map((handle) => handle.close().catch(() => undefined)));
+  }
+}
+
+export class LinuxBubblewrapProvider implements SandboxProvider {
+  readonly name = "bubblewrap";
+
+  enforcement(policy: SandboxPolicy): EnforcementReport {
+    const required = ["process isolation", "workspace filesystem policy", "seccomp policy", policy.network === "blocked" ? "network isolation" : "host network policy"];
+    if (process.platform !== "linux" || process.arch !== "x64") {
+      return { provider: this.name, status: "unavailable", mode: policy.mode, network: policy.network,
+        required, enforced: [], missing: required, limitations: ["Bubblewrap requires Linux amd64."] };
+    }
+    try { accessSync(BWRAP, constants.X_OK); }
+    catch {
+      return { provider: this.name, status: "unavailable", mode: policy.mode, network: policy.network,
+        required, enforced: [], missing: required, limitations: [`Bubblewrap is not executable at ${BWRAP}.`] };
+    }
+    return { provider: this.name, status: "full", mode: policy.mode, network: policy.network,
+      required, enforced: required, missing: [],
+      limitations: policy.network === "host" ? ["Host networking is enabled by explicit sandbox policy."] : [] };
+  }
+
+  async execute(request: SandboxRequest, policy: SandboxPolicy): Promise<SandboxProcess> {
+    const report = this.enforcement(policy);
+    if (report.status === "unavailable") {
+      throw new SandboxFailure("backend-unavailable", report.limitations.join(" "), report);
+    }
+    if (policy.mode === "off") throw new SandboxFailure("backend-unavailable", "Bubblewrap cannot execute an off-mode policy.", report);
+    try {
+      return await spawnIsolated(request.command, request.args, {
+        workspace: policy.workspaceRoot, cwd: request.cwd, mode: policy.mode, network: policy.network,
+        signal: request.signal, toolEnvironment: request.toolEnvironment,
+        runtimeMounts: request.runtimeMounts, runtimeLinks: request.runtimeLinks, runtimePathDirs: request.runtimePathDirs,
+        denied: (absolute, relative) => policy.isPathDenied(absolute) || policy.isPathDenied(relative),
+      }, request.stdin);
+    } catch (error) {
+      if (error instanceof SandboxFailure) throw error;
+      if (request.signal?.aborted) throw error;
+      throw new SandboxFailure("setup-failed", `Sandbox setup failed: ${error instanceof Error ? error.message : String(error)}`, report);
+    }
+  }
 }
