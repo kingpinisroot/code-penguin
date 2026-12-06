@@ -54,7 +54,8 @@ test("help and version are successful and identify Code Penguin", async () => {
   assert.match(help.stdout, /Commands:/);
   const version = await invoke(["--version"]);
   assert.equal(version.code, 0);
-  assert.match(version.stdout, /penguin version 0\.2\.3/);
+  const metadata = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  assert.equal(version.stdout.trim(), `penguin version ${metadata.version}`);
 });
 
 test("mock run emits one JSON result and persists a resumable session", async (t) => {

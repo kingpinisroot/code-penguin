@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverProviderModels, normalizePalette, startDesktop } from "./dist/desktop/server.mjs";
+import { modelsForProviderUpdate, pinnedProviderModels, normalizePalette, startDesktop } from "./dist/desktop/server.mjs";
 
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
@@ -192,36 +192,46 @@ else {
             return { provider, model };
           });
           next.defaults = { ...next.defaults, fallbacks };
-        } else if (update.kind === "provider" || update.kind === "removeProvider") {
+        } else if (["provider", "removeProvider", "providerModelList"].includes(update.kind)) {
           const id = field(update.id, 63);
           if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
           const list = next.providers ?? [];
           const index = list.findIndex((item) => item.id === id);
           if (update.kind === "removeProvider") {
             if (index >= 0) list.splice(index, 1);
+          } else if (update.kind === "providerModelList") {
+            if (index < 0 || !Array.isArray(update.models) || update.models.some((name) => !field(name, 200))) {
+              throw new Error("Choose a saved provider and valid model list.");
+            }
+            list[index] = { ...list[index], manualModels: list[index].manualModels ?? list[index].models, models: update.models, modelDiscovery: "discovered" };
           } else {
             const label = field(update.label, 80);
             const kind = field(update.protocol);
             const baseUrl = endpoint(update.baseUrl);
-            let models = [...new Set(field(update.models, 250_000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
+            const entered = [...new Set(field(update.models, 250_000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
             const apiKey = field(update.key, 4000);
             if (!label || !kinds.has(kind)) throw new Error("Enter a name and a supported provider type.");
             const previous = list[index];
+            const sameModels = previous && JSON.stringify(entered) === JSON.stringify(previous.models);
+            const manualModels = sameModels ? previous.manualModels ?? previous.models : entered;
             let encrypted = previous?.kind === kind && previous?.baseUrl === baseUrl ? previous.encrypted : undefined;
             if (update.clearKey) encrypted = undefined;
             if (apiKey) {
               if (!keyStorage()) throw new Error("Unlock a system keyring to save an API key, or launch with an environment key.");
               encrypted = safeStorage.encryptString(apiKey).toString("base64");
             }
-            if (!models.length || update.discover === true) {
-              try {
-                const secret = apiKey || (encrypted && keyStorage() ? safeStorage.decryptString(Buffer.from(encrypted, "base64")) : undefined);
-                models = await discoverProviderModels(kind, baseUrl, secret);
-              } catch {
-                throw new Error("Model discovery failed. Check the endpoint and credential, or enter model IDs manually.");
-              }
+            const credentialChanged = Boolean(apiKey || update.clearKey);
+            let secret = apiKey || undefined;
+            if (!secret && encrypted && (!entered.length || update.discover === true)) {
+              try { secret = await preferences.key(id); }
+              catch { throw new Error("Unlock the desktop keyring to refresh the model list."); }
             }
-            const entry = { id, label, kind, baseUrl, models, encrypted };
+            let modelDiscovery = sameModels && !credentialChanged ? previous.modelDiscovery : undefined;
+            const models = await modelsForProviderUpdate({ kind, baseUrl, models: entered, manualModels }, {
+              apiKey: secret, credentialChanged, force: update.discover === true, pinned: pinnedProviderModels(next.defaults, id),
+              onDiscovery: (result) => { modelDiscovery = result; },
+            });
+            const entry = { id, label, kind, baseUrl, models, manualModels, encrypted, modelDiscovery };
             if (index >= 0) list[index] = entry;
             else list.push(entry);
           }
@@ -251,6 +261,9 @@ else {
             const serverConfig = transport === "http"
               ? { transport, url, disabled: update.disabled === true }
               : { transport, command, args, cwd: workspace, disabled: update.disabled === true };
+            const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
+            if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw new Error("Choose a valid MCP catalog ID.");
+            if (catalogId) serverConfig.catalogId = catalogId;
             const authType = transport === "http" ? field(update.authType) : "";
             const authHeaderName = authType === "header" ? field(update.authHeaderName, 100) : "";
             const authEnv = transport === "stdio" ? field(update.authEnv, 100) : "";

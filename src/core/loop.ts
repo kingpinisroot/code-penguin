@@ -5,6 +5,7 @@ import {
   PROVIDER_REGISTRY,
   resolveProvider,
   type ChatMessage,
+  type ChatRequest,
   type LlmProvider,
   type ProviderToolCall,
   type ProviderToolSpec,
@@ -61,6 +62,9 @@ export interface AgentLoopOptions {
   projectContext?: ProjectContext;
   penguinHome?: string;
   temperature?: number;
+  reasoning?: ChatRequest["reasoning"];
+  goal?: string;
+  initialTool?: ProviderToolCall;
   permissionMode?: PermissionMode;
   permissionEngine?: PermissionEngine;
   sandboxManager?: SandboxManager;
@@ -170,7 +174,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     isolation: sandbox.getMode() === "off"
       ? "Shells run on the host by explicit configuration."
       : `Bubblewrap required for shell tools. Project mount /workspace (${sandbox.getMode()}). Shell network: ${sandbox.network}. Setup failure blocks shell execution.`,
-    tools: toolSpecs.map(({ name }) => name), request: opts.prompt, history: history.length > 0,
+    tools: toolSpecs.map(({ name }) => name), request: opts.prompt, history: history.length > 0, goal: opts.goal,
     role: opts.systemPrompt, agent: opts.agentSettings, project: opts.projectContext,
     projectFiles: files.project, userFiles: files.user, memoryDirectory: opts.memoryDirectory,
     sources: opts.sources, skills: opts.skills, selectedSkill: opts.selectedSkill,
@@ -195,8 +199,22 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   let contextTokensSource: ResponseMetadata["contextTokensSource"] | undefined;
   let turns = 0;
   let stopReason: LoopResult["stopReason"] = "complete";
+  const runCall = async (call: ProviderToolCall) => {
+    const toolResult = await runOneTool(call, {
+      opts, workspace, permissionMode, permissions, plan, sandbox, hooks, env, tools, turns, provider, memory,
+    });
+    const message: ChatMessage = { role: "tool", content: toolResult.content, toolCallId: call.id };
+    messages.push(message);
+    await opts.onMessage?.(message, { turn: turns });
+  };
 
   try {
+    if (opts.initialTool && !opts.signal?.aborted) {
+      const delegation: ChatMessage = { role: "assistant", content: "", toolCalls: [opts.initialTool] };
+      messages.push(delegation);
+      await opts.onMessage?.(delegation, { turn: turns });
+      await runCall(opts.initialTool);
+    }
     while (turns < maxTurns) {
       if (opts.signal?.aborted) {
         stopReason = "aborted";
@@ -216,6 +234,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         tools: toolSpecs.length > 0 ? toolSpecs : undefined,
         model: opts.model,
         temperature: opts.temperature,
+        reasoning: opts.reasoning,
         signal: opts.signal,
         onDelta: opts.onDelta ? (text) => opts.onDelta?.(text, turns) : undefined,
         onReasoning: opts.onReasoning ? (text) => opts.onReasoning?.(turns, text) : undefined,
@@ -280,29 +299,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
 
       if (!calls.size) break;
 
-      for (const call of calls.values()) {
-        const toolResult = await runOneTool(call, {
-          opts,
-          workspace,
-          permissionMode,
-          permissions,
-          plan,
-          sandbox,
-          hooks,
-          env,
-          tools,
-          turns,
-          provider,
-          memory,
-        });
-        const message: ChatMessage = {
-          role: "tool",
-          content: toolResult.content,
-          toolCallId: call.id,
-        };
-        messages.push(message);
-        await opts.onMessage?.(message, { turn: turns });
-      }
+      for (const call of calls.values()) await runCall(call);
       if (opts.signal?.aborted) {
         stopReason = "aborted";
         break;
@@ -634,6 +631,7 @@ async function runSubagentTask(
     model: ctx.opts.model,
     maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
     temperature: ctx.opts.temperature,
+    reasoning: ctx.opts.reasoning,
     ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
     permissionEngine: ctx.permissions,
     sandboxManager: ctx.sandbox,

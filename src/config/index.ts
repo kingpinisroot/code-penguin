@@ -12,6 +12,7 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
+import { isReasoningMode, type ReasoningMode } from "../llm/reasoning.js";
 
 export const PENGUIN_CONFIG_FILE_NAME = "penguin.json";
 export const PROJECT_CONFIG_DIR = ".penguin";
@@ -35,7 +36,8 @@ export interface ModelConfig {
   name?: string;
   apiKeyEnv?: string;
   temperature?: number;
-  fallbacks?: Array<Omit<ModelConfig, "fallbacks" | "temperature">>;
+  reasoning?: ReasoningMode;
+  fallbacks?: Array<Omit<ModelConfig, "fallbacks" | "temperature" | "reasoning">>;
 }
 
 export interface PermissionsConfig {
@@ -62,6 +64,7 @@ export interface HookDef {
 
 export interface McpServerConfig {
   transport: "stdio" | "http";
+  catalogId?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -333,6 +336,9 @@ function validateConfig(
     if (temperature !== undefined && typeof temperature !== "number") {
       throw new ConfigError(`${source}: "model.temperature" must be a number`, source);
     }
+    if (model.reasoning !== undefined && !isReasoningMode(model.reasoning)) {
+      throw new ConfigError(`${source}: "model.reasoning" must be default, low, medium, or high`, source);
+    }
     if (model.fallbacks !== undefined) {
       if (!Array.isArray(model.fallbacks) || model.fallbacks.length > 10) {
         throw new ConfigError(`${source}: "model.fallbacks" must contain up to 10 provider targets`, source);
@@ -415,6 +421,9 @@ function validateConfig(
     for (const [name, raw] of Object.entries(mcpServers)) {
       if (!isPlainObject(raw)) throw new ConfigError(`${source}: MCP server "${name}" must be an object`, source);
       const server = raw as unknown as McpServerConfig;
+      if (server.catalogId !== undefined && (typeof server.catalogId !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(server.catalogId))) {
+        throw new ConfigError(`${source}: MCP server "${name}" has an invalid catalog ID`, source);
+      }
       if (!["stdio", "http"].includes(server.transport)) {
         throw new ConfigError(`${source}: MCP server "${name}" has an unsupported transport`, source);
       }

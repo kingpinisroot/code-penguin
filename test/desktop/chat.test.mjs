@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { startDesktop } from "../../dist/desktop/server.mjs";
+import { modelsForProviderUpdate, startDesktop } from "../../dist/desktop/server.mjs";
 import { chatTimeline } from "../../src/desktop/chat.ts";
+import { appendSessionEvent, loadSession } from "../../src/sessions/index.ts";
+import { sessionHistory } from "../../src/cli.ts";
 
 test("chat timelines, slash commands, streaming, and sidebar actions share session context", { timeout: 15_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-chat-"));
@@ -28,9 +30,22 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   }));
 
   const requests = [];
+  const modelKeys = [];
+  const savedKey = "fixture-secret-for-model-refresh";
   let alternate = 0;
   let hold = false;
   const provider = createServer(async (request, response) => {
+    if (request.url === "/v1/models") {
+      modelKeys.push(request.headers.authorization);
+      response.setHeader("Content-Type", "application/json");
+      if (request.headers.authorization === "Bearer bad-key") {
+        response.writeHead(401);
+        response.end(JSON.stringify({ error: "Rejected bad-key" }));
+      } else {
+        response.end(JSON.stringify({ data: [{ id: "discovered" }, { id: request.headers.authorization.slice(7) }] }));
+      }
+      return;
+    }
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const input = JSON.parse(Buffer.concat(chunks).toString());
@@ -61,15 +76,27 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   await writeFile(join(home, "penguin.json"), JSON.stringify({
     version: 1, model: { provider: "openai-compatible", name: "fixture",
       baseUrl: `http://127.0.0.1:${provider.address().port}/v1` },
+    mcpServers: { bravo: { catalogId: "brave-search", transport: "stdio", command: "unavailable-fixture", disabled: true } },
   }));
   const projects = [
     { id: "one", workspace, name: "First project", sources: [] },
     { id: "two", workspace: otherWorkspace, name: "Second project", sources: [] },
   ];
   const opened = [];
+  const profile = { id: "profile-fixture", label: "Fixture", kind: "openai", models: ["manual", "o3-mini", "old-model"],
+    manualModels: ["manual", "o3-mini"], baseUrl: `http://127.0.0.1:${provider.address().port}/v1` };
+  const defaults = { fallbacks: [{ provider: profile.id, model: "old-model" }] };
+  let credential = savedKey;
   const { url, server } = await startDesktop({
     cwd: workspace, trustProject: true,
-    preferences: { get: () => ({ projects, activeProjectId: "one" }), keyStorage: () => false },
+    preferences: {
+      get: () => ({ projects, activeProjectId: "one", providers: [profile], defaults }),
+      key: async () => credential, keyStorage: () => false,
+      async save({ kind, models }) {
+        assert.equal(kind, "providerModelList");
+        profile.models = models;
+      },
+    },
     openWorkspaceFolder: async (folder) => { opened.push(folder); },
   });
   t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
@@ -90,6 +117,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const firstCatalog = await (await send("/api/commands?projectId=one")).json();
   assert.ok(firstCatalog.commands.some(({ name }) => name === "ponytail"));
   assert.ok(firstCatalog.commands.some(({ name, requiresSession }) => name === "continue" && requiresSession));
+  const nativeNames = firstCatalog.commands.filter(({ kind }) => kind === "native").map(({ name }) => name);
+  assert.deepEqual(nativeNames, ["compact", "fork", "model", "subagent", "mcp", "plugins", "save", "goal", "reasoning"]);
   const otherCatalog = await (await send("/api/commands?projectId=two")).json();
   assert.ok(otherCatalog.commands.some(({ name }) => name === "project-review"));
   assert.equal((await send("/api/run", "POST", { prompt: "/continue" })).status, 400);
@@ -207,6 +236,17 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.equal(afterTools.timeline.find((item) => item.eventIndex === toolResult.assistantEventIndex).actions.length, 0);
   assert.deepEqual(afterTools.timeline.find((item) => item.eventIndex === first.eventIndex).variants, { selected: 2, count: 2 });
 
+  const laterUser = afterTools.timeline.find(({ content }) => content === "Follow the selected response.");
+  const edit = await send(chat + "/edit", "POST", { eventIndex: laterUser.eventIndex, content: "Edit this continuation." });
+  assert.equal(edit.status, 200);
+  const sameChat = await edit.json();
+  assert.equal(sameChat.id, id);
+  assert.deepEqual(anchor(sameChat).variants, { selected: 2, count: 3 });
+  assert.equal(sameChat.timeline.at(-1).eventIndex, laterUser.eventIndex);
+  assert.ok(sameChat.timeline.some(({ role, assistantEventIndex }) => role === "tool" && assistantEventIndex !== undefined));
+  await run({ prompt: "", session: id, continueSession: true });
+  assert.equal(requests.at(-1).messages.at(-1).content, "Edit this continuation.");
+
   const empty = await (await send("/api/sessions", "POST", { projectId: "two" })).json();
   const forkedEmpty = await (await send(`/api/sessions/${empty.id}/fork`, "POST", {})).json();
   assert.equal(forkedEmpty.parentSessionId, empty.id);
@@ -218,6 +258,102 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.equal(planned.command.name, "plan");
   assert.match(requests.at(-1).messages[0].content, /Permission mode: plan.*read-only/);
   assert.ok(requests.at(-1).tools.every(({ function: tool }) => !["bash", "writeFile", "task"].includes(tool.name)));
+
+  const invoke = async (prompt, settings = {}) => {
+    const events = await run({ prompt, session: id, ...settings });
+    return events.find(({ type }) => type === "command_result").data;
+  };
+  const beforeNative = requests.length;
+  assert.deepEqual((await invoke("/mcp")).servers, [{ name: "bravo", transport: "stdio", disabled: true }]);
+  const catalog = await (await send("/api/mcp/catalog?projectId=one")).json();
+  assert.deepEqual((await invoke("/mcp catalog")).catalog, catalog);
+  assert.equal(catalog.entries[0].installationStatus, "disabled");
+  assert.equal(catalog.entries[0].compatibility.runtimeStatus, "unchecked");
+  assert.equal(catalog.entries[0].configurations[0].transportSupported, true);
+  assert.equal(catalog.entries[0].authentication.environmentVariable, "BRAVE_API_KEY");
+  assert.deepEqual((await invoke("/plugins")).plugins, []);
+  assert.equal((await invoke("/save")).exportSessionId, id);
+  assert.ok((await (await send(chat + "/export")).text()).includes("Edit this continuation."));
+  assert.deepEqual((await invoke("/subagent")).agents.map(({ name }) => name), ["explore", "general"]);
+  assert.equal((await invoke("/goal Preserve the fixture.")).settings.goal, "Preserve the fixture.");
+  assert.equal((await invoke("/goal")).goal, "Preserve the fixture.");
+  const historyFixture = await loadSession({ id, penguinHome: home });
+  for (let turn = 0; turn < 17; turn++) {
+    await appendSessionEvent(historyFixture, { type: "user", role: "user", content: `Older fixture question ${turn}.` });
+    await appendSessionEvent(historyFixture, { type: "assistant", role: "assistant", content: `Older fixture answer ${turn}.` });
+  }
+  assert.equal((await invoke("/compact")).settings.compact, true);
+  assert.equal((await invoke("/model")).selection.model, "fixture");
+  await invoke("/model profile-fixture o3-mini");
+  const capability = await (await send(`/api/reasoning?session=${id}`)).json();
+  assert.deepEqual(capability.modes, ["default", "low", "medium", "high"]);
+  assert.equal((await invoke("/reasoning")).selected, "default");
+  assert.equal((await invoke("/reasoning high")).settings.reasoning, "high");
+  assert.equal(requests.length, beforeNative);
+  await run({ prompt: "Check saved runtime controls.", session: id });
+  assert.equal(requests.at(-1).reasoning_effort, "high");
+  assert.match(requests.at(-1).messages[0].content, /Preserve the fixture/);
+  assert.ok(requests.at(-1).messages.some(({ content }) => /messages were compacted/.test(content)));
+  assert.ok((await sessionDetails(id)).timeline.some(({ content }) => content === "Older fixture question 0."));
+  await run({ prompt: "Override effort for one run.", session: id, reasoning: "low" });
+  assert.equal(requests.at(-1).reasoning_effort, "low");
+  assert.equal((await sessionDetails(id)).settings.reasoning, "high");
+  await run({ prompt: "/subagent explore Inspect the fixture.", session: id, options: { "permission-mode": "bypass" } });
+  const delegated = (await sessionDetails(id)).timeline;
+  const call = delegated.findLast(({ toolCalls }) => toolCalls?.some(({ name }) => name === "task"));
+  const result = delegated.find(({ toolCallId }) => toolCallId === call.toolCalls[0].id);
+  assert.equal(JSON.parse(result.content).agent, "explore");
+  assert.equal(result.assistantEventIndex, call.eventIndex);
+  assert.ok(requests.some(({ messages }) => messages[0].content.includes('Penguin helper agent named "explore"')));
+  const forkResult = await invoke("/fork Command fork");
+  assert.notEqual(forkResult.session.id, id);
+  assert.equal((await sessionDetails(forkResult.session.id)).parentSessionId, id);
+  assert.equal((await invoke("/goal clear")).settings.goal, null);
+  assert.equal((await invoke("/compact off")).settings.compact, false);
+  assert.equal((await invoke("/model default")).settings.model, null);
+  const reset = await (await send(`/api/reasoning?session=${id}`)).json();
+  assert.deepEqual(reset.modes, ["default"]);
+  assert.equal(reset.selected, "high");
+  assert.equal(reset.effective, "default");
+
+  const refresh = `/api/providers/${profile.id}/models/refresh`;
+  const refreshed = await send(refresh, "POST");
+  assert.equal(refreshed.status, 200);
+  const list = await refreshed.json();
+  assert.deepEqual(list.models, ["manual", "o3-mini", "discovered", "old-model"]);
+  assert.equal(modelKeys.at(-1), "Bearer " + savedKey);
+  assert.ok(!JSON.stringify(list).includes(savedKey));
+  credential = "bad-key";
+  const failed = await send(refresh, "POST");
+  assert.equal(failed.status, 502);
+  assert.doesNotMatch(await failed.text(), /bad-key/);
+  assert.deepEqual(profile.models, list.models);
+  const keyUpdate = await modelsForProviderUpdate(profile, { apiKey: "new-key", credentialChanged: true, force: false, pinned: ["old-model"] });
+  assert.deepEqual(keyUpdate, list.models);
+  assert.equal(modelKeys.at(-1), "Bearer new-key");
+  const modelCalls = modelKeys.length;
+  assert.deepEqual(await modelsForProviderUpdate(profile, { credentialChanged: false, force: false, pinned: [] }), list.models);
+  assert.equal(modelKeys.length, modelCalls);
+  assert.deepEqual(await modelsForProviderUpdate(profile, { apiKey: "bad-key", credentialChanged: true, force: false, pinned: [] }), list.models);
+});
+
+test("resuming pairs tool results by saved call ID and keeps legacy positional pairing", () => {
+  const history = sessionHistory([
+    { role: "user", content: "Inspect both files." },
+    { role: "assistant", content: "", tool_calls: [
+      { id: "one", name: "readFile", args: { path: "one" } },
+      { id: "two", name: "readFile", args: { path: "two" } },
+    ] },
+    { role: "tool", content: "orphan", tool_call_id: "missing" },
+    { role: "tool", content: "two result", tool_call_id: "two" },
+    { role: "tool", content: "one result", tool_call_id: "one" },
+    { role: "assistant", content: "", tool_calls: [{ name: "readFile", args: { path: "legacy" } }] },
+    { role: "tool", content: "legacy result" },
+  ]);
+  assert.deepEqual(history.filter(({ role }) => role === "tool").map(({ content, toolCallId }) => [content, toolCallId]), [
+    ["two result", history[1].toolCalls[1].id], ["one result", history[1].toolCalls[0].id],
+    ["legacy result", history[4].toolCalls[0].id],
+  ]);
 });
 
 test("legacy tool results are linked to their assistant by event order", () => {

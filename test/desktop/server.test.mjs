@@ -156,7 +156,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
   }
 });
 
-test("desktop forks and edits into new chats and regenerates in place", { timeout: 15_000 }, async (t) => {
+test("desktop edits and regenerates in place and forks into a separate chat", { timeout: 15_000 }, async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-branches-"));
   const previous = process.env.PENGUIN_HOME;
   process.env.PENGUIN_HOME = join(temp, "state");
@@ -193,11 +193,13 @@ test("desktop forks and edits into new chats and regenerates in place", { timeou
   assert.ok(Object.keys(usage.tokenUsage.estimated).length > 0);
 
   const edited = await send(`/api/sessions/${created.id}/edit`, "POST", { eventIndex: userIndex, content: "Edited prompt" });
-  assert.equal(edited.status, 201);
-  const editedBranch = await edited.json();
-  assert.equal(editedBranch.branchType, "edit");
-  assert.deepEqual(editedBranch.messages.map(({ content }) => content), ["Edited prompt"]);
-  const editedRun = await send("/api/run", "POST", { session: editedBranch.id, projectId: boot.projectId, prompt: "", continueSession: true });
+  assert.equal(edited.status, 200);
+  const updated = await edited.json();
+  assert.equal(updated.id, created.id);
+  assert.equal(updated.title, original.title);
+  assert.equal(updated.branchType, undefined);
+  assert.deepEqual(updated.messages.map(({ content }) => content), ["Edited prompt"]);
+  const editedRun = await send("/api/run", "POST", { session: updated.id, projectId: boot.projectId, prompt: "", continueSession: true });
   assert.equal(editedRun.status, 200);
   for await (const _chunk of editedRun.body) { /* drain the branch run */ }
 
@@ -215,9 +217,11 @@ test("desktop forks and edits into new chats and regenerates in place", { timeou
   assert.match(forked.messages[0].content, /^Conversation hand-off/);
   assert.ok(!forked.messages[0].content.includes("Keep the original prompt"));
   const originalAfter = await (await send(`/api/sessions/${created.id}`)).json();
-  assert.deepEqual(originalAfter.events.slice(0, original.events.length), original.events);
+  assert.equal(originalAfter.messages[0].content, "Edited prompt");
+  assert.ok(originalAfter.messages.every(({ content }) => !content.includes("Keep the original prompt")));
   assert.equal(originalAfter.parentSessionId, undefined);
   assert.deepEqual(originalAfter.timeline.find(({ eventIndex }) => eventIndex === assistantIndex).variants, { selected: 2, count: 2 });
+  assert.equal((await (await send("/api/sessions")).json()).length, 2);
 });
 
 test("desktop plugin APIs install, grant, enable, and uninstall local plugins", { timeout: 15_000 }, async (t) => {
@@ -352,7 +356,7 @@ test("desktop bootstrap exposes MCP credential metadata without the stored value
     assert.deepEqual(boot.appearance, { theme: "light", accent: "purple", systemColor: "penguin" });
     assert.deepEqual(boot.mcp.find((server) => server.name === "testRemote"), {
       name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
-      hasAuth: true, disabled: false, custom: true,
+      hasAuth: true, disabled: false, custom: true, credentialSource: "keyring",
     });
   } finally {
     const closed = once(server, "close");

@@ -15,6 +15,7 @@ interface ContextOptions {
   isolation: string;
   tools: string[];
   request: string;
+  goal?: string;
   history: boolean;
   role?: string;
   agent?: AgentSettings;
@@ -60,6 +61,7 @@ export function buildPromptLayers(options: ContextOptions) {
     },
     task: {
       request: options.request, // The request is sent as a user message.
+      goal: options.goal,
       state: options.history ? "Continuing conversation history." : "Starting a new task.",
       permission: options.permission, isolation: options.isolation, tools: options.tools, role: options.role,
       skills: skillContext, selectedSkill: options.selectedSkill,
@@ -76,6 +78,7 @@ export function promptMessages(layers: ReturnType<typeof buildPromptLayers>): Ch
       project.memory, ...(project.sources.length ? ["Selected read-only sources. Use sourceList and sourceRead.", ...project.sources] : [])].filter(Boolean).join("\n"),
     ["Task context", task.state, `Permission mode: ${task.permission}. ${task.isolation}`,
       `Available tools: ${task.tools.join(", ") || "none"}`, task.role,
+      task.goal && `User's conversation goal (subject to protected rules):\n${task.goal}`,
       ...(task.selectedSkill ? [`The user explicitly invoked the ${task.selectedSkill} skill for this request.`] : []), ...task.skills].filter(Boolean).join("\n"),
   ].join("\n\n") };
 }

@@ -26,6 +26,7 @@ import {
 } from "./errors.js";
 import { readProviderEvents, requestSignal } from "./stream.js";
 import { listModels } from "./models.js";
+import { reasoningEffort } from "./reasoning.js";
 import { retryProviderRequest } from "./routing.js";
 
 export interface AnthropicOptions {
@@ -102,6 +103,8 @@ export class AnthropicProvider implements LlmProvider {
       messages,
     };
     if (system) body.system = system;
+    const effort = reasoningEffort(this.id, model, req.reasoning);
+    if (effort) body.output_config = { effort };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
     }

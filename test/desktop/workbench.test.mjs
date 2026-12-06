@@ -56,6 +56,62 @@ async function browserPage(t, profile) {
   return { send, evaluate };
 }
 
+test("sandbox settings report saved enforcement and keep unsaved runtime grants during a probe",
+  { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-sandbox-settings-"));
+    const workspace = join(root, "project");
+    const home = join(root, "state");
+    await mkdir(workspace);
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = home;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    await waitFor(() => evaluate(`!document.querySelector("#new").disabled`), "desktop bootstrap");
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click();`);
+    const form = 'document.querySelector("#sandbox-settings")';
+    const field = `${form}.elements.runtimeExecutables`;
+    const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
+    const probe = () => evaluate('document.querySelector("#probe-sandbox").click()');
+    const save = () => evaluate(`${form}.requestSubmit()`);
+    const setGrant = (value) => evaluate(`${field}.value = ${JSON.stringify(value)}`);
+    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Test the saved settings"), "unverified sandbox");
+    assert.match(await status("sandbox-mcp-status"), /blocked by the saved policy/);
+    assert.equal(await evaluate('document.querySelector("#sandbox-diagnostic").getAttribute("role")'), "status");
+
+    await setGrant("relative/tool");
+    await probe();
+    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Full enforcement verified"), "successful probe");
+    assert.equal(await evaluate(`${field}.value`), "relative/tool");
+    await save();
+    await waitFor(async () => (await status("sandbox-save-error")).includes("absolute paths"), "inline runtime path error");
+    assert.equal(await evaluate(`${field}.value`), "relative/tool");
+
+    const missing = join(root, "missing-runtime");
+    await setGrant(missing);
+    await evaluate(`${form}.elements.allowExternalMcp.checked = true`);
+    await save();
+    await waitFor(async () => (await status("sandbox-mcp-status")).includes("HTTP MCP enforcement is partial"), "HTTP enforcement");
+    assert.match(await status("runtime-sandbox-summary"), /Shell network blocked/);
+    assert.equal(await status("sandbox-save-error"), "");
+    await probe();
+    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Isolation test blocked"), "blocked probe");
+    assert.ok((await status("sandbox-diagnostic")).includes(missing));
+
+    await evaluate(`${form}.elements.mode.value = "off"; ${form}.elements.allowExternalMcp.checked = false`);
+    await save();
+    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Partial enforcement"), "host enforcement");
+    assert.match(await status("runtime-sandbox-summary"), /Host execution/);
+    assert.match(await status("sandbox-mcp-status"), /Configured MCP integrations are allowed/);
+    assert.equal(await evaluate(`${field}.value`), missing);
+  });
+
 test("workbench scrolls without chrome and keeps live reasoning on navigable response variants",
   { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "penguin-workbench-"));
@@ -72,11 +128,44 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
 
     const continueReasoning = Promise.withResolvers();
     const finish = Promise.withResolvers();
+    const refreshModels = Promise.withResolvers();
+    const chatRequests = [];
+    let mcpRequests = 0;
+    let modelRequests = 0;
     const provider = createServer(async (request, response) => {
-      for await (const _chunk of request) { /* allow the provider request body to finish */ }
+      if (request.url === "/v1/models") {
+        modelRequests++;
+        if (modelRequests === 1) {
+          await refreshModels.promise;
+          response.writeHead(401);
+          response.end("Unauthorized");
+          return;
+        }
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ data: [{ id: "discovered-model" }] }));
+        return;
+      }
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const input = JSON.parse(Buffer.concat(chunks).toString());
+      if (request.url === "/mcp") {
+        mcpRequests++;
+        if (input.id === undefined) { response.writeHead(202).end(); return; }
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: input.id, result: input.method === "initialize"
+          ? { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+          : { tools: [] } }));
+        return;
+      }
+      chatRequests.push(input);
+      if (!input.stream) {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ choices: [{ message: { content: "A handoff for this fork." } }] }));
+        return;
+      }
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ model: "fixture-alternative", choices: [{ delta, finish_reason }] })}\n\n`;
-      response.write(chunk({ reasoning_content: "First thought" }));
+      response.write(chunk({ reasoning_content: "**First thought**" }));
       await continueReasoning.promise;
       response.write(chunk({ reasoning_content: " with a second thought" }));
       await finish.promise;
@@ -87,11 +176,17 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     t.after(() => {
       continueReasoning.resolve();
       finish.resolve();
+      refreshModels.resolve();
       return new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); });
     });
     await mkdir(home);
+    const endpoint = `http://127.0.0.1:${provider.address().port}`;
     await writeFile(join(home, "penguin.json"), JSON.stringify({
-      model: { provider: "openai-compatible", name: "fixture", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` },
+      model: { provider: "openai", name: "o3-mini", baseUrl: endpoint + "/v1" },
+      mcpServers: {
+        "local-fixture": { transport: "http", url: endpoint + "/mcp" },
+        "brave-fixture": { catalogId: "brave-search", transport: "stdio", command: "unused-server", authEnv: "BRAVE_API_KEY", disabled: true },
+      },
     }));
     const projectId = "workbench";
     const projects = Array.from({ length: 14 }, (_, index) => ({
@@ -111,9 +206,14 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     });
 
     let appearance;
+    const profile = { id: "profile-fixture", label: "Fixture provider", kind: "openai", baseUrl: endpoint + "/v1",
+      models: ["o3-mini", "manual-model", "fallback-model"], manualModels: ["manual-model"] };
+    const defaults = { provider: profile.id, model: "o3-mini", fallbacks: [{ provider: profile.id, model: "fallback-model" }] };
     const { url, server } = await startDesktop({ cwd: workspace,
-      preferences: { get: () => ({ projects, activeProjectId: projectId, appearance }), keyStorage: () => false,
+      preferences: { get: () => ({ projects, activeProjectId: projectId, appearance, providers: [profile], defaults }),
+        key: async () => "fixture-provider-key", keyStorage: () => false,
         async save(update) {
+          if (update.kind === "providerModelList") { profile.models = update.models; return; }
           assert.equal(update.kind, "appearance");
           appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
         } },
@@ -127,6 +227,31 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       await waitFor(() => evaluate(`!!document.querySelector(".message.assistant")`), "saved chat");
     };
     await openChat();
+    await evaluate(`(() => {
+      const search = document.querySelector("#search");
+      search.value = "Workbench";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".session-row .session span")].map((node) => node.textContent)`), ["Workbench fixture"]);
+    await evaluate(`document.querySelector("#search").value = "";
+      document.querySelector("#search").dispatchEvent(new Event("input", { bubbles: true }));
+      const prompt = document.querySelector("#prompt");
+      prompt.value = "/";
+      prompt.setSelectionRange(1, 1);
+      prompt.dispatchEvent(new Event("input", { bubbles: true }));`);
+    await waitFor(() => evaluate(`document.querySelector("#slash-palette").textContent.includes("/reasoning")`), "slash autocomplete");
+    const visibleCommands = await evaluate(`[...document.querySelectorAll(".slash-name")].map((node) => node.textContent)`);
+    for (const command of ["compact", "fork", "model", "subagent", "mcp", "plugins", "save", "goal", "reasoning", "continue"]) {
+      assert.ok(visibleCommands.includes("/" + command), command);
+    }
+    await evaluate(`document.querySelector("#slash-palette button:has(code)").click(); document.querySelector("#prompt").value = "";`);
+    await waitFor(() => evaluate(`Array.from(document.querySelector("#reasoning-mode").options).some(({ value }) => value === "high")`), "supported reasoning modes");
+    await evaluate(`document.querySelector("#reasoning-picker summary").click();
+      const mode = document.querySelector("#reasoning-mode");
+      mode.value = "high";
+      mode.dispatchEvent(new Event("change"));
+      document.querySelector("#save-chat-reasoning").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Chat reasoning effort saved."`), "saved chat effort");
     await evaluate(`document.querySelector("#project-picker").open = true`);
     for (const selector of ["#scroll", "#sessions", "#project-menu"]) {
       const scroll = await evaluate(`(() => {
@@ -173,19 +298,27 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     })()`), ["none", true]);
 
     await evaluate(`document.querySelector('[aria-label="Regenerate this response"]').click()`);
-    await waitFor(() => evaluate(`document.querySelector(".pending .reasoning-body")?.textContent === "First thought"`), "early reasoning");
+    try {
+      await waitFor(() => evaluate(`document.querySelector(".pending .reasoning-body strong")?.textContent === "First thought"`), "early reasoning Markdown");
+    } catch (error) {
+      const observed = await evaluate(`({ status: document.querySelector("#run-status").textContent,
+        alert: document.querySelector("#alert span").textContent,
+        reasoning: document.querySelector(".pending .reasoning-body")?.innerHTML })`);
+      throw new Error(`${error.message}: ${JSON.stringify(observed)}, ${chatRequests.length} provider requests`);
+    }
     await evaluate(`document.querySelector(".pending .reasoning summary").click()`);
     continueReasoning.resolve();
     await waitFor(() => evaluate(`document.querySelector(".pending .reasoning").open &&
-      document.querySelector(".pending .reasoning-body").textContent === "First thought with a second thought"`), "updated expanded reasoning");
+      document.querySelector(".pending .reasoning-body").textContent.trim() === "First thought with a second thought"`), "updated expanded reasoning");
     finish.resolve();
     await waitFor(() => evaluate(`!!document.querySelector('[aria-label="Previous response"]:enabled')`), "committed alternative");
+    assert.equal(chatRequests.at(-1).reasoning_effort, "high");
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
       document.querySelector(".message.assistant .reasoning").open &&
       document.querySelectorAll(".message.assistant").length === 1`));
     await evaluate(`document.querySelector('[aria-label="Previous response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector(".response-variants")?.textContent.includes("A1")`), "previous alternative");
-    assert.equal(await evaluate(`document.querySelector(".reasoning-body").textContent`), "Original reasoning.");
+    assert.equal(await evaluate(`document.querySelector(".reasoning-body").textContent.trim()`), "Original reasoning.");
     assert.match(await evaluate(`document.querySelector(".response-model").textContent`), /fixture-original/);
     await evaluate(`document.querySelector('[aria-label="Next response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector('[aria-label="Previous response"]:enabled')`), "next alternative");
@@ -195,6 +328,15 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await openChat();
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
       document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+    await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#mcp-catalog-tab").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#mcp-catalog-list").textContent.includes("Brave Search")`), "catalog loaded");
+    await waitFor(() => evaluate(`document.querySelector(".catalog-logo img")?.naturalWidth > 0`), "bundled provider logo");
+    assert.match(await evaluate(`document.querySelector("#mcp-catalog-list").textContent`), /Configured and disabled.*BRAVE_API_KEY/);
+    const callsBeforeProbe = mcpRequests;
+    await evaluate(`document.querySelector("#mcp-configured-tab").click(); document.querySelector("#discover").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#servers").textContent.includes("Blocked by sandbox policy")`), "blocked connection state");
+    assert.equal(mcpRequests, callsBeforeProbe);
+    assert.equal(await evaluate(`document.querySelector("#mcp-catalog-list a").protocol`), "https:");
     await evaluate(`document.querySelector('[data-view="settings"]').click()`);
     await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
@@ -213,8 +355,22 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
     await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#probe-sandbox").click()`);
-    await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes('"available"')`), "sandbox diagnostic");
+    await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes("Full enforcement verified")`), "sandbox diagnostic");
+    await evaluate(`const policy = document.querySelector("#sandbox-settings");
+      policy.elements.allowExternalMcp.checked = true;
+      policy.requestSubmit();`);
+    await waitFor(() => evaluate(`document.querySelector("#sandbox-mcp-status").textContent.includes("partial")`), "MCP policy approval");
+    await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#discover").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#servers").textContent.includes("Connected at last check")`), "real MCP check");
+    assert.ok(mcpRequests > callsBeforeProbe);
+    await evaluate(`document.querySelector('[data-view="settings"]').click();`);
     await evaluate(`document.querySelector('[data-settings="general"]').click();
+      const picker = document.querySelector("#palette-color");
+      picker.value = "#456789";
+      picker.dispatchEvent(new Event("input", { bubbles: true }));`);
+    assert.equal(await evaluate(`document.querySelector("#palette-hex").value`), "#456789");
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector("#appearance-preview")).backgroundColor`), "rgb(69, 103, 137)");
+    await evaluate(`
       const field = document.querySelector("#palette-hex");
       field.value = "#123456";
       field.dispatchEvent(new Event("input", { bubbles: true }));`);
@@ -245,9 +401,47 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
     assert.ok(await evaluate(`document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="general"]').click();
+      document.querySelector("#providers [data-provider-id] button").click();`);
+    await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
+    refreshModels.resolve();
+    await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Model discovery failed")`), "model refresh error");
+    await evaluate(`document.querySelector("#providers [data-provider-id] button").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#providers").textContent.includes("discovered-model")`), "model refresh success");
+    assert.deepEqual(profile.models, ["manual-model", "discovered-model", "fallback-model", "o3-mini"]);
     await evaluate(`document.querySelector('[data-view="chat"]').click()`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");
     assert.ok(await evaluate(`document.documentElement.scrollHeight === innerHeight &&
       document.querySelector(".composer-wrap").getBoundingClientRect().bottom <= innerHeight`));
+
+    await evaluate(`const goalPrompt = document.querySelector("#prompt");
+      goalPrompt.value = "/go"; goalPrompt.setSelectionRange(3, 3);
+      goalPrompt.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector("#slash-palette button").click();
+      goalPrompt.value += "Keep the workbench fixture";
+      document.querySelector("#composer").requestSubmit();`);
+    await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Conversation goal saved." &&
+      !document.querySelector("#new").disabled`), "native command result");
+    const chatsBeforeEdit = await evaluate(`document.querySelectorAll(".session-row").length`);
+    await waitFor(() => evaluate(`Array.from(document.querySelector("#reasoning-mode").options).some(({ value }) => value === "low")`), "per-run reasoning mode");
+    await evaluate(`document.querySelector("#reasoning-picker summary").click();
+      const mode = document.querySelector("#reasoning-mode");
+      mode.value = "low"; mode.dispatchEvent(new Event("change"));
+      document.querySelector("#reasoning-picker").open = false;`);
+    await evaluate(`document.querySelector('[aria-label="Edit this message"]').click();
+      document.querySelector('#dialog-form textarea[name="content"]').value = "Edited in this chat.";
+      document.querySelector("#dialog-form").requestSubmit();`);
+    await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
+      document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
+      document.querySelector(".message.assistant .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
+    assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
+    assert.equal(chatRequests.at(-1).reasoning_effort, "low");
+    assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "");
+    assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench fixture/);
+    await evaluate(`document.querySelector("#prompt").value = "/fork Workbench handoff"; document.querySelector("#composer").requestSubmit();`);
+    await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
+      document.querySelector(".message.handoff")?.textContent.includes("A handoff for this fork.")`), "forked chat with handoff");
+    assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit + 1);
+    assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench handoff/);
   });

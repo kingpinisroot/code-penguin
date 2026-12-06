@@ -27,6 +27,7 @@ const desktopOptions = {
     "src/desktop/index.html",
     "src/desktop/style.css",
     "src/desktop/penguin.svg",
+    "src/desktop/brave.svg",
   ],
   outdir: "dist/desktop",
   outExtension: { ".js": ".mjs" },

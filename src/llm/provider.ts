@@ -3,6 +3,8 @@
 // Anthropic, mock) returns the same normalized shape so the agent loop never
 // needs to know which backend it is talking to.
 
+import type { ReasoningMode } from "./reasoning.js";
+
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
 /** A single message in a chat conversation. */
@@ -70,6 +72,7 @@ export interface ChatRequest {
   tools?: LlmProviderTool[];
   model?: string;
   temperature?: number;
+  reasoning?: ReasoningMode;
   signal?: AbortSignal;
   onDelta?: (content: string) => void;
   /** Bounded cumulative readable reasoning for the current response. */

@@ -7,7 +7,7 @@ const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?$/;
 
 export interface ChatCommand {
   name: string;
-  kind: "continue" | "skill" | "plan" | "review";
+  kind: "continue" | "skill" | "plan" | "review" | "native";
   label: string;
   description: string;
   requiresSession: boolean;
@@ -25,6 +25,20 @@ export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]
     description: "Inspect the project and propose a plan with read-only tools.", requiresSession: false });
   commands.set("review", { name: "review", kind: "review", label: "Review code",
     description: "Review the requested code and report findings with read-only tools.", requiresSession: false });
+  const native = [
+    ["compact", "Compact context", "Use a shorter model context for this chat.", true],
+    ["fork", "Fork conversation", "Create a separate chat with a handoff.", true],
+    ["model", "Choose model", "Show the selection or set /model [provider] <model>.", false],
+    ["subagent", "Delegate to a helper", "List helpers or run /subagent <name> <task>.", false],
+    ["mcp", "MCP integrations", "List configured servers or use /mcp catalog.", false],
+    ["plugins", "Installed plugins", "List installed plugins and their status.", false],
+    ["save", "Save conversation", "Export this conversation as Markdown.", true],
+    ["goal", "Conversation goal", "Show, set, or clear this chat’s goal.", true],
+    ["reasoning", "Reasoning effort", "Show available modes or choose an effort for this chat.", false],
+  ] as const;
+  for (const [name, label, description, requiresSession] of native) {
+    commands.set(name, { name, kind: "native", label, description, requiresSession });
+  }
   const enabled = new Map(skills.filter((skill) => skill.enabled !== false).map((skill) => [skill.id, skill]));
   for (const [id, skill] of enabled) {
     if (COMMAND_NAME.test(id) && !commands.has(id)) {

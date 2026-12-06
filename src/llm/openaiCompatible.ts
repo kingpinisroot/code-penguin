@@ -25,6 +25,7 @@ import {
 import { readProviderEvents, requestSignal } from "./stream.js";
 import { retryProviderRequest } from "./routing.js";
 import { listModels } from "./models.js";
+import { reasoningEffort } from "./reasoning.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
 
@@ -86,7 +87,9 @@ export class OpenAICompatibleProvider implements LlmProvider {
       body.tools = req.tools.map(toWireTool);
       body.tool_choice = "auto";
     }
-    if (req.temperature !== undefined) {
+    const effort = reasoningEffort(this.id, model, req.reasoning);
+    if (effort) body.reasoning_effort = effort;
+    if (req.temperature !== undefined && !effort) {
       body.temperature = req.temperature;
     }
     if (req.onDelta || req.onReasoning) {

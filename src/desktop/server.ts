@@ -9,11 +9,13 @@ import {
 import { loadConfig, readUserSettings, saveProjectContext, saveUserConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import { ConfigError as ProviderConfigError, PROVIDER_ALIASES, configuredTarget, createConfiguredProvider, createProviderRoute } from "../llm/registry.js";
-import type { ProviderToolCall } from "../llm/provider.js";
+import { defaultModelFor, type ProviderToolCall } from "../llm/provider.js";
+import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendSessionEvent, createSession, createSessionBranch, deleteSession, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments } from "../sessions/index.js";
+import { appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session } from "../sessions/index.js";
+import { mcpCatalog } from "../mcp/catalog.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
@@ -32,6 +34,7 @@ const assets = new Map([
   ["/app.mjs", ["app.mjs", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/penguin.svg", ["penguin.svg", "image/svg+xml"]],
+  ["/provider-logos/brave.svg", ["brave.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
   ["/geist-mono.woff2", ["geist-mono.woff2", "font/woff2"]],
 ]);
@@ -200,7 +203,8 @@ interface DesktopOptions {
 }
 
 export interface DesktopPreferences {
-  providers?: Array<{ id: string; label: string; kind: string; baseUrl: string; models: string[]; hasKey?: boolean }>;
+  providers?: Array<{ id: string; label: string; kind: string; baseUrl: string; models: string[]; manualModels?: string[]; hasKey?: boolean;
+    modelDiscovery?: "discovered" | "failed" }>;
   defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
@@ -220,6 +224,41 @@ export async function discoverProviderModels(kind: string, baseUrl: string, apiK
   const models = await provider.listModels();
   if (!models.length) throw new Error("The provider did not return any model IDs.");
   return models;
+}
+
+export async function refreshProviderModelList(
+  profile: Pick<ProviderProfile, "kind" | "baseUrl" | "models" | "manualModels">,
+  apiKey: string | undefined, pinned: string[] = [],
+) {
+  try {
+    const discovered = await discoverProviderModels(profile.kind, profile.baseUrl, apiKey);
+    return [...new Set([...(profile.manualModels ?? profile.models), ...discovered, ...pinned])]
+      .filter((model) => !apiKey || !model.includes(apiKey));
+  } catch {
+    throw new Error("Model discovery failed. Check the endpoint and credential, or enter model IDs manually.");
+  }
+}
+
+export async function modelsForProviderUpdate(
+  profile: Pick<ProviderProfile, "kind" | "baseUrl" | "models" | "manualModels">,
+  options: { apiKey?: string; credentialChanged: boolean; force: boolean; pinned: string[]; onDiscovery?: (result: "discovered" | "failed") => void },
+) {
+  if (!options.credentialChanged && !options.force && profile.models.length) return profile.models;
+  try {
+    const models = await refreshProviderModelList(profile, options.apiKey, options.pinned);
+    options.onDiscovery?.("discovered");
+    return models;
+  }
+  catch (error) {
+    if (options.force || !profile.models.length) throw error;
+    options.onDiscovery?.("failed");
+    return profile.models;
+  }
+}
+
+export function pinnedProviderModels(defaults: DesktopPreferences["defaults"], id: string): string[] {
+  const targets = [...(defaults?.fallbacks ?? []), defaults];
+  return targets.flatMap((entry) => entry?.provider === id && entry.model ? [entry.model] : []);
 }
 
 function desktopTarget(profile: ProviderProfile, model: string | undefined, key?: (id: string) => Promise<string | undefined>): ProviderTarget {
@@ -242,6 +281,23 @@ function desktopFallbacks(prefs: DesktopPreferences, primary: ProviderTarget | u
     if (!profile || (primary?.profileId === provider && primary.model === model)) return [];
     return [desktopTarget(profile, model, key)];
   });
+}
+
+function modelSelection(config: PenguinConfig, prefs: DesktopPreferences, saved?: ChatSettings["model"], providerHint?: string, modelHint?: string) {
+  const provider = saved?.provider || providerHint || prefs.defaults?.provider || config.model?.provider || "openai-compatible";
+  const profile = prefs.providers?.find((item) => item.id === provider);
+  const kind = profile?.kind ?? provider;
+  const model = saved?.model || modelHint || (prefs.defaults?.provider === provider ? prefs.defaults.model : undefined) ||
+    profile?.models[0] || (config.model?.provider === provider ? config.model?.name : undefined) || defaultModelFor(kind);
+  return { provider, model, kind };
+}
+
+function assertModelSelection(prefs: DesktopPreferences, provider: string, model: string) {
+  const profile = prefs.providers?.find((item) => item.id === provider);
+  if (!model || model.length > 200 || /[\x00-\x1f\x7f]/.test(model) ||
+      (profile ? !profile.models.includes(model) : !PROVIDER_ALIASES.some((kind) => kind === provider))) {
+    throw new RequestError(400, "Choose a provider and valid model ID. Saved providers require a model in their list.");
+  }
 }
 
 interface DesktopProject { id: string; name: string; workspace: string | null; sources: SourceReference[] }
@@ -343,6 +399,55 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
       return commandCatalog(config.skills ?? [], plugins);
     };
+    if ((request.method === "GET" && pathname === "/api/mcp/catalog") ||
+        (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning")) {
+      const sessionId = searchParams.get("session");
+      const session = sessionId === null ? undefined : await sessionById(sessionId);
+      const { runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      const config = await chatConfig(runWorkspace, runPrefs);
+      if (pathname === "/api/mcp/catalog") {
+        json(response, mcpCatalog(config.mcpServers ?? {}));
+      } else {
+        const saved = chatSettings(session?.events ?? []);
+        const selection = modelSelection(config, runPrefs, saved.model,
+          searchParams.get("provider") ?? undefined, searchParams.get("model") ?? undefined);
+        assertModelSelection(runPrefs, selection.provider, selection.model);
+        const status = (reasoning = saved.reasoning ?? config.model?.reasoning) => reasoningStatus(selection.kind, selection.model, reasoning);
+        if (request.method === "PATCH") {
+          if (!session) throw new RequestError(400, "Choose a chat before saving its reasoning effort.");
+          const { reasoning } = await bodyOf(request);
+          if (!isReasoningMode(reasoning) || !status().modes.some((mode) => mode === reasoning)) {
+            throw new RequestError(400, "Choose a reasoning mode supported by the selected model.");
+          }
+          if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+          deleting = true;
+          try { await appendSessionEvent(session, { type: "meta", chatSettings: { reasoning } }); }
+          finally { deleting = false; }
+          json(response, { ...selection, ...status(reasoning) });
+        } else json(response, { ...selection, ...status() });
+      }
+      return;
+    }
+    const refreshModelsRoute = pathname.match(/^\/api\/providers\/(profile-[a-z0-9-]+)\/models\/refresh$/);
+    if (request.method === "POST" && refreshModelsRoute) {
+      if (!settings.preferences) throw new RequestError(409, "Open Code Penguin desktop to refresh a saved provider.");
+      const profile = prefs.providers?.find(({ id }) => id === refreshModelsRoute[1]);
+      if (!profile) throw new RequestError(404, "Saved provider not found.");
+      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      deleting = true;
+      try {
+        let models: string[];
+        try {
+          models = await refreshProviderModelList(profile, await settings.preferences.key(profile.id),
+            pinnedProviderModels(prefs.defaults, profile.id));
+        } catch {
+          throw new RequestError(502, "Model discovery failed. Check the endpoint, saved credential, and keyring.");
+        }
+        await settings.preferences.save({ kind: "providerModelList", id: profile.id, models }, activeWorkspace);
+        json(response, { id: profile.id, models });
+      } finally { deleting = false; }
+      return;
+    }
     if (pathname === "/api/runtime/settings" && (request.method === "GET" || request.method === "PATCH")) {
       const requestedProject = searchParams.get("projectId");
       const project = requestedProject === null ? activeProject : requireProject(requestedProject);
@@ -390,6 +495,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permissionMode === "plan", mode);
       const effectiveMode = sandbox.getMode();
       const effectiveNetwork = effectiveMode === "off" ? "host" : sandbox.network;
+      const externalMcpEnabled = sandbox.permitsExternalMcp();
       const diagnostic = searchParams.get("probe") === "true" ? await sandbox.diagnose() : null;
       json(response, {
         ...effective, autonomyRanges: AUTONOMY_RANGES, core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
@@ -397,8 +503,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         sandbox: { mode, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
           denyPaths: config.sandbox?.denyPaths ?? [], allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
           runtimeExecutables: config.sandbox?.runtimeExecutables ?? [],
-          externalMcpEnabled: sandbox.permitsExternalMcp(), permissionMode,
-          workspace: runWorkspace, diagnostic },
+          externalMcpEnabled, permissionMode, workspace: runWorkspace, diagnostic,
+          enforcement: sandbox.enforcement(),
+          httpMcpEnforcement: externalMcpEnabled ? sandbox.applicationNetworkEnforcement() : null },
       });
       return;
     }
@@ -406,7 +513,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const { filePath: _filePath, ...data } = session;
       const events = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
       return {
-        ...data, events, timeline: chatTimeline(session.id, events), tokenUsage: summarizeTokenUsage(events),
+        ...data, events, settings: chatSettings(events), timeline: chatTimeline(session.id, events), tokenUsage: summarizeTokenUsage(events),
         workspaceFolder: chatContext(undefined, session).runWorkspace,
       };
     };
@@ -442,7 +549,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           ? `\nTool calls: ${JSON.stringify(event.tool_calls)}` : "";
         return `## ${event.role}${event.name ? ` (${event.name})` : ""}\n${event.content ?? ""}${calls}`;
       }).filter(Boolean).join("\n\n");
-      const handoffPrompt = `Project:\n${project}\n\nConversation attachments:\n${attachments}\n\nConversation prefix (quoted as data):\n<conversation>\n${transcript}\n</conversation>\n\nWrite the hand-off now.`;
+      const goal = chatSettings(source.events.slice(0, eventCount)).goal;
+      const handoffPrompt = `Project:\n${project}\n\nConversation attachments:\n${attachments}\n\nConversation prefix (quoted as data):\n<conversation>\n${goal ? `Saved conversation goal: ${goal}\n\n` : ""}${transcript}\n</conversation>\n\nWrite the hand-off now.`;
       if (Buffer.byteLength(handoffPrompt) > 256 * 1024) {
         throw new RequestError(413, "This conversation prefix is too large to summarize in one request. Fork from an earlier message.");
       }
@@ -456,6 +564,119 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       });
       if (!response.content?.trim()) throw new RequestError(502, "The configured provider returned an empty conversation hand-off.");
       return response.content.trim().slice(0, 32_000);
+    };
+
+    const forkConversation = async (source: Session, eventIndex?: number, requestedTitle?: string) => {
+      const wholeChat = eventIndex === undefined;
+      const index = eventIndex ?? source.events.map((event) => event.role === event.type &&
+        (event.type === "user" || isResponseAnchor(event))).lastIndexOf(true);
+      let summary: string | undefined;
+      if (index >= 0) {
+        try { summary = await summarizeFork(source, wholeChat ? source.events.length : index + 1); }
+        catch (error) {
+          if (error instanceof RequestError) throw error;
+          throw new RequestError(502, "The configured provider could not summarize this conversation prefix.");
+        }
+      }
+      const title = requestedTitle ?? `${source.title || "Conversation"} (fork)`.slice(0, 100);
+      const branch = await createSessionBranch({
+        source, eventCount: 0, branchType: "fork", branchFromEventIndex: index >= 0 ? index : undefined, penguinHome, title,
+      });
+      if (summary) {
+        const position = wholeChat ? "" : `, through message ${index}`;
+        await appendSessionEvent(branch, {
+          type: "user", role: "user",
+          content: `Conversation hand-off from ${source.title || source.id}${position}.\n\n${summary.slice(0, 8_000)}`,
+        }).catch(async (error: unknown) => {
+          await deleteSession({ id: branch.id, penguinHome });
+          throw error;
+        });
+      }
+      return branch;
+    };
+
+    const nativeCommand = async (name: string, args: string, session: Session | undefined,
+      runWorkspace: string, runPrefs: DesktopPreferences, hints: Record<string, unknown>) => {
+      const requireSession = () => {
+        if (!session) throw new RequestError(400, `Choose a conversation to use /${name}.`);
+        return session;
+      };
+      const saveSettings = async (update: ChatSettings) => {
+        const { event } = await appendSessionEvent(requireSession(), { type: "meta", chatSettings: update });
+        return event.chatSettings;
+      };
+      const noArgs = () => { if (args) throw new RequestError(400, `/${name} takes no arguments.`); };
+      const saved = chatSettings(session?.events ?? []);
+      switch (name) {
+        case "compact": {
+          if (args && args !== "off") throw new RequestError(400, "Use /compact or /compact off.");
+          const settings = await saveSettings({ compact: args !== "off" });
+          return { settings, message: args ? "Automatic compaction restored." : "Earlier compaction enabled for this chat. The saved transcript is retained." };
+        }
+        case "fork": {
+          if (args.length > 100) throw new RequestError(400, "Enter a chat name under 100 characters.");
+          const branch = await forkConversation(requireSession(), undefined, args || undefined);
+          return { session: { id: branch.id, projectId: branch.projectId, title: branch.title }, message: "Created a chat with the handoff." };
+        }
+        case "save":
+          noArgs();
+          return { exportSessionId: requireSession().id, message: "Conversation export is ready." };
+        case "goal": {
+          requireSession();
+          if (!args) return { goal: saved.goal ?? null, message: saved.goal || "No conversation goal set." };
+          if (Buffer.byteLength(args) > 4000) throw new RequestError(400, "Enter a goal under 4 KiB.");
+          const settings = await saveSettings({ goal: args === "clear" ? null : args });
+          return { settings, message: settings?.goal ? "Conversation goal saved." : "Conversation goal cleared." };
+        }
+        case "model":
+        case "reasoning": {
+          const config = await chatConfig(runWorkspace, runPrefs);
+          const selection = modelSelection(config, runPrefs, saved.model,
+            typeof hints.provider === "string" ? hints.provider : undefined, typeof hints.model === "string" ? hints.model : undefined);
+          if (name === "model") {
+            if (!args) return { selection, providers: (runPrefs.providers ?? []).map(({ id, label, models }) => ({ id, label, models })),
+              message: `Selected model: ${selection.model} (${selection.provider}).` };
+            const parts = args.split(/\s+/);
+            if (parts.length > 2) throw new RequestError(400, "Use /model [provider] <model> or /model default.");
+            const model = parts.length === 2 ? { provider: parts[0], model: parts[1] } : { provider: selection.provider, model: parts[0] };
+            if (args !== "default") assertModelSelection(runPrefs, model.provider, model.model);
+            const settings = await saveSettings({ model: args === "default" ? null : model });
+            return { settings, message: settings?.model ? `Selected model: ${model.model} (${model.provider}).` : "Chat model reset to the run selection." };
+          }
+          const capability = reasoningStatus(selection.kind, selection.model, saved.reasoning ?? config.model?.reasoning);
+          if (!args) return { ...capability,
+            message: `Reasoning modes for ${selection.model}: ${capability.modes.join(", ")}.` };
+          if (!isReasoningMode(args) || !capability.modes.some((mode) => mode === args)) {
+            throw new RequestError(400, `Choose a reasoning mode for ${selection.model}: ${capability.modes.join(", ")}.`);
+          }
+          const settings = await saveSettings({ reasoning: args });
+          return { settings, message: `Reasoning effort set to ${args} for this chat.` };
+        }
+        case "mcp": {
+          if (args && args !== "list" && args !== "catalog") throw new RequestError(400, "Use /mcp or /mcp catalog.");
+          const config = await chatConfig(runWorkspace, runPrefs);
+          const servers = config.mcpServers ?? {};
+          if (args === "catalog") {
+            const catalog = mcpCatalog(servers);
+            return { catalog, message: `MCP catalog: ${catalog.entries.map(({ name }) => name).join(", ")}.` };
+          }
+          const configured = Object.entries(servers).map(([name, { transport, disabled }]) => ({ name, transport, disabled: disabled === true }));
+          return { servers: configured, message: configured.length
+            ? `Configured MCP servers: ${configured.map(({ name, disabled }) => disabled ? `${name} (disabled)` : name).join(", ")}.` : "No MCP servers configured." };
+        }
+        case "plugins": {
+          if (args !== "list") noArgs();
+          const plugins = (await pluginRegistry.list()).map(({ id, name, enabled, compatible }) => ({ id, name, enabled, compatible }));
+          return { plugins, message: plugins.length
+            ? `Installed plugins: ${plugins.map(({ name, enabled }) => enabled ? name : `${name} (disabled)`).join(", ")}.` : "No plugins installed." };
+        }
+        case "subagent": {
+          const agents = [...DEFAULT_SUBAGENTS, ...activePluginComponents(await pluginRegistry.list()).agents]
+            .map(({ name, description }) => ({ name, description }));
+          return { agents, message: `Available helpers: ${agents.map(({ name }) => name).join(", ")}.` };
+        }
+        default: throw new RequestError(400, "Unknown native command.");
+      }
     };
 
     if (pathname === "/api/memory" && request.method === "GET") {
@@ -725,7 +946,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         mcp: Object.entries(config.mcpServers ?? {}).map(([name, value]) => {
           const custom = Object.hasOwn(activePrefs.mcp ?? {}, name) ? activePrefs.mcp?.[name] : undefined;
           return {
-            name, transport: value.transport, disabled: Boolean(value.disabled), custom: Boolean(custom),
+            name, transport: value.transport, disabled: Boolean(value.disabled), custom: Boolean(custom), catalogId: value.catalogId,
+            credentialSource: custom?.authToken ? "keyring" : value.authEnv || value.authTokenEnv ? "environment"
+              : value.authType ? "required" : value.headers && Object.keys(value.headers).length ? "configured" : "none",
             ...(custom?.transport === "http"
               ? { url: custom.url, authType: custom.authType, authHeaderName: custom.authHeaderName, hasAuth: Boolean(custom.authToken) }
               : { command: custom?.command, args: custom?.args, authEnv: custom?.authEnv, hasAuth: Boolean(custom?.authToken) }),
@@ -886,9 +1109,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const input = await bodyOf(request);
       const source = await sessionById(id);
       const wholeChat = action === "fork" && input.eventIndex === undefined;
-      const index = wholeChat
-        ? source.events.map((event) => event.role === event.type && (event.type === "user" || isResponseAnchor(event))).lastIndexOf(true)
-        : input.eventIndex as number;
+      const index = input.eventIndex as number;
       const selectedEvent = source.events[index];
       if (!wholeChat && (!Number.isInteger(index) || selectedEvent?.responseVariant || selectedEvent?.role !== selectedEvent?.type ||
           (selectedEvent?.type !== "user" && selectedEvent?.type !== "assistant"))) {
@@ -912,42 +1133,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       deleting = true;
       try {
         if (action === "fork") {
-          let summary: string | undefined;
-          if (index >= 0) {
-            try { summary = await summarizeFork(source, wholeChat ? source.events.length : index + 1); }
-            catch (error) {
-              if (error instanceof RequestError) throw error;
-              throw new RequestError(502, "The configured provider could not summarize this conversation prefix.");
-            }
-          }
-          const title = typeof input.title === "string" ? input.title.trim() : `${source.title || "Conversation"} (fork)`.slice(0, 100);
-          const branch = await createSessionBranch({
-            source, eventCount: 0, branchType: "fork", branchFromEventIndex: index >= 0 ? index : undefined, penguinHome, title,
-          });
-          if (summary) {
-            const position = wholeChat ? "" : `, through message ${index}`;
-            await appendSessionEvent(branch, {
-              type: "user", role: "user",
-              content: `Conversation hand-off from ${source.title || source.id}${position}.\n\n${summary.slice(0, 8_000)}`,
-            }).catch(async (error: unknown) => {
-              await deleteSession({ id: branch.id, penguinHome });
-              throw error;
-            });
-          }
+          const branch = await forkConversation(source, wholeChat ? undefined : index,
+            typeof input.title === "string" ? input.title.trim() : undefined);
           json(response, { ...sessionPayload(branch), continueSession: false }, 201);
-          return;
+        } else {
+          await editSessionMessage(source, index, input.content as string);
+          json(response, { ...sessionPayload(source), continueSession: true });
         }
-        const branch = await createSessionBranch({
-          source, eventCount: index, branchType: "edit", branchFromEventIndex: index, penguinHome,
-          ...(typeof input.title === "string" ? { title: input.title.trim() } : {}),
-        });
-        await appendSessionEvent(branch, {
-          type: "user", role: "user", content: input.content as string, command: selectedEvent?.command,
-        }).catch(async (error: unknown) => {
-          await deleteSession({ id: branch.id, penguinHome });
-          throw error;
-        });
-        json(response, { ...sessionPayload(branch), continueSession: true }, 201);
       } finally { deleting = false; }
       return;
     }
@@ -1025,8 +1217,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
     }
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
+    const savedChat = chatSettings(requestedSession?.events ?? []);
+    if (input.reasoning !== undefined && !isReasoningMode(input.reasoning)) {
+      throw new RequestError(400, "Choose default, low, medium, or high reasoning effort.");
+    }
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     let command: { name: string; skillId?: string } | undefined;
+    let initialTool: ProviderToolCall | undefined;
     const resumedCommand = continueSession && requestedSession
       ? selectedSessionEvents(requestedSession.events, regenerateAt).reverse().find(({ event }) => event.type === "user")?.event.command?.name
       : undefined;
@@ -1037,7 +1234,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         throw new RequestError(400, "Enter a prompt under 48 KiB.");
       }
       if (continueSession && (!requestedSession || prompt)) {
-        throw new RequestError(400, "Continuing a branch requires its session ID and an empty prompt.");
+        throw new RequestError(400, "Continuing a saved message requires its session ID and an empty prompt.");
       }
       if (!continueSession) {
         const slash = parseSlashPrompt(prompt);
@@ -1063,6 +1260,26 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             prompt = selectedCommand.kind === "plan"
               ? `Prepare an implementation plan. Ask about essential ambiguities and list verification steps.\n\n${slash.args || "Plan the current task."}`
               : `Review the requested code for defects and regressions. Report actionable findings with file references.\n\n${slash.args || "Review the code discussed in this conversation."}`;
+          } else if (selectedCommand.kind === "native") {
+            if (slash.name === "subagent" && slash.args && slash.args !== "list") {
+              const delegation = /^(\S+)\s+([\s\S]+)$/.exec(slash.args);
+              if (!delegation) throw new RequestError(400, "Use /subagent <name> <task>.");
+              const [, agent, task] = delegation;
+              initialTool = { id: randomUUID(), name: "task", args: { agent, prompt: task } };
+              prompt = `Delegate to ${agent} and summarize the result.\n\n${task}`;
+            } else {
+              if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+              deleting = true;
+              try {
+                const data = await nativeCommand(slash.name, slash.args, requestedSession, runWorkspace, runPrefs, record(input.options ?? {}));
+                response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
+                response.end([
+                  { type: "command_result", data: { name: slash.name, ...data }, at: Date.now() },
+                  { type: "finished", data: { code: 0, stopped: false }, at: Date.now() },
+                ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+              } finally { deleting = false; }
+              return;
+            }
           } else {
             prompt = slash.args || `Apply the ${selectedCommand.label} skill to the current conversation and workspace.`;
           }
@@ -1085,6 +1302,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       "max-turns": runPrefs.defaults?.maxTurns, ...record(input.options ?? {}),
     } as Record<string, unknown>;
     if (readOnlyCommand) overrides["permission-mode"] = "plan";
+    if (savedChat.model) {
+      assertModelSelection(runPrefs, savedChat.model.provider, savedChat.model.model);
+      Object.assign(overrides, savedChat.model);
+      delete overrides["base-url"];
+    }
     let providerTarget: ProviderTarget | undefined;
     const selection = overrides.provider ?? runPrefs.defaults?.provider;
     const selected = runPrefs.providers?.find((item) => item.id === selection);
@@ -1109,6 +1331,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const agents = input.agents;
     if (agents !== undefined && (!Array.isArray(agents) || agents.some((name) => !names.has(name)))) {
       throw new RequestError(400, "Unknown helper agent.");
+    }
+    if (initialTool && (!names.has(String(initialTool.args.agent)) ||
+        (Array.isArray(agents) && !agents.includes(initialTool.args.agent)))) {
+      throw new RequestError(400, "Choose an available helper from /subagent.");
     }
     let tool: ProviderToolCall | undefined;
     let attachments: SourceReference[] = [];
@@ -1181,6 +1407,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               : { ...server, authToken: undefined, env: { ...server.env, [server.authEnv!]: decrypted } };
           } catch {
             mcpServers[name] = { ...server, authToken: undefined, disabled: true };
+            if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
             send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
           }
         }
@@ -1202,8 +1429,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }),
         desktop: {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
-          approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt,
+          approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt, initialTool,
+          reasoning: isReasoningMode(input.reasoning) ? input.reasoning : undefined,
           listTools: pathname === "/api/tools",
+          onMcpConnection: (name, status) => send("mcp_connection", { name, status }),
           providerTarget,
           fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
           providerName: selected?.label,

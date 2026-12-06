@@ -11,6 +11,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
+import type { ReasoningMode } from "../llm/reasoning.js";
 import type { SourceReference } from "../sources.js";
 
 export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
@@ -21,6 +22,13 @@ export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
 
 export type SessionEventType = "user" | "assistant" | "tool" | "system" | "meta";
 
+export interface ChatSettings {
+  goal?: string | null;
+  reasoning?: ReasoningMode;
+  model?: { provider: string; model: string } | null;
+  compact?: boolean;
+}
+
 export interface SessionEvent {
   type: SessionEventType;
   role?: "user" | "assistant" | "tool" | "system";
@@ -29,6 +37,7 @@ export interface SessionEvent {
   responseVariant?: { eventIndex: number; id: string };
   variantSelection?: { eventIndex: number; id: string };
   command?: { name: string; skillId?: string };
+  chatSettings?: ChatSettings;
   tool_calls?: Array<{
     id?: string;
     name: string;
@@ -38,6 +47,12 @@ export interface SessionEvent {
   name?: string;
   timestamp: string;
   [key: string]: unknown;
+}
+
+export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
+  const settings: ChatSettings = {};
+  for (const event of events) if (event.type === "meta" && event.chatSettings) Object.assign(settings, event.chatSettings);
+  return settings;
 }
 
 export interface SessionUsage {
@@ -467,11 +482,16 @@ async function writeSessionEvents(
   session: Session,
   buildEvents: (existing: SessionEvent[]) => SessionEvent[],
   creating = false,
+  retain?: (events: SessionEvent[]) => SessionEvent[],
 ) {
   const file = session.filePath;
   const append = queueFor(file).catch(() => undefined).then(async () => {
     const lines = creating ? [] : (await fsPromises.readFile(file, "utf8")).split("\n").filter(Boolean);
-    const existing = lines.slice(1).map((line) => JSON.parse(line) as SessionEvent);
+    let existing = lines.slice(1).map((line) => JSON.parse(line) as SessionEvent);
+    if (retain) {
+      existing = retain(existing);
+      lines.splice(1, lines.length - 1, ...existing.map((event) => JSON.stringify(event)));
+    }
     const saved = buildEvents(existing).map(redactEvent);
     if (!saved.length) return [];
     const firstLine = lines.length;
@@ -492,7 +512,7 @@ async function writeSessionEvents(
     const metaRecord = JSON.parse(lines[0]);
     const isSelectionOnly = saved.length === 1 && saved[0].variantSelection && !saved[0].runUsage;
     const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
-      ? metaRecord.updatedAt : saved.at(-1)!.timestamp;
+      ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1)!).timestamp;
     Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars });
     lines[0] = JSON.stringify(metaRecord);
     if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
@@ -514,6 +534,23 @@ async function writeSessionEvents(
   });
   writeQueues.set(file, append.then(() => undefined, () => undefined));
   return append;
+}
+
+/** Replace the edited turn atomically, retaining prefix variants and chat settings. */
+export async function editSessionMessage(session: Session, index: number, content: string): Promise<void> {
+  let tail: SessionEvent[] = [];
+  let edited: SessionEvent;
+  await writeSessionEvents(session, () => [edited, ...tail], false, (events) => {
+    const original = events[index];
+    if (original?.type !== "user" || original.role !== "user") throw new Error("Choose a user message to edit.");
+    edited = { ...original, content, timestamp: nowIso(), command: original.command?.skillId || ["plan", "review"].includes(original.command?.name ?? "")
+      ? original.command : undefined };
+    tail = events.slice(index + 1).filter((event) => {
+      const variant = event.responseVariant ?? event.variantSelection;
+      return variant ? variant.eventIndex < index : event.type === "meta" && Boolean(event.chatSettings);
+    });
+    return events.slice(0, index);
+  });
 }
 
 export async function appendResponseVariant(

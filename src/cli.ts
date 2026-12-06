@@ -31,6 +31,7 @@ import {
   type ProviderSpec,
 } from "./llm/registry.js";
 import type { ChatMessage, ProviderToolCall } from "./llm/provider.js";
+import type { ReasoningMode } from "./llm/reasoning.js";
 import type { ProviderTarget } from "./llm/routing.js";
 import { PermissionEngine } from "./permissions/engine.js";
 import type { PermissionRule } from "./permissions/index.js";
@@ -42,6 +43,7 @@ import { MemoryFileManager } from "./memory/filesystem.js";
 import {
   appendResponseVariant,
   appendSessionEvent,
+  chatSettings,
   messagesFromEvents,
   createSession,
   deleteSession,
@@ -217,7 +219,10 @@ export interface MainOptions {
     agents?: string[];
     tool?: ProviderToolCall;
     listTools?: boolean;
+    onMcpConnection?: (name: string, status: "connected" | "unavailable" | "blocked") => void;
     continueSession?: boolean;
+    reasoning?: ReasoningMode;
+    initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;
     onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
@@ -500,6 +505,9 @@ async function connectConfiguredMcp(
   const defs = mcpDefs(config);
   if (!Object.values(defs).some((entry) => !entry.disabled)) return undefined;
   if (!sandbox.permitsExternalMcp()) {
+    if (ctx.desktop?.listTools) {
+      for (const [name, server] of Object.entries(defs)) if (!server.disabled) ctx.desktop.onMcpConnection?.(name, "blocked");
+    }
     const detail = "MCP tools are disabled by the active sandbox policy.";
     if (ctx.desktop?.ui) await ctx.desktop.ui.onEvent({ type: "log", data: detail });
     else line(ctx.stderr, detail);
@@ -507,6 +515,10 @@ async function connectConfiguredMcp(
   }
   const manager = new McpManager();
   const result = await manager.connectAll(defs, { env: sandbox.sanitizeEnv(process.env), sandbox, signal });
+  if (ctx.desktop?.listTools) {
+    for (const name of result.connected) ctx.desktop.onMcpConnection?.(name, "connected");
+    for (const { server } of result.errors) ctx.desktop.onMcpConnection?.(server, "unavailable");
+  }
   if (ctx.desktop?.ui) {
     for (const failure of result.errors) {
       await ctx.desktop.ui.onEvent({ type: "log", data: `MCP unavailable: ${failure.server}: ${failure.error}` });
@@ -577,11 +589,11 @@ function makeApprover(
 export function sessionHistory(messages: ReadonlyArray<{
   role: "system" | "user" | "assistant" | "tool";
   content: string;
-  tool_calls?: Array<{ name: string; args: Record<string, unknown> }>;
+  tool_calls?: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
   tool_call_id?: string;
 }>): ChatMessage[] {
   const result: ChatMessage[] = [];
-  let pending: string[] = [];
+  let pending: Array<{ sourceId?: string; id: string }> = [];
   let groupStart = -1;
 
   const dropIncomplete = (): void => {
@@ -602,7 +614,7 @@ export function sessionHistory(messages: ReadonlyArray<{
         args: call.args ?? {},
       }));
       groupStart = result.length;
-      pending = calls.map((call) => call.id);
+      pending = calls.map((call, index) => ({ id: call.id, sourceId: message.tool_calls?.[index]?.id }));
       result.push({
         role: "assistant",
         content: message.content,
@@ -611,8 +623,10 @@ export function sessionHistory(messages: ReadonlyArray<{
       continue;
     }
     if (message.role === "tool") {
-      if (pending.length === 0) continue;
-      const id = pending.shift();
+      const index = pending.findIndex(({ sourceId }) => sourceId && sourceId === message.tool_call_id);
+      const match = index >= 0 ? index : pending.findIndex(({ sourceId }) => !sourceId);
+      if (match < 0) continue;
+      const [{ id }] = pending.splice(match, 1);
       result.push({
         role: "tool",
         content: message.content,
@@ -803,6 +817,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   }
 
   const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
+  const savedChat = chatSettings(sessionCtx.session?.events ?? []);
   if (sessionCtx.session) ctx.desktop?.onSession?.(sessionCtx.session.id);
   const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 20, 1, 500);
   const temperature = stringFlag(ctx.flags, "temperature")
@@ -884,6 +899,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         sources: ctx.desktop?.sources,
         maxTurns,
         temperature,
+        reasoning: desktop?.reasoning ?? savedChat.reasoning ?? config.model?.reasoning,
+        goal: savedChat.goal ?? undefined,
+        compactionThreshold: savedChat.compact ? 30 : undefined,
+        initialTool: desktop?.initialTool,
         permissionMode: security.mode,
         permissionEngine: security.permissions,
         sandboxManager: security.sandbox,
