@@ -16,7 +16,7 @@ if (( bun_major < 1 || (bun_major == 1 && bun_minor < 4) || (bun_major == 1 && b
   echo "Bun 1.4.5 or newer is required to package the TUI." >&2
   exit 1
 fi
-if ! ldd --version 2>&1 | head -n 1 | grep -Eiq 'glibc|gnu libc'; then
+if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
   echo "Build this artifact on a glibc Linux x86_64 host; musl needs its matching OpenTUI binary." >&2
   exit 1
 fi

@@ -26,7 +26,7 @@ export type SessionEventType = "user" | "assistant" | "tool" | "system" | "meta"
 export interface ChatSettings {
   goal?: string | null;
   reasoning?: ReasoningMode;
-  model?: { provider: string; model: string } | null;
+  model?: { provider: string; model: string; connection?: string } | null;
   compact?: boolean;
 }
 
@@ -37,6 +37,7 @@ export interface SessionEvent {
   reasoning?: string;
   responseVariant?: { eventIndex: number; id: string };
   variantSelection?: { eventIndex: number; id: string };
+  reverted?: "undo" | "discarded";
   command?: { name: string; skillId?: string };
   chatSettings?: ChatSettings;
   tool_calls?: Array<{
@@ -477,7 +478,39 @@ export async function renameSession(session: Session, title: string): Promise<vo
 
 async function appendToFile(session: Session, event: SessionEvent) {
   const creating = event.type === "meta" && event.id === session.id && session.events.length === 0;
-  return (await writeSessionEvents(session, () => [event], creating))[0];
+  return (await writeSessionEvents(session, () => [event], creating, event.type === "user" ? discardRedo : undefined))[0];
+}
+
+function discardRedo(events: SessionEvent[]): SessionEvent[] {
+  return events.some((event) => event.reverted === "undo")
+    ? events.map((event) => event.reverted === "undo" ? { ...event, reverted: "discarded" } : event)
+    : events;
+}
+
+export function sessionHistoryActions(events: readonly SessionEvent[]) {
+  return {
+    canUndo: events.some((event) => event.type === "user" && !event.reverted),
+    canRedo: events.some((event) => event.type === "user" && event.reverted === "undo"),
+  };
+}
+
+/** Hide or restore one conversation turn without changing event indices. */
+export async function revertSessionTurn(session: Session, direction: "undo" | "redo"): Promise<string> {
+  let prompt = "";
+  await writeSessionEvents(session, () => [], false, (events) => {
+    let index = direction === "redo" ? events.findIndex((event) => event.type === "user" && event.reverted === "undo") : events.length - 1;
+    if (direction === "undo") {
+      while (index >= 0 && (events[index].type !== "user" || events[index].reverted)) index--;
+    }
+    if (index < 0) throw new Error(`There is no conversation turn to ${direction}.`);
+    prompt = events[index].content ?? "";
+    const next = events.findIndex((event, position) => position > index && event.type === "user");
+    const end = next < 0 ? events.length : next;
+    return events.map((event, position) => position >= index && position < end && event.type !== "meta" && !event.responseVariant
+      ? { ...event, reverted: direction === "undo" ? "undo" : undefined }
+      : event);
+  });
+  return prompt;
 }
 
 async function writeSessionEvents(
@@ -490,12 +523,14 @@ async function writeSessionEvents(
   const append = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
     const lines = creating ? [] : (await fsPromises.readFile(file, "utf8")).split("\n").filter(Boolean);
     let existing = lines.slice(1).map((line) => JSON.parse(line) as SessionEvent);
-    if (retain) {
-      existing = retain(existing);
+    const retained = retain?.(existing);
+    const rewritten = retained !== undefined && retained !== existing;
+    if (rewritten) {
+      existing = retained;
       lines.splice(1, lines.length - 1, ...existing.map((event) => JSON.stringify(event)));
     }
     const saved = buildEvents(existing).map(redactEvent);
-    if (!saved.length) return [];
+    if (!saved.length && !rewritten) return [];
     const firstLine = lines.length;
     const encode = (event: SessionEvent) => {
       let line = JSON.stringify(event);
@@ -514,7 +549,7 @@ async function writeSessionEvents(
     const metaRecord = JSON.parse(lines[0]);
     const isSelectionOnly = saved.length === 1 && saved[0].variantSelection && !saved[0].runUsage;
     const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
-      ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1)!).timestamp;
+      ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
     Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars });
     lines[0] = JSON.stringify(metaRecord);
     if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
@@ -544,7 +579,7 @@ export async function editSessionMessage(session: Session, index: number, conten
   let edited: SessionEvent;
   await writeSessionEvents(session, () => [edited, ...tail], false, (events) => {
     const original = events[index];
-    if (original?.type !== "user" || original.role !== "user") throw new Error("Choose a user message to edit.");
+    if (original?.type !== "user" || original.role !== "user" || original.reverted) throw new Error("Choose a visible user message to edit.");
     edited = { ...original, content, timestamp: nowIso(), command: original.command?.skillId || ["plan", "review"].includes(original.command?.name ?? "")
       ? original.command : undefined };
     tail = events.slice(index + 1).filter((event) => {
@@ -571,7 +606,7 @@ export async function appendResponseVariant(
 }
 
 export function isResponseAnchor(event: SessionEvent | undefined): boolean {
-  return event?.type === "assistant" && event.role === "assistant" && !event.responseVariant;
+  return event?.type === "assistant" && event.role === "assistant" && !event.responseVariant && !event.reverted;
 }
 
 export async function selectResponseVariant(session: Session, eventIndex: number, variant: number): Promise<boolean> {

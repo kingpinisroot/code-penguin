@@ -27,6 +27,7 @@ import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
+import { ApplicationProviders } from "../application/providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 
@@ -1320,9 +1321,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       delete overrides["base-url"];
     }
     let providerTarget: ProviderTarget | undefined;
+    if (savedChat.model?.connection) {
+      providerTarget = new ApplicationProviders(penguinHome, process.env).target(await chatConfig(runWorkspace, runPrefs), savedChat.model);
+    }
     const selection = overrides.provider ?? runPrefs.defaults?.provider;
     const selected = runPrefs.providers?.find((item) => item.id === selection);
-    if (selected) {
+    if (selected && !providerTarget) {
       if (overrides.model && !selected.models.includes(String(overrides.model))) {
         throw new RequestError(400, "Choose a saved model for this provider.");
       }

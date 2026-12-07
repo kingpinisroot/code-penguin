@@ -64,7 +64,7 @@ import { NullUI, type Ui } from "./ui/index.js";
 import { TTYUI } from "./ui/tty.js";
 import type { ToolApprover, PermissionMode } from "./core/loop.js";
 import { SubagentManager } from "./subagents/manager.js";
-import type { SubagentDef } from "./subagents/index.js";
+import { DEFAULT_SUBAGENTS } from "./subagents/index.js";
 import { TOOL_REGISTRY } from "./tools/index.js";
 import type { AgentSource, SourceReference } from "./sources.js";
 import { activePluginComponents, PluginRegistry } from "./plugins/index.js";
@@ -99,31 +99,6 @@ const BOOLEAN_FLAGS = new Set([
   "quiet",
   "trust-project",
 ]);
-
-/**
- * Model-facing helpers are deliberately small and bounded. `explore` cannot
- * mutate, while `general` inherits the parent's approval callback and sandbox.
- */
-export const DEFAULT_SUBAGENTS: SubagentDef[] = [
-  {
-    name: "explore",
-    description: "Read-only codebase investigator for locating code and explaining behavior",
-    prompt:
-      "Inspect the workspace using readFile, glob, grep and listFiles only. " +
-      "Return a concise map of the relevant files, symbols and behavior. Never modify files.",
-    permissionMode: "plan",
-    allowedTools: ["readFile", "glob", "grep", "listFiles"],
-    maxTurns: 10,
-  },
-  {
-    name: "general",
-    description: "Focused implementation helper for a well-scoped subtask",
-    prompt:
-      "Complete only the delegated subtask. Inspect first, make minimal changes, and verify them. " +
-      "Report files changed, commands run, and any remaining risk.",
-    maxTurns: 12,
-  },
-];
 
 const SHORT_FLAGS: Record<string, string> = {
   h: "help",
@@ -421,6 +396,10 @@ function providerSpec(
   // A provider override must not silently inherit the configured provider's
   // endpoint, API-key variable, or model name.
   const sameProvider = provider === configuredProvider;
+  if (sameProvider && stringFlag(ctx.flags, "profile")?.startsWith("code-penguin-connect-") &&
+      config.model?.apiKeyEnv && !ctx.env[config.model.apiKeyEnv]?.trim()) {
+    throw new Error(`Set ${config.model.apiKeyEnv} before using this provider connection.`);
+  }
   return {
     provider,
     baseUrl: stringFlag(ctx.flags, "base-url") ?? (sameProvider ? config.model?.baseUrl : undefined),
@@ -878,7 +857,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       for (const skill of config.skills ?? []) skills.set(skill.id, skill);
       const enabledSkills = [...skills.values()].filter((skill) => skill.enabled !== false);
       const explicitSkill = desktop?.command?.skillId ?? (desktop?.continueSession
-        ? sessionCtx.session?.events.slice(0, desktop.regenerateAt).reverse().find((event) => event.type === "user")?.command?.skillId
+        ? sessionCtx.session?.events.slice(0, desktop.regenerateAt).reverse().find((event) => event.type === "user" && !event.reverted)?.command?.skillId
         : undefined);
       const selectedSkill = enabledSkills.find((skill) => skill.id === explicitSkill)?.id;
       if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
@@ -1616,4 +1595,4 @@ export async function main(opts: MainOptions = {}): Promise<number> {
   }
 }
 
-export { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry };
+export { activateProject, DEFAULT_SUBAGENTS, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry };

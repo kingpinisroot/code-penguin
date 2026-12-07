@@ -10,7 +10,7 @@ if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
   echo "This add-on targets Linux x86_64 glibc." >&2
   exit 1
 fi
-if ! ldd --version 2>&1 | head -n 1 | grep -Eiq 'glibc|gnu libc'; then
+if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
   echo "This archive requires glibc; musl needs a separately built OpenTUI package." >&2
   exit 1
 fi

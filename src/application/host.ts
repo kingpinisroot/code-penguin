@@ -6,11 +6,14 @@ import { Readable, Writable } from "node:stream";
 import { loadConfig } from "../config/index.js";
 import { activateProject, legacyProjectId, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "../projects/index.js";
 import {
-  createSession, deleteSession, listSessions, loadSession, renameSession,
+  appendSessionEvent, chatSettings, createSession, deleteSession, listSessions, loadSession, redactSecretsInString, renameSession, sessionHistoryActions,
   type Session,
 } from "../sessions/index.js";
+import { selectedSessionEvents } from "../sessions/variants.js";
 import { withFileLock } from "../util/fileLock.js";
 import { claimSessionRun, sessionRunOwner } from "./sessionRunLease.js";
+import { ApplicationProviders, parseModelSelection } from "./providers.js";
+import { createSessionActions } from "./sessionActions.js";
 import { MAX_TUI_LINE_BYTES, parseTuiRequest, TUI_PROTOCOL_VERSION, type TuiResponse } from "../tui/protocol.js";
 import type { MainOptions } from "../cli.js";
 
@@ -26,6 +29,10 @@ export async function runApplicationHost(options: {
   stdin: Input; stdout: Output; stderr: Output; cwd: string; env: NodeJS.ProcessEnv; penguinHome: string;
 }, invokeMain: InvokeMain): Promise<number> {
   const { stdin, stdout, cwd, env, penguinHome } = options;
+  const trustProject = /^(?:1|true|yes)$/i.test(env.PENGUIN_TRUST_PROJECT ?? "");
+  const providers = new ApplicationProviders(penguinHome, env);
+  const actions = createSessionActions({ penguinHome, cwd, env, invokeMain });
+  const temporarySelections = new Map<string, ReturnType<typeof parseModelSelection>>();
   const input = createInterface({ input: stdin, crlfDelay: Infinity });
   const activeRuns = new Map<string, ActiveRun>();
   const approvals = new Map<string, (approved: boolean) => void>();
@@ -54,6 +61,14 @@ export async function runApplicationHost(options: {
     if (typeof payload.sessionId !== "string") throw new Error("A session ID is required.");
     return loadSession({ id: payload.sessionId, penguinHome });
   };
+  const projectConfig = async (payload: Record<string, unknown>, session?: Session) => {
+    const { projects, activeProjectId } = await loadProjectRegistry(penguinHome);
+    const project = projects.find((item) => session
+      ? session.projectId ? item.id === session.projectId : item.workspace === session.workspace
+      : item.id === (payload.projectId ?? activeProjectId));
+    const workspace = project?.workspace ?? session?.workspace ?? cwd;
+    return loadConfig({ penguinHome, workspace, env, trustProject });
+  };
   const handle = async (request: ReturnType<typeof parseTuiRequest>) => {
     const payload = request.payload ?? {};
     try {
@@ -75,7 +90,7 @@ export async function runApplicationHost(options: {
             })).registry;
           }
           const activeProject = registry.projects.find((item) => item.id === registry.activeProjectId);
-          const config = await loadConfig({ penguinHome, workspace: activeProject?.workspace ?? cwd, env });
+          const config = await loadConfig({ penguinHome, workspace: activeProject?.workspace ?? cwd, env, trustProject });
           data = { version: TUI_PROTOCOL_VERSION, projects: registry.projects, activeProjectId: registry.activeProjectId,
             provider: config.model?.provider ?? "mock", model: config.model?.name ?? "mock" };
           break;
@@ -86,12 +101,47 @@ export async function runApplicationHost(options: {
           data = await listSessions({ penguinHome, projectId, projects });
           break;
         }
-        case "loadSession":
-          data = await sessionByPayload(payload);
+        case "loadSession": {
+          const session = await sessionByPayload(payload);
+          const config = await projectConfig(payload, session);
+          data = { ...session, ...sessionHistoryActions(session.events), events: selectedSessionEvents(session.events).map(({ event }) => event), modelSelection: temporarySelections.get(session.id) ?? chatSettings(session.events).model ?? {
+            provider: config.model?.provider ?? "mock", model: config.model?.name ?? session.model,
+          } };
+          break;
+        }
+        case "providerCatalog":
+          data = await providers.catalog(await projectConfig(payload));
+          break;
+        case "providerConnect":
+          data = await providers.connect(await projectConfig(payload), payload);
+          break;
+        case "selectModel": {
+          const session = payload.sessionId ? await sessionByPayload(payload) : undefined;
+          const config = await projectConfig(payload, session);
+          const model = parseModelSelection(payload);
+          await providers.target(config, model).resolve();
+          if (session) {
+            const lease = await claimSessionRun(penguinHome, session.id, randomUUID());
+            if (!lease.acquired) throw new Error("Stop the current run before changing its model.");
+            try {
+              if (providers.isTemporary(model)) temporarySelections.set(session.id, model);
+              else {
+                await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
+                temporarySelections.delete(session.id);
+              }
+            }
+            finally { await lease.release(); }
+          }
+          data = model;
+          break;
+        }
+        case "sessionUndo": case "sessionRedo": case "sessionCompact": case "sessionUsage": case "sessionExport":
+        case "agents": case "mcp": case "permissions": case "settings": case "status":
+          data = await actions.execute(request.type, payload);
           break;
         case "renameSession": {
           const session = await sessionByPayload(payload);
-          if (typeof payload.title !== "string" || payload.title.length > 100) throw new Error("Invalid session title.");
+          if (typeof payload.title !== "string" || !payload.title.trim() || payload.title.length > 100) throw new Error("Enter a session title of 1–100 characters.");
           await renameSession(session, payload.title.trim());
           data = { id: session.id, title: payload.title.trim() };
           break;
@@ -100,7 +150,7 @@ export async function runApplicationHost(options: {
           const id = String(payload.sessionId ?? "");
           const lease = await claimSessionRun(penguinHome, id, randomUUID());
           if (!lease.acquired) throw new Error("This session already has an active run.");
-          try { await deleteSession({ id, penguinHome }); }
+          try { await deleteSession({ id, penguinHome }); temporarySelections.delete(id); }
           finally { await lease.release(); }
           data = { deleted: true };
           break;
@@ -132,6 +182,10 @@ export async function runApplicationHost(options: {
             ? payload.operationId : "";
           const prompt = typeof payload.prompt === "string" ? payload.prompt : "";
           if (!operationId || !prompt.trim() || prompt.length > 64_000) throw new Error("A valid operation ID and prompt are required.");
+          const agent = payload.agent;
+          if (agent !== undefined && (typeof agent !== "string" || !(await actions.agents()).some(({ name }) => name === agent))) {
+            throw new Error("Unknown agent. Choose an available agent from /agents.");
+          }
           const runId = randomUUID();
           const opFile = operationFile(operationId);
           const decision = await withFileLock(opFile + ".lock", async () => {
@@ -177,6 +231,11 @@ export async function runApplicationHost(options: {
           current.task = (async () => {
             let status: RunState["status"] = "complete";
             let errorMessage: string | undefined;
+            let diagnostics = "";
+            const runStderr = new Writable({ write(chunk, _encoding, callback) {
+              diagnostics = (diagnostics + String(chunk)).slice(-8192);
+              callback();
+            } });
             try {
               if (closed) controller.abort();
               controller.signal.throwIfAborted();
@@ -184,6 +243,20 @@ export async function runApplicationHost(options: {
               const project = projects.find((item) => runSession.projectId
                 ? item.id === runSession.projectId : item.workspace === runSession.workspace);
               const runWorkspace = project?.workspace ?? runSession.workspace;
+              const savedModel = chatSettings(runSession.events).model;
+              const rawSelection = payload.provider !== undefined ? payload : temporarySelections.get(runSession.id) ?? savedModel;
+              const chosen = rawSelection ? parseModelSelection(rawSelection) : undefined;
+              const config = chosen ? await projectConfig(payload, runSession) : undefined;
+              const providerTarget = chosen && config ? providers.target(config, chosen) : undefined;
+              if (chosen && config) {
+                if (providers.isTemporary(chosen)) temporarySelections.set(runSession.id, chosen);
+                else {
+                  temporarySelections.delete(runSession.id);
+                  if (savedModel?.provider !== chosen.provider || savedModel?.model !== chosen.model || savedModel?.connection !== chosen.connection) {
+                    await appendSessionEvent(runSession, { type: "meta", chatSettings: { model: chosen } });
+                  }
+                }
+              }
               const approveTool = async (approval: { tool: string; args: Record<string, unknown>; reason: string; turn: number }) => {
                 if (closed || controller.signal.aborted) return false;
                 const approvalId = randomUUID();
@@ -195,10 +268,12 @@ export async function runApplicationHost(options: {
               };
               const exitCode = await invokeMain({
                 argv: ["run", "--cwd", runWorkspace, "--session", runSession.id,
-                  ...(typeof payload.model === "string" && payload.model ? ["--model", payload.model] : []), "--", prompt],
-                cwd: runWorkspace, env, penguinHome, stdin: Readable.from([]), stdout: sink, stderr: sink,
+                  ...(!providerTarget && typeof payload.model === "string" && payload.model ? ["--model", payload.model] : []), "--", prompt],
+                cwd: runWorkspace, env, penguinHome, stdin: Readable.from([]), stdout: sink, stderr: runStderr,
                 desktop: {
                   continueSession: true, projectId: runSession.projectId ?? project?.id, signal: controller.signal, approveTool,
+                  providerTarget,
+                  ...(agent ? { initialTool: { id: randomUUID(), name: "task", args: { agent, prompt } } } : {}),
                   sources: project?.sources.map((source) => ({ ...source, scope: "project" as const })),
                   ui: { onEvent: async (value) => event("ui", value, runId) },
                   onSession: (id) => event("session", { id }, runId),
@@ -210,11 +285,15 @@ export async function runApplicationHost(options: {
                 },
               });
               if (controller.signal.aborted) status = "aborted";
-              else if (exitCode !== 0) { status = "failed"; errorMessage = "Agent run exited with code " + exitCode + "."; }
+              else if (exitCode !== 0) {
+                status = "failed";
+                errorMessage = diagnostics.trim() || `The agent stopped before completing the response (exit ${exitCode}). Check the selected model, permissions and turn limit, then retry.`;
+              }
             } catch (error) {
               status = controller.signal.aborted ? "aborted" : "failed";
               errorMessage = error instanceof Error ? error.message : String(error);
             } finally {
+              if (errorMessage) errorMessage = providers.redactDiagnostic(redactSecretsInString(errorMessage));
               const final: RunState = { ...state, status,
                 updatedAt: new Date().toISOString(), ...(errorMessage ? { error: errorMessage } : {}) };
               try {
@@ -239,7 +318,7 @@ export async function runApplicationHost(options: {
       }
       send({ id: request.id, type: "result", data });
     } catch (error) {
-      send({ id: request.id, type: "error", error: error instanceof Error ? error.message : String(error) });
+      send({ id: request.id, type: "error", error: providers.redactDiagnostic(error instanceof Error ? error.message : String(error)) });
     }
   };
   const createFromProject = async (projectId: unknown, model: unknown): Promise<Session> => {

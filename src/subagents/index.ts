@@ -8,6 +8,31 @@ export interface SubagentDef {
   allowedTools?: string[];
 }
 
+/**
+ * Model-facing helpers are deliberately small and bounded. `explore` cannot
+ * mutate, while `general` inherits the parent's approval callback and sandbox.
+ */
+export const DEFAULT_SUBAGENTS: SubagentDef[] = [
+  {
+    name: "explore",
+    description: "Read-only codebase investigator for locating code and explaining behavior",
+    prompt:
+      "Inspect the workspace using readFile, glob, grep and listFiles only. " +
+      "Return a concise map of the relevant files, symbols and behavior. Never modify files.",
+    permissionMode: "plan",
+    allowedTools: ["readFile", "glob", "grep", "listFiles"],
+    maxTurns: 10,
+  },
+  {
+    name: "general",
+    description: "Focused implementation helper for a well-scoped subtask",
+    prompt:
+      "Complete only the delegated subtask. Inspect first, make minimal changes, and verify them. " +
+      "Report files changed, commands run, and any remaining risk.",
+    maxTurns: 12,
+  },
+];
+
 const PERMISSION_ORDER = ["plan", "default", "accept-edits", "bypass"] as const;
 
 export function subagentPolicy(def: SubagentDef, parentMode: NonNullable<SubagentDef["permissionMode"]>,

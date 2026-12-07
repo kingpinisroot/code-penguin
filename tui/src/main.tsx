@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createCliRenderer, RGBA, SyntaxStyle } from "@opentui/core";
+import { createCliRenderer, RGBA, SyntaxStyle, type TextareaRenderable } from "@opentui/core";
 import { createRoot, useKeyboard, useOnResize, useRenderer } from "@opentui/react";
 import { BackendBridge } from "./bridge";
 import { runStartOutcome, type RunStartResult, type TuiResponse } from "./protocol";
 import { SessionSelection } from "./sessionSelection";
+import { useCommandControls, type ModelSelection } from "./useCommandControls";
+import { editPrompt } from "./editPrompt";
 
 type Project = { id: string; name: string; workspace: string | null };
 type SessionMeta = { id: string; title?: string; model: string; updatedAt: string; messageCount: number };
 type ChatEvent = { type: string; role?: string; content?: string; tool_calls?: Array<{ name: string; args: Record<string, unknown> }>; name?: string; timestamp?: string };
-type LoadedSession = { id: string; projectId?: string; workspace: string; title?: string; model: string; events: ChatEvent[] };
+type LoadedSession = { id: string; projectId?: string; workspace: string; title?: string; model: string; events: ChatEvent[]; modelSelection?: ModelSelection; canUndo?: boolean; canRedo?: boolean };
 type Approval = { approvalId: string; tool: string; reason: string; args: Record<string, unknown> };
 type Init = { projects: Project[]; activeProjectId?: string; provider: string; model: string };
 
@@ -20,19 +22,21 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
   const [session, setSession] = useState<LoadedSession>();
   const [provider, setProvider] = useState("mock");
   const [model, setModel] = useState("mock");
+  const [connection, setConnection] = useState<string>();
   const [composer, setComposer] = useState("");
   const [running, setRunning] = useState(false);
   const [streaming, setStreaming] = useState("");
   const [reasoning, setReasoning] = useState("");
   const [activity, setActivity] = useState("");
   const [approval, setApproval] = useState<Approval>();
-  const [projectPicker, setProjectPicker] = useState(false);
-  const [projectCursor, setProjectCursor] = useState(0);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<string>();
   const [status, setStatus] = useState("Starting backend…");
   const [terminal, setTerminal] = useState({ width: 80, height: 24 });
   const projectIdRef = useRef(projectId);
   const modelRef = useRef(model);
+  const composerRef = useRef<TextareaRenderable>(null);
+  const [runError, setRunError] = useState("");
+  const undoneDraft = useRef("");
   const [selection] = useState(() => new SessionSelection());
   const runSessionRef = useRef("");
   const runSelectionRef = useRef(selection.current);
@@ -67,13 +71,18 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
     selection.select();
     setSession(undefined);
     setSessions([]);
+    setConnection(undefined);
     setProjectId(id);
   }, [selection]);
 
   useEffect(() => {
     let active = true;
     const unsubscribe = bridge.onMessage((message: TuiResponse) => {
-      if (message.event === "backendClosed") setStatus("Backend disconnected. Restart penguin tui to reconnect.");
+      if (message.event === "backendClosed") {
+        setRunning(false);
+        setRunError(String(message.data ?? "The backend closed its pipe."));
+        setStatus("Backend disconnected. Restart penguin tui to reconnect.");
+      }
       if (message.type === "error" && !message.id) setStatus(message.error ?? "Backend protocol error");
       if (message.event === "delta") {
         const event = message.data as { value?: { content?: string } };
@@ -84,9 +93,8 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
         setReasoning(event.value?.text ?? "");
       }
       if (message.event === "response") {
-        const event = message.data as { value?: { providerName?: string; actualModel?: string; requestedModel?: string } };
-        if (event.value?.providerName) setProvider(event.value.providerName);
-        if (event.value?.actualModel || event.value?.requestedModel) setModel(event.value.actualModel ?? event.value.requestedModel!);
+        const event = message.data as { value?: { providerName?: string; actualModel?: string } };
+        if (event.value?.actualModel) setStatus("Running " + [event.value.providerName, event.value.actualModel].filter(Boolean).join(" · "));
       }
       if (message.event === "session") {
         const event = message.data as { value?: { id?: string } };
@@ -125,7 +133,9 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
         setReasoning("");
         setApproval(undefined);
         const event = message.data as { value?: { sessionId?: string; status?: string; error?: string } };
-        setStatus(event.value?.error ?? (event.value?.status === "aborted" ? "Run stopped" : "Ready"));
+        if (event.value?.status === "failed" && event.value.error) setRunError(event.value.error);
+        setStatus(event.value?.status === "failed" ? "Run failed · /status for details"
+          : event.value?.status === "aborted" ? "Run stopped" : "Ready");
         const id = event.value?.sessionId ?? runSessionRef.current;
         if (id) {
           void loadSelected(id);
@@ -174,7 +184,6 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
       selectProject(current.activeProjectId ?? next.id);
       setProvider(current.provider);
       setModel(current.model);
-      setProjectPicker(false);
       await refreshSessions(next.id);
       setStatus("Project: " + next.name);
     } catch (error) { setStatus(messageOf(error)); }
@@ -193,32 +202,63 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
     setStatus("New session");
   }, [selection]);
 
-  const sendPrompt = useCallback(async () => {
-    const text = composer.trim();
-    if (text === "/abort") {
-      setComposer("");
-      await bridge.abortRun().catch((error) => setStatus(messageOf(error)));
-      return;
-    }
-    if (!text || running) return;
-    setComposer("");
-    if (text.startsWith("/")) {
-      const [command, ...args] = text.slice(1).split(/\s+/);
-      if (command === "new") { newSession(); return; }
-      if (command === "project") { setProjectPicker(true); setProjectCursor(0); return; }
-      if (command === "model" && args.length) { setModel(args.join(" ")); setStatus("Model set to " + args.join(" ")); return; }
-      if (command === "rename" && session && args.length) {
-        const title = args.join(" ").slice(0, 100);
-        await bridge.request("renameSession", { sessionId: session.id, title });
-        await refreshSessions();
-        setStatus("Session renamed");
-        return;
+  const selectedModel = session?.modelSelection ?? { provider, model, connection };
+  const controls = useCommandControls({
+    bridge, projectId, sessionId: session?.id, sessionTitle: session?.title, selection: selectedModel,
+    projects: projects.map((project) => ({ id: project.id, label: project.name, description: project.workspace ?? undefined })),
+    sessions: sessions.map((item) => ({ id: item.id, label: item.title || item.id, description: item.messageCount + " messages" })),
+    context: {
+      running, hasProject: !!projectId, hasSession: !!session,
+      hasMessages: Boolean(session?.events.some((event) => event.role === "user")),
+      canUndo: session?.canUndo, canRedo: session?.canRedo,
+      canEdit: Boolean(process.env.VISUAL || process.env.EDITOR),
+    },
+    composer, setComposer, setStatus, lastError: runError,
+    restoreDraft(value, id) {
+      if (id !== selection.current.id) return;
+      const previousUndo = undoneDraft.current;
+      undoneDraft.current = value;
+      setComposer((draft) => value ? draft || value : draft === previousUndo ? "" : draft);
+    },
+    selectedModel(value, id, forProject) {
+      if (forProject !== projectIdRef.current) return;
+      if (id) {
+        setSession((current) => current?.id === id ? { ...current, modelSelection: value } : current);
+        void loadSelected(id);
+      } else {
+        setProvider(value.provider);
+        setModel(value.model);
+        setConnection(value.connection);
       }
-      if (command === "delete" && session) { setConfirmDelete(true); return; }
-      setStatus("Commands: /new /project /model NAME /rename TITLE /delete /abort");
-      return;
-    }
-    if (!projectId) { setStatus("Choose a project first with Ctrl+P."); return; }
+    },
+    async reload() {
+      if (session?.id) await loadSelected(session.id);
+      await refreshSessions();
+    },
+    chooseSession(id) {
+      const match = sessions.find((item) => item.id === id);
+      if (match) void chooseSession(match);
+    },
+    chooseProject(id) {
+      const match = projects.find((item) => item.id === id);
+      if (match) void chooseProject(match);
+    },
+    newSession, confirmDelete: () => setDeleteTarget(session?.id), edit: (draft) => editPrompt(renderer, draft), exit,
+  });
+
+  const composerActive = !approval && !controls.modal && !deleteTarget;
+  useEffect(() => {
+    const input = composerRef.current;
+    if (input && input.plainText !== composer) input.setText(composer);
+  }, [composer, composerActive]);
+
+  const sendPrompt = async () => {
+    const text = composer.trim();
+    if (text.startsWith("/")) { controls.submit(); return; }
+    if (!text || running) return;
+    if (!projectId) { setStatus("Choose a project first with Ctrl+O."); return; }
+    setComposer("");
+    setRunError("");
     setStreaming("");
     setReasoning("");
     setRunning(true);
@@ -229,7 +269,8 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
     const operationId = crypto.randomUUID();
     try {
       const started = await bridge.request<RunStartResult>("startRun", {
-        sessionId: selection.current.id, projectId, operationId, prompt: text, model,
+        sessionId: selection.current.id, projectId, operationId, prompt: text,
+        ...selectedModel, agent: controls.agent,
       });
       const outcome = runStartOutcome(started);
       if (outcome === "busy") {
@@ -240,24 +281,26 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
       } else if (outcome === "handled") {
         setRunning(false);
         setStatus("This request was already handled (" + started.status + ").");
-      } else setStatus("Running " + model);
+      } else setStatus("Running " + selectedModel.model);
       await refreshSessions();
-    } catch (error) { setRunning(false); setStatus(messageOf(error)); }
-  }, [bridge, composer, loadSelected, model, newSession, projectId, refreshSessions, running, selection, session]);
+    } catch (error) { setRunning(false); setComposer((draft) => draft || text); controls.fail(error); }
+  };
 
   const approve = useCallback(async (approved: boolean) => {
     if (!approval) return;
     try { await bridge.request("approval", { approvalId: approval.approvalId, approved }); }
+    catch (error) { setStatus(messageOf(error)); }
     finally { setApproval(undefined); }
   }, [approval, bridge]);
 
-  const deleteCurrent = useCallback(async () => {
-    if (!session) return;
-    await bridge.request("deleteSession", { sessionId: session.id });
-    if (selection.current.id === session.id) { selection.select(); setSession(undefined); }
-    setConfirmDelete(false);
+  const deleteCurrent = async () => {
+    if (!deleteTarget) return;
+    setDeleteTarget(undefined);
+    await bridge.request("deleteSession", { sessionId: deleteTarget });
+    if (selection.current.id === deleteTarget) { selection.select(); setSession(undefined); }
     await refreshSessions();
-  }, [bridge, refreshSessions, selection, session]);
+    setStatus("Session deleted");
+  };
 
   const moveSession = useCallback((direction: number) => {
     if (!sessions.length) return;
@@ -269,25 +312,33 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
 
   useKeyboard((key) => {
     if (key.ctrl && key.name === "c") { exit(); return; }
-    if (key.ctrl && key.name === "p") { setProjectPicker((value) => !value); setProjectCursor(0); return; }
-    if (key.ctrl && key.name === "n") { newSession(); return; }
-    if (key.ctrl && (key.name === "j" || key.name === "down")) { moveSession(1); return; }
-    if (key.ctrl && (key.name === "k" || key.name === "up")) { moveSession(-1); return; }
+    if (controls.modal) {
+      if (key.name === "escape" && controls.modal.kind === "notice") controls.close();
+      else if (controls.modal.kind === "notice" && (key.name === "up" || key.name === "down")) {
+        controls.scrollNotice(key.name === "up" ? -1 : 1);
+      }
+      else if (key.ctrl && key.name === "p" && controls.modal.kind === "picker") controls.close();
+      return;
+    }
+    if (deleteTarget) {
+      key.preventDefault();
+      if (key.name === "y") void deleteCurrent().catch(controls.fail);
+      if (key.name === "n" || key.name === "escape") setDeleteTarget(undefined);
+      return;
+    }
+    if (key.ctrl && key.name === "p" && !approval) { key.preventDefault(); controls.actionPalette(); return; }
+    if (key.ctrl && key.name === "o" && !approval) { key.preventDefault(); controls.openProjects(); return; }
+    if (key.ctrl && key.name === "n") { key.preventDefault(); newSession(); return; }
+    if (key.ctrl && (key.name === "j" || key.name === "down")) { key.preventDefault(); moveSession(1); return; }
+    if (key.ctrl && (key.name === "k" || key.name === "up")) { key.preventDefault(); moveSession(-1); return; }
     if (key.name === "escape") {
-      if (projectPicker) setProjectPicker(false);
-      else if (confirmDelete) setConfirmDelete(false);
-      else if (running) void bridge.abortRun().catch((error) => setStatus(messageOf(error)));
+      if (controls.hasSlashMenu) { key.preventDefault(); controls.dismissSlash(); }
+      else if (running) void bridge.abortRun().catch(controls.fail);
       return;
     }
-    if (projectPicker) {
-      if (key.name === "down") setProjectCursor((value) => Math.min(projects.length - 1, value + 1));
-      if (key.name === "up") setProjectCursor((value) => Math.max(0, value - 1));
-      if (key.name === "return" && projects[projectCursor]) void chooseProject(projects[projectCursor]);
-      return;
-    }
-    if (confirmDelete) {
-      if (key.name === "y") void deleteCurrent();
-      if (key.name === "n" || key.name === "escape") setConfirmDelete(false);
+    if (controls.hasSlashMenu && (key.name === "up" || key.name === "down")) {
+      key.preventDefault();
+      controls.moveSlash(key.name === "up" ? -1 : 1);
       return;
     }
     if (approval && (key.name === "y" || key.name === "n")) void approve(key.name === "y");
@@ -299,7 +350,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
     <box flexDirection="row" width="100%" height="100%" backgroundColor="#101016">
       <box width={30} flexDirection="column" border borderStyle="rounded" borderColor="#332b43" paddingX={1}>
         <text fg="#c4a7ff">CODE PENGUIN</text>
-        <text fg="#8d8797">Ctrl+P projects · Ctrl+N new</text>
+        <text fg="#8d8797">Ctrl+O projects · Ctrl+N new</text>
         <text fg="#6f6878">────────────────────────────</text>
         <text fg="#b5a2e8">PROJECTS</text>
         <text fg="#eee8f5">{currentProject ? "› " + currentProject.name : "› Choose a project"}</text>
@@ -319,7 +370,7 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
       <box flexGrow={1} flexDirection="column" paddingX={2} paddingY={1}>
         <box flexDirection="row" justifyContent="space-between">
           <text fg="#eee8f5">{session?.title || (session ? "Session " + session.id.slice(0, 10) : "New conversation")}</text>
-          <text fg="#b9a2ee">{provider} · {model}</text>
+          <text fg="#b9a2ee">{selectedModel.provider} · {selectedModel.model}{controls.agent ? " · " + controls.agent : ""}</text>
         </box>
         <text fg="#51495e">──────────────────────────────────────────────────────────────────────────────</text>
         <scrollbox flexGrow={1} stickyScroll stickyStart="bottom" scrollbarOptions={{ showArrows: false }}>
@@ -348,23 +399,25 @@ function App({ bridge, exit }: { bridge: BackendBridge; exit: () => void }) {
               <text fg="#8d8797">Press Y to approve, N to deny</text>
             </box>
           ) : null}
-          {projectPicker ? (
-            <box border borderStyle="rounded" borderColor="#c4a7ff" paddingX={1} flexDirection="column">
-              <text fg="#c4a7ff">Switch project · ↑/↓ then Enter</text>
-              {projects.map((item, index) => <text key={item.id} fg={index === projectCursor ? "#eee8f5" : "#918b99"}>
-                {(index === projectCursor ? "› " : "  ") + item.name + (item.workspace ? " · " + item.workspace : "")}
-              </text>)}
-            </box>
-          ) : null}
-          {confirmDelete ? (
+          {deleteTarget ? (
             <box border borderStyle="rounded" borderColor="#e06c75" paddingX={1}>
               <text fg="#e06c75">Delete this session? Press Y to confirm, N to cancel.</text>
             </box>
           ) : null}
         </scrollbox>
-        <box border borderStyle="rounded" borderColor="#55456b" paddingX={1} flexDirection="column">
-          <input value={composer} onInput={setComposer} onSubmit={() => void sendPrompt()} placeholder="Ask Code Penguin…  (Enter to send)" focused={!approval} maxLength={64000} />
-          <text fg="#77717f">Enter send · Ctrl+C quit · /model NAME · /rename TITLE · /delete · terminal {terminal.width}×{terminal.height}</text>
+        {controls.dialog}
+        {!controls.modal && !approval && !deleteTarget ? controls.slashMenu : null}
+        {runError && !controls.modal ? <text fg="#ee9ba5" wrapMode="word">{runError.slice(0, 360)}</text> : null}
+        <box border borderStyle="rounded" borderColor="#55456b" paddingX={1} flexDirection="column" flexShrink={0}>
+          {composerActive ? <textarea ref={composerRef} onContentChange={() => {
+            const value = composerRef.current?.plainText;
+            if (value !== undefined && value !== composer) controls.updateComposer(value);
+          }} onSubmit={() => void sendPrompt()} keyBindings={[
+            { name: "return", action: "submit" }, { name: "return", shift: true, action: "newline" },
+          ]} height={Math.min(4, Math.max(1, composer.split("\n").length))}
+          placeholder="Ask Code Penguin…  (Enter to send)" focused />
+            : <text fg="#8d8797">{composer.split("\n")[0] || "Ask Code Penguin…"}</text>}
+          <text fg="#77717f">Enter send · Shift+Enter newline · / commands · Ctrl+P actions · {terminal.width}×{terminal.height}</text>
         </box>
         <text fg={running ? "#c4a7ff" : "#85808e"}>{running ? "● " : "○ "}{status}</text>
       </box>

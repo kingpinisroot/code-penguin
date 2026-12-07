@@ -38,11 +38,22 @@ Alpine/musl needs a separately built archive with OpenTUI’s musl native packag
 
 ## Keyboard and controls
 
-- Ctrl+P: project switcher; arrow keys then Enter activate the project.
+- Type `/` in the composer to discover commands for the current view. Filter by typing, use ↑/↓ to select, Enter to execute, and Escape to dismiss.
+- Ctrl+P: action palette. Ctrl+O or `/project`: project switcher.
 - Ctrl+N: start a new session.
 - Ctrl+J / Ctrl+K: move through the session list.
-- Enter: send the composer text; Ctrl+C: exit.
+- Enter: send the composer text. Shift+Enter inserts a newline. Ctrl+C or `/exit` quits.
 - During a tool approval, Y approves and N denies; Escape aborts the active run.
-- Slash commands: /new, /project, /model NAME, /rename TITLE, /delete, /abort.
+
+| Commands | What they do |
+| --- | --- |
+| `/models`, `/provider`, `/connect` | Browse or select provider/model pairs. Use `/model MODEL` or `/models PROVIDER MODEL` to select directly. Connect with a base URL, then discover models or enter a model ID manually. |
+| `/agents`, `/agent NAME` | Choose the main agent or delegate subsequent prompts to an available helper. Use `/agent default` to switch back. |
+| `/new`, `/sessions`, `/rename`, `/delete` | Create, select, rename, and delete sessions. |
+| `/undo`, `/redo`, `/compact` | Hide or restore conversation turns. Undo also returns the prompt to the composer. Workspace files stay as they are. `/compact` enables earlier context compaction while preserving the transcript. |
+| `/mcp`, `/permissions`, `/status`, `/usage`, `/abort` | Inspect runtime state, test an MCP connection with `/mcp test NAME`, edit the approval mode, show token usage, or stop a run. |
+| `/help`, `/settings`, `/export`, `/editor`, `/exit` | View shortcuts and config paths, export Markdown, edit a draft using `VISUAL` or `EDITOR`, or exit. |
+
+An environment-backed connection uses the existing Code Penguin config and stores only the variable name. Set it before launching the TUI. A pasted key stays in the backend process and is cleared on exit. Electron-only credentials stored in its keyring are available from Desktop. Use a configured environment variable or enter a temporary key when connecting from the TUI. Manual model entry supports endpoints without discovery, and the next run checks that the endpoint accepts the model.
 
 The chat uses OpenTUI’s Markdown renderable for Markdown and Tree-sitter highlighting for fenced code. Resizing is handled by OpenTUI’s renderer and React resize hook.

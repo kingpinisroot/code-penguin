@@ -33,7 +33,7 @@ export function selectedSessionEvents(events: readonly SessionEvent[], end = eve
   let replacingTools = false;
   for (let eventIndex = 0; eventIndex < end; eventIndex++) {
     const event = events[eventIndex];
-    if (event.responseVariant || event.variantSelection) continue;
+    if (event.reverted || event.responseVariant || event.variantSelection) continue;
     if (event.type === "tool" && replacingTools) continue;
     if (event.type !== "meta" && event.type !== "tool") replacingTools = false;
     const anchor = anchors.get(eventIndex);
