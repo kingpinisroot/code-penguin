@@ -8,6 +8,7 @@ runtime=node_modules/electron/dist
 if [[ ! -x "$runtime/electron" ]]; then node node_modules/electron/install.js; fi
 
 npm run build
+npm run package:linux-tui
 stage=$(mktemp -d -- "${TMPDIR:-/tmp}/code-penguin-deb.XXXXXX")
 trap 'rm -rf -- "${stage:?}"' EXIT
 app="$stage/opt/code-penguin"
@@ -16,9 +17,12 @@ install -d "$app" "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/application
   "$stage/usr/share/doc/code-penguin"
 cp -a "$runtime/." "$app/"
 chmod 4755 "$app/chrome-sandbox"
-install -d "$app/resources/app/dist"
+install -d "$app/resources/app/dist" "$app/resources/app/bin"
 install -m 644 electron.mjs preload.cjs "$app/resources/app/"
+install -m 644 dist/penguin.mjs "$app/resources/app/dist/"
+install -m 755 bin/penguin.js "$app/resources/app/bin/"
 cp -a dist/desktop "$app/resources/app/dist/"
+tar -xzf dist/code-penguin-tui-linux-x64.tar.gz -C "$app/resources/app" tui
 find "$app/resources/app/dist" -name '*.map' -delete
 install -m 644 src/desktop/penguin.svg "$stage/usr/share/icons/hicolor/scalable/apps/code-penguin.svg"
 rsvg-convert --width 256 --height 256 src/desktop/penguin.svg -o "$app/resources/app/icon.png"
@@ -34,6 +38,18 @@ cat > "$stage/usr/bin/code-penguin-desktop" <<'LAUNCHER'
 exec /opt/code-penguin/electron "$@"
 LAUNCHER
 chmod 755 "$stage/usr/bin/code-penguin-desktop"
+cat > "$stage/usr/bin/code-penguin-tui" <<'LAUNCHER'
+#!/bin/sh
+if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
+  echo 'Node.js 20 or newer is required to use code-penguin-tui.' >&2
+  exit 1
+fi
+app="$(dirname "$(readlink -f "$0")")/../../opt/code-penguin/resources/app"
+app="$(cd "$app" && pwd)" || exit 1
+export PENGUIN_TUI_ROOT="${PENGUIN_TUI_ROOT:-$app/tui}"
+exec node "$app/bin/penguin.js" tui "$@"
+LAUNCHER
+chmod 755 "$stage/usr/bin/code-penguin-tui"
 cat > "$stage/usr/share/applications/code-penguin.desktop" <<'LAUNCHER'
 [Desktop Entry]
 Type=Application
@@ -55,10 +71,12 @@ Architecture: amd64
 Maintainer: Code Penguin contributors
 Installed-Size: $size
 Depends: libasound2t64 | libasound2, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatspi2.0-0t64 | libatspi2.0-0, libc6, libcairo2, libcups2t64 | libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libnspr4, libnss3, libpango-1.0-0, libudev1, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2
-Recommends: gnome-keyring, libsecret-1-0
+Recommends: bubblewrap (>= 0.8), gnome-keyring, libsecret-1-0
 Description: Code Penguin AI coding workspace
  Chat with coding agents, review workspace actions and connect MCP servers.
  The Electron runtime and Code Penguin agent harness are bundled.
+ The terminal interface is available as code-penguin-tui with Node.js 20+
+ and Bun 1.4.5+ on PATH.
 CONTROL
 mkdir -p dist/packages
 package="dist/packages/code-penguin-desktop_${version}_amd64.deb"

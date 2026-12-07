@@ -1,9 +1,20 @@
 // PENGUIN: Sandbox manager - path validation and env sanitization (M3).
 import path from "path";
 import { homedir } from "node:os";
-import type { SandboxMode } from "./index.js";
+import { lstatSync } from "node:fs";
+import { once } from "node:events";
+import { spawn } from "node:child_process";
+import type { SandboxMode, SandboxNetwork } from "./index.js";
+import type { SandboxConfig } from "../config/index.js";
+import { dedicatedWorkspace, LinuxBubblewrapProvider, LINUX_ISOLATION } from "./linux.js";
+import type { EnforcementReport, ProcessCompletion, SandboxExecution, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
+import { SandboxFailure } from "./contract.js";
+import { resolveRuntimeVisibility } from "./runtime.js";
 
-export const DEFAULT_DENY_PATHS = ["~/.ssh", "~/.gnupg", ".env"];
+export const DEFAULT_DENY_PATHS = [
+  "~/.ssh", "~/.gnupg", "~/.config", "~/.local/share/keyrings", "~/.password-store",
+  ".env", ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".docker", ".git-credentials", ".pypirc", ".codex",
+];
 
 const SENSITIVE_ENV_KEYS = [
   "PENGUIN_API_KEY",
@@ -17,25 +28,39 @@ const SENSITIVE_ENV_KEYS = [
 
 const SENSITIVE_ENV_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
 
+export function createRuntimeSandbox(config: SandboxConfig | undefined, workspace: string, stateDirectory: string,
+  plan: boolean, mode: SandboxMode = config?.mode ?? "workspace-write"): SandboxManager {
+  return new SandboxManager(plan ? "read-only" : mode, config?.denyPaths ?? [], workspace, config?.envAllowlist ?? [],
+    plan ? "blocked" : config?.network ?? "blocked", stateDirectory, config?.allowExternalMcp ?? false,
+    config?.runtimeExecutables ?? []);
+}
+
 export class SandboxManager {
-  private mode: SandboxMode;
+  private readonly mode: SandboxMode;
   private denyPaths: string[];
   private denyBasenames: Set<string>;
-  private workspaceRoot: string;
+  private readonly workspaceRoot: string;
   private envAllowlist: Set<string>;
+  private readonly policy: SandboxPolicy;
+  private readonly provider: SandboxProvider;
 
   constructor(
     mode: SandboxMode,
     denyPaths: string[],
     workspaceRoot: string = process.cwd(),
     envAllowlist: string[] = [],
+    readonly network: SandboxNetwork = "blocked",
+    stateDirectory?: string,
+    readonly allowExternalMcp = false,
+    runtimeExecutables: string[] = [],
+    provider?: SandboxProvider,
   ) {
     this.mode = mode;
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.envAllowlist = new Set(envAllowlist);
     this.denyBasenames = new Set();
     this.denyPaths = [];
-    for (const pattern of denyPaths) {
+    for (const pattern of [...DEFAULT_DENY_PATHS, ...denyPaths, ...(stateDirectory ? [stateDirectory] : [])]) {
       if (!pattern.includes("/") && !pattern.includes(path.sep) && !pattern.startsWith("~")) {
         this.denyBasenames.add(pattern);
         continue;
@@ -45,6 +70,14 @@ export class SandboxManager {
         : path.resolve(this.workspaceRoot, pattern);
       this.denyPaths.push(path.resolve(expanded));
     }
+    this.provider = provider ?? (mode === "off" ? new HostExecutionProvider() : new LinuxBubblewrapProvider());
+    const required = mode === "off" ? [] : ["process isolation", "workspace filesystem policy", "seccomp policy", "network policy"];
+    this.policy = Object.freeze({
+      mode, workspaceRoot: this.workspaceRoot, network, allowExternalMcp,
+      denyPaths: Object.freeze([...this.denyPaths]), runtimeExecutables: Object.freeze([...runtimeExecutables]),
+      required: Object.freeze(required),
+      isPathDenied: (absolute: string, relative?: string) => this.isPathDenied(absolute) || (!!relative && this.isPathDenied(relative)),
+    });
   }
 
   /**
@@ -63,12 +96,23 @@ export class SandboxManager {
     // A denied basename protects that file at any depth, and a directory whose
     // name is denied protects everything below it as well.
     for (const part of resolved.split(path.sep)) {
-      if (this.denyBasenames.has(part)) return true;
+      if (this.denyBasenames.has(part) || (part.startsWith(".env.") && part !== ".env.example")) return true;
     }
     for (const denied of this.denyPaths) {
       if (resolved === denied || resolved.startsWith(denied.endsWith(path.sep) ? denied : denied + path.sep)) return true;
     }
     return false;
+  }
+
+  isToolPathDenied(absolutePath: string): boolean {
+    if (this.isPathDenied(absolutePath)) return true;
+    if (this.mode === "off") return false;
+    try {
+      const info = lstatSync(absolutePath);
+      return info.isFile() ? info.nlink > 1 : !info.isDirectory() && !info.isSymbolicLink();
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    }
   }
 
   /** Throw when `resolved` matches denyPaths/denyBasenames. */
@@ -87,6 +131,7 @@ export class SandboxManager {
     this.assertPathAllowed(resolved);
 
     if (this.mode === "off") return;
+    if (this.isToolPathDenied(resolved)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
     // For read-only and workspace-write, must be within workspace
     if (!resolved.startsWith(this.workspaceRoot + path.sep) && resolved !== this.workspaceRoot) {
@@ -108,7 +153,151 @@ export class SandboxManager {
     return cleaned;
   }
 
+  async execute(
+    command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, stdin: "ignore" | "pipe", signal?: AbortSignal,
+    toolEnvironment?: NodeJS.ProcessEnv,
+  ): Promise<SandboxExecution> {
+    signal?.throwIfAborted();
+    const enforcement = this.enforcement();
+    if (this.mode !== "off" && enforcement.status !== "full") {
+      throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable.", enforcement);
+    }
+    const runtime = this.mode === "off" ? undefined : await resolveRuntimeVisibility(
+      this.policy.runtimeExecutables, this.policy, env, cwd,
+    );
+    const request: SandboxRequest = {
+      command, args: [...args], cwd, env: this.sanitizeEnv(env), stdin, signal, toolEnvironment,
+      runtimeMounts: runtime?.mounts, runtimeLinks: runtime?.links, runtimePathDirs: runtime?.pathDirs,
+    };
+    const child = await this.provider.execute(request, this.policy);
+    return { child, enforcement, completion: processCompletion(child, signal) };
+  }
+
+  async executeMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,
+    toolEnvironment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<SandboxExecution> {
+    if (!this.permitsExternalMcp()) throw new SandboxFailure("policy-denied", "MCP is disabled by the sandbox policy.");
+    if (this.mode === "off") return this.execute(command, args, cwd ?? this.workspaceRoot, env, "pipe", signal, toolEnvironment);
+    const enforcement = this.enforcement();
+    if (enforcement.status !== "full") throw new SandboxFailure("backend-unavailable", "Required sandbox enforcement is unavailable.", enforcement);
+    const workingDirectory = cwd ? (path.isAbsolute(cwd) ? cwd : path.resolve(this.workspaceRoot, cwd)) : this.workspaceRoot;
+    const runtime = await resolveRuntimeVisibility(this.policy.runtimeExecutables, this.policy, env,
+      workingDirectory, command, args);
+    const projectPath = (value: string) => {
+      if (!path.isAbsolute(value)) return value;
+      const relative = path.relative(this.workspaceRoot, value);
+      return relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) ? value : path.join("/workspace", relative);
+    };
+    const child = await this.provider.execute({
+      command: projectPath(runtime.command ?? command), args: args.map(projectPath), cwd: workingDirectory,
+      env: this.sanitizeEnv(env), stdin: "pipe", signal, toolEnvironment,
+      runtimeMounts: runtime.mounts, runtimeLinks: runtime.links, runtimePathDirs: runtime.pathDirs,
+    }, this.policy);
+    return { child, enforcement, completion: processCompletion(child, signal) };
+  }
+
+  async spawn(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, stdin: "ignore" | "pipe", signal?: AbortSignal,
+    toolEnvironment?: NodeJS.ProcessEnv): Promise<SandboxProcess> {
+    return (await this.execute(command, args, cwd, env, stdin, signal, toolEnvironment)).child;
+  }
+
+  async spawnMcp(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv,
+    toolEnvironment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<SandboxProcess> {
+    return (await this.executeMcp(command, args, cwd, env, toolEnvironment, signal)).child;
+  }
+
+  enforcement(): EnforcementReport {
+    return this.provider.enforcement(this.policy);
+  }
+
+  applicationNetworkEnforcement(): EnforcementReport {
+    const approval = this.permitsExternalMcp();
+    return {
+      provider: "application-fetch", status: "partial", mode: this.mode, network: "application",
+      required: ["explicit external MCP approval", "application-level network isolation"],
+      enforced: approval ? ["explicit external MCP approval"] : [],
+      missing: approval ? ["application-level network isolation"] : ["explicit external MCP approval", "application-level network isolation"],
+      limitations: ["HTTP MCP fetch() runs in the application process; shell network isolation does not control it."],
+    };
+  }
+
+  async validateWorkspace(): Promise<void> {
+    if (this.mode !== "off") {
+      const resolved = await dedicatedWorkspace(this.workspaceRoot);
+      this.assertPathAllowed(resolved);
+    }
+  }
+
+  permitsExternalMcp(): boolean {
+    return this.mode === "off" || (this.mode === "workspace-write" && this.allowExternalMcp);
+  }
+
+  async diagnose() {
+    if (this.mode === "off") return { status: "off", mode: this.mode, network: "host", detail: "Host execution explicitly enabled." } as const;
+    try {
+      const child = await this.spawn("/usr/bin/true", [], this.workspaceRoot, {}, "ignore");
+      const detail = await new Promise<string>((resolve) => {
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve("Bubblewrap probe timed out.");
+        }, 30_000);
+        child.stdout.resume();
+        child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1200); });
+        child.once("error", (error) => { clearTimeout(timer); resolve(error.message); });
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          resolve(code === 0 ? "" : stderr.trim() || `Bubblewrap probe exited with code ${code}.`);
+        });
+      });
+      if (detail) throw new Error(detail);
+      return { status: "available", mode: this.mode, network: this.network, mechanisms: { ...LINUX_ISOLATION, namespaces: [...LINUX_ISOLATION.namespaces, ...(this.network === "blocked" ? ["network"] : [])] } } as const;
+    } catch (error) {
+      return { status: "blocked", mode: this.mode, network: this.network,
+        detail: error instanceof Error ? error.message : String(error) } as const;
+    }
+  }
+
   getMode(): SandboxMode {
     return this.mode;
   }
+}
+
+class HostExecutionProvider implements SandboxProvider {
+  readonly name = "host";
+
+  enforcement(policy: SandboxPolicy): EnforcementReport {
+    const missing = ["process isolation", "workspace filesystem policy", "network isolation"];
+    return { provider: this.name, status: "partial", mode: policy.mode, network: "host", required: [],
+      enforced: [], missing, limitations: ["Host execution has no Bubblewrap process, filesystem, or network isolation."] };
+  }
+
+  async execute(request: SandboxRequest): Promise<SandboxProcess> {
+    const child = spawn(request.command, request.args, {
+      cwd: request.cwd, env: { ...request.env, ...request.toolEnvironment },
+      stdio: [request.stdin, "pipe", "pipe"], detached: process.platform !== "win32",
+    }) as SandboxProcess;
+    try { await once(child, "spawn"); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      throw new SandboxFailure(code === "ENOENT" ? "runtime-unavailable" : "setup-failed",
+        `Host process could not start: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return child;
+  }
+}
+
+function processCompletion(child: SandboxProcess, signal?: AbortSignal): Promise<ProcessCompletion> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (code: number | null, processSignal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      if (signal?.aborted) resolve({ status: "cancelled", code, signal: processSignal });
+      else resolve({ status: "exited", code, signal: processSignal });
+    };
+    child.once("close", finish);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      queueMicrotask(() => finish(child.exitCode, child.signalCode));
+    }
+  });
 }

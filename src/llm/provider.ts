@@ -3,6 +3,8 @@
 // Anthropic, mock) returns the same normalized shape so the agent loop never
 // needs to know which backend it is talking to.
 
+import type { ReasoningMode } from "./reasoning.js";
+
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
 /** A single message in a chat conversation. */
@@ -41,6 +43,14 @@ export interface ProviderResponse {
   /** Model and context limit reported by the provider for this response, when available. */
   model?: string;
   contextWindow?: number;
+  route?: ProviderRoute;
+}
+
+export interface ProviderRoute {
+  id: string;
+  name?: string;
+  profileId?: string;
+  model?: string;
 }
 
 /** Minimal shape of a tool the provider can advertise (see src/tools/types.ts ToolSpec). */
@@ -62,6 +72,7 @@ export interface ChatRequest {
   tools?: LlmProviderTool[];
   model?: string;
   temperature?: number;
+  reasoning?: ReasoningMode;
   signal?: AbortSignal;
   onDelta?: (content: string) => void;
   /** Bounded cumulative readable reasoning for the current response. */
@@ -72,6 +83,7 @@ export interface ChatRequest {
 export interface LlmProvider {
   id: string;
   chat(req: ChatRequest): Promise<ProviderResponse>;
+  listModels?(signal?: AbortSignal): Promise<string[]>;
   /** Optional streaming interface; not required by the contract. */
   stream?: (req: ChatRequest) => AsyncIterable<ProviderResponse>;
 }
@@ -139,7 +151,7 @@ export async function resolveProvider(
     throw new ConfigError("Provider name must be a non-empty string", "model.provider");
   }
 
-  const factory = PROVIDER_REGISTRY[alias];
+  const factory = Object.hasOwn(PROVIDER_REGISTRY, alias) ? PROVIDER_REGISTRY[alias] : undefined;
   if (!factory) {
     const available = Object.keys(PROVIDER_REGISTRY).sort().join(", ") || "(none registered)";
     throw new ConfigError(

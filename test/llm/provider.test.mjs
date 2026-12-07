@@ -11,6 +11,8 @@ import {
 } from "../../src/llm/openaiCompatible.ts";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { MockLlmProvider } from "../../src/llm/localMock.ts";
+import { routeProviders } from "../../src/llm/routing.ts";
+import { reasoningCapabilities } from "../../src/llm/reasoning.ts";
 import {
   createConfiguredProvider,
   PROVIDER_ALIASES,
@@ -68,6 +70,34 @@ function completion(content, extra = {}) {
     usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
   };
 }
+
+test("reasoning effort maps to supported provider models and falls back without unsupported fields", async (t) => {
+  const server = await startServer((request, res) => {
+    if (request.url.endsWith("/messages")) {
+      sendJson(res, 200, { content: [{ type: "text", text: "Claude" }], stop_reason: "end_turn" });
+    } else if (request.body.model === "o3-mini") {
+      sendJson(res, 401, { error: "Unauthorized" });
+    } else sendJson(res, 200, completion("Fallback"));
+  });
+  t.after(() => server.close());
+  const chat = new OpenAICompatibleProvider({ id: "openai", baseUrl: server.baseUrl, apiKey: "fixture" });
+  const anthropic = new AnthropicProvider({ baseUrl: server.baseUrl, apiKey: "fixture" });
+  const messages = [{ role: "user", content: "Check effort." }];
+  const primary = { id: "openai", model: "o3-mini", resolve: async () => ({ provider: chat, model: "o3-mini" }) };
+  const fallback = { id: "openai", model: "gpt-4o-mini", resolve: async () => ({ provider: chat, model: "gpt-4o-mini" }) };
+  const response = await routeProviders(primary, [fallback]).chat({ messages, temperature: 0.3, reasoning: "high" });
+  assert.equal(response.content, "Fallback");
+  assert.equal(response.route.model, "gpt-4o-mini");
+  assert.equal(server.requests[0].body.reasoning_effort, "high");
+  assert.ok(!Object.hasOwn(server.requests[0].body, "temperature"));
+  assert.ok(!Object.hasOwn(server.requests[1].body, "reasoning_effort"));
+  assert.equal(server.requests[1].body.temperature, 0.3);
+  await anthropic.chat({ messages, model: "claude-sonnet-4-6", reasoning: "low" });
+  await anthropic.chat({ messages, model: "claude-sonnet-4-5", reasoning: "low" });
+  assert.deepEqual(server.requests[2].body.output_config, { effort: "low" });
+  assert.ok(!Object.hasOwn(server.requests[3].body, "output_config"));
+  assert.deepEqual(reasoningCapabilities("openai-compatible", "o3-mini").modes, ["default"]);
+});
 
 test("OpenAI-compatible: sends the normalized request shape", async (t) => {
   const server = await startServer((request, res) => {

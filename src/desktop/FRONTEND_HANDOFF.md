@@ -1,4 +1,4 @@
-# Frontend handoff: Code Penguin 0.2.0
+# Frontend handoff: Code Penguin 0.2.4
 
 This document describes the desktop backend contract. The chat renderer contract below covers the conversation, composer, and sidebar changes for GLM.
 
@@ -72,10 +72,10 @@ Keep the current vanilla JavaScript helpers and authenticated `request()`/`strea
 
 ## Conversation forks and branches
 
-Session `events` are append-only and their zero-based array positions are the selection keys. `GET /api/sessions/:id` includes the persisted `events`, session lineage (`parentSessionId`, `branchType`, `branchFromEventIndex`) and a normalized `tokenUsage` object.
+Zero-based positions in `events` are the selection keys. Reload them after an edit, since the edit replaces the transcript suffix. `GET /api/sessions/:id` includes the persisted `events`, session lineage (`parentSessionId`, `branchType`, `branchFromEventIndex`), conversation `settings`, and a normalized `tokenUsage` object.
 
 - `POST /api/sessions/:id/fork` with `{ eventIndex, title? }` creates a standalone fork through that user or assistant message. The backend uses the source chat's last saved provider profile when it remains available, or the effective workspace provider to summarize the selected prefix. The new session contains one user hand-off message and copies the source project's ID and conversation attachments; it does not copy the old transcript or old usage. Project sources and project memory remain available through the inherited project. A prefix larger than 256 KiB is rejected with 413 so no part of the selected transcript is silently omitted.
-- `POST /api/sessions/:id/edit` with `{ eventIndex, content, title? }` accepts only a user message. It creates a new session with the history before that message and the edited text; the source chat remains unchanged.
+- `POST /api/sessions/:id/edit` with `{ eventIndex, content }` accepts only a user message. It atomically rewrites that message and removes its later messages and responses in the same session. The earlier messages, their response variants, the chat settings, title, and attachments are retained. The edit changes the saved transcript only. File changes and earlier external tool effects remain in place.
 - `POST /api/sessions/:id/regenerate` with `{ eventIndex, options? }` streams
   an alternative response in the same chat using the history before that
   assistant message. The stream uses the same approval, stop, and message
@@ -92,7 +92,7 @@ Session `events` are append-only and their zero-based array positions are the se
   provider requests use the selected transcript. Older regeneration branches
   remain readable.
 
-Edit returns `{ id, projectId, parentSessionId, branchType, branchFromEventIndex, messages, continueSession: true, ... }`. To run the branch without adding another user prompt, call `POST /api/run` with `{ session: id, projectId, prompt: "", continueSession: true }`. Fork returns `continueSession: false`; the next ordinary `/api/run` prompt starts that new chat. A branch's session ID is its identity; never update the source session in place.
+Edit returns HTTP 200 with the same `id`, updated timeline, and `continueSession: true`. Continue with `POST /api/run` and `{ session: id, projectId, prompt: "", continueSession: true }`. Fork returns HTTP 201 with a new `id` and `continueSession: false`. Use the next ordinary `/api/run` prompt to continue that fork.
 
 ## Token usage provenance
 
@@ -161,9 +161,9 @@ indices. Existing clients can keep reading `events` and `messages`.
   generated call IDs paired in transcript order.
 - Use `actions` to render Copy, Edit, Fork, and Regenerate. Copy uses
   `window.penguinDesktop.copyCode(content)` in Electron or the browser
-  clipboard. Use the existing branch endpoints for the other three actions.
-  An edit opens a new chat. Calling `/api/run` for the edit branch with an
-  empty prompt and `continueSession: true` starts the response.
+  clipboard. Use the chat endpoints for the other three actions.
+  An edit refreshes the current chat. Calling `/api/run` with an empty prompt
+  and `continueSession: true` generates the replacement response.
   Regeneration streams directly into the existing chat.
 
 ### Streaming
@@ -214,6 +214,12 @@ the original slash text as the `prompt` for `POST /api/run`.
   effective configuration. Built-ins take precedence, followed by skill IDs,
   then plugins ordered by ID. Alias contributions execute the selected
   skill's existing prompt flow without loading plugin code.
+
+Native commands are described in the [0.2.4 backend interface](../../docs/BACKEND_0.2.4.md).
+Local commands return `command_result` with a structured payload and a
+human-readable `message`, followed by `finished`. Reload the session after a
+settings update. Follow the returned session ID for `/fork`, or use the existing
+Markdown export endpoint with the ID returned by `/save`.
 
 ### Sidebar actions
 

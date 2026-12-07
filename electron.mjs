@@ -1,11 +1,12 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { startDesktop } from "./dist/desktop/server.mjs";
+import { modelsForProviderUpdate, pinnedProviderModels, normalizePalette, startDesktop } from "./dist/desktop/server.mjs";
+import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
@@ -20,23 +21,38 @@ else {
     await app.whenReady();
     let desktop;
     const store = join(app.getPath("userData"), "preferences.json");
+    const penguinHome = penguinHomeFromEnv();
     let prefs;
     try { prefs = JSON.parse(await readFile(store, "utf8")); }
     catch (error) {
       if (error.code !== "ENOENT") throw error;
       prefs = {};
     }
-    const projectsConfigured = Array.isArray(prefs.projects);
+    let projectsConfigured = Array.isArray(prefs.projects);
     const projectIdForWorkspace = (workspace) => `workspace-${createHash("sha256").update(workspace).digest("hex").slice(0, 20)}`;
     prefs.projects = (prefs.projects ?? []).map((project) => {
       const workspace = project.workspace ?? project.path ?? null;
       return {
         id: project.id ?? (workspace ? projectIdForWorkspace(workspace) : randomUUID()),
-        name: project.name ?? (workspace ? basename(workspace) : "Project"),
+        name: project.name ?? projectNameForWorkspace(workspace ?? ""),
         workspace,
         sources: project.sources ?? [],
       };
     });
+    const sharedProjects = await importDesktopProjects(penguinHome, prefs.projects, prefs.activeProjectId);
+    prefs.projects = sharedProjects.projects;
+    prefs.activeProjectId = sharedProjects.activeProjectId;
+    projectsConfigured ||= sharedProjects.projects.length > 0;
+
+    function refreshProjectPrefs() {
+      try {
+        const shared = JSON.parse(readFileSync(join(penguinHome, "projects.json"), "utf8"));
+        if (Array.isArray(shared.projects)) prefs.projects = shared.projects;
+        prefs.activeProjectId = shared.activeProjectId;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
 
     async function persist(value) {
       await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
@@ -85,6 +101,7 @@ else {
 
     const preferences = {
       get(workspace = prefs.workspace) {
+        refreshProjectPrefs();
         return {
           providers: (prefs.providers ?? []).map(({ encrypted, ...item }) => ({ ...item, hasKey: Boolean(encrypted) })),
           defaults: prefs.defaults,
@@ -92,6 +109,7 @@ else {
             theme: prefs.appearance?.theme ?? "system",
             accent: prefs.appearance?.accent ?? "green",
             systemColor: prefs.appearance?.systemColor ?? "penguin",
+            palette: normalizePalette(prefs.appearance?.palette),
           },
           mcp: prefs.mcp?.[workspace],
           skills: prefs.skills,
@@ -114,6 +132,7 @@ else {
         return safeStorage.decryptString(Buffer.from(server.authToken, "base64"));
       },
       async save(update, workspace, config) {
+        refreshProjectPrefs();
         const next = structuredClone(prefs);
         if (update.kind === "appearance") {
           const previous = next.appearance ?? { theme: "system", accent: "green", systemColor: "penguin" };
@@ -122,12 +141,13 @@ else {
           const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
           if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose"].includes(accent) ||
               !["penguin", "slate", "ocean", "sand"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
-          next.appearance = { theme, accent, systemColor };
+          next.appearance = { theme, accent, systemColor,
+            palette: normalizePalette(update.palette ?? previous.palette) };
         } else if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
           next.projects ??= [];
           if (update.kind === "projectCreate" || update.kind === "projectUpdate") {
             const project = update.project;
-            if (!project || typeof project !== "object" || typeof project.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/i.test(project.id)) {
+            if (!project || typeof project !== "object" || typeof project.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(project.id)) {
               throw new Error("Invalid project.");
             }
             const name = field(project.name, 80);
@@ -176,32 +196,66 @@ else {
           }
           next.defaults = { ...next.defaults, provider, model, permission, sandbox, maxTurns };
           if (update.enterToSend !== undefined) next.defaults.enterToSend = update.enterToSend === "true";
-        } else if (update.kind === "provider" || update.kind === "removeProvider") {
+        } else if (update.kind === "providerFallbacks") {
+          if (!Array.isArray(update.fallbacks) || update.fallbacks.length > 10) throw new Error("Choose up to 10 fallback models.");
+          const seen = new Set();
+          const fallbacks = update.fallbacks.map((target) => {
+            const provider = field(target?.provider, 63);
+            const model = field(target?.model, 200);
+            const key = JSON.stringify([provider, model]);
+            if (seen.has(key) || !prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
+              throw new Error("Choose a different saved model for each fallback.");
+            }
+            seen.add(key);
+            return { provider, model };
+          });
+          next.defaults = { ...next.defaults, fallbacks };
+        } else if (["provider", "removeProvider", "providerModelList"].includes(update.kind)) {
           const id = field(update.id, 63);
           if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
           const list = next.providers ?? [];
           const index = list.findIndex((item) => item.id === id);
           if (update.kind === "removeProvider") {
             if (index >= 0) list.splice(index, 1);
+          } else if (update.kind === "providerModelList") {
+            if (index < 0 || !Array.isArray(update.models) || update.models.some((name) => !field(name, 200))) {
+              throw new Error("Choose a saved provider and valid model list.");
+            }
+            list[index] = { ...list[index], manualModels: list[index].manualModels ?? list[index].models, models: update.models, modelDiscovery: "discovered" };
           } else {
             const label = field(update.label, 80);
             const kind = field(update.protocol);
             const baseUrl = endpoint(update.baseUrl);
-            const models = [...new Set(field(update.models, 8000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
+            const entered = [...new Set(field(update.models, 250_000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
             const apiKey = field(update.key, 4000);
-            if (!label || !models.length || !kinds.has(kind)) throw new Error("Enter a name, provider type and at least one model ID.");
+            if (!label || !kinds.has(kind)) throw new Error("Enter a name and a supported provider type.");
             const previous = list[index];
+            const sameModels = previous && JSON.stringify(entered) === JSON.stringify(previous.models);
+            const manualModels = sameModels ? previous.manualModels ?? previous.models : entered;
             let encrypted = previous?.kind === kind && previous?.baseUrl === baseUrl ? previous.encrypted : undefined;
             if (update.clearKey) encrypted = undefined;
             if (apiKey) {
               if (!keyStorage()) throw new Error("Unlock a system keyring to save an API key, or launch with an environment key.");
               encrypted = safeStorage.encryptString(apiKey).toString("base64");
             }
-            const entry = { id, label, kind, baseUrl, models, encrypted };
+            const credentialChanged = Boolean(apiKey || update.clearKey);
+            let secret = apiKey || undefined;
+            if (!secret && encrypted && (!entered.length || update.discover === true)) {
+              try { secret = await preferences.key(id); }
+              catch { throw new Error("Unlock the desktop keyring to refresh the model list."); }
+            }
+            let modelDiscovery = sameModels && !credentialChanged ? previous.modelDiscovery : undefined;
+            const models = await modelsForProviderUpdate({ kind, baseUrl, models: entered, manualModels }, {
+              apiKey: secret, credentialChanged, force: update.discover === true, pinned: pinnedProviderModels(next.defaults, id),
+              onDiscovery: (result) => { modelDiscovery = result; },
+            });
+            const entry = { id, label, kind, baseUrl, models, manualModels, encrypted, modelDiscovery };
             if (index >= 0) list[index] = entry;
             else list.push(entry);
           }
           next.providers = list;
+          if (next.defaults?.fallbacks) next.defaults.fallbacks = next.defaults.fallbacks.filter(
+            (target) => list.some((item) => item.id === target.provider && item.models.includes(target.model)));
           if (next.defaults?.provider === id && !list.some((item) => item.id === id && item.models.includes(next.defaults.model))) {
             delete next.defaults.provider;
             delete next.defaults.model;
@@ -225,6 +279,9 @@ else {
             const serverConfig = transport === "http"
               ? { transport, url, disabled: update.disabled === true }
               : { transport, command, args, cwd: workspace, disabled: update.disabled === true };
+            const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
+            if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw new Error("Choose a valid MCP catalog ID.");
+            if (catalogId) serverConfig.catalogId = catalogId;
             const authType = transport === "http" ? field(update.authType) : "";
             const authHeaderName = authType === "header" ? field(update.authHeaderName, 100) : "";
             const authEnv = transport === "stdio" ? field(update.authEnv, 100) : "";
@@ -300,6 +357,35 @@ else {
             else hooks.push(entry);
           }
         } else throw new Error("Unknown settings change.");
+        if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
+          const shared = await updateProjectRegistry(penguinHome, (current) => {
+            if (update.kind === "projectCreate") {
+              const entry = next.projects.find((item) => item.id === update.project.id);
+              if (!entry || current.projects.some((item) => item.id === entry.id)) throw new Error("This project already exists.");
+              current.projects.push(entry);
+              current.activeProjectId = entry.id;
+            } else if (update.kind === "projectUpdate") {
+              const index = current.projects.findIndex((item) => item.id === update.project.id);
+              if (index < 0) throw new Error("This project no longer exists.");
+              current.projects[index] = next.projects.find((item) => item.id === update.project.id);
+            } else if (update.kind === "projectSources") {
+              const project = current.projects.find((item) => item.id === update.id);
+              if (!project) throw new Error("This project no longer exists.");
+              project.sources = next.projects.find((item) => item.id === update.id).sources;
+            } else if (update.kind === "projectActivate") {
+              const id = field(update.id, 63);
+              if (!current.projects.some((item) => item.id === id)) throw new Error("This project no longer exists.");
+              current.activeProjectId = id;
+            } else {
+              const id = field(update.id, 63);
+              if (!current.projects.some((item) => item.id === id)) throw new Error("This project no longer exists.");
+              current.projects = current.projects.filter((item) => item.id !== id);
+              if (current.activeProjectId === id) current.activeProjectId = current.projects[0]?.id;
+            }
+          });
+          next.projects = shared.registry.projects;
+          next.activeProjectId = shared.registry.activeProjectId;
+        }
         await persist(next);
       },
     };
@@ -329,6 +415,7 @@ else {
     window.once("ready-to-show", () => window.show());
 
     const open = async (workspace, register = false) => {
+      refreshProjectPrefs();
       const previous = desktop;
       desktop = await startDesktop({
         cwd: workspace,
@@ -341,12 +428,16 @@ else {
       const projects = [...(prefs.projects ?? [])];
       let project = projects.find((item) => item.workspace === workspace);
       if (!project && (!projectsConfigured || register)) {
-        project = { id: projectIdForWorkspace(workspace), workspace, name: basename(workspace), sources: [] };
+        project = { id: projectIdForWorkspace(workspace), workspace, name: projectNameForWorkspace(workspace), sources: [] };
         projects.push(project);
       }
       const activeProjectId = !register && projects.some(({ id }) => id === prefs.activeProjectId)
         ? prefs.activeProjectId : project?.id;
-      try { await persist({ ...prefs, workspace, projects, activeProjectId }); }
+      const shared = await updateProjectRegistry(penguinHome, (current) => {
+        for (const item of projects) if (!current.projects.some((candidate) => candidate.id === item.id)) current.projects.push(item);
+        if (activeProjectId && current.projects.some((item) => item.id === activeProjectId)) current.activeProjectId = activeProjectId;
+      });
+      try { await persist({ ...prefs, workspace, projects: shared.registry.projects, activeProjectId: shared.registry.activeProjectId }); }
       catch (error) { desktop.server.close(); desktop = previous; throw error; }
       localOrigin = new URL(desktop.url).origin;
       await window.loadURL(desktop.url);
@@ -354,11 +445,20 @@ else {
       previous?.server.close();
     };
     const flag = process.argv.indexOf("--workspace");
-    const workspace = flag >= 0 && process.argv[flag + 1] ? resolve(process.argv[flag + 1]) : prefs.workspace ?? homedir();
-    try { await open(workspace, flag >= 0); }
+    const openScratch = async () => {
+      const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
+      await mkdir(scratch, { recursive: true, mode: 0o700 });
+      await open(scratch, !prefs.projects.some((item) => item.workspace === scratch) ||
+        prefs.projects.some((item) => item.id === prefs.activeProjectId && item.workspace === homedir()));
+    };
+    const workspace = flag >= 0 && process.argv[flag + 1] ? resolve(process.argv[flag + 1]) : prefs.workspace;
+    try {
+      if (!workspace || (flag < 0 && workspace === homedir())) await openScratch();
+      else await open(workspace, flag >= 0);
+    }
     catch (error) {
-      if (error.code !== "ENOENT" || workspace === homedir()) throw error;
-      await open(homedir());
+      if (error.code !== "ENOENT" || !workspace) throw error;
+      await openScratch();
     }
     const fromWindow = (event) => event.sender === window.webContents &&
       event.senderFrame === window.webContents.mainFrame &&

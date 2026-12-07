@@ -21,6 +21,9 @@
       <symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13.2V3.2M3.8 7.4L8 3.2l4.2 4.2"/></symbol>
       <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.2 8.6l3.1 3.1 6.5-6.9"/></symbol>
       <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 12.8V4.3A1.3 1.3 0 0 1 3.3 3h3l1.5 1.9h4.9A1.3 1.3 0 0 1 14 6.2v1.6"/><path d="M2 12.8l1.9-3.9a1.2 1.2 0 0 1 1.1-.7h8.4a.8.8 0 0 1 .7 1.1l-1.6 3.5z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/></symbol>
+      <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v7m-3-3 3 3 3-3M3 10v3h10v-3"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.5 4h11m-9.5 0 .6 9h6.8l.6-9M6 4V2.5h4V4M6.5 6.5v4m3-4v4"/></symbol>
     </defs>
   </svg>
   <div class="shell">
@@ -45,8 +48,11 @@
         </div>
         <button id="new" class="new" type="button" disabled><span aria-hidden="true">+</span> New chat <kbd>Ctrl N</kbd></button>
         <div class="history">
-          <label class="rail-label" for="search">Conversations</label>
-          <input id="search" type="search" placeholder="Search chats">
+          <div class="rail-label">Conversations</div>
+          <label class="chat-search">
+            <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
+            <span class="sr-only">Search chats</span><input id="search" type="search" placeholder="Search chats" aria-controls="sessions">
+          </label>
           <div id="sessions" role="region" aria-label="Saved conversations" tabindex="0"></div>
         </div>
       </div>
@@ -78,10 +84,10 @@
           <details id="chat-actions" hidden>
             <summary class="icon" aria-label="Conversation actions" title="Conversation actions">⋯</summary>
             <div class="action-menu">
-              <button id="usage-open" class="quiet-button">View usage</button>
-              <button id="rename" class="quiet-button">Rename chat</button>
-              <button id="export" class="quiet-button">Export Markdown</button>
-              <button id="delete" class="quiet-button danger">Delete chat</button>
+              <button id="usage-open" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>View usage</button>
+              <button id="rename" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-edit"></use></svg>Rename chat</button>
+              <button id="export" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-download"></use></svg>Export Markdown</button>
+              <button id="delete" class="quiet-button danger"><svg class="icon-svg" aria-hidden="true"><use href="#i-trash"></use></svg>Delete chat</button>
             </div>
           </details>
         </div>
@@ -106,7 +112,7 @@
           <div id="approval" aria-live="polite"></div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
-            <textarea id="prompt" placeholder="Ask Code Penguin… (/ for commands)" rows="2" maxlength="48000" required></textarea>
+            <textarea id="prompt" placeholder="Ask Code Penguin… (/ for commands)" rows="2" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette" required></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Slash commands" hidden></div>
             <div class="composer-controls">
@@ -118,6 +124,15 @@
                   <label for="model">Model</label><select id="model" disabled></select>
                   <div id="model-usage"></div>
                   <button id="usage-details" type="button" class="quiet-button">Chat usage</button>
+                </div>
+              </details>
+              <details id="reasoning-picker">
+                <summary><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg><span id="reasoning-label">Reasoning</span></summary>
+                <div class="model-popover reasoning-popover">
+                  <p id="reasoning-status" role="status">Choose a model to check reasoning options.</p>
+                  <label for="reasoning-mode">Next run</label>
+                  <select id="reasoning-mode" aria-describedby="reasoning-status" disabled></select>
+                  <button type="button" class="quiet-button" id="save-chat-reasoning" disabled>Save as chat default</button>
                 </div>
               </details>
               <label class="sr-only" for="permission-mode">Permission mode</label>
@@ -193,8 +208,19 @@
       <section id="mcp" class="view sheet" aria-labelledby="mcp-title" hidden>
         <div class="sheet-inner">
           <div class="section-title section-actions"><div><h1 id="mcp-title">MCP servers</h1><p>Connect external tools to this workspace.</p></div><button id="add-mcp" class="primary" disabled>Add server</button></div>
-          <div id="servers"></div>
-          <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result" aria-live="polite"></div></div>
+          <nav class="row-actions mcp-views" aria-label="MCP views">
+            <button type="button" id="mcp-configured-tab" aria-pressed="true" aria-controls="mcp-configured">Configured servers</button>
+            <button type="button" id="mcp-catalog-tab" aria-pressed="false" aria-controls="mcp-catalog">Catalog</button>
+          </nav>
+          <div id="mcp-configured">
+            <div id="servers"></div>
+            <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result" aria-live="polite"></div></div>
+          </div>
+          <div id="mcp-catalog" hidden>
+            <div class="row-actions"><label>Category <select id="mcp-category" disabled></select></label></div>
+            <p id="mcp-catalog-status" role="status"></p>
+            <div id="mcp-catalog-list"></div>
+          </div>
         </div>
       </section>
       <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
@@ -218,6 +244,14 @@
       <section id="settings" class="view sheet" aria-labelledby="settings-title" hidden>
         <div class="sheet-inner">
           <div class="section-title"><h1 id="settings-title">Settings</h1><p>Customize Penguin, connect models, and choose how the agent runs.</p></div>
+          <nav id="settings-categories" class="row-actions" aria-label="Settings categories">
+            <button type="button" data-settings="general" aria-pressed="true">General</button>
+            <button type="button" data-settings="agent" aria-pressed="false">Agent Behavior</button>
+            <button type="button" data-settings="prompt" aria-pressed="false">System Prompt</button>
+            <button type="button" data-settings="security" aria-pressed="false">Security &amp; Sandbox</button>
+            <button type="button" data-settings="project" aria-pressed="false">Project Behavior</button>
+          </nav>
+          <div data-settings-panel="general">
           <form id="appearance" class="section-block">
             <h2>Appearance</h2>
             <div class="appearance-layout">
@@ -243,6 +277,22 @@
                   <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
                   <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
                 </fieldset>
+                <fieldset class="palette-editor">
+                  <legend>Custom colors</legend>
+                  <label>Color role<select id="palette-role"><option value="background">Background</option><option value="surface">Surface</option><option value="text">Text</option><option value="accent">Accent</option></select></label>
+                  <div class="palette-inputs">
+                    <label>Color<input id="palette-color" type="color" value="#17262c"></label>
+                    <label>Hex (optional)<input id="palette-hex" placeholder="#17262c" maxlength="7" spellcheck="false"></label>
+                  </div>
+                  <details><summary>HSB values</summary>
+                    <div class="palette-hsb">
+                      <label>Hue<input id="palette-hue" type="number" min="0" max="359" step="1"></label>
+                      <label>Saturation %<input id="palette-saturation" type="number" min="0" max="100" step="1"></label>
+                      <label>Brightness %<input id="palette-brightness" type="number" min="0" max="100" step="1"></label>
+                    </div>
+                  </details>
+                  <button type="button" id="palette-reset">Use preset color</button>
+                </fieldset>
               </div>
               <div id="appearance-preview" data-theme="system" data-accent="green" data-system-color="penguin" aria-hidden="true">
                 <div class="preview-rail"><img src="/penguin.svg" width="23" height="23" alt=""><i></i><i></i></div>
@@ -252,22 +302,87 @@
             <div class="appearance-actions"><button type="submit" class="primary" disabled>Save appearance</button><span id="appearance-status" role="status"></span></div>
           </form>
           <section class="section-block">
-            <div class="section-actions"><h2>Providers and models</h2><button id="add-provider" class="primary" disabled>Add provider</button></div>
+            <div class="section-actions"><h2>Providers and models</h2><div class="row-actions"><button id="edit-fallbacks" data-edit disabled>Fallback order…</button><button id="add-provider" class="primary" disabled>Add provider</button></div></div>
             <div id="providers"></div>
           </section>
+          </div>
+          <div data-settings-panel="agent" hidden>
+            <form id="agent-settings" class="section-block">
+              <h2>Agent Behavior</h2>
+              <fieldset disabled>
+                <label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label>
+                <input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50">
+                <p id="autonomy-description" class="muted"></p>
+                <label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label>
+                <div class="runtime-checks">
+                  <label><input type="checkbox" name="alwaysPlan"> Always plan first</label>
+                  <label><input type="checkbox" name="planComplex" checked> Automatically plan complex tasks</label>
+                  <label><input type="checkbox" name="clarifyEarly" checked> Ask early when essential requirements are ambiguous</label>
+                  <label><input type="checkbox" name="implementAfterConfirmation" checked> Implement after confirmation</label>
+                  <label><input type="checkbox" name="confirmApproach" checked> Ask before choosing between materially different approaches</label>
+                </div>
+                <button class="primary" type="submit">Save behavior</button>
+              </fieldset>
+            </form>
+          </div>
+          <div data-settings-panel="prompt" hidden>
+            <form id="prompt-settings" class="section-block">
+              <h2>System Prompt</h2>
+              <details><summary id="core-prompt-version">Protected core prompt</summary><pre id="core-prompt"></pre></details>
+              <fieldset disabled>
+                <label>Mode<select name="promptMode"><option value="standard">Standard</option><option value="customize">Customize</option><option value="advanced">Advanced</option></select></label>
+                <label id="custom-instructions">Custom instructions<textarea name="customInstructions" rows="5" maxlength="12000"></textarea></label>
+                <label id="workflow-instructions">Workflow instructions<textarea name="workflowInstructions" rows="5" maxlength="12000"></textarea></label>
+                <div class="row-actions"><button class="primary" type="submit">Save instructions</button><button type="button" id="reset-prompt">Reset to default</button></div>
+              </fieldset>
+            </form>
+          </div>
+          <div data-settings-panel="project" hidden>
+            <form id="project-behavior" class="section-block">
+              <h2>Project Behavior</h2>
+              <p id="runtime-project-folder" class="muted"></p>
+              <fieldset disabled>
+                <label>Project instructions<textarea name="instructions" rows="7" maxlength="12000"></textarea></label>
+                <label class="runtime-checks"><input type="checkbox" name="loadInstructionFiles" checked> Read project AGENTS.md and PENGUIN.md</label>
+                <button class="primary" type="submit">Save project context</button>
+              </fieldset>
+            </form>
+          </div>
+          <div data-settings-panel="security" hidden>
+            <form id="sandbox-settings" class="section-block">
+              <h2>Security &amp; Sandbox</h2>
+              <p id="runtime-sandbox-summary"></p>
+              <fieldset disabled>
+                <div class="sandbox-test"><p id="sandbox-diagnostic" role="status"></p><button id="probe-sandbox" type="button">Test saved isolation</button></div>
+                <div class="sandbox-fields">
+                <label id="shell-mode-setting">Shell isolation<select name="mode"><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
+                <label>Shell network<select name="network"><option value="blocked">Blocked</option><option value="host">Host network · includes local services</option></select></label>
+                <label>Additional denied workspace paths<textarea name="denyPaths" rows="4" placeholder="One path or basename per line"></textarea></label>
+                <label><span id="sandbox-runtime-label">Runtime executable grants</span>
+                  <textarea name="runtimeExecutables" rows="3" placeholder="~/.local/bin/tool" aria-labelledby="sandbox-runtime-label" aria-describedby="sandbox-runtime-help" spellcheck="false"></textarea>
+                  <small id="sandbox-runtime-help" class="muted">Enter one executable path per line. Use an absolute path or start with ~/. The sandbox mounts the executable and resolved runtime files read-only.</small>
+                </label>
+                </div>
+                <label class="runtime-checks"><input type="checkbox" name="allowExternalMcp" aria-describedby="sandbox-mcp-status"> Enable configured MCP integrations in workspace-write mode</label>
+                <p id="sandbox-mcp-status" class="muted"></p>
+                <button class="primary" type="submit">Save sandbox policy</button>
+              </fieldset>
+              <p id="sandbox-save-error" data-save-error role="alert"></p>
+            </form>
           <form id="defaults" class="section-block">
             <h2>Run defaults</h2>
             <div class="fields">
               <label>Default provider<select name="provider" id="default-provider"></select></label>
               <label>Default model<select name="model" id="default-model"></select></label>
               <label>Permission mode<select name="permission"><option value="">From harness settings</option><option value="default">Default Approvals</option><option value="plan">Plan Only</option><option value="accept-edits">Accept Edits</option><option value="bypass">Bypass Approvals</option></select></label>
-              <label>Sandbox<select name="sandbox"><option value="">From harness settings</option><option value="workspace-write">Workspace Write</option><option value="read-only">Read Only</option><option value="off">Off</option></select></label>
+              <label>Desktop shell mode<select name="sandbox"><option value="">From harness settings</option><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
               <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="20"></label>
               <label>Send message with<select name="enterToSend"><option value="false">Ctrl + Enter</option><option value="true">Enter</option></select></label>
             </div>
             <details><summary>Harness policy</summary><pre id="policy"></pre></details>
             <button type="submit" class="primary" disabled>Save defaults</button>
           </form>
+          </div>
         </div>
       </section>
     </main>

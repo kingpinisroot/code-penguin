@@ -31,6 +31,11 @@ test("classifies common read-only inspection commands as safe", () => {
   }
 });
 
+test("permission checks use the environment supplied by the application host", () => {
+  const engine = new PermissionEngine([], "ask", { HOME: "/tmp", USER: "isolated" });
+  assert.equal(engine.classifyBashCommand("rm -rf $HOME/cache"), "ask");
+});
+
 test("ordered rules allow specific tools and fall back to the configured default", () => {
   const engine = new PermissionEngine(
     [

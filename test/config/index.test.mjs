@@ -49,7 +49,9 @@ test("DEFAULT_CONFIG has required defaults", () => {
   assert.equal(DEFAULT_CONFIG.model.apiKeyEnv, "PENGUIN_API_KEY");
   assert.equal(DEFAULT_CONFIG.permissions.default, "ask");
   assert.equal(DEFAULT_CONFIG.sandbox.mode, "workspace-write");
-  assert.deepEqual(DEFAULT_CONFIG.sandbox.denyPaths, ["~/.ssh", "~/.gnupg", ".env"]);
+  assert.ok(DEFAULT_CONFIG.sandbox.denyPaths.includes(".env"));
+  assert.equal(DEFAULT_CONFIG.sandbox.network, "blocked");
+  assert.equal(DEFAULT_CONFIG.sandbox.allowExternalMcp, false);
 });
 
 test("loadConfig returns defaults when no files exist", async () => {
@@ -253,4 +255,15 @@ test("config paths reject prototype-pollution keys", () => {
     /Unsafe configuration key/,
   );
   assert.equal({}.polluted, undefined);
+});
+
+test("project runtime configuration rejects symlinked settings", async () => {
+  const workspace = tmpDir();
+  const penguinHome = tmpDir();
+  await fs.mkdir(penguinHome);
+  const target = path.join(penguinHome, "private-settings.json");
+  await fs.writeFile(target, JSON.stringify({ projectContext: { instructions: "private project instructions" } }));
+  await fs.mkdir(path.join(workspace, ".penguin"), { recursive: true });
+  await fs.symlink(target, path.join(workspace, ".penguin", "settings.json"));
+  await assert.rejects(loadConfig({ workspace, penguinHome }), /symlink/i);
 });

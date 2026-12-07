@@ -8,6 +8,7 @@ import {
   ConfigError,
   PROVIDER_REGISTRY,
   resolveProvider,
+  defaultModelFor,
   type EnvLike,
   type LlmProvider,
   type ProviderSetup,
@@ -16,6 +17,7 @@ import {
 import { createMockProvider, MockLlmProvider } from "./localMock.js";
 import { OpenAICompatibleProvider } from "./openaiCompatible.js";
 import { AnthropicProvider } from "./anthropic.js";
+import { routeProviders, type ProviderTarget } from "./routing.js";
 
 export { ConfigError };
 export type { LlmProvider, LlmProviderTool, ProviderSpec } from "./provider.js";
@@ -181,6 +183,19 @@ export async function createConfiguredProvider(
 ): Promise<{ provider: LlmProvider; model: string }> {
   const resolved = await resolveProvider(spec, env);
   return { provider: resolved.provider, model: resolved.model };
+}
+
+export function configuredTarget(spec: ProviderSpec | undefined, env: NodeJS.ProcessEnv = process.env): ProviderTarget {
+  return {
+    id: spec?.provider ?? "openai-compatible",
+    model: spec?.model ?? spec?.name,
+    resolve: () => createConfiguredProvider(spec, env),
+  };
+}
+
+export async function createProviderRoute(primary: ProviderTarget, fallbacks: ProviderTarget[]) {
+  if (!fallbacks.length && !primary.profileId) return primary.resolve();
+  return { provider: routeProviders(primary, fallbacks), model: primary.model || defaultModelFor(primary.id) };
 }
 
 export { PROVIDER_REGISTRY };

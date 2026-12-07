@@ -25,6 +25,9 @@ import {
   sanitizeSnippet,
 } from "./errors.js";
 import { readProviderEvents, requestSignal } from "./stream.js";
+import { listModels } from "./models.js";
+import { reasoningEffort } from "./reasoning.js";
+import { retryProviderRequest } from "./routing.js";
 
 export interface AnthropicOptions {
   baseUrl?: string;
@@ -70,6 +73,12 @@ export class AnthropicProvider implements LlmProvider {
       : `${this.baseUrl}/v1/messages`;
   }
 
+  listModels(signal?: AbortSignal): Promise<string[]> {
+    const headers: Record<string, string> = { "anthropic-version": ANTHROPIC_VERSION, Accept: "application/json" };
+    if (this.apiKey) headers["x-api-key"] = this.apiKey;
+    return listModels(this.fetchImpl, this.messagesUrl.replace(/messages$/, "models"), headers, this.apiKey, signal, true);
+  }
+
   async chat(req: ChatRequest): Promise<ProviderResponse> {
     const model = req.model ?? this.defaultModel;
     const { system, messages } = buildWireConversation(req.messages);
@@ -94,6 +103,8 @@ export class AnthropicProvider implements LlmProvider {
       messages,
     };
     if (system) body.system = system;
+    const effort = reasoningEffort(this.id, model, req.reasoning);
+    if (effort) body.output_config = { effort };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
     }
@@ -102,12 +113,21 @@ export class AnthropicProvider implements LlmProvider {
     }
     if (req.onDelta || req.onReasoning) body.stream = true;
 
+    return retryProviderRequest((markVisible) => this.postOnce(headers, body, {
+      ...req,
+      onDelta: req.onDelta && ((text) => { if (text) markVisible(); req.onDelta!(text); }),
+      onReasoning: req.onReasoning && ((text) => { if (text) markVisible(); req.onReasoning!(text); }),
+    }), 2, 200, req.signal);
+  }
+
+  private async postOnce(headers: Record<string, string>, body: Record<string, unknown>, req: ChatRequest): Promise<ProviderResponse> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.messagesUrl, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "error",
         signal: requestSignal(this.timeoutMs, req.signal),
       });
     } catch (error) {

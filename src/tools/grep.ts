@@ -1,9 +1,10 @@
 import path from "node:path";
 import fsp from "node:fs/promises";
-import { spawn } from "node:child_process";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveAllowedToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { resolveAllowedToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { SandboxManager } from "../sandbox/manager.js";
+import { SandboxFailure } from "../sandbox/contract.js";
 
 export interface GrepArgs {
   pattern: string;
@@ -57,9 +58,16 @@ function ripgrepSearch(
   pattern: string,
   regex: boolean,
   cap: number,
+  sandbox: SandboxManager,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal | undefined,
   isPathDenied?: PathDenyPredicate,
 ): Promise<{ matches: GrepMatch[]; truncated: boolean } | null> {
-  return new Promise((resolve) => {
+  const sandboxed = sandbox.getMode() !== "off";
+  const resultRoot = sandboxed ? "/workspace" : workspace;
+  const relativeRoot = path.relative(workspace, rootAbs);
+  const searchRoot = sandboxed ? path.join(resultRoot, relativeRoot) : rootAbs;
+  return new Promise((resolve, reject) => {
     const args = [
       "--json",
       "--no-messages",
@@ -67,68 +75,77 @@ function ripgrepSearch(
       String(cap),
       regex ? "-e" : "-F",
       pattern,
-      rootAbs,
+      searchRoot,
     ];
-    let proc;
-    try {
-      proc = spawn("rg", args, { stdio: ["ignore", "pipe", "ignore"] });
-    } catch {
-      resolve(null);
-      return;
-    }
-    const abort = setTimeout(() => {
-      proc.kill("SIGKILL");
-    }, GREP_TIMEOUT_MS);
+    void sandbox.execute("rg", args, workspace, env, "ignore", signal).then((execution) => {
+      const proc = execution.child;
+      const enforcement = execution.enforcement;
+      const abort = setTimeout(() => proc.kill("SIGKILL"), GREP_TIMEOUT_MS);
+      const cancel = () => proc.kill("SIGKILL");
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
 
-    let stdout = "";
-    let outputTruncated = false;
-    proc.stdout.on("data", (chunk: Buffer) => {
-      if (outputTruncated) return;
-      stdout += chunk.toString("utf8");
-      if (stdout.length > MAX_GREP_STDOUT_CHARS) {
-        stdout = stdout.slice(0, MAX_GREP_STDOUT_CHARS);
-        outputTruncated = true;
-        proc.kill("SIGKILL");
-      }
-    });
-    proc.on("error", () => {
-      clearTimeout(abort);
-      resolve(null);
-    });
-    proc.on("close", (code) => {
-      clearTimeout(abort);
-      // rg exits 1 when there are no matches, 2 on error.
-      if (!outputTruncated && code !== 0 && code !== 1) {
-        resolve(null);
-        return;
-      }
-      const matches: GrepMatch[] = [];
-      for (const line of stdout.split("\n")) {
-        if (!line.trim()) continue;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          continue;
+      let stdout = "";
+      let stderr = "";
+      let outputTruncated = false;
+      proc.stdout.on("data", (chunk: Buffer) => {
+        if (outputTruncated) return;
+        stdout += chunk.toString("utf8");
+        if (stdout.length > MAX_GREP_STDOUT_CHARS) {
+          stdout = stdout.slice(0, MAX_GREP_STDOUT_CHARS);
+          outputTruncated = true;
+          proc.kill("SIGKILL");
         }
-        const rec = parsed as { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
-        if (rec.type !== "match" || !rec.data) continue;
-        const filePath = rec.data.path?.text;
-        const lineNum = rec.data.line_number;
-        const text = rec.data.lines?.text ?? "";
-        if (filePath === undefined || lineNum === undefined) continue;
-        const relPath = path.relative(workspace, filePath).split(path.sep).join("/");
-        // A denied file may still be scanned by rg itself, but neither its
-        // path nor its content may leave this process.
-        if (isPathDenied?.(path.resolve(workspace, relPath))) continue;
-        matches.push({
-          path: relPath,
-          line: lineNum,
-          content: text.replace(/\n$/, ""),
-        });
-        if (matches.length >= cap) break;
-      }
-      resolve({ matches, truncated: outputTruncated || matches.length >= cap });
+      });
+      proc.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4000); });
+      proc.on("error", (error) => {
+        clearTimeout(abort);
+        signal?.removeEventListener("abort", cancel);
+        if (sandbox.getMode() === "off") resolve(null);
+        else reject(new SandboxFailure("setup-failed", `Sandboxed ripgrep could not start: ${error.message}`, enforcement));
+      });
+      proc.on("close", (code) => {
+        clearTimeout(abort);
+        signal?.removeEventListener("abort", cancel);
+        if (signal?.aborted) {
+          reject(new DOMException("The operation was aborted", "AbortError"));
+          return;
+        }
+        if (sandboxed && stderr.trim().startsWith("bwrap:")) {
+          reject(new SandboxFailure("setup-failed", `Bubblewrap could not start ripgrep: ${stderr.trim()}`, enforcement));
+          return;
+        }
+        if (!outputTruncated && code !== 0 && code !== 1) {
+          if (sandbox.getMode() === "off" || code === 2) resolve(null);
+          else reject(new SandboxFailure("setup-failed", `Sandboxed ripgrep exited with code ${code}: ${stderr.trim() || "no diagnostic output"}`, enforcement));
+          return;
+        }
+        const matches: GrepMatch[] = [];
+        for (const line of stdout.split("\n")) {
+          if (!line.trim()) continue;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          const rec = parsed as { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
+          if (rec.type !== "match" || !rec.data) continue;
+          const filePath = rec.data.path?.text;
+          const lineNum = rec.data.line_number;
+          const text = rec.data.lines?.text ?? "";
+          if (filePath === undefined || lineNum === undefined) continue;
+          const relPath = path.relative(resultRoot, filePath).split(path.sep).join("/");
+          if (isPathDenied?.(path.resolve(workspace, relPath))) continue;
+          matches.push({ path: relPath, line: lineNum, content: text.replace(/\n$/, "") });
+          if (matches.length >= cap) break;
+        }
+        resolve({ matches, truncated: outputTruncated || matches.length >= cap });
+      });
+    }).catch((error) => {
+      if (signal?.aborted) reject(new DOMException("The operation was aborted", "AbortError"));
+      else if (error instanceof SandboxFailure && error.kind === "runtime-unavailable") resolve(null);
+      else reject(error);
     });
   });
 }
@@ -200,9 +217,14 @@ export async function grep(args: GrepArgs, ctx?: WorkspaceArg): Promise<GrepResu
   const isPathDenied = getPathDenyPredicate(ctx);
   const cap = args.maxResults !== undefined ? Math.max(1, Math.floor(args.maxResults)) : 100;
   const useRegex = args.regex !== false;
+  const sandbox = typeof ctx === "object" && ctx?.sandbox
+    ? ctx.sandbox
+    : new SandboxManager(isReadOnly(ctx) ? "read-only" : "workspace-write", [], ws);
+  const env = typeof ctx === "object" && ctx?.env ? ctx.env : process.env;
   const target = await resolveAllowedToolPath(ws, args.path ?? ".", isPathDenied);
 
-  const ripgrep = await ripgrepSearch(ws, target, args.pattern, useRegex, cap + 1, isPathDenied);
+  const ripgrep = await ripgrepSearch(ws, target, args.pattern, useRegex, cap + 1, sandbox, env,
+    typeof ctx === "object" ? ctx.signal : undefined, isPathDenied);
   if (ripgrep !== null) {
     const sorted = ripgrep.matches
       .slice(0, cap)

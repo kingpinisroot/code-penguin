@@ -14,7 +14,7 @@ argv / REPL
    │                              ├─ SandboxManager
    │                              ├─ HookManager
    │                              ├─ Session / Checkpoint store
-   │                              └─ createConfiguredProvider
+   │                              └─ provider route (primary → ordered fallbacks)
    │
    └─ runAgentLoop
         provider.chat(messages, tool schemas)
@@ -42,10 +42,12 @@ from configuration.
 | `src/llm/provider.ts` | Normalized messages/tool calls/responses and provider contract |
 | `src/llm/openaiCompatible.ts` | OpenAI-compatible HTTP provider, retries, redacted errors |
 | `src/llm/anthropic.ts` | Anthropic Messages provider |
+| `src/llm/routing.ts` | Per-turn provider fallback and transport retry policy |
 | `src/llm/localMock.ts` | Deterministic offline provider used by tests |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
-| `src/sandbox/` | Built-in path checks, modes, and environment scrubbing |
+| `src/sandbox/` | Immutable execution policy, provider contract, runtime grants, and Bubblewrap enforcement |
+| `src/runtime/` | Versioned core prompt and separate user, project and task layers |
 | `src/config/` | Schema, deep merge, layering, validation, durable settings |
 | `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
 | `src/checkpoints/` | Private bounded snapshots, completeness tracking, and exact-ID rewind |
@@ -53,6 +55,8 @@ from configuration.
 | `src/hooks/` | Lifecycle shell hooks with fail-closed timeout handling |
 | `src/mcp/` | JSON-RPC MCP clients (stdio and HTTP) and namespaced tools |
 | `src/subagents/` | Isolated helper loops with bounded parallel execution |
+| `src/plugins/` | Local extension installation, grants, Claude Markdown compatibility and native hooks |
+| `src/desktop/` | Local authenticated API, persistent chat workbench and native settings interfaces |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
 
@@ -66,31 +70,87 @@ from configuration.
    and patches roll back on a mismatch.
 3. **Approval is not bypass.** `--yes` skips the ask prompt but not the
    best-effort dangerous-command denylist. The denylist is heuristic and is not
-   an OS security boundary. Read-only mode rejects mutating tools and bash.
-4. **Provider secrets are environment-only.** Config accepts the env var name,
-   not its value. Bash and MCP child environments are scrubbed of
-   credential-shaped variables unless explicitly allowlisted; explicit MCP
-   `env`/`headers` values are trusted configuration, not a secret store. Session
+   an OS security boundary. Plan mode removes Bash. Read-only shell mode uses
+   a read-only project mount and continues to apply approval rules to Bash.
+4. **Provider credentials have explicit owners.** CLI configuration names
+   environment variables. Desktop credentials are encrypted by the system
+   keyring and decrypted only for their configured provider or MCP server.
+   Protected shells start with a minimal environment. Local MCP servers
+   can receive their own configured variables. Session
    transcripts redact common credential shapes and are written with owner-only
    permissions.
 5. **Fail closed.** Hook timeouts, hook failures, malformed guard responses,
    invalid matchers, permission errors, and malformed tool arguments deny the
    action instead of silently allowing it.
-6. **Bounded resources.** Tool output, command runtime, memory files, session
+6. **One process contract.** Bash, stdio MCP, lifecycle and plugin hooks, and
+   subagents use the active `SandboxManager` policy and an enforcement provider.
+   Bubblewrap is the protected Linux provider; host execution is a separate,
+   explicitly selected mode and reports partial enforcement. Missing policy or
+   backend never falls through to a direct host spawn.
+7. **Bounded resources.** Tool output, command runtime, memory files, session
    records, checkpoints, and model turns have hard limits. Checkpoint rewind
    deletes uncaptured files only when the manifest records a complete,
    nonempty capture. Checkpoints exclude default and configured denied paths.
-   Bash tool approval and its initial directory check provide no filesystem
-   confinement for the subprocess. That requires an external OS sandbox.
-7. **No network during install.** `install.sh` packs the local checkout and uses
+8. **Separate network owners.** Bubblewrap controls subprocess networking.
+   HTTP MCP uses application `fetch()` and reports application networking as
+   partial; `sandbox.network` does not constrain those requests. External MCP
+   approval remains a separate explicit setting.
+9. **No network during install.** `install.sh` packs the local checkout and uses
    a temporary npm cache; the release tarball is installable without npm access.
-8. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
+10. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
    permission policy, and sandbox policy from `.penguin/settings.json` are
    ignored unless the user opts in with `--trust-project`. Saving project
    settings writes only the presentation-safe subset.
 
-Path confinement is enforced by the harness, not an OS container. `bwrap` is
-reported by `doctor` when present but is not enabled automatically.
+See [Linux sandbox and agent runtime](SANDBOX.md) for active namespaces, mounts,
+seccomp, trusted extension boundaries, and the layered prompt contract.
+
+## Provider routing
+
+Leave Model IDs empty when adding a desktop provider to discover supported
+models. The editor accepts manual IDs for any endpoint and can explicitly
+refresh the list. OpenAI-compatible endpoints use their `/models` route.
+Anthropic model discovery follows pagination. Both reject redirects and use
+the provider's configured credential. [Anthropic Models API](https://platform.claude.com/docs/en/api/models/list)
+
+Desktop **Fallback order** saves up to ten provider and model pairs in order.
+The CLI accepts the same concept in trusted user configuration under
+`model.fallbacks`, with entries such as
+`{"provider":"openai","name":"gpt-4o-mini","apiKeyEnv":"OPENAI_API_KEY"}`.
+A fallback receives the current request context, including the active
+transcript and tool results needed to continue. Only choose providers allowed
+to receive that context.
+
+The router retries transient transport and HTTP failures within a provider
+and can switch before a turn has emitted content or reasoning. The successful
+route stays preferred for subsequent turns in the run. The agent loop runs
+tools only after receiving a complete turn and coalesces identical tool IDs
+within that turn. It rejects conflicting duplicate IDs. Switching providers does
+not rerun a completed tool turn. Partial output can still fail, and distinct
+tool IDs can represent separate requests for the same operation.
+
+## Extensions and desktop settings
+
+The local plugin registry supports native command aliases and shell hooks.
+Hooks need both `hooks.register` and `shell.execute`, and run under the same
+launcher and cancellation policy as user hooks. Claude Code directories with
+`.claude-plugin/plugin.json` can contribute Markdown skills, commands and
+agents through the conventional `skills/`, `commands/` and `agents/` paths.
+These contributions become available after permission grants and enablement.
+Namespaced commands use `/plugin:command`. Foreign executable hooks, MCP
+declarations, custom manifest component paths, script interpolation, and
+marketplace installation are outside the adapter. Use the native MCP settings
+for supported stdio and HTTP servers. [Claude Code plugin structure](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/plugin-dev/skills/plugin-structure/SKILL.md)
+
+Subagents inherit the active sandbox, cancellation signal, approval callback,
+and parent tool limits. Their definitions can narrow permission mode and
+tool access. Native `/plan` and `/review` runs enforce plan mode, including when
+regenerating their responses or continuing unfinished work.
+
+Desktop provider defaults and appearance persist in desktop preferences.
+The appearance editor stores validated HEX values for background, surface,
+text and accent. Its HSB controls edit the same colors. The saved custom
+palette applies to the selected light, dark or system mode.
 
 ## Testing
 

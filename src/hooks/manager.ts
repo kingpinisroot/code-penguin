@@ -1,5 +1,5 @@
 // PENGUIN: Hook manager - lifecycle hooks for agent events (M3).
-import { spawn } from "child_process";
+import type { SandboxManager } from "../sandbox/manager.js";
 import type { HookEvent, HookDef } from "./index.js";
 
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -13,16 +13,20 @@ export interface HookResult {
   error?: string;
 }
 
+const ABORTED_HOOK: HookResult = { allowed: false, error: "Hook aborted" };
+
 export interface HookManagerOptions {
   /** Environment for hook processes. The CLI supplies a credential-scrubbed map. */
   env?: NodeJS.ProcessEnv;
+  sandbox?: SandboxManager;
+  workspace?: string;
 }
 
 export class HookManager {
   private hooks: Map<HookEvent, HookDef[]> = new Map();
   private env: NodeJS.ProcessEnv;
 
-  constructor(options: HookManagerOptions = {}) {
+  constructor(private readonly options: HookManagerOptions = {}) {
     this.env = options.env ?? process.env;
   }
 
@@ -44,7 +48,8 @@ export class HookManager {
     }
   }
 
-  async run(event: HookEvent, data: unknown): Promise<HookResult> {
+  async run(event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
+    if (signal?.aborted) return { ...ABORTED_HOOK };
     const eventHooks = this.hooks.get(event) ?? [];
     if (eventHooks.length === 0) {
       return { allowed: true, transformedData: data };
@@ -58,7 +63,8 @@ export class HookManager {
         if (!matchesStringValue(matcher, currentData) && !matcher.test(JSON.stringify(currentData) ?? "")) continue;
       }
 
-      const result = await this.executeHook(hook, event, currentData);
+      const result = await this.executeHook(hook, event, currentData, signal);
+      if (signal?.aborted) return { ...ABORTED_HOOK };
       if (!result.allowed) {
         return result;
       }
@@ -67,31 +73,32 @@ export class HookManager {
       }
     }
 
-    return { allowed: true, transformedData: currentData };
+    return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: true, transformedData: currentData };
   }
 
-  private executeHook(hook: HookDef, event: HookEvent, data: unknown): Promise<HookResult> {
+  private async executeHook(hook: HookDef, event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
+    if (signal?.aborted) return { ...ABORTED_HOOK };
+    const timeout = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(hook.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
+    const workspace = this.options.workspace ?? process.cwd();
+    let child;
+    try {
+      if (!this.options.sandbox) throw new Error("Hook execution requires an explicit sandbox context.");
+      child = (await this.options.sandbox.execute("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe", signal)).child;
+    } catch (error) {
+      return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    const stdin = child.stdin!;
     return new Promise((resolve) => {
-      const timeout = Math.min(
-        MAX_TIMEOUT_MS,
-        Math.max(MIN_TIMEOUT_MS, Math.floor(hook.timeoutMs ?? DEFAULT_TIMEOUT_MS)),
-      );
-      const child = spawn("sh", ["-c", hook.command], {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: this.env,
-        detached: process.platform !== "win32",
-      });
-
       let stdout = "";
       let stderr = "";
       let settled = false;
-      let timedOut = false;
       let outputLimitExceeded = false;
 
       const finish = (result: HookResult): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         resolve(result);
       };
 
@@ -105,8 +112,12 @@ export class HookManager {
         }
       };
 
+      const onAbort = (): void => {
+        killGroup();
+        finish({ ...ABORTED_HOOK });
+      };
+
       const timer = setTimeout(() => {
-        timedOut = true;
         killGroup();
         finish({ allowed: false, error: `Hook timed out after ${timeout}ms` });
       }, timeout);
@@ -128,20 +139,12 @@ export class HookManager {
       child.stdout.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
       child.stderr.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
 
-      // Send event data as JSON to stdin
-      const payload = JSON.stringify({ event, data });
-      child.stdin.on("error", () => {
+      stdin.on("error", () => {
         // EPIPE is expected when a hook exits without reading stdin.
       });
-      child.stdin.write(payload);
-      child.stdin.end();
 
       child.on("close", (code) => {
         if (settled) return;
-        if (timedOut) {
-          finish({ allowed: false, error: `Hook timed out after ${timeout}ms` });
-          return;
-        }
         if (outputLimitExceeded) {
           finish({ allowed: false, error: `Hook output exceeded ${MAX_HOOK_OUTPUT} bytes` });
           return;
@@ -192,6 +195,11 @@ export class HookManager {
       child.on("error", (err) => {
         finish({ allowed: false, error: `Hook error: ${err.message}` });
       });
+
+      // Cancellation can arrive while awaiting sandbox setup.
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      else stdin.end(JSON.stringify({ event, data }));
     });
   }
 

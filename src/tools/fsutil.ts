@@ -215,6 +215,9 @@ export type WorkspaceArg =
       workspace?: string;
       readOnly?: boolean;
       isPathDenied?: PathDenyPredicate;
+      sandbox?: import("../sandbox/manager.js").SandboxManager;
+      env?: NodeJS.ProcessEnv;
+      signal?: AbortSignal;
     }
   | undefined;
 

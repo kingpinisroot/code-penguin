@@ -1,5 +1,6 @@
 // PENGUIN: bash tool - executes shell commands with explicit argv (no shell interpolation of the executable).
-import { spawn } from "node:child_process";
+import { SandboxManager } from "../sandbox/manager.js";
+import type { EnforcementReport } from "../sandbox/contract.js";
 import { TOOL_REGISTRY, ToolSpec, ToolContext } from "./types.js";
 import { resolveToolPath } from "./fsutil.js";
 
@@ -18,6 +19,8 @@ export interface BashResult {
   stderr: string;
   exitCode: number;
   timedOut: boolean;
+  isolation: "bubblewrap-required" | "off";
+  enforcement: EnforcementReport;
 }
 
 function truncate(buf: Buffer): string {
@@ -45,14 +48,11 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   }
   const timeout = Math.min(Math.max(timeoutMs, 100), MAX_TIMEOUT_MS);
 
+  const sandbox = context?.sandbox ?? new SandboxManager(context?.readOnly ? "read-only" : "workspace-write", [], workspace);
+  const execution = await sandbox.execute("/bin/bash", ["--noprofile", "--norc", "-c", command],
+    resolvedCwd ?? workspace, env ?? process.env, "ignore", context?.signal);
+  const child = execution.child;
   return new Promise((resolve) => {
-    // Explicit argv: bash -lc <command>. The executable is fixed, command is an argument — no shell interpolation of the executable.
-    const child = spawn("/bin/bash", ["-lc", command], {
-      cwd: resolvedCwd ?? workspace,
-      env,
-      detached: process.platform !== "win32",
-    });
-
     let stdoutBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let stderrBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let timedOut = false;
@@ -66,11 +66,14 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
       closed = true;
       if (timer) clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
+      context?.signal?.removeEventListener("abort", stop);
       resolve({
         stdout: truncate(stdoutBuf),
         stderr: truncate(stderrBuf),
         exitCode: code ?? 1,
         timedOut,
+        isolation: sandbox.getMode() === "off" ? "off" : "bubblewrap-required",
+        enforcement: execution.enforcement,
       });
     };
 
@@ -99,44 +102,26 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
       finish(code);
     });
 
-    if (timeout > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        let termSent = false;
-        try {
-          // Negative PID targets the detached process group so grandchildren die too.
-          process.kill(-child.pid!, "SIGTERM");
-          termSent = true;
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
-        // A descendant that escaped the process group (setsid) can keep the
-        // stdout/stderr pipes open forever. Never leave the model waiting just
-        // because `close` has not fired.
-        hardTimer = setTimeout(() => {
-          if (termSent) {
-            try {
-              process.kill(-child.pid!, "SIGKILL");
-            } catch {
-              child.kill("SIGKILL");
-            }
-          }
-          finish(124);
-        }, 1_100);
-        hardTimer.unref?.();
-      }, timeout);
-      timer.unref?.();
+    function stop() {
+      if (hardTimer || closed) return;
+      try { process.kill(-child.pid!, "SIGTERM"); } catch { child.kill("SIGTERM"); }
+      // A host-mode descendant can retain its parent's pipes. Bound the wait.
+      hardTimer = setTimeout(() => {
+        try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+        finish(timedOut ? 124 : 130);
+      }, 1_100);
+      hardTimer.unref?.();
     }
+    context?.signal?.addEventListener("abort", stop, { once: true });
+    if (context?.signal?.aborted) stop();
+    timer = setTimeout(() => { timedOut = true; stop(); }, timeout);
+    timer.unref?.();
   });
 }
 
 TOOL_REGISTRY.set("bash", {
   name: "bash",
-  description: "Execute a bash command via `spawn('/bin/bash', ['-lc', command])` with explicit argv — the executable is never shell-interpolated. cwd is validated within the workspace. Returns actual stdout, stderr and exitCode (including nonzero output). Timeout kills the process group. Output capped at 200 KiB per stream. readOnly does not block bash; the core applies an approval policy. Bash is not filesystem-sandboxed.",
+  description: "Run Bash under the configured OS isolation and approval policy. Inside Bubblewrap the project is /workspace and cwd is workspace-relative. Output and runtime are bounded.",
   inputSchema: {
     type: "object",
     properties: {

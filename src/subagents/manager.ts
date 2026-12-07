@@ -1,7 +1,7 @@
 // PENGUIN: isolated helper agents running the same verified agent loop.
 // Subagents return structured results and never share mutable chat state.
 import { runAgentLoop, type AgentLoopOptions } from "../core/loop.js";
-import type { SubagentDef } from "./index.js";
+import { subagentPolicy, type SubagentDef } from "./index.js";
 
 export interface SubagentResult {
   name: string;
@@ -43,9 +43,8 @@ export class SubagentManager {
         ...opts,
         workspace,
         model: def.model ?? opts.model,
-        maxTurns: def.maxTurns ?? opts.maxTurns ?? 20,
-        permissionMode: def.permissionMode ?? opts.permissionMode,
-        allowedTools: def.allowedTools ?? opts.allowedTools,
+        maxTurns: Math.min(def.maxTurns ?? Infinity, opts.maxTurns ?? 20),
+        ...subagentPolicy(def, opts.permissionMode ?? "default", opts.allowedTools),
         prompt: task,
         // Helpers must not recursively delegate; depth is bounded to one level.
         subagentManager: undefined,
@@ -67,8 +66,9 @@ export class SubagentManager {
         output,
         toolsUsed,
         summary: output.trim() || `Subagent "${def.name}" completed the task.`,
-        success: true,
+        success: result.stopReason !== "aborted",
         turns: result.turns,
+        ...(result.stopReason === "aborted" ? { error: "Run stopped" } : {}),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

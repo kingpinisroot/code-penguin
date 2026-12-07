@@ -1,4 +1,4 @@
-import { ProviderResponseError } from "./errors.js";
+import { isAbortError, ProviderNetworkError, ProviderResponseError } from "./errors.js";
 
 export function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(timeoutMs);
@@ -12,7 +12,10 @@ export async function* readProviderEvents(response: Response): AsyncGenerator<Re
   let size = 0;
   try {
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch((error: unknown) => {
+        if (isAbortError(error)) throw error;
+        throw new ProviderNetworkError("The provider connection ended while reading the response stream.");
+      });
       if (value) {
         size += value.length;
         if (size > 8 * 1024 * 1024) throw new ProviderResponseError("Provider stream exceeds 8 MiB.");

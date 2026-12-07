@@ -8,6 +8,8 @@ export interface ToolSpec {
 
 export interface ToolContext {
   workspace: string;
+  sandbox?: import("../sandbox/manager.js").SandboxManager;
+  signal?: AbortSignal;
   sources?: Array<import("../sources.js").AgentSource>;
   memoryDirectory?: string;
   readOnly?: boolean;

@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { VERSION } from "../version.js";
+import { claudeComponents } from "./claude.js";
+import type { SkillConfig } from "../config/index.js";
+import type { SubagentDef } from "../subagents/index.js";
+import { HOOK_EVENTS, type HookDef, type HookEvent } from "../hooks/index.js";
 
 export const PLUGIN_MANIFEST = "penguin-plugin.json";
 const MAX_MANIFEST_BYTES = 256 * 1024;
@@ -12,6 +16,7 @@ const CONTRIBUTIONS = new Set(["tools", "commands", "hooks", "ui"]);
 const PERMISSIONS = new Set([
   "tools.register", "commands.register", "hooks.register", "ui.register",
   "filesystem.read", "filesystem.write", "network", "shell.execute",
+  "agents.register",
 ]);
 
 export interface PluginManifest {
@@ -24,6 +29,11 @@ export interface PluginManifest {
   permissions: string[];
   contributes: Array<"tools" | "commands" | "hooks" | "ui">;
   commands?: Array<{ name: string; skillId: string; description?: string }>;
+  hooks?: HookDef[];
+  format?: "claude-code";
+  skills?: SkillConfig[];
+  agents?: SubagentDef[];
+  ignored?: string[];
 }
 
 interface PluginRecord {
@@ -123,6 +133,20 @@ export function validatePluginManifest(input: unknown): PluginManifest {
         ...(typeof command.description === "string" ? { description: command.description.trim() } : {}) };
     });
   }
+  let hooks: PluginManifest["hooks"];
+  if (input.hooks !== undefined) {
+    if (!contributes.includes("hooks") || !permissions.includes("hooks.register") || !permissions.includes("shell.execute") ||
+        !Array.isArray(input.hooks) || input.hooks.length > 32) invalid("Plugin hooks require hooks.register and shell.execute permissions.");
+    hooks = input.hooks.map((hook: unknown) => {
+      if (!object(hook) || !HOOK_EVENTS.includes(hook.event as HookEvent) || !nonempty(hook.command, 4000) ||
+          (hook.matcher !== undefined && !nonempty(hook.matcher, 200)) ||
+          (hook.timeoutMs !== undefined && (!Number.isInteger(hook.timeoutMs) || Number(hook.timeoutMs) < 50 || Number(hook.timeoutMs) > 60_000))) {
+        invalid("Each plugin hook needs a supported event and shell command.");
+      }
+      return { event: hook.event as HookEvent, command: (hook.command as string).trim(),
+        matcher: hook.matcher as string | undefined, timeoutMs: hook.timeoutMs as number | undefined };
+    });
+  }
   return {
     manifestVersion: 1,
     id: input.id,
@@ -136,6 +160,7 @@ export function validatePluginManifest(input: unknown): PluginManifest {
     permissions: [...permissions] as string[],
     contributes: [...contributes] as PluginManifest["contributes"],
     ...(commands ? { commands } : {}),
+    ...(hooks ? { hooks } : {}),
   };
 }
 
@@ -170,7 +195,9 @@ export class PluginRegistry {
     const directory = path.join(this.root, id);
     const info = await fs.lstat(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Plugin directory is unavailable or invalid.");
-    return this.manifestAt(directory);
+    const manifest = await this.manifestAt(directory);
+    if (manifest.id !== id) invalid("Plugin manifest ID changed after installation.");
+    return manifest;
   }
 
   private async readStore(): Promise<PluginStore> {
@@ -204,22 +231,35 @@ export class PluginRegistry {
 
   private async manifestAt(directory: string): Promise<PluginManifest> {
     const file = path.join(directory, PLUGIN_MANIFEST);
-    let info: Awaited<ReturnType<typeof fs.lstat>>;
-    try { info = await fs.lstat(file); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") invalid(`${PLUGIN_MANIFEST} is missing.`);
-      throw error;
+    const readManifest = async (filename: string) => {
+      const info = await fs.lstat(filename).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!info) return undefined;
+      if (!info.isFile() || info.nlink > 1 || info.size > MAX_MANIFEST_BYTES) invalid("Plugin manifest must be a regular file no larger than 256 KiB.");
+      try { return { value: JSON.parse(await fs.readFile(filename, "utf8")) as unknown }; }
+      catch (error) {
+        if (error instanceof SyntaxError) invalid("Plugin manifest must contain valid JSON.");
+        throw error;
+      }
+    };
+    const native = await readManifest(file);
+    if (native) return validatePluginManifest(native.value);
+    const claudeDir = path.join(directory, ".claude-plugin");
+    const claudeInfo = await fs.lstat(claudeDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!claudeInfo?.isDirectory()) invalid(`${PLUGIN_MANIFEST} or .claude-plugin/plugin.json is required.`);
+    const claude = (await readManifest(path.join(claudeDir, "plugin.json")))?.value;
+    if (!object(claude) || typeof claude.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(claude.name)) {
+      invalid("Claude plugin manifest needs a lowercase plugin name.");
     }
-    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_MANIFEST_BYTES) {
-      invalid(`${PLUGIN_MANIFEST} must be a regular file no larger than 256 KiB.`);
-    }
-    let parsed: unknown;
-    try { parsed = JSON.parse(await fs.readFile(file, "utf8")); }
-    catch (error) {
-      if (error instanceof SyntaxError) invalid(`${PLUGIN_MANIFEST} must contain valid JSON.`);
-      throw error;
-    }
-    return validatePluginManifest(parsed);
+    const { skills, agents, ignored } = await claudeComponents(directory, claude.name, claude).catch((error: unknown) =>
+      invalid(error instanceof Error ? error.message : "Invalid Claude plugin components."));
+    const permissions = [...(skills.length ? ["commands.register"] : []), ...(agents.length ? ["agents.register"] : [])];
+    return { ...validatePluginManifest({ manifestVersion: 1, id: claude.name, name: claude.name,
+      version: claude.version ?? "0.0.0", description: claude.description, permissions,
+      contributes: skills.length ? ["commands"] : [] }), format: "claude-code", skills, agents, ignored };
   }
 
   async list(): Promise<InstalledPlugin[]> {
@@ -343,4 +383,14 @@ export class PluginRegistry {
     catch (error) { if (moved) await fs.rename(trash, target); throw error; }
     if (moved) await fs.rm(trash, { recursive: true, force: true });
   }
+}
+
+export function activePluginComponents(plugins: InstalledPlugin[]) {
+  const enabled = plugins.filter((plugin) => plugin.enabled &&
+    plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)));
+  return {
+    skills: enabled.flatMap((plugin) => plugin.skills ?? []),
+    agents: enabled.flatMap((plugin) => plugin.agents ?? []),
+    hooks: enabled.flatMap((plugin) => plugin.hooks ?? []),
+  };
 }

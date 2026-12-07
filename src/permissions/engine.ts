@@ -14,9 +14,6 @@ const SAFE_BASH_PATTERNS: RegExp[] = [
 // Lexical analysis is best-effort: it reasons about shell text, not a real
 // sandbox. Home expansion is only used for matching and never executed.
 const MAX_NESTING_DEPTH = 8;
-const HOME_DIR = normalizeAbsoluteHome(process.env.HOME?.trim() || homedir());
-const USER_NAME = process.env.USER || process.env.LOGNAME || currentUsername();
-
 const SHELL_NAMES = new Set([
   "ash",
   "bash",
@@ -66,10 +63,12 @@ const COMMAND_WRAPPERS = new Set([
 export class PermissionEngine {
   private readonly rules: PermissionRule[];
   private readonly fallback: PermissionDecision;
+  private readonly env: NodeJS.ProcessEnv;
 
-  constructor(rules: PermissionRule[] = [], fallback: PermissionDecision = "ask") {
+  constructor(rules: PermissionRule[] = [], fallback: PermissionDecision = "ask", env: NodeJS.ProcessEnv = process.env) {
     this.rules = rules;
     this.fallback = fallback;
+    this.env = env;
   }
 
   evaluate(
@@ -95,7 +94,7 @@ export class PermissionEngine {
   }
 
   classifyBashCommand(command: string): "safe" | "ask" | "deny" {
-    if (isDangerousBash(command)) return "deny";
+    if (isDangerousBash(command, 0, this.env)) return "deny";
     const segments = simpleBashSegments(command);
     return segments?.every((segment) => SAFE_BASH_PATTERNS.some((pattern) => pattern.test(segment)))
       ? "safe"
@@ -123,7 +122,7 @@ export class PermissionEngine {
     const command = typeof context === "string" ? context :
       (context as { command?: unknown } | undefined)?.command;
     if (typeof command !== "string" || !command.trim()) return "ask";
-    if (isDangerousBash(command)) return "deny";
+    if (isDangerousBash(command, 0, this.env)) return "deny";
 
     const simple = simpleBashSegments(command);
     const decisions = (simple ?? splitShellSegments(command)).map((segment) => firstDecision(segment.trim()));
@@ -192,7 +191,7 @@ function normalizeAbsoluteHome(value: string): string {
   return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
 }
 
-function isDangerousBash(command: string, depth = 0): boolean {
+function isDangerousBash(command: string, depth = 0, env: NodeJS.ProcessEnv = process.env): boolean {
   // A deeply nested command is not something we can justify as safe.
   if (depth > MAX_NESTING_DEPTH) return true;
 
@@ -203,22 +202,22 @@ function isDangerousBash(command: string, depth = 0): boolean {
   const substitutions: string[] = [];
   const segments = splitShellSegments(command, substitutions);
   for (const substitution of substitutions) {
-    if (isDangerousBash(substitution, depth + 1)) return true;
+    if (isDangerousBash(substitution, depth + 1, env)) return true;
   }
 
   for (const segment of segments) {
-    if (isDangerousSegment(segment, depth)) return true;
+    if (isDangerousSegment(segment, depth, env)) return true;
   }
   return false;
 }
 
-function isDangerousSegment(segment: string, depth: number): boolean {
+function isDangerousSegment(segment: string, depth: number, env: NodeJS.ProcessEnv): boolean {
   const { tokens, redirects } = tokenizeShellSegment(segment);
-  if (redirects.some((target) => DEVICE_TARGET.test(normalizeTargetPath(target)))) return true;
-  return isDangerousInvocation(tokens, depth);
+  if (redirects.some((target) => DEVICE_TARGET.test(normalizeTargetPath(target, env)))) return true;
+  return isDangerousInvocation(tokens, depth, env);
 }
 
-function isDangerousInvocation(tokens: string[], depth: number): boolean {
+function isDangerousInvocation(tokens: string[], depth: number, env: NodeJS.ProcessEnv): boolean {
   if (depth > MAX_NESTING_DEPTH) return true;
   const commandIndex = findCommandIndex(tokens);
   if (commandIndex < 0) return false;
@@ -230,15 +229,15 @@ function isDangerousInvocation(tokens: string[], depth: number): boolean {
     const operands = args.filter((arg) => !arg.startsWith("-") || arg === "-");
     const broadChange = command === "chown" || /^(?:0?777|a[+=]rwx)$/.test(operands[0] ?? "") ||
       args.some((arg) => arg === "--recursive" || /^-[^-]*R/.test(arg));
-    return broadChange && operands.slice(1).some(isProtectedPath);
+    return broadChange && operands.slice(1).some((item) => isProtectedPath(item, env));
   }
-  if (command === "rm") return isDangerousRm(args);
-  if (command === "find") return isDangerousFind(args, depth);
-  if (command === "xargs") return isDangerousXargs(args, depth);
-  if (command === "dd") return args.some((arg) => arg.startsWith("of=") && normalizeTargetPath(arg.slice(3)).startsWith("/dev/"));
+  if (command === "rm") return isDangerousRm(args, env);
+  if (command === "find") return isDangerousFind(args, depth, env);
+  if (command === "xargs") return isDangerousXargs(args, depth, env);
+  if (command === "dd") return args.some((arg) => arg.startsWith("of=") && normalizeTargetPath(arg.slice(3), env).startsWith("/dev/"));
   if (/^mkfs(?:\.|$)/.test(command)) return true;
-  if (command === "eval") return isDangerousBash(args.join(" "), depth + 1);
-  if (SHELL_NAMES.has(command)) return isDangerousShellScript(args, depth);
+  if (command === "eval") return isDangerousBash(args.join(" "), depth + 1, env);
+  if (SHELL_NAMES.has(command)) return isDangerousShellScript(args, depth, env);
   if (
     command === "sudo" ||
     command === "su" ||
@@ -253,17 +252,17 @@ function isDangerousInvocation(tokens: string[], depth: number): boolean {
   return false;
 }
 
-function isDangerousShellScript(args: string[], depth: number): boolean {
+function isDangerousShellScript(args: string[], depth: number, env: NodeJS.ProcessEnv): boolean {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
     if (!/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) continue;
     const script = args[index + 1];
-    if (script !== undefined && isDangerousBash(script, depth + 1)) return true;
+    if (script !== undefined && isDangerousBash(script, depth + 1, env)) return true;
   }
   return false;
 }
 
-function isDangerousRm(args: string[]): boolean {
+function isDangerousRm(args: string[], env: NodeJS.ProcessEnv): boolean {
   let recursive = false;
   let endOfOptions = false;
   const targets: string[] = [];
@@ -285,11 +284,11 @@ function isDangerousRm(args: string[]): boolean {
   }
 
   if (targets.length === 0) return false;
-  if (recursive) return targets.some(isProtectedPath);
-  return targets.some((target) => normalizeTargetPath(target).startsWith("/") && isProtectedPath(target));
+  if (recursive) return targets.some((target) => isProtectedPath(target, env));
+  return targets.some((target) => normalizeTargetPath(target, env).startsWith("/") && isProtectedPath(target, env));
 }
 
-function isDangerousFind(args: string[], depth: number): boolean {
+function isDangerousFind(args: string[], depth: number, env: NodeJS.ProcessEnv): boolean {
   let index = 0;
   while (index < args.length) {
     const arg = args[index]!;
@@ -323,7 +322,7 @@ function isDangerousFind(args: string[], depth: number): boolean {
   }
 
   const protectedSearch = startPaths.length === 0 || startPaths.some((target) =>
-    target === "." || isProtectedPath(target),
+    target === "." || isProtectedPath(target, env),
   );
 
   for (let i = index; i < args.length; i++) {
@@ -352,12 +351,12 @@ function isDangerousFind(args: string[], depth: number): boolean {
     if (commandIndex < 0) continue;
     const execCommand = commandBasename(execArgs[commandIndex]!);
     if (protectedSearch && ["rm", "unlink", "shred"].includes(execCommand)) return true;
-    if (isDangerousInvocation(execArgs, depth + 1)) return true;
+    if (isDangerousInvocation(execArgs, depth + 1, env)) return true;
   }
   return false;
 }
 
-function isDangerousXargs(args: string[], depth: number): boolean {
+function isDangerousXargs(args: string[], depth: number, env: NodeJS.ProcessEnv): boolean {
   let index = 0;
   for (; index < args.length; index++) {
     const option = args[index]!;
@@ -380,47 +379,49 @@ function isDangerousXargs(args: string[], depth: number): boolean {
     if (operands.some((arg) => arg.startsWith("--rec") && "--recursive".startsWith(arg) ||
         /^-[^-]*[rR]/.test(arg))) return true;
   }
-  return isDangerousInvocation(invocation, depth + 1);
+  return isDangerousInvocation(invocation, depth + 1, env);
 }
 
-function isProtectedPath(value: string): boolean {
+function isProtectedPath(value: string, env: NodeJS.ProcessEnv = process.env): boolean {
   // shortcut: lexical checks cannot determine runtime paths, aliases or symlinks.
-  const expanded = expandHomeReferences(value);
+  const expanded = expandHomeReferences(value, env);
   if (/[$`*?{}\[\]]/.test(expanded) || expanded.startsWith("~")) return true;
   if (expanded.split("/").includes("..")) return true;
-  const normalized = normalizeTargetPath(expanded);
+  const normalized = normalizeTargetPath(expanded, env);
   return normalized.startsWith("/") && !normalized.startsWith("/tmp/");
 }
 
-function normalizeTargetPath(value: string): string {
-  const expanded = expandHomeReferences(value);
+function normalizeTargetPath(value: string, env: NodeJS.ProcessEnv = process.env): string {
+  const expanded = expandHomeReferences(value, env);
   if (!expanded) return "";
   let normalized = posix.normalize(expanded);
   if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "");
   return normalized;
 }
 
-function expandHomeReferences(value: string): string {
+function expandHomeReferences(value: string, env: NodeJS.ProcessEnv = process.env): string {
   let result = value;
+  const homeDir = normalizeAbsoluteHome(env.HOME?.trim() || homedir());
+  const userName = env.USER || env.LOGNAME || currentUsername();
   if (result === "~" || result.startsWith("~/")) {
-    result = `${HOME_DIR}${result.slice(1)}`;
+    result = homeDir + result.slice(1);
   } else if (result.startsWith("~")) {
     const match = /^~([A-Za-z0-9._-]+)(\/.*)?$/.exec(result);
     if (match) {
       const home = match[1] === "root" ? "/root" : `/home/${match[1]}`;
-      result = `${home}${match[2] ?? ""}`;
+      result = home + (match[2] ?? "");
     } else {
       // Unknown tilde form: treat it as the current home.
-      result = `${HOME_DIR}${result.slice(1)}`;
+      result = homeDir + result.slice(1);
     }
   }
-  if (HOME_DIR) {
-    result = result.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, HOME_DIR);
+  if (homeDir) {
+    result = result.replace(/\x24\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, homeDir);
   }
-  if (USER_NAME) {
+  if (userName) {
     result = result.replace(
-      /\$\{USER\}|\$USER(?![A-Za-z0-9_])|\$\{LOGNAME\}|\$LOGNAME(?![A-Za-z0-9_])/g,
-      USER_NAME,
+      /\x24\{USER\}|\$USER(?![A-Za-z0-9_])|\x24\{LOGNAME\}|\$LOGNAME(?![A-Za-z0-9_])/g,
+      userName,
     );
   }
   return result;

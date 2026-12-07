@@ -3,7 +3,8 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { PluginRegistry, validatePluginManifest } from "../../src/plugins/index.ts";
+import { activePluginComponents, PluginRegistry, validatePluginManifest } from "../../src/plugins/index.ts";
+import { commandCatalog, parseSlashPrompt } from "../../src/desktop/chat.ts";
 
 const tempRoots = [];
 async function fixture() {
@@ -29,6 +30,46 @@ test.after(async () => {
   await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
 });
 
+test("Claude Markdown plugins require grants and expose namespaced skills and helpers without loading foreign hooks", async () => {
+  const { root, registry } = await fixture();
+  const source = path.join(root, "claude");
+  for (const dir of [".claude-plugin", "commands", "skills/lint", "agents", "hooks"]) {
+    await mkdir(path.join(source, dir), { recursive: true });
+  }
+  await writeFile(path.join(source, ".claude-plugin/plugin.json"), JSON.stringify({ name: "example-tools", version: "1.0.0" }));
+  await writeFile(path.join(source, "commands/check.md"), "Check the selected code.");
+  await writeFile(path.join(source, "skills/lint/SKILL.md"), "---\nname: Lint\ndescription: Check style.\n---\nRead the code for style issues.");
+  await writeFile(path.join(source, "agents/reader.md"), "---\ndescription: Review findings\n---\nSummarize code references.");
+  await writeFile(path.join(source, "hooks/hooks.json"), "{}");
+  const installed = await registry.install(source);
+  assert.equal(installed.format, "claude-code");
+  assert.deepEqual(installed.ignored, ["hooks"]);
+  assert.deepEqual(activePluginComponents(await registry.list()).skills, []);
+  await registry.setPermissions(installed.id, ["commands.register", "agents.register"]);
+  await registry.setEnabled(installed.id, true);
+  const plugins = await registry.list();
+  const components = activePluginComponents(plugins);
+  assert.equal(components.agents[0].name, "example-tools:reader");
+  assert.equal(components.hooks.length, 0);
+  assert.equal(commandCatalog([], plugins).find(({ name }) => name === "example-tools:lint").skillId, "example-tools:lint");
+  assert.deepEqual(parseSlashPrompt("/example-tools:check source"), { name: "example-tools:check", args: "source" });
+});
+
+test("native shell hooks require both grants and disappear when the plugin is disabled", async () => {
+  const { source, registry } = await fixture();
+  const file = path.join(source, "penguin-plugin.json");
+  const info = JSON.parse(await readFile(file, "utf8"));
+  Object.assign(info, { contributes: ["hooks"], permissions: ["hooks.register"], hooks: [{ event: "pre_tool", command: "true" }] });
+  assert.throws(() => validatePluginManifest(info), /shell.execute/);
+  info.permissions.push("shell.execute");
+  await writeFile(file, JSON.stringify(info));
+  const installed = await registry.install(source);
+  await registry.setPermissions(installed.id, info.permissions);
+  await registry.setEnabled(installed.id, true);
+  assert.equal(activePluginComponents(await registry.list()).hooks[0].command, "true");
+  await registry.setEnabled(installed.id, false);
+  assert.deepEqual(activePluginComponents(await registry.list()).hooks, []);
+});
 test("plugin install, permission grant, enable, and uninstall are persisted without touching source", async () => {
   const { root, source, registry } = await fixture();
   const installed = await registry.install(source);

@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runAgentLoop } from "../../src/core/loop.ts";
+import { routeProviders } from "../../src/llm/routing.ts";
+import { AnthropicProvider } from "../../src/llm/anthropic.ts";
+import { OpenAICompatibleProvider } from "../../src/llm/openaiCompatible.ts";
+import { ProviderHttpError, ProviderNetworkError } from "../../src/llm/errors.ts";
+
+const target = (id, model, chat) => ({
+  id, model, name: id + " profile", profileId: id + "-id",
+  async resolve() { return { provider: { id, chat }, model }; },
+});
+
+test("provider routing switches at the failed turn without replaying a completed tool call", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "penguin-provider-routing-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const requests = [];
+  const call = { id: "write-1", name: "bash", args: { command: "printf x >> marker" } };
+  const primary = target("first", "primary-model", async ({ model, messages }) => {
+    requests.push(model);
+    if (messages.at(-1).role === "tool") throw new ProviderHttpError(503, "");
+    return { content: "", toolCalls: [call, call], contextWindow: 80_000 };
+  });
+  const secondary = target("second", "fallback-model", async ({ model, messages }) => {
+    requests.push(model);
+    assert.equal(messages.filter(({ role }) => role === "tool").length, 1);
+    return { content: "Continued with the fallback.", toolCalls: [], model: "actual-fallback" };
+  });
+  const results = [];
+  const result = await runAgentLoop({ prompt: "Write once.", workspace, model: primary.model,
+    provider: routeProviders(primary, [secondary]), approveTool: async () => true,
+    onResponse: (event) => results.push(event) });
+  assert.deepEqual(requests, ["primary-model", "primary-model", "fallback-model"]);
+  assert.equal(await readFile(join(workspace, "marker"), "utf8"), "x");
+  assert.equal(result.finalContent, "Continued with the fallback.");
+  assert.equal(result.contextWindow, undefined);
+  assert.equal(result.requestedModel, "fallback-model");
+  assert.equal(result.providerName, "second profile");
+  assert.equal(results[1].providerProfileId, "second-id");
+});
+
+test("provider fallback does not replay visible deltas or continue an aborted or invalid request", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const fallback = target("fallback", "model", async () => {
+    attempts++;
+    return { content: "Fallback", toolCalls: [] };
+  });
+  const request = { messages: [], signal: controller.signal, onReasoning() {} };
+  const active = target("primary", "model", async ({ onReasoning }) => {
+    onReasoning("Visible thought");
+    throw new ProviderNetworkError("Interrupted");
+  });
+  await assert.rejects(routeProviders(active, [fallback]).chat(request), /Interrupted/);
+  const invalid = target("bad", "model", async () => { throw new ProviderHttpError(400, "Invalid request"); });
+  await assert.rejects(routeProviders(invalid, [fallback]).chat(request), /Invalid request/);
+  controller.abort();
+  await assert.rejects(routeProviders(active, [fallback]).chat(request), { name: "AbortError" });
+  assert.equal(attempts, 0);
+});
+
+test("stream transport errors retry before output and never replay a displayed delta", async () => {
+  const encode = new TextEncoder();
+  let attempts = 0;
+  const available = new OpenAICompatibleProvider({ baseUrl: "https://example.test", retryDelayMs: 0,
+    fetchImpl: async () => {
+      if (++attempts === 1) return new Response(new ReadableStream({
+        start(stream) { stream.error(new TypeError("disconnected")); },
+      }), { headers: { "content-type": "text/event-stream" } });
+      return Response.json({ choices: [{ message: { content: "Recovered" } }] });
+    } });
+  assert.equal((await available.chat({ messages: [], onDelta() {} })).content, "Recovered");
+  assert.equal(attempts, 2);
+
+  let stream;
+  attempts = 0;
+  const interrupted = new OpenAICompatibleProvider({ baseUrl: "https://example.test", retryDelayMs: 0,
+    fetchImpl: async () => {
+      attempts++;
+      return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+        stream.enqueue(encode.encode('data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'));
+      } }), { headers: { "content-type": "text/event-stream" } });
+    } });
+  await assert.rejects(interrupted.chat({ messages: [], onDelta(text) {
+    assert.equal(text, "Partial");
+    stream.error(new TypeError("disconnected"));
+  } }), ProviderNetworkError);
+  assert.equal(attempts, 1);
+});
+
+test("model discovery uses the configured credential and supports Anthropic pagination", async () => {
+  const calls = [];
+  const fetchImpl = async (target, options) => {
+    const url = new URL(target);
+    calls.push({ url, options });
+    const data = url.searchParams.has("after_id") ? { data: [{ id: "second-model" }] }
+      : { data: [{ id: "first-model" }, { id: "secret-discovery-credential" }, { id: "first-model" }], has_more: true, last_id: "cursor" };
+    return Response.json(data);
+  };
+  const apiKey = "secret-discovery-credential";
+  const openai = new OpenAICompatibleProvider({ baseUrl: "https://example.test/v1", apiKey, fetchImpl });
+  const anthropic = new AnthropicProvider({ baseUrl: "https://example.test", apiKey, fetchImpl });
+  assert.deepEqual(await openai.listModels(), ["first-model"]);
+  assert.deepEqual(await anthropic.listModels(), ["first-model", "second-model"]);
+  assert.deepEqual(calls.map(({ url }) => url.pathname + url.search), ["/v1/models", "/v1/models", "/v1/models?after_id=cursor"]);
+  assert.equal(calls[0].options.headers.Authorization, "Bearer " + apiKey);
+  assert.equal(calls[1].options.headers["x-api-key"], apiKey);
+  assert.ok(calls.every(({ options }) => options.redirect === "error"));
+});

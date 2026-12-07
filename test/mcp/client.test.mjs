@@ -4,9 +4,12 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 import {
   createMcpClient,
   McpManager,
@@ -16,6 +19,9 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "fakeServer.mjs");
+const hostSandbox = () => new SandboxManager("off", []);
+const createHostClient = (definition, options = {}) => createMcpClient(definition, { ...options, sandbox: hostSandbox() });
+const connectHost = (manager, servers, options = {}) => manager.connectAll(servers, { ...options, sandbox: hostSandbox() });
 
 function server(name = "fake", extraArgs = []) {
   return {
@@ -26,8 +32,95 @@ function server(name = "fake", extraArgs = []) {
   };
 }
 
+test("run-scoped stdio MCP shares Bubblewrap isolation and aborts in-flight calls", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "penguin-mcp-sandbox-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const workspace = path.join(root, "project");
+  await mkdir(workspace);
+  const privateFile = path.join(root, "private.txt");
+  await writeFile(privateFile, "outside the workspace");
+  const projectFixture = path.join(workspace, "fixture.mjs");
+  await copyFile(fixture, projectFixture);
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, true);
+  const diagnostic = await sandbox.diagnose();
+  if (diagnostic.status !== "available") t.skip(`Bubblewrap unavailable: ${diagnostic.detail}`);
+  const script = [
+    "test \"$PWD\" = /workspace && test \"$HOME\" = /tmp/penguin-home",
+    "test \"$FIXTURE_AUTH\" = fixture-secret",
+    "test ! -e \"$1\"",
+    'exec /usr/bin/node "$2" --hang-call',
+  ].join(" && ");
+  const definition = { name: "sandboxed", transport: "stdio", command: "/bin/bash",
+    args: ["-c", script, "--", privateFile, projectFixture], authEnv: "FIXTURE_AUTH",
+    env: { FIXTURE_AUTH: "fixture-secret" } };
+  await assert.rejects(createMcpClient(definition, { sandbox: new SandboxManager("workspace-write", [], workspace) }), /disabled/);
+  const controller = new AbortController();
+  const client = await createMcpClient(definition, { sandbox, signal: controller.signal, timeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  assert.equal((await client.listTools())[0].name, "echo");
+  const pending = client.callTool("echo", { value: "wait" });
+  controller.abort();
+  await assert.rejects(pending, /disconnected/);
+  await client.disconnect();
+  assert.equal(client.connected, false);
+  await assert.rejects(createMcpClient(definition, { sandbox, signal: controller.signal }), { name: "AbortError" });
+});
+
+test("stdio MCP resolves a symlinked Node package and exposes only its package tree read-only", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "penguin-mcp-runtime-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const workspace = path.join(root, "project");
+  const packageRoot = path.join(root, "profile/.local/lib/node_modules/@fixture/search-server");
+  const dependency = path.join(root, "profile/.local/lib/node_modules/.store/fixture-dependency");
+  const bin = path.join(root, "profile/.local/bin");
+  const command = path.join(bin, "fixture-search-server");
+  const sentinel = path.join(root, "profile/.local/private.txt");
+  await Promise.all([mkdir(workspace), mkdir(path.join(packageRoot, "dist"), { recursive: true }),
+    mkdir(dependency, { recursive: true }), mkdir(path.join(packageRoot, "node_modules"), { recursive: true }), mkdir(bin, { recursive: true })]);
+  await writeFile(sentinel, "outside the granted package");
+  await writeFile(path.join(packageRoot, "package.json"), JSON.stringify({
+    name: "@fixture/search-server", type: "module", dependencies: { "fixture-dependency": "1.0.0" },
+  }));
+  await writeFile(path.join(packageRoot, "dist/relative.js"), "export const value = 'relative-import';\n");
+  await writeFile(path.join(dependency, "package.json"), JSON.stringify({ name: "fixture-dependency", type: "module", main: "index.js" }));
+  await writeFile(path.join(dependency, "index.js"), "export const suffix = 'dependency-import';\n");
+  await symlink(dependency, path.join(packageRoot, "node_modules/fixture-dependency"));
+  const sentinelLiteral = JSON.stringify(sentinel);
+  await writeFile(path.join(packageRoot, "dist/index.js"), `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { accessSync, constants, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { value } from "./relative.js";
+import { suffix } from "fixture-dependency";
+const source = join(dirname(fileURLToPath(import.meta.url)), "relative.js");
+let writable = true;
+try { accessSync(source, constants.W_OK); } catch { writable = false; }
+const output = [value, suffix, writable ? "writable" : "readonly", existsSync(${sentinelLiteral}) ? "local-visible" : "local-hidden"].join(":");
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fixture", version: "1" } } }) + "\\n");
+  if (request.method === "tools/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools: [{ name: "inspect", inputSchema: { type: "object" } }] } }) + "\\n");
+  if (request.method === "tools/call") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: output }] } }) + "\\n");
+}
+`, { mode: 0o755 });
+  await symlink(path.relative(bin, path.join(packageRoot, "dist/index.js")), command);
+
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, true);
+  const diagnostic = await sandbox.diagnose();
+  if (diagnostic.status !== "available") t.skip(`Bubblewrap unavailable: ${diagnostic.detail}`);
+  const client = await createMcpClient({ name: "fixture", transport: "stdio", command }, { sandbox });
+  t.after(() => client.disconnect());
+  assert.equal(client.enforcement.provider, "bubblewrap");
+  assert.equal(client.enforcement.status, "full");
+  const result = await client.callTool("inspect", {});
+  assert.equal(result.content[0].text, "relative-import:dependency-import:readonly:local-hidden");
+  assert.equal(await readFile(sentinel, "utf8"), "outside the granted package");
+  await client.disconnect();
+});
+
 test("stdio MCP client initializes, lists tools and calls a tool", async () => {
-  const client = await createMcpClient(server(), { timeoutMs: 5000 });
+  const client = await createHostClient(server(), { timeoutMs: 5000 });
   try {
     assert.equal(client.connected, true);
     const tools = await client.listTools();
@@ -43,8 +136,16 @@ test("stdio MCP client initializes, lists tools and calls a tool", async () => {
   assert.equal(client.connected, false);
 });
 
+test("programmatic MCP calls without explicit sandbox context are rejected", async () => {
+  await assert.rejects(createMcpClient(server(), {}), /explicit sandbox context/);
+  const hostClient = await createHostClient(server());
+  assert.equal(hostClient.enforcement.provider, "host");
+  assert.equal(hostClient.enforcement.status, "partial");
+  await hostClient.disconnect();
+});
+
 test("stdio client rejects unknown tools and protocol errors", async () => {
-  const client = await createMcpClient(server("errors"), { timeoutMs: 5000 });
+  const client = await createHostClient(server("errors"), { timeoutMs: 5000 });
   try {
     await assert.rejects(client.callTool("missing", {}), /Unknown MCP tool "missing"/);
     await assert.rejects(client.callTool("rpcFail", {}), (error) => {
@@ -61,22 +162,22 @@ test("stdio client rejects unknown tools and protocol errors", async () => {
   }
 
   await assert.rejects(
-    createMcpClient({ ...server("bad"), args: [fixture, "--error-list"] }, { timeoutMs: 5000 }),
+    createHostClient({ ...server("bad"), args: [fixture, "--error-list"] }, { timeoutMs: 5000 }),
     /list failed/,
   );
   await assert.rejects(
-    createMcpClient({ ...server("invalid"), args: [fixture, "--invalid-list"] }, { timeoutMs: 5000 }),
+    createHostClient({ ...server("invalid"), args: [fixture, "--invalid-list"] }, { timeoutMs: 5000 }),
     /invalid tools\/list result/,
   );
   await assert.rejects(
-    createMcpClient({ name: "nocmd", transport: "stdio" }),
+    createHostClient({ name: "nocmd", transport: "stdio" }),
     /requires a command/,
   );
 });
 
 test("McpManager namespaces tools and routes calls", async () => {
   const manager = new McpManager();
-  const status = await manager.connectAll({ fake: server() }, { timeoutMs: 5000 });
+  const status = await connectHost(manager, { fake: server() }, { timeoutMs: 5000 });
   try {
     assert.deepEqual(status, { connected: ["fake"], errors: [] });
     const tools = await manager.tools();
@@ -92,9 +193,21 @@ test("McpManager namespaces tools and routes calls", async () => {
   }
 });
 
+test("colliding MCP identities do not expose an ambiguous tool", async () => {
+  const manager = new McpManager();
+  try {
+    const status = await connectHost(manager, { "alpha.beta": server(), alpha_beta: server() }, { timeoutMs: 5_000 });
+    assert.equal(status.connected.length, 2);
+    assert.deepEqual(await manager.tools(), []);
+    await assert.rejects(manager.callTool("mcp__alpha_beta__echo", {}), /Unknown MCP tool/);
+  } finally {
+    await manager.closeAll();
+  }
+});
+
 test("McpManager keeps each server's tools separate and namespaces by config key", async () => {
   const manager = new McpManager();
-  await manager.connectAll(
+  await connectHost(manager,
     {
       alpha: server("internal-alpha"),
       beta: server("internal-beta"),
@@ -126,7 +239,7 @@ test("McpManager keeps each server's tools separate and namespaces by config key
 
 test("McpManager skips disabled servers without spawning or reporting errors", async () => {
   const manager = new McpManager();
-  const status = await manager.connectAll(
+  const status = await connectHost(manager,
     {
       live: server("live"),
       off: { ...server("off"), disabled: true },
@@ -149,7 +262,7 @@ test("McpManager skips disabled servers without spawning or reporting errors", a
 
 test("McpManager records connect failures, cleans them up, and keeps other servers", async () => {
   const manager = new McpManager();
-  const status = await manager.connectAll(
+  const status = await connectHost(manager,
     {
       broken: server("broken", ["--error-list"]),
       healthy: server("healthy"),
@@ -173,7 +286,7 @@ test("McpManager records connect failures, cleans them up, and keeps other serve
 
 test("McpManager surfaces tool errors and rejects unknown qualified names", async () => {
   const manager = new McpManager();
-  await manager.connectAll({ fake: server() }, { timeoutMs: 5000 });
+  await connectHost(manager, { fake: server() }, { timeoutMs: 5000 });
   try {
     const failed = await manager.callTool("mcp__fake__fail", {});
     assert.equal(failed.isError, true);
@@ -189,7 +302,7 @@ test("McpManager surfaces tool errors and rejects unknown qualified names", asyn
 
 test("closeAll is idempotent, including after an external disconnect", async () => {
   const manager = new McpManager();
-  await manager.connectAll({ fake: server() }, { timeoutMs: 5000 });
+  await connectHost(manager, { fake: server() }, { timeoutMs: 5000 });
 
   await manager.get("fake").disconnect();
   await manager.closeAll();
@@ -203,7 +316,7 @@ test("closeAll is idempotent, including after an external disconnect", async () 
 });
 
 test("a pending request times out, rejects, and clears its pending entry", async () => {
-  const client = await createMcpClient(
+  const client = await createHostClient(
     { ...server("slow"), args: [fixture, "--hang-call"] },
     { timeoutMs: 500 },
   );
@@ -245,7 +358,7 @@ test("HTTP MCP rejects an oversized response body", async (t) => {
   assert.ok(address && typeof address === "object");
 
   await assert.rejects(
-    createMcpClient(
+    createHostClient(
       {
         name: "oversize-http",
         transport: "http",
@@ -274,12 +387,15 @@ test("HTTPS MCP supports secure credentials in standard and custom headers", asy
   };
   t.after(() => { globalThis.fetch = originalFetch; });
 
-  const client = await createMcpClient({
+  const client = await createHostClient({
     name: "secure-remote", transport: "http", url: "https://example.test/mcp",
     authType: "header", authHeaderName: "X-Project-Key", authToken: "fixture-secret",
   });
   try {
     assert.equal(client.connected, true);
+    assert.equal(client.enforcement.provider, "application-fetch");
+    assert.equal(client.enforcement.status, "partial");
+    assert.deepEqual(client.enforcement.missing, ["application-level network isolation"]);
     assert.ok(requests.every(({ url }) => url.startsWith("https://")));
     assert.ok(requests.every(({ options }) => options.headers["X-Project-Key"] === "fixture-secret"));
     assert.ok(requests.every(({ options }) => options.redirect === "error"));
@@ -293,7 +409,7 @@ test("HTTPS MCP supports secure credentials in standard and custom headers", asy
   process.env.REMOTE_MCP_TOKEN = "another-fixture-secret";
   let envClient;
   try {
-    envClient = await createMcpClient({
+    envClient = await createHostClient({
       name: "env-auth", transport: "http", url: "https://example.test/mcp",
       authType: "bearer", authTokenEnv: "REMOTE_MCP_TOKEN",
     }, { env: {} });
@@ -306,13 +422,13 @@ test("HTTPS MCP supports secure credentials in standard and custom headers", asy
 });
 
 test("HTTP MCP rejects URL credentials before making a request", async () => {
-  await assert.rejects(createMcpClient({
+  await assert.rejects(createHostClient({
     name: "unsafe", transport: "http", url: "https://user:password@example.test/mcp",
   }), /without embedded credentials/);
 });
 
 test("stdio MCP passes only the configured credential variable and redacts it from results", async () => {
-  const client = await createMcpClient({
+  const client = await createHostClient({
     name: "env-stdio", transport: "stdio", command: process.execPath,
     args: [fixture, "--echo-env=SERVICE_CREDENTIAL"], authEnv: "SERVICE_CREDENTIAL",
   }, { env: { SERVICE_CREDENTIAL: "stdio-fixture-secret" } });
@@ -321,7 +437,7 @@ test("stdio MCP passes only the configured credential variable and redacts it fr
   } finally {
     await client.disconnect();
   }
-  await assert.rejects(createMcpClient({
+  await assert.rejects(createHostClient({
     name: "missing-env", transport: "stdio", command: process.execPath,
     args: [fixture], authEnv: "UNAVAILABLE_CREDENTIAL",
   }, { env: {} }), /credential environment variable is unavailable/);

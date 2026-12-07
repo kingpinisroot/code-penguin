@@ -4,7 +4,10 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { readFile } from "../../src/tools/readFile.ts";
 import { writeFile } from "../../src/tools/writeFile.ts";
 import { editFile } from "../../src/tools/editFile.ts";
@@ -284,6 +287,33 @@ test("grep literal mode escapes regex metacharacters", async () => {
   assert.equal(r.matches.length, 1);
   assert.equal(r.matches[0].line, 1);
   assert.equal(r.matches[0].content, "a.b*c");
+});
+
+test("grep runs ripgrep through the sandbox execution contract", async () => {
+  const sandbox = new SandboxManager("off", [], tmpDir);
+  const requests = [];
+  sandbox.execute = async (command, args, cwd, env, stdin, signal) => {
+    requests.push({ command, args, cwd, env, stdin, signal });
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    setImmediate(() => {
+      child.stdout.end(`${JSON.stringify({
+        type: "match",
+        data: { path: { text: p("src/a.ts") }, line_number: 1, lines: { text: "needle\n" } },
+      })}\n`);
+      child.stderr.end();
+      child.emit("close", 0);
+    });
+    return { child, enforcement: sandbox.enforcement(), completion: Promise.resolve({ status: "exited", code: 0, signal: null }) };
+  };
+
+  const result = await grep({ pattern: "needle", path: "src" }, { workspace: tmpDir, sandbox });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].command, "rg");
+  assert.ok(requests[0].args.includes(p("src")));
+  assert.deepEqual(result.matches, [{ path: "src/a.ts", line: 1, content: "needle" }]);
 });
 
 test("grep rejects path escape", async () => {

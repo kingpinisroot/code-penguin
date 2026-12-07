@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.2.0-blue?style=for-the-badge" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/Version-0.2.4-blue?style=for-the-badge" alt="Version 0.2.4" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -27,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early release (`0.2.0`). The permission layer is enforced by the
+> Status: early release (`0.2.4`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -68,15 +68,17 @@ uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 
 ```sh
-sudo apt install ./code-penguin-desktop_0.2.0_amd64.deb
+sudo apt install ./code-penguin-desktop_0.2.4_amd64.deb
 ```
 
-The installed app bundles Electron and the harness. From a checkout, use
-Node.js 22.12 or newer and `librsvg2-bin`. Run `npm ci`, then build the package with
+The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
+with Node.js 20+ and Bun 1.4.5+ on `PATH`. Desktop runs with its bundled Electron runtime.
+From a checkout, use Node.js 22.12+, Bun 1.4.5+, and `librsvg2-bin`. Run `npm ci`, then build with
 `npm run package:deb`. The result is under `dist/packages/`.
 
 Use the sidebar workspace picker to open a project. Settings lets you add
-provider profiles, enter model IDs and set permission and sandbox defaults.
+provider profiles, discover or enter model IDs, configure fallback order,
+and set permission and sandbox defaults.
 Enter an API key to protect it with the Linux keyring. With a custom endpoint,
 add an explicit key if authentication is required. The Harness default option
 uses the CLI's configuration and environment. Add an Offline mock provider
@@ -110,7 +112,7 @@ See [Providers](#providers) and `penguin config show`.
 When a tool needs approval, the CLI asks on a TTY. In non-interactive mode an
 unanswered approval is denied. `--yes` approves ask-gated tools, but the
 best-effort dangerous-command denylist still applies and plan mode stays
-read-only. That denylist is not a sandbox: run untrusted code in a VM or container.
+read-only. Protected shell modes require Bubblewrap. The denylist remains a separate heuristic check.
 
 ## What it does
 
@@ -120,7 +122,7 @@ read-only. That denylist is not a sandbox: run untrusted code in a VM or contain
   (Codex-style patch with rollback), `glob`, `grep`, and `listFiles`.
 - **Workspace confinement:** file tools resolve paths against the workspace and
   reject paths that leave it or contain symlink components. `read-only` blocks
-  mutating file tools and Bash.
+  mutating file tools and mounts the project read-only for Bash.
 - **Approval policy:** common destructive shell commands are best-effort denied
   even under `--yes`. Allow, ask, and deny rules, plan mode, accept-edits, and bypass
   modes are supported.
@@ -134,15 +136,16 @@ read-only. That denylist is not a sandbox: run untrusted code in a VM or contain
   managed by the `memorySearch`, `memoryRead`, and `memoryWrite` tools.
 - **MCP:** stdio and HTTP/HTTPS servers, namespaced tools, startup diagnostics,
   environment-based CLI credentials, and encrypted desktop credentials.
-- **Desktop appearance:** System, Light, and Dark modes with independent green,
-  blue, purple, orange, and rose accents saved between launches.
+- **Desktop appearance:** System, Light, and Dark modes with accent presets
+  and persistent custom colors editable in HEX or HSB.
 - **Subagents:** the model can delegate through a `task` tool to a read-only
   `explore` helper or a scoped `general` helper. Helpers have fresh context,
   isolated prompts, one-level depth, and return structured results.
 - **Hooks:** shell hooks for session start, pre/post tool, compact, and stop;
   a failing or timed-out guard hook fails closed.
-- **Plugin core:** local manifest-based install, permission grants, compatibility
-  checks, and lifecycle state. Extension contributions are not executed yet.
+- **Plugins:** local installation, permission grants, command aliases, and
+  sandboxed native hooks. Claude Code Markdown plugins can contribute
+  namespaced skills, commands, and helpers.
 - **Automation:** one JSON result object on stdout in `--json` mode; progress and
   tool output go to stderr.
 - **No runtime dependency tree:** the release bundle is one JS file.
@@ -167,7 +170,7 @@ Useful `run` flags:
 | Flag | Meaning |
 | --- | --- |
 | `-C, --cwd <dir>` | Workspace directory |
-| `--provider <name>` | `mock`, `deepseek`, `openai-compatible`, `anthropic`, `ollama` |
+| `--provider <name>` | `mock`, `deepseek`, `openai`, `openai-compatible`, `anthropic`, `ollama` |
 | `--model <name>` | Model name |
 | `--base-url <url>` | Provider endpoint |
 | `--permission-mode <mode>` | `default`, `plan`, `accept-edits`, `bypass` |
@@ -309,26 +312,20 @@ Code Penguin has two independent layers:
   Redirects, substitutions, shell expansions, and other complex syntax
   require approval unless already denied. Explicit `ask` rules also apply to
   tools that normally run without a prompt.
-- **Workspace confinement:** file tools reject paths outside the workspace and
-  symlink components. `read-only` blocks mutating tools. `workspace-write`
-  restricts built-in file writes to the workspace. Bash receives a scrubbed
-  environment (credential-looking variables are removed unless explicitly
-  allowlisted) and starts in the workspace or a validated `cwd`.
-
-Important limits:
-
-- `sandbox.denyPaths` applies to built-in path checks, including Bash's starting
-  directory. Once Bash is running, it can read and write anywhere your account
-  can unless you run it in an external filesystem sandbox. `doctor` can detect
-  `bwrap`. Code Penguin does not activate it. The shell checks use lexical
-  heuristics and cannot resolve runtime variables, aliases, symlinks, scripts,
-  or other programs that execute commands. Use OS isolation for untrusted code.
+- **Shell isolation:** Ubuntu/Linux amd64 uses Bubblewrap in `workspace-write`
+  and `read-only` modes. The project is mounted at `/workspace`, shell networking
+  is blocked by default, and launcher failures block execution. `off` explicitly
+  uses the host. Install the distro `bubblewrap` package and run `penguin doctor`
+  from the project directory to check the real configuration.
+- **Built-in tools and extensions:** file tools use project or attached-source
+  path checks. Shell hooks and local MCP servers follow the shell policy.
+  External MCP requires explicit user opt-in in workspace-write mode. Remote
+  MCP and provider requests originate in the application process.
 - Project configuration is untrusted by default. Hooks, MCP servers, provider
-  routing, permission policy, and sandbox policy in `.penguin/settings.json`
-  are ignored unless you pass `--trust-project` (or set
-  `PENGUIN_TRUST_PROJECT=1`) after reviewing the repository. Trusted hooks and
-  MCP servers execute local commands; provider/destination settings from a
-  trusted project can still redirect your API key, so review those too.
+  routing, permission policy, and stricter sandbox settings in
+  `.penguin/settings.json` require `--trust-project`. A trusted project can
+  restrict the sandbox further. Host execution and broader network access remain
+  user choices.
 - Hook matchers check raw string values as well as serialized event data.
   A `post_tool` hook can return `data.result` to replace the result or
   `allowed: false` to withhold it from the model and interface. The tool has
@@ -340,6 +337,11 @@ Important limits:
   removed after the first authenticated request or launcher shutdown. With
   `--no-open` or if opening fails, the terminal shows the authenticated URL
   for manual use.
+
+The [sandbox and runtime guide](docs/SANDBOX.md) lists the active kernel controls,
+filesystem and network limits, and the layered prompt settings. The desktop
+Settings categories expose behavior, the proposed core prompt, project context,
+and a live sandbox diagnostic.
 
 ## Sessions, checkpoints, and memory
 
@@ -363,8 +365,8 @@ files created after capture. Capture and rewind operate on a live filesystem.
 Avoid concurrent edits during either operation. Rewinding requires the exact
 checkpoint ID and `--yes` in non-interactive mode.
 
-`PENGUIN.md` and `AGENTS.md` are loaded from the workspace (with a per-file
-fallback to `~/.penguin/`) and injected as project instructions. Keep them short:
+User and project `PENGUIN.md` and `AGENTS.md` are layered separately from
+`$PENGUIN_HOME` and the selected workspace. Keep them short:
 the loader caps memory at 128 KiB per file.
 
 ## MCP
@@ -378,7 +380,8 @@ penguin mcp test
 
 MCP tools are exposed as `mcp__<server>__<tool>` and pass through the same
 approval path as built-in tools. Configure servers under `mcpServers` in layered
-settings. For HTTP authentication, set `authType` to `bearer`, `api-key`, or
+settings. Enable `sandbox.allowExternalMcp` to connect them in workspace-write
+mode. Plan and read-only modes exclude them. For HTTP authentication, set `authType` to `bearer`, `api-key`, or
 `header` (with `authHeaderName`) and store the credential in `authTokenEnv`.
 CLI credentials use named environment variables; `authEnv` passes a stdio
 credential to only that server. The desktop stores credentials encrypted and
@@ -393,8 +396,8 @@ decisions and facts, not conversation transcripts.
 
 Hooks receive `{ "event": "...", "data": ... }` on stdin. A non-zero exit, a
 timeout, a broken guard response, or `{"allowed":false}` blocks the action. A
-hook may return `{"data": ...}` to transform the event payload. Hooks are local
-shell commands and run with your user's privileges; configure only code you trust.
+hook may return `{"data": ...}` to transform the event payload. Hooks run as
+local shell commands using the active shell isolation and network policy.
 
 ## Development
 

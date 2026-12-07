@@ -69,3 +69,54 @@ test("canWrite reflects the sandbox mode", () => {
   assert.equal(new SandboxManager("off", [], workspace).canWrite(), true);
   assert.equal(new SandboxManager("read-only", [], workspace).canWrite(), false);
 });
+
+
+test("enforcement reports are structured and host mode is visibly partial", async () => {
+  const host = new SandboxManager("off", [], process.cwd());
+  const report = host.enforcement();
+  assert.equal(report.provider, "host");
+  assert.equal(report.status, "partial");
+  assert.deepEqual(report.missing, ["process isolation", "workspace filesystem policy", "network isolation"]);
+
+  const execution = await host.execute(process.execPath, ["-e", "process.exit(7)"], process.cwd(), process.env, "ignore");
+  assert.deepEqual(await execution.completion, { status: "exited", code: 7, signal: null });
+});
+
+test("an unavailable provider fails closed without trying a host process", async () => {
+  let observedPolicy;
+  const provider = {
+    name: "unavailable-fixture",
+    enforcement(policy) {
+      observedPolicy = policy;
+      return { provider: "unavailable-fixture", status: "unavailable", mode: "workspace-write", network: "blocked",
+        required: ["filesystem policy"], enforced: [], missing: ["filesystem policy"], limitations: ["fixture unavailable"] };
+    },
+    async execute() { throw new Error("must not execute"); },
+  };
+  const sandbox = new SandboxManager("workspace-write", ["private"], process.cwd(), [], "blocked", undefined, false,
+    ["~/bin/tool"], provider);
+  await assert.rejects(sandbox.execute("echo", ["unsafe"], process.cwd(), {}, "ignore"), (error) => {
+    assert.equal(error.kind, "backend-unavailable");
+    assert.equal(error.enforcement.status, "unavailable");
+    return true;
+  });
+  assert.ok(Object.isFrozen(observedPolicy));
+  assert.ok(Object.isFrozen(observedPolicy.denyPaths));
+  assert.ok(Object.isFrozen(observedPolicy.runtimeExecutables));
+});
+
+test("an unavailable provider is reported before MCP runtime resolution", async () => {
+  const provider = {
+    name: "offline-fixture",
+    enforcement() {
+      return { provider: "offline-fixture", status: "unavailable", mode: "workspace-write", network: "blocked",
+        required: ["process isolation"], enforced: [], missing: ["process isolation"], limitations: ["backend unavailable"] };
+    },
+    async execute() { throw new Error("must not execute"); },
+  };
+  const sandbox = new SandboxManager("workspace-write", [], process.cwd(), [], "blocked", undefined, true, [], provider);
+  await assert.rejects(sandbox.executeMcp("/missing/runtime", [], undefined, {}, {}), (error) => {
+    assert.equal(error.kind, "backend-unavailable");
+    return true;
+  });
+});

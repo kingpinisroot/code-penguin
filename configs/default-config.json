@@ -9,6 +9,7 @@
     "default": "ask"
   },
   "sandbox": {
-    "mode": "workspace-write"
+    "mode": "workspace-write",
+    "runtimeExecutables": []
   }
 }

@@ -4,10 +4,15 @@
 // API keys are always referenced by env var name; secret values are never stored.
 
 import { DEFAULT_DENY_PATHS } from "../sandbox/manager.js";
+import type { SandboxNetwork } from "../sandbox/index.js";
+import { DEFAULT_AGENT, readRuntimeSettings, type AgentSettings, type ProjectContext } from "../runtime/settings.js";
+import { resolveToolPath } from "../tools/fsutil.js";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
+import { isReasoningMode, type ReasoningMode } from "../llm/reasoning.js";
 
 export const PENGUIN_CONFIG_FILE_NAME = "penguin.json";
 export const PROJECT_CONFIG_DIR = ".penguin";
@@ -15,6 +20,7 @@ export const PROJECT_CONFIG_FILE_NAME = "settings.json";
 
 export type ProviderKind =
   | "openai-compatible"
+  | "openai"
   | "anthropic"
   | "deepseek"
   | "ollama"
@@ -30,6 +36,8 @@ export interface ModelConfig {
   name?: string;
   apiKeyEnv?: string;
   temperature?: number;
+  reasoning?: ReasoningMode;
+  fallbacks?: Array<Omit<ModelConfig, "fallbacks" | "temperature" | "reasoning">>;
 }
 
 export interface PermissionsConfig {
@@ -40,8 +48,11 @@ export interface PermissionsConfig {
 
 export interface SandboxConfig {
   mode?: SandboxMode;
+  network?: SandboxNetwork;
+  allowExternalMcp?: boolean;
   denyPaths?: string[];
   envAllowlist?: string[];
+  runtimeExecutables?: string[];
 }
 
 export interface HookDef {
@@ -53,6 +64,7 @@ export interface HookDef {
 
 export interface McpServerConfig {
   transport: "stdio" | "http";
+  catalogId?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -109,6 +121,8 @@ export interface PenguinConfig {
   model?: ModelConfig;
   permissions?: PermissionsConfig;
   sandbox?: SandboxConfig;
+  agent?: Partial<AgentSettings>;
+  projectContext?: Partial<ProjectContext>;
   hooks?: HookDef[];
   mcpServers?: Record<string, McpServerConfig>;
   skills?: SkillConfig[];
@@ -130,9 +144,13 @@ export const DEFAULT_CONFIG: PenguinConfig = {
     default: "ask",
     mode: "default",
   },
+  agent: DEFAULT_AGENT,
   sandbox: {
     mode: "workspace-write",
+    network: "blocked",
+    allowExternalMcp: false,
     denyPaths: [...DEFAULT_DENY_PATHS],
+    runtimeExecutables: [],
   },
   skills: [
     {
@@ -174,6 +192,7 @@ export const DEFAULT_CONFIG: PenguinConfig = {
 };
 
 const KNOWN_PROVIDERS: Set<ProviderKind> = new Set([
+  "openai",
   "openai-compatible",
   "anthropic",
   "deepseek",
@@ -317,6 +336,21 @@ function validateConfig(
     if (temperature !== undefined && typeof temperature !== "number") {
       throw new ConfigError(`${source}: "model.temperature" must be a number`, source);
     }
+    if (model.reasoning !== undefined && !isReasoningMode(model.reasoning)) {
+      throw new ConfigError(`${source}: "model.reasoning" must be default, low, medium, or high`, source);
+    }
+    if (model.fallbacks !== undefined) {
+      if (!Array.isArray(model.fallbacks) || model.fallbacks.length > 10) {
+        throw new ConfigError(`${source}: "model.fallbacks" must contain up to 10 provider targets`, source);
+      }
+      for (const target of model.fallbacks) {
+        if (!isPlainObject(target) || !target.provider ||
+            Object.keys(target).some((key) => !["provider", "baseUrl", "name", "apiKeyEnv"].includes(key))) {
+          throw new ConfigError(`${source}: invalid fallback provider target`, source);
+        }
+        validateConfig({ model: target }, `${source}.model.fallbacks`);
+      }
+    }
   }
 
   const permissions = (config as unknown as PenguinConfig).permissions;
@@ -340,6 +374,13 @@ function validateConfig(
     }
   }
 
+  try {
+    const runtime = config as unknown as PenguinConfig;
+    readRuntimeSettings(runtime.agent, runtime.projectContext);
+  } catch (error) {
+    throw new ConfigError(`${source}: ${(error as Error).message}`, source);
+  }
+
   const sandbox = (config as unknown as PenguinConfig).sandbox;
   if (sandbox !== undefined) {
     if (!isPlainObject(sandbox)) {
@@ -352,19 +393,21 @@ function validateConfig(
         `${source}.sandbox.mode`,
       );
     }
-    const denyPaths = (sandbox as SandboxConfig).denyPaths;
-    if (denyPaths !== undefined && !Array.isArray(denyPaths)) {
-      throw new ConfigError(
-        `${source}: "sandbox.denyPaths" must be an array`,
-        `${source}.sandbox.denyPaths`,
-      );
+    if (sandbox.network !== undefined && sandbox.network !== "blocked" && sandbox.network !== "host") {
+      throw new ConfigError(`${source}: sandbox.network must be blocked or host.`, source);
     }
-    const limits = (sandbox as SandboxConfig).envAllowlist;
-    if (limits !== undefined && !Array.isArray(limits)) {
-      throw new ConfigError(
-        `${source}: "sandbox.envAllowlist" must be an array`,
-        `${source}.sandbox.envAllowlist`,
-      );
+    if (sandbox.allowExternalMcp !== undefined && typeof sandbox.allowExternalMcp !== "boolean") {
+      throw new ConfigError(`${source}: sandbox.allowExternalMcp must be a boolean.`, source);
+    }
+    for (const field of ["denyPaths", "envAllowlist", "runtimeExecutables"] as const) {
+      const value = sandbox[field];
+      if (value !== undefined && (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry || entry.includes("\0")))) {
+        throw new ConfigError(`${source}: sandbox.${field} must contain nonempty strings.`, source);
+      }
+    }
+    const runtimeExecutables = (sandbox as unknown as SandboxConfig).runtimeExecutables;
+    if (runtimeExecutables?.some((entry) => !path.isAbsolute(entry) && !entry.startsWith("~/"))) {
+      throw new ConfigError(`${source}: sandbox.runtimeExecutables entries must be absolute paths or start with ~/.`, source);
     }
   }
 
@@ -378,6 +421,9 @@ function validateConfig(
     for (const [name, raw] of Object.entries(mcpServers)) {
       if (!isPlainObject(raw)) throw new ConfigError(`${source}: MCP server "${name}" must be an object`, source);
       const server = raw as unknown as McpServerConfig;
+      if (server.catalogId !== undefined && (typeof server.catalogId !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(server.catalogId))) {
+        throw new ConfigError(`${source}: MCP server "${name}" has an invalid catalog ID`, source);
+      }
       if (!["stdio", "http"].includes(server.transport)) {
         throw new ConfigError(`${source}: MCP server "${name}" has an unsupported transport`, source);
       }
@@ -511,6 +557,7 @@ export function filterUntrustedProjectConfig(
   if (config.ui !== undefined) safe.ui = { ...config.ui, theme: config.ui.theme, enterToSend: config.ui.enterToSend };
   if (config.compaction !== undefined) safe.compaction = config.compaction;
   if (config.cost !== undefined) safe.cost = config.cost;
+  if (config.projectContext !== undefined) safe.projectContext = config.projectContext;
   return safe;
 }
 
@@ -523,14 +570,26 @@ export function untrustedProjectSettings(
   if (config.mcpServers !== undefined) found.push("mcpServers");
   if (config.permissions !== undefined) found.push("permissions");
   if (config.sandbox !== undefined) found.push("sandbox");
+  if (config.agent !== undefined) found.push("agent");
   if (config.profiles !== undefined) found.push("profiles");
   const model = config.model;
   if (model) {
-    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv"] as const) {
+    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv", "fallbacks"] as const) {
       if (model[key] !== undefined) found.push(`model.${key}`);
     }
   }
   return found;
+}
+
+export async function readProjectSettings(workspace: string): Promise<string | undefined> {
+  const relative = path.join(PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILE_NAME);
+  const target = await resolveToolPath(workspace, relative);
+  const info = await fsPromises.lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!info) return undefined;
+  if (!info.isFile() || info.nlink > 1) throw new Error("Project settings must be an ordinary, singly linked file.");
+  return fsPromises.readFile(target, "utf8");
 }
 
 export async function loadConfig(options: LoadConfigOptions = {}): Promise<PenguinConfig> {
@@ -550,11 +609,6 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     path.join(effectiveEnv.HOME || homedir(), ".penguin");
   const userConfigFile = path.join(home, PENGUIN_CONFIG_FILE_NAME);
 
-  let projectConfigFile: string | undefined;
-  if (workspace) {
-    projectConfigFile = path.join(workspace, PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILE_NAME);
-  }
-
   let merged: PenguinConfig = { ...DEFAULT_CONFIG };
 
   // 1. defaults (already in merged)
@@ -567,16 +621,27 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   }
 
   // 3. project config
-  if (projectConfigFile) {
-    const projectRaw = await fsPromises.readFile(projectConfigFile, "utf8").catch(() => undefined);
+  let projectSandbox: SandboxConfig | undefined;
+  if (workspace) {
+    const projectConfigFile = path.join(workspace, PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILE_NAME);
+    const projectRaw = await readProjectSettings(workspace);
     if (projectRaw !== undefined) {
       const projectParsed = parseJsonFileForValidation(projectConfigFile, projectRaw);
       validateSecretNotStored(projectParsed, projectConfigFile);
       const projectConfig = projectParsed as Partial<PenguinConfig>;
-      merged = deepMerge(
-        merged,
-        trustProject ? projectConfig : filterUntrustedProjectConfig(projectConfig),
-      );
+      if (trustProject) {
+        const { sandbox, agent: _agent, profiles, ...trusted } = projectConfig;
+        projectSandbox = sandbox;
+        merged = deepMerge(merged, {
+          ...trusted,
+          ...(profiles ? { profiles: Object.fromEntries(Object.entries(profiles).map(([name, options]) => {
+            const { sandbox: _sandbox, agent: _preferences, ...rest } = options;
+            return [name, rest];
+          })) } : {}),
+        });
+      } else {
+        merged = deepMerge(merged, filterUntrustedProjectConfig(projectConfig));
+      }
     }
   }
 
@@ -589,6 +654,15 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
       );
     }
     merged = deepMerge(merged, selected);
+  }
+
+  if (projectSandbox) {
+    merged.sandbox = {
+      ...merged.sandbox,
+      ...(projectSandbox.mode === "read-only" ? { mode: "read-only" } : {}),
+      ...(projectSandbox.network === "blocked" ? { network: "blocked" } : {}),
+      denyPaths: [...new Set([...(merged.sandbox?.denyPaths ?? []), ...(projectSandbox.denyPaths ?? [])])],
+    };
   }
 
   // 4. PENGUIN_ env overrides (applied after files)
@@ -636,6 +710,31 @@ export function setConfigValue(
   }
   cursor[parts[parts.length - 1]] = value;
   return clone as unknown as PenguinConfig;
+}
+
+export async function readUserSettings(penguinHome: string): Promise<PenguinConfig> {
+  const file = path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME);
+  const input = await fsPromises.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  return input === undefined ? { version: DEFAULT_CONFIG.version } : parseJsonFileForValidation(file, input) as unknown as PenguinConfig;
+}
+
+export async function saveProjectContext(workspace: string, context: ProjectContext): Promise<void> {
+  const directory = path.join(await fsPromises.realpath(workspace), PROJECT_CONFIG_DIR);
+  await fsPromises.mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!(await fsPromises.lstat(directory)).isDirectory()) throw new Error("Project settings directory must not be a symlink.");
+  const file = path.join(directory, PROJECT_CONFIG_FILE_NAME);
+  const info = await fsPromises.lstat(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (info && (!info.isFile() || info.nlink > 1)) throw new Error("Project settings must be an ordinary, singly linked file.");
+  const current = info ? parseJsonFileForValidation(file, await fsPromises.readFile(file, "utf8")) : { version: DEFAULT_CONFIG.version };
+  if (!isPlainObject(current)) throw new Error("Project settings must be a JSON object.");
+  const temp = `${file}.${randomUUID()}.tmp`;
+  await fsPromises.writeFile(temp, JSON.stringify({ ...current, projectContext: context }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  try { await fsPromises.rename(temp, file); }
+  finally { await fsPromises.rm(temp, { force: true }); }
 }
 
 export interface SaveProjectConfigOptions {

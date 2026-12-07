@@ -1,7 +1,16 @@
-// PENGUIN: sandbox mode and configuration placeholder.
 export type SandboxMode = "off" | "workspace-write" | "read-only";
+export type SandboxNetwork = "blocked" | "host";
 
-export interface SandboxConfig {
-  mode: SandboxMode;
-  denyPaths?: string[];
-}
+export { SandboxFailure } from "./contract.js";
+export type {
+  EnforcementReport,
+  ProcessCompletion,
+  RuntimeLink,
+  RuntimeMount,
+  SandboxExecution,
+  SandboxPolicy,
+  SandboxProcess,
+  SandboxProvider,
+  SandboxRequest,
+} from "./contract.js";
+export { LinuxBubblewrapProvider } from "./linux.js";

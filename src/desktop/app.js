@@ -9,6 +9,7 @@ import rust from "highlight.js/lib/languages/rust";
 import xml from "highlight.js/lib/languages/xml";
 import css from "highlight.js/lib/languages/css";
 import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
+import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
 
 for (const [name, grammar] of Object.entries({ javascript, typescript, python, bash, json, rust, xml, css })) {
   hljs.registerLanguage(name, grammar);
@@ -75,6 +76,82 @@ function notice(message) {
   $("alert").hidden = false;
 }
 
+let runtimeSettings;
+
+function runtimeSettingsPath(probe = false) {
+  const params = new URLSearchParams();
+  if (activeProject()?.id) params.set("projectId", activeProject().id);
+  if (probe) params.set("probe", "true");
+  return `/api/runtime/settings?${params}`;
+}
+
+function describeAgentSettings() {
+  const autonomy = Number($("autonomy").value);
+  const range = runtimeSettings?.autonomyRanges.find((range) => autonomy <= range.max);
+  $("autonomy-value").textContent = range ? `${autonomy} · ${range.label}` : autonomy;
+  $("autonomy-description").textContent = range?.description ?? "";
+  const mode = $("prompt-settings").elements.promptMode.value;
+  $("custom-instructions").hidden = mode === "standard";
+  $("workflow-instructions").hidden = mode !== "advanced";
+}
+
+function describeSandboxEnforcement({ enforcement, diagnostic }) {
+  if (diagnostic?.status === "blocked") return `Isolation test blocked. ${diagnostic.detail}`;
+  switch (enforcement.status) {
+    case "full":
+      return diagnostic?.status === "available"
+        ? "Full enforcement verified for the saved settings."
+        : "Bubblewrap is required. Test the saved settings to verify isolation.";
+    case "partial":
+      return `Partial enforcement. ${enforcement.limitations.join(" ")}`;
+    case "unavailable":
+      return `Enforcement unavailable. ${enforcement.limitations.join(" ")}`;
+  }
+}
+
+function renderRuntimeSettings(data) {
+  runtimeSettings = data;
+  for (const [form, values] of [
+    [$("agent-settings"), data.agent], [$("prompt-settings"), data.agent],
+    [$("project-behavior"), data.project], [$("sandbox-settings"), data.sandbox],
+  ]) {
+    for (const [name, value] of Object.entries(values)) {
+      const field = form.elements.namedItem(name);
+      if (!field) continue;
+      if (field.type === "checkbox") field.checked = value;
+      else field.value = Array.isArray(value) ? value.join("\n") : value;
+    }
+    form.querySelector("fieldset").disabled = form.id === "project-behavior" && !data.projectWorkspace;
+  }
+  $("core-prompt-version").textContent = `Protected core prompt v${data.core.version}`;
+  $("core-prompt").textContent = data.core.text;
+  $("runtime-project-folder").textContent = data.projectWorkspace ?? "Choose a project folder to save project behavior.";
+  const { effectiveMode, effectiveNetwork, permissionMode, httpMcpEnforcement } = data.sandbox;
+  const isolation = { "workspace-write": "Workspace write", "read-only": "Read-only workspace", off: "Host execution" };
+  const approval = modeOptions.find(([value]) => value === permissionMode)?.[1] ?? permissionMode;
+  $("runtime-sandbox-summary").textContent = `Saved policy · ${isolation[effectiveMode]} · ${effectiveNetwork === "host" ? "Host shell network" : "Shell network blocked"} · ${approval}`;
+  $("sandbox-mcp-status").textContent = httpMcpEnforcement
+    ? `Configured MCP integrations are allowed. HTTP MCP enforcement is ${httpMcpEnforcement.status}. HTTP servers use the app’s network access outside the shell sandbox.`
+    : "Configured MCP integrations are blocked by the saved policy.";
+  $("shell-mode-setting").hidden = Boolean(state.boot?.native);
+  $("sandbox-save-error").textContent = "";
+  $("sandbox-diagnostic").textContent = describeSandboxEnforcement(data.sandbox);
+  describeAgentSettings();
+}
+
+async function loadRuntimeSettings() {
+  const projectId = activeProject()?.id;
+  const data = await request(runtimeSettingsPath());
+  if (projectId === activeProject()?.id) renderRuntimeSettings(data);
+}
+
+async function saveRuntimeSettings(field, values) {
+  const projectId = activeProject()?.id;
+  const data = await request(runtimeSettingsPath(), "PATCH", { [field]: values });
+  if (projectId === activeProject()?.id) renderRuntimeSettings(data);
+  notice("Settings saved.");
+}
+
 function show(name) {
   state.view = name;
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
@@ -88,6 +165,7 @@ function show(name) {
   $("chat-actions").open = false;
   $("project-picker").open = false;
   $("model-picker").open = false;
+  $("reasoning-picker").open = false;
   if ($("plugin-nav").querySelector('[aria-current="page"]')) $("plugin-nav").open = true;
   $("sidebar").classList.remove("open");
   $("menu").setAttribute("aria-expanded", "false");
@@ -97,6 +175,8 @@ function show(name) {
   }
   if (name === "memory") void refreshMemory();
   if (name === "files") renderSources();
+  if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
+  if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
   if (name === "plugins" && !state.busy) void refreshPlugins().catch((error) => notice(error.message));
 }
 
@@ -108,6 +188,7 @@ function syncControls() {
   const busy = state.busy || !state.boot;
   $("plugin-controls").disabled = busy;
   for (const id of ["new", "provider", "model", "permission-mode", "rename", "delete", "export"]) $(id).disabled = busy;
+  if (state.session?.settings?.model) $("provider").disabled = $("model").disabled = true;
   for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = busy;
   for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = busy || control.hasAttribute("data-variant-boundary");
   if ($("resume-branch")) $("resume-branch").hidden = busy;
@@ -128,10 +209,11 @@ function syncControls() {
   }
   for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = busy;
   syncAppearance();
+  syncReasoningControls();
 }
 
 function syncDraft() {
-  const ready = activeProject() && !state.busy;
+  const ready = activeProject() && !state.busy && !effort.saving;
   const drafted = Boolean($("prompt").value.trim());
   $("send").disabled = !ready || !drafted;
   for (const button of document.querySelectorAll("[data-prompt]")) button.disabled = !ready || drafted;
@@ -155,8 +237,9 @@ function renderSessions() {
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
 }
 
-function sessionMenuItem(label, action, title) {
+function sessionMenuItem(label, action, title, symbol) {
   const item = button(label, action);
+  if (symbol) item.prepend(icon(symbol));
   if (title) item.title = title;
   item.dataset.sessionControl = "";
   return item;
@@ -192,12 +275,13 @@ function sessionMenu(item) {
     requestAnimationFrame(place);
   });
   body.append(
-    sessionMenuItem("Rename", () => renameSession(item)),
-    sessionMenuItem("Fork chat", () => forkSession(item.id), "Create a standalone copy of this chat"),
+    sessionMenuItem("Rename", () => renameSession(item), undefined, "edit"),
+    sessionMenuItem("Fork chat", () => forkSession(item.id), "Start a new chat with a handoff", "fork"),
   );
   if (state.boot?.capabilities?.openWorkspaceFolder) {
-    body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id)));
+    body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id), undefined, "folder"));
   }
+  body.append(sessionMenuItem("Delete chat", () => confirmDeleteSession(item), undefined, "trash"));
   menu.append(summary, body);
   return menu;
 }
@@ -361,13 +445,15 @@ function reasoningBlock(text) {
   const details = el("details", undefined, "reasoning");
   const summary = el("summary");
   summary.append(icon("reason"), el("span", "Reasoning"));
-  details.append(summary, el("div", text, "reasoning-body"));
+  const body = markdown(text);
+  body.classList.add("reasoning-body");
+  details.append(summary, body);
   return details;
 }
 
 const actionDefs = {
   copy: { icon: "copy", title: "Copy message" },
-  edit: { icon: "edit", title: "Edit this message in a new branch" },
+  edit: { icon: "edit", title: "Edit this message" },
   fork: { icon: "fork", title: "Start a new chat from this message" },
   regenerate: { icon: "regenerate", title: "Regenerate this response" },
 };
@@ -400,7 +486,7 @@ function actionButton(action, sessionId, item) {
   } else if (action === "regenerate") {
     control.onclick = () => runChat("", true, item.eventIndex);
   } else {
-    control.onclick = () => createBranch(sessionId, item.eventIndex, action).catch((error) => notice(error.message));
+    control.onclick = () => updateConversation(sessionId, item.eventIndex, action).catch((error) => notice(error.message));
   }
   return control;
 }
@@ -474,7 +560,7 @@ function messageNode(item, model) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant) return null;
-  if (isAssistant && !hasBody && !item.reasoning && !(item.toolCalls ?? []).length) return null;
+  if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
   const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user";
   const item0 = el("article", undefined, isHandoff ? "message handoff" : `message ${item.role}`);
   if (isHandoff) {
@@ -628,12 +714,13 @@ function closeSlash() {
   slash.open = false;
   slash.items = [];
   $("slash-palette").hidden = true;
+  $("prompt").removeAttribute("aria-activedescendant");
 }
 
 function updateSlash() {
   const input = $("prompt");
   const caret = input.selectionStart ?? input.value.length;
-  const match = /^\s*\/([a-z0-9-]{0,62})$/i.exec(input.value.slice(0, caret));
+  const match = /^\s*\/([a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?)$/i.exec(input.value.slice(0, caret));
   if (!match) {
     closeSlash();
     return;
@@ -645,20 +732,23 @@ function updateSlash() {
   slash.items = state.commands.filter(({ name, label }) =>
     !query || name.includes(query) || label.toLowerCase().includes(query));
   palette.replaceChildren();
+  input.removeAttribute("aria-activedescendant");
   palette.hidden = false;
   if (!state.commands.length && state.commandsLoading) {
     palette.append(el("p", "Loading commands…", "slash-note"));
   } else if (!slash.items.length) {
     palette.append(el("p", "No matching command.", "slash-empty"));
-    palette.append(el("p", "Enter sends your text as-is. Prefix with // to send a leading slash literally.", "slash-note"));
+    palette.append(el("p", "Prefix with // to send a leading slash as plain text.", "slash-note"));
   } else {
     slash.items.forEach((command, index) => {
       const row = button("", () => completeSlash(command), "slash-item");
+      row.id = `slash-option-${index}`;
+      row.tabIndex = -1;
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", index === slash.active ? "true" : "false");
       row.addEventListener("mousedown", (event) => event.preventDefault());
       const first = el("span", undefined, "slash-row1");
-      const kind = command.kind === "continue" ? "Built-in" : command.pluginId ? "Plugin" : "Skill";
+      const kind = command.pluginId ? "Plugin" : command.kind === "skill" ? "Skill" : "Built-in";
       first.append(
         el("code", `/${command.name}`, "slash-name"),
         el("span", kind, "slash-kind"),
@@ -669,6 +759,7 @@ function updateSlash() {
       if (command.description) row.append(el("span", command.description, "slash-desc"));
       palette.append(row);
     });
+    input.setAttribute("aria-activedescendant", "slash-option-0");
     palette.append(el("p", "↑↓ browse · Enter or Tab completes · Esc dismisses", "slash-note slash-foot"));
   }
 }
@@ -677,6 +768,7 @@ function moveSlashActive(step) {
   if (!slash.items.length) return;
   const count = slash.items.length;
   slash.active = (slash.active + step + count) % count;
+  $("prompt").setAttribute("aria-activedescendant", `slash-option-${slash.active}`);
   [...$("slash-palette").querySelectorAll(".slash-item")].forEach((row, index) => {
     row.setAttribute("aria-selected", index === slash.active ? "true" : "false");
     if (index === slash.active) row.scrollIntoView({ block: "nearest" });
@@ -686,7 +778,7 @@ function moveSlashActive(step) {
 function completeSlash(command) {
   const input = $("prompt");
   const caret = input.selectionStart ?? input.value.length;
-  const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,62}$/i, `$1/${command.name} `);
+  const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?$/i, `$1/${command.name} `);
   const after = input.value.slice(caret);
   input.value = before + after;
   input.setSelectionRange(before.length, before.length);
@@ -699,7 +791,7 @@ function completeSlash(command) {
 function updateCommandHint() {
   const hint = $("command-hint");
   const text = $("prompt").value;
-  const match = /^\s*\/([a-z][a-z0-9-]*)(?=\s|$)/i.exec(text);
+  const match = /^\s*\/([a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)?)(?=\s|$)/i.exec(text);
   const settled = !match || /\s/.test(text.trimStart().slice(1 + match[1].length));
   if (!match || (!settled && slash.open)) {
     hint.hidden = true;
@@ -796,35 +888,30 @@ async function openSession(id, eventIndex) {
 
 function editMessage(sessionId, eventIndex, content) {
   const body = field("Message", "content", content, { multiline: true, rows: 6, required: true });
-  modal("Edit message", "Send in new branch", (form) =>
-    createBranch(sessionId, eventIndex, "edit", form.get("content")), [body],
-  "Penguin will answer your edited message in a new conversation.");
+  modal("Edit message", "Send edited message", (form) =>
+    updateConversation(sessionId, eventIndex, "edit", form.get("content")), [body],
+  "Penguin will continue this conversation from the edited message and replace later messages.");
   body.lastElementChild.focus();
 }
 
-async function createBranch(sessionId, eventIndex, action, content) {
+async function updateConversation(sessionId, eventIndex, action, content) {
   if (state.busy || state.session?.id !== sessionId) throw new Error("Reopen the message in its conversation.");
   state.tracking++;
   state.busy = true;
   syncControls();
-  $("run-status").textContent = action === "fork" ? "Preparing hand-off…" : "Creating branch…";
-  let branch;
+  $("run-status").textContent = action === "fork" ? "Preparing hand-off…" : "Saving edited message…";
+  let updated;
   try {
-    branch = await request(`/api/sessions/${sessionId}/${action}`, "POST", { eventIndex, content });
-    // Load the persisted event positions before enabling actions on the new chat.
-    try {
-      selectSession(await request(`/api/sessions/${branch.id}`));
-    } catch (error) {
-      notice(`Branch created. Reopen “${branch.title}” from Conversations. ${error.message}`);
-    }
+    updated = await request(`/api/sessions/${sessionId}/${action}`, "POST", { eventIndex, content });
+    selectSession(updated);
     await refreshSessions().catch((error) => notice(error.message));
   } finally {
     $("run-status").textContent = "";
     state.busy = false;
     syncControls();
   }
-  if (state.session?.id === branch.id) {
-    if (branch.continueSession) void runChat("", true);
+  if (state.session?.id === updated.id) {
+    if (updated.continueSession) void runChat("", true);
     else $("prompt").focus();
   }
 }
@@ -1153,14 +1240,52 @@ function importNote() {
 }
 
 const appearanceFields = ["theme", "accent", "systemColor"];
+const paletteVariables = { background: "--canvas", surface: "--surface", text: "--text", accent: "--accent" };
+const hsbFields = ["palette-hue", "palette-saturation", "palette-brightness"];
+let draftPalette = {};
+
+function applyPalette(node, palette) {
+  for (const [role, variable] of Object.entries(paletteVariables)) {
+    if (palette[role]) node.style.setProperty(variable, palette[role]);
+    else node.style.removeProperty(variable);
+  }
+  if (palette.accent) node.style.setProperty("--ink", accentInk(palette.accent));
+  else node.style.removeProperty("--ink");
+}
+
+function showPaletteColor() {
+  const color = draftPalette[$("palette-role").value] ?? "";
+  $("palette-hex").value = color;
+  $("palette-hex").setCustomValidity("");
+  syncPalettePicker();
+  hexToHsb($("palette-color").value).forEach((value, index) => { $(hsbFields[index]).value = value; });
+}
+
+function syncPalettePicker() {
+  const role = $("palette-role").value;
+  const preview = $("appearance-preview");
+  const swatch = role === "surface" ? preview.querySelector(".preview-composer")
+    : role === "accent" ? preview.querySelector(".preview-composer b") : preview;
+  const css = getComputedStyle(swatch)[role === "text" ? "color" : "backgroundColor"];
+  const rgb = css.match(/^rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)$/)?.slice(1);
+  const color = draftPalette[role] ?? (rgb ? "#" + rgb.map((value) => Number(value).toString(16).padStart(2, "0")).join("") : "#17262c");
+  const picker = $("palette-color");
+  if (picker.value !== color) {
+    picker.value = color;
+    if (!draftPalette[role]) hexToHsb(color).forEach((value, index) => { $(hsbFields[index]).value = value; });
+  }
+}
 
 function syncAppearance() {
   const form = $("appearance");
   const preview = $("appearance-preview");
   for (const key of appearanceFields) preview.dataset[key] = form.elements[key].value;
+  applyPalette(preview, draftPalette);
+  syncPalettePicker();
   const saved = state.boot?.appearance;
-  form.querySelector("button").disabled = state.busy || !state.boot?.native || form.querySelector("fieldset").disabled ||
-    appearanceFields.every((key) => form.elements[key].value === saved?.[key]);
+  form.querySelector('button[type="submit"]').disabled = state.busy || !state.boot?.native || !form.checkValidity() ||
+    (appearanceFields.every((key) => form.elements[key].value === saved?.[key]) &&
+      Object.keys(paletteVariables).every((key) => draftPalette[key] === saved?.palette?.[key]));
 }
 
 const providerKinds = [["openai-compatible", "OpenAI-compatible"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["anthropic", "Anthropic"], ["ollama", "Ollama"], ["mock", "Offline mock"]];
@@ -1176,6 +1301,63 @@ function modelOptions(provider) {
 function choices(select, values, preferred) {
   select.replaceChildren(...values.map(([id, label]) => new Option(label, id)));
   if (values.some(([id]) => id === preferred)) select.value = preferred;
+}
+
+const effort = { key: "", draft: "", data: null, error: "", generation: 0, saving: false };
+const effortLabel = (mode) => ({ default: "Provider default", low: "Low", medium: "Medium", high: "High" })[mode];
+
+function reasoningPath() {
+  const params = new URLSearchParams();
+  const session = state.session;
+  const projectId = session?.projectId ?? activeProject()?.id;
+  if (session?.id) params.set("session", session.id);
+  if (projectId) params.set("projectId", projectId);
+  if ($("provider").value) params.set("provider", $("provider").value);
+  if ($("model").value) params.set("model", $("model").value);
+  return `/api/reasoning?${params}`;
+}
+
+function syncReasoningControls() {
+  const data = effort.data;
+  const picker = $("reasoning-mode");
+  picker.disabled = state.busy || effort.saving || !data;
+  $("save-chat-reasoning").disabled = picker.disabled || !effort.draft || !state.session?.id;
+  const mode = effort.draft || data?.effective;
+  $("reasoning-label").textContent = mode ? `Reasoning · ${effortLabel(mode)}` : "Reasoning";
+}
+
+function renderReasoning() {
+  const data = effort.data;
+  choices($("reasoning-mode"), data ? [["", `Use saved effort (${effortLabel(data.effective)})`],
+    ...data.modes.map((mode) => [mode, effortLabel(mode)])] : [["", "Loading options…"]], effort.draft);
+  $("reasoning-status").textContent = effort.error || (!data ? "Checking reasoning options…"
+    : data.selected !== data.effective
+      ? `${data.model} does not support the saved ${effortLabel(data.selected).toLowerCase()} effort. This model uses its default.`
+      : data.modes.length === 1 ? `${data.model} uses its provider’s default effort.`
+      : !state.session?.id ? "Start a chat to save an effort for it. You can choose an effort for this run."
+      : `${data.model} · Saved effort is ${effortLabel(data.effective).toLowerCase()}.`);
+  syncReasoningControls();
+}
+
+async function loadReasoning(retry = false) {
+  if (!state.boot || !activeProject()) return;
+  const path = reasoningPath();
+  const key = `${path}:${JSON.stringify(state.session?.settings ?? {})}`;
+  if (key === effort.key && !retry) return;
+  if (key !== effort.key) effort.draft = "";
+  const generation = ++effort.generation;
+  Object.assign(effort, { key, data: null, error: "" });
+  renderReasoning();
+  try {
+    const data = await request(path);
+    if (generation !== effort.generation) return;
+    effort.data = data;
+    if (!data.modes.includes(effort.draft)) effort.draft = "";
+  } catch (error) {
+    if (generation !== effort.generation) return;
+    effort.error = error.message;
+  }
+  renderReasoning();
 }
 
 const formatTokens = new Intl.NumberFormat();
@@ -1225,11 +1407,14 @@ function tokenUsageTable(detailed = false) {
 
 function renderModel() {
   if (!state.boot) return;
-  const provider = $("provider").selectedOptions[0]?.textContent || state.boot.model?.providerName ||
+  const chatModel = state.session?.settings?.model;
+  const provider = (chatModel && (profiles().find(({ id }) => id === chatModel.provider)?.label || chatModel.provider)) ||
+    $("provider").selectedOptions[0]?.textContent || state.boot.model?.providerName ||
     state.boot.model?.provider || "Provider";
-  const model = $("model").selectedOptions[0]?.textContent || state.boot.model?.requested || "Provider default";
+  const model = chatModel?.model || $("model").selectedOptions[0]?.textContent || state.boot.model?.requested || "Provider default";
   const metadata = latestModel(state.session?.events, state.liveModel);
-  const providerKind = profiles().find(({ id }) => id === $("provider").value)?.kind ?? state.boot.defaults.cliProvider;
+  const providerKind = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value))?.kind ??
+    chatModel?.provider ?? state.boot.defaults.cliProvider;
   const currentResponse = Boolean(state.liveModel) || (metadata?.providerId === providerKind && metadata?.requestedModel === model);
   const activeModel = currentResponse && metadata?.actualModel ? metadata.actualModel : model;
   $("provider-label").textContent = provider === activeModel ? "" : provider;
@@ -1249,6 +1434,7 @@ function renderModel() {
 
   const usage = $("model-usage");
   usage.replaceChildren();
+  if (chatModel) usage.append(el("p", "This chat uses its /model selection. Send /model default to use the composer choices.", "muted"));
   if (metadata) {
     const modelName = metadata.actualModel ?? metadata.requestedModel;
     if (modelName || metadata.providerId) {
@@ -1269,6 +1455,7 @@ function renderModel() {
     usage.append(fill, el("p", `${count} (${context.source})`, "muted"));
   }
   usage.append(tokenUsageTable());
+  void loadReasoning();
 }
 
 function renderBoot() {
@@ -1301,6 +1488,9 @@ function renderBoot() {
     $("appearance").elements[key].value = data.appearance[key];
     document.documentElement.dataset[key] = data.appearance[key];
   }
+  draftPalette = { ...data.appearance.palette };
+  applyPalette(document.documentElement, draftPalette);
+  showPaletteColor();
   const roster = $("agent-roster");
   roster.replaceChildren(...data.agents.map((helper) => record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy")));
   renderProviders();
@@ -1319,7 +1509,9 @@ function renderBoot() {
 async function reloadBoot() {
   state.commandsKey = "";
   state.boot = await request("/api/bootstrap");
+  mcpConnections.clear();
   renderBoot();
+  if (state.view === "mcp" && !$("mcp-catalog").hidden) void loadMcpCatalog();
 }
 async function save(update) {
   await request("/api/preferences", "PUT", update);
@@ -1429,10 +1621,34 @@ function renderPlugins() {
 
 function renderProviders() {
   const container = $("providers");
-  container.replaceChildren(...profiles().map((profile) => record(profile.label,
-    `${profile.models.join(", ")}${profile.hasKey ? " / Key saved" : ""}`,
-    [editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
-      modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")])));
+  container.replaceChildren(...profiles().map((profile) => {
+    const status = el("p", profile.modelDiscovery === "failed" ? "Model discovery failed. Saved models are still available." : undefined, "provider-refresh-status");
+    status.setAttribute("role", "status");
+    const refresh = editorButton("Refresh model list", async () => {
+      if (state.busy) return;
+      state.busy = true;
+      syncControls();
+      status.textContent = "Refreshing model list…";
+      let updated = false;
+      try {
+        const { models } = await request(`/api/providers/${encodeURIComponent(profile.id)}/models/refresh`, "POST");
+        await reloadBoot();
+        updated = true;
+        notice(`Refreshed ${profile.label}. ${models.length} model${models.length === 1 ? "" : "s"} available.`);
+      } catch (error) { status.textContent = error.message; }
+      finally {
+        state.busy = false;
+        syncControls();
+        if (updated) $("providers").querySelector(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
+      }
+    });
+    const row = record(profile.label, `${profile.models.join(", ")}${profile.hasKey ? " / Key saved" : ""}`,
+      [refresh, editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
+        modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")]);
+    row.dataset.providerId = profile.id;
+    row.firstElementChild.append(status);
+    return row;
+  }));
   if (!profiles().length) container.append(el("p", "Add the providers and models you want available in chat.", "empty-row"));
 }
 
@@ -1443,16 +1659,133 @@ function providerDialog(item) {
     field("Name", "label", item?.label, { required: true, placeholder: "My model provider" }),
     field("Provider type", "protocol", item?.kind ?? "openai-compatible", { choices: providerKinds }),
     field("Base URL", "baseUrl", item?.baseUrl, { type: "url", placeholder: "Provider default" }),
-    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" }),
+    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, placeholder: "Leave blank to discover, or enter one model ID per line" }),
     field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Use environment when blank" }),
   ];
   if (item?.hasKey) fields.push(field("Clear saved API key", "clearKey", false, { type: "checkbox" }));
-  modal(editing ? "Edit provider" : "Add provider", "Save provider", (form) =>
-    save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") }),
+  if (editing) fields.push(field("Refresh model list from provider", "discover", false, { type: "checkbox" }));
+  modal(editing ? "Edit provider" : "Add provider", "Save provider", async (form) => {
+    $("confirm").textContent = form.get("key") || !form.get("models").trim() || form.has("discover") ? "Checking models…" : "Saving…";
+    try { await save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey"), discover: form.has("discover") }); }
+    finally { $("confirm").textContent = "Save provider"; }
+  },
   fields, state.boot.keyStorage ? "API keys are stored in the system keyring." : "Unlock a system keyring to save a key, or launch with an environment key.");
 }
 
+function editFallbacks() {
+  const targets = profiles().flatMap((profile) => profile.models.map((model) =>
+    [JSON.stringify({ provider: profile.id, model }), `${profile.label} / ${model}`]));
+  const choices = [["", "None"], ...targets];
+  const saved = state.boot.preferences.defaults?.fallbacks ?? [];
+  const fields = Array.from({ length: 10 }, (_, index) =>
+    field(`Fallback ${index + 1}`, "fallback", saved[index] ? JSON.stringify(saved[index]) : "", { choices }));
+  modal("Provider fallback order", "Save fallback order", (form) =>
+    save({ kind: "providerFallbacks", fallbacks: form.getAll("fallback").filter(Boolean).map((value) => JSON.parse(value)) }),
+  fields, "The agent tries these models in order when its selected provider fails before displaying output.");
+}
+
 const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
+const mcpConnections = new Map();
+const connectionLabel = {
+  connected: "Connected at last check", unavailable: "Connection failed", blocked: "Blocked by sandbox policy",
+  "credential-unavailable": "Saved credential could not be unlocked",
+};
+const credentialLabel = { keyring: "Credential saved in keyring", environment: "Credential configured via environment",
+  required: "Credential required", configured: "Authentication configured", none: "No credential configured" };
+let catalogData;
+let catalogRequest = 0;
+
+function showMcpCatalog(open, data) {
+  $("mcp-catalog").hidden = !open;
+  $("mcp-configured").hidden = open;
+  $("mcp-catalog-tab").setAttribute("aria-pressed", String(open));
+  $("mcp-configured-tab").setAttribute("aria-pressed", String(!open));
+  $("add-mcp").hidden = open;
+  if (open && data) setMcpCatalog(data);
+  else if (open) void loadMcpCatalog();
+}
+
+function setMcpCatalog(data) {
+  catalogData = data;
+  const category = $("mcp-category");
+  choices(category, [["", "All categories"], ...data.categories.map(({ id, name }) => [id, name])], category.value);
+  category.disabled = false;
+  renderMcpCatalog();
+  syncControls();
+}
+
+async function loadMcpCatalog() {
+  const project = activeProject()?.id;
+  const current = ++catalogRequest;
+  catalogData = undefined;
+  $("mcp-category").disabled = true;
+  $("mcp-catalog-list").replaceChildren();
+  $("mcp-catalog-status").textContent = "Loading catalog…";
+  try {
+    const data = await request(`/api/mcp/catalog${project ? `?projectId=${encodeURIComponent(project)}` : ""}`);
+    if (current !== catalogRequest || project !== activeProject()?.id) return;
+    setMcpCatalog(data);
+  } catch (error) {
+    if (current !== catalogRequest) return;
+    const retry = button("Retry", () => void loadMcpCatalog());
+    $("mcp-catalog-status").textContent = error.message;
+    $("mcp-catalog-list").replaceChildren(retry);
+  }
+}
+
+function catalogLink(label, url) {
+  const link = el("a", label);
+  if (URL.canParse(url) && new URL(url).protocol === "https:") link.href = url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
+}
+
+function renderMcpCatalog() {
+  if (!catalogData) return;
+  const category = $("mcp-category").value;
+  const entries = catalogData.entries.filter((entry) => !category || entry.category === category);
+  $("mcp-catalog-status").textContent = entries.length ? "" : "No entries in this category.";
+  $("mcp-catalog-list").replaceChildren(...entries.map((entry) => {
+    const card = el("article", undefined, "catalog-entry");
+    const header = el("header");
+    const logo = el("span", entry.provider.name.slice(0, 1), "catalog-logo");
+    logo.setAttribute("aria-hidden", "true");
+    if (/^\/provider-logos\/[a-z0-9-]+\.svg$/.test(entry.provider.logoUrl)) {
+      const image = el("img");
+      image.alt = "";
+      image.onload = () => logo.replaceChildren(image);
+      image.src = entry.provider.logoUrl;
+    }
+    const title = el("div");
+    title.append(el("h3", entry.name), el("p", entry.provider.name, "muted"));
+    header.append(logo, title);
+    const details = usageTable([
+      ["Configuration", { "not-configured": "Not configured", disabled: "Configured and disabled", configured: "Configured" }[entry.installationStatus]],
+      ["Installation", "Manual setup · package presence not checked"],
+      ["Authentication", `API key · ${entry.authentication.environmentVariable}`],
+      ["Runtime", `Node.js ${entry.compatibility.minimumNodeMajor}+ · ${entry.compatibility.transports.join(", ").toUpperCase()} · Compatibility not checked`],
+      ["Permissions", entry.permissions.map((permission) => ({
+        "external-mcp": "External MCP approval", "outbound-network": "Outbound network access",
+      })[permission] ?? permission).join(", ")],
+    ]);
+    for (const { name, disabled, transportSupported } of entry.configurations) {
+      const server = state.boot.mcp.find((item) => item.name === name);
+      const connection = !transportSupported ? "Unsupported transport" : disabled ? "Disabled"
+        : connectionLabel[mcpConnections.get(name)] ?? "Connection not checked";
+      details.append(el("dt", name), el("dd", `${connection} · ${credentialLabel[server?.credentialSource] ?? "Credential status unknown"}`));
+    }
+    const actions = el("div", undefined, "row-actions");
+    actions.append(catalogLink("Documentation", entry.documentationUrl), catalogLink("Installation guide", entry.installation.instructionsUrl));
+    if (entry.configurations.length) {
+      actions.append(button("View configured servers", () => showMcpCatalog(false)));
+    } else if (state.boot.native && activeProject()) {
+      actions.append(editorButton("Configure server…", () => mcpDialog(undefined, entry)));
+    }
+    card.append(header, el("p", entry.description), el("code", entry.installation.packageName), details, actions);
+    return card;
+  }));
+}
 
 function renderServers() {
   const container = $("servers");
@@ -1460,15 +1793,12 @@ function renderServers() {
     const remote = server.transport === "http";
     const endpoint = remote && URL.canParse(server.url) ? new URL(server.url) : null;
     const transport = endpoint ? endpoint.protocol.slice(0, -1).toUpperCase() : remote ? "HTTP(S)" : "Local process";
-    const auth = remote
-      ? server.authHeaderName || httpAuthOptions.find(([value]) => value === server.authType)?.[1]
-      : server.authEnv;
     const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, server.custom ? [
       editorButton("Edit", () => mcpDialog(server)),
       editorButton(server.disabled ? "Enable" : "Disable", () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice(error.message))),
       editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], server.name), "danger"),
-    ] : [], server.disabled ? "Disabled" : server.custom ? "Enabled" : "From harness");
-    if (server.hasAuth) row.firstElementChild.append(el("small", `Credential saved${auth ? ` for ${auth}` : ""}`));
+    ] : [], server.disabled ? "Disabled" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
+    row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
     return row;
   }));
   if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
@@ -1555,8 +1885,8 @@ function hookDialog(item) {
   [event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
 }
 
-function mcpDialog(item) {
-  const name = field("Server name", "name", item?.name, { required: true, placeholder: "workspace-tools" });
+function mcpDialog(item, entry) {
+  const name = field("Server name", "name", item?.name ?? entry?.id, { required: true, placeholder: "workspace-tools" });
   name.lastElementChild.readOnly = Boolean(item);
   const transport = field("Connection", "transport", item?.transport ?? "stdio", { choices: [["stdio", "Local process (stdio)"], ["http", "Remote server (HTTP or HTTPS)"]] });
   const command = field("Executable", "command", item?.command, { placeholder: "/path/to/server" });
@@ -1564,7 +1894,7 @@ function mcpDialog(item) {
   const url = field("Server URL", "url", item?.url, { type: "url", placeholder: "https://server.example/mcp" });
   const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType : "", { choices: httpAuthOptions });
   const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
-  const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv, {
+  const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv ?? entry?.authentication.environmentVariable, {
     placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
   });
   const authToken = field("Credential", "authToken", "", { type: "password" });
@@ -1613,9 +1943,11 @@ function mcpDialog(item) {
   };
   for (const input of [authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
   update();
-  modal(item ? "Edit MCP server" : "Add MCP server", "Save server", (form) =>
-    save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? false }),
-  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, help]);
+  modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
+    save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
+      ...(entry ? { catalogId: entry.id } : {}) }),
+  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, help],
+  entry ? "Use the installation guide first. Enter the installed executable or server URL, then enable the saved server when you are ready." : undefined);
   (item ? transport : name).lastElementChild.focus();
 }
 
@@ -1687,7 +2019,8 @@ async function stream(path, input, event) {
 
 async function runChat(prompt, continueSession = false, regenerateAt) {
   const projectId = state.session?.projectId ?? activeProject()?.id;
-  if (state.busy || !projectId) return;
+  if (state.busy || effort.saving || !projectId) return;
+  const reasoning = effort.draft;
   state.busy = true;
   state.tracking++;
   const previous = state.session;
@@ -1757,9 +2090,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           if (!entry.details) {
             entry.details = reasoningBlock(entry.reasoning);
             entry.stage.after(entry.details);
-          } else if (entry.details.lastElementChild.textContent !== entry.reasoning) {
-            entry.details.lastElementChild.textContent = entry.reasoning;
+          } else if (entry.renderedReasoning !== entry.reasoning) {
+            entry.details.lastElementChild.replaceChildren(...markdown(entry.reasoning).childNodes);
           }
+          entry.renderedReasoning = entry.reasoning;
         }
       }
       if (follow) scroll.scrollTop = scroll.scrollHeight;
@@ -1805,13 +2139,35 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
     await stream(runPath, {
       prompt, session: state.session?.id, projectId, continueSession,
+      ...(reasoning ? { reasoning } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       options: { provider: $("provider").value, model: $("model").value, "permission-mode": $("permission-mode").value },
     }, ({ type, data, at }) => {
       if (type === "started") {
+        effort.draft = "";
+        renderReasoning();
         state.run = data.id;
         $("run-status").textContent = data.command ? `Running /${data.command.name}…` : regenerating ? "Regenerating…" : "Starting…";
         syncControls();
+      } else if (type === "command_result") {
+        sent = true;
+        if (data.session) {
+          state.session = data.session;
+          $("breadcrumb").textContent = data.session.title;
+          $("chat-actions").hidden = state.view !== "chat";
+          void loadCommands();
+        }
+        if (data.exportSessionId) void downloadSession(data.exportSessionId);
+        if (data.name === "mcp") {
+          ++catalogRequest;
+          showMcpCatalog(Boolean(data.catalog), data.catalog);
+          show("mcp");
+        }
+        if (data.name === "plugins") show("plugins");
+        if (data.agents) show("agents");
+        if (data.name === "model" && data.selection) $("model-picker").open = true;
+        if (data.name === "reasoning" && data.modes) $("reasoning-picker").open = true;
+        notice(data.message);
       } else if (type === "session" && state.session?.id !== data) {
         state.session = { id: data, projectId, title: prompt.slice(0, 80), events: [] };
         state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
@@ -1975,11 +2331,13 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
 }
 
 async function discover() {
+  if (state.busy) return;
   state.busy = true;
   syncControls();
   const result = $("mcp-result");
   const status = el("p", "Checking configured servers…", "muted");
   result.replaceChildren(status);
+  mcpConnections.clear();
   let hasResults = false;
   try {
     await stream("/api/tools", { projectId: activeProject()?.id }, ({ type, data }) => {
@@ -1988,19 +2346,50 @@ async function discover() {
         const tools = data.filter((tool) => tool.name.startsWith("mcp__"));
         status.textContent = tools.length ? `${tools.length} MCP tool${tools.length === 1 ? "" : "s"} available` : "No MCP tools were returned.";
         for (const tool of tools) result.append(activity(tool.name, tool.description));
+      } else if (type === "mcp_connection") {
+        mcpConnections.set(data.name, data.status);
       } else if (type === "error" || type === "log") {
         result.append(el("p", typeof data === "string" ? data : pretty(data), "connection-issue"));
       }
     });
     if (!hasResults) status.textContent = "Connection check ended before returning tools.";
   } catch (error) { status.textContent = error.message; }
-  finally { state.busy = false; syncControls(); }
+  finally {
+    state.busy = false;
+    renderServers();
+    renderMcpCatalog();
+    syncControls();
+  }
 }
 
 for (const nav of document.querySelectorAll("[data-view]")) nav.onclick = () => show(nav.dataset.view);
 $("menu").onclick = () => $("menu").setAttribute("aria-expanded", $("sidebar").classList.toggle("open"));
 $("new").onclick = newChat;
 $("search").oninput = renderSessions;
+$("reasoning-picker").ontoggle = () => {
+  if ($("reasoning-picker").open && effort.error) void loadReasoning(true);
+};
+$("reasoning-mode").onchange = () => {
+  effort.draft = $("reasoning-mode").value;
+  syncReasoningControls();
+};
+$("save-chat-reasoning").onclick = async () => {
+  const session = state.session;
+  const path = reasoningPath();
+  if (!session?.id || !effort.draft || state.busy || effort.saving) return;
+  effort.saving = true;
+  $("reasoning-status").textContent = "Saving chat effort…";
+  syncControls();
+  try {
+    const data = await request(path, "PATCH", { reasoning: effort.draft });
+    if (state.session?.id !== session.id) return;
+    state.session.settings = { ...state.session.settings, reasoning: data.selected };
+    effort.draft = "";
+    await loadReasoning(true);
+    notice("Chat reasoning effort saved.");
+  } catch (error) { $("reasoning-status").textContent = error.message; }
+  finally { effort.saving = false; syncControls(); }
+};
 $("refresh-memory").onclick = refreshMemory;
 $("add-note").onclick = () => noteEditor();
 $("import-note").onclick = importNote;
@@ -2041,6 +2430,73 @@ $("model").onchange = () => {
   state.selected = { provider: $("provider").value, model: $("model").value };
   renderModel();
 };
+$("settings-categories").onclick = (event) => {
+  const category = event.target.closest("[data-settings]")?.dataset.settings;
+  if (!category) return;
+  for (const control of $("settings-categories").children) {
+    control.setAttribute("aria-pressed", String(control.dataset.settings === category));
+  }
+  for (const panel of document.querySelectorAll("[data-settings-panel]")) panel.hidden = panel.dataset.settingsPanel !== category;
+};
+$("autonomy").oninput = describeAgentSettings;
+$("prompt-settings").elements.promptMode.onchange = describeAgentSettings;
+const saveForm = (id, field, values) => {
+  $(id).onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const fieldset = form.querySelector("fieldset");
+    if (fieldset.disabled) return;
+    const data = values(form.elements);
+    const inlineError = form.querySelector("[data-save-error]");
+    if (inlineError) inlineError.textContent = "";
+    fieldset.disabled = true;
+    try { await saveRuntimeSettings(field, data); }
+    catch (error) {
+      if (inlineError) inlineError.textContent = error.message;
+      else notice(error.message);
+      fieldset.disabled = false;
+    }
+  };
+};
+saveForm("agent-settings", "agent", (fields) => ({
+  autonomy: Number(fields.autonomy.value), communication: fields.communication.value,
+  alwaysPlan: fields.alwaysPlan.checked, planComplex: fields.planComplex.checked,
+  clarifyEarly: fields.clarifyEarly.checked, implementAfterConfirmation: fields.implementAfterConfirmation.checked,
+  confirmApproach: fields.confirmApproach.checked,
+}));
+saveForm("prompt-settings", "agent", (fields) => ({
+  promptMode: fields.promptMode.value, customInstructions: fields.customInstructions.value,
+  workflowInstructions: fields.workflowInstructions.value,
+}));
+saveForm("project-behavior", "projectContext", (fields) => ({
+  instructions: fields.instructions.value, loadInstructionFiles: fields.loadInstructionFiles.checked,
+}));
+saveForm("sandbox-settings", "sandbox", (fields) => ({
+  ...(!state.boot?.native ? { mode: fields.mode.value } : {}),
+  network: fields.network.value, denyPaths: fields.denyPaths.value.split("\n").map((item) => item.trim()).filter(Boolean),
+  runtimeExecutables: fields.runtimeExecutables.value.split("\n").map((item) => item.trim()).filter(Boolean),
+  allowExternalMcp: fields.allowExternalMcp.checked,
+}));
+$("reset-prompt").onclick = () => {
+  saveRuntimeSettings("agent", { promptMode: "standard", customInstructions: "", workflowInstructions: "" })
+    .catch((error) => notice(error.message));
+};
+$("probe-sandbox").onclick = async () => {
+  const control = $("probe-sandbox");
+  const status = $("sandbox-diagnostic");
+  const settings = runtimeSettings;
+  const projectId = activeProject()?.id;
+  const isCurrent = () => settings === runtimeSettings && projectId === activeProject()?.id;
+  control.disabled = true;
+  status.textContent = "Testing saved isolation…";
+  try {
+    const { sandbox } = await request(runtimeSettingsPath(true));
+    if (isCurrent()) status.textContent = describeSandboxEnforcement(sandbox);
+  } catch (error) {
+    if (isCurrent()) status.textContent = `Could not test saved isolation. ${error.message}`;
+  }
+  finally { control.disabled = false; }
+};
 $("default-provider").onchange = () => choices($("default-model"), modelOptions($("default-provider").value));
 $("defaults").onsubmit = async (event) => {
   event.preventDefault();
@@ -2049,25 +2505,58 @@ $("defaults").onsubmit = async (event) => {
     state.selected = null;
     state.permission = undefined;
     renderBoot();
+    await loadRuntimeSettings();
     notice("Run defaults saved.");
   } catch (error) { notice(error.message); }
 };
-$("appearance").onchange = () => {
+$("appearance").oninput = () => {
   $("appearance-status").textContent = "";
+  syncAppearance();
+};
+$("palette-role").oninput = showPaletteColor;
+$("palette-color").oninput = () => {
+  draftPalette[$("palette-role").value] = $("palette-color").value;
+  showPaletteColor();
+  syncAppearance();
+};
+$("palette-hex").oninput = (event) => {
+  const field = event.currentTarget;
+  const value = field.value.trim().toLowerCase();
+  const valid = /^#[\da-f]{6}$/.test(value);
+  field.setCustomValidity(!value || valid ? "" : "Enter a six-digit HEX color.");
+  if (valid) {
+    draftPalette[$("palette-role").value] = value;
+    hexToHsb(value).forEach((number, index) => { $(hsbFields[index]).value = number; });
+  } else if (!value) delete draftPalette[$("palette-role").value];
+};
+for (const id of hsbFields) {
+  $(id).oninput = () => {
+    if (hsbFields.some((key) => !$(key).checkValidity() || $(key).value === "")) return;
+    const color = hsbToHex(...hsbFields.map((key) => $(key).valueAsNumber));
+    draftPalette[$("palette-role").value] = color;
+    $("palette-hex").value = color;
+    $("palette-hex").setCustomValidity("");
+  };
+}
+$("palette-reset").onclick = () => {
+  delete draftPalette[$("palette-role").value];
+  showPaletteColor();
   syncAppearance();
 };
 $("appearance").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
-  if (form.querySelector("button").disabled) return;
-  const appearance = Object.fromEntries(new FormData(form));
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit.disabled) return;
+  const appearance = { ...Object.fromEntries(new FormData(form)), palette: { ...draftPalette } };
   const controls = [...form.querySelectorAll("fieldset")];
   for (const group of controls) group.disabled = true;
-  form.querySelector("button").disabled = true;
+  submit.disabled = true;
   try {
     await request("/api/preferences", "PUT", { ...appearance, kind: "appearance" });
     state.boot.appearance = appearance;
     for (const key of appearanceFields) document.documentElement.dataset[key] = appearance[key];
+    applyPalette(document.documentElement, appearance.palette);
     $("appearance-status").textContent = "Appearance saved.";
   } catch (error) { $("appearance-status").textContent = error.message; }
   finally {
@@ -2076,8 +2565,12 @@ $("appearance").onsubmit = async (event) => {
   }
 };
 $("add-provider").onclick = () => providerDialog();
+$("edit-fallbacks").onclick = editFallbacks;
 $("install-plugin").onclick = installPlugin;
 $("add-mcp").onclick = () => mcpDialog();
+$("mcp-configured-tab").onclick = () => showMcpCatalog(false);
+$("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
+$("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
 $("add-skill").onclick = () => skillDialog();
 $("import-skill").onclick = importSkill;
 $("add-hook").onclick = () => hookDialog();
@@ -2104,20 +2597,22 @@ $("rename").onclick = () => {
     await refreshSessions();
   }, [name]);
 };
-$("delete").onclick = () => {
-  const { title, id } = state.session;
+function confirmDeleteSession({ title, id }) {
   modal("Delete chat?", "Delete chat", async () => {
     await request(`/api/sessions/${id}`, "DELETE");
-    state.session = null;
-    state.liveModel = null;
-    state.draftAttachments = [];
-    renderChat();
+    state.drafts.delete(id);
+    if (state.session?.id === id) {
+      state.session = null;
+      state.liveModel = null;
+      state.draftAttachments = [];
+      renderChat();
+    }
     await refreshSessions();
   }, [], `Permanently delete “${title}” and its transcript.`);
-};
-$("export").onclick = async () => {
+}
+$("delete").onclick = () => { if (state.session) confirmDeleteSession(state.session); };
+async function downloadSession(id) {
   try {
-    const { id } = state.session;
     const response = await request(`/api/sessions/${id}/export`, "GET", undefined, true);
     const url = URL.createObjectURL(await response.blob());
     const link = el("a");
@@ -2126,7 +2621,8 @@ $("export").onclick = async () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1200);
   } catch (error) { notice(error.message); }
-};
+}
+$("export").onclick = () => { if (state.session) void downloadSession(state.session.id); };
 $("usage-open").onclick = $("usage-details").onclick = () => {
   const events = transcript(state.session?.events);
   const usage = usageTable([["Messages", events.length], ["Tool calls", events.filter((item) => item.role === "tool").length]]);
@@ -2136,7 +2632,7 @@ $("usage-open").onclick = $("usage-details").onclick = () => {
   modal("Chat usage", "Done", () => {}, [usage, tokenUsageTable(true), ...logs]);
   $("cancel").hidden = true;
 };
-const transientMenus = ["chat-actions", "project-picker", "model-picker"].map($);
+const transientMenus = ["chat-actions", "project-picker", "model-picker", "reasoning-picker"].map($);
 document.addEventListener("keydown", (event) => {
   if ($("dialog").open) return;
   const openMenu = transientMenus.find((menu) => menu.open);
@@ -2161,6 +2657,12 @@ document.addEventListener("keydown", (event) => {
   }
   if (!(event.ctrlKey || event.metaKey)) return;
   if (event.key.toLowerCase() === "n") { event.preventDefault(); newChat(); }
+  if (event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (getComputedStyle($("menu")).display !== "none" && !$("sidebar").classList.contains("open")) $("menu").click();
+    $("search").focus();
+    $("search").select();
+  }
 });
 $("prompt").addEventListener("keydown", (event) => {
   if (slash.open) {
@@ -2173,11 +2675,7 @@ $("prompt").addEventListener("keydown", (event) => {
         completeSlash(command);
         return;
       }
-      if (event.key === "Tab") {
-        event.preventDefault();
-        closeSlash();
-        return;
-      }
+      if (event.key === "Tab") { closeSlash(); return; }
     }
     if (event.key === "Escape") { event.preventDefault(); closeSlash(); return; }
   }
