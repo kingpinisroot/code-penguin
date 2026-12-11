@@ -40,6 +40,7 @@ export interface SessionEvent {
   reverted?: "undo" | "discarded";
   command?: { name: string; skillId?: string };
   chatSettings?: ChatSettings;
+  attachments?: SourceReference[];
   tool_calls?: Array<{
     id?: string;
     name: string;
@@ -107,6 +108,7 @@ export interface Session {
 }
 
 export interface SessionMessage {
+  attachments?: SourceReference[];
   role: "system" | "user" | "assistant" | "tool";
   content: string;
   tool_calls?: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
@@ -307,6 +309,7 @@ export function messagesFromEvents(events: SessionEvent[], end = events.length):
   for (const { event: ev } of selectedSessionEvents(events, end)) {
     if (ev.type === "meta" || !ev.role) continue;
     const msg: SessionMessage = { role: ev.role, content: ev.content ?? "" };
+    if (ev.type === "user" && ev.attachments?.length) msg.attachments = ev.attachments;
     if (ev.type === "assistant" && ev.tool_calls) {
       msg.tool_calls = ev.tool_calls;
     }
@@ -803,6 +806,10 @@ export function exportSessionMarkdown(session: Session): string {
     const role = ev.role ?? ev.type;
     lines.push(`## ${role}${time}`);
     lines.push("");
+    if (ev.type === "user" && ev.attachments?.length) {
+      for (const file of ev.attachments) lines.push(`- **Attachment:** ${file.name} (${file.kind})`);
+      lines.push("");
+    }
     if (ev.type === "assistant" && ev.tool_calls && ev.tool_calls.length) {
       for (const tc of ev.tool_calls) {
         lines.push(`- Tool: ${tc.name}`);

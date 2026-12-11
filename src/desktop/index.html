@@ -20,6 +20,11 @@
       <symbol id="i-kebab" viewBox="0 0 16 16"><g fill="currentColor" stroke="none"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></g></symbol>
       <symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13.2V3.2M3.8 7.4L8 3.2l4.2 4.2"/></symbol>
       <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.2 8.6l3.1 3.1 6.5-6.9"/></symbol>
+      <symbol id="i-attach" viewBox="0 0 16 16"><path d="m6 9.8 4.7-4.7a1.4 1.4 0 0 1 2 2L6.9 13a2.8 2.8 0 0 1-4-4l5.5-5.5"/></symbol>
+      <symbol id="i-file" viewBox="0 0 16 16"><path d="M3.3 13.3V2.7h5.9l3.5 3.5v7.1zM9.2 2.8v3.5h3.4M5.7 9h4.6M5.7 11h3.5"/></symbol>
+      <symbol id="i-archive" viewBox="0 0 16 16"><path d="M2.5 3h11v3h-11zm1 3v7h9V6M6.5 8.6h3"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.8 13 4v3.6c0 3-2.2 5.2-5 6.6-2.8-1.4-5-3.6-5-6.6V4z"/></symbol>
+      <symbol id="i-close" viewBox="0 0 16 16"><path d="m4.5 4.5 7 7m0-7-7 7"/></symbol>
       <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 12.8V4.3A1.3 1.3 0 0 1 3.3 3h3l1.5 1.9h4.9A1.3 1.3 0 0 1 14 6.2v1.6"/><path d="M2 12.8l1.9-3.9a1.2 1.2 0 0 1 1.1-.7h8.4a.8.8 0 0 1 .7 1.1l-1.6 3.5z"/></symbol>
       <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/></symbol>
       <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v7m-3-3 3 3 3-3M3 10v3h10v-3"/></symbol>
@@ -112,31 +117,42 @@
           <div id="approval" aria-live="polite"></div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
-            <textarea id="prompt" placeholder="Ask Code Penguin… (/ for commands)" rows="2" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette" required></textarea>
+            <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
+            <textarea id="prompt" placeholder="Ask Code Penguin… (/ for commands)" rows="2" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Slash commands" hidden></div>
             <div class="composer-controls">
-              <button id="attach" type="button" class="quiet-button" disabled>Attach files</button>
+              <div class="attach-actions">
+                <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
+                <details id="attachment-menu">
+                  <summary aria-label="More attachment options" title="More attachment options">⌄</summary>
+                  <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button></div>
+                </details>
+              </div>
               <details id="model-picker">
-                <summary title="Models and token usage"><span id="provider-label"></span><span id="model-label">Model</span><span id="context-indicator" hidden></span><span aria-hidden="true">⌄</span></summary>
+                <summary title="Provider and model"><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true">⌄</span></summary>
                 <div class="model-popover">
                   <label for="provider">Provider</label><select id="provider" disabled></select>
                   <label for="model">Model</label><select id="model" disabled></select>
-                  <div id="model-usage"></div>
-                  <button id="usage-details" type="button" class="quiet-button">Chat usage</button>
+                  <p id="locked-model-hint" class="muted" hidden>This chat uses its /model selection. Send /model default to reset it.</p>
                 </div>
               </details>
               <details id="reasoning-picker">
-                <summary><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg><span id="reasoning-label">Reasoning</span></summary>
-                <div class="model-popover reasoning-popover">
-                  <p id="reasoning-status" role="status">Choose a model to check reasoning options.</p>
-                  <label for="reasoning-mode">Next run</label>
+                <summary><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg><span id="reasoning-label">Default</span><span aria-hidden="true">⌄</span></summary>
+                <div class="model-popover compact-popover">
+                  <label class="sr-only" for="reasoning-mode">Reasoning effort</label>
                   <select id="reasoning-mode" aria-describedby="reasoning-status" disabled></select>
-                  <button type="button" class="quiet-button" id="save-chat-reasoning" disabled>Save as chat default</button>
+                  <p id="reasoning-status" role="status" hidden></p>
+                  <button type="button" class="quiet-button" id="save-chat-reasoning" disabled hidden>Save as chat default</button>
                 </div>
               </details>
-              <label class="sr-only" for="permission-mode">Permission mode</label>
-              <select id="permission-mode" title="Permission mode for new runs"></select>
+              <details id="permission-picker">
+                <summary><svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg><span id="permission-label">Approvals</span></summary>
+                <div class="model-popover compact-popover">
+                  <label class="sr-only" for="permission-mode">Permission mode for the next run</label>
+                  <select id="permission-mode" disabled></select>
+                </div>
+              </details>
               <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
               <button id="stop" type="button" class="stop" hidden>Stop</button>
             </div>
@@ -159,8 +175,8 @@
             <div id="project-sources"></div>
           </section>
           <section class="section-block" aria-labelledby="attachments-title">
-            <div class="section-actions"><h2 id="attachments-title">Chat attachments</h2><button id="edit-attachments" type="button" disabled>Edit attachments</button></div>
-            <p class="muted">Available only in this conversation.</p>
+            <div class="section-actions"><h2 id="attachments-title">Conversation sources</h2><button id="edit-attachments" type="button" disabled>Edit sources</button></div>
+            <p class="muted">Sources added here are available to the whole conversation.</p>
             <div id="chat-attachments"></div>
           </section>
         </div>
@@ -249,7 +265,6 @@
             <button type="button" data-settings="providers" aria-pressed="false">Providers &amp; Models</button>
             <button type="button" data-settings="behavior" aria-pressed="false">Behavior</button>
             <button type="button" data-settings="prompt" aria-pressed="false">System Prompt</button>
-            <button type="button" data-settings="security" aria-pressed="false">Security &amp; Sandbox</button>
           </nav>
           <div data-settings-panel="general">
           <form id="appearance" class="section-block">
@@ -308,6 +323,13 @@
               </div>
               <button type="submit" class="primary" disabled>Save shortcut</button>
             </form>
+            <details class="section-block" id="runtime-diagnostics">
+              <summary>Runtime diagnostics</summary>
+              <p id="runtime-sandbox-summary"></p>
+              <p id="legacy-sandbox-policy" class="muted" hidden>Using the desktop isolation mode saved by an earlier release.</p>
+              <div class="sandbox-test"><p id="sandbox-diagnostic" role="status"></p><button id="probe-sandbox" type="button">Test shell isolation</button></div>
+              <p id="sandbox-mcp-status" class="muted"></p>
+            </details>
           </div>
           <div data-settings-panel="providers" hidden>
             <section class="section-block">
@@ -319,7 +341,7 @@
               <div class="fields">
                 <label>Default provider<select name="provider" id="default-provider"></select></label>
                 <label>Default model<select name="model" id="default-model"></select></label>
-                <label>Default permission mode<select name="permission"><option value="">From harness settings</option><option value="default">Default Approvals</option><option value="plan">Plan Only</option><option value="accept-edits">Accept Edits</option><option value="bypass">Bypass Approvals</option></select></label>
+                <label>Default permission mode<select name="permission"><option value="">Use configured default</option><option value="default">Default Approvals</option><option value="plan">Plan Only</option><option value="accept-edits">Accept Edits</option><option value="bypass">Bypass Approvals</option></select></label>
                 <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="20"></label>
               </div>
               <div class="row-actions">
@@ -368,22 +390,7 @@
               </fieldset>
             </form>
           </div>
-          <div data-settings-panel="security" hidden>
-            <form id="sandbox-settings" class="section-block">
-              <h2>Security &amp; Sandbox</h2>
-              <p id="runtime-sandbox-summary"></p>
-              <fieldset disabled>
-                <div class="sandbox-test"><p id="sandbox-diagnostic" role="status"></p><button id="probe-sandbox" type="button">Test saved isolation</button></div>
-                <div class="sandbox-fields">
-                  <label>Shell isolation<select name="mode"><option value="" id="use-harness-isolation">From harness settings</option><option value="workspace-write">Isolated workspace write</option><option value="read-only">Isolated read-only</option><option value="off">Off · host execution</option></select></label>
-                </div>
-                <p id="sandbox-mcp-status" class="muted"></p>
-                <button class="primary" type="submit">Save sandbox policy</button>
-              </fieldset>
-              <p id="sandbox-save-error" data-save-error role="alert"></p>
-            </form>
-            <details class="section-block"><summary>Harness policy</summary><pre id="policy"></pre></details>
-          </div>
+
         </div>
       </section>
     </main>

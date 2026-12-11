@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,7 +56,7 @@ async function browserPage(t, profile) {
   return { send, evaluate };
 }
 
-test("Settings combines behavior and keeps desktop sandbox policy fixed around internal grants",
+test("Settings keeps behavior and read-only sandbox diagnostics without duplicated policy controls",
   { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "penguin-sandbox-settings-"));
     const workspace = join(root, "project");
@@ -77,18 +77,17 @@ test("Settings combines behavior and keeps desktop sandbox policy fixed around i
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click();`);
-    const form = 'document.querySelector("#sandbox-settings")';
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
-    assert.deepEqual(await evaluate(`[...${form}.elements].map(control => control.name).filter(Boolean)`), ["mode"]);
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
+      ["general", "providers", "behavior", "prompt"]);
+    assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
     assert.match(await status("sandbox-mcp-status"), /Configured MCP integrations are allowed/);
     await evaluate('document.querySelector("#probe-sandbox").click()');
     await waitFor(async () => (await status("sandbox-diagnostic")).includes("Full enforcement verified"), "successful probe");
-    await evaluate(`${form}.elements.mode.value = "off"; ${form}.requestSubmit()`);
-    await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host execution"), "saved shell mode");
     const saved = JSON.parse(await readFile(userFile, "utf8"));
-    assert.deepEqual(saved.sandbox, { mode: "off", network: "blocked", allowExternalMcp: false,
+    assert.deepEqual(saved.sandbox, { network: "blocked", allowExternalMcp: false,
       denyPaths: ["private.txt"], runtimeExecutables: ["/usr/bin/true"] });
 
     await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
@@ -352,7 +351,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#agent-settings input[type="checkbox"]'), input => input.checked)`),
       [false, true, true, true, true]);
     assert.ok(await evaluate(`document.querySelector('[data-settings-panel="general"]').hidden &&
-      document.querySelector('[data-settings-panel="security"]').hidden`));
+      !document.querySelector('[data-settings-panel="security"]')`));
     await evaluate(`(() => {
       const field = document.querySelector("#autonomy");
       field.value = 85;
@@ -363,7 +362,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Settings saved."`), "saved behavior");
     await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
-    await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#probe-sandbox").click()`);
+    await evaluate(`document.querySelector('[data-settings="general"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
     await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes("Full enforcement verified")`), "sandbox diagnostic");
     assert.match(await evaluate(`document.querySelector("#sandbox-mcp-status").textContent`), /partial/);
     await evaluate(`document.querySelector('[data-view="settings"]').click();`);
@@ -447,4 +446,150 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector(".message.handoff")?.textContent.includes("A handoff for this fork.")`), "forked chat with handoff");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit + 1);
     assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench handoff/);
+  });
+
+test("composer keeps attachments with their draft and sends a persisted image, file, and folder",
+  { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 40_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-composer-"));
+    const home = join(root, "home");
+    const workspace = join(root, "project");
+    const folder = join(root, "sources");
+    const picture = join(root, "photo.png");
+    const file = join(root, "note.txt");
+    const extra = join(root, "remove.zip");
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO5sAAAAASUVORK5CYII=";
+    await Promise.all([mkdir(home), mkdir(workspace), mkdir(folder),
+      writeFile(picture, Buffer.from(png, "base64")), writeFile(file, "A document."), writeFile(extra, "Archive fixture.")]);
+    const oldHome = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = home;
+    t.after(async () => {
+      if (oldHome === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = oldHome;
+      await rm(root, { force: true, recursive: true, maxRetries: 5 });
+    });
+
+    const finish = Promise.withResolvers();
+    const chatRequests = [];
+    const provider = createServer(async (request, response) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      chatRequests.push(JSON.parse(Buffer.concat(chunks).toString()));
+      await finish.promise;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ choices: [{ message: { content: "Got the attachments." } }] }));
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    t.after(() => {
+      finish.resolve();
+      return new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); });
+    });
+    const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`;
+    await writeFile(join(home, "penguin.json"), JSON.stringify({
+      model: { provider: "openai-compatible", name: "vision-fixture", baseUrl },
+      permissions: { mode: "plan" },
+    }));
+    const first = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "First chat" });
+    await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "Other chat" });
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.pickerCalls = [];
+      window.penguinDesktop = { chooseSources(kind, multiple) {
+        window.pickerCalls.push([kind, multiple]);
+        return Promise.resolve(kind === "folder" ? ${JSON.stringify([folder])} : ${JSON.stringify([picture, file, extra, picture])});
+      } };
+    ` });
+    const get = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
+    const click = (selector) => evaluate(`${get(selector)}.click()`);
+    const open = async (title) => {
+      const item = `[...document.querySelectorAll("button.session")].find((item) => item.querySelector("span").textContent === ${JSON.stringify(title)})`;
+      await waitFor(() => evaluate(`${item}?.disabled === false`), `sidebar row for ${title}`);
+      await evaluate(`${item}.click()`);
+      await waitFor(() => evaluate(`document.querySelector("#breadcrumb").textContent === ${JSON.stringify(title)}`), title);
+    };
+    const pending = () => evaluate(`[...document.querySelectorAll("#pending-attachments .attachment-name")].map((item) => item.textContent)`);
+    const idle = () => evaluate(`${get("#new")}?.disabled === false`);
+    const ready = () => evaluate(`${get("#attach")}?.disabled === false`);
+
+    await send("Page.navigate", { url });
+    await waitFor(ready, "desktop file picker");
+    assert.equal(await evaluate(`${get("#pending-attachments")}.hidden`), true);
+    assert.deepEqual(await pending(), []);
+    assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`), ["provider", "model"]);
+    assert.doesNotMatch(await evaluate(`${get("#model-picker")}.textContent`), /usage|context tokens/i);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Plan only");
+    assert.equal(await evaluate(`${get("#reasoning-mode")}.disabled`), true);
+
+    await open("First chat");
+    await click("#attach");
+    await waitFor(() => evaluate(`${get("#pending-attachments img")}?.naturalWidth === 1`), "a decoded PNG thumbnail");
+    assert.deepEqual(await pending(), ["photo.png", "note.txt", "remove.zip"]);
+    await click("#attachment-menu summary");
+    await click("#attach-folder");
+    await waitFor(async () => (await pending()).includes("sources"), "folder attachment");
+    assert.deepEqual(await evaluate("window.pickerCalls"), [["file", true], ["folder", true]]);
+    await click('#pending-attachments button[aria-label="Remove remove.zip"]');
+    assert.deepEqual(await pending(), ["photo.png", "note.txt", "sources"]);
+    await open("Other chat");
+    assert.deepEqual(await pending(), []);
+    await open("First chat");
+    assert.deepEqual(await pending(), ["photo.png", "note.txt", "sources"]);
+
+    await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 650, deviceScaleFactor: 1, mobile: false });
+    await waitFor(() => evaluate("innerWidth === 420"), "narrow composer");
+    assert.equal(await evaluate(`document.querySelector("#composer").scrollWidth <= document.querySelector("#composer").clientWidth`), true);
+    await rename(file, file + ".missing");
+    await click("#send");
+    await waitFor(() => evaluate(`document.querySelector("#alert span").textContent.includes("no longer exists")`), "failed submission");
+    await waitFor(idle, "composer ready after failure");
+    assert.deepEqual(await pending(), ["photo.png", "note.txt", "sources"]);
+    assert.equal(chatRequests.length, 0);
+    await rename(file + ".missing", file);
+    await click("#send");
+    await waitFor(() => chatRequests.length === 1, "provider request");
+    assert.deepEqual(await pending(), []);
+    assert.equal(await evaluate(`${get("#pending-attachments")}.hidden`), true);
+    assert.equal(await evaluate(`!!${get(".message.user .attachment-chip")}`), true);
+    const input = chatRequests[0];
+    assert.deepEqual(input.messages.at(-1), { role: "user", content: [
+      { type: "image_url", image_url: { url: `data:image/png;base64,${png}` } },
+    ] });
+    assert.ok(input.tools.some(({ function: tool }) => tool.name === "sourceRead"));
+    assert.ok(input.tools.every(({ function: tool }) => tool.name !== "writeFile"));
+    assert.match(input.messages[0].content, /note\.txt/);
+    assert.match(input.messages[0].content, /sources/);
+
+    finish.resolve();
+    await waitFor(idle, "finished attachment send");
+    const session = await (await fetch(new URL(`/api/sessions/${first.id}`, url), {
+      headers: { "X-Penguin-Token": new URL(url).hash.slice(1) },
+    })).json();
+    assert.deepEqual(session.attachments, []);
+    assert.deepEqual(session.timeline.find(({ role }) => role === "user").attachments.map(({ name }) => name), ["photo.png", "note.txt", "sources"]);
+    await send("Page.reload");
+    await waitFor(ready, "reloaded composer");
+    await open("First chat");
+    await waitFor(() => evaluate(`${get(".message.user img")}?.naturalWidth === 1`), "reloaded message thumbnail");
+    assert.deepEqual(await pending(), []);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Plan only");
+    await click("#permission-picker summary");
+    await evaluate(`(() => {
+      const mode = ${get("#permission-mode")};
+      mode.value = "accept-edits";
+      mode.dispatchEvent(new Event("change"));
+    })()`);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Accept edits");
+    await evaluate(`${get("#prompt")}.value = "Continue with the existing attachments.";
+      ${get("#composer")}.requestSubmit();`);
+    await waitFor(() => chatRequests.length === 2, "one-run permission override");
+    assert.ok(chatRequests[1].tools.some(({ function: tool }) => tool.name === "writeFile"));
+    assert.deepEqual(chatRequests[1].messages.find(({ role }) => role === "user").content, input.messages.at(-1).content);
+    await waitFor(idle, "finished follow-up");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Plan only");
+    await click("#chat-actions summary");
+    await click("#usage-open");
+    assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");
   });

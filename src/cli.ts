@@ -214,7 +214,7 @@ export interface MainOptions {
     providerTarget?: ProviderTarget;
     fallbackTargets?: ProviderTarget[];
     sources?: AgentSource[];
-    attachments?: SourceReference[];
+    messageAttachments?: SourceReference[];
     overrides?: Partial<PenguinConfig>;
   };
 }
@@ -585,6 +585,7 @@ export function sessionHistory(messages: ReadonlyArray<{
   content: string;
   tool_calls?: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
   tool_call_id?: string;
+  attachments?: SourceReference[];
 }>): ChatMessage[] {
   const result: ChatMessage[] = [];
   let pending: Array<{ sourceId?: string; id: string }> = [];
@@ -630,7 +631,7 @@ export function sessionHistory(messages: ReadonlyArray<{
     }
     if (message.role === "user") {
       dropIncomplete();
-      result.push({ role: "user", content: message.content });
+      result.push({ role: "user", content: message.content, ...(message.attachments?.length ? { attachments: message.attachments } : {}) });
     }
   }
   dropIncomplete();
@@ -677,9 +678,8 @@ async function resolveSession(
     workspace: ctx.workspace,
     model: providerModel,
     penguinHome: ctx.penguinHome,
-    title: prompt.slice(0, 80) || "Code Penguin session",
+    title: (prompt || ctx.desktop?.messageAttachments?.[0]?.name || "Code Penguin session").slice(0, 80),
     projectId: ctx.desktop?.projectId,
-    attachments: ctx.desktop?.attachments,
   });
   return { session, history: [] };
 }
@@ -705,6 +705,7 @@ function sessionEventFor(message: ChatMessage): Omit<SessionEvent, "timestamp"> 
     type: "user",
     role: "user",
     content: message.content,
+    ...(message.attachments?.length ? { attachments: [...message.attachments] } : {}),
   };
 }
 
@@ -802,11 +803,13 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   );
 
   let prompt = collectPrompt(ctx);
-  if (!prompt && !ctx.desktop?.continueSession && !ctx.stdin.isTTY) prompt = await readStdinPrompt(ctx);
-  if (boolFlag(ctx.flags, "json") && !prompt && !ctx.desktop?.continueSession) {
+  const messageAttachments = ctx.desktop?.messageAttachments;
+  const hasInput = () => Boolean(prompt || messageAttachments?.length || ctx.desktop?.continueSession);
+  if (!hasInput() && !ctx.stdin.isTTY) prompt = await readStdinPrompt(ctx);
+  if (boolFlag(ctx.flags, "json") && !hasInput()) {
     throw new Error("--json requires a prompt (interactive mode cannot emit one JSON result)");
   }
-  if (!prompt && !ctx.stdin.isTTY && !ctx.desktop?.continueSession) {
+  if (!hasInput() && !ctx.stdin.isTTY) {
     throw new Error("no prompt supplied (pass a prompt or pipe one on stdin)");
   }
 
@@ -883,6 +886,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       };
       return runAgentLoop({
         prompt: task,
+        attachments: messageAttachments,
         workspace: ctx.workspace,
         agentSettings: runtime.agent,
         projectContext: runtime.project,
@@ -927,7 +931,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     };
 
     let result: LoopResult;
-    if (prompt || ctx.desktop?.continueSession) {
+    if (hasInput()) {
       result = await runOnce(prompt);
       if (ctx.desktop && sessionCtx.session) {
         const usage: SessionEvent = {

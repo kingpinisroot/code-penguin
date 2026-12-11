@@ -3,6 +3,7 @@
 // Anthropic) returns the same normalized shape so the agent loop never
 // needs to know which backend it is talking to.
 
+import type { SourceReference } from "../sources.js";
 import type { ReasoningMode } from "./reasoning.js";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
@@ -11,6 +12,7 @@ export type ChatRole = "system" | "user" | "assistant" | "tool";
 export interface ChatMessage {
   role: ChatRole;
   content: string;
+  attachments?: readonly SourceReference[];
   /** Present on assistant messages that requested tool calls. */
   toolCalls?: ProviderToolCall[];
   /** Present on tool messages; links back to the assistant's toolCalls entry. */

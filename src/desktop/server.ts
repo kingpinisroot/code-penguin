@@ -10,6 +10,7 @@ import { loadConfig, readUserSettings, saveProjectContext, saveUserConfig, type 
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import { PROVIDER_ALIASES, configuredTarget, createProviderRoute } from "../llm/registry.js";
 import { defaultModelFor, type ProviderToolCall } from "../llm/provider.js";
+import { readAttachedImage } from "../llm/images.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
@@ -92,7 +93,7 @@ function parseLine(line: string): Record<string, unknown> {
   try { return JSON.parse(line); } catch { return { type: "log", data: line }; }
 }
 
-async function normalizeSources(value: unknown, limit = 64, pathLimit = 4096): Promise<SourceReference[]> {
+async function normalizeSources(value: unknown, limit = 64, pathLimit = 4096, deduplicate = false): Promise<SourceReference[]> {
   if (!Array.isArray(value) || value.length > limit) throw new RequestError(400, `Choose up to ${limit} sources.`);
   const sources: SourceReference[] = [];
   const paths = new Set<string>();
@@ -107,7 +108,10 @@ async function normalizeSources(value: unknown, limit = 64, pathLimit = 4096): P
     const info = await stat(resolved);
     const kind = info.isDirectory() ? "folder" : info.isFile() ? "file" : undefined;
     if (!kind || (item.kind !== undefined && item.kind !== kind)) throw new RequestError(400, "Sources must be regular files or folders.");
-    if (paths.has(resolved)) throw new RequestError(400, "A source was selected more than once.");
+    if (paths.has(resolved)) {
+      if (deduplicate) continue;
+      throw new RequestError(400, "A source was selected more than once.");
+    }
     paths.add(resolved);
     const name = (typeof item.name === "string" ? item.name : path.basename(resolved))
       .replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 100);
@@ -291,7 +295,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("Content-Security-Policy",
-      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if (request.headers.host !== host) throw new RequestError(403, "Invalid local host.");
     const { pathname, searchParams } = new URL(request.url ?? "/", `http://${host}`);
     const asset = assets.get(pathname);
@@ -354,6 +358,32 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
       workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
     });
+    if (pathname === "/api/attachments" && request.method === "POST") {
+      const input = await bodyOf(request);
+      const attachments = await normalizeSources(input.attachments, 32, 1024, true);
+      if (attachments.length > 16) throw new RequestError(400, "Attach up to 16 files or folders per message.");
+      json(response, { attachments });
+      return;
+    }
+    if (pathname === "/api/attachments/preview" && request.method === "POST") {
+      const input = await bodyOf(request);
+      if (input.session !== undefined && typeof input.session !== "string") throw new RequestError(400, "Invalid session.");
+      const session = typeof input.session === "string" ? await sessionById(input.session) : undefined;
+      const { runWorkspace, runPrefs } = chatContext(input.projectId, session);
+      const config = await chatConfig(runWorkspace, runPrefs);
+      const mode = runPrefs.defaults?.sandbox;
+      const permission = runPrefs.defaults?.permission || config.permissions?.mode;
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permission === "plan",
+        mode === "off" || mode === "read-only" || mode === "workspace-write" ? mode : undefined);
+      if (typeof input.path !== "string" || !path.isAbsolute(input.path) || input.path.length > 1024) {
+        throw new RequestError(400, "Choose an attachment to preview.");
+      }
+      const image = sandbox.isToolPathDenied(input.path) ? undefined : await readAttachedImage({ kind: "file", path: input.path });
+      if (!image) { response.writeHead(204).end(); return; }
+      response.writeHead(200, { "Content-Type": image.mimeType });
+      response.end(image.bytes);
+      return;
+    }
     const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
       return commandCatalog(config.skills ?? [], plugins);
@@ -1181,6 +1211,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     let command: { name: string; skillId?: string } | undefined;
+    let messageAttachments: SourceReference[] = [];
     let initialTool: ProviderToolCall | undefined;
     const resumedCommand = continueSession && requestedSession
       ? selectedSessionEvents(requestedSession.events, regenerateAt).reverse().find(({ event }) => event.type === "user")?.event.command?.name
@@ -1205,7 +1236,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             if (!history || !history.some((message) => message.role === "user")) {
               throw new RequestError(400, "Choose a conversation with a user message to continue.");
             }
-            continueSession = !slash.args && history.at(-1)?.role !== "assistant";
+            const hasAttachments = Array.isArray(input.attachments) && input.attachments.length > 0;
+            continueSession = !slash.args && !hasAttachments && history.at(-1)?.role !== "assistant";
             prompt = slash.args || (continueSession ? "" : "Continue from where you left off.");
             const previous = selectedSessionEvents(requestedSession!.events).reverse().find(({ event }) => event.type === "user")?.event.command?.name;
             readOnlyCommand = previous === "plan" || previous === "review";
@@ -1245,12 +1277,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           prompt = prompt.slice(1);
         }
       }
-      if (!continueSession && !prompt) throw new RequestError(400, "Enter a prompt under 48 KiB.");
+      if (!continueSession && input.attachments !== undefined) {
+        messageAttachments = await normalizeSources(input.attachments, 16, 1024, true);
+      }
+      if (!continueSession && !prompt && !messageAttachments.length) throw new RequestError(400, "Enter a prompt or attach a file.");
       if (continueSession && !requestedSession?.messages.some((message) => message.role === "user")) {
         throw new RequestError(400, "Choose a conversation with a user message to continue.");
       }
-      if (prompt && Buffer.byteLength(JSON.stringify({ type: "user", role: "user", content: prompt, command })) > 64 * 1024 - 128) {
-        throw new RequestError(400, "The prompt exceeds the session event limit.");
+      if (!continueSession && Buffer.byteLength(JSON.stringify({ type: "user", role: "user", content: prompt, command, attachments: messageAttachments })) > 64 * 1024 - 128) {
+        throw new RequestError(400, "The prompt and attachments exceed the message size limit.");
       }
     }
     const runMemory = memoryForProject(project, runWorkspace);
@@ -1298,14 +1333,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       throw new RequestError(400, "Choose an available helper from /subagent.");
     }
     let tool: ProviderToolCall | undefined;
-    let attachments: SourceReference[] = [];
     if (isChatRun) {
       if (requestedId !== undefined && requestedId !== null) {
         if (typeof requestedId !== "string") throw new RequestError(400, "Invalid session.");
-        attachments = requestedSession?.attachments ?? [];
         argv.push(`--session=${requestedId}`);
-      } else if (input.attachments !== undefined) {
-        attachments = await normalizeSources(input.attachments, 16, 1024);
       }
       if (prompt) argv.push("--", prompt);
     }
@@ -1376,7 +1407,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }
       }
       const finalOverrides = { ...runOverrides, mcpServers };
-      const sources = agentSources(project.sources, attachments);
+      const history = requestedSession ? messagesFromEvents(requestedSession.events, regenerateAt) : [];
+      const attachments = new Map([
+        ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
+      ].map((source) => [source.path, source]));
+      const sources = agentSources(project.sources, [...attachments.values()]);
 
       code = await main({
         argv,
@@ -1442,7 +1477,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             });
           },
           sources,
-          attachments,
+          messageAttachments,
           projectId,
           memoryDirectory: runMemory.manager.getBrainPath(),
         },

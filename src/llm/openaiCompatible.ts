@@ -3,6 +3,7 @@
 // exposing the POST /chat/completions shape. Runtime dependency-free: uses
 // global fetch and AbortSignal.timeout only.
 
+import { attachedImages } from "./images.js";
 import { appendReasoning, MAX_REASONING_CHARS } from "./provider.js";
 import type {
   ChatMessage,
@@ -79,9 +80,10 @@ export class OpenAICompatibleProvider implements LlmProvider {
     const url = `${this.baseUrl}/chat/completions`;
     const model = req.model ?? this.defaultModel;
 
+    const images = await attachedImages(req.messages);
     const body: Record<string, unknown> = {
       model,
-      messages: req.messages.map(toWireMessage),
+      messages: req.messages.map((message) => toWireMessage(message, images.get(message))),
     };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
@@ -189,8 +191,16 @@ export class OpenAICompatibleProvider implements LlmProvider {
   }
 }
 
-function toWireMessage(m: ChatMessage): Record<string, unknown> {
-  const out: Record<string, unknown> = { role: m.role, content: m.content };
+function toWireMessage(m: ChatMessage, images?: Array<{ mimeType: string; base64: string }>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    role: m.role, content: m.content || (m.attachments?.length ? "Review the attached files." : ""),
+  };
+  if (images?.length) {
+    out.content = [
+      ...(m.content ? [{ type: "text", text: m.content }] : []),
+      ...images.map(({ mimeType, base64 }) => ({ type: "image_url", image_url: { url: `data:${mimeType};base64,${base64}` } })),
+    ];
+  }
   if (m.toolCalls && m.toolCalls.length > 0) {
     out.tool_calls = m.toolCalls.map((tc) => ({
       id: tc.id,

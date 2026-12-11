@@ -682,3 +682,33 @@ test("mock: returns a final answer once the tool result is in the history", asyn
     finishReason: "stop",
   });
 });
+
+test("Anthropic sends attachment images as vision blocks and leaves other sources as references", async (t) => {
+  const { mkdtemp, rm, symlink, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const directory = await mkdtemp(join(tmpdir(), "penguin-provider-attachments-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO5sAAAAASUVORK5CYII=";
+  await writeFile(join(directory, "image.png"), Buffer.from(png, "base64"));
+  await writeFile(join(directory, "not-an-image.png"), "<html>Untrusted markup</html>");
+  await symlink("image.png", join(directory, "replacement.png"));
+  let request;
+  const provider = new AnthropicProvider({
+    baseUrl: "https://fixture.invalid/v1",
+    fetchImpl: async (_url, init) => {
+      request = JSON.parse(init.body);
+      return Response.json({ content: [{ type: "text", text: "I see the image." }] });
+    },
+  });
+  const result = await provider.chat({ messages: [{
+    role: "user", content: "Describe this.",
+    attachments: ["image.png", "not-an-image.png", "replacement.png"].map((name) =>
+      ({ id: name, name, path: join(directory, name), kind: "file" })),
+  }] });
+  assert.equal(result.content, "I see the image.");
+  assert.deepEqual(request.messages, [{ role: "user", content: [
+    { type: "text", text: "Describe this." },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: png } },
+  ] }]);
+});

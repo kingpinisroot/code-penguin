@@ -5,6 +5,7 @@
 // blocks inside a user message. This provider translates the normalized
 // conversation into that shape.
 
+import { attachedImages } from "./images.js";
 import { appendReasoning, MAX_REASONING_CHARS } from "./provider.js";
 import type {
   ChatMessage,
@@ -82,7 +83,7 @@ export class AnthropicProvider implements LlmProvider {
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
     const model = req.model ?? this.defaultModel;
-    const { system, messages } = buildWireConversation(req.messages);
+    const { system, messages } = buildWireConversation(req.messages, await attachedImages(req.messages));
     if (messages.length === 0) {
       throw new ProviderResponseError(
         "Anthropic: at least one non-system message is required",
@@ -227,7 +228,7 @@ export class AnthropicProvider implements LlmProvider {
  * - assistant tool calls become `tool_use` blocks,
  * - tool messages become `tool_result` blocks inside a user turn.
  */
-function buildWireConversation(messages: ChatMessage[]): {
+function buildWireConversation(messages: ChatMessage[], images: Awaited<ReturnType<typeof attachedImages>>): {
   system: string | undefined;
   messages: WireMessage[];
 } {
@@ -241,7 +242,7 @@ function buildWireConversation(messages: ChatMessage[]): {
     }
 
     const role: "user" | "assistant" = message.role === "assistant" ? "assistant" : "user";
-    const blocks = toContentBlocks(message);
+    const blocks = toContentBlocks(message, images.get(message));
     if (blocks.length === 0) continue;
 
     const last = wire[wire.length - 1];
@@ -256,7 +257,7 @@ function buildWireConversation(messages: ChatMessage[]): {
   return { system, messages: wire };
 }
 
-function toContentBlocks(message: ChatMessage): Array<Record<string, unknown>> {
+function toContentBlocks(message: ChatMessage, images: Array<{ mimeType: string; base64: string }> = []): Array<Record<string, unknown>> {
   if (message.role === "assistant") {
     const blocks: Array<Record<string, unknown>> = [];
     if (message.content) blocks.push({ type: "text", text: message.content });
@@ -281,8 +282,11 @@ function toContentBlocks(message: ChatMessage): Array<Record<string, unknown>> {
     ];
   }
 
-  // Plain user message.
-  return message.content ? [{ type: "text", text: message.content }] : [];
+  const text = message.content || (message.attachments?.length && !images.length ? "Review the attached files." : "");
+  return [
+    ...(text ? [{ type: "text", text }] : []),
+    ...images.map(({ mimeType, base64 }) => ({ type: "image", source: { type: "base64", media_type: mimeType, data: base64 } })),
+  ];
 }
 
 function toWireTool(tool: ProviderToolSpec): Record<string, unknown> {

@@ -90,6 +90,7 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
     } : {}),
     ...(event.type === "tool" ? { toolCallId: event.tool_call_id } : {}),
     ...(event.type === "user" && event.command ? { command: event.command } : {}),
+    ...(event.type === "user" && event.attachments?.length ? { attachments: event.attachments } : {}),
   };
 }
 

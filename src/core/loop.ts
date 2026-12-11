@@ -25,7 +25,7 @@ import type { Ui, UiEvent } from "../ui/index.js";
 import type { McpManager } from "../mcp/client.js";
 import { subagentPolicy, type SubagentDef } from "../subagents/index.js";
 import type { SubagentManager } from "../subagents/manager.js";
-import type { AgentSource } from "../sources.js";
+import type { AgentSource, SourceReference } from "../sources.js";
 import "../llm/registry.js";
 
 const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead"]);
@@ -44,6 +44,7 @@ export type ToolApprover = (request: ToolApprovalRequest) => Promise<boolean>;
 
 export interface AgentLoopOptions {
   prompt: string;
+  attachments?: SourceReference[];
   workspace: string;
   /**
    * Prior conversation messages. The system prompt is always rebuilt by the
@@ -143,7 +144,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const workspace = opts.workspace;
   if (!workspace) throw new Error("AgentLoop: workspace is required");
   const history = normalizeHistory(opts.history ?? []);
-  if (!opts.prompt.trim() && history.length === 0) {
+  if (!opts.prompt.trim() && !opts.attachments?.length && history.length === 0) {
     throw new Error("AgentLoop: a prompt or prior history is required");
   }
   const requestedTurns = opts.maxTurns ?? 20;
@@ -180,12 +181,14 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     sources: opts.sources, skills: opts.skills, selectedSkill: opts.selectedSkill,
   });
   const messages: ChatMessage[] = [promptMessages(layers), ...history];
-  if (opts.prompt) {
-    messages.push({ role: "user", content: opts.prompt });
-  }
   await emit(opts.ui, { type: "log", data: `workspace: ${workspace}` });
-  if (opts.prompt) {
-    await notify(opts.onMessage, { role: "user", content: opts.prompt });
+  if (opts.prompt || opts.attachments?.length) {
+    const message: ChatMessage = {
+      role: "user", content: opts.prompt,
+      ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
+    };
+    messages.push(message);
+    await notify(opts.onMessage, message);
   }
   await runStartHook(hooks, { workspace, prompt: opts.prompt }, opts.signal);
 
@@ -227,7 +230,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         stopReason = "aborted";
         break;
       }
-      const requestMessages = compactMessages(messages, opts);
+      const requestMessages = compactMessages(messages, opts).map((message) => message.attachments?.length
+        ? { ...message, attachments: message.attachments.filter((source) => !sandbox.isToolPathDenied(source.path)) }
+        : message);
       opts.onAssistantStart?.(turns);
       const response = await provider.chat({
         messages: requestMessages,
@@ -397,7 +402,7 @@ export function normalizeHistory(history: readonly ChatMessage[]): ChatMessage[]
         `AgentLoop: history[${index}] is a user message before pending tool results`,
       );
     }
-    output.push({ role: "user", content: message.content });
+    output.push({ role: "user", content: message.content, ...(message.attachments?.length ? { attachments: message.attachments } : {}) });
   }
   if (openCalls.size > 0) {
     throw new Error(
