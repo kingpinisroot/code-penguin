@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { testProvider } from "../fixtures/providerServer.mjs";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 
-test("desktop serves its assets and uses the harness for sessions, approvals and tools", { timeout: 15_000 }, async () => {
+test("desktop serves its assets and uses the harness for sessions, approvals and tools", { timeout: 15_000 }, async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-desktop-test-"));
   const previous = process.env.PENGUIN_HOME;
   process.env.PENGUIN_HOME = join(temp, "state");
@@ -20,7 +21,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
   await mkdir(process.env.PENGUIN_HOME);
   await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
     version: 1,
-    sandbox: { allowExternalMcp: true },
+    model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
     mcpServers: {
       fixture: {
         transport: "stdio",
@@ -38,7 +39,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
   }
 
   async function run(path, data, onEvent = async () => {}) {
-    const response = await send(path, "POST", { options: { provider: "mock" }, ...data });
+    const response = await send(path, "POST", data);
     assert.equal(response.status, 200);
     const events = [];
     let buffer = "";
@@ -65,7 +66,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
     const boot = await (await send("/api/bootstrap")).json();
     assert.equal(boot.workspace, workspace);
     assert.deepEqual(boot.appearance, { theme: "system", accent: "green", systemColor: "penguin" });
-    assert.ok(boot.providers.includes("mock"));
+    assert.equal(boot.defaults.cliProvider, "openai-compatible");
     assert.ok(boot.agents.some((agent) => agent.name === "explore"));
 
     const prompt = 'write to "approved.txt" with penguin';
@@ -94,7 +95,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
     const savedRuns = saved.events.filter((event) => event.runUsage);
     assert.equal(savedRuns.length, 2);
     const lastUsage = (events) => events.findLast((event) => event.type === "model_usage").data;
-    assert.equal(lastUsage(deny).providerId, "mock");
+    assert.equal(lastUsage(deny).providerId, "openai-compatible");
     assert.equal(lastUsage(deny).modelSource, "requested");
     assert.deepEqual(savedRuns.map((event) => event.contextTokensSource),
       [lastUsage(deny).contextTokensSource, lastUsage(allow).contextTokensSource]);
@@ -164,7 +165,7 @@ test("desktop edits and regenerates in place and forks into a separate chat", { 
   await mkdir(workspace);
   await mkdir(process.env.PENGUIN_HOME);
   await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
-    version: 1, model: { provider: "mock", name: "mock" },
+    version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
   }));
   const { url, server } = await startDesktop({ cwd: workspace });
   t.after(async () => {
@@ -265,7 +266,7 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
   const contributed = (await commands()).find(({ name }) => name === "small-change");
   assert.equal(contributed.skillId, "ponytail");
   assert.equal(contributed.pluginId, "local-sample");
-  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "mock" } });
+  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible", "base-url": await testProvider(t) } });
   assert.equal(run.status, 200);
   const messages = (await run.text()).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(messages.find(({ type, data }) => type === "message" && data.role === "user").data.command,
@@ -419,7 +420,7 @@ test("desktop exposes project sources, conversation attachments and installed ca
   assert.ok(pluginResponse.find((plugin) => plugin.id === "penguin-tools").capabilities.includes("sourceRead"));
   assert.deepEqual(pluginResponse.find((plugin) => plugin.id === "mcp-docsServer").capabilities, ["tools"]);
   const toolResponse = await send("/api/tool", "POST", {
-    options: { provider: "mock" }, name: "sourceRead", args: { sourceId: "project-shared", path: "design.md" },
+    name: "sourceRead", args: { sourceId: "project-shared", path: "design.md" },
   });
   assert.equal(toolResponse.status, 200);
   const toolEvents = (await toolResponse.text()).trim().split("\n").map((line) => JSON.parse(line));
@@ -564,13 +565,13 @@ test("projects keep sources and chats while metadata can be renamed and deleted"
 
   const sourceId = sources.sources.find((source) => source.kind === "folder").id;
   const read = await send("/api/tool", "POST", {
-    projectId: project.id, options: { provider: "mock" }, name: "sourceRead",
+    projectId: project.id, name: "sourceRead",
     args: { sourceId: `project-${sourceId}`, path: "design.md" },
   });
   const toolEvents = (await read.text()).trim().split("\n").map((line) => JSON.parse(line));
   assert.match(toolEvents.find((event) => event.type === "tool_result").data.content, /project source text/);
   const memoryRead = await send("/api/tool", "POST", {
-    projectId: project.id, options: { provider: "mock" }, name: "memoryRead", args: { name: "decisions.md" },
+    projectId: project.id, name: "memoryRead", args: { name: "decisions.md" },
   });
   const memoryEvents = (await memoryRead.text()).trim().split("\n").map((line) => JSON.parse(line));
   assert.match(memoryEvents.find((event) => event.type === "tool_result").data.content, /Use separate sources/);

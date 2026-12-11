@@ -13,18 +13,13 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
 import { isReasoningMode, type ReasoningMode } from "../llm/reasoning.js";
+import { PROVIDER_ALIASES } from "../llm/registry.js";
 
 export const PENGUIN_CONFIG_FILE_NAME = "penguin.json";
 export const PROJECT_CONFIG_DIR = ".penguin";
 export const PROJECT_CONFIG_FILE_NAME = "settings.json";
 
-export type ProviderKind =
-  | "openai-compatible"
-  | "openai"
-  | "anthropic"
-  | "deepseek"
-  | "ollama"
-  | "mock";
+export type ProviderKind = typeof PROVIDER_ALIASES[number];
 
 export type SandboxMode = "off" | "workspace-write" | "read-only";
 
@@ -191,14 +186,7 @@ export const DEFAULT_CONFIG: PenguinConfig = {
   },
 };
 
-const KNOWN_PROVIDERS: Set<ProviderKind> = new Set([
-  "openai",
-  "openai-compatible",
-  "anthropic",
-  "deepseek",
-  "ollama",
-  "mock",
-]);
+const KNOWN_PROVIDERS = new Set<ProviderKind>(PROVIDER_ALIASES);
 
 const KNOWN_SANDBOX_MODES: Set<SandboxMode> = new Set([
   "off",
@@ -522,6 +510,29 @@ function envOverrides(
   return out;
 }
 
+// Stored configurations may refer to a removed offline provider. Drop its
+// connection fields before layering so they cannot bleed into a real provider.
+function migrateStoredConfig(input: unknown): unknown {
+  if (!isPlainObject(input)) return input;
+  const { model, profiles } = input;
+  if (isPlainObject(model)) {
+    if (model.provider === "mock") {
+      for (const field of ["provider", "baseUrl", "name", "apiKeyEnv"]) delete model[field];
+    }
+    if (Array.isArray(model.fallbacks)) {
+      model.fallbacks = model.fallbacks.filter((entry) => !isPlainObject(entry) || entry.provider !== "mock");
+    }
+  }
+  if (isPlainObject(profiles)) {
+    for (const [name, profile] of Object.entries(profiles)) {
+      if (name.startsWith("code-penguin-connect-") && isPlainObject(profile) &&
+          isPlainObject(profile.model) && profile.model.provider === "mock") delete profiles[name];
+      else migrateStoredConfig(profile);
+    }
+  }
+  return input;
+}
+
 /* ------------------------------------------------------------------ */
 /* public API                                                         */
 /* ------------------------------------------------------------------ */
@@ -617,7 +628,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   if (userRaw !== undefined) {
     const userParsed = parseJsonFileForValidation(userConfigFile, userRaw);
     validateSecretNotStored(userParsed, userConfigFile);
-    merged = deepMerge(merged, userParsed as Partial<PenguinConfig>);
+    merged = deepMerge(merged, migrateStoredConfig(userParsed) as Partial<PenguinConfig>);
   }
 
   // 3. project config
@@ -628,7 +639,7 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     if (projectRaw !== undefined) {
       const projectParsed = parseJsonFileForValidation(projectConfigFile, projectRaw);
       validateSecretNotStored(projectParsed, projectConfigFile);
-      const projectConfig = projectParsed as Partial<PenguinConfig>;
+      const projectConfig = migrateStoredConfig(projectParsed) as Partial<PenguinConfig>;
       if (trustProject) {
         const { sandbox, agent: _agent, profiles, ...trusted } = projectConfig;
         projectSandbox = sandbox;
@@ -717,7 +728,7 @@ export async function readUserSettings(penguinHome: string): Promise<PenguinConf
   const input = await fsPromises.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
-  return input === undefined ? { version: DEFAULT_CONFIG.version } : parseJsonFileForValidation(file, input) as unknown as PenguinConfig;
+  return input === undefined ? { version: DEFAULT_CONFIG.version } : migrateStoredConfig(parseJsonFileForValidation(file, input)) as PenguinConfig;
 }
 
 export async function saveProjectContext(workspace: string, context: ProjectContext): Promise<void> {

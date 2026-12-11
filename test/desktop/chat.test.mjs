@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { modelsForProviderUpdate, startDesktop } from "../../dist/desktop/server.mjs";
+import { startDesktop } from "../../dist/desktop/server.mjs";
 import { chatTimeline } from "../../src/desktop/chat.ts";
 import { appendSessionEvent, loadSession } from "../../src/sessions/index.ts";
 import { sessionHistory } from "../../src/cli.ts";
@@ -83,8 +83,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
     { id: "two", workspace: otherWorkspace, name: "Second project", sources: [] },
   ];
   const opened = [];
-  const profile = { id: "profile-fixture", label: "Fixture", kind: "openai", models: ["manual", "o3-mini", "old-model"],
-    manualModels: ["manual", "o3-mini"], baseUrl: `http://127.0.0.1:${provider.address().port}/v1` };
+  const profile = { id: "profile-fixture", label: "Fixture", adapter: "openai", models: ["manual", "o3-mini", "old-model"],
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1` };
   const defaults = { fallbacks: [{ provider: profile.id, model: "old-model" }] };
   let credential = savedKey;
   const { url, server } = await startDesktop({
@@ -127,6 +127,10 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const created = await (await send("/api/sessions", "POST", { projectId: "one", title: "Test conversation" })).json();
   const id = created.id;
   const chat = `/api/sessions/${id}`;
+  await appendSessionEvent(await loadSession({ id, penguinHome: home }), {
+    type: "meta", chatSettings: { model: { provider: "profile-retired", model: "mock" } },
+  });
+  assert.equal((await sessionDetails(id)).settings.model, null);
   assert.equal((await send(`/api/commands?session=${id}&projectId=two`)).status, 409);
   assert.equal((await send("/api/commands?session=invalid%2Fsession")).status, 400);
   const events = await run({ prompt: "/ponytail Inspect the note.", session: id });
@@ -320,7 +324,7 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const refreshed = await send(refresh, "POST");
   assert.equal(refreshed.status, 200);
   const list = await refreshed.json();
-  assert.deepEqual(list.models, ["manual", "o3-mini", "discovered", "old-model"]);
+  assert.deepEqual(list.models, ["manual", "o3-mini", "old-model", "discovered"]);
   assert.equal(modelKeys.at(-1), "Bearer " + savedKey);
   assert.ok(!JSON.stringify(list).includes(savedKey));
   credential = "bad-key";
@@ -328,13 +332,7 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.equal(failed.status, 502);
   assert.doesNotMatch(await failed.text(), /bad-key/);
   assert.deepEqual(profile.models, list.models);
-  const keyUpdate = await modelsForProviderUpdate(profile, { apiKey: "new-key", credentialChanged: true, force: false, pinned: ["old-model"] });
-  assert.deepEqual(keyUpdate, list.models);
-  assert.equal(modelKeys.at(-1), "Bearer new-key");
-  const modelCalls = modelKeys.length;
-  assert.deepEqual(await modelsForProviderUpdate(profile, { credentialChanged: false, force: false, pinned: [] }), list.models);
-  assert.equal(modelKeys.length, modelCalls);
-  assert.deepEqual(await modelsForProviderUpdate(profile, { apiKey: "bad-key", credentialChanged: true, force: false, pinned: [] }), list.models);
+
 });
 
 test("resuming pairs tool results by saved call ID and keeps legacy positional pairing", () => {

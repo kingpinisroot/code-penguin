@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { testProvider } from "../fixtures/providerServer.mjs";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 
 test("Desktop and the TUI child exclude each other's runs until the session lease is released", { timeout: 15_000 }, async (t) => {
@@ -23,7 +24,7 @@ test("Desktop and the TUI child exclude each other's runs until the session leas
   });
   await Promise.all([mkdir(workspace), mkdir(home)]);
   await writeFile(join(home, "penguin.json"), JSON.stringify({
-    version: 1, model: { provider: "mock", name: "mock" }, sandbox: { mode: "off" },
+    version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) }, sandbox: { mode: "off" },
   }));
   const { url, server } = await startDesktop({ cwd: workspace });
   t.after(() => {
@@ -55,7 +56,7 @@ test("Desktop and the TUI child exclude each other's runs until the session leas
     return result.data;
   };
   const prompt = 'write to "approval.txt" with penguin';
-  const desktopRun = await desktop("/api/run", { prompt, options: { provider: "mock" } });
+  const desktopRun = await desktop("/api/run", { prompt });
   assert.equal(desktopRun.status, 200);
   // Keep the new Desktop session active at its tool approval.
   const desktopEvents = createInterface({ input: Readable.fromWeb(desktopRun.body) })[Symbol.asyncIterator]();
@@ -65,23 +66,23 @@ test("Desktop and the TUI child exclude each other's runs until the session leas
     if (event.type === "session") sessionId = event.data;
     return event.type === "approval";
   });
-  const busy = await request("busy", "startRun", { sessionId, operationId: "desktop-owns-session", prompt, model: "mock" });
+  const busy = await request("busy", "startRun", { sessionId, operationId: "desktop-owns-session", prompt, model: "fixture-model" });
   assert.equal(busy.alreadyRunning, true);
   assert.equal(busy.runId, desktopRunId);
   assert.equal((await desktop("/api/stop", { id: desktopRunId })).status, 200);
   const desktopStopped = await nextEvent(desktopEvents, (event) => event.type === "finished");
   assert.equal(desktopStopped.data.stopped, true);
 
-  const started = await request("started", "startRun", { sessionId, operationId: "tui-owns-session", prompt, model: "mock" });
+  const started = await request("started", "startRun", { sessionId, operationId: "tui-owns-session", prompt, model: "fixture-model" });
   assert.equal(started.status, "running");
   await waitForApproval();
-  assert.equal((await desktop("/api/run", { session: sessionId, prompt, options: { provider: "mock" } })).status, 409);
+  assert.equal((await desktop("/api/run", { session: sessionId, prompt })).status, 409);
   assert.equal((await desktop(`/api/sessions/${sessionId}`, undefined, "DELETE")).status, 409);
   assert.equal((await request("stale-abort", "abortRun", { runId: desktopRunId })).aborted, false);
   assert.equal((await request("abort", "abortRun", { runId: started.runId })).aborted, true);
   const stopped = await nextChild((event) => event.event === "runFinished");
   assert.equal(stopped.data.value.status, "aborted");
-  const crashed = await request("crash-start", "startRun", { sessionId, operationId: "tui-crash-session", prompt, model: "mock" });
+  const crashed = await request("crash-start", "startRun", { sessionId, operationId: "tui-crash-session", prompt, model: "fixture-model" });
   assert.equal(crashed.status, "running");
   await waitForApproval();
   child.kill("SIGKILL");

@@ -322,7 +322,7 @@ export const HELP_TEXT = [
   "",
   "Run options:",
   "  -C, --cwd <dir>             Workspace directory",
-  "  --provider <name>           mock, openai-compatible, deepseek, anthropic, ollama",
+  "  --provider <name>           openai-compatible, openai, deepseek, anthropic, ollama",
   "  --model <name>              Model name",
   "  --base-url <url>            OpenAI-compatible/Anthropic endpoint",
   "  --permission-mode <mode>    default | plan | accept-edits | bypass",
@@ -405,7 +405,7 @@ function providerSpec(
     baseUrl: stringFlag(ctx.flags, "base-url") ?? (sameProvider ? config.model?.baseUrl : undefined),
     model:
       stringFlag(ctx.flags, "model") ??
-      (provider === "mock" ? "mock" : sameProvider ? config.model?.name : undefined),
+      (sameProvider ? config.model?.name : undefined),
     name: sameProvider ? config.model?.name : undefined,
     apiKeyEnv: sameProvider ? config.model?.apiKeyEnv : undefined,
   };
@@ -852,7 +852,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     const variantMessages: SessionEvent[] = [];
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
-      let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
+      let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "providerProfileId" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
       const skills = new Map(plugins.skills.map((skill) => [skill.id, skill]));
       for (const skill of config.skills ?? []) skills.set(skill.id, skill);
       const enabledSkills = [...skills.values()].filter((skill) => skill.enabled !== false);
@@ -916,8 +916,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         onDelta: desktop?.onDelta,
         onReasoning: desktop?.onReasoning,
         onResponse: (metadata) => {
-          const { providerId, requestedModel, actualModel, modelSource } = metadata;
-          responseModel = { providerId, providerName: metadata.providerName || desktop?.providerName || providerId, requestedModel, actualModel, modelSource };
+          const { providerId, providerProfileId, requestedModel, actualModel, modelSource } = metadata;
+          responseModel = { providerId, providerName: metadata.providerName || desktop?.providerName || providerId, providerProfileId, requestedModel, actualModel, modelSource };
           return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
         },
         trackAgents: Boolean(desktop),
@@ -1138,10 +1138,10 @@ async function runDoctor(ctx: Ctx): Promise<number> {
     const configured = [...new Set(keyNames)].some((name) => Boolean(ctx.env[name]));
     checks.push({
       name: "api-key",
-      status: configured || config.model?.provider === "ollama" || config.model?.provider === "mock" ? "ok" : "warn",
+      status: configured || config.model?.provider === "ollama" ? "ok" : "warn",
       detail: configured
         ? "credential environment variable is set (value hidden)"
-        : "no credential env var set; mock/ollama do not need one",
+        : "no credential env var set; local endpoints can run without one",
     });
     const { sandbox } = await buildSecurity(ctx, config);
     const diagnostic = await sandbox.diagnose();

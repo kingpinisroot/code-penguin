@@ -8,7 +8,7 @@ import {
 } from "../cli.js";
 import { loadConfig, readUserSettings, saveProjectContext, saveUserConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
-import { ConfigError as ProviderConfigError, PROVIDER_ALIASES, configuredTarget, createConfiguredProvider, createProviderRoute } from "../llm/registry.js";
+import { PROVIDER_ALIASES, configuredTarget, createProviderRoute } from "../llm/registry.js";
 import { defaultModelFor, type ProviderToolCall } from "../llm/provider.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
@@ -28,6 +28,8 @@ import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./c
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { ApplicationProviders } from "../application/providers.js";
+import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+export { cleanProviderSelections, migrateProviderPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 
@@ -205,8 +207,7 @@ interface DesktopOptions {
 }
 
 export interface DesktopPreferences {
-  providers?: Array<{ id: string; label: string; kind: string; baseUrl: string; models: string[]; manualModels?: string[]; hasKey?: boolean;
-    modelDiscovery?: "discovered" | "failed" }>;
+  providers?: ProviderProfile[];
   defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
@@ -214,66 +215,6 @@ export interface DesktopPreferences {
   hooks?: HookDef[];
   activeProjectId?: string;
   projects?: Array<{ id?: string; path?: string; workspace?: string | null; name: string; sources: SourceReference[] }>;
-}
-
-type ProviderProfile = NonNullable<DesktopPreferences["providers"]>[number];
-
-export async function discoverProviderModels(kind: string, baseUrl: string, apiKey?: string) {
-  const { provider } = await createConfiguredProvider({
-    provider: kind, baseUrl: baseUrl || undefined, apiKey: apiKey ?? (baseUrl ? "" : undefined),
-  });
-  if (!provider.listModels) throw new Error("This provider requires manual model IDs.");
-  const models = await provider.listModels();
-  if (!models.length) throw new Error("The provider did not return any model IDs.");
-  return models;
-}
-
-export async function refreshProviderModelList(
-  profile: Pick<ProviderProfile, "kind" | "baseUrl" | "models" | "manualModels">,
-  apiKey: string | undefined, pinned: string[] = [],
-) {
-  try {
-    const discovered = await discoverProviderModels(profile.kind, profile.baseUrl, apiKey);
-    return [...new Set([...(profile.manualModels ?? profile.models), ...discovered, ...pinned])]
-      .filter((model) => !apiKey || !model.includes(apiKey));
-  } catch {
-    throw new Error("Model discovery failed. Check the endpoint and credential, or enter model IDs manually.");
-  }
-}
-
-export async function modelsForProviderUpdate(
-  profile: Pick<ProviderProfile, "kind" | "baseUrl" | "models" | "manualModels">,
-  options: { apiKey?: string; credentialChanged: boolean; force: boolean; pinned: string[]; onDiscovery?: (result: "discovered" | "failed") => void },
-) {
-  if (!options.credentialChanged && !options.force && profile.models.length) return profile.models;
-  try {
-    const models = await refreshProviderModelList(profile, options.apiKey, options.pinned);
-    options.onDiscovery?.("discovered");
-    return models;
-  }
-  catch (error) {
-    if (options.force || !profile.models.length) throw error;
-    options.onDiscovery?.("failed");
-    return profile.models;
-  }
-}
-
-export function pinnedProviderModels(defaults: DesktopPreferences["defaults"], id: string): string[] {
-  const targets = [...(defaults?.fallbacks ?? []), defaults];
-  return targets.flatMap((entry) => entry?.provider === id && entry.model ? [entry.model] : []);
-}
-
-function desktopTarget(profile: ProviderProfile, model: string | undefined, key?: (id: string) => Promise<string | undefined>): ProviderTarget {
-  const spec = { provider: profile.kind, baseUrl: profile.baseUrl || undefined, model: model || profile.models[0] };
-  return {
-    id: profile.kind, name: profile.label, profileId: profile.id, model: spec.model,
-    async resolve() {
-      let apiKey: string | undefined;
-      try { apiKey = await key?.(profile.id); }
-      catch { throw new ProviderConfigError("Unlock the desktop keyring to use the saved API key."); }
-      return configuredTarget({ ...spec, apiKey: apiKey ?? (profile.baseUrl ? "" : undefined) }).resolve();
-    },
-  };
 }
 
 function desktopFallbacks(prefs: DesktopPreferences, primary: ProviderTarget | undefined, key?: (id: string) => Promise<string | undefined>) {
@@ -285,10 +226,20 @@ function desktopFallbacks(prefs: DesktopPreferences, primary: ProviderTarget | u
   });
 }
 
+function desktopChatSettings(events: Session["events"], prefs: DesktopPreferences): ChatSettings {
+  const saved = chatSettings(events);
+  const model = saved.model;
+  if (model?.provider.startsWith("profile-") &&
+      !prefs.providers?.some(({ id, models }) => id === model.provider && models.includes(model.model))) {
+    saved.model = null;
+  }
+  return saved;
+}
+
 function modelSelection(config: PenguinConfig, prefs: DesktopPreferences, saved?: ChatSettings["model"], providerHint?: string, modelHint?: string) {
-  const provider = saved?.provider || providerHint || prefs.defaults?.provider || config.model?.provider || "openai-compatible";
+  const provider = (saved?.provider ?? providerHint ?? prefs.defaults?.provider) || config.model?.provider || "openai-compatible";
   const profile = prefs.providers?.find((item) => item.id === provider);
-  const kind = profile?.kind ?? provider;
+  const kind = profile ? profileAdapter(profile) : provider;
   const model = saved?.model || modelHint || (prefs.defaults?.provider === provider ? prefs.defaults.model : undefined) ||
     profile?.models[0] || (config.model?.provider === provider ? config.model?.name : undefined) || defaultModelFor(kind);
   return { provider, model, kind };
@@ -394,13 +345,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const runWorkspace = project.workspace || session?.workspace || workspace;
       return { project, projectId, runWorkspace, runPrefs: settings.preferences?.get(runWorkspace) ?? prefs };
     };
+    const desktopOverrides = (runPrefs: DesktopPreferences): Partial<PenguinConfig> => ({
+      sandbox: { network: "host", allowExternalMcp: true },
+      ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
+      ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
+      ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
+    });
     const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
-      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject,
-      overrides: {
-        ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-        ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
-        ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
-      },
+      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
     });
     const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
@@ -415,7 +367,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (pathname === "/api/mcp/catalog") {
         json(response, mcpCatalog(config.mcpServers ?? {}));
       } else {
-        const saved = chatSettings(session?.events ?? []);
+        const saved = desktopChatSettings(session?.events ?? [], runPrefs);
         const selection = modelSelection(config, runPrefs, saved.model,
           searchParams.get("provider") ?? undefined, searchParams.get("model") ?? undefined);
         assertModelSelection(runPrefs, selection.provider, selection.model);
@@ -443,13 +395,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
-        let models: string[];
-        try {
-          models = await refreshProviderModelList(profile, await settings.preferences.key(profile.id),
-            pinnedProviderModels(prefs.defaults, profile.id));
-        } catch {
-          throw new RequestError(502, "Model discovery failed. Check the endpoint, saved credential, and keyring.");
-        }
+        const models = await refreshProviderModelList(profile, settings.preferences.key).catch((error: Error) => {
+          throw new RequestError(502, `Model discovery failed. ${error.message}`);
+        });
         await settings.preferences.save({ kind: "providerModelList", id: profile.id, models }, activeWorkspace);
         json(response, { id: profile.id, models });
       } finally { deleting = false; }
@@ -507,7 +455,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, {
         ...effective, autonomyRanges: AUTONOMY_RANGES, core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
         projectId: project?.id, projectWorkspace: project?.workspace ?? null,
-        sandbox: { mode, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
+        sandbox: { mode, desktopMode: runPrefs.defaults?.sandbox ?? "", effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
           denyPaths: config.sandbox?.denyPaths ?? [], allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
           runtimeExecutables: config.sandbox?.runtimeExecutables ?? [],
           externalMcpEnabled, permissionMode, workspace: runWorkspace, diagnostic,
@@ -519,9 +467,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const sessionPayload = (session: Awaited<ReturnType<typeof sessionById>>) => {
       const { filePath: _filePath, ...data } = session;
       const events = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+      const { runPrefs, runWorkspace } = chatContext(undefined, session);
       return {
-        ...data, events, settings: chatSettings(events), timeline: chatTimeline(session.id, events), tokenUsage: summarizeTokenUsage(events),
-        workspaceFolder: chatContext(undefined, session).runWorkspace,
+        ...data, events, settings: desktopChatSettings(events, runPrefs), timeline: chatTimeline(session.id, events), tokenUsage: summarizeTokenUsage(events),
+        workspaceFolder: runWorkspace,
       };
     };
     if (request.method === "GET" && pathname === "/api/commands") {
@@ -536,16 +485,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const config = await chatConfig(runWorkspace, runPrefs);
       const selected = runPrefs.providers?.find((item) => item.id === runPrefs.defaults?.provider);
       const lastRun = [...source.events].reverse().find((event) => event.type === "meta" && event.runUsage);
-      const historicalProvider = typeof lastRun?.provider === "string" ? lastRun.provider : undefined;
       const historicalModel = typeof lastRun?.model === "string" ? lastRun.model : undefined;
-      const previous = runPrefs.providers?.find((item) => item.id === lastRun?.providerProfileId && item.kind === historicalProvider);
+      const previous = runPrefs.providers?.find((item) => item.id === lastRun?.providerProfileId);
       const providerProfile = previous ?? selected;
       const target = providerProfile ? desktopTarget(providerProfile,
         (historicalModel && providerProfile.models.includes(historicalModel) ? historicalModel : undefined) ||
           (providerProfile.id === selected?.id ? runPrefs.defaults?.model : undefined) || providerProfile.models[0],
-        settings.preferences?.key) : configuredTarget(historicalProvider && !lastRun?.providerProfileId && historicalProvider === "mock"
-        ? { provider: historicalProvider, model: historicalModel }
-        : config.model);
+        settings.preferences?.key) : configuredTarget(config.model);
       const { provider, model } = await createProviderRoute(target,
         desktopFallbacks(runPrefs, target, settings.preferences?.key) ?? (config.model?.fallbacks ?? []).map((fallback) => configuredTarget(fallback)));
       const project = `${sourceProject.name} (workspace: ${runWorkspace})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`;
@@ -613,7 +559,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         return event.chatSettings;
       };
       const noArgs = () => { if (args) throw new RequestError(400, `/${name} takes no arguments.`); };
-      const saved = chatSettings(session?.events ?? []);
+      const saved = desktopChatSettings(session?.events ?? [], runPrefs);
       switch (name) {
         case "compact": {
           if (args && args !== "off") throw new RequestError(400, "Use /compact or /compact off.");
@@ -748,11 +694,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
 
     const configOptions = { workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject };
-    const effectiveOverrides: Partial<PenguinConfig> = {
-      ...(activePrefs.mcp ? { mcpServers: activePrefs.mcp } : {}),
-      ...(activePrefs.skills ? { skills: activePrefs.skills } : {}),
-      ...(activePrefs.hooks ? { hooks: activePrefs.hooks } : {}),
-    };
+    const effectiveOverrides = desktopOverrides(activePrefs);
     if (pathname === "/api/skills/import" && request.method === "POST") {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to import skills.");
       const input = await bodyOf(request);
@@ -915,12 +857,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (request.method === "GET" && pathname === "/api/bootstrap") {
       const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
       const installed = await pluginRegistry.list();
+      const selectedModel = modelSelection(config, prefs);
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
         native: Boolean(settings.preferences),
         capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder) },
-        preferences: { providers: prefs.providers, defaults: prefs.defaults },
+        preferences: {
+          providers: prefs.providers?.map(({ id, label, baseUrl, models, hasKey }) => ({ id, label, baseUrl, models, hasKey })),
+          defaults: prefs.defaults,
+        },
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
           accent: prefs.appearance?.accent ?? "green",
@@ -929,7 +875,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         },
         keyStorage: settings.preferences?.keyStorage(),
         defaults: {
-          provider: prefs.defaults?.provider || config.model?.provider, model: prefs.defaults?.model || config.model?.name,
+          provider: selectedModel.provider, model: selectedModel.model,
           cliProvider: config.model?.provider, cliModel: config.model?.name,
           permission: prefs.defaults?.permission || config.permissions?.mode,
           sandbox: prefs.defaults?.sandbox || config.sandbox?.mode,
@@ -937,12 +883,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? false,
         },
         permissions: { default: config.permissions?.default, rules: config.permissions?.rules ?? [] },
-        providers: PROVIDER_ALIASES,
         model: {
           providerId: prefs.defaults?.provider,
-          provider: prefs.providers?.find((item) => item.id === prefs.defaults?.provider)?.kind || config.model?.provider,
+          provider: selectedModel.kind,
           providerName: prefs.providers?.find((item) => item.id === prefs.defaults?.provider)?.label,
-          requested: prefs.defaults?.model || config.model?.name,
+          requested: selectedModel.model,
           actual: null,
           contextWindow: null,
         },
@@ -1230,7 +1175,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
     }
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
-    const savedChat = chatSettings(requestedSession?.events ?? []);
+    const savedChat = desktopChatSettings(requestedSession?.events ?? [], runPrefs);
     if (input.reasoning !== undefined && !isReasoningMode(input.reasoning)) {
       throw new RequestError(400, "Choose default, low, medium, or high reasoning effort.");
     }
@@ -1409,11 +1354,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       };
 
       // Decrypt MCP credentials only when preparing the runtime connection.
-      const runOverrides: Partial<PenguinConfig> = {
-        ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-        ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
-        ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
-      };
+      const runOverrides = desktopOverrides(runPrefs);
       const mcpServers = { ...runOverrides.mcpServers };
       if (settings.preferences) {
         for (const [name, server] of Object.entries(mcpServers)) {

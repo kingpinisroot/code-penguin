@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { modelsForProviderUpdate, pinnedProviderModels, normalizePalette, startDesktop } from "./dist/desktop/server.mjs";
+import { cleanProviderSelections, migrateProviderPreferences, normalizePalette, startDesktop, updateProviderProfile } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
 app.setName("Code Penguin");
@@ -61,10 +61,10 @@ else {
       await rename(temp, store);
       prefs = value;
     }
+    if (migrateProviderPreferences(prefs)) await persist(prefs);
     const keyStorage = () => safeStorage.isEncryptionAvailable() &&
       !["basic_text", "unknown"].includes(safeStorage.getSelectedStorageBackend());
     const identifier = /^[a-z0-9][a-z0-9_-]{0,62}$/i;
-    const kinds = new Set(["openai", "openai-compatible", "deepseek", "anthropic", "ollama", "mock"]);
     const field = (value, limit = 1000) => {
       if (typeof value !== "string" || value.length > limit) throw new Error("A setting is missing or too long.");
       return value.trim();
@@ -182,20 +182,24 @@ else {
           }
         } else if (update.kind === "defaults") {
           const permission = field(update.permission);
-          const sandbox = field(update.sandbox);
           const maxTurns = field(update.maxTurns);
           const provider = field(update.provider);
           const model = field(update.model);
           if (!["", "default", "plan", "accept-edits", "bypass"].includes(permission) ||
-              !["", "off", "read-only", "workspace-write"].includes(sandbox) ||
               (maxTurns && (!/^\d+$/.test(maxTurns) || +maxTurns < 1 || +maxTurns > 500))) {
-            throw new Error("Choose a supported permission mode, sandbox and turn limit.");
+            throw new Error("Choose a supported permission mode and turn limit.");
           }
           if (provider && !prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
             throw new Error("Choose a saved provider and model.");
           }
-          next.defaults = { ...next.defaults, provider, model, permission, sandbox, maxTurns };
-          if (update.enterToSend !== undefined) next.defaults.enterToSend = update.enterToSend === "true";
+          next.defaults = { ...next.defaults, provider, model: provider ? model : "", permission, maxTurns };
+        } else if (update.kind === "desktopSandbox") {
+          const sandbox = field(update.sandbox);
+          if (!["", "off", "read-only", "workspace-write"].includes(sandbox)) throw new Error("Choose a supported shell isolation mode.");
+          next.defaults = { ...next.defaults, sandbox };
+        } else if (update.kind === "composer") {
+          if (!["true", "false"].includes(update.enterToSend)) throw new Error("Choose a send shortcut.");
+          next.defaults = { ...next.defaults, enterToSend: update.enterToSend === "true" };
         } else if (update.kind === "providerFallbacks") {
           if (!Array.isArray(update.fallbacks) || update.fallbacks.length > 10) throw new Error("Choose up to 10 fallback models.");
           const seen = new Set();
@@ -221,45 +225,24 @@ else {
             if (index < 0 || !Array.isArray(update.models) || update.models.some((name) => !field(name, 200))) {
               throw new Error("Choose a saved provider and valid model list.");
             }
-            list[index] = { ...list[index], manualModels: list[index].manualModels ?? list[index].models, models: update.models, modelDiscovery: "discovered" };
+            list[index] = { ...list[index], models: update.models };
           } else {
-            const label = field(update.label, 80);
-            const kind = field(update.protocol);
-            const baseUrl = endpoint(update.baseUrl);
-            const entered = [...new Set(field(update.models, 250_000).split(/[\n,]+/).map((name) => field(name, 200)).filter(Boolean))];
-            const apiKey = field(update.key, 4000);
-            if (!label || !kinds.has(kind)) throw new Error("Enter a name and a supported provider type.");
-            const previous = list[index];
-            const sameModels = previous && JSON.stringify(entered) === JSON.stringify(previous.models);
-            const manualModels = sameModels ? previous.manualModels ?? previous.models : entered;
-            let encrypted = previous?.kind === kind && previous?.baseUrl === baseUrl ? previous.encrypted : undefined;
-            if (update.clearKey) encrypted = undefined;
-            if (apiKey) {
-              if (!keyStorage()) throw new Error("Unlock a system keyring to save an API key, or launch with an environment key.");
-              encrypted = safeStorage.encryptString(apiKey).toString("base64");
-            }
-            const credentialChanged = Boolean(apiKey || update.clearKey);
-            let secret = apiKey || undefined;
-            if (!secret && encrypted && (!entered.length || update.discover === true)) {
-              try { secret = await preferences.key(id); }
-              catch { throw new Error("Unlock the desktop keyring to refresh the model list."); }
-            }
-            let modelDiscovery = sameModels && !credentialChanged ? previous.modelDiscovery : undefined;
-            const models = await modelsForProviderUpdate({ kind, baseUrl, models: entered, manualModels }, {
-              apiKey: secret, credentialChanged, force: update.discover === true, pinned: pinnedProviderModels(next.defaults, id),
-              onDiscovery: (result) => { modelDiscovery = result; },
+            const entry = updateProviderProfile(update, list[index], {
+              encrypt(apiKey) {
+                if (!keyStorage()) throw new Error("Unlock a system keyring to save an API key.");
+                return safeStorage.encryptString(apiKey).toString("base64");
+              },
+              decrypt(encrypted) {
+                if (!keyStorage()) throw new Error("Unlock the desktop keyring to edit this provider.");
+                try { return safeStorage.decryptString(Buffer.from(encrypted, "base64")); }
+                catch { throw new Error("Could not read the saved API key."); }
+              },
             });
-            const entry = { id, label, kind, baseUrl, models, manualModels, encrypted, modelDiscovery };
             if (index >= 0) list[index] = entry;
             else list.push(entry);
           }
           next.providers = list;
-          if (next.defaults?.fallbacks) next.defaults.fallbacks = next.defaults.fallbacks.filter(
-            (target) => list.some((item) => item.id === target.provider && item.models.includes(target.model)));
-          if (next.defaults?.provider === id && !list.some((item) => item.id === id && item.models.includes(next.defaults.model))) {
-            delete next.defaults.provider;
-            delete next.defaults.model;
-          }
+          cleanProviderSelections(next.defaults, list);
         } else if (["mcp", "removeMcp", "toggleMcp"].includes(update.kind)) {
           const name = field(update.name, 63);
           if (!identifier.test(name) || ["constructor", "prototype"].includes(name)) throw new Error("Use letters, numbers, underscores or hyphens for the server name.");

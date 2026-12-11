@@ -416,7 +416,7 @@ async function resolveLoopProvider(
     if (!opts.provider.id) throw new Error("Injected provider has no id");
     return opts.provider;
   }
-  const providerName = opts.providerName ?? "mock";
+  const providerName = opts.providerName ?? "openai-compatible";
   if (!PROVIDER_REGISTRY[providerName]) {
     throw new Error(
       `Provider not found: ${providerName}. Available: ${Object.keys(PROVIDER_REGISTRY).join(", ")}`,

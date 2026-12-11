@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
+import { testProvider } from "../fixtures/providerServer.mjs";
 import { main, parseArgs } from "../../src/cli.ts";
 
 async function invoke(argv, { input = "" } = {}) {
@@ -21,7 +22,7 @@ async function invoke(argv, { input = "" } = {}) {
   };
 }
 
-async function workspace(t) {
+async function workspace(t, withProvider = false) {
   const root = await mkdtemp(join(tmpdir(), "penguin-cli-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const previous = process.env.PENGUIN_HOME;
@@ -30,6 +31,14 @@ async function workspace(t) {
     if (previous === undefined) delete process.env.PENGUIN_HOME;
     else process.env.PENGUIN_HOME = previous;
   });
+  if (withProvider) {
+    const originalEndpoint = process.env.PENGUIN_OPENAI_BASE_URL;
+    process.env.PENGUIN_OPENAI_BASE_URL = await testProvider(t);
+    t.after(() => {
+      if (originalEndpoint === undefined) delete process.env.PENGUIN_OPENAI_BASE_URL;
+      else process.env.PENGUIN_OPENAI_BASE_URL = originalEndpoint;
+    });
+  }
   return root;
 }
 
@@ -58,14 +67,14 @@ test("help and version are successful and identify Code Penguin", async () => {
   assert.equal(version.stdout.trim(), `penguin version ${metadata.version}`);
 });
 
-test("mock run emits one JSON result and persists a resumable session", async (t) => {
-  const root = await workspace(t);
+test("a run emits one JSON result and persists a resumable session", async (t) => {
+  const root = await workspace(t, true);
   const first = await invoke([
     "run",
     "--cwd",
     root,
     "--provider",
-    "mock",
+    "openai-compatible",
     "--json",
     "Say hello",
   ]);
@@ -73,7 +82,7 @@ test("mock run emits one JSON result and persists a resumable session", async (t
   const result = JSON.parse(first.stdout);
   assert.equal(result.type, "result");
   assert.equal(result.success, true);
-  assert.equal(result.model, "mock");
+  assert.equal(result.model, process.env.PENGUIN_OPENAI_MODEL || "gpt-4o-mini");
   assert.equal(result.content, "Done (mock response).");
   assert.ok(result.sessionId);
   assert.ok(existsSync(join(root, "home", "sessions", `${result.sessionId}.jsonl`)));
@@ -84,7 +93,7 @@ test("mock run emits one JSON result and persists a resumable session", async (t
     "--cwd",
     root,
     "--provider",
-    "mock",
+    "openai-compatible",
     "--json",
     "Again",
   ]);
@@ -107,14 +116,14 @@ test("mock run emits one JSON result and persists a resumable session", async (t
   );
 });
 
-test("mock agent can create a workspace file through approved writeFile", async (t) => {
-  const root = await workspace(t);
+test("the agent can create a workspace file through approved writeFile", async (t) => {
+  const root = await workspace(t, true);
   const result = await invoke([
     "run",
     "--cwd",
     root,
     "--provider",
-    "mock",
+    "openai-compatible",
     "--yes",
     "--no-session",
     "--json",
@@ -125,13 +134,13 @@ test("mock agent can create a workspace file through approved writeFile", async 
 });
 
 test("plan mode refuses writes even when the model requests one", async (t) => {
-  const root = await workspace(t);
+  const root = await workspace(t, true);
   const result = await invoke([
     "plan",
     "--cwd",
     root,
     "--provider",
-    "mock",
+    "openai-compatible",
     "--yes",
     "--no-session",
     "--json",
@@ -142,9 +151,9 @@ test("plan mode refuses writes even when the model requests one", async (t) => {
 });
 
 test("run reads a piped prompt and rejects a missing prompt in JSON mode", async (t) => {
-  const root = await workspace(t);
+  const root = await workspace(t, true);
   const piped = await invoke(
-    ["run", "--cwd", root, "--provider", "mock", "--no-session", "--json"],
+    ["run", "--cwd", root, "--provider", "openai-compatible", "--no-session", "--json"],
     { input: "piped prompt" },
   );
   assert.equal(piped.code, 0, piped.stderr);
@@ -155,7 +164,7 @@ test("run reads a piped prompt and rejects a missing prompt in JSON mode", async
     "--cwd",
     root,
     "--provider",
-    "mock",
+    "openai-compatible",
     "--json",
   ]);
   assert.equal(missing.code, 1);
@@ -189,7 +198,7 @@ test("init is idempotent-safe and config set writes user settings", async (t) =>
 });
 
 test("project hooks are ignored until the repository is explicitly trusted", async (t) => {
-  const root = await workspace(t);
+  const root = await workspace(t, true);
   const marker = join(root, "hook-ran.txt");
   const hookFile = join(root, "hook.mjs");
   await writeFile(
@@ -211,14 +220,14 @@ test("project hooks are ignored until the repository is explicitly trusted", asy
   );
 
   const untrusted = await invoke([
-    "run", "--cwd", root, "--provider", "mock", "--no-session", "--json", "Say hello",
+    "run", "--cwd", root, "--provider", "openai-compatible", "--no-session", "--json", "Say hello",
   ]);
   assert.equal(untrusted.code, 0, untrusted.stderr);
   assert.match(untrusted.stderr, /ignored security-sensitive project settings/);
   assert.equal(existsSync(marker), false);
 
   const trusted = await invoke([
-    "run", "--cwd", root, "--provider", "mock", "--no-session", "--json",
+    "run", "--cwd", root, "--provider", "openai-compatible", "--no-session", "--json",
     "--trust-project", "Say hello",
   ]);
   assert.equal(trusted.code, 0, trusted.stderr);
@@ -262,7 +271,7 @@ test("checkpoint create and rewind restore a workspace file", async (t) => {
 });
 
 test("manual and run checkpoints both apply configured deny paths", async (t) => {
-  const root = await workspace(t);
+  const root = await workspace(t, true);
   await mkdir(process.env.PENGUIN_HOME);
   await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
     version: 1, sandbox: { denyPaths: ["secret.txt"] },
@@ -271,7 +280,7 @@ test("manual and run checkpoints both apply configured deny paths", async (t) =>
   await writeFile(join(root, "secret.txt"), "exclude");
   const manual = await invoke(["checkpoint", "create", "--cwd", root, "--json"]);
   assert.equal(manual.code, 0, manual.stderr);
-  const run = await invoke(["run", "--cwd", root, "--provider", "mock", "--checkpoint", "--json", "say hello"]);
+  const run = await invoke(["run", "--cwd", root, "--provider", "openai-compatible", "--checkpoint", "--json", "say hello"]);
   assert.equal(run.code, 0, run.stderr);
   const listed = await invoke(["checkpoint", "list", "--cwd", root, "--json"]);
   const checkpoints = JSON.parse(listed.stdout);

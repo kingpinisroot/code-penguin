@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.2.4-blue?style=for-the-badge" alt="Version 0.2.4" />
+  <img src="https://img.shields.io/badge/Version-0.2.5-blue?style=for-the-badge" alt="Version 0.2.5" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -27,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early release (`0.2.4`). The permission layer is enforced by the
+> Status: early release (`0.2.5`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -68,7 +68,7 @@ uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 
 ```sh
-sudo apt install ./code-penguin-desktop_0.2.4_amd64.deb
+sudo apt install ./code-penguin-desktop_0.2.5_amd64.deb
 ```
 
 The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
@@ -76,13 +76,12 @@ with Node.js 20+ and Bun 1.4.5+ on `PATH`. Desktop runs with its bundled Electro
 From a checkout, use Node.js 22.12+, Bun 1.4.5+, and `librsvg2-bin`. Run `npm ci`, then build with
 `npm run package:deb`. The result is under `dist/packages/`.
 
-Use the sidebar workspace picker to open a project. Settings lets you add
-provider profiles, discover or enter model IDs, configure fallback order,
-and set permission and sandbox defaults.
-Enter an API key to protect it with the Linux keyring. With a custom endpoint,
-add an explicit key if authentication is required. The Harness default option
-uses the CLI's configuration and environment. Add an Offline mock provider
-with model ID `mock` to try the app without network access.
+Use the sidebar workspace picker to open a project. In **Settings → Providers & Models**,
+choose **Add provider** and enter a name, an API base URL, an API key if required,
+and one or more model IDs. Each provider has its own endpoint, key and model
+list. Code Penguin encrypts saved keys using the system keyring. Choose a
+default provider, model, permission mode, and optional fallback order on the
+same page. **Harness configuration** uses the CLI's settings and environment.
 
 The desktop shares the CLI's saved chats. It stores provider profiles and
 desktop defaults separately. Chat shows tool calls and approvals as they
@@ -105,8 +104,8 @@ penguin run --json "Run the test suite and summarize"  # CI / scripts
 ```
 
 The default provider is DeepSeek (`deepseek-chat`, `https://api.deepseek.com/v1`).
-Use `--provider openai-compatible --base-url ... --model ...`, `--provider anthropic`,
-`--provider ollama`, or `--provider mock` for a deterministic offline smoke test.
+Use `--provider openai-compatible --base-url ... --model ...` for a compatible endpoint.
+The `anthropic` and `ollama` aliases remain available in the CLI.
 See [Providers](#providers) and `penguin config show`.
 
 When a tool needs approval, the CLI asks on a TTY. In non-interactive mode an
@@ -116,8 +115,7 @@ read-only. Protected shell modes require Bubblewrap. The denylist remains a sepa
 
 ## What it does
 
-- **One model/tool loop** for any OpenAI-compatible endpoint, plus Anthropic and
-  a deterministic mock provider.
+- **One model/tool loop** for OpenAI-compatible endpoints and the Anthropic Messages API.
 - **Agent tools:** `bash`, `readFile`, `writeFile`, `editFile`, `applyPatch`
   (Codex-style patch with rollback), `glob`, `grep`, and `listFiles`.
 - **Workspace confinement:** file tools resolve paths against the workspace and
@@ -170,7 +168,7 @@ Useful `run` flags:
 | Flag | Meaning |
 | --- | --- |
 | `-C, --cwd <dir>` | Workspace directory |
-| `--provider <name>` | `mock`, `deepseek`, `openai`, `openai-compatible`, `anthropic`, `ollama` |
+| `--provider <name>` | `deepseek`, `openai`, `openai-compatible`, `anthropic`, `ollama` |
 | `--model <name>` | Model name |
 | `--base-url <url>` | Provider endpoint |
 | `--permission-mode <mode>` | `default`, `plan`, `accept-edits`, `bypass` |
@@ -193,7 +191,7 @@ Exit codes: `0` completed, `1` configuration/runtime failure or turn limit, and
 ### Headless JSON
 
 ```sh
-penguin run --json --provider mock --no-session "say hello"
+penguin run --json --no-session "say hello"
 ```
 
 returns one object shaped like:
@@ -202,8 +200,8 @@ returns one object shaped like:
 {
   "type": "result",
   "success": true,
-  "content": "Done (mock response).",
-  "model": "mock",
+  "content": "Hello!",
+  "model": "deepseek-chat",
   "turns": 1,
   "usage": { "promptTokens": 0, "completionTokens": 0 },
   "stopReason": "complete"
@@ -286,11 +284,9 @@ Example settings. Put this in `~/.penguin/penguin.json`, or in a project's
 | `openai-compatible` | configured `baseUrl` | `model.apiKeyEnv` / `PENGUIN_API_KEY` |
 | `anthropic` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | `ollama` | `http://127.0.0.1:11434/v1` | none |
-| `mock` | none | none |
 
 The provider layer supports tool calls, retry on transient HTTP statuses, request
-timeouts, and redacted error messages. Use `--provider mock` for offline checks;
-it is not a real model and only follows a few deterministic prompts used by tests.
+timeouts, and redacted error messages.
 
 ## Security model
 
@@ -313,14 +309,16 @@ Code Penguin has two independent layers:
   require approval unless already denied. Explicit `ask` rules also apply to
   tools that normally run without a prompt.
 - **Shell isolation:** Ubuntu/Linux amd64 uses Bubblewrap in `workspace-write`
-  and `read-only` modes. The project is mounted at `/workspace`, shell networking
-  is blocked by default, and launcher failures block execution. `off` explicitly
+  and `read-only` modes. The project is mounted at `/workspace` and launcher
+  failures block execution. Desktop uses host networking for ordinary runs.
+  CLI shell networking is blocked by default. `off` explicitly
   uses the host. Install the distro `bubblewrap` package and run `penguin doctor`
   from the project directory to check the real configuration.
 - **Built-in tools and extensions:** file tools use project or attached-source
   path checks. Shell hooks and local MCP servers follow the shell policy.
-  External MCP requires explicit user opt-in in workspace-write mode. Remote
-  MCP and provider requests originate in the application process.
+  Desktop permits configured MCP integrations in workspace-write mode. CLI
+  users can opt in through the harness configuration. Remote MCP and provider
+  requests originate in the application process.
 - Project configuration is untrusted by default. Hooks, MCP servers, provider
   routing, permission policy, and stricter sandbox settings in
   `.penguin/settings.json` require `--trust-project`. A trusted project can

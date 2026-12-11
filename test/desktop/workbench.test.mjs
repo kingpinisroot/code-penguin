@@ -56,12 +56,15 @@ async function browserPage(t, profile) {
   return { send, evaluate };
 }
 
-test("sandbox settings report saved enforcement and keep unsaved runtime grants during a probe",
+test("Settings combines behavior and keeps desktop sandbox policy fixed around internal grants",
   { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "penguin-sandbox-settings-"));
     const workspace = join(root, "project");
     const home = join(root, "state");
-    await mkdir(workspace);
+    await Promise.all([mkdir(workspace), mkdir(home)]);
+    const userFile = join(home, "penguin.json");
+    await writeFile(userFile, JSON.stringify({ sandbox: { network: "blocked", allowExternalMcp: false,
+      denyPaths: ["private.txt"], runtimeExecutables: ["/usr/bin/true"] } }));
     const previous = process.env.PENGUIN_HOME;
     process.env.PENGUIN_HOME = home;
     t.after(async () => {
@@ -73,43 +76,49 @@ test("sandbox settings report saved enforcement and keep unsaved runtime grants 
     t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.navigate", { url });
-    await waitFor(() => evaluate(`!document.querySelector("#new").disabled`), "desktop bootstrap");
+    await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click();`);
     const form = 'document.querySelector("#sandbox-settings")';
-    const field = `${form}.elements.runtimeExecutables`;
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
-    const probe = () => evaluate('document.querySelector("#probe-sandbox").click()');
-    const save = () => evaluate(`${form}.requestSubmit()`);
-    const setGrant = (value) => evaluate(`${field}.value = ${JSON.stringify(value)}`);
-    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Test the saved settings"), "unverified sandbox");
-    assert.match(await status("sandbox-mcp-status"), /blocked by the saved policy/);
-    assert.equal(await evaluate('document.querySelector("#sandbox-diagnostic").getAttribute("role")'), "status");
-
-    await setGrant("relative/tool");
-    await probe();
-    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Full enforcement verified"), "successful probe");
-    assert.equal(await evaluate(`${field}.value`), "relative/tool");
-    await save();
-    await waitFor(async () => (await status("sandbox-save-error")).includes("absolute paths"), "inline runtime path error");
-    assert.equal(await evaluate(`${field}.value`), "relative/tool");
-
-    const missing = join(root, "missing-runtime");
-    await setGrant(missing);
-    await evaluate(`${form}.elements.allowExternalMcp.checked = true`);
-    await save();
-    await waitFor(async () => (await status("sandbox-mcp-status")).includes("HTTP MCP enforcement is partial"), "HTTP enforcement");
-    assert.match(await status("runtime-sandbox-summary"), /Shell network blocked/);
-    assert.equal(await status("sandbox-save-error"), "");
-    await probe();
-    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Isolation test blocked"), "blocked probe");
-    assert.ok((await status("sandbox-diagnostic")).includes(missing));
-
-    await evaluate(`${form}.elements.mode.value = "off"; ${form}.elements.allowExternalMcp.checked = false`);
-    await save();
-    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Partial enforcement"), "host enforcement");
-    assert.match(await status("runtime-sandbox-summary"), /Host execution/);
+    assert.deepEqual(await evaluate(`[...${form}.elements].map(control => control.name).filter(Boolean)`), ["mode"]);
+    await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
     assert.match(await status("sandbox-mcp-status"), /Configured MCP integrations are allowed/);
-    assert.equal(await evaluate(`${field}.value`), missing);
+    await evaluate('document.querySelector("#probe-sandbox").click()');
+    await waitFor(async () => (await status("sandbox-diagnostic")).includes("Full enforcement verified"), "successful probe");
+    await evaluate(`${form}.elements.mode.value = "off"; ${form}.requestSubmit()`);
+    await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host execution"), "saved shell mode");
+    const saved = JSON.parse(await readFile(userFile, "utf8"));
+    assert.deepEqual(saved.sandbox, { mode: "off", network: "blocked", allowExternalMcp: false,
+      denyPaths: ["private.txt"], runtimeExecutables: ["/usr/bin/true"] });
+
+    await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
+    assert.ok(await evaluate(`document.querySelector("#agent-settings").offsetHeight > 0 &&
+      document.querySelector("#project-behavior").offsetHeight > 0`));
+    const checkboxAlignment = () => evaluate(`(() => {
+      const field = document.querySelector('#project-behavior input[type="checkbox"]');
+      const instructions = document.querySelector("#project-behavior textarea").getBoundingClientRect();
+      const bounds = field.getBoundingClientRect();
+      const label = field.parentElement.getBoundingClientRect();
+      return bounds.width === 15 && bounds.height === 15 && bounds.left === instructions.left &&
+        Math.abs(bounds.top - label.top - 2.5) <= 1;
+    })()`);
+    assert.ok(await checkboxAlignment());
+    await send("Emulation.setDeviceMetricsOverride", { width: 520, height: 600, deviceScaleFactor: 1, mobile: false });
+    await waitFor(() => evaluate("innerWidth === 520"), "narrow Settings");
+    assert.ok(await checkboxAlignment());
+    await evaluate(`(() => {
+      const project = document.querySelector("#project-behavior");
+      project.elements.instructions.value = "Keep the fixture focused.";
+      project.elements.loadInstructionFiles.checked = false;
+      project.requestSubmit();
+    })()`);
+    await waitFor(async () => (await status("alert")).includes("Settings saved."), "saved project behavior");
+    await evaluate("window.previousPage = true");
+    await send("Page.reload");
+    await waitFor(() => evaluate(`!window.previousPage && document.querySelector("#new")?.disabled === false`), "desktop reload");
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="behavior"]').click()`);
+    await waitFor(() => evaluate(`document.querySelector("#project-behavior")?.elements.instructions.value === "Keep the fixture focused."`), "reloaded project behavior");
+    assert.equal(await evaluate(`document.querySelector("#project-behavior").elements.loadInstructionFiles.checked`), false);
   });
 
 test("workbench scrolls without chrome and keeps live reasoning on navigable response variants",
@@ -206,8 +215,8 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     });
 
     let appearance;
-    const profile = { id: "profile-fixture", label: "Fixture provider", kind: "openai", baseUrl: endpoint + "/v1",
-      models: ["o3-mini", "manual-model", "fallback-model"], manualModels: ["manual-model"] };
+    const profile = { id: "profile-fixture", label: "Fixture provider", adapter: "openai", baseUrl: endpoint + "/v1",
+      models: ["o3-mini", "manual-model", "fallback-model"] };
     const defaults = { provider: profile.id, model: "o3-mini", fallbacks: [{ provider: profile.id, model: "fallback-model" }] };
     const { url, server } = await startDesktop({ cwd: workspace,
       preferences: { get: () => ({ projects, activeProjectId: projectId, appearance, providers: [profile], defaults }),
@@ -334,11 +343,11 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.match(await evaluate(`document.querySelector("#mcp-catalog-list").textContent`), /Configured and disabled.*BRAVE_API_KEY/);
     const callsBeforeProbe = mcpRequests;
     await evaluate(`document.querySelector("#mcp-configured-tab").click(); document.querySelector("#discover").click();`);
-    await waitFor(() => evaluate(`document.querySelector("#servers").textContent.includes("Blocked by sandbox policy")`), "blocked connection state");
-    assert.equal(mcpRequests, callsBeforeProbe);
+    await waitFor(() => evaluate(`document.querySelector("#servers").textContent.includes("Connected at last check")`), "real MCP check");
+    assert.ok(mcpRequests > callsBeforeProbe);
     assert.equal(await evaluate(`document.querySelector("#mcp-catalog-list a").protocol`), "https:");
     await evaluate(`document.querySelector('[data-view="settings"]').click()`);
-    await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
+    await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#agent-settings input[type="checkbox"]'), input => input.checked)`),
       [false, true, true, true, true]);
@@ -356,13 +365,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
     await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#probe-sandbox").click()`);
     await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes("Full enforcement verified")`), "sandbox diagnostic");
-    await evaluate(`const policy = document.querySelector("#sandbox-settings");
-      policy.elements.allowExternalMcp.checked = true;
-      policy.requestSubmit();`);
-    await waitFor(() => evaluate(`document.querySelector("#sandbox-mcp-status").textContent.includes("partial")`), "MCP policy approval");
-    await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#discover").click();`);
-    await waitFor(() => evaluate(`document.querySelector("#servers").textContent.includes("Connected at last check")`), "real MCP check");
-    assert.ok(mcpRequests > callsBeforeProbe);
+    assert.match(await evaluate(`document.querySelector("#sandbox-mcp-status").textContent`), /partial/);
     await evaluate(`document.querySelector('[data-view="settings"]').click();`);
     await evaluate(`document.querySelector('[data-settings="general"]').click();
       const picker = document.querySelector("#palette-color");
@@ -401,14 +404,14 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
     assert.ok(await evaluate(`document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="general"]').click();
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="providers"]').click();
       document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
     refreshModels.resolve();
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Model discovery failed")`), "model refresh error");
     await evaluate(`document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector("#providers").textContent.includes("discovered-model")`), "model refresh success");
-    assert.deepEqual(profile.models, ["manual-model", "discovered-model", "fallback-model", "o3-mini"]);
+    assert.deepEqual(profile.models, ["o3-mini", "manual-model", "fallback-model", "discovered-model"]);
     await evaluate(`document.querySelector('[data-view="chat"]').click()`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");

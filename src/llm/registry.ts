@@ -14,18 +14,15 @@ import {
   type ProviderSetup,
   type ProviderSpec,
 } from "./provider.js";
-import { createMockProvider, MockLlmProvider } from "./localMock.js";
 import { OpenAICompatibleProvider } from "./openaiCompatible.js";
 import { AnthropicProvider } from "./anthropic.js";
 import { routeProviders, type ProviderTarget } from "./routing.js";
 
 export { ConfigError };
 export type { LlmProvider, LlmProviderTool, ProviderSpec } from "./provider.js";
-export type { MockLlmProvider };
 
 /** All provider aliases accepted by the registry. */
 export const PROVIDER_ALIASES = [
-  "mock",
   "openai-compatible",
   "openai",
   "deepseek",
@@ -88,9 +85,17 @@ interface OpenAICompatibleDefaults {
   requiredKey: boolean;
 }
 
+const baseUrls = new Map<string, (env: EnvLike) => string>();
+
+export function legacyProviderBaseUrl(provider: string, env: EnvLike = process.env): string | undefined {
+  return baseUrls.get(provider)?.(env);
+}
+
 function openAICompatibleFactory(defaults: OpenAICompatibleDefaults) {
+  const defaultBaseUrl = (env: EnvLike) => envValue(env, ...defaults.baseUrlEnvs) ?? defaults.defaultBaseUrl;
+  baseUrls.set(defaults.id, defaultBaseUrl);
   return async (spec: ProviderSpec = {}, env: EnvLike = process.env): Promise<ProviderSetup> => {
-    const baseUrl = spec.baseUrl ?? envValue(env, ...defaults.baseUrlEnvs) ?? defaults.defaultBaseUrl;
+    const baseUrl = spec.baseUrl ?? defaultBaseUrl(env);
     const apiKey = defaults.requiredKey
       ? requireApiKey(defaults.id, spec, env, defaults.keyFallbacks)
       : spec.apiKey ?? readApiKey(env, spec.apiKeyEnv, defaults.keyFallbacks);
@@ -104,12 +109,6 @@ function openAICompatibleFactory(defaults: OpenAICompatibleDefaults) {
     return { provider, model, baseUrl };
   };
 }
-
-// Deterministic mock provider (no network, no API key).
-PROVIDER_REGISTRY["mock"] = async (spec = {}): Promise<ProviderSetup> => {
-  const model = spec.model ?? spec.name ?? "mock";
-  return { provider: createMockProvider(), model, baseUrl: spec.baseUrl };
-};
 
 // Generic OpenAI-compatible endpoint (OpenAI, vLLM, OpenRouter, local gateways).
 // No key is required: local gateways legitimately run unauthenticated.
@@ -157,12 +156,14 @@ PROVIDER_REGISTRY["ollama"] = openAICompatibleFactory({
 });
 
 // Anthropic Messages API.
+const anthropicBaseUrl = (env: EnvLike) => envValue(env, "PENGUIN_ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com";
+baseUrls.set("anthropic", anthropicBaseUrl);
 PROVIDER_REGISTRY["anthropic"] = async (
   spec: ProviderSpec = {},
   env: EnvLike = process.env,
 ): Promise<ProviderSetup> => {
   const baseUrl =
-    spec.baseUrl ?? envValue(env, "PENGUIN_ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com";
+    spec.baseUrl ?? anthropicBaseUrl(env);
   const apiKey = requireApiKey("anthropic", spec, env, [
     "ANTHROPIC_API_KEY",
     "PENGUIN_API_KEY",
@@ -171,6 +172,36 @@ PROVIDER_REGISTRY["anthropic"] = async (
   const provider = new AnthropicProvider({ baseUrl, apiKey, defaultModel: model });
   return { provider, model, baseUrl };
 };
+
+export function normalizeProviderEndpoint(value: string): string {
+  let url: URL;
+  try { url = new URL(value); }
+  catch { throw new ConfigError("Enter a complete HTTP or HTTPS provider URL."); }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
+    throw new ConfigError("Use an HTTP or HTTPS provider URL without credentials, query, or fragment.");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+/** Determine the wire protocol from the endpoint. Legacy profiles may pin an adapter. */
+export function endpointAdapter(baseUrl: string): typeof PROVIDER_ALIASES[number] {
+  const url = new URL(baseUrl);
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (!pathname.endsWith("/chat/completions") && (url.hostname === "api.anthropic.com" || pathname.endsWith("/messages"))) {
+    return "anthropic";
+  }
+  if (url.hostname === "api.openai.com") return "openai";
+  if (url.hostname === "api.deepseek.com") return "deepseek";
+  return "openai-compatible";
+}
+
+export function endpointProvider(baseUrl: string, model: string, apiKey?: string, adapter = endpointAdapter(baseUrl)): LlmProvider {
+  if (adapter === "anthropic") {
+    if (!apiKey) throw new ConfigError("This Messages API endpoint requires an API key.");
+    return new AnthropicProvider({ baseUrl, defaultModel: model, apiKey });
+  }
+  return new OpenAICompatibleProvider({ id: adapter, baseUrl, defaultModel: model, apiKey });
+}
 
 /**
  * Resolve an optional config spec into a configured provider and model.

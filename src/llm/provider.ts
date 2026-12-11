@@ -1,6 +1,6 @@
 // PENGUIN: normalized LLM provider contract, provider resolution, and registry.
 // The contract is provider-agnostic: every concrete provider (OpenAI-compatible,
-// Anthropic, mock) returns the same normalized shape so the agent loop never
+// Anthropic) returns the same normalized shape so the agent loop never
 // needs to know which backend it is talking to.
 
 import type { ReasoningMode } from "./reasoning.js";
@@ -182,8 +182,6 @@ export function defaultModelFor(alias: string): string {
       return "deepseek-chat";
     case "ollama":
       return "llama3";
-    case "mock":
-      return "mock";
     case "anthropic":
       return "claude-sonnet-4-5";
     default:

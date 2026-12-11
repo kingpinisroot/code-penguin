@@ -54,6 +54,7 @@ export interface SessionEvent {
 export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
   const settings: ChatSettings = {};
   for (const event of events) if (event.type === "meta" && event.chatSettings) Object.assign(settings, event.chatSettings);
+  if (settings.model?.provider === "mock") settings.model = null;
   return settings;
 }
 
@@ -661,7 +662,7 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
   const resolvedWorkspace =
     workspace ?? String((meta as Record<string, unknown>).workspace ?? "");
   const resolvedModel =
-    String((meta as Record<string, unknown>).model ?? "mock");
+    String((meta as Record<string, unknown>).model ?? "unknown");
 
   const session: Session = {
     id,

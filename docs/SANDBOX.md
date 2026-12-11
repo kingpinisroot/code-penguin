@@ -1,6 +1,6 @@
 # Linux sandbox and agent runtime
 
-Code Penguin 0.2.3 routes Bash, shell hooks, plugin hooks and stdio MCP through one sandbox contract. In protected modes Bubblewrap is the Linux provider. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → Security & Sandbox → Test isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure. Host mode is a separate explicit choice and reports partial enforcement.
+Code Penguin 0.2.3 routes Bash, shell hooks, plugin hooks and stdio MCP through one sandbox contract. In protected modes Bubblewrap is the Linux provider. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → Security & Sandbox → Test saved isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure. Host mode is a separate explicit choice and reports partial enforcement.
 
 Bubblewrap manages the mount and namespace lifecycle without a privileged
 application helper. Raw `unshare` would leave mount setup and teardown in the
@@ -10,7 +10,7 @@ deployment requirements for a per-command desktop tool.
 
 ## Isolation and policy
 
-| Mode | Shell workspace | Network by default |
+| Mode | Shell workspace | CLI network by default |
 | --- | --- | --- |
 | `workspace-write` | Read and write under `/workspace` | Separate network namespace |
 | `read-only` | Read-only under `/workspace` | Separate network namespace |
@@ -35,7 +35,12 @@ managers with external stores can use copy-based imports to keep dependency
 files available inside the workspace. The launcher still checks the workspace
 inspection budget and fails closed if the kernel refuses a mount.
 
-Owner settings and explicit CLI choices control shell mode, network access, MCP opt-in, and exact runtime executable grants. Trusted project settings may tighten access with read-only mode, blocked networking, or extra denies. They cannot select host execution, enable host networking or external MCP, add runtime executable grants, or replace user agent preferences.
+Desktop uses host networking for normal shell runs and enables configured MCP
+integrations in workspace-write mode. Plan runs retain their read-only and
+private network policy. Denied paths and runtime executable grants are still
+read from owner configuration. For CLI runs, owner settings control network
+access and MCP opt-in, and trusted project settings may tighten network access.
+Trusted project settings can also request read-only mode or add denied paths.
 
 Run cancellation skips unstarted lifecycle hooks and terminates the running hook
 group. Bubblewrap's PID namespace also contains its descendants. In explicit
@@ -52,4 +57,4 @@ The [versioned core prompt](../src/runtime/prompt.ts) is maintained in source an
 3. **Project** contains repository context, selected sources, memory guidance and optional project `AGENTS.md` and `PENGUIN.md`. A project with a folder can save its context under `projectContext` in `.penguin/settings.json`.
 4. **Task** contains the permission mode, shell policy, available tools, continuation state, helper role and skill context. The current request is sent as the user message.
 
-User settings persist in `$PENGUIN_HOME/penguin.json` under `agent` and `sandbox`. Omitted settings use defaults, including autonomy 50 and adaptive communication. Autonomy and planning controls influence model behavior. Approval and OS enforcement stay outside the prompt. Desktop and CLI use the same assembly path. Local API clients can read `GET /api/runtime/settings` and patch one of `agent`, `projectContext`, or `sandbox` at a time. The optional `projectId` selects a project and `probe=true` requests a real isolation check. Desktop Run Defaults can select a shell mode and approvals for desktop runs. The diagnostics resolve these overrides using the same builder as execution.
+User settings persist in `$PENGUIN_HOME/penguin.json` under `agent` and `sandbox`. Omitted settings use defaults, including autonomy 50 and adaptive communication. Autonomy and planning controls influence model behavior. Approval and OS enforcement stay outside the prompt. Desktop and CLI use the same assembly path. Local API clients can read `GET /api/runtime/settings` and patch one of `agent`, `projectContext`, or `sandbox` at a time. The optional `projectId` selects a project and `probe=true` requests a real isolation check. Desktop shell isolation is under **Security & Sandbox**. Default approvals are under **Providers & Models**. Diagnostics resolve these settings using the same builder as execution.

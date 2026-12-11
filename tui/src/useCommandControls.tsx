@@ -161,7 +161,6 @@ export function useCommandControls(options: Options) {
         }, current?.model);
       });
     };
-    if (provider === "mock") { run(() => validate({ model: "mock" })); return; }
     prompt("Endpoint · " + provider, "Enter an HTTP(S) base URL, or leave blank for the provider default.", (baseUrl) => {
       const endpoint = { baseUrl: baseUrl || undefined };
       picker("Credentials · " + provider, [

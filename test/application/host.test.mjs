@@ -51,7 +51,7 @@ test("operation IDs and backend run IDs deduplicate reconnect retries, including
   const host = runApplicationHost({ stdin: input, stdout: output, stderr: new PassThrough(), cwd, env: process.env, penguinHome: home }, async (options) => {
     calls++;
     const target = await options.desktop.providerTarget.resolve();
-    assert.equal(target.provider.id, "mock");
+    assert.equal(target.provider.id, "openai-compatible");
     assert.equal(target.model, "fixture-model");
     options.stderr.write("Provider refused the fixture model. Select another model.\n");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -70,7 +70,7 @@ test("operation IDs and backend run IDs deduplicate reconnect retries, including
     const initialized = await waitFor((item) => item.id === "req-init");
     const request = {
       type: "startRun",
-      payload: { projectId: initialized.data.activeProjectId, operationId: "operation-12345678", prompt: "hello", provider: "mock", model: "fixture-model" },
+      payload: { projectId: initialized.data.activeProjectId, operationId: "operation-12345678", prompt: "hello", provider: "openai-compatible", model: "fixture-model" },
     };
     input.write(JSON.stringify({ ...request, id: "req-run-1" }) + "\n");
     input.write(JSON.stringify({ ...request, id: "req-run-2" }) + "\n");
@@ -85,7 +85,7 @@ test("operation IDs and backend run IDs deduplicate reconnect retries, including
     assert.match(finished.data.value.error, /Provider refused the fixture model/);
     input.write(JSON.stringify({ id: "load", type: "loadSession", payload: { sessionId: first.data.sessionId } }) + "\n");
     const loaded = await waitFor((item) => item.id === "load");
-    assert.deepEqual(loaded.data.modelSelection, { provider: "mock", model: "fixture-model" });
+    assert.deepEqual(loaded.data.modelSelection, { provider: "openai-compatible", model: "fixture-model" });
     input.write(JSON.stringify({ id: "req-stop", type: "shutdown" }) + "\n");
     await host;
   } finally {

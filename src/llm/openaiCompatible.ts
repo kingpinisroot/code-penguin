@@ -60,7 +60,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
   constructor(opts: OpenAICompatibleOptions) {
     if (!opts.baseUrl) throw new Error("OpenAICompatibleProvider: baseUrl is required");
     this.id = opts.id ?? "openai-compatible";
-    this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = opts.baseUrl.replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
     this.apiKey = opts.apiKey;
     this.defaultModel = opts.defaultModel ?? "gpt-4o-mini";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;

@@ -43,7 +43,7 @@ from configuration.
 | `src/llm/openaiCompatible.ts` | OpenAI-compatible HTTP provider, retries, redacted errors |
 | `src/llm/anthropic.ts` | Anthropic Messages provider |
 | `src/llm/routing.ts` | Per-turn provider fallback and transport retry policy |
-| `src/llm/localMock.ts` | Deterministic offline provider used by tests |
+| `src/desktop/providers.ts` | Desktop provider profiles, migration, and endpoint resolution |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
 | `src/sandbox/` | Immutable execution policy, provider contract, runtime grants, and Bubblewrap enforcement |
@@ -107,11 +107,17 @@ seccomp, trusted extension boundaries, and the layered prompt contract.
 
 ## Provider routing
 
-Leave Model IDs empty when adding a desktop provider to discover supported
-models. The editor accepts manual IDs for any endpoint and can explicitly
-refresh the list. OpenAI-compatible endpoints use their `/models` route.
-Anthropic model discovery follows pagination. Both reject redirects and use
-the provider's configured credential. [Anthropic Models API](https://platform.claude.com/docs/en/api/models/list)
+Desktop profiles store the endpoint and manually editable model IDs. Saving
+does not contact the endpoint. **Refresh model list** can append discovered
+models to the saved list. OpenAI-compatible endpoints use their `/models`
+route. Code Penguin uses the Anthropic Messages adapter for the official API
+and for explicit `/messages` endpoints. Discovery uses the configured credential
+and follows pagination for Anthropic. Both adapters reject redirects.
+
+Desktop migration preserves saved profile IDs and encrypted keys. Older
+profiles with a native protocol on a custom URL keep their adapter. Older
+profiles with an implicit URL resolve it from the previous provider defaults
+and keep their environment credential source until the endpoint or key changes.
 
 Desktop **Fallback order** saves up to ten provider and model pairs in order.
 The CLI accepts the same concept in trusted user configuration under
@@ -157,8 +163,8 @@ palette applies to the selected light, dark or system mode.
 Tests import TypeScript sources directly through `tsx` and exercise real child
 processes for bash, hooks, and MCP. Important suites include:
 
-- CLI end-to-end with the mock provider, sessions, approvals, checkpoints, and
-  JSON output (`test/cli/`)
+- CLI end-to-end against a deterministic local HTTP fixture, including sessions,
+  approvals, checkpoints, and JSON output (`test/cli/`)
 - agent loop permissions, plan mode, abort, compaction, and history validation
 - provider wire format against a local HTTP server, including error redaction
 - tool traversal/symlink rejection, atomic patch rollback, and command timeout

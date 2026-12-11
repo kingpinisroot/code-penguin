@@ -6,7 +6,7 @@ import {
 } from "../config/index.js";
 import { sanitizeSnippet } from "../llm/errors.js";
 import { defaultModelFor, resolveProvider, type ProviderSpec } from "../llm/provider.js";
-import { PROVIDER_ALIASES, configuredTarget } from "../llm/registry.js";
+import { PROVIDER_ALIASES, configuredTarget, normalizeProviderEndpoint } from "../llm/registry.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import { withFileLock } from "../util/fileLock.js";
 
@@ -37,18 +37,8 @@ function field(value: unknown, label: string, limit: number): string | undefined
   return value.trim() || undefined;
 }
 
-function endpoint(value: string): string {
-  let url: URL;
-  try { url = new URL(value); }
-  catch { throw new Error("Enter a complete HTTP or HTTPS provider URL."); }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new Error("Use an HTTP or HTTPS provider URL without credentials, query, or fragment.");
-  }
-  return url.href.replace(/\/+$/, "");
-}
-
 function publicEndpoint(value: string | undefined): string | undefined {
-  try { return value ? endpoint(value) : undefined; }
+  try { return value ? normalizeProviderEndpoint(value) : undefined; }
   catch { return undefined; }
 }
 
@@ -152,7 +142,7 @@ export class ApplicationProviders {
     if (apiKeyEnv && !envKey) throw new Error("Set " + apiKeyEnv + " before opening the TUI, or enter a temporary API key.");
     const suppliedKey = apiKey ?? envKey;
     const current = this.spec(config, { provider, model: model ?? defaultModelFor(provider) });
-    const baseUrl = rawUrl ? endpoint(rawUrl) : current.baseUrl;
+    const baseUrl = rawUrl ? normalizeProviderEndpoint(rawUrl) : current.baseUrl;
     const previousUrl = current.baseUrl ?? (rawUrl ? await resolveProvider(current, this.env).then((value) => value.baseUrl).catch(() => undefined) : undefined);
     const custom = Boolean(rawUrl && baseUrl !== publicEndpoint(previousUrl));
     if (suppliedKey && (model?.includes(suppliedKey) || baseUrl?.includes(suppliedKey))) {
@@ -166,7 +156,7 @@ export class ApplicationProviders {
     };
     try {
       const resolved = await resolveProvider(spec, this.env);
-      const discovered = model ? [model] : provider === "mock" ? [resolved.model] : await resolved.provider.listModels?.();
+      const discovered = model ? [model] : await resolved.provider.listModels?.();
       const secrets = [suppliedKey, current.apiKey, spec.apiKeyEnv && this.env[spec.apiKeyEnv],
         ...Object.entries(this.env).filter(([key]) => /(?:api.?key|token|secret|password)/i.test(key)).map(([, value]) => value)]
         .filter((secret): secret is string => !!secret && secret.length >= 4);

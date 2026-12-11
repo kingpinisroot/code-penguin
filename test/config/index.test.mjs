@@ -267,3 +267,28 @@ test("project runtime configuration rejects symlinked settings", async () => {
   await fs.symlink(target, path.join(workspace, ".penguin", "settings.json"));
   await assert.rejects(loadConfig({ workspace, penguinHome }), /symlink/i);
 });
+
+test("stored offline provider entries are retired without losing real routes or model behavior", async () => {
+  const home = tmpDir();
+  await saveUserConfig(home, {
+    version: 1,
+    model: {
+      provider: "mock", name: "mock", baseUrl: "https://obsolete.test",
+      apiKeyEnv: "OBSOLETE_KEY", temperature: 0.1,
+      fallbacks: [{ provider: "mock", name: "mock" }, { provider: "anthropic", name: "valid" }],
+    },
+    profiles: {
+      local: { model: { provider: "mock", name: "mock" }, ui: { verbose: true } },
+      "code-penguin-connect-0123456789abcdef0123": { model: { provider: "mock", name: "mock" } },
+    },
+  });
+  const config = await loadConfig({ penguinHome: home, profile: "local", env: {} });
+  assert.equal(config.model.provider, DEFAULT_CONFIG.model.provider);
+  assert.equal(config.model.baseUrl, DEFAULT_CONFIG.model.baseUrl);
+  assert.equal(config.model.name, DEFAULT_CONFIG.model.name);
+  assert.equal(config.model.apiKeyEnv, DEFAULT_CONFIG.model.apiKeyEnv);
+  assert.equal(config.model.temperature, 0.1);
+  assert.deepEqual(config.model.fallbacks, [{ provider: "anthropic", name: "valid" }]);
+  assert.equal(config.ui.verbose, true);
+  assert.deepEqual(Object.keys(config.profiles), ["local"]);
+});

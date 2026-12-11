@@ -141,8 +141,8 @@ export function createSessionActions(options: {
         const config = await configFor(workspace);
         const saved = chatSettings(session?.events ?? []);
         const runId = session && await sessionRunOwner(penguinHome, session.id);
-        const provider = saved.model?.provider ?? config.model?.provider ?? "mock";
-        const model = saved.model?.model ?? config.model?.name ?? "mock";
+        const provider = saved.model?.provider ?? config.model?.provider ?? "openai-compatible";
+        const model = saved.model?.model ?? config.model?.name ?? "gpt-4o-mini";
         return { provider, model, runId, message: [`Workspace: ${workspace}`, `Session: ${session?.title || session?.id || "New conversation"}`,
           `Model: ${provider} / ${model}`, `Permissions: ${config.permissions?.mode ?? "default"}`, `Run: ${runId ? "active" : "idle"}`].join("\n") };
       }

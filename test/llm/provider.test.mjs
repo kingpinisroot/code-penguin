@@ -10,7 +10,7 @@ import {
   ProviderHttpError,
 } from "../../src/llm/openaiCompatible.ts";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
-import { MockLlmProvider } from "../../src/llm/localMock.ts";
+import { MockLlmProvider } from "../fixtures/localMock.ts";
 import { routeProviders } from "../../src/llm/routing.ts";
 import { reasoningCapabilities } from "../../src/llm/reasoning.ts";
 import {
@@ -507,19 +507,8 @@ test("createConfiguredProvider: defaults, env model, unknown provider and missin
   );
 });
 
-test("createConfiguredProvider: mock provider is normalized and deterministic", async () => {
-  const first = await createConfiguredProvider({ provider: "mock" }, {});
-  const second = await createConfiguredProvider({ provider: "mock" }, {});
-  assert.equal(first.model, "mock");
-  assert.equal(first.provider.id, "mock");
-
-  const messages = [{ role: "user", content: "ls src" }];
-  const a = await first.provider.chat({ messages });
-  const b = await second.provider.chat({ messages });
-  assert.deepEqual(a, b);
-  assert.deepEqual(a.toolCalls, [
-    { id: "mock-1", name: "bash", args: { command: "ls src" } },
-  ]);
+test("the removed offline provider cannot be resolved", async () => {
+  await assert.rejects(createConfiguredProvider({ provider: "mock" }, {}), /Unknown provider/);
 });
 
 test("Anthropic: body shape (system, tool results, max_tokens) and usage", async (t) => {

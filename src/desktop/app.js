@@ -133,7 +133,9 @@ function renderRuntimeSettings(data) {
   $("sandbox-mcp-status").textContent = httpMcpEnforcement
     ? `Configured MCP integrations are allowed. HTTP MCP enforcement is ${httpMcpEnforcement.status}. HTTP servers use the app’s network access outside the shell sandbox.`
     : "Configured MCP integrations are blocked by the saved policy.";
-  $("shell-mode-setting").hidden = Boolean(state.boot?.native);
+  const native = Boolean(state.boot?.native);
+  $("use-harness-isolation").hidden = !native;
+  if (native) $("sandbox-settings").elements.mode.value = data.sandbox.desktopMode;
   $("sandbox-save-error").textContent = "";
   $("sandbox-diagnostic").textContent = describeSandboxEnforcement(data.sandbox);
   describeAgentSettings();
@@ -203,9 +205,10 @@ function syncControls() {
   $("new").disabled = $("edit-attachments").disabled = $("attach").disabled = busy || !project;
   $("files-open").disabled = $("memory-open").disabled = !project;
   $("discover").disabled = busy || !project || !state.boot?.mcp.some((item) => !item.disabled);
-  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,[data-edit],.session")) {
+  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,#composer-settings button,[data-edit],.session")) {
     node.disabled = busy || (!node.matches(".session") && !state.boot?.native) ||
-      (node.matches("#add-note,#import-note") && !project);
+      (node.matches("#add-note,#import-note") && !project) ||
+      (node.id === "edit-fallbacks" && !profiles().length);
   }
   for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = busy;
   syncAppearance();
@@ -1288,11 +1291,9 @@ function syncAppearance() {
       Object.keys(paletteVariables).every((key) => draftPalette[key] === saved?.palette?.[key]));
 }
 
-const providerKinds = [["openai-compatible", "OpenAI-compatible"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["anthropic", "Anthropic"], ["ollama", "Ollama"], ["mock", "Offline mock"]];
 const profiles = () => state.boot?.preferences.providers ?? [];
 function providerOptions() {
-  const { cliProvider } = state.boot.defaults;
-  return [["", cliProvider ?? "Harness provider"], ...profiles().map((p) => [p.id, p.label])];
+  return [["", "Harness configuration"], ...profiles().map((p) => [p.id, p.label])];
 }
 function modelOptions(provider) {
   const modelList = profiles().find((item) => item.id === provider)?.models;
@@ -1312,7 +1313,7 @@ function reasoningPath() {
   const projectId = session?.projectId ?? activeProject()?.id;
   if (session?.id) params.set("session", session.id);
   if (projectId) params.set("projectId", projectId);
-  if ($("provider").value) params.set("provider", $("provider").value);
+  params.set("provider", $("provider").value);
   if ($("model").value) params.set("model", $("model").value);
   return `/api/reasoning?${params}`;
 }
@@ -1413,9 +1414,12 @@ function renderModel() {
     state.boot.model?.provider || "Provider";
   const model = chatModel?.model || $("model").selectedOptions[0]?.textContent || state.boot.model?.requested || "Provider default";
   const metadata = latestModel(state.session?.events, state.liveModel);
-  const providerKind = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value))?.kind ??
-    chatModel?.provider ?? state.boot.defaults.cliProvider;
-  const currentResponse = Boolean(state.liveModel) || (metadata?.providerId === providerKind && metadata?.requestedModel === model);
+  const chosenProvider = chatModel?.provider || $("provider").value || state.boot.defaults.cliProvider;
+  const profile = profiles().find(({ id }) => id === chosenProvider);
+  const sameProvider = profile
+    ? (metadata?.providerProfileId ? metadata.providerProfileId === profile.id : metadata?.providerName === profile.label)
+    : metadata?.providerId === chosenProvider;
+  const currentResponse = Boolean(state.liveModel) || (sameProvider && metadata?.requestedModel === model);
   const activeModel = currentResponse && metadata?.actualModel ? metadata.actualModel : model;
   $("provider-label").textContent = provider === activeModel ? "" : provider;
   $("model-label").textContent = activeModel;
@@ -1480,10 +1484,10 @@ function renderBoot() {
   $("policy").textContent = pretty({ sandbox: data.defaults.sandbox, approvals: data.permissions, projectTrusted: data.trustProject });
   choices($("default-provider"), providerOptions(), data.preferences.defaults?.provider);
   choices($("default-model"), modelOptions($("default-provider").value), data.preferences.defaults?.model);
-  for (const key of ["sandbox", "permission", "maxTurns"]) {
+  for (const key of ["permission", "maxTurns"]) {
     $("defaults").elements[key].value = data.preferences.defaults?.[key] ?? "";
   }
-  $("defaults").elements.enterToSend.value = String(data.defaults.enterToSend);
+  $("composer-settings").elements.enterToSend.value = String(data.defaults.enterToSend);
   for (const key of appearanceFields) {
     $("appearance").elements[key].value = data.appearance[key];
     document.documentElement.dataset[key] = data.appearance[key];
@@ -1622,7 +1626,7 @@ function renderPlugins() {
 function renderProviders() {
   const container = $("providers");
   container.replaceChildren(...profiles().map((profile) => {
-    const status = el("p", profile.modelDiscovery === "failed" ? "Model discovery failed. Saved models are still available." : undefined, "provider-refresh-status");
+    const status = el("p", undefined, "provider-refresh-status");
     status.setAttribute("role", "status");
     const refresh = editorButton("Refresh model list", async () => {
       if (state.busy) return;
@@ -1642,34 +1646,33 @@ function renderProviders() {
         if (updated) $("providers").querySelector(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
       }
     });
-    const row = record(profile.label, `${profile.models.join(", ")}${profile.hasKey ? " / Key saved" : ""}`,
+    const row = record(profile.label, profile.baseUrl || "Update the base URL to use this provider.",
       [refresh, editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
         modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")]);
     row.dataset.providerId = profile.id;
-    row.firstElementChild.append(status);
+    row.firstElementChild.append(el("small", `${profile.models.join(", ")}${profile.hasKey ? " · Key saved" : ""}`), status);
     return row;
   }));
   if (!profiles().length) container.append(el("p", "Add the providers and models you want available in chat.", "empty-row"));
 }
 
 function providerDialog(item) {
-  const editing = Boolean(item);
   const id = item?.id ?? "profile-" + crypto.randomUUID();
   const fields = [
-    field("Name", "label", item?.label, { required: true, placeholder: "My model provider" }),
-    field("Provider type", "protocol", item?.kind ?? "openai-compatible", { choices: providerKinds }),
-    field("Base URL", "baseUrl", item?.baseUrl, { type: "url", placeholder: "Provider default" }),
-    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, placeholder: "Leave blank to discover, or enter one model ID per line" }),
-    field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Use environment when blank" }),
+    field("Provider name", "label", item?.label, { required: true }),
+    field("Base URL", "baseUrl", item?.baseUrl, { type: "url", required: true, placeholder: "https://example.com/v1" }),
+    field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Optional for endpoints without authentication" }),
+    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" }),
   ];
-  if (item?.hasKey) fields.push(field("Clear saved API key", "clearKey", false, { type: "checkbox" }));
-  if (editing) fields.push(field("Refresh model list from provider", "discover", false, { type: "checkbox" }));
-  modal(editing ? "Edit provider" : "Add provider", "Save provider", async (form) => {
-    $("confirm").textContent = form.get("key") || !form.get("models").trim() || form.has("discover") ? "Checking models…" : "Saving…";
-    try { await save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey"), discover: form.has("discover") }); }
-    finally { $("confirm").textContent = "Save provider"; }
-  },
-  fields, state.boot.keyStorage ? "API keys are stored in the system keyring." : "Unlock a system keyring to save a key, or launch with an environment key.");
+  if (item?.hasKey) {
+    fields[2].append(el("small", "Enter a key for the new endpoint if you change the base URL.", "muted"));
+    const clear = field("Clear saved API key", "clearKey", false, { type: "checkbox" });
+    clear.prepend(clear.lastElementChild);
+    fields.push(clear);
+  }
+  modal(item ? "Edit provider" : "Add provider", "Save provider", (form) =>
+    save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") }),
+  fields, state.boot.keyStorage ? undefined : "Unlock a system keyring to save an API key.");
 }
 
 function editFallbacks() {
@@ -2471,12 +2474,25 @@ saveForm("prompt-settings", "agent", (fields) => ({
 saveForm("project-behavior", "projectContext", (fields) => ({
   instructions: fields.instructions.value, loadInstructionFiles: fields.loadInstructionFiles.checked,
 }));
-saveForm("sandbox-settings", "sandbox", (fields) => ({
-  ...(!state.boot?.native ? { mode: fields.mode.value } : {}),
-  network: fields.network.value, denyPaths: fields.denyPaths.value.split("\n").map((item) => item.trim()).filter(Boolean),
-  runtimeExecutables: fields.runtimeExecutables.value.split("\n").map((item) => item.trim()).filter(Boolean),
-  allowExternalMcp: fields.allowExternalMcp.checked,
-}));
+$("sandbox-settings").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const fieldset = form.querySelector("fieldset");
+  if (fieldset.disabled) return;
+  const mode = form.elements.mode.value;
+  $("sandbox-save-error").textContent = "";
+  fieldset.disabled = true;
+  try {
+    if (state.boot?.native) {
+      await save({ kind: "desktopSandbox", sandbox: mode });
+      await loadRuntimeSettings();
+      notice("Settings saved.");
+    } else await saveRuntimeSettings("sandbox", { mode });
+  } catch (error) {
+    $("sandbox-save-error").textContent = error.message;
+    fieldset.disabled = false;
+  }
+};
 $("reset-prompt").onclick = () => {
   saveRuntimeSettings("agent", { promptMode: "standard", customInstructions: "", workflowInstructions: "" })
     .catch((error) => notice(error.message));
@@ -2507,6 +2523,13 @@ $("defaults").onsubmit = async (event) => {
     renderBoot();
     await loadRuntimeSettings();
     notice("Run defaults saved.");
+  } catch (error) { notice(error.message); }
+};
+$("composer-settings").onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    await save({ kind: "composer", enterToSend: event.currentTarget.elements.enterToSend.value });
+    notice("Send shortcut saved.");
   } catch (error) { notice(error.message); }
 };
 $("appearance").oninput = () => {
@@ -2564,6 +2587,9 @@ $("appearance").onsubmit = async (event) => {
     syncAppearance();
   }
 };
+$("dialog").addEventListener("close", () => {
+  for (const field of $("dialog-body").querySelectorAll('input[type="password"]')) field.value = "";
+});
 $("add-provider").onclick = () => providerDialog();
 $("edit-fallbacks").onclick = editFallbacks;
 $("install-plugin").onclick = installPlugin;

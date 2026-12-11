@@ -1,4 +1,4 @@
-// PENGUIN: deterministic mock LLM provider for tests and offline runs.
+// PENGUIN: deterministic mock LLM provider for integration tests.
 // Maps a small set of natural-language prompts to real harness tool calls so
 // the loop can be exercised end-to-end without a network. The provider is
 // stateless: the same message history always produces the same response.
@@ -9,7 +9,7 @@ import type {
   LlmProvider,
   ProviderResponse,
   ProviderToolCall,
-} from "./provider.js";
+} from "../../src/llm/provider.js";
 
 export interface MockToolCall {
   name: string;
@@ -127,10 +127,3 @@ function interpolateArgs(
   }
   return result;
 }
-
-/** Deterministic factory for the registry. */
-export function createMockProvider(): MockLlmProvider {
-  return new MockLlmProvider();
-}
-
-export { FINAL_CONTENT as MOCK_FINAL_CONTENT };

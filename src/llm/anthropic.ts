@@ -68,6 +68,7 @@ export class AnthropicProvider implements LlmProvider {
   }
 
   private get messagesUrl(): string {
+    if (this.baseUrl.endsWith("/messages")) return this.baseUrl;
     return this.baseUrl.endsWith("/v1")
       ? `${this.baseUrl}/messages`
       : `${this.baseUrl}/v1/messages`;

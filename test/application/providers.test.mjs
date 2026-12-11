@@ -41,7 +41,7 @@ test("connect discovers and saves an environment-backed provider; selected model
   assert.doesNotMatch(await fs.readFile(path.join(home, "penguin.json"), "utf8"), /fixture-credential/);
   const catalog = await providers.catalog(reloaded);
   assert.ok(catalog.some(({ provider, model, available }) => provider === "openai-compatible" && model === "fixture-b" && available));
-  assert.ok(catalog.some(({ provider, model, available }) => provider === "mock" && model === "mock" && available));
+  assert.ok(catalog.every(({ provider }) => provider !== "mock"));
 
   const restarted = new ApplicationProviders(home, env);
   const model = parseModelSelection({ provider: " OPENAI-Compatible ", model: "fixture-b", connection: connected.connection });
@@ -54,16 +54,8 @@ test("connect discovers and saves an environment-backed provider; selected model
   assert.equal(calls[1].body.model, "fixture-b");
   assert.equal(calls[1].url, "https://provider.test/v1/chat/completions");
 
-  await providers.connect(reloaded, { provider: "mock", model: "local-mock" });
-  const afterChange = await loadConfig({ penguinHome: home, env });
-  const previous = await new ApplicationProviders(home, env).target(afterChange, model).resolve();
-  await previous.provider.chat({ messages: [{ role: "user", content: "Still the original endpoint" }] });
-  assert.equal(calls.at(-1).url, "https://provider.test/v1/chat/completions");
-  const restartedCatalog = await new ApplicationProviders(home, env).catalog(afterChange);
-  assert.ok(restartedCatalog.some(({ provider, model }) => provider === "mock" && model === "local-mock"));
-  assert.ok(restartedCatalog.some(({ provider, model }) => provider === "openai-compatible" && model === "fixture-a"));
-  assert.throws(() => new ApplicationProviders(home, { OPENAI_API_KEY: "unrelated" }).target(afterChange, model), /Set FIXTURE_PROVIDER_KEY/);
-  const secondEndpoint = await providers.connect(afterChange, {
+  assert.throws(() => new ApplicationProviders(home, { OPENAI_API_KEY: "unrelated" }).target(reloaded, model), /Set FIXTURE_PROVIDER_KEY/);
+  const secondEndpoint = await providers.connect(reloaded, {
     provider: "openai-compatible", baseUrl: "https://another-provider.test/v1", apiKeyEnv: "FIXTURE_PROVIDER_KEY", model: "fixture-b",
   });
   assert.notEqual(secondEndpoint.connection, connected.connection);
@@ -93,7 +85,7 @@ test("a failed connection is actionable and never saves or echoes pasted credent
     provider: "openai-compatible", baseUrl: "https://name:secret@provider.test/v1",
   }), /without credentials/);
   assert.throws(() => parseModelSelection({ provider: "unknown", model: "fixture" }), /Choose a supported provider/);
-  assert.throws(() => parseModelSelection({ provider: "mock", model: "a\nb" }), /invalid/);
+  assert.throws(() => parseModelSelection({ provider: "openai-compatible", model: "a\nb" }), /invalid/);
 });
 
 test("a manual model keeps a pasted key in the current backend only", async (t) => {

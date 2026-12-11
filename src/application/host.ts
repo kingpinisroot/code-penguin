@@ -92,7 +92,7 @@ export async function runApplicationHost(options: {
           const activeProject = registry.projects.find((item) => item.id === registry.activeProjectId);
           const config = await loadConfig({ penguinHome, workspace: activeProject?.workspace ?? cwd, env, trustProject });
           data = { version: TUI_PROTOCOL_VERSION, projects: registry.projects, activeProjectId: registry.activeProjectId,
-            provider: config.model?.provider ?? "mock", model: config.model?.name ?? "mock" };
+            provider: config.model?.provider ?? "openai-compatible", model: config.model?.name ?? "gpt-4o-mini" };
           break;
         }
         case "listSessions": {
@@ -105,7 +105,7 @@ export async function runApplicationHost(options: {
           const session = await sessionByPayload(payload);
           const config = await projectConfig(payload, session);
           data = { ...session, ...sessionHistoryActions(session.events), events: selectedSessionEvents(session.events).map(({ event }) => event), modelSelection: temporarySelections.get(session.id) ?? chatSettings(session.events).model ?? {
-            provider: config.model?.provider ?? "mock", model: config.model?.name ?? session.model,
+            provider: config.model?.provider ?? "openai-compatible", model: config.model?.name ?? session.model,
           } };
           break;
         }
@@ -328,7 +328,7 @@ export async function runApplicationHost(options: {
     if (!project) throw new Error("Project no longer exists.");
     const workspace = project.workspace ?? cwd;
     const config = await loadConfig({ penguinHome, workspace, env });
-    return createSession({ workspace, projectId, penguinHome, model: String(model ?? config.model?.name ?? "mock"), title: "New session" });
+    return createSession({ workspace, projectId, penguinHome, model: String(model ?? config.model?.name ?? "gpt-4o-mini"), title: "New session" });
   };
   send({ type: "event", event: "ready", data: { version: TUI_PROTOCOL_VERSION } });
   let requestQueue = Promise.resolve();

@@ -775,8 +775,9 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .fields label, #dialog label { display: grid; gap: 5px; font-size: 13px; }
 :is(.fields, #dialog) label:has(input[type="checkbox"]) { display: flex; align-items: center; }
 input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
-#defaults details { margin-bottom: 13px; }
-#defaults pre { padding-top: 7px; }
+#defaults .row-actions { justify-content: flex-start; }
+#providers .record > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+#policy { margin-top: 8px; }
 #alert {
   position: absolute;
   top: 67px;
@@ -1035,16 +1036,23 @@ dialog::backdrop { background: #08111ab8; }
 #settings-categories [aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 :is(#agent-settings, #prompt-settings, #project-behavior, #sandbox-settings) fieldset { display: grid; gap: 12px; margin-block: 10px 0; padding: 0; border: 0; justify-items: start; }
 :is(#agent-settings, #prompt-settings, #project-behavior, #sandbox-settings) fieldset > label { width: 100%; }
+#autonomy { accent-color: var(--accent); }
 .runtime-checks { display: grid; gap: 8px; }
-.runtime-checks input { width: auto; margin-inline-end: 5px; }
-#sandbox-settings .runtime-checks { display: flex; align-items: baseline; }
-#sandbox-settings .runtime-checks input { flex: none; width: 15px; margin: 0; }
+.runtime-check, #project-behavior fieldset > .runtime-check {
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  line-height: 20px;
+}
+.runtime-check input[type="checkbox"] { margin-top: 2.5px; }
+#agent-settings fieldset, #project-behavior fieldset { min-inline-size: 0; }
+#project-behavior fieldset > label:first-child { display: grid; gap: 5px; }
 .sandbox-test { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px;
   width: 100%; padding: 10px 12px; background: var(--sidebar); border: 1px solid var(--stroke); border-radius: 8px; }
 .sandbox-test p { flex: 1 1 265px; color: var(--muted); }
 .sandbox-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; width: 100%; }
 .sandbox-fields label { display: grid; gap: 5px; min-width: 0; }
-.sandbox-fields label[hidden] + label { grid-column: 1 / -1; }
 @media (max-width: 760px) { .sandbox-fields { grid-template-columns: minmax(0, 1fr); } }
 #core-prompt { margin-block: 8px; max-height: 34dvh; }
 #sandbox-save-error { color: var(--bad); }

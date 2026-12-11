@@ -10,7 +10,7 @@ dependency-light product. This document describes the shipped v0.1 design; see
 1. **One auditable loop.** Provider → tool calls → policy → execution → result,
    with deterministic mock coverage for CI.
 2. **Provider choice without lock-in.** OpenAI-compatible endpoints (DeepSeek,
-   OpenAI, Ollama, vLLM, OpenRouter-style), Anthropic, and a local mock.
+   OpenAI, Ollama, vLLM, OpenRouter-style) and the Anthropic Messages protocol.
 3. **Safety by construction where possible.** Workspace path confinement,
    read-only/workspace-write modes, approvals, plan mode, hooks that fail closed,
    bounded output, redacted transcripts, and project configuration untrusted by
@@ -43,7 +43,7 @@ code.
 | --- | --- |
 | `src/cli.ts` | Commands, flags, REPL, JSON mode, approvals, sessions, checkpoints, config/MCP UX |
 | `src/core/loop.ts` | Provider/tool state machine, history validation, compaction, policy integration |
-| `src/llm/` | Normalized messages/tool calls, OpenAI-compatible + Anthropic + mock providers |
+| `src/llm/` | Normalized messages/tool calls, OpenAI-compatible and Anthropic providers |
 | `src/tools/` | bash, read, write, strict edit, apply_patch, glob, grep, list_files |
 | `src/permissions/` | allow/ask/deny rules, modes, best-effort shell classification |
 | `src/sandbox/` | path confinement, denied paths, environment scrubbing |
@@ -70,7 +70,7 @@ current contracts leave room for them without weakening path policy.
 
 Release verification must run on a frozen commit: `tsc --noEmit`, the full
 `node:test` suite through `tsx`, `git diff --check`, deterministic build/release,
-offline install into an isolated prefix/HOME, `doctor`, a mock-provider agent
-run with write approval, session/checkpoint commands, and uninstall preserving
+offline install into an isolated prefix/HOME, `doctor`, an agent run against a local provider fixture
+with write approval, session/checkpoint commands, and uninstall preserving
 unrelated files. Security-sensitive project config, hooks, MCP, and path
 policies have dedicated regression tests.
