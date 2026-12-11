@@ -1456,6 +1456,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
           approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt, initialTool,
           reasoning: runReasoning?.effective,
+          persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
           requireReasoningEffort: runReasoning?.effective !== "default" && (input.reasoning !== undefined || savedChat.reasoning !== undefined),
           listTools: pathname === "/api/tools",
           onMcpConnection: (name, status) => send("mcp_connection", { name, status }),

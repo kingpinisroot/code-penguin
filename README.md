@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.2.7-blue?style=for-the-badge" alt="Version 0.2.7" />
+  <img src="https://img.shields.io/badge/Version-0.2.8-blue?style=for-the-badge" alt="Version 0.2.8" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -27,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early release (`0.2.7`). The permission layer is enforced by the
+> Status: early release (`0.2.8`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -68,7 +68,7 @@ uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 
 ```sh
-sudo apt install ./code-penguin-desktop_0.2.7_amd64.deb
+sudo apt install ./code-penguin-desktop_0.2.8_amd64.deb
 ```
 
 The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
@@ -136,8 +136,9 @@ read-only. Protected shell modes require Bubblewrap. The denylist remains a sepa
   environment-based CLI credentials, and encrypted desktop credentials.
 - **Desktop provider models:** Refresh model list reads advertised model names
   and effort levels. Model settings can set a display name or declare effort
-  levels when the API supports them and its catalog omits them. Auto uses the
-  provider’s default effort.
+  levels when the API supports them and its catalog omits them. Choose effort
+  above the chat input. The choice is saved with the conversation, and Auto
+  uses the provider’s default.
 - **Desktop appearance:** System, Light, and Dark modes with accent presets
   and persistent custom colors editable in HEX or HSB.
 - **Subagents:** the model can delegate through a `task` tool to a read-only

@@ -20,14 +20,19 @@ function discoverReasoning(model: Record<string, unknown>, messages: boolean): R
   const control: ReasoningControl = messages ? "output_config.effort"
     : parameters?.includes("reasoning") && !parameters.includes("reasoning_effort") ? "reasoning.effort" : "reasoning_effort";
   const allowed = reasoningLevels(control);
-  if (effort?.supported === false) return { control, levels: [] };
+  const thinking = object(capabilities?.thinking) ?? object(capabilities?.reasoning);
+  const supported = thinking?.supported ?? model.supports_reasoning;
+  const reasoningSupported = typeof supported === "boolean" ? supported : undefined;
+  if (effort?.supported === false || reasoningSupported === false) return { control, levels: [], reasoningSupported };
   const declared = model.supported_reasoning_efforts ?? model.reasoning_efforts ?? effort?.levels;
   if (Array.isArray(declared)) {
-    if (declared.length && !declared.some((level) => allowed.some((valid) => valid === level))) return;
-    return { control, levels: allowed.filter((level) => declared.includes(level)) };
+    return { control, levels: allowed.filter((level) => declared.includes(level)), reasoningSupported };
   }
   if (effort && allowed.some((level) => typeof object(effort[level])?.supported === "boolean")) {
-    return { control, levels: allowed.filter((level) => object(effort[level])?.supported === true) };
+    return { control, levels: allowed.filter((level) => object(effort[level])?.supported === true), reasoningSupported };
+  }
+  if (reasoningSupported !== undefined || effort?.supported === true || parameters?.includes("reasoning")) {
+    return { control, levels: [], reasoningSupported: reasoningSupported ?? true, levelsUnknown: true };
   }
 }
 

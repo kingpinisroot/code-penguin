@@ -205,6 +205,7 @@ export interface MainOptions {
     continueSession?: boolean;
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
+    persistReasoning?: boolean;
     initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;
@@ -819,7 +820,13 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 
   const sessionCtx = await resolveSession(ctx, prepared.model, prompt);
   const savedChat = chatSettings(sessionCtx.session?.events ?? []);
-  if (sessionCtx.session) await ctx.desktop?.onSession?.(sessionCtx.session.id);
+  if (sessionCtx.session) {
+    await ctx.desktop?.onSession?.(sessionCtx.session.id);
+    const reasoning = ctx.desktop?.reasoning;
+    if (ctx.desktop?.persistReasoning && reasoning && reasoning !== savedChat.reasoning) {
+      await appendSessionEvent(sessionCtx.session, { type: "meta", chatSettings: { reasoning } });
+    }
+  }
   const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 20, 1, 500);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))

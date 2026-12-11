@@ -48,7 +48,15 @@ export function migrateProviderPreferences(prefs: StoredPreferences, env: EnvLik
   if (prefs.providers) prefs.providers = prefs.providers.flatMap((profile) => {
     const { id, label, baseUrl, models, kind, manualModels, encrypted } = profile;
     if (kind === "mock") return [];
-    if (!kind) return [profile];
+    if (!kind) {
+      for (const preference of Object.values(profile.modelPreferences ?? {})) {
+        if (preference.reasoning?.control !== "reasoning.effort") continue;
+        delete preference.reasoning;
+        // A manually declared gateway setting does not establish a reliable replacement mapping.
+        if (!preference.discovered?.reasoning) preference.reasoning = { control: "reasoning_effort", levels: [] };
+      }
+      return [profile];
+    }
     const alias = PROVIDER_ALIASES.find((entry) => entry === kind);
     const protocol = alias ?? "openai-compatible";
     let url = "";
@@ -128,7 +136,8 @@ export function profileAdapter(profile: ProviderProfile) {
 
 export function desktopReasoningOptions(profile: ProviderProfile | undefined, model: string) {
   const choice = modelPreference(profile, model);
-  return choice?.reasoning ?? choice?.discovered?.reasoning;
+  const advertised = choice?.discovered?.reasoning;
+  return advertised && !advertised.levelsUnknown ? advertised : choice?.reasoning ?? advertised;
 }
 
 export function updateModelPreferences(profile: ProviderProfile, update: Record<string, unknown>, secret?: string) {
@@ -137,16 +146,12 @@ export function updateModelPreferences(profile: ProviderProfile, update: Record<
   const name = providerField(update.name ?? "", 160, "Display name");
   if (/[\x00-\x1f\x7f]/.test(name) || (secret && name.includes(secret))) throw new Error("Enter a display name without credentials.");
   const preference = modelPreference(profile, model);
-  const control = update.control;
+  const mode = update.mode ?? (update.control ? "manual" : "automatic");
+  if (mode !== "automatic" && mode !== "manual") throw new Error("Choose automatic or manual effort configuration.");
   let reasoning: ReasoningOptions | undefined;
-  if (control !== undefined && control !== "") {
-    const adapter = profileAdapter(profile);
-    const allowed = adapter === "anthropic"
-      ? control === "output_config.effort"
-      : control === "reasoning_effort" || control === "reasoning.effort";
-    if (!allowed || (control !== "output_config.effort" && control !== "reasoning.effort" && control !== "reasoning_effort")) {
-      throw new Error("Choose an effort parameter supported by this API protocol.");
-    }
+  if (mode === "manual") {
+    const control = profileAdapter(profile) === "anthropic" ? "output_config.effort" : "reasoning_effort";
+    if (update.control && update.control !== control) throw new Error("Choose automatic or manual effort configuration.");
     const selected = update.levels;
     const valid = reasoningLevels(control);
     if (!Array.isArray(selected) || selected.some((level) => !valid.includes(level))) throw new Error("Choose supported effort levels.");

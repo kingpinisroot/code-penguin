@@ -80,7 +80,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
       [...document.querySelectorAll(".brand img, #empty img")].every((img) => img.naturalWidth === 256 && img.naturalHeight === 256)`), "sidebar and welcome branding");
-    assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
+    assert.ok(await evaluate(`document.querySelector(".titlebar-actions #new").offsetWidth <= 34 &&
       document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
       !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button")].map((item) => item.dataset.view)`),
@@ -89,7 +89,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
       await evaluate(`document.querySelector('#sidebar [data-view="${view}"]').click()`);
       assert.ok(await evaluate(`!document.getElementById("${view}").hidden`), view);
     }
-    await evaluate(`document.querySelector(".brand #new").click()`);
+    await evaluate(`document.querySelector(".titlebar-actions #new").click()`);
     assert.ok(await evaluate(`!document.querySelector("#chat").hidden && !document.querySelector("#empty").hidden`));
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
@@ -230,9 +230,13 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     let appearance;
     const profile = { id: "profile-fixture", label: "Fixture provider", adapter: "openai", baseUrl: endpoint + "/v1",
       models: ["o3-mini", "manual-model", "fallback-model"] };
+    const maxProfile = { id: "profile-second", label: "Second provider", baseUrl: endpoint + "/v1",
+      models: ["max-only"], modelPreferences: { "max-only": { discovered: {
+        reasoning: { control: "reasoning_effort", levels: ["max"] },
+      } } } };
     const defaults = { provider: profile.id, model: "o3-mini", fallbacks: [{ provider: profile.id, model: "fallback-model" }] };
     const { url, server } = await startDesktop({ cwd: workspace,
-      preferences: { get: () => ({ projects, activeProjectId: projectId, appearance, providers: [profile], defaults }),
+      preferences: { get: () => ({ projects, activeProjectId: projectId, appearance, providers: [profile, maxProfile], defaults }),
         key: async () => "fixture-provider-key", keyStorage: () => false,
         async save(update) {
           if (update.kind === "providerModelList") {
@@ -275,12 +279,10 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     }
     await evaluate(`document.querySelector("#slash-palette button:has(code)").click(); document.querySelector("#prompt").value = "";`);
     await waitFor(() => evaluate(`Array.from(document.querySelector("#reasoning-mode").options).some(({ value }) => value === "high")`), "supported reasoning modes");
-    await evaluate(`document.querySelector("#reasoning-picker summary").click();
-      const mode = document.querySelector("#reasoning-mode");
+    await evaluate(`(() => { const mode = document.querySelector("#reasoning-mode");
       mode.value = "high";
-      mode.dispatchEvent(new Event("change"));
-      document.querySelector("#save-chat-reasoning").click();`);
-    await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Chat reasoning effort saved."`), "saved chat effort");
+      mode.dispatchEvent(new Event("change")); })()`);
+    await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "high" && !document.querySelector("#reasoning-mode").disabled`), "saved chat effort");
     await evaluate(`document.querySelector("#project-picker").open = true`);
     for (const selector of ["#scroll", "#sessions", "#project-menu"]) {
       const scroll = await evaluate(`(() => {
@@ -433,7 +435,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`document.querySelector("#providers").textContent.includes("discovered-model")`), "model refresh success");
     assert.deepEqual(profile.models, ["o3-mini", "manual-model", "fallback-model", "discovered-model"]);
     assert.deepEqual(await evaluate(`[...document.querySelector("#default-provider").options].map(({ value, disabled }) => [value, disabled])`),
-      [["", true], [profile.id, false]]);
+      [["", true], [profile.id, false], [maxProfile.id, false]]);
     assert.equal(await evaluate(`document.querySelector('#default-model option[value="discovered-model"]').textContent`), "Published Display Name");
     await evaluate(`[...document.querySelectorAll("#providers button")].find((item) => item.textContent === "Model settings").click();
       const modelField = document.querySelector('#dialog-form select[name="model"]');
@@ -444,10 +446,29 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector('#default-model option[value="discovered-model"]').textContent === "My Gateway Model"`), "custom display name save");
     await evaluate(`document.querySelector('[data-view="chat"]').click();
       document.querySelector("#model").value = "discovered-model"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
-    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === ",default,low,xhigh"`), "discovered reasoning levels");
+    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === "default,low,xhigh"`), "discovered reasoning levels");
     assert.equal(await evaluate(`document.querySelector("#model-label").textContent`), "My Gateway Model");
+    const effortOptions = () => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({ value }) => value)`);
+    const selectedEffort = () => evaluate(`document.querySelector("#reasoning-mode").value`);
+    const selectEffort = (mode) => evaluate(`(() => {
+      const field = document.querySelector("#reasoning-mode");
+      field.value = ${JSON.stringify(mode)};
+      field.dispatchEvent(new Event("change"));
+    })()`);
+    const pickProvider = (id) => evaluate(`(() => {
+      const provider = document.querySelector("#provider");
+      provider.value = ${JSON.stringify(id)};
+      provider.dispatchEvent(new Event("change"));
+    })()`);
+    await selectEffort("xhigh");
+    await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "xhigh" && !document.querySelector("#reasoning-mode").disabled`), "saved extra high");
+    await pickProvider(maxProfile.id);
+    await waitFor(async () => (await effortOptions()).join(",") === "default,max", "max-only provider");
+    assert.equal(await selectedEffort(), "default");
+    assert.match(await evaluate(`document.querySelector("#reasoning-status").textContent`), /Extra High.*Switched to Auto/);
+    await pickProvider(profile.id);
     await evaluate(`document.querySelector("#model").value = "manual-model"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
-    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === ",default"`), "unsupported model effort");
+    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === "default"`), "unsupported model effort");
     await evaluate(`document.querySelector("#model").value = "o3-mini"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");
@@ -464,10 +485,9 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       !document.querySelector("#new").disabled`), "native command result");
     const chatsBeforeEdit = await evaluate(`document.querySelectorAll(".session-row").length`);
     await waitFor(() => evaluate(`Array.from(document.querySelector("#reasoning-mode").options).some(({ value }) => value === "low")`), "per-run reasoning mode");
-    await evaluate(`document.querySelector("#reasoning-picker summary").click();
-      const mode = document.querySelector("#reasoning-mode");
-      mode.value = "low"; mode.dispatchEvent(new Event("change"));
-      document.querySelector("#reasoning-picker").open = false;`);
+    await evaluate(`(() => { const mode = document.querySelector("#reasoning-mode");
+      mode.value = "low"; mode.dispatchEvent(new Event("change")); })()`);
+    await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "low" && !document.querySelector("#reasoning-mode").disabled`), "saved low effort");
     await evaluate(`document.querySelector('[aria-label="Edit this message"]').click();
       document.querySelector('#dialog-form textarea[name="content"]').value = "Edited in this chat.";
       document.querySelector("#dialog-form").requestSubmit();`);
@@ -476,13 +496,31 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector(".message.assistant .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
     assert.equal(chatRequests.at(-1).reasoning_effort, "low");
-    assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "");
+    assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "low");
     assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench fixture/);
     await evaluate(`document.querySelector("#prompt").value = "/fork Workbench handoff"; document.querySelector("#composer").requestSubmit();`);
     await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
       document.querySelector(".message.handoff")?.textContent.includes("A handoff for this fork.")`), "forked chat with handoff");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit + 1);
     assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench handoff/);
+    await openChat();
+    await waitFor(async () => (await selectedEffort()) === "low", "effort restored when returning to the conversation");
+    const submit = (text) => evaluate(`(() => {
+      document.querySelector("#prompt").value = ${JSON.stringify(text)};
+      document.querySelector("#composer").requestSubmit();
+    })()`);
+    for (const prompt of ["Reasoning follow-up one", "Reasoning follow-up two"]) {
+      await submit(prompt);
+      await waitFor(() => evaluate(`!document.querySelector("#new").disabled && document.querySelector("#messages").textContent.includes(${JSON.stringify(prompt)})`), prompt);
+      assert.equal(chatRequests.at(-1).reasoning_effort, "low");
+      assert.equal(await selectedEffort(), "low");
+    }
+    await selectEffort("default");
+    await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "default" && !document.querySelector("#reasoning-mode").disabled`), "explicit Auto");
+    await submit("Send with explicit Auto");
+    await waitFor(() => evaluate(`!document.querySelector("#new").disabled && document.querySelector("#messages").textContent.includes("Send with explicit Auto")`), "Auto follow-up");
+    assert.ok(!Object.hasOwn(chatRequests.at(-1), "reasoning_effort"));
+    assert.equal(await selectedEffort(), "default");
   });
 
 test("composer keeps attachments with their draft and sends a persisted image, file, and folder",
@@ -557,7 +595,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.deepEqual(await pending(), []);
     assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`), ["provider", "model"]);
     assert.doesNotMatch(await evaluate(`${get("#model-picker")}.textContent`), /usage|context tokens/i);
-    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Plan only");
+    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Plan only · Default");
     assert.equal(await evaluate(`${get("#reasoning-mode")}.disabled`), true);
 
     await open("First chat");
@@ -611,21 +649,20 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await open("First chat");
     await waitFor(() => evaluate(`${get(".message.user img")}?.naturalWidth === 1`), "reloaded message thumbnail");
     assert.deepEqual(await pending(), []);
-    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Plan only");
-    await click("#permission-picker summary");
+    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Plan only · Default");
     await evaluate(`(() => {
       const mode = ${get("#permission-mode")};
       mode.value = "accept-edits";
       mode.dispatchEvent(new Event("change"));
     })()`);
-    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Accept edits");
+    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Accept edits");
     await evaluate(`${get("#prompt")}.value = "Continue with the existing attachments.";
       ${get("#composer")}.requestSubmit();`);
     await waitFor(() => chatRequests.length === 2, "one-run permission override");
     assert.ok(chatRequests[1].tools.some(({ function: tool }) => tool.name === "writeFile"));
     assert.deepEqual(chatRequests[1].messages.find(({ role }) => role === "user").content, input.messages.at(-1).content);
     await waitFor(idle, "finished follow-up");
-    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Plan only");
+    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Plan only · Default");
     await click("#chat-actions summary");
     await click("#usage-open");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");

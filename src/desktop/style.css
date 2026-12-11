@@ -503,7 +503,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 #attachment-menu summary { list-style: none; border-radius: 6px; }
 #attachment-menu summary:hover, #attachment-menu[open] summary { background: var(--raised); color: var(--text); }
 #model-picker { min-width: 0; max-width: min(45%, 335px); }
-:is(#model-picker, #reasoning-picker, #permission-picker) > summary {
+#model-picker > summary {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -516,11 +516,18 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   white-space: nowrap;
 }
 #model-picker > summary { border-color: var(--stroke); }
-:is(#model-picker, #reasoning-picker, #permission-picker) > summary:hover,
-:is(#model-picker, #reasoning-picker, #permission-picker)[open] > summary { background: var(--raised); color: var(--text); }
-:is(#reasoning-picker, #permission-picker) summary .icon-svg { width: 14px; height: 14px; }
-#permission-picker { color: var(--muted); }
-:is(#attach-folder, #permission-picker summary) .icon-svg { flex: none; }
+#model-picker > summary:hover,
+#model-picker[open] > summary { background: var(--raised); color: var(--text); }
+#reasoning-picker, #permission-picker { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--muted); }
+#reasoning-picker { justify-content: flex-end; flex-wrap: wrap; margin-bottom: 4px; }
+#reasoning-picker label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+#reasoning-status { font-size: 11px; margin: 0; padding-right: 5px; overflow-wrap: anywhere; }
+:is(#reasoning-picker, #permission-picker) select { width: auto; min-height: 30px; padding-block: 3px; font-size: 12px; }
+:is(#reasoning-picker, #permission-picker, #attach-folder) .icon-svg { width: 14px; height: 14px; flex: none; }
+#permission-picker[data-mode="bypass"] > svg { color: var(--bad); }
+#permission-settings { display: grid; place-items: center; width: 26px; min-height: 28px; padding: 3px; }
+#model-picker { margin-left: auto; }
+#model-picker .model-popover { left: auto; right: 0; }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; padding: 0; list-style: none; }
 #pending-attachments { max-height: min(165px, 22dvh); overflow: auto; margin: 0 0 7px; padding: 2px; }
 .message .attachment-list { margin: 0 0 7px; }
@@ -574,16 +581,14 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   border-radius: 12px;
   background: var(--surface);
 }
-.model-popover label, .compact-popover p, #locked-model-hint { color: var(--muted); font-size: 12px; }
+.model-popover label, #locked-model-hint { color: var(--muted); font-size: 12px; }
 #locked-model-hint { grid-column: 1 / -1; }
-.model-popover.compact-popover, .model-popover.attachment-popover {
+.model-popover.attachment-popover {
   grid-template-columns: minmax(0, 1fr);
   width: min(220px, 100%);
   padding: 8px;
 }
-.model-popover.compact-popover { left: auto; right: 0; }
 .attachment-popover button { display: flex; align-items: center; gap: 6px; }
-.compact-popover button { justify-self: end; min-height: 27px; padding: 3px 6px; font-size: 12px; }
 .model-popover select { font-size: 13px; }
 .token-usage { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 .token-usage caption { text-align: left; font-weight: 560; color: var(--text); margin-bottom: 4px; }
@@ -592,7 +597,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .token-usage thead { color: var(--muted); font-size: 12px; }
 .token-usage th:first-child { padding-left: 0; text-align: left; }
 .token-usage small { display: block; font-weight: 400; }
-.send, .stop { flex: none; margin-left: auto; min-height: 32px; }
+.send, .stop { flex: none; min-height: 32px; }
 .send { font-size: 20px; line-height: 1; width: 34px; padding: 2px; }
 .stop { color: var(--bad); }
 .compose-meta { text-align: right; color: var(--muted); padding: 5px 2px 0; font-size: 11px; }
@@ -1046,3 +1051,9 @@ dialog::backdrop { background: #08111ab8; }
 .model-effort-levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 8px; border: 1px solid var(--stroke); border-radius: 6px; min-width: 0; }
 .model-effort-levels small { grid-column: 1 / -1; }
 #dialog-body > code { overflow-wrap: anywhere; }
+
+@media (max-width: 560px) {
+  #permission-mode { max-width: 170px; }
+  #model-picker { flex: 1 1 105px; }
+  #reasoning-status { flex: 1 0 100%; text-align: right; }
+}

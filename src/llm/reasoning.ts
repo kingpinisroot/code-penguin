@@ -7,6 +7,8 @@ export type ReasoningControl = "reasoning_effort" | "reasoning.effort" | "output
 export interface ReasoningOptions {
   control: ReasoningControl;
   levels: ReasoningLevel[];
+  reasoningSupported?: boolean;
+  levelsUnknown?: boolean;
 }
 
 export function isReasoningMode(value: unknown): value is ReasoningMode {
@@ -15,22 +17,25 @@ export function isReasoningMode(value: unknown): value is ReasoningMode {
 
 export function reasoningLevels(control: ReasoningControl): ReasoningLevel[] {
   return REASONING_LEVELS.filter((level) =>
-    control === "output_config.effort" ? level !== "none" && level !== "minimal" : level !== "max");
+    control === "output_config.effort" ? level !== "none" && level !== "minimal" : true);
 }
 
 export function reasoningCapabilities(provider: string, model: string, options?: ReasoningOptions) {
   const controls = provider === "anthropic"
     ? ["output_config.effort"] : ["reasoning_effort", "reasoning.effort"];
-  if (options && controls.includes(options.control)) {
+  if (options && !options.levelsUnknown && controls.includes(options.control)) {
     const modes = reasoningLevels(options.control).filter((level) => options.levels.includes(level));
-    return { control: modes.length ? options.control : null, modes: ["default", ...modes] as ReasoningMode[] };
+    return { control: modes.length ? options.control : null, modes: ["default", ...modes] as ReasoningMode[],
+      reasoningSupported: options.reasoningSupported ?? (modes.length ? true : undefined) };
   }
   const control = provider === "openai" && /^(?:o3(?:-mini)?|o4-mini|gpt-5(?:-mini|-nano)?)(?:-\d{4}-\d{2}-\d{2})?$/.test(model)
     ? "reasoning_effort"
     : provider === "anthropic" && /^claude-(?:opus|sonnet)-4-6(?:-\d{8})?$/.test(model)
       ? "output_config.effort" : null;
   const modes: ReasoningMode[] = control ? ["default", "low", "medium", "high"] : ["default"];
-  return { control, modes };
+  if (control === "output_config.effort") modes.push("max");
+  if (control === "reasoning_effort" && model.startsWith("gpt-5")) modes.splice(1, 0, "minimal");
+  return { control, modes, reasoningSupported: control ? true : options?.reasoningSupported };
 }
 
 export function reasoningSetting(provider: string, model: string, requested?: ReasoningMode,

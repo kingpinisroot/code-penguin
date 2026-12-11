@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { reasoningStatus } from "../../src/llm/reasoning.ts";
 import { desktopModelName } from "../../src/llm/model-names.ts";
-import { desktopTarget, migrateProviderPreferences, refreshProviderModelList, updateModelPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
+import { desktopReasoningOptions, desktopTarget, migrateProviderPreferences, refreshProviderModelList, updateModelPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
 
 test("provider migration keeps endpoint identities, encrypted keys, and real model selections", () => {
   const prefs = {
@@ -97,6 +98,8 @@ test("model catalogs and manual effort settings drive requests without changing 
       ] : [
         { id, name: "Gateway Display", supported_parameters: ["reasoning"], supported_reasoning_efforts: ["minimal", "high", "unknown"] },
         { id: plain, name: key, supported_parameters: ["reasoning_effort"] },
+        { id: "grok-fast-fixture", capabilities: { thinking: { supported: true }, effort: { supported: false } } },
+        { id: "text-only", capabilities: { thinking: { supported: false } } },
       ];
       return Response.json({ data });
     }
@@ -112,6 +115,13 @@ test("model catalogs and manual effort settings drive requests without changing 
   assert.equal(desktopModelName(gateway, id), "Gateway Display");
   assert.equal(desktopModelName(gateway, plain), "Plain Model");
   assert.equal(desktopModelName(anthropic, messages), "Messages Display");
+  for (const [model, supportsReasoning] of [["grok-fast-fixture", true], ["text-only", false]]) {
+    const status = reasoningStatus("openai-compatible", model, "high", desktopReasoningOptions(gateway, model));
+    assert.deepEqual(status.modes, ["default"]);
+    assert.equal(status.reasoningSupported, supportsReasoning);
+    assert.equal(status.effective, "default");
+  }
+  assert.deepEqual(reasoningStatus("openai-compatible", "grok-unknown").modes, ["default"]);
   assert.doesNotMatch(JSON.stringify(gateway), /test-key-not-for-renderer/);
 
   async function send(profile, model, effort) {
@@ -130,7 +140,7 @@ test("model catalogs and manual effort settings drive requests without changing 
 
   const settings = { model: plain, name: "My Plain Model", control: "reasoning_effort", levels: ["low", "xhigh"] };
   assert.throws(() => updateModelPreferences(gateway, { ...settings, name: key }, key), /without credentials/);
-  assert.throws(() => updateModelPreferences(gateway, { ...settings, levels: ["max"] }), /supported effort levels/);
+  assert.throws(() => updateModelPreferences(gateway, { ...settings, levels: ["bogus"] }), /supported effort levels/);
   gateway.modelPreferences = updateModelPreferences(gateway, settings);
   Object.assign(gateway, await refreshProviderModelList(gateway, credential));
   assert.equal(gateway.encrypted, "ciphertext");
@@ -138,4 +148,21 @@ test("model catalogs and manual effort settings drive requests without changing 
   await send(gateway, plain, "xhigh");
   assert.equal(observed.at(-1).reasoning_effort, "xhigh");
   assert.equal(observed.at(-1).model, plain);
+});
+
+test("legacy manual gateway settings migrate without assuming a new request shape", () => {
+  const profile = { id: "profile-gateway", label: "Gateway", baseUrl: "https://gateway.local/v1",
+    encrypted: "ciphertext", models: ["old", "advertised"], modelPreferences: {
+      old: { name: "Old model", reasoning: { control: "reasoning.effort", levels: ["high"] } },
+      advertised: { reasoning: { control: "reasoning.effort", levels: ["high"] },
+        discovered: { reasoning: { control: "reasoning.effort", levels: ["low"] } } },
+    } };
+  const prefs = { providers: [profile], defaults: { provider: profile.id, model: "old" } };
+  assert.equal(migrateProviderPreferences(prefs), true);
+  assert.deepEqual(profile.modelPreferences.old.reasoning, { control: "reasoning_effort", levels: [] });
+  assert.equal(profile.modelPreferences.advertised.reasoning, undefined);
+  assert.deepEqual(profile.modelPreferences.advertised.discovered.reasoning.levels, ["low"]);
+  assert.equal(profile.encrypted, "ciphertext");
+  assert.deepEqual(prefs.defaults, { provider: profile.id, model: "old" });
+  assert.equal(migrateProviderPreferences(prefs), false);
 });

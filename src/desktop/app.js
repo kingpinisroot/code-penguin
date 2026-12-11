@@ -166,7 +166,6 @@ function show(name) {
   $("chat-actions").open = false;
   $("project-picker").open = false;
   $("model-picker").open = false;
-  $("reasoning-picker").open = false;
   $("sidebar").classList.remove("open");
   $("menu").setAttribute("aria-expanded", "false");
   if (name === "agents") {
@@ -219,7 +218,7 @@ function syncControls() {
 }
 
 function syncDraft() {
-  const ready = activeProject() && !state.busy && !effort.saving && !state.picking;
+  const ready = activeProject() && !state.busy && !effort.saving && Boolean(effort.data || effort.error) && !state.picking;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
   $("send").disabled = !ready || !drafted;
 }
@@ -939,6 +938,7 @@ function resetChat(previousKey = composerKey()) {
   if (openingFreshChat) {
     state.attachmentDrafts.delete(previousKey);
     state.drafts.delete(previousKey);
+    effort.drafts.delete(previousKey);
   } else if ($("prompt").value) {
     state.drafts.set(previousKey, $("prompt").value);
   }
@@ -1432,8 +1432,8 @@ function choices(select, values, preferred) {
   if (values.some(([id]) => id === preferred)) select.value = preferred;
 }
 
-const effort = { key: "", draft: "", data: null, error: "", generation: 0, saving: false };
-const effortLabel = (mode) => ({ default: "Provider default (Auto)", xhigh: "Extra high", max: "Maximum" })[mode] ?? formatModelName(mode);
+const effort = { key: "", drafts: new Map(), data: null, error: "", fallback: "", generation: 0, saving: false };
+const effortLabel = (mode) => ({ default: "Auto", xhigh: "Extra High", max: "Max" })[mode] ?? formatModelName(mode);
 
 function reasoningPath() {
   const params = new URLSearchParams();
@@ -1447,27 +1447,20 @@ function reasoningPath() {
 }
 
 function syncReasoningControls() {
-  const data = effort.data;
   const picker = $("reasoning-mode");
-  picker.disabled = state.busy || effort.saving || !data || data.modes.length === 1;
-  $("save-chat-reasoning").disabled = picker.disabled || !effort.draft || !state.session?.id;
-  const mode = effort.draft || data?.effective;
-  const label = mode && mode !== "default" ? effortLabel(mode) : "Auto";
-  $("reasoning-label").textContent = label;
-  const summary = $("reasoning-picker").firstElementChild;
-  summary.title = `Reasoning effort: ${label}`;
-  summary.setAttribute("aria-label", summary.title);
-  $("save-chat-reasoning").hidden = !effort.draft || !state.session?.id;
+  picker.disabled = state.busy || effort.saving || !effort.data || effort.data.modes.length === 1;
+  $("reasoning-picker").setAttribute("aria-busy", String(effort.saving || (!effort.data && !effort.error)));
 }
 
 function renderReasoning() {
   const data = effort.data;
-  choices($("reasoning-mode"), data ? [["", `Use saved effort (${effortLabel(data.effective)})`],
-    ...data.modes.map((mode) => [mode, effortLabel(mode)])] : [["", "Loading options…"]], effort.draft);
+  const draft = effort.drafts.get(composerKey());
+  choices($("reasoning-mode"), (data?.modes ?? ["default"]).map((mode) => [mode, effortLabel(mode)]),
+    data?.modes.includes(draft) ? draft : data?.effective);
   const status = $("reasoning-status");
-  status.textContent = effort.error || (!data ? "Checking reasoning options…"
-    : data.selected !== data.effective ? `The saved effort is unavailable for this model. Using its default.`
-      : data.modes.length === 1 ? "Using model-controlled effort. No manual levels are configured." : "");
+  status.textContent = effort.error || effort.fallback || (!data ? "Checking effort options…" :
+    data.modes.length > 1 ? "" : data.reasoningSupported === false ? "This model reports no reasoning support." :
+    data.reasoningSupported ? "This model manages its effort." : "Manual effort support is unverified.");
   status.hidden = !status.textContent;
   syncReasoningControls();
 }
@@ -1477,20 +1470,26 @@ async function loadReasoning(retry = false) {
   const path = reasoningPath();
   const key = `${path}:${JSON.stringify(state.session?.settings ?? {})}`;
   if (key === effort.key && !retry) return;
-  if (key !== effort.key) effort.draft = "";
   const generation = ++effort.generation;
-  Object.assign(effort, { key, data: null, error: "" });
+  const draftKey = composerKey();
+  Object.assign(effort, { key, data: null, error: "", fallback: "" });
   renderReasoning();
+  syncDraft();
   try {
     const data = await request(path);
     if (generation !== effort.generation) return;
     effort.data = data;
-    if (!data.modes.includes(effort.draft)) effort.draft = "";
+    const selected = effort.drafts.get(draftKey) ?? data.selected;
+    if (!data.modes.includes(selected)) {
+      effort.fallback = `${effortLabel(selected)} is unavailable for this model. Switched to Auto.`;
+      effort.drafts.set(draftKey, "default");
+    }
   } catch (error) {
     if (generation !== effort.generation) return;
-    effort.error = error.message;
+    effort.error = `Could not check effort options. Using Auto. ${error.message}`;
   }
   renderReasoning();
+  syncDraft();
 }
 
 const formatTokens = new Intl.NumberFormat();
@@ -1777,21 +1776,20 @@ function modelSettingsDialog(profile) {
   const id = el("code");
   const name = field("Display name", "name", "", { title: "Optional. The model ID is used for API requests." });
   name.lastElementChild.maxLength = 160;
-  const parameters = profile.protocol === "anthropic"
-    ? [["output_config.effort", "Anthropic Messages (output_config.effort)"]]
-    : [["reasoning_effort", "Chat Completions (reasoning_effort)"], ["reasoning.effort", "Gateway (reasoning.effort)"]];
-  const control = field("Reasoning support", "control", "", { choices: [["", "Automatic"], ...parameters] });
+  const mapping = profile.protocol === "anthropic" ? "output_config.effort" : "reasoning_effort";
+  const control = field("Reasoning support", "mode", "automatic",
+    { choices: [["automatic", "Automatic"], ["manual", "Manual"]] });
   const detected = el("p", undefined, "muted");
   const levels = el("fieldset", undefined, "model-effort-levels");
   const modelInput = model.lastElementChild;
   const controlInput = control.lastElementChild;
   const nameInput = name.lastElementChild;
   function showLevels(selected = []) {
-    const parameter = controlInput.value;
-    levels.hidden = !parameter;
+    const manual = controlInput.value === "manual";
+    levels.hidden = !manual;
     levels.replaceChildren(el("legend", "Effort levels supported by this model"));
-    if (!parameter) return;
-    for (const level of reasoningLevels(parameter)) {
+    if (!manual) return;
+    for (const level of reasoningLevels(mapping)) {
       const item = field(effortLabel(level), "level", selected.includes(level), { type: "checkbox" });
       item.lastElementChild.value = level;
       item.prepend(item.lastElementChild);
@@ -1805,17 +1803,20 @@ function modelSettingsDialog(profile) {
     const advertised = saved?.discovered?.reasoning;
     nameInput.value = saved?.name ?? "";
     nameInput.placeholder = saved?.discovered?.name || formatModelName(modelInput.value);
-    controlInput.value = saved?.reasoning?.control ?? "";
+    controlInput.value = saved?.reasoning ? "manual" : "automatic";
     detected.textContent = advertised?.levels.length
       ? `Provider advertises ${advertised.levels.map(effortLabel).join(", ")}.`
+      : advertised && !advertised.levelsUnknown ? "The provider advertises no configurable effort levels."
       : "Refresh the model list to check for published capabilities.";
+    controlInput.disabled = Boolean(advertised && !advertised.levelsUnknown);
+    if (controlInput.disabled) controlInput.value = "automatic";
     showLevels(saved?.reasoning?.levels);
   }
   modelInput.onchange = showModel;
   controlInput.onchange = () => showLevels(modelPreference(profile, modelInput.value)?.discovered?.reasoning?.levels);
   showModel();
   modal(`Models for ${profile.label}`, "Save model settings", (form) =>
-    save({ ...Object.fromEntries(form), kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
+    save({ ...Object.fromEntries(form), mode: controlInput.value, kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
     [model, id, name, control, detected, levels]);
 }
 
@@ -2165,19 +2166,24 @@ async function stream(path, input, event) {
 
 function renderPermission() {
   const defaults = state.boot?.defaults.permission ?? "default";
-  const labelFor = (mode) => modeOptions.find(([value]) => value === mode)?.[1] ?? modeOptions[0][1];
-  choices($("permission-mode"), [["", `Use default (${labelFor(defaults)})`], ...modeOptions], state.permission ?? "");
+  const labels = { default: "Ask for Permission", bypass: "Full Access", plan: "Custom: Plan only", "accept-edits": "Custom: Accept edits" };
   const mode = state.permission || defaults;
-  $("permission-label").textContent = mode === "default" ? "Approvals" : labelFor(mode);
-  const summary = $("permission-picker").firstElementChild;
-  summary.title = `Permission mode: ${labelFor(mode)}${state.permission ? " (next run)" : ""}`;
-  summary.setAttribute("aria-label", summary.title);
+  choices($("permission-mode"), [["", `${labels[defaults]} · Default`],
+    ...Object.entries(labels).filter(([id]) => id !== defaults)], state.permission ?? "");
+  $("permission-icon").setAttribute("href", mode === "default" ? "#i-hand" : mode === "bypass" ? "#i-warning" : "#i-gear");
+  $("permission-picker").dataset.mode = mode;
+  $("permission-settings").hidden = mode !== "plan" && mode !== "accept-edits";
+  $("permission-mode").title = mode === "bypass"
+    ? "Bypass approval prompts for the next run. Sandbox restrictions still apply."
+    : "Permissions for the next run";
 }
 
 async function runChat(prompt, continueSession = false, regenerateAt) {
   const projectId = state.session?.projectId ?? activeProject()?.id;
   if (state.busy || state.picking || effort.saving || !projectId) return;
-  const reasoning = effort.draft;
+  const chosenReasoning = effort.drafts.get(composerKey());
+  const reasoning = effort.error ? "default" : effort.data?.modes.includes(chosenReasoning) ? chosenReasoning : undefined;
+  const reasoningKey = composerKey();
   const permission = state.permission;
   const attachments = continueSession ? [] : pendingAttachments();
   let draftKey = composerKey();
@@ -2303,13 +2309,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     await stream(runPath, {
       prompt, session: state.session?.id, projectId, continueSession,
       ...(attachments.length ? { attachments } : {}),
-      ...(reasoning ? { reasoning } : {}),
+      ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       options: { provider: $("provider").value, model: $("model").value, ...(permission ? { "permission-mode": permission } : {}) },
     }, ({ type, data, at }) => {
       if (type === "started") {
-        effort.draft = "";
-        renderReasoning();
         if (continueSession) {
           state.permission = undefined;
           renderPermission();
@@ -2335,9 +2339,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (data.name === "plugins") show("plugins");
         if (data.agents) show("agents");
         if (data.name === "model" && data.selection) $("model-picker").open = true;
-        if (data.name === "reasoning" && data.modes) $("reasoning-picker").open = true;
+        if (data.name === "reasoning" && data.modes) $("reasoning-mode").focus();
         notice(data.message);
-      } else if (type === "session" && state.session?.id !== data) {
+      } else if (type === "session") {
+        if (state.session?.id === data) return;
+        if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
         state.session = { id: data, projectId, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [] };
         inheritDraft();
         state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
@@ -2477,6 +2483,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     try {
       if (state.session?.id) {
         state.session = await request(`/api/sessions/${state.session.id}`);
+        if (chosenReasoning && state.session.settings?.reasoning === chosenReasoning) {
+          effort.drafts.delete(reasoningKey);
+          effort.drafts.delete(state.session.id);
+        }
         if (!sent && attachments.length && state.session.timeline?.some((item) =>
           item.role === "user" && item.attachments?.some(({ id }) => id === attachments[0].id))) {
           sent = true;
@@ -2544,33 +2554,33 @@ for (const nav of document.querySelectorAll("[data-view]")) nav.onclick = () => 
 $("menu").onclick = () => $("menu").setAttribute("aria-expanded", $("sidebar").classList.toggle("open"));
 $("new").onclick = newChat;
 $("search").oninput = renderSessions;
-$("reasoning-picker").ontoggle = () => {
-  if ($("reasoning-picker").open && effort.error) void loadReasoning(true);
-};
-$("reasoning-mode").onchange = () => {
-  effort.draft = $("reasoning-mode").value;
-  syncReasoningControls();
-};
-$("save-chat-reasoning").onclick = async () => {
+$("reasoning-mode").onchange = async () => {
+  const chosen = $("reasoning-mode").value;
+  if (!effort.data?.modes.includes(chosen) || state.busy || effort.saving) return;
   const session = state.session;
-  const path = reasoningPath();
-  if (!session?.id || !effort.draft || state.busy || effort.saving) return;
+  effort.fallback = "";
+  if (!session?.id) {
+    effort.drafts.set(composerKey(), chosen);
+    renderReasoning();
+    return;
+  }
   effort.saving = true;
-  $("reasoning-status").hidden = false;
-  $("reasoning-status").textContent = "Saving chat effort…";
+  const path = reasoningPath();
   syncControls();
   try {
-    const data = await request(path, "PATCH", { reasoning: effort.draft });
-    if (state.session?.id !== session.id) return;
-    state.session.settings = { ...state.session.settings, reasoning: data.selected };
-    effort.draft = "";
-    await loadReasoning(true);
-    notice("Chat reasoning effort saved.");
+    const data = await request(path, "PATCH", { reasoning: chosen });
+    effort.drafts.delete(session.id);
+    if (state.session?.id === session.id && reasoningPath() === path) {
+      state.session.settings = { ...state.session.settings, reasoning: data.selected };
+      await loadReasoning(true);
+    }
   } catch (error) {
-    $("reasoning-status").textContent = error.message;
-    $("reasoning-status").hidden = false;
+    notice(error.message);
+    renderReasoning();
+  } finally {
+    effort.saving = false;
+    syncControls();
   }
-  finally { effort.saving = false; syncControls(); }
 };
 $("refresh-memory").onclick = refreshMemory;
 $("add-note").onclick = () => noteEditor();
@@ -2815,7 +2825,7 @@ $("usage-open").onclick = () => {
   modal("Chat usage", "Done", () => {}, [usage, tokenUsageTable(true), ...details, ...logs]);
   $("cancel").hidden = true;
 };
-const transientMenus = ["chat-actions", "project-picker", "model-picker", "reasoning-picker", "permission-picker", "attachment-menu"].map($);
+const transientMenus = ["chat-actions", "project-picker", "model-picker", "attachment-menu"].map($);
 document.addEventListener("keydown", (event) => {
   if ($("dialog").open) return;
   const openMenu = transientMenus.find((menu) => menu.open);
@@ -2884,9 +2894,13 @@ document.addEventListener("click", (event) => {
 
 $("permission-mode").onchange = () => {
   state.permission = $("permission-mode").value || undefined;
-  $("permission-picker").open = false;
   renderPermission();
-  $("permission-picker").firstElementChild.focus();
+};
+
+$("permission-settings").onclick = () => {
+  show("settings");
+  document.querySelector('[data-settings="providers"]').click();
+  $("defaults").elements.permission.focus();
 };
 
 document.addEventListener("contextmenu", (event) => {
