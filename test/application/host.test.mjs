@@ -79,8 +79,8 @@ test("operation IDs and backend run IDs deduplicate reconnect retries, including
     assert.equal(first.data.runId, second.data.runId);
     assert.equal(first.data.sessionId, second.data.sessionId);
     assert.equal(second.data.alreadyRunning, true);
-    assert.equal(calls, 1);
     const finished = await waitFor((item) => item.event === "runFinished");
+    assert.equal(calls, 1);
     assert.equal(finished.data.value.status, "failed");
     assert.match(finished.data.value.error, /Provider refused the fixture model/);
     input.write(JSON.stringify({ id: "load", type: "loadSession", payload: { sessionId: first.data.sessionId } }) + "\n");

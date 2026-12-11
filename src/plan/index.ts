@@ -23,7 +23,7 @@ export interface PlanResult {
 }
 
 export class PlanMode {
-  private readonly readOnlyTools = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead"]);
+  private readonly readOnlyTools = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead", "loadSkill"]);
 
   async propose(prompt: string, plannedSteps?: PlanStep[]): Promise<PlanResult> {
     const steps: PlanStep[] = [

@@ -26,8 +26,8 @@ import {
   sanitizeSnippet,
 } from "./errors.js";
 import { readProviderEvents, requestSignal } from "./stream.js";
-import { listModels } from "./models.js";
-import { reasoningEffort } from "./reasoning.js";
+import { listModelMetadata } from "./models.js";
+import { reasoningSetting } from "./reasoning.js";
 import { retryProviderRequest } from "./routing.js";
 
 export interface AnthropicOptions {
@@ -75,10 +75,14 @@ export class AnthropicProvider implements LlmProvider {
       : `${this.baseUrl}/v1/messages`;
   }
 
-  listModels(signal?: AbortSignal): Promise<string[]> {
+  async listModels(signal?: AbortSignal): Promise<string[]> {
+    return (await this.listModelMetadata(signal)).map(({ id }) => id);
+  }
+
+  listModelMetadata(signal?: AbortSignal) {
     const headers: Record<string, string> = { "anthropic-version": ANTHROPIC_VERSION, Accept: "application/json" };
     if (this.apiKey) headers["x-api-key"] = this.apiKey;
-    return listModels(this.fetchImpl, this.messagesUrl.replace(/messages$/, "models"), headers, this.apiKey, signal, true);
+    return listModelMetadata(this.fetchImpl, this.messagesUrl.replace(/messages$/, "models"), headers, this.apiKey, signal, true);
   }
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
@@ -105,8 +109,8 @@ export class AnthropicProvider implements LlmProvider {
       messages,
     };
     if (system) body.system = system;
-    const effort = reasoningEffort(this.id, model, req.reasoning);
-    if (effort) body.output_config = { effort };
+    const reasoning = reasoningSetting(this.id, model, req.reasoning, req.reasoningOptions, req.requireReasoningEffort);
+    if (reasoning) body.output_config = { effort: reasoning.effort };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
     }

@@ -7,7 +7,7 @@ function yamlScalar(value: string): string {
   return trimmed.replace(/\s+#.*$/, "").trim();
 }
 
-export function parseSkillMarkdown(content: string, fallbackName: string, requireFrontmatter = true) {
+export function parseSkillMarkdown(content: string, fallbackName: string, requireFrontmatter = true, instructionLimit = 10_000) {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/);
   if (!match && requireFrontmatter) throw new Error("SKILL.md needs YAML frontmatter between --- lines.");
   const lines = (match?.[1] ?? "").split(/\r?\n/);
@@ -30,9 +30,9 @@ export function parseSkillMarkdown(content: string, fallbackName: string, requir
   }
   const instructions = content.slice(match?.[0].length ?? 0).trim();
   if (!instructions) throw new Error("SKILL.md instructions are empty.");
-  if (instructions.length > 10_000) throw new Error("Skill instructions exceed the 10,000 character limit.");
+  if (instructions.length > instructionLimit) throw new Error(`Skill instructions exceed the ${instructionLimit.toLocaleString("en-US")} character limit.`);
   const name = typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : fallbackName;
   const description = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
   const tags = Array.isArray(frontmatter.tags) ? frontmatter.tags.slice(0, 32).map((tag) => tag.slice(0, 50)) : [];
-  return { name: name.slice(0, 80), description: description.slice(0, 500), instructions, tags };
+  return { name: name.slice(0, 80), description: description.slice(0, 500), instructions, tags, ...(frontmatter["disable-model-invocation"] === "true" ? { explicitOnly: true } : {}) };
 }

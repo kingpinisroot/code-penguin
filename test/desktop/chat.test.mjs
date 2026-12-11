@@ -29,6 +29,17 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
     skills: [{ id: "project-review", name: "Project review", description: "Use a project skill.", instructions: "Review project changes." }],
   }));
 
+  const projectSkills = join(workspace, ".agents/skills");
+  for (const [id, instructions, frontmatter] of [
+    ["fixture-codex-guide", "Only the provider tool should retrieve this guide.", ""],
+    ["fixture-codex-manual", "The slash command loads this manual.", "disable-model-invocation: true\n"],
+  ]) {
+    const skill = join(projectSkills, id);
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, "SKILL.md"),
+      `---\nname: ${id}\ndescription: A Codex skill for the fixture.\n${frontmatter}---\n\n${instructions}\n`);
+  }
+
   const requests = [];
   const modelKeys = [];
   const savedKey = "fixture-secret-for-model-refresh";
@@ -58,8 +69,11 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
     const last = input.messages.at(-1);
     const text = alternate ? `Alternative ${alternate}.` : "Stable answer.";
     const model = alternate ? `fixture-variant-${alternate}` : "fixture-reported";
-    const tool = last.role === "user" && last.content === "Inspect the note.";
-    const deltas = tool
+    const skill = last.role === "user" && last.content === "Load the fixture guide.";
+    const tool = skill || (last.role === "user" && last.content === "Inspect the note.");
+    const deltas = skill
+      ? [{ tool_calls: [{ index: 0, id: "call-skill", function: { name: "loadSkill", arguments: '{"id":"fixture-codex-guide"}' } }] }]
+      : tool
       ? [
           { reasoning_content: "The note is relevant." },
           { tool_calls: [{ index: 0, id: "call-note", function: { name: "readFile", arguments: '{"path":"note.txt"}' } }] },
@@ -116,11 +130,15 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.equal(boot.capabilities.openWorkspaceFolder, true);
   const firstCatalog = await (await send("/api/commands?projectId=one")).json();
   assert.ok(firstCatalog.commands.some(({ name }) => name === "ponytail"));
+  assert.ok(firstCatalog.commands.some(({ name }) => name === "fixture-codex-manual"));
+  assert.ok(firstCatalog.commands.some(({ name }) => name === "fixture-codex-guide"));
   assert.ok(firstCatalog.commands.some(({ name, requiresSession }) => name === "continue" && requiresSession));
   const nativeNames = firstCatalog.commands.filter(({ kind }) => kind === "native").map(({ name }) => name);
   assert.deepEqual(nativeNames, ["compact", "fork", "model", "subagent", "mcp", "plugins", "save", "goal", "reasoning"]);
   const otherCatalog = await (await send("/api/commands?projectId=two")).json();
   assert.ok(otherCatalog.commands.some(({ name }) => name === "project-review"));
+  assert.ok(!otherCatalog.commands.some(({ name }) => name === "fixture-codex-guide"));
+  assert.equal(boot.skills.find(({ id }) => id === "fixture-codex-guide").instructions, undefined);
   assert.equal((await send("/api/run", "POST", { prompt: "/continue" })).status, 400);
   assert.equal((await send("/api/run", "POST", { prompt: "/project-review" })).status, 400);
 
@@ -333,6 +351,16 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.doesNotMatch(await failed.text(), /bad-key/);
   assert.deepEqual(profile.models, list.models);
 
+  const skillStart = requests.length;
+  await run({ projectId: "one", prompt: "Load the fixture guide." });
+  const [discovery, loaded] = requests.slice(skillStart);
+  assert.match(discovery.messages[0].content, /fixture-codex-guide/);
+  assert.doesNotMatch(discovery.messages[0].content, /Only the provider tool|fixture-codex-manual/);
+  assert.ok(discovery.tools.some(({ function: call }) => call.name === "loadSkill"));
+  assert.equal(loaded.messages.at(-1).role, "tool");
+  assert.match(loaded.messages.at(-1).content, /Only the provider tool should retrieve this guide/);
+  await run({ projectId: "one", prompt: "/fixture-codex-manual Use the manual." });
+  assert.match(requests.at(-1).messages[0].content, /The slash command loads this manual/);
 });
 
 test("resuming pairs tool results by saved call ID and keeps legacy positional pairing", () => {

@@ -42,6 +42,7 @@ export function latestModel(events = [], live) {
   return {
     providerId: last.provider,
     providerName: last.providerName ?? last.provider,
+    ...(last.providerProfileId ? { providerProfileId: last.providerProfileId } : {}),
     requestedModel: last.model,
     actualModel: last.actualModel,
     modelSource: last.modelSource ?? (last.actualModel ? "reported" : "requested"),

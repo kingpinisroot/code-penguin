@@ -15,7 +15,7 @@ import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionDecision, PermissionRule } from "../permissions/index.js";
-import { buildPromptLayers, promptMessages } from "../runtime/prompt.js";
+import { buildPromptLayers, promptMessages, type RuntimeSkill } from "../runtime/prompt.js";
 import type { AgentSettings, ProjectContext } from "../runtime/settings.js";
 import { SandboxManager } from "../sandbox/manager.js";
 import { HookManager } from "../hooks/manager.js";
@@ -28,7 +28,7 @@ import type { SubagentManager } from "../subagents/manager.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import "../llm/registry.js";
 
-const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead"]);
+const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead", "loadSkill"]);
 const EDIT_TOOLS = new Set(["writeFile", "editFile", "applyPatch", "memoryWrite"]);
 
 export type PermissionMode = PlanPermissionMode | "bypass";
@@ -64,6 +64,7 @@ export interface AgentLoopOptions {
   penguinHome?: string;
   temperature?: number;
   reasoning?: ChatRequest["reasoning"];
+  requireReasoningEffort?: boolean;
   goal?: string;
   initialTool?: ProviderToolCall;
   permissionMode?: PermissionMode;
@@ -94,7 +95,7 @@ export interface AgentLoopOptions {
   compactionThreshold?: number;
   compactionKeep?: number;
   /** Enabled skills to inject into the system prompt. */
-  skills?: Array<{ id: string; name: string; instructions: string }>;
+  skills?: RuntimeSkill[];
   selectedSkill?: string;
 }
 
@@ -240,6 +241,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         model: opts.model,
         temperature: opts.temperature,
         reasoning: opts.reasoning,
+        requireReasoningEffort: opts.requireReasoningEffort,
         signal: opts.signal,
         onDelta: opts.onDelta ? (text) => opts.onDelta?.(text, turns) : undefined,
         onReasoning: opts.onReasoning ? (text) => opts.onReasoning?.(turns, text) : undefined,
@@ -436,6 +438,7 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
   const byName = new Map<string, PreparedTool>();
   for (const spec of TOOL_REGISTRY.values()) {
     if ((spec.name === "sourceList" || spec.name === "sourceRead") && !opts.sources?.length) continue;
+    if (spec.name === "loadSkill" && !opts.skills?.some((skill) => skill.sourcePath && skill.allowImplicit)) continue;
     byName.set(spec.name, { spec, source: "builtin" });
   }
   if (opts.mcpManager && sandbox.permitsExternalMcp()) {
@@ -559,6 +562,7 @@ async function runOneTool(
       env: ctx.sandbox.sanitizeEnv(ctx.env),
       isPathDenied: (absolutePath: string) => ctx.sandbox.isToolPathDenied(absolutePath),
       sources: ctx.opts.sources,
+      skills: ctx.opts.skills,
       memoryDirectory: ctx.opts.memoryDirectory,
     };
 

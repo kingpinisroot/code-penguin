@@ -325,7 +325,7 @@ function validateConfig(
       throw new ConfigError(`${source}: "model.temperature" must be a number`, source);
     }
     if (model.reasoning !== undefined && !isReasoningMode(model.reasoning)) {
-      throw new ConfigError(`${source}: "model.reasoning" must be default, low, medium, or high`, source);
+      throw new ConfigError(`${source}: "model.reasoning" must be a supported reasoning mode`, source);
     }
     if (model.fallbacks !== undefined) {
       if (!Array.isArray(model.fallbacks) || model.fallbacks.length > 10) {

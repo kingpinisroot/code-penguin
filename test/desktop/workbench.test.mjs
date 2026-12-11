@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startDesktop } from "../../dist/desktop/server.mjs";
+import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { appendSessionEvent, createSession } from "../../src/sessions/index.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
@@ -77,6 +78,19 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
+    await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
+      [...document.querySelectorAll(".brand img, #empty img")].every((img) => img.naturalWidth === 256 && img.naturalHeight === 256)`), "sidebar and welcome branding");
+    assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
+      document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
+      !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button")].map((item) => item.dataset.view)`),
+      ["mcp", "skills", "hooks", "plugins"]);
+    for (const view of ["mcp", "skills", "hooks", "plugins"]) {
+      await evaluate(`document.querySelector('#sidebar [data-view="${view}"]').click()`);
+      assert.ok(await evaluate(`!document.getElementById("${view}").hidden`), view);
+    }
+    await evaluate(`document.querySelector(".brand #new").click()`);
+    assert.ok(await evaluate(`!document.querySelector("#chat").hidden && !document.querySelector("#empty").hidden`));
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
@@ -150,7 +164,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
           return;
         }
         response.setHeader("Content-Type", "application/json");
-        response.end(JSON.stringify({ data: [{ id: "discovered-model" }] }));
+        response.end(JSON.stringify({ data: [{ id: "discovered-model", name: "Published Display Name", supported_reasoning_efforts: ["low", "xhigh"] }] }));
         return;
       }
       const chunks = [];
@@ -221,7 +235,14 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       preferences: { get: () => ({ projects, activeProjectId: projectId, appearance, providers: [profile], defaults }),
         key: async () => "fixture-provider-key", keyStorage: () => false,
         async save(update) {
-          if (update.kind === "providerModelList") { profile.models = update.models; return; }
+          if (update.kind === "providerModelList") {
+            Object.assign(profile, { models: update.models, modelPreferences: update.modelPreferences });
+            return;
+          }
+          if (update.kind === "providerModelSettings") {
+            profile.modelPreferences = updateModelPreferences(profile, update);
+            return;
+          }
           assert.equal(update.kind, "appearance");
           appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
         } },
@@ -327,7 +348,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector('[aria-label="Previous response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector(".response-variants")?.textContent.includes("A1")`), "previous alternative");
     assert.equal(await evaluate(`document.querySelector(".reasoning-body").textContent.trim()`), "Original reasoning.");
-    assert.match(await evaluate(`document.querySelector(".response-model").textContent`), /fixture-original/);
+    assert.match(await evaluate(`document.querySelector(".response-model").textContent`), /Fixture Original/);
     await evaluate(`document.querySelector('[aria-label="Next response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector('[aria-label="Previous response"]:enabled')`), "next alternative");
     await evaluate(`window.previousPage = true`);
@@ -411,7 +432,23 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector("#providers").textContent.includes("discovered-model")`), "model refresh success");
     assert.deepEqual(profile.models, ["o3-mini", "manual-model", "fallback-model", "discovered-model"]);
-    await evaluate(`document.querySelector('[data-view="chat"]').click()`);
+    assert.deepEqual(await evaluate(`[...document.querySelector("#default-provider").options].map(({ value, disabled }) => [value, disabled])`),
+      [["", true], [profile.id, false]]);
+    assert.equal(await evaluate(`document.querySelector('#default-model option[value="discovered-model"]').textContent`), "Published Display Name");
+    await evaluate(`[...document.querySelectorAll("#providers button")].find((item) => item.textContent === "Model settings").click();
+      const modelField = document.querySelector('#dialog-form select[name="model"]');
+      modelField.value = "discovered-model"; modelField.dispatchEvent(new Event("change"));
+      document.querySelector('#dialog-form input[name="name"]').value = "My Gateway Model";
+      document.querySelector("#dialog-form").requestSubmit();`);
+    await waitFor(() => evaluate(`!document.querySelector("#dialog").open &&
+      document.querySelector('#default-model option[value="discovered-model"]').textContent === "My Gateway Model"`), "custom display name save");
+    await evaluate(`document.querySelector('[data-view="chat"]').click();
+      document.querySelector("#model").value = "discovered-model"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
+    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === ",default,low,xhigh"`), "discovered reasoning levels");
+    assert.equal(await evaluate(`document.querySelector("#model-label").textContent`), "My Gateway Model");
+    await evaluate(`document.querySelector("#model").value = "manual-model"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
+    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === ",default"`), "unsupported model effort");
+    await evaluate(`document.querySelector("#model").value = "o3-mini"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");
     assert.ok(await evaluate(`document.documentElement.scrollHeight === innerHeight &&

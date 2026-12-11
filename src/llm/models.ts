@@ -1,10 +1,40 @@
 import { describeError, isAbortError, ProviderHttpError, ProviderNetworkError, ProviderResponseError, readResponseBody } from "./errors.js";
 import { requestSignal } from "./stream.js";
 
-export async function listModels(fetcher: typeof fetch, endpoint: string, headers: HeadersInit,
-  secret?: string, signal?: AbortSignal, paginated = false): Promise<string[]> {
+import { reasoningLevels, type ReasoningControl, type ReasoningOptions } from "./reasoning.js";
+
+export interface ProviderModel {
+  id: string;
+  name?: string;
+  reasoning?: ReasoningOptions;
+}
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function discoverReasoning(model: Record<string, unknown>, messages: boolean): ReasoningOptions | undefined {
+  const capabilities = object(model.capabilities);
+  const effort = object(capabilities?.effort) ?? object(capabilities?.reasoning_effort);
+  const parameters = Array.isArray(model.supported_parameters) ? model.supported_parameters : undefined;
+  const control: ReasoningControl = messages ? "output_config.effort"
+    : parameters?.includes("reasoning") && !parameters.includes("reasoning_effort") ? "reasoning.effort" : "reasoning_effort";
+  const allowed = reasoningLevels(control);
+  if (effort?.supported === false) return { control, levels: [] };
+  const declared = model.supported_reasoning_efforts ?? model.reasoning_efforts ?? effort?.levels;
+  if (Array.isArray(declared)) {
+    if (declared.length && !declared.some((level) => allowed.some((valid) => valid === level))) return;
+    return { control, levels: allowed.filter((level) => declared.includes(level)) };
+  }
+  if (effort && allowed.some((level) => typeof object(effort[level])?.supported === "boolean")) {
+    return { control, levels: allowed.filter((level) => object(effort[level])?.supported === true) };
+  }
+}
+
+export async function listModelMetadata(fetcher: typeof fetch, endpoint: string, headers: HeadersInit,
+  secret?: string, signal?: AbortSignal, paginated = false): Promise<ProviderModel[]> {
   const url = new URL(endpoint);
-  const models = new Set<string>();
+  const models = new Map<string, ProviderModel>();
   const deadline = requestSignal(15_000, signal);
   for (let page = 0; page < 10; page++) {
     let response: Response;
@@ -18,17 +48,26 @@ export async function listModels(fetcher: typeof fetch, endpoint: string, header
       throw new ProviderHttpError(response.status, "Model discovery failed.");
     }
     const body = await readResponseBody(response, 2 * 1024 * 1024);
-    let data: { data?: Array<{ id?: unknown }>; has_more?: boolean; last_id?: string };
+    let data: { data?: unknown[]; has_more?: boolean; last_id?: string };
     try { data = JSON.parse(body); }
     catch { throw new ProviderResponseError("The provider returned an invalid model list."); }
     if (!Array.isArray(data?.data)) throw new ProviderResponseError("The provider returned an invalid model list.");
-    for (const { id } of data.data.filter((item) => item && typeof item === "object")) {
-      if (typeof id === "string" && id.length <= 200 && id.trim() &&
-          !/[\x00-\x1f\x7f]/.test(id) && (!secret || !id.includes(secret))) models.add(id.trim());
-      if (models.size >= 1000) return [...models];
+    for (const item of data.data) {
+      const row = object(item);
+      const id = row?.id;
+      if (!row || typeof id !== "string" || id.length > 200 || !id.trim() ||
+          /[\x00-\x1f\x7f]/.test(id) || (secret && id.includes(secret))) continue;
+      const name = row.display_name ?? row.name;
+      const reasoning = discoverReasoning(row, paginated);
+      const model: ProviderModel = { id: id.trim() };
+      if (typeof name === "string" && name.trim() && name.length <= 160 &&
+          !/[\x00-\x1f\x7f]/.test(name) && (!secret || !name.includes(secret))) model.name = name.trim();
+      if (reasoning) model.reasoning = reasoning;
+      models.set(model.id, model);
+      if (models.size >= 1000) return [...models.values()];
     }
     if (!paginated || !data.has_more || typeof data.last_id !== "string" || url.searchParams.get("after_id") === data.last_id) break;
     url.searchParams.set("after_id", data.last_id);
   }
-  return [...models];
+  return [...models.values()];
 }

@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanProviderSelections, migrateProviderPreferences, normalizePalette, startDesktop, updateProviderProfile } from "./dist/desktop/server.mjs";
+import { cleanProviderSelections, migrateProviderPreferences, normalizePalette, startDesktop, updateModelPreferences, updateProviderProfile } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
 app.setName("Code Penguin");
@@ -214,7 +214,7 @@ else {
             return { provider, model };
           });
           next.defaults = { ...next.defaults, fallbacks };
-        } else if (["provider", "removeProvider", "providerModelList"].includes(update.kind)) {
+        } else if (["provider", "removeProvider", "providerModelList", "providerModelSettings"].includes(update.kind)) {
           const id = field(update.id, 63);
           if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
           const list = next.providers ?? [];
@@ -225,7 +225,11 @@ else {
             if (index < 0 || !Array.isArray(update.models) || update.models.some((name) => !field(name, 200))) {
               throw new Error("Choose a saved provider and valid model list.");
             }
-            list[index] = { ...list[index], models: update.models };
+            list[index] = { ...list[index], models: update.models, modelPreferences: update.modelPreferences };
+          } else if (update.kind === "providerModelSettings") {
+            if (index < 0) throw new Error("Choose a saved provider.");
+            const secret = update.name ? await this.key(id) : undefined;
+            list[index] = { ...list[index], modelPreferences: updateModelPreferences(list[index], update, secret) };
           } else {
             const entry = updateProviderProfile(update, list[index], {
               encrypt(apiKey) {
@@ -372,7 +376,7 @@ else {
         await persist(next);
       },
     };
-    const icon = fileURLToPath(new URL("./icon.png", import.meta.url));
+    const icon = fileURLToPath(new URL("./dist/desktop/256.png", import.meta.url));
     window = new BrowserWindow({
       width: 1360, height: 900, minWidth: 520, minHeight: 540,
       show: false, backgroundColor: "#141d27", title: "Code Penguin",

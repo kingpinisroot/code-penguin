@@ -26,6 +26,7 @@ import "./editFile.js";
 import "./applyPatch.js";
 import "./memory.js";
 import "./sources.js";
+import { loadSkill } from "./skills.js";
 
 // Tool execution dispatcher. context.workspace defaults to process.cwd().
 export async function executeTool(name: string, args: unknown, context?: ToolContext): Promise<unknown> {
@@ -54,6 +55,8 @@ export async function executeTool(name: string, args: unknown, context?: ToolCon
       return memoryWriteImpl(args, context ?? { workspace: process.cwd() });
     case "sourceList":
       return sourceListImpl(args as import("./sources.js").SourceListArgs, context?.sources ?? [], context?.isPathDenied);
+    case "loadSkill":
+      return loadSkill(args, context?.skills);
     case "sourceRead":
       return sourceReadImpl(args as import("./sources.js").SourceReadArgs, context?.sources ?? [], context?.isPathDenied);
     default:

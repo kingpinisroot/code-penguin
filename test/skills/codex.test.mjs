@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { discoverCodexSkills } from "../../src/skills/codex.ts";
+import { loadSkill } from "../../src/tools/skills.ts";
+
+test("Codex discovery respects trust, local precedence, aliases, and invocation policies", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-codex-catalog-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const home = join(root, "home");
+  const codex = join(root, "codex-home");
+  const repo = join(root, "repo");
+  const workspace = join(repo, "nested");
+  await mkdir(join(repo, ".git"), { recursive: true });
+  const create = async (location, id, note, frontMatter = "") => {
+    const folder = join(location, id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "SKILL.md"),
+      `---\nname: ${id}\ndescription: >\n  This is a catalog fixture.\n  It supports multiple lines.\n${frontMatter}---\n\n${note}\n`);
+    return folder;
+  };
+  await create(join(home, ".agents/skills"), "audit-notes", "User instructions");
+  await create(join(repo, ".agents/skills"), "audit-notes", "Repository instructions");
+  await create(join(workspace, ".agents/skills"), "audit-notes", "Nearest repository instructions");
+  await create(join(workspace, ".agents/skills"), "native-skill", "Native configuration wins");
+  await create(join(root, ".agents/skills"), "outside-repo", "Do not search above the repo");
+  const custom = await create(join(codex, "skills"), "user-notes", "User skills remain available");
+  await symlink(custom, join(codex, "skills", "user-notes-link"));
+  const explicit = await create(join(codex, "skills"), "slash-notes", "Explicit user skill");
+  await mkdir(join(explicit, "agents"));
+  await writeFile(join(explicit, "agents/openai.yaml"), "policy:\n  allow_implicit_invocation: false\n");
+  await create(join(codex, "skills"), "manual-notes", "Explicit skill marker", "disable-model-invocation: true\n");
+  await symlink(explicit, join(workspace, ".agents/skills", "external-skill"));
+  const options = { workspace, env: { HOME: home, CODEX_HOME: codex } };
+  const discover = (trustProject) => discoverCodexSkills({ ...options, trustProject }, ["native-skill"]);
+  const trusted = await discover(true);
+  const local = trusted.find(({ id }) => id === "audit-notes");
+  assert.equal(local.instructions, "Nearest repository instructions");
+  assert.equal(local.description, "This is a catalog fixture. It supports multiple lines.");
+  assert.equal((await discover(false)).find(({ id }) => id === "audit-notes").instructions, "User instructions");
+  const denied = await discoverCodexSkills({ ...options, trustProject: true, isPathDenied: (file) => file === local.sourcePath });
+  assert.equal(denied.find(({ id }) => id === "audit-notes").instructions, "Repository instructions");
+  assert.equal(trusted.filter(({ id }) => id === "audit-notes").length, 1);
+  assert.ok(trusted.some(({ id }) => id === "user-notes"));
+  for (const id of ["native-skill", "outside-repo", "user-notes-link", "external-skill"]) {
+    assert.ok(!trusted.some((skill) => skill.id === id));
+  }
+  for (const id of ["slash-notes", "manual-notes"]) {
+    assert.equal(trusted.find((item) => item.id === id).allowImplicit, false);
+    assert.throws(() => loadSkill({ id }, trusted), /available skill ID/);
+  }
+  assert.equal(loadSkill({ id: "audit-notes" }, trusted).instructions, local.instructions);
+});

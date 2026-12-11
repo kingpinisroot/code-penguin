@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { desktopTarget, migrateProviderPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
+import { desktopModelName } from "../../src/llm/model-names.ts";
+import { desktopTarget, migrateProviderPreferences, refreshProviderModelList, updateModelPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
 
 test("provider migration keeps endpoint identities, encrypted keys, and real model selections", () => {
   const prefs = {
@@ -73,4 +74,68 @@ test("generic profiles use their own credentials and wire adapters and fail with
     [first.baseUrl, "Bearer " + first.key, null, "model-b"],
     ["https://new.example/v1/chat/completions", null, null, "model-a"],
   ]);
+});
+
+test("model catalogs and manual effort settings drive requests without changing model IDs or credentials", async (t) => {
+  const observed = [];
+  const id = "labs/gateway-model-1.4";
+  const messages = "messages-model";
+  const plain = "plain-model";
+  const key = "test-key-not-for-renderer";
+  const profiles = [
+    { id: "profile-gateway", label: "Gateway", baseUrl: "https://gateway.local/v1",
+      models: [id, plain], encrypted: "ciphertext", hasKey: true },
+    { id: "profile-messages", label: "Messages", baseUrl: "https://messages.local/v1/messages",
+      models: [messages] },
+  ];
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.pathname === "/v1/models") {
+      const data = parsedUrl.hostname === "messages.local" ? [
+        { id: messages, display_name: "Messages Display", capabilities: { effort: { supported: true,
+          low: { supported: true }, high: { supported: false }, max: { supported: true } } } },
+      ] : [
+        { id, name: "Gateway Display", supported_parameters: ["reasoning"], supported_reasoning_efforts: ["minimal", "high", "unknown"] },
+        { id: plain, name: key, supported_parameters: ["reasoning_effort"] },
+      ];
+      return Response.json({ data });
+    }
+    const body = JSON.parse(request.body);
+    observed.push(body);
+    return parsedUrl.hostname === "messages.local"
+      ? Response.json({ content: [{ type: "text", text: "OK" }] })
+      : Response.json({ choices: [{ message: { content: "OK" } }] });
+  });
+  const credential = async (profile) => profile === profiles[0].id ? key : "messages-fixture-key";
+  for (const profile of profiles) Object.assign(profile, await refreshProviderModelList(profile, credential));
+  const [gateway, anthropic] = profiles;
+  assert.equal(desktopModelName(gateway, id), "Gateway Display");
+  assert.equal(desktopModelName(gateway, plain), "Plain Model");
+  assert.equal(desktopModelName(anthropic, messages), "Messages Display");
+  assert.doesNotMatch(JSON.stringify(gateway), /test-key-not-for-renderer/);
+
+  async function send(profile, model, effort) {
+    const { provider } = await desktopTarget(profile, model, credential).resolve();
+    return provider.chat({ messages: [{ role: "user", content: "Hello" }], reasoning: effort, requireReasoningEffort: true });
+  }
+  await send(gateway, id, "high");
+  assert.deepEqual(observed.at(-1).reasoning, { effort: "high" });
+  assert.equal(observed.at(-1).model, id);
+  await send(anthropic, messages, "max");
+  assert.deepEqual(observed.at(-1).output_config, { effort: "max" });
+  await assert.rejects(send(anthropic, messages, "high"), /does not support high/);
+  await assert.rejects(send(gateway, plain, "high"), /does not support high/);
+  await send(gateway, id, "default");
+  assert.ok(!Object.hasOwn(observed.at(-1), "reasoning"));
+
+  const settings = { model: plain, name: "My Plain Model", control: "reasoning_effort", levels: ["low", "xhigh"] };
+  assert.throws(() => updateModelPreferences(gateway, { ...settings, name: key }, key), /without credentials/);
+  assert.throws(() => updateModelPreferences(gateway, { ...settings, levels: ["max"] }), /supported effort levels/);
+  gateway.modelPreferences = updateModelPreferences(gateway, settings);
+  Object.assign(gateway, await refreshProviderModelList(gateway, credential));
+  assert.equal(gateway.encrypted, "ciphertext");
+  assert.equal(desktopModelName(gateway, plain), "My Plain Model");
+  await send(gateway, plain, "xhigh");
+  assert.equal(observed.at(-1).reasoning_effort, "xhigh");
+  assert.equal(observed.at(-1).model, plain);
 });

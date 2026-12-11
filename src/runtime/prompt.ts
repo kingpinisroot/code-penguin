@@ -24,8 +24,17 @@ interface ContextOptions {
   userFiles: Record<string, string>;
   memoryDirectory?: string;
   sources?: AgentSource[];
-  skills?: Array<{ id: string; name: string; instructions: string }>;
+  skills?: RuntimeSkill[];
   selectedSkill?: string;
+}
+
+export interface RuntimeSkill {
+  id: string;
+  name: string;
+  description?: string;
+  instructions: string;
+  sourcePath?: string;
+  allowImplicit?: boolean;
 }
 
 export function buildPromptLayers(options: ContextOptions) {
@@ -45,7 +54,13 @@ export function buildPromptLayers(options: ContextOptions) {
     adaptive: "Use brief updates for routine work and explain complex decisions in enough detail to review.",
   }[agent.communication];
   const files = (entries: Record<string, string>) => Object.entries(entries).map(([name, text]) => `--- ${name} ---\n${text}`);
-  const skillContext = options.skills?.map((skill) => `Skill ${skill.name} (${skill.id})\n${skill.instructions}`) ?? [];
+  const skillContext = options.skills?.flatMap((skill) => {
+    if (!skill.sourcePath || skill.id === options.selectedSkill) {
+      const location = skill.sourcePath ? ` (${skill.sourcePath})` : "";
+      return [`Skill ${skill.name} (${skill.id})${location}\n${skill.instructions}`];
+    }
+    return skill.allowImplicit ? [`Skill ${skill.name} (${skill.id}): ${skill.description}. Use loadSkill to read its instructions.`] : [];
+  }) ?? [];
   return {
     core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
     user: {

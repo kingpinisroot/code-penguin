@@ -25,8 +25,8 @@ import {
 } from "./errors.js";
 import { readProviderEvents, requestSignal } from "./stream.js";
 import { retryProviderRequest } from "./routing.js";
-import { listModels } from "./models.js";
-import { reasoningEffort } from "./reasoning.js";
+import { listModelMetadata } from "./models.js";
+import { reasoningSetting } from "./reasoning.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
 
@@ -70,10 +70,14 @@ export class OpenAICompatibleProvider implements LlmProvider {
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
   }
 
-  listModels(signal?: AbortSignal): Promise<string[]> {
+  async listModels(signal?: AbortSignal): Promise<string[]> {
+    return (await this.listModelMetadata(signal)).map(({ id }) => id);
+  }
+
+  listModelMetadata(signal?: AbortSignal) {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
-    return listModels(this.fetchImpl, `${this.baseUrl}/models`, headers, this.apiKey, signal);
+    return listModelMetadata(this.fetchImpl, `${this.baseUrl}/models`, headers, this.apiKey, signal);
   }
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
@@ -89,9 +93,10 @@ export class OpenAICompatibleProvider implements LlmProvider {
       body.tools = req.tools.map(toWireTool);
       body.tool_choice = "auto";
     }
-    const effort = reasoningEffort(this.id, model, req.reasoning);
-    if (effort) body.reasoning_effort = effort;
-    if (req.temperature !== undefined && !effort) {
+    const reasoning = reasoningSetting(this.id, model, req.reasoning, req.reasoningOptions, req.requireReasoningEffort);
+    if (reasoning?.control === "reasoning.effort") body.reasoning = { effort: reasoning.effort };
+    else if (reasoning) body.reasoning_effort = reasoning.effort;
+    if (req.temperature !== undefined && !reasoning) {
       body.temperature = req.temperature;
     }
     if (req.onDelta || req.onReasoning) {

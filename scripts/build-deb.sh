@@ -13,7 +13,6 @@ stage=$(mktemp -d -- "${TMPDIR:-/tmp}/code-penguin-deb.XXXXXX")
 trap 'rm -rf -- "${stage:?}"' EXIT
 app="$stage/opt/code-penguin"
 install -d "$app" "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" \
-  "$stage/usr/share/icons/hicolor/scalable/apps" "$stage/usr/share/icons/hicolor/256x256/apps" \
   "$stage/usr/share/doc/code-penguin"
 cp -a "$runtime/." "$app/"
 chmod 4755 "$app/chrome-sandbox"
@@ -21,12 +20,14 @@ install -d "$app/resources/app/dist" "$app/resources/app/bin"
 install -m 644 electron.mjs preload.cjs "$app/resources/app/"
 install -m 644 dist/penguin.mjs "$app/resources/app/dist/"
 install -m 755 bin/penguin.js "$app/resources/app/bin/"
-cp -a dist/desktop "$app/resources/app/dist/"
+install -d "$app/resources/app/dist/desktop"
+install -m 644 dist/desktop/{server.mjs,app.mjs,index.html,style.css,256.png,brave.svg,geist.woff2,geist-mono.woff2} \
+  "$app/resources/app/dist/desktop/"
 tar -xzf dist/code-penguin-tui-linux-x64.tar.gz -C "$app/resources/app" tui
 find "$app/resources/app/dist" -name '*.map' -delete
-install -m 644 src/desktop/penguin.svg "$stage/usr/share/icons/hicolor/scalable/apps/code-penguin.svg"
-rsvg-convert --width 256 --height 256 src/desktop/penguin.svg -o "$app/resources/app/icon.png"
-install -m 644 "$app/resources/app/icon.png" "$stage/usr/share/icons/hicolor/256x256/apps/code-penguin.png"
+for size in 16 32 48 64 128 256; do
+  install -Dm644 "src/desktop/icons/${size}.png" "$stage/usr/share/icons/hicolor/${size}x${size}/apps/code-penguin.png"
+done
 install -m 644 LICENSE "$stage/usr/share/doc/code-penguin/copyright"
 install -m 644 node_modules/@fontsource-variable/geist/LICENSE "$stage/usr/share/doc/code-penguin/geist-license"
 install -m 644 node_modules/@fontsource-variable/geist-mono/LICENSE "$stage/usr/share/doc/code-penguin/geist-mono-license"

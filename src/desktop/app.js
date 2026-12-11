@@ -8,6 +8,8 @@ import json from "highlight.js/lib/languages/json";
 import rust from "highlight.js/lib/languages/rust";
 import xml from "highlight.js/lib/languages/xml";
 import css from "highlight.js/lib/languages/css";
+import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
+import { reasoningLevels } from "../llm/reasoning.js";
 import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
 
@@ -158,14 +160,13 @@ function show(name) {
     if (nav.dataset.view === name) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
   }
-  $("area").textContent = document.querySelector(`[data-view="${name}"] span:last-of-type`).textContent;
+  $("area").textContent = document.querySelector(`[data-view="${name}"] span:last-of-type`)?.textContent ?? $(`${name}-title`)?.textContent ?? "";
   $("breadcrumb").textContent = name === "chat" ? state.session?.title ?? "" : "";
   $("chat-actions").hidden = name !== "chat" || !state.session?.id;
   $("chat-actions").open = false;
   $("project-picker").open = false;
   $("model-picker").open = false;
   $("reasoning-picker").open = false;
-  if ($("plugin-nav").querySelector('[aria-current="page"]')) $("plugin-nav").open = true;
   $("sidebar").classList.remove("open");
   $("menu").setAttribute("aria-expanded", "false");
   if (name === "agents") {
@@ -221,7 +222,6 @@ function syncDraft() {
   const ready = activeProject() && !state.busy && !effort.saving && !state.picking;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
   $("send").disabled = !ready || !drafted;
-  for (const button of document.querySelectorAll("[data-prompt]")) button.disabled = !ready || drafted;
 }
 
 function renderSessions() {
@@ -425,7 +425,7 @@ function finishTool(tool, content) {
 function assistantHeading(model) {
   const heading = el("header");
   const mark = el("img");
-  mark.src = "/penguin.svg";
+  mark.src = "/code-penguin.png";
   mark.alt = "";
   heading.append(mark, el("span", "Code Penguin", "author"));
   if (model) heading.append(el("small", model, "response-model"));
@@ -435,7 +435,7 @@ function assistantHeading(model) {
 function modelIdentity(item, fallback) {
   const raw = item?.responseModel ?? fallback;
   if (!raw) return "";
-  return typeof raw === "string" ? raw : responseIdentity(raw);
+  return typeof raw === "string" ? raw : displayResponseIdentity(raw);
 }
 
 function commandChip(command) {
@@ -625,12 +625,12 @@ function savedModels(events = []) {
     if (event.role === "assistant") {
       last = index;
       if (event.responseModel) {
-        models.set(index, typeof event.responseModel === "string" ? event.responseModel : responseIdentity(event.responseModel));
+        models.set(index, typeof event.responseModel === "string" ? event.responseModel : displayResponseIdentity(event.responseModel));
       }
     }
     if (event.runUsageDetails || event.runUsage) {
       if (last !== undefined && !models.has(last)) {
-        const identity = responseIdentity(latestModel([event]) ?? {});
+        const identity = displayResponseIdentity(latestModel([event]) ?? {});
         if (identity) models.set(last, identity);
       }
       last = undefined;
@@ -1406,12 +1406,26 @@ function syncAppearance() {
 }
 
 const profiles = () => state.boot?.preferences.providers ?? [];
-function providerOptions() {
-  return [["", "Harness configuration"], ...profiles().map((p) => [p.id, p.label])];
+function providerOptions(defaults = false) {
+  const configured = state.boot.defaults.cliProvider || state.boot.model?.provider;
+  return [["", defaults ? "Choose a provider" : configured ? formatModelName(configured) : "Configured provider"],
+    ...profiles().map((p) => [p.id, p.label])];
+}
+function displayResponseIdentity(metadata) {
+  const profile = profiles().find(({ id }) => id === (metadata.providerProfileId ?? metadata.providerId));
+  const name = (id) => id ? desktopModelName(profile, id) : undefined;
+  return responseIdentity({ ...metadata, actualModel: name(metadata.actualModel), requestedModel: name(metadata.requestedModel) });
 }
 function modelOptions(provider) {
-  const modelList = profiles().find((item) => item.id === provider)?.models;
-  return modelList?.map((id) => [id, id]) ?? [["", state.boot.defaults.cliModel || "Provider default"]];
+  const profile = profiles().find((item) => item.id === provider);
+  const cliModel = state.boot.defaults.cliModel;
+  return profile?.models.map((id) => [id, desktopModelName(profile, id)]) ??
+    [["", cliModel ? formatModelName(cliModel) : "Provider default"]];
+}
+function defaultModelChoices(preferred) {
+  const provider = $("default-provider").value;
+  $("default-model").disabled = !provider;
+  choices($("default-model"), provider ? modelOptions(provider) : [["", "Choose a provider first"]], preferred);
 }
 function choices(select, values, preferred) {
   select.replaceChildren(...values.map(([id, label]) => new Option(label, id)));
@@ -1419,7 +1433,7 @@ function choices(select, values, preferred) {
 }
 
 const effort = { key: "", draft: "", data: null, error: "", generation: 0, saving: false };
-const effortLabel = (mode) => ({ default: "Provider default", low: "Low", medium: "Medium", high: "High" })[mode];
+const effortLabel = (mode) => ({ default: "Provider default (Auto)", xhigh: "Extra high", max: "Maximum" })[mode] ?? formatModelName(mode);
 
 function reasoningPath() {
   const params = new URLSearchParams();
@@ -1438,7 +1452,7 @@ function syncReasoningControls() {
   picker.disabled = state.busy || effort.saving || !data || data.modes.length === 1;
   $("save-chat-reasoning").disabled = picker.disabled || !effort.draft || !state.session?.id;
   const mode = effort.draft || data?.effective;
-  const label = mode && mode !== "default" ? effortLabel(mode) : "Default";
+  const label = mode && mode !== "default" ? effortLabel(mode) : "Auto";
   $("reasoning-label").textContent = label;
   const summary = $("reasoning-picker").firstElementChild;
   summary.title = `Reasoning effort: ${label}`;
@@ -1452,8 +1466,8 @@ function renderReasoning() {
     ...data.modes.map((mode) => [mode, effortLabel(mode)])] : [["", "Loading options…"]], effort.draft);
   const status = $("reasoning-status");
   status.textContent = effort.error || (!data ? "Checking reasoning options…"
-    : data.selected !== data.effective ? `This model uses its default effort.`
-      : data.modes.length === 1 ? "This model sets its own effort." : "");
+    : data.selected !== data.effective ? `The saved effort is unavailable for this model. Using its default.`
+      : data.modes.length === 1 ? "Using model-controlled effort. No manual levels are configured." : "");
   status.hidden = !status.textContent;
   syncReasoningControls();
 }
@@ -1529,12 +1543,14 @@ function renderModel() {
   const provider = (chatModel && (profiles().find(({ id }) => id === chatModel.provider)?.label || chatModel.provider)) ||
     $("provider").selectedOptions[0]?.textContent || state.boot.model?.providerName ||
     state.boot.model?.provider || "Provider";
-  const model = chatModel?.model || $("model").selectedOptions[0]?.textContent || state.boot.model?.requested || "Provider default";
+  const profile = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value));
+  const modelId = chatModel?.model || $("model").value || state.boot.defaults.cliModel;
+  const model = modelId ? desktopModelName(profile, modelId) : "Provider default";
   $("provider-label").textContent = provider === model ? "" : provider;
   $("model-label").textContent = model;
   const summary = $("model-picker").firstElementChild;
-  summary.title = `Provider and model: ${provider} / ${model}`;
-  summary.setAttribute("aria-label", summary.title);
+  summary.title = `${provider} / ${model}${modelId && modelId !== model ? ` (${modelId})` : ""}`;
+  summary.setAttribute("aria-label", `Provider and model: ${provider} / ${model}`);
   $("locked-model-hint").hidden = !chatModel;
   void loadReasoning();
 }
@@ -1544,6 +1560,9 @@ function renderBoot() {
   const project = activeProject();
   $("workspace-name").textContent = project?.name ?? "Choose a project";
   $("workspace").title = project?.workspace ?? "";
+  const directory = $("workspace-directory");
+  directory.textContent = project?.workspace ?? (project ? "No folder selected" : "—");
+  directory.title = project?.workspace ?? "";
   const empty = $("empty-project");
   empty.textContent = project ? "Start a conversation in " : "Create a project to start a conversation.";
   if (project) empty.append(el("strong", project.name), ".");
@@ -1558,8 +1577,9 @@ function renderBoot() {
   const shortcut = data.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
   $("send-hint").textContent = `${shortcut} to send · / for commands`;
   $("send").title = `Send message (${shortcut})`;
-  choices($("default-provider"), providerOptions(), data.preferences.defaults?.provider);
-  choices($("default-model"), modelOptions($("default-provider").value), data.preferences.defaults?.model);
+  choices($("default-provider"), providerOptions(true), data.preferences.defaults?.provider ?? "");
+  $("default-provider").options[0].disabled = true;
+  defaultModelChoices(data.preferences.defaults?.model);
   for (const key of ["permission", "maxTurns"]) {
     $("defaults").elements[key].value = data.preferences.defaults?.[key] ?? "";
   }
@@ -1587,7 +1607,7 @@ function renderBoot() {
   syncControls();
 }
 async function reloadBoot() {
-  state.commandsKey = "";
+  state.commandsKey = effort.key = "";
   state.boot = await request("/api/bootstrap");
   mcpConnections.clear();
   renderBoot();
@@ -1723,7 +1743,8 @@ function renderProviders() {
       }
     });
     const row = record(profile.label, profile.baseUrl || "Update the base URL to use this provider.",
-      [refresh, editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
+      [refresh, editorButton("Model settings", () => modelSettingsDialog(profile)),
+        editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
         modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")]);
     row.dataset.providerId = profile.id;
     row.firstElementChild.append(el("small", `${profile.models.join(", ")}${profile.hasKey ? " · Key saved" : ""}`), status);
@@ -1751,9 +1772,56 @@ function providerDialog(item) {
   fields, state.boot.keyStorage ? undefined : "Unlock a system keyring to save an API key.");
 }
 
+function modelSettingsDialog(profile) {
+  const model = field("Model", "model", profile.models[0], { choices: modelOptions(profile.id) });
+  const id = el("code");
+  const name = field("Display name", "name", "", { title: "Optional. The model ID is used for API requests." });
+  name.lastElementChild.maxLength = 160;
+  const parameters = profile.protocol === "anthropic"
+    ? [["output_config.effort", "Anthropic Messages (output_config.effort)"]]
+    : [["reasoning_effort", "Chat Completions (reasoning_effort)"], ["reasoning.effort", "Gateway (reasoning.effort)"]];
+  const control = field("Reasoning support", "control", "", { choices: [["", "Automatic"], ...parameters] });
+  const detected = el("p", undefined, "muted");
+  const levels = el("fieldset", undefined, "model-effort-levels");
+  const modelInput = model.lastElementChild;
+  const controlInput = control.lastElementChild;
+  const nameInput = name.lastElementChild;
+  function showLevels(selected = []) {
+    const parameter = controlInput.value;
+    levels.hidden = !parameter;
+    levels.replaceChildren(el("legend", "Effort levels supported by this model"));
+    if (!parameter) return;
+    for (const level of reasoningLevels(parameter)) {
+      const item = field(effortLabel(level), "level", selected.includes(level), { type: "checkbox" });
+      item.lastElementChild.value = level;
+      item.prepend(item.lastElementChild);
+      levels.append(item);
+    }
+    levels.append(el("small", "Select the levels documented for this model. Leave all unchecked to use model-controlled effort.", "muted"));
+  }
+  function showModel() {
+    id.textContent = modelInput.value;
+    const saved = modelPreference(profile, modelInput.value);
+    const advertised = saved?.discovered?.reasoning;
+    nameInput.value = saved?.name ?? "";
+    nameInput.placeholder = saved?.discovered?.name || formatModelName(modelInput.value);
+    controlInput.value = saved?.reasoning?.control ?? "";
+    detected.textContent = advertised?.levels.length
+      ? `Provider advertises ${advertised.levels.map(effortLabel).join(", ")}.`
+      : "Refresh the model list to check for published capabilities.";
+    showLevels(saved?.reasoning?.levels);
+  }
+  modelInput.onchange = showModel;
+  controlInput.onchange = () => showLevels(modelPreference(profile, modelInput.value)?.discovered?.reasoning?.levels);
+  showModel();
+  modal(`Models for ${profile.label}`, "Save model settings", (form) =>
+    save({ ...Object.fromEntries(form), kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
+    [model, id, name, control, detected, levels]);
+}
+
 function editFallbacks() {
   const targets = profiles().flatMap((profile) => profile.models.map((model) =>
-    [JSON.stringify({ provider: profile.id, model }), `${profile.label} / ${model}`]));
+    [JSON.stringify({ provider: profile.id, model }), `${profile.label} / ${desktopModelName(profile, model)}`]));
   const choices = [["", "None"], ...targets];
   const saved = state.boot.preferences.defaults?.fallbacks ?? [];
   const fields = Array.from({ length: 10 }, (_, index) =>
@@ -1889,11 +1957,11 @@ function renderSkills() {
   const skills = state.boot.skills ?? [];
   container.replaceChildren(...skills.map((skill) => record(skill.name,
     skill.description,
-    [
+    skill.sourcePath ? [] : [
       editorButton(skill.enabled === false ? "Enable" : "Disable", () => save({ kind: "toggleSkill", id: skill.id }).catch((error) => notice(error.message))),
       editorButton("Edit", () => skillDialog(skill)),
       editorButton("Remove", () => modal("Remove skill?", "Remove skill", () => save({ kind: "removeSkill", id: skill.id }), [], skill.name), "danger"),
-    ], skill.enabled === false ? "Disabled" : "Enabled")));
+    ], skill.sourcePath ? (skill.allowImplicit ? "Codex skill" : "Codex skill · slash command") : skill.enabled === false ? "Disabled" : "Enabled")));
   empty.hidden = skills.length > 0;
 }
 
@@ -2032,7 +2100,6 @@ function mcpDialog(item, entry) {
 
 function renderAgents() {
   const running = [...state.agents.values()];
-  $("agent-count").textContent = running.filter((agent) => !agent.done).length || "";
   const live = $("agent-live");
   live.replaceChildren(...running.map((agent) => agentRow(agent, true)));
   $("agent-history").replaceChildren(...state.agentHistory.map((agent) => agentRow(agent)));
@@ -2489,6 +2556,7 @@ $("save-chat-reasoning").onclick = async () => {
   const path = reasoningPath();
   if (!session?.id || !effort.draft || state.busy || effort.saving) return;
   effort.saving = true;
+  $("reasoning-status").hidden = false;
   $("reasoning-status").textContent = "Saving chat effort…";
   syncControls();
   try {
@@ -2498,7 +2566,10 @@ $("save-chat-reasoning").onclick = async () => {
     effort.draft = "";
     await loadReasoning(true);
     notice("Chat reasoning effort saved.");
-  } catch (error) { $("reasoning-status").textContent = error.message; }
+  } catch (error) {
+    $("reasoning-status").textContent = error.message;
+    $("reasoning-status").hidden = false;
+  }
   finally { effort.saving = false; syncControls(); }
 };
 $("refresh-memory").onclick = refreshMemory;
@@ -2509,15 +2580,6 @@ $("prompt").oninput = () => {
   updateSlash();
   updateCommandHint();
 };
-for (const starter of document.querySelectorAll("[data-prompt]")) {
-  starter.onclick = () => {
-    $("prompt").value = starter.dataset.prompt;
-    $("prompt").focus();
-    syncDraft();
-    updateSlash();
-    updateCommandHint();
-  };
-}
 $("alert").lastElementChild.onclick = () => { $("alert").hidden = true; };
 $("dialog-x").onclick = $("cancel").onclick = () => $("dialog").close();
 $("dialog").addEventListener("cancel", (event) => {
@@ -2604,7 +2666,7 @@ $("probe-sandbox").onclick = async () => {
   }
   finally { control.disabled = false; }
 };
-$("default-provider").onchange = () => choices($("default-model"), modelOptions($("default-provider").value));
+$("default-provider").onchange = () => defaultModelChoices();
 $("defaults").onsubmit = async (event) => {
   event.preventDefault();
   try {
@@ -2748,7 +2810,7 @@ $("usage-open").onclick = () => {
   const metadata = latestModel(state.session?.events, state.liveModel);
   const context = contextUsage(metadata);
   const details = [];
-  if (metadata) details.push(el("p", `Last response used ${responseIdentity(metadata)}`));
+  if (metadata) details.push(el("p", `Last response used ${displayResponseIdentity(metadata)}`));
   if (context) details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"));
   modal("Chat usage", "Done", () => {}, [usage, tokenUsageTable(true), ...details, ...logs]);
   $("cancel").hidden = true;
@@ -2814,7 +2876,7 @@ document.addEventListener("click", (event) => {
   for (const menu of document.querySelectorAll("details.session-menu[open]")) {
     if (!menu.contains(event.target)) menu.open = false;
   }
-  if (slash.open && !$("composer").contains(event.target) && !event.target.closest?.("[data-prompt]")) closeSlash();
+  if (slash.open && !$("composer").contains(event.target)) closeSlash();
   if ($("sidebar").classList.contains("open") && !$("sidebar").contains(event.target) && !$("menu").contains(event.target)) {
     $("menu").click();
   }

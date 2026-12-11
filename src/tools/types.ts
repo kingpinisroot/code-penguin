@@ -12,6 +12,7 @@ export interface ToolContext {
   signal?: AbortSignal;
   sources?: Array<import("../sources.js").AgentSource>;
   memoryDirectory?: string;
+  skills?: import("../runtime/prompt.js").RuntimeSkill[];
   readOnly?: boolean;
   env?: NodeJS.ProcessEnv;
   /**

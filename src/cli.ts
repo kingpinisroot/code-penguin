@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { discoverCodexSkills } from "./skills/codex.js";
 import { spawn, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { constants as fsConstants } from "node:fs";
@@ -203,6 +204,7 @@ export interface MainOptions {
     onMcpConnection?: (name: string, status: "connected" | "unavailable" | "blocked") => void;
     continueSession?: boolean;
     reasoning?: ReasoningMode;
+    requireReasoningEffort?: boolean;
     initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;
@@ -353,10 +355,12 @@ export const HELP_TEXT = [
 /* Config/runtime construction                                                 */
 /* -------------------------------------------------------------------------- */
 
+function trustsProject(ctx: Ctx) {
+  return boolFlag(ctx.flags, "trust-project") || /^(?:1|true|yes)$/i.test(ctx.env.PENGUIN_TRUST_PROJECT ?? "");
+}
+
 async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
-  const trustProject =
-    boolFlag(ctx.flags, "trust-project") ||
-    /^(?:1|true|yes)$/i.test(ctx.env.PENGUIN_TRUST_PROJECT ?? "");
+  const trustProject = trustsProject(ctx);
   const config = await loadConfig({
     workspace: ctx.workspace,
     penguinHome: ctx.penguinHome,
@@ -852,13 +856,17 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       if (!boolFlag(ctx.flags, "json")) line(ctx.stderr, `checkpoint: ${checkpoint.id}${checkpoint.truncated ? " (partial, restore only)" : ""}`);
     }
 
+    const skills = new Map(plugins.skills.map((skill) => [skill.id, skill]));
+    for (const skill of config.skills ?? []) skills.set(skill.id, skill);
+    const discovered = await discoverCodexSkills({
+      workspace: ctx.workspace, trustProject: trustsProject(ctx), env: ctx.env,
+      isPathDenied: (file) => security.sandbox.isPathDenied(file),
+    }, [...skills.keys()]);
+    const enabledSkills = [...skills.values(), ...discovered].filter((skill) => skill.enabled !== false);
     const variantMessages: SessionEvent[] = [];
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
       let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "providerProfileId" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
-      const skills = new Map(plugins.skills.map((skill) => [skill.id, skill]));
-      for (const skill of config.skills ?? []) skills.set(skill.id, skill);
-      const enabledSkills = [...skills.values()].filter((skill) => skill.enabled !== false);
       const explicitSkill = desktop?.command?.skillId ?? (desktop?.continueSession
         ? sessionCtx.session?.events.slice(0, desktop.regenerateAt).reverse().find((event) => event.type === "user" && !event.reverted)?.command?.skillId
         : undefined);
@@ -898,6 +906,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         maxTurns,
         temperature,
         reasoning: desktop?.reasoning ?? savedChat.reasoning ?? config.model?.reasoning,
+        requireReasoningEffort: desktop?.requireReasoningEffort,
         goal: savedChat.goal ?? undefined,
         compactionThreshold: savedChat.compact ? 30 : undefined,
         initialTool: desktop?.initialTool,
@@ -926,7 +935,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         },
         trackAgents: Boolean(desktop),
         selectedSkill,
-        skills: enabledSkills.map((s) => ({ id: s.id, name: s.name, instructions: s.instructions })),
+        skills: enabledSkills,
       });
     };
 

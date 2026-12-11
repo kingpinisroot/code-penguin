@@ -128,10 +128,9 @@ test("competing stale-lock reapers do not delete a replacement live lock", async
     children.push({ child, exited });
   };
   startWorker("first");
-  startWorker("second");
-
   try {
     assert.equal(await waitForFile(path.join(markers, "first-reaper")), true, "first reaper observes the stale lock");
+    startWorker("second");
     const secondObservedStaleLock = await waitForFile(path.join(markers, "second-reaper"), 1000);
     await fs.writeFile(path.join(markers, "allow-first-rm"), "1");
     assert.equal(await waitForFile(path.join(markers, "first-removed")), true, "first reaper moves the stale lock");
@@ -151,7 +150,7 @@ test("competing stale-lock reapers do not delete a replacement live lock", async
     }));
     assert.ok(owners.some((owner) => owner?.token === "live"), "a reaper must preserve the replacement owner's lock");
   } finally {
-    for (const name of ["release-first", "release-second", "release-second-return", "release-actions"]) {
+    for (const name of ["allow-first-rm", "release-first", "release-second", "release-second-return", "release-actions"]) {
       await fs.writeFile(path.join(markers, name), "1").catch(() => undefined);
     }
     for (const name of await fs.readdir(directory)) {

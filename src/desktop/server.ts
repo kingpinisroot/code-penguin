@@ -11,6 +11,7 @@ import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import { PROVIDER_ALIASES, configuredTarget, createProviderRoute } from "../llm/registry.js";
 import { defaultModelFor, type ProviderToolCall } from "../llm/provider.js";
 import { readAttachedImage } from "../llm/images.js";
+import { desktopModelName } from "../llm/model-names.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
@@ -21,6 +22,7 @@ import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import { activePluginComponents, PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
+import { discoverCodexSkills } from "../skills/codex.js";
 import { parseSkillMarkdown } from "../plugins/markdown.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
@@ -29,8 +31,8 @@ import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./c
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { ApplicationProviders } from "../application/providers.js";
-import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
-export { cleanProviderSelections, migrateProviderPreferences, updateProviderProfile } from "./providers.js";
+import { desktopReasoningOptions, desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 
@@ -38,7 +40,7 @@ const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/app.mjs", ["app.mjs", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
-  ["/penguin.svg", ["penguin.svg", "image/svg+xml"]],
+  ["/code-penguin.png", ["256.png", "image/png"]],
   ["/provider-logos/brave.svg", ["brave.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
   ["/geist-mono.woff2", ["geist-mono.woff2", "font/woff2"]],
@@ -246,7 +248,8 @@ function modelSelection(config: PenguinConfig, prefs: DesktopPreferences, saved?
   const kind = profile ? profileAdapter(profile) : provider;
   const model = saved?.model || modelHint || (prefs.defaults?.provider === provider ? prefs.defaults.model : undefined) ||
     profile?.models[0] || (config.model?.provider === provider ? config.model?.name : undefined) || defaultModelFor(kind);
-  return { provider, model, kind };
+  return { provider, model, kind, displayName: desktopModelName(profile, model),
+    reasoningOptions: desktopReasoningOptions(profile, model) };
 }
 
 function assertModelSelection(prefs: DesktopPreferences, provider: string, model: string) {
@@ -384,9 +387,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       response.end(image.bytes);
       return;
     }
+    const projectSkills = (config: PenguinConfig, plugins: InstalledPlugin[], runWorkspace: string) => {
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+      return discoverCodexSkills({
+        workspace: runWorkspace, trustProject, isPathDenied: (file) => sandbox.isPathDenied(file),
+      }, [...(config.skills ?? []).map(({ id }) => id), ...activePluginComponents(plugins).skills.map(({ id }) => id)]);
+    };
     const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
-      return commandCatalog(config.skills ?? [], plugins);
+      const discovered = await projectSkills(config, plugins, runWorkspace);
+      return commandCatalog([...(config.skills ?? []), ...discovered], plugins);
     };
     if ((request.method === "GET" && pathname === "/api/mcp/catalog") ||
         (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning")) {
@@ -401,7 +411,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const selection = modelSelection(config, runPrefs, saved.model,
           searchParams.get("provider") ?? undefined, searchParams.get("model") ?? undefined);
         assertModelSelection(runPrefs, selection.provider, selection.model);
-        const status = (reasoning = saved.reasoning ?? config.model?.reasoning) => reasoningStatus(selection.kind, selection.model, reasoning);
+        const status = (reasoning = saved.reasoning ?? config.model?.reasoning) => reasoningStatus(selection.kind, selection.model, reasoning, selection.reasoningOptions);
         if (request.method === "PATCH") {
           if (!session) throw new RequestError(400, "Choose a chat before saving its reasoning effort.");
           const { reasoning } = await bodyOf(request);
@@ -425,11 +435,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
-        const models = await refreshProviderModelList(profile, settings.preferences.key).catch((error: Error) => {
+        const discovered = await refreshProviderModelList(profile, settings.preferences.key).catch((error: Error) => {
           throw new RequestError(502, `Model discovery failed. ${error.message}`);
         });
-        await settings.preferences.save({ kind: "providerModelList", id: profile.id, models }, activeWorkspace);
-        json(response, { id: profile.id, models });
+        await settings.preferences.save({ kind: "providerModelList", id: profile.id, ...discovered }, activeWorkspace);
+        json(response, { id: profile.id, ...discovered });
       } finally { deleting = false; }
       return;
     }
@@ -618,19 +628,21 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             typeof hints.provider === "string" ? hints.provider : undefined, typeof hints.model === "string" ? hints.model : undefined);
           if (name === "model") {
             if (!args) return { selection, providers: (runPrefs.providers ?? []).map(({ id, label, models }) => ({ id, label, models })),
-              message: `Selected model: ${selection.model} (${selection.provider}).` };
+              message: `Selected model: ${selection.displayName} (${selection.model}).` };
             const parts = args.split(/\s+/);
             if (parts.length > 2) throw new RequestError(400, "Use /model [provider] <model> or /model default.");
             const model = parts.length === 2 ? { provider: parts[0], model: parts[1] } : { provider: selection.provider, model: parts[0] };
             if (args !== "default") assertModelSelection(runPrefs, model.provider, model.model);
             const settings = await saveSettings({ model: args === "default" ? null : model });
-            return { settings, message: settings?.model ? `Selected model: ${model.model} (${model.provider}).` : "Chat model reset to the run selection." };
+            const selected = modelSelection(config, runPrefs, settings?.model ?? undefined);
+            return { settings, message: settings?.model
+              ? `Selected model: ${selected.displayName} (${selected.model}).` : "Chat model reset to the run selection." };
           }
-          const capability = reasoningStatus(selection.kind, selection.model, saved.reasoning ?? config.model?.reasoning);
+          const capability = reasoningStatus(selection.kind, selection.model, saved.reasoning ?? config.model?.reasoning, selection.reasoningOptions);
           if (!args) return { ...capability,
-            message: `Reasoning modes for ${selection.model}: ${capability.modes.join(", ")}.` };
+            message: `Reasoning modes for ${selection.displayName}: ${capability.modes.join(", ")}.` };
           if (!isReasoningMode(args) || !capability.modes.some((mode) => mode === args)) {
-            throw new RequestError(400, `Choose a reasoning mode for ${selection.model}: ${capability.modes.join(", ")}.`);
+            throw new RequestError(400, `Choose a reasoning mode for ${selection.displayName}: ${capability.modes.join(", ")}.`);
           }
           const settings = await saveSettings({ reasoning: args });
           return { settings, message: `Reasoning effort set to ${args} for this chat.` };
@@ -866,6 +878,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (request.method === "PUT" && pathname === "/api/preferences") {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save settings.");
       const update = await bodyOf(request);
+      if (update.kind === "providerModelList") throw new RequestError(400, "Use the model list refresh endpoint.");
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
@@ -894,7 +907,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         native: Boolean(settings.preferences),
         capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder) },
         preferences: {
-          providers: prefs.providers?.map(({ id, label, baseUrl, models, hasKey }) => ({ id, label, baseUrl, models, hasKey })),
+          providers: prefs.providers?.map((profile) => {
+            const { id, label, baseUrl, models, hasKey, modelPreferences } = profile;
+            return { id, label, baseUrl, models, hasKey, modelPreferences, protocol: profileAdapter(profile) };
+          }),
           defaults: prefs.defaults,
         },
         appearance: {
@@ -936,7 +952,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               : { command: custom?.command, args: custom?.args, authEnv: custom?.authEnv, hasAuth: Boolean(custom?.authToken) }),
           };
         }),
-        skills: config.skills ?? [],
+        skills: [...(config.skills ?? []), ...(await projectSkills(config, installed, activeWorkspace))
+          .map(({ instructions: _instructions, ...skill }) => skill)],
         hooks: config.hooks ?? [],
       });
       return;
@@ -1207,7 +1224,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
     const savedChat = desktopChatSettings(requestedSession?.events ?? [], runPrefs);
     if (input.reasoning !== undefined && !isReasoningMode(input.reasoning)) {
-      throw new RequestError(400, "Choose default, low, medium, or high reasoning effort.");
+      throw new RequestError(400, "Choose a supported reasoning effort.");
     }
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     let command: { name: string; skillId?: string } | undefined;
@@ -1294,6 +1311,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       "permission-mode": runPrefs.defaults?.permission, sandbox: runPrefs.defaults?.sandbox,
       "max-turns": runPrefs.defaults?.maxTurns, ...record(input.options ?? {}),
     } as Record<string, unknown>;
+    let runReasoning: ReturnType<typeof reasoningStatus> | undefined;
+    if (isChatRun) {
+      const config = await chatConfig(runWorkspace, runPrefs);
+      const selection = modelSelection(config, runPrefs, savedChat.model,
+        typeof overrides.provider === "string" ? overrides.provider : undefined,
+        typeof overrides.model === "string" ? overrides.model : undefined);
+      runReasoning = reasoningStatus(selection.kind, selection.model,
+        isReasoningMode(input.reasoning) ? input.reasoning : savedChat.reasoning ?? config.model?.reasoning, selection.reasoningOptions);
+      if (input.reasoning !== undefined && runReasoning.selected !== runReasoning.effective) {
+        throw new RequestError(400, `${selection.displayName} does not support ${runReasoning.selected} reasoning effort.`);
+      }
+    }
     if (readOnlyCommand) overrides["permission-mode"] = "plan";
     if (savedChat.model) {
       assertModelSelection(runPrefs, savedChat.model.provider, savedChat.model.model);
@@ -1426,7 +1455,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         desktop: {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
           approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt, initialTool,
-          reasoning: isReasoningMode(input.reasoning) ? input.reasoning : undefined,
+          reasoning: runReasoning?.effective,
+          requireReasoningEffort: runReasoning?.effective !== "default" && (input.reasoning !== undefined || savedChat.reasoning !== undefined),
           listTools: pathname === "/api/tools",
           onMcpConnection: (name, status) => send("mcp_connection", { name, status }),
           providerTarget,

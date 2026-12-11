@@ -4,7 +4,8 @@
 // needs to know which backend it is talking to.
 
 import type { SourceReference } from "../sources.js";
-import type { ReasoningMode } from "./reasoning.js";
+import type { ProviderModel } from "./models.js";
+import type { ReasoningMode, ReasoningOptions } from "./reasoning.js";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -75,6 +76,8 @@ export interface ChatRequest {
   model?: string;
   temperature?: number;
   reasoning?: ReasoningMode;
+  reasoningOptions?: ReasoningOptions;
+  requireReasoningEffort?: boolean;
   signal?: AbortSignal;
   onDelta?: (content: string) => void;
   /** Bounded cumulative readable reasoning for the current response. */
@@ -86,6 +89,7 @@ export interface LlmProvider {
   id: string;
   chat(req: ChatRequest): Promise<ProviderResponse>;
   listModels?(signal?: AbortSignal): Promise<string[]>;
+  listModelMetadata?(signal?: AbortSignal): Promise<ProviderModel[]>;
   /** Optional streaming interface; not required by the contract. */
   stream?: (req: ChatRequest) => AsyncIterable<ProviderResponse>;
 }

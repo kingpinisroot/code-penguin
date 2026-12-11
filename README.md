@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.2.6-blue?style=for-the-badge" alt="Version 0.2.6" />
+  <img src="https://img.shields.io/badge/Version-0.2.7-blue?style=for-the-badge" alt="Version 0.2.7" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -27,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early release (`0.2.6`). The permission layer is enforced by the
+> Status: early release (`0.2.7`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -68,12 +68,12 @@ uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 
 ```sh
-sudo apt install ./code-penguin-desktop_0.2.6_amd64.deb
+sudo apt install ./code-penguin-desktop_0.2.7_amd64.deb
 ```
 
 The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
 with Node.js 20+ and Bun 1.4.5+ on `PATH`. Desktop runs with its bundled Electron runtime.
-From a checkout, use Node.js 22.12+, Bun 1.4.5+, and `librsvg2-bin`. Run `npm ci`, then build with
+From a checkout, use Node.js 22.12+ and Bun 1.4.5+. Run `npm ci`, then build with
 `npm run package:deb`. The result is under `dist/packages/`.
 
 Use the sidebar workspace picker to open a project. In **Settings → Providers & Models**,
@@ -81,7 +81,7 @@ choose **Add provider** and enter a name, an API base URL, an API key if require
 and one or more model IDs. Each provider has its own endpoint, key and model
 list. Code Penguin encrypts saved keys using the system keyring. Choose a
 default provider, model, permission mode, and optional fallback order on the
-same page. **Harness configuration** uses the CLI's settings and environment.
+same page. Existing CLI connections remain available in chat.
 
 The desktop shares the CLI's saved chats. It stores provider profiles and
 desktop defaults separately. Chat shows tool calls and approvals as they
@@ -134,6 +134,10 @@ read-only. Protected shell modes require Bubblewrap. The denylist remains a sepa
   managed by the `memorySearch`, `memoryRead`, and `memoryWrite` tools.
 - **MCP:** stdio and HTTP/HTTPS servers, namespaced tools, startup diagnostics,
   environment-based CLI credentials, and encrypted desktop credentials.
+- **Desktop provider models:** Refresh model list reads advertised model names
+  and effort levels. Model settings can set a display name or declare effort
+  levels when the API supports them and its catalog omits them. Auto uses the
+  provider’s default effort.
 - **Desktop appearance:** System, Light, and Dark modes with accent presets
   and persistent custom colors editable in HEX or HSB.
 - **Subagents:** the model can delegate through a `task` tool to a read-only
@@ -144,6 +148,11 @@ read-only. Protected shell modes require Bubblewrap. The denylist remains a sepa
 - **Plugins:** local installation, permission grants, command aliases, and
   sandboxed native hooks. Claude Code Markdown plugins can contribute
   namespaced skills, commands, and helpers.
+- **Codex skills:** Discover `SKILL.md` in `~/.agents/skills`,
+  `${CODEX_HOME:-~/.codex}/skills`, and `/etc/codex/skills`. Trusted projects
+  also discover skills in `.agents/skills` and `.codex/skills` up to the
+  repository root. Native skills retain precedence. Use `/skill-id` in
+  desktop chat to explicitly invoke a skill.
 - **Automation:** one JSON result object on stdout in `--json` mode; progress and
   tool output go to stderr.
 - **No runtime dependency tree:** the release bundle is one JS file.

@@ -1,8 +1,10 @@
 import { defaultModelFor, type EnvLike } from "../llm/provider.js";
 import { ConfigError, PROVIDER_ALIASES, createConfiguredProvider, endpointAdapter, endpointProvider, legacyProviderBaseUrl, normalizeProviderEndpoint } from "../llm/registry.js";
+import { modelPreference, type ModelCatalog } from "../llm/model-names.js";
 import type { ProviderTarget } from "../llm/routing.js";
+import { reasoningLevels, type ReasoningOptions } from "../llm/reasoning.js";
 
-export interface ProviderProfile {
+export interface ProviderProfile extends ModelCatalog {
   id: string;
   label: string;
   baseUrl: string;
@@ -70,6 +72,11 @@ function providerField(value: unknown, limit: number, label: string): string {
   return value.trim();
 }
 
+function modelNames(preferences: ModelCatalog["modelPreferences"] = {}) {
+  return Object.values(preferences).flatMap(({ name, discovered }) =>
+    [name, discovered?.name].filter((value): value is string => Boolean(value)));
+}
+
 export function updateProviderProfile(
   update: Record<string, unknown>, previous: StoredProvider | undefined,
   credentials: { encrypt(key: string): string; decrypt(encrypted: string): string },
@@ -89,8 +96,14 @@ export function updateProviderProfile(
   if (/[^\x20-\x7e]/.test(apiKey)) throw new Error("Enter a valid API key.");
   const sameEndpoint = previous?.baseUrl === baseUrl;
   let encrypted = sameEndpoint && update.clearKey !== true ? previous?.encrypted : undefined;
-  const publicFields = [label, baseUrl, ...models];
-  const previousFields = new Set(previous ? [previous.label, previous.baseUrl, ...previous.models] : []);
+  const modelPreferences = Object.fromEntries(models.flatMap((model) => {
+    const saved = modelPreference(previous, model);
+    if (!saved) return [];
+    return sameEndpoint ? [[model, saved]] : saved.name ? [[model, { name: saved.name }]] : [];
+  }));
+  const publicFields = [label, baseUrl, ...models, ...modelNames(modelPreferences)];
+  const previousFields = new Set(previous ? [previous.label, previous.baseUrl, ...previous.models,
+    ...modelNames(previous.modelPreferences)] : []);
   const fieldsToCheck = apiKey ? publicFields : publicFields.filter((field) => !previousFields.has(field));
   const secret = apiKey || (encrypted && fieldsToCheck.length ? credentials.decrypt(encrypted) : undefined);
   if (secret && (enteredUrl.includes(secret) || fieldsToCheck.some((field) => field.includes(secret)))) {
@@ -99,6 +112,7 @@ export function updateProviderProfile(
   if (apiKey) encrypted = credentials.encrypt(apiKey);
   return {
     id, label, baseUrl, models,
+    ...(Object.keys(modelPreferences).length ? { modelPreferences } : {}),
     ...(encrypted ? { encrypted } : {}),
     ...(sameEndpoint && previous.adapter ? { adapter: previous.adapter } : {}),
     ...(sameEndpoint && previous.legacyProvider && update.clearKey !== true && !apiKey
@@ -112,6 +126,42 @@ export function profileAdapter(profile: ProviderProfile) {
   catch { return "openai-compatible"; }
 }
 
+export function desktopReasoningOptions(profile: ProviderProfile | undefined, model: string) {
+  const choice = modelPreference(profile, model);
+  return choice?.reasoning ?? choice?.discovered?.reasoning;
+}
+
+export function updateModelPreferences(profile: ProviderProfile, update: Record<string, unknown>, secret?: string) {
+  const model = providerField(update.model, 200, "Model ID");
+  if (!profile.models.includes(model)) throw new Error("Choose a saved model.");
+  const name = providerField(update.name ?? "", 160, "Display name");
+  if (/[\x00-\x1f\x7f]/.test(name) || (secret && name.includes(secret))) throw new Error("Enter a display name without credentials.");
+  const preference = modelPreference(profile, model);
+  const control = update.control;
+  let reasoning: ReasoningOptions | undefined;
+  if (control !== undefined && control !== "") {
+    const adapter = profileAdapter(profile);
+    const allowed = adapter === "anthropic"
+      ? control === "output_config.effort"
+      : control === "reasoning_effort" || control === "reasoning.effort";
+    if (!allowed || (control !== "output_config.effort" && control !== "reasoning.effort" && control !== "reasoning_effort")) {
+      throw new Error("Choose an effort parameter supported by this API protocol.");
+    }
+    const selected = update.levels;
+    const valid = reasoningLevels(control);
+    if (!Array.isArray(selected) || selected.some((level) => !valid.includes(level))) throw new Error("Choose supported effort levels.");
+    reasoning = { control, levels: valid.filter((level) => selected.includes(level)) };
+  }
+  const modelPreferences = new Map(Object.entries(profile.modelPreferences ?? {}));
+  if (name || reasoning || preference?.discovered) {
+    modelPreferences.set(model, {
+      ...(name ? { name } : {}), ...(reasoning ? { reasoning } : {}),
+      ...(preference?.discovered ? { discovered: preference.discovered } : {}),
+    });
+  } else modelPreferences.delete(model);
+  return Object.fromEntries(modelPreferences);
+}
+
 export function desktopTarget(profile: ProviderProfile, model = profile.models[0], key?: (id: string) => Promise<string | undefined>): ProviderTarget {
   const adapter = profileAdapter(profile);
   return {
@@ -122,17 +172,30 @@ export function desktopTarget(profile: ProviderProfile, model = profile.models[0
       try { apiKey = await key?.(profile.id); }
       catch { throw new ConfigError("Unlock the desktop keyring to use the saved API key."); }
       if (!apiKey && profile.hasKey) throw new ConfigError("Could not read the saved API key.");
-      if (!apiKey && profile.legacyProvider) {
-        return createConfiguredProvider({ provider: profile.legacyProvider, baseUrl, model });
-      }
-      return { provider: endpointProvider(baseUrl, model, apiKey, adapter), model };
+      const provider = !apiKey && profile.legacyProvider
+        ? (await createConfiguredProvider({ provider: profile.legacyProvider, baseUrl, model })).provider
+        : endpointProvider(baseUrl, model, apiKey, adapter);
+      const chat = provider.chat.bind(provider);
+      provider.chat = (request) => chat({
+        ...request, reasoningOptions: desktopReasoningOptions(profile, request.model ?? model),
+      });
+      return { provider, model };
     },
   };
 }
 
 export async function refreshProviderModelList(profile: ProviderProfile, key?: (id: string) => Promise<string | undefined>) {
   const { provider } = await desktopTarget(profile, undefined, key).resolve();
-  const discovered = await provider.listModels?.();
+  const discovered = await provider.listModelMetadata?.();
   if (!discovered?.length) throw new ConfigError("The provider did not return any model IDs.");
-  return [...new Set([...profile.models, ...discovered])];
+  const models = [...new Set([...profile.models, ...discovered.map(({ id }) => id)])];
+  const catalog = new Map(discovered.map(({ id, ...metadata }) => [id, metadata]));
+  const modelPreferences = Object.fromEntries(models.flatMap((id) => {
+    const saved = modelPreference(profile, id);
+    const metadata = catalog.get(id);
+    if (!saved?.name && !saved?.reasoning && !metadata?.name && !metadata?.reasoning) return [];
+    return [[id, { name: saved?.name, reasoning: saved?.reasoning,
+      ...(metadata?.name || metadata?.reasoning ? { discovered: metadata } : {}) }]];
+  }));
+  return { models, modelPreferences };
 }
