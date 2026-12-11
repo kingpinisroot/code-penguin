@@ -11,13 +11,15 @@ import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
 import { PROVIDER_ALIASES, configuredTarget, createProviderRoute } from "../llm/registry.js";
 import { defaultModelFor, type ProviderToolCall } from "../llm/provider.js";
 import { readAttachedImage } from "../llm/images.js";
-import { desktopModelName } from "../llm/model-names.js";
+import { desktopModelName, modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session } from "../sessions/index.js";
+import { appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { mcpCatalog } from "../mcp/catalog.js";
+import { listFiles } from "../tools/listFiles.js";
+import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
@@ -31,7 +33,8 @@ import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./c
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { ApplicationProviders } from "../application/providers.js";
-import { desktopReasoningOptions, desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+import { derivePermissionPreset, isPermissionPreset, presetApproval, presetSandbox, type PermissionPreset } from "./permissions.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
@@ -214,7 +217,7 @@ interface DesktopOptions {
 
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
-  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
+  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
   skills?: SkillConfig[];
@@ -242,6 +245,15 @@ function desktopChatSettings(events: Session["events"], prefs: DesktopPreference
   return saved;
 }
 
+/** The preset shown in the composer: explicit chat/global choice, else saved config. */
+function activePermissionPreset(prefs: DesktopPreferences, config: PenguinConfig): PermissionPreset {
+  if (isPermissionPreset(prefs.defaults?.permissionPreset)) return prefs.defaults.permissionPreset;
+  return derivePermissionPreset(
+    prefs.defaults?.permission ?? config.permissions?.mode,
+    prefs.defaults?.sandbox ?? config.sandbox?.mode,
+  );
+}
+
 function modelSelection(config: PenguinConfig, prefs: DesktopPreferences, saved?: ChatSettings["model"], providerHint?: string, modelHint?: string) {
   const provider = (saved?.provider ?? providerHint ?? prefs.defaults?.provider) || config.model?.provider || "openai-compatible";
   const profile = prefs.providers?.find((item) => item.id === provider);
@@ -249,7 +261,8 @@ function modelSelection(config: PenguinConfig, prefs: DesktopPreferences, saved?
   const model = saved?.model || modelHint || (prefs.defaults?.provider === provider ? prefs.defaults.model : undefined) ||
     profile?.models[0] || (config.model?.provider === provider ? config.model?.name : undefined) || defaultModelFor(kind);
   return { provider, model, kind, displayName: desktopModelName(profile, model),
-    reasoningOptions: desktopReasoningOptions(profile, model) };
+    reasoningOptions: desktopReasoningOptions(profile, model),
+    reasoningSource: desktopReasoningSource(profile, model) };
 }
 
 function assertModelSelection(prefs: DesktopPreferences, provider: string, model: string) {
@@ -274,6 +287,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     /^(?:1|true|yes)$/i.test(process.env.PENGUIN_TRUST_PROJECT ?? "");
   if (trustProject) sharedFlags.push("--trust-project");
 
+  const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]> }>();
   const token = randomBytes(32).toString("hex");
   let host = "";
   let active: { id: string; abort: AbortController } | undefined;
@@ -361,6 +375,89 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
       workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
     });
+    if (pathname === "/api/mentions" && request.method === "GET") {
+      const sessionId = searchParams.get("session");
+      const session = sessionId ? await sessionById(sessionId) : undefined;
+      const { project, runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      if (!project.workspace) { json(response, { files: [] }); return; }
+      const query = (searchParams.get("q") ?? "").slice(0, 256).toLowerCase();
+      const config = await chatConfig(runWorkspace, runPrefs);
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+      const key = JSON.stringify([runWorkspace, config.sandbox?.denyPaths]);
+      let entry = mentionFiles.get(key);
+      if (!entry || entry.expires <= Date.now()) {
+        if (mentionFiles.size >= 8) mentionFiles.delete(mentionFiles.keys().next().value!);
+        entry = { expires: Date.now() + 15_000, paths: listFiles({ maxEntries: 8000 }, {
+          workspace: runWorkspace, isPathDenied: (file) => sandbox.isToolPathDenied(file),
+        }).then(({ entries }) => entries.filter((file) => !file.endsWith("/") && !/[\x00-\x1f\x7f]/.test(file))) };
+        mentionFiles.set(key, entry);
+      }
+      const paths = await entry.paths;
+      const files = paths.filter((file) => file.toLowerCase().includes(query)).slice(0, 8);
+      json(response, { files });
+      return;
+    }
+    if (pathname === "/api/mentions" && request.method === "POST") {
+      const input = await bodyOf(request);
+      const current = typeof input.session === "string" ? await sessionById(input.session) : undefined;
+      const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, current);
+      if (input.kind === "file" && typeof input.path === "string" && project.workspace) {
+        const config = await chatConfig(runWorkspace, runPrefs);
+        const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+        const selected = await resolveAllowedToolPath(runWorkspace, input.path, (file) => sandbox.isToolPathDenied(file));
+        const [file] = await normalizeSources([{ path: selected, kind: "file" }], 1, 1024);
+        json(response, { file });
+        return;
+      }
+      if (input.kind === "session" && typeof input.id === "string" && input.id !== current?.id) {
+        const source = await sessionById(input.id);
+        if (chatContext(undefined, source).projectId !== projectId) throw new RequestError(403, "Choose a conversation from this project.");
+        const messages = messagesFromEvents(source.events);
+        const snippet = (text: string) => redactStreamingReasoning(text).slice(0, 1100);
+        if (input.list === true) {
+          const entries: Array<{ index: number; role: string; preview: string; reply?: string }> = [];
+          for (let index = 0; index < messages.length; index++) {
+            const message = messages[index];
+            if (message.role === "user") {
+              const reply = messages[index + 1]?.role === "assistant" ? messages[index + 1] : undefined;
+              entries.push({ index, role: "user", preview: snippet(message.content),
+                ...(reply?.content ? { reply: snippet(reply.content) } : {}) });
+            } else if (message.role === "assistant" && messages[index - 1]?.role !== "user") {
+              entries.push({ index, role: "assistant", preview: snippet(message.content) });
+            }
+          }
+          const recent = entries.filter(({ preview, reply }) => preview || reply).slice(-50);
+          if (!recent.length) throw new RequestError(400, "This conversation has no text to reference.");
+          json(response, { messages: recent });
+          return;
+        }
+        let selected: SessionMessage[];
+        if (input.messageIndex === undefined) {
+          // Compatibility: the most recent exchange.
+          let replyIndex = -1;
+          for (let index = messages.length - 1; index >= 0; index--) {
+            if (messages[index].role === "assistant") { replyIndex = index; break; }
+          }
+          let prompt: SessionMessage | undefined;
+          for (let index = Math.max(0, replyIndex) - 1; index >= 0; index--) {
+            if (messages[index].role === "user") { prompt = messages[index]; break; }
+          }
+          selected = [prompt, messages[replyIndex]].filter((message): message is SessionMessage => Boolean(message));
+        } else {
+          const index = Number(input.messageIndex);
+          if (!Number.isInteger(index) || index < 0 || index >= messages.length) throw new RequestError(400, "Choose a message from this conversation.");
+          selected = [messages[index]];
+          if (selected[0].role === "assistant" && messages[index - 1]?.role === "user") selected.unshift(messages[index - 1]);
+          if (selected[0].role === "user" && messages[index + 1]?.role === "assistant") selected.push(messages[index + 1]);
+        }
+        const excerpts = selected.filter(({ content }) => content)
+          .map((message) => `${message.role === "user" ? "User" : "Assistant"}: ${snippet(message.content)}`);
+        if (!excerpts.length) throw new RequestError(400, "This conversation has no text to reference.");
+        json(response, { excerpt: `Conversation excerpt — ${source.title?.slice(0, 100) || "Untitled chat"}\n${excerpts.join("\n")}` });
+        return;
+      }
+      throw new RequestError(400, "Choose a workspace file or another conversation in this project.");
+    }
     if (pathname === "/api/attachments" && request.method === "POST") {
       const input = await bodyOf(request);
       const attachments = await normalizeSources(input.attachments, 32, 1024, true);
@@ -374,10 +471,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const session = typeof input.session === "string" ? await sessionById(input.session) : undefined;
       const { runWorkspace, runPrefs } = chatContext(input.projectId, session);
       const config = await chatConfig(runWorkspace, runPrefs);
-      const mode = runPrefs.defaults?.sandbox;
-      const permission = runPrefs.defaults?.permission || config.permissions?.mode;
-      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permission === "plan",
-        mode === "off" || mode === "read-only" || mode === "workspace-write" ? mode : undefined);
+      const preset = activePermissionPreset(runPrefs, config);
+      const approval = presetApproval(preset) ?? runPrefs.defaults?.permission ?? config.permissions?.mode;
+      const shell = presetSandbox(preset) ?? runPrefs.defaults?.sandbox;
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, approval === "plan",
+        shell === "off" || shell === "read-only" || shell === "workspace-write" ? shell : undefined);
       if (typeof input.path !== "string" || !path.isAbsolute(input.path) || input.path.length > 1024) {
         throw new RequestError(400, "Choose an attachment to preview.");
       }
@@ -388,15 +486,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     const projectSkills = (config: PenguinConfig, plugins: InstalledPlugin[], runWorkspace: string) => {
-      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+      // Skill discovery is an application read with its own file-safety checks;
+      // it must not inherit the shell sandbox deny list (which includes .codex).
       return discoverCodexSkills({
-        workspace: runWorkspace, trustProject, isPathDenied: (file) => sandbox.isPathDenied(file),
+        workspace: runWorkspace, trustProject,
       }, [...(config.skills ?? []).map(({ id }) => id), ...activePluginComponents(plugins).skills.map(({ id }) => id)]);
     };
     const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
       const discovered = await projectSkills(config, plugins, runWorkspace);
-      return commandCatalog([...(config.skills ?? []), ...discovered], plugins);
+      return commandCatalog([...(config.skills ?? []), ...discovered.filter(({ trusted }) => trusted)], plugins);
     };
     if ((request.method === "GET" && pathname === "/api/mcp/catalog") ||
         (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning")) {
@@ -484,9 +583,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       const config = await chatConfig(runWorkspace, runPrefs);
       const effective = readRuntimeSettings(config.agent, config.projectContext);
-      const mode = runPrefs.defaults?.sandbox || config.sandbox?.mode || "workspace-write";
+      const permissionPreset = activePermissionPreset(runPrefs, config);
+      const configuredShell = runPrefs.defaults?.sandbox || config.sandbox?.mode || "workspace-write";
+      const mode = presetSandbox(permissionPreset) ?? configuredShell;
       if (mode !== "workspace-write" && mode !== "read-only" && mode !== "off") throw new RequestError(400, "Unknown sandbox mode.");
-      const permissionMode = runPrefs.defaults?.permission || config.permissions?.mode || "default";
+      const permissionMode = presetApproval(permissionPreset) ?? runPrefs.defaults?.permission ?? config.permissions?.mode ?? "default";
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permissionMode === "plan", mode);
       const effectiveMode = sandbox.getMode();
       const effectiveNetwork = effectiveMode === "off" ? "host" : sandbox.network;
@@ -495,8 +596,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, {
         ...effective, autonomyRanges: AUTONOMY_RANGES, core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
         projectId: project?.id, projectWorkspace: project?.workspace ?? null,
-        sandbox: { mode, desktopMode: runPrefs.defaults?.sandbox ?? "", effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
-          denyPaths: config.sandbox?.denyPaths ?? [], allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
+        sandbox: { mode, desktopMode: runPrefs.defaults?.sandbox ?? "", permissionPreset, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
+          denyPaths: config.sandbox?.denyPaths ?? [], readPaths: config.sandbox?.readPaths ?? [],
+          allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
           runtimeExecutables: config.sandbox?.runtimeExecutables ?? [],
           externalMcpEnabled, permissionMode, workspace: runWorkspace, diagnostic,
           enforcement: sandbox.enforcement(),
@@ -901,6 +1003,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
       const installed = await pluginRegistry.list();
       const selectedModel = modelSelection(config, prefs);
+      const permissionPreset = activePermissionPreset(prefs, config);
+      const selectedProfile = prefs.providers?.find((item) => item.id === selectedModel.provider);
+      const selectedPreference = modelPreference(selectedProfile, selectedModel.model);
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
@@ -911,7 +1016,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             const { id, label, baseUrl, models, hasKey, modelPreferences } = profile;
             return { id, label, baseUrl, models, hasKey, modelPreferences, protocol: profileAdapter(profile) };
           }),
-          defaults: prefs.defaults,
+          defaults: { ...prefs.defaults, permissionPreset },
         },
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
@@ -923,10 +1028,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         defaults: {
           provider: selectedModel.provider, model: selectedModel.model,
           cliProvider: config.model?.provider, cliModel: config.model?.name,
-          permission: prefs.defaults?.permission || config.permissions?.mode,
-          sandbox: prefs.defaults?.sandbox || config.sandbox?.mode,
-          maxTurns: prefs.defaults?.maxTurns || "20",
-          enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? false,
+          permission: presetApproval(permissionPreset) ?? prefs.defaults?.permission ?? config.permissions?.mode,
+          sandbox: presetSandbox(permissionPreset) ?? prefs.defaults?.sandbox ?? config.sandbox?.mode,
+          maxTurns: prefs.defaults?.maxTurns || String(config.maxTurns ?? 50),
+          enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
         },
         permissions: { default: config.permissions?.default, rules: config.permissions?.rules ?? [] },
         model: {
@@ -935,7 +1040,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           providerName: prefs.providers?.find((item) => item.id === prefs.defaults?.provider)?.label,
           requested: selectedModel.model,
           actual: null,
-          contextWindow: null,
+          contextWindow: selectedPreference?.discovered?.contextWindow ?? selectedPreference?.contextWindow ?? null,
         },
         agents: [...DEFAULT_SUBAGENTS, ...activePluginComponents(installed).agents]
           .map(({ name, description, permissionMode, maxTurns }) => ({ name, description, permissionMode, maxTurns })),
@@ -1150,6 +1255,34 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { tokenUsage: summarizeTokenUsage(session.events) });
       return;
     }
+    const modelSelectionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/model-selection$/i);
+    if (request.method === "DELETE" && modelSelectionRoute) {
+      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      deleting = true;
+      try {
+        const session = await sessionById(modelSelectionRoute[1]);
+        const release = await claimSession(session.id, randomUUID());
+        try { await appendSessionEvent(session, { type: "meta", chatSettings: { model: null } }); }
+        finally { await release(); }
+        json(response, { model: null });
+      } finally { deleting = false; }
+      return;
+    }
+    const permissionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/permission$/i);
+    if (request.method === "PATCH" && permissionRoute) {
+      const { preset } = await bodyOf(request);
+      if (!isPermissionPreset(preset)) throw new RequestError(400, "Choose a supported permission preset.");
+      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      deleting = true;
+      try {
+        const session = await sessionById(permissionRoute[1]);
+        const release = await claimSession(session.id, randomUUID());
+        try { await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: preset } }); }
+        finally { await release(); }
+        json(response, { preset });
+      } finally { deleting = false; }
+      return;
+    }
     const sessionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})(\/export)?$/i);
     if (sessionRoute) {
       const [, id, download] = sessionRoute;
@@ -1308,9 +1441,24 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const runMemory = memoryForProject(project, runWorkspace);
     const argv = ["run", `--cwd=${runWorkspace}`, ...sharedFlags];
     const overrides = {
-      "permission-mode": runPrefs.defaults?.permission, sandbox: runPrefs.defaults?.sandbox,
+      sandbox: runPrefs.defaults?.sandbox,
       "max-turns": runPrefs.defaults?.maxTurns, ...record(input.options ?? {}),
     } as Record<string, unknown>;
+    let permissionPreset: PermissionPreset | undefined;
+    if (isChatRun) {
+      if (input.permissionPreset !== undefined && !isPermissionPreset(input.permissionPreset)) {
+        throw new RequestError(400, "Choose a supported permission preset.");
+      }
+      const config = await chatConfig(runWorkspace, runPrefs);
+      permissionPreset = isPermissionPreset(input.permissionPreset)
+        ? input.permissionPreset : activePermissionPreset(runPrefs, config);
+      const approval = presetApproval(permissionPreset);
+      if (approval) overrides["permission-mode"] = approval;
+      else if (runPrefs.defaults?.permission) overrides["permission-mode"] = runPrefs.defaults.permission;
+      const shell = presetSandbox(permissionPreset);
+      if (shell) overrides.sandbox = shell;
+      // full-access and custom keep the saved shell isolation instead of broadening it.
+    }
     let runReasoning: ReturnType<typeof reasoningStatus> | undefined;
     if (isChatRun) {
       const config = await chatConfig(runWorkspace, runPrefs);
@@ -1455,9 +1603,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         desktop: {
           ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
           approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt, initialTool,
+          permissionPreset,
           reasoning: runReasoning?.effective,
           persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
-          requireReasoningEffort: runReasoning?.effective !== "default" && (input.reasoning !== undefined || savedChat.reasoning !== undefined),
+          // If the UI shows a concrete effort, the request must either send it
+          // or fail clearly; never drop it silently.
+          requireReasoningEffort: runReasoning?.effective !== "default",
           listTools: pathname === "/api/tools",
           onMcpConnection: (name, status) => send("mcp_connection", { name, status }),
           providerTarget,

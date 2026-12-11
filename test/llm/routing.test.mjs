@@ -4,10 +4,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAgentLoop } from "../../src/core/loop.ts";
-import { routeProviders } from "../../src/llm/routing.ts";
+import { retryProviderRequest, routeProviders } from "../../src/llm/routing.ts";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { OpenAICompatibleProvider } from "../../src/llm/openaiCompatible.ts";
-import { ProviderHttpError, ProviderNetworkError } from "../../src/llm/errors.ts";
+import { ProviderHttpError, ProviderNetworkError, ProviderResponseError } from "../../src/llm/errors.ts";
 
 const target = (id, model, chat) => ({
   id, model, name: id + " profile", profileId: id + "-id",
@@ -60,6 +60,66 @@ test("provider fallback does not replay visible deltas or continue an aborted or
   controller.abort();
   await assert.rejects(routeProviders(active, [fallback]).chat(request), { name: "AbortError" });
   assert.equal(attempts, 0);
+});
+
+test("retry budget uses exponential backoff and honors Retry-After", async () => {
+  const waits = [];
+  let attempts = 0;
+  await assert.rejects(retryProviderRequest(async () => {
+    attempts++;
+    throw new ProviderNetworkError("offline");
+  }, 4, 200, undefined, async (ms) => { waits.push(ms); }), /gave up after 5 attempts/);
+  assert.equal(attempts, 5);
+  assert.equal(waits.length, 4);
+  for (const [index, wait] of waits.entries()) {
+    const base = 200 * 2 ** index;
+    assert.ok(wait >= base && wait <= base + 250, `wait ${index}: ${wait}`);
+  }
+
+  waits.length = 0;
+  attempts = 0;
+  const recovered = await retryProviderRequest(async () => {
+    if (++attempts === 1) throw new ProviderHttpError(429, "slow down", 5000);
+    return "ok";
+  }, 5, 200, undefined, async (ms) => { waits.push(ms); });
+  assert.equal(recovered, "ok");
+  assert.deepEqual(waits, [5000]);
+});
+
+test("timeouts retry only before visible output", async () => {
+  let attempts = 0;
+  const timeout = () => new DOMException("The provider stream was idle for 120s.", "TimeoutError");
+  const recovered = await retryProviderRequest(async () => {
+    if (++attempts === 1) throw timeout();
+    return "ok";
+  }, 1, 0, undefined, async () => {});
+  assert.equal(recovered, "ok");
+  assert.equal(attempts, 2);
+
+  attempts = 0;
+  await assert.rejects(retryProviderRequest(async (markVisible) => {
+    attempts++;
+    markVisible();
+    throw timeout();
+  }, 5, 0, undefined, async () => {}), { name: "TimeoutError" });
+  assert.equal(attempts, 1);
+});
+
+test("permanent HTTP errors and truncated streams are classified correctly", async () => {
+  let attempts = 0;
+  await assert.rejects(retryProviderRequest(async () => {
+    attempts++;
+    throw new ProviderHttpError(400, "bad request");
+  }, 5, 0, undefined, async () => {}), /HTTP 400/);
+  assert.equal(attempts, 1);
+
+  attempts = 0;
+  const truncated = await retryProviderRequest(async () => {
+    if (++attempts === 1) throw new ProviderResponseError("stream ended", undefined, true);
+    return "recovered";
+  }, 1, 0, undefined, async () => {});
+  assert.equal(truncated, "recovered");
+  assert.equal(attempts, 2);
 });
 
 test("stream transport errors retry before output and never replay a displayed delta", async () => {

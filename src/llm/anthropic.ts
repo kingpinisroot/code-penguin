@@ -6,7 +6,7 @@
 // conversation into that shape.
 
 import { attachedImages } from "./images.js";
-import { appendReasoning, MAX_REASONING_CHARS } from "./provider.js";
+import { appendReasoning } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -18,6 +18,7 @@ import type {
 import {
   describeError,
   isAbortError,
+  parseRetryAfter,
   ProviderHttpError,
   ProviderNetworkError,
   ProviderResponseError,
@@ -25,7 +26,7 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
-import { readProviderEvents, requestSignal } from "./stream.js";
+import { readProviderEvents, requestDeadline } from "./stream.js";
 import { listModelMetadata } from "./models.js";
 import { reasoningSetting } from "./reasoning.js";
 import { retryProviderRequest } from "./routing.js";
@@ -34,15 +35,25 @@ export interface AnthropicOptions {
   baseUrl?: string;
   apiKey?: string;
   defaultModel?: string;
-  /** Anthropic requires an explicit completion budget. Default 4096. */
+  /** Anthropic requires an explicit completion budget. */
   maxTokens?: number;
+  /** Idle budget for the stream; reset on every received chunk. */
   timeoutMs?: number;
+  /** Budget for the response headers. */
+  connectTimeoutMs?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
   fetchImpl?: typeof fetch;
 }
 
 const DEFAULT_BASE_URL = "https://api.anthropic.com";
+// Thinking blocks count toward this budget, so a small value truncates both
+// reasoning and the final answer. The stop reason is surfaced to the caller.
+const DEFAULT_MAX_TOKENS = 16_384;
 const DEFAULT_TIMEOUT_MS = 120_000;
-const DEFAULT_MAX_TOKENS = 4096;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_RETRY_DELAY_MS = 200;
 const ANTHROPIC_VERSION = "2023-06-01";
 
 interface WireMessage {
@@ -57,6 +68,9 @@ export class AnthropicProvider implements LlmProvider {
   private defaultModel: string;
   private maxTokens: number;
   private timeoutMs: number;
+  private connectTimeoutMs: number;
+  private maxRetries: number;
+  private retryDelayMs: number;
   private fetchImpl: typeof fetch;
 
   constructor(opts: AnthropicOptions) {
@@ -65,6 +79,9 @@ export class AnthropicProvider implements LlmProvider {
     this.defaultModel = opts.defaultModel ?? "claude-sonnet-4-5";
     this.maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
   }
 
@@ -123,32 +140,41 @@ export class AnthropicProvider implements LlmProvider {
       ...req,
       onDelta: req.onDelta && ((text) => { if (text) markVisible(); req.onDelta!(text); }),
       onReasoning: req.onReasoning && ((text) => { if (text) markVisible(); req.onReasoning!(text); }),
-    }), 2, 200, req.signal);
+    }), this.maxRetries, this.retryDelayMs, req.signal);
   }
 
   private async postOnce(headers: Record<string, string>, body: Record<string, unknown>, req: ChatRequest): Promise<ProviderResponse> {
-    let res: Response;
+    const deadline = requestDeadline({
+      connectTimeoutMs: this.connectTimeoutMs,
+      idleTimeoutMs: this.timeoutMs,
+      signal: req.signal,
+      label: "Anthropic",
+    });
     try {
-      res = await this.fetchImpl(this.messagesUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        redirect: "error",
-        signal: requestSignal(this.timeoutMs, req.signal),
-      });
-    } catch (error) {
-      if (isAbortError(error)) throw error;
-      throw new ProviderNetworkError(
-        `Network error contacting Anthropic: ${describeError(error, this.apiKey)}`,
-      );
-    }
+      let res: Response;
+      try {
+        res = await this.fetchImpl(this.messagesUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: deadline.signal,
+        });
+        deadline.connected();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw new ProviderNetworkError(
+          `Network error contacting Anthropic: ${describeError(error, this.apiKey)}`,
+        );
+      }
 
-    if (!res.ok) {
-      const safeBody = await readResponseText(res, this.apiKey);
-      throw new ProviderHttpError(res.status, safeBody);
-    }
+      if (!res.ok) {
+        const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
+        const safeBody = await readResponseText(res, this.apiKey);
+        throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
+      }
 
-    if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
+      if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
       const content: Array<Record<string, unknown>> = [];
       const args = new Map<number, string>();
       const usage: Record<string, unknown> = {};
@@ -157,7 +183,7 @@ export class AnthropicProvider implements LlmProvider {
       let reasoning = "";
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
-      for await (const event of readProviderEvents(res)) {
+      for await (const event of readProviderEvents(res, () => deadline.touch())) {
         if (event.type === "message_start") {
           Object.assign(usage, event.message?.usage);
           if (typeof event.message?.model === "string") actualModel = event.message.model;
@@ -193,7 +219,7 @@ export class AnthropicProvider implements LlmProvider {
         }
         if (event.type === "message_stop") stopped = true;
       }
-      if (!stopped) throw new ProviderResponseError("Anthropic stream ended before the turn finished.");
+      if (!stopped) throw new ProviderResponseError("Anthropic stream ended before the turn finished.", undefined, true);
       for (const [index, raw] of args) {
         try { content[index].input = JSON.parse(raw); } catch {
           throw new ProviderResponseError("Anthropic returned invalid tool arguments.");
@@ -202,25 +228,28 @@ export class AnthropicProvider implements LlmProvider {
       if (reasoning) content.push({ type: "thinking", thinking: reasoning });
       return normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status);
     }
-    const text = await readResponseBody(res);
-    let data: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("expected a JSON object");
+      const text = await readResponseBody(res, undefined, () => deadline.touch());
+      let data: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("expected a JSON object");
+        }
+        data = parsed as Record<string, unknown>;
+      } catch (error) {
+        throw new ProviderResponseError(
+          `Anthropic returned invalid JSON: ${sanitizeSnippet(
+            text || (error as Error).message,
+            this.apiKey,
+          )}`,
+          res.status,
+        );
       }
-      data = parsed as Record<string, unknown>;
-    } catch (error) {
-      throw new ProviderResponseError(
-        `Anthropic returned invalid JSON: ${sanitizeSnippet(
-          text || (error as Error).message,
-          this.apiKey,
-        )}`,
-        res.status,
-      );
-    }
 
-    return normalizeAnthropicResponse(data, res.status);
+      return normalizeAnthropicResponse(data, res.status);
+    } finally {
+      deadline.clear();
+    }
   }
 }
 
@@ -321,7 +350,7 @@ function normalizeAnthropicResponse(
     if (b.type === "text" && typeof b.text === "string") {
       content += b.text;
     } else if (b.type === "thinking" && typeof b.thinking === "string") {
-      reasoning = (reasoning + b.thinking).slice(0, MAX_REASONING_CHARS);
+      reasoning += b.thinking;
     } else if (b.type === "tool_use") {
       const name = typeof b.name === "string" ? b.name : "";
       if (!name) {
@@ -341,6 +370,11 @@ function normalizeAnthropicResponse(
   const usage = isRecord(data.usage) ? data.usage : undefined;
   const promptTokens = numOrUndef(usage?.input_tokens);
   const completionTokens = numOrUndef(usage?.output_tokens);
+  // input_tokens excludes cached prompt tokens; the context consumed by the
+  // request is the sum of fresh, cache-creation and cache-read input.
+  const contextTokens = [usage?.input_tokens, usage?.cache_creation_input_tokens, usage?.cache_read_input_tokens]
+    .map(numOrUndef).filter((value): value is number => value !== undefined)
+    .reduce((total, value) => total + value, 0) || undefined;
 
   return {
     content,
@@ -348,6 +382,7 @@ function normalizeAnthropicResponse(
     toolCalls,
     model: typeof data.model === "string" ? data.model.slice(0, 200) : undefined,
     contextWindow: numOrUndef(data.context_window) ?? numOrUndef(usage?.context_window),
+    ...(contextTokens === undefined ? {} : { contextTokens }),
     finishReason: typeof data.stop_reason === "string" ? data.stop_reason : "stop",
     usage: usage
       ? {

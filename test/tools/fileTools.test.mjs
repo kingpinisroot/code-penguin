@@ -80,7 +80,7 @@ test("readFile/writeFile deny protected targets via symlink alias", async () => 
   const deny = (abs) => path.basename(abs) === "protected.cfg";
   await expectRejects(
     () => readFile({ path: "alias.cfg" }, { workspace: tmpDir, isPathDenied: deny }),
-    /symlink component rejected/i,
+    /access denied to protected/i,
   );
   // Even without the symlink guard, the lexical deny check must block direct access.
   await expectRejects(
@@ -106,10 +106,8 @@ test("resolveToolPath rejects symlink aliases even when they point inside", asyn
     () => resolveToolPath(tmpDir, "dir-alias/child.txt"),
     /symlink component rejected/i,
   );
-  await expectRejects(
-    () => readFile({ path: "alias.txt" }, tmpDir),
-    /symlink component rejected/i,
-  );
+  // Reads follow a symlink to its real target; writes never do.
+  assert.equal((await readFile({ path: "alias.txt" }, tmpDir)).content, "inside");
   await expectRejects(
     () => writeFile({ path: "alias.txt", content: "x" }, tmpDir),
     /symlink component rejected|read-only/i,
@@ -253,11 +251,15 @@ test("glob matches recursively and ignores ignored dirs", async () => {
   assert.deepEqual(r.matches, r2.matches);
 });
 
-test("glob rejects unsafe path", async () => {
-  await expectRejects(
-    () => glob({ pattern: "*.ts", path: "../evil" }, tmpDir),
-    /outside workspace/i,
-  );
+test("glob reads outside the workspace while the pattern stays relative", async () => {
+  const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-glob-outside-"));
+  try {
+    fs.writeFileSync(path.join(outside, "found.ts"), "x");
+    const result = await glob({ pattern: "*.ts", path: outside }, tmpDir);
+    assert.ok(result.matches.includes(path.join(outside, "found.ts")));
+  } finally {
+    await fsp.rm(outside, { recursive: true, force: true });
+  }
   await expectRejects(
     () => glob({ pattern: "../**/*.ts", path: "." }, tmpDir),
     /must not traverse outside/i,
@@ -316,11 +318,16 @@ test("grep runs ripgrep through the sandbox execution contract", async () => {
   assert.deepEqual(result.matches, [{ path: "src/a.ts", line: 1, content: "needle" }]);
 });
 
-test("grep rejects path escape", async () => {
-  await expectRejects(
-    () => grep({ pattern: "x", path: "../../etc" }, tmpDir),
-    /outside workspace/i,
-  );
+test("grep reads outside the workspace with absolute result paths", async () => {
+  const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-grep-outside-"));
+  try {
+    fs.writeFileSync(path.join(outside, "note.txt"), "needle\n");
+    const sandbox = new SandboxManager("off", [], tmpDir);
+    const result = await grep({ pattern: "needle", path: outside }, { workspace: tmpDir, sandbox });
+    assert.ok(result.matches.some(({ path: file }) => file === path.join(outside, "note.txt")));
+  } finally {
+    await fsp.rm(outside, { recursive: true, force: true });
+  }
 });
 
 // ---------- applyPatch ----------
@@ -415,4 +422,22 @@ test("replacing or moving a file preserves its permission bits", async () => {
     "@@ edited", "-edited", "+moved", "*** End Patch"].join("\n");
   await applyPatch({ patch }, tmpDir);
   assert.equal(fs.statSync(p("moved.sh")).mode & 0o777, 0o751);
+});
+
+test("read tools may read outside the workspace while write tools stay confined", async () => {
+  const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-outside-"));
+  try {
+    const source = path.join(outside, "note.txt");
+    fs.writeFileSync(source, "outside data\n");
+    const sandbox = new SandboxManager("workspace-write", [], tmpDir);
+    const read = await readFile({ path: source }, { workspace: tmpDir, sandbox });
+    assert.equal(read.content, "outside data");
+    // Process introspection stays denied even with unrestricted read paths.
+    await expectRejects(() => readFile({ path: "/proc/version" }, { workspace: tmpDir, sandbox }), /access denied/);
+    await expectRejects(() => writeFile({ path: path.join(outside, "new.txt"), content: "x" },
+      { workspace: tmpDir, sandbox }), /outside workspace/);
+    assert.equal(fs.existsSync(path.join(outside, "new.txt")), false);
+  } finally {
+    await fsp.rm(outside, { recursive: true, force: true });
+  }
 });

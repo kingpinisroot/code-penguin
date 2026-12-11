@@ -108,16 +108,18 @@ export class PermissionEngine {
     return this.fallback;
   }
 
+  /** First matching rule for this tool, without the configured fallback. */
+  private ruleDecision(tool: string, context: unknown): PermissionDecision | undefined {
+    for (const rule of this.rules) {
+      const decision = this.matchRule(rule, tool, context);
+      if (decision !== undefined) return decision;
+    }
+    return undefined;
+  }
+
   checkTool(tool: string, context?: unknown, allowByDefault = false): PermissionDecision {
     const fallback = allowByDefault && this.fallback === "ask" ? "allow" : this.fallback;
-    const firstDecision = (subject: unknown): PermissionDecision => {
-      for (const rule of this.rules) {
-        const decision = this.matchRule(rule, tool, subject);
-        if (decision !== undefined) return decision;
-      }
-      return fallback;
-    };
-    if (tool !== "bash") return firstDecision(context);
+    if (tool !== "bash") return this.ruleDecision(tool, context) ?? fallback;
 
     const command = typeof context === "string" ? context :
       (context as { command?: unknown } | undefined)?.command;
@@ -125,9 +127,25 @@ export class PermissionEngine {
     if (isDangerousBash(command, 0, this.env)) return "deny";
 
     const simple = simpleBashSegments(command);
-    const decisions = (simple ?? splitShellSegments(command)).map((segment) => firstDecision(segment.trim()));
-    if (decisions.includes("deny")) return "deny";
-    return simple && decisions.every((decision) => decision === "allow") ? "allow" : "ask";
+    if (!simple) {
+      // Redirects, substitutions, grouping and other complex syntax can write
+      // or execute outside the visible words, so they always need approval.
+      const decisions = splitShellSegments(command).map((segment) => this.ruleDecision("bash", segment.trim()));
+      return decisions.includes("deny") ? "deny" : "ask";
+    }
+
+    let ask = false;
+    for (const segment of simple) {
+      const decision = this.ruleDecision("bash", segment);
+      if (decision === "deny") return "deny";
+      if (decision === "ask") { ask = true; continue; }
+      if (decision === "allow") continue;
+      // No explicit rule: harmless inspection commands run without a prompt.
+      if (SAFE_BASH_PATTERNS.some((pattern) => pattern.test(segment))) continue;
+      if (fallback === "allow") continue;
+      ask = true;
+    }
+    return ask ? "ask" : "allow";
   }
 }
 

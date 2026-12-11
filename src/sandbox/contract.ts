@@ -59,6 +59,8 @@ export interface SandboxPolicy {
   readonly workspaceRoot: string;
   readonly network: SandboxNetwork;
   readonly denyPaths: readonly string[];
+  /** Owner-approved host directories mounted read-only into isolated shells. */
+  readonly readPaths: readonly string[];
   readonly runtimeExecutables: readonly string[];
   readonly allowExternalMcp: boolean;
   readonly required: readonly string[];

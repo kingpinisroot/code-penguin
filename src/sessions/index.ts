@@ -27,6 +27,8 @@ export interface ChatSettings {
   goal?: string | null;
   reasoning?: ReasoningMode;
   model?: { provider: string; model: string; connection?: string } | null;
+  /** Desktop permission preset chosen for this chat. */
+  permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
   compact?: boolean;
 }
 
@@ -263,6 +265,27 @@ export function redactSecretsInString(s: string): string {
     .replace(AUTH_SECRET_RE, "$1[redacted]")
     .replace(PROVIDER_KEY_RE, "[redacted]")
     .replace(ASSIGNED_SECRET_RE, '$1$2[redacted]');
+}
+
+const REASONING_EVENT_MARKER = "\n…[reasoning truncated to fit the session event limit]";
+
+/**
+ * Keep as much reasoning as fits in one bounded session event. The truncation
+ * is always visible in the transcript; reasoning is never dropped silently.
+ */
+function boundedReasoning(event: SessionEvent, limit: number): string {
+  const source = event.reasoning ?? "";
+  const fits = (value: string) =>
+    Buffer.byteLength(JSON.stringify({ ...event, reasoning: value })) <= limit;
+  if (!fits(REASONING_EVENT_MARKER)) return "";
+  let low = 0;
+  let high = source.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(source.slice(0, middle) + REASONING_EVENT_MARKER)) low = middle;
+    else high = middle - 1;
+  }
+  return source.slice(0, low) + REASONING_EVENT_MARKER;
 }
 
 // A partial provider snapshot can end before a sensitive value reaches its normal redaction threshold.
@@ -539,7 +562,7 @@ async function writeSessionEvents(
     const encode = (event: SessionEvent) => {
       let line = JSON.stringify(event);
       if (event.reasoning && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
-        delete event.reasoning;
+        event.reasoning = boundedReasoning(event, MAX_EVENT_BYTES);
         line = JSON.stringify(event);
       }
       if (Buffer.byteLength(line) > MAX_EVENT_BYTES) throw new Error(`Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`);
@@ -559,7 +582,7 @@ async function writeSessionEvents(
     if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
       for (const [index, event] of saved.entries()) {
         if (!event.reasoning) continue;
-        delete event.reasoning;
+        event.reasoning = "[reasoning omitted: session size limit]";
         lines[firstLine + index] = JSON.stringify(event);
       }
       if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) throw new Error(`Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`);

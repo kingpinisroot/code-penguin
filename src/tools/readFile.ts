@@ -1,13 +1,12 @@
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import {
-  resolveToolPath,
+  resolveReadableToolPath,
   readCapped,
   MAX_OUTPUT,
   type WorkspaceArg,
   resolveWorkspace,
   getPathDenyPredicate,
-  assertPathAllowed,
 } from "./fsutil.js";
 
 export interface ReadFileArgs {
@@ -28,11 +27,11 @@ export interface ReadFileResult {
 export const readFileSpec: ToolSpec = {
   name: "readFile",
   description:
-    "Read a text file inside the workspace, optionally starting at a 1-based offset and limiting the number of lines. Output is capped.",
+    "Read a text file, optionally starting at a 1-based offset and limiting the number of lines. Relative paths resolve against the workspace; absolute paths outside it are allowed unless protected by the sandbox deny list. Output is capped.",
   inputSchema: {
     type: "object",
     properties: {
-      path: { type: "string", description: "File path relative to the workspace." },
+      path: { type: "string", description: "File path, relative to the workspace or absolute." },
       offset: { type: "integer", minimum: 1, description: "1-based starting line." },
       limit: { type: "integer", minimum: 1, description: "Maximum lines to return." },
     },
@@ -48,8 +47,7 @@ export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<
   if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1)) {
     throw new Error("readFile: limit must be a positive integer");
   }
-  const target = await resolveToolPath(ws, args.path);
-  assertPathAllowed(target, getPathDenyPredicate(ctx));
+  const target = await resolveReadableToolPath(ws, args.path, getPathDenyPredicate(ctx));
   const { content, truncated: capped } = await readCapped(target);
 
   const allLines = content.split("\n");

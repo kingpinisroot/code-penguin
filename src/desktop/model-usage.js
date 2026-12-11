@@ -49,6 +49,8 @@ export function latestModel(events = [], live) {
     contextWindow: last.contextWindow,
     contextTokens: last.contextTokens,
     contextTokensSource,
+    ...(Number.isFinite(last.runDurationMs) ? { durationMs: last.runDurationMs } : {}),
+    ...(Number.isFinite(last.firstTokenMs) ? { firstTokenMs: last.firstTokenMs } : {}),
   };
 }
 

@@ -55,23 +55,55 @@ export function routeProviders(primary: ProviderTarget, fallbacks: ProviderTarge
   };
 }
 
+const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
+const MAX_BACKOFF_MS = 8_000;
+
+function isRetryable(error: unknown): boolean {
+  if (error instanceof ProviderNetworkError) return true;
+  if (error instanceof ProviderHttpError) return RETRYABLE_HTTP_STATUS.has(error.status);
+  if (error instanceof ProviderResponseError) return error.retryable;
+  // A timeout is only safe to retry before any output was shown; the caller
+  // enforces that with the visibility flag.
+  return error instanceof Error && error.name === "TimeoutError";
+}
+
+function retryDelay(attempt: number, backoffMs: number, error: unknown): number {
+  const requested = error instanceof ProviderHttpError ? error.retryAfterMs : undefined;
+  if (requested !== undefined) return Math.max(0, Math.min(requested, 60_000));
+  const base = Math.min(MAX_BACKOFF_MS, backoffMs * 2 ** attempt);
+  // Jitter avoids synchronized retries across concurrent runs.
+  return base + (base > 0 ? Math.floor(Math.random() * Math.min(250, base / 2 + 1)) : 0);
+}
+
+/**
+ * Retry a provider request only before any text or reasoning reached the user.
+ * Tool calls run after a complete response, so retrying the HTTP request itself
+ * cannot duplicate tool effects.
+ */
 export async function retryProviderRequest<T>(run: (markVisible: () => void) => Promise<T>,
-  retries: number, backoffMs: number, signal?: AbortSignal): Promise<T> {
+  retries: number, backoffMs: number, signal?: AbortSignal,
+  sleep: (ms: number) => Promise<void> = (ms) => delay(ms, undefined, { signal }).then(() => undefined),
+): Promise<T> {
   let visible = false;
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     try { return await run(() => { visible = true; }); }
     catch (error) {
-      const retryable = error instanceof ProviderNetworkError ||
-        (error instanceof ProviderHttpError && [408, 429, 500, 502, 503, 504, 529].includes(error.status));
-      if (visible || signal?.aborted || !retryable) throw error;
+      if (visible || signal?.aborted || !isRetryable(error)) throw error;
       if (attempt >= retries) {
-        if (error instanceof ProviderNetworkError && attempt) {
+        if (attempt && error instanceof Error && error.name === "TimeoutError") {
+          // DOMException messages are read-only; report the retry budget in a
+          // regular error so the user can see it.
           throw new ProviderNetworkError(`${error.message}; gave up after ${attempt + 1} attempts`);
+        }
+        if (attempt && error instanceof Error) {
+          try { error.message = `${error.message}; gave up after ${attempt + 1} attempts`; }
+          catch { /* Some host errors expose a read-only message. */ }
         }
         throw error;
       }
-      if (backoffMs > 0) await delay(backoffMs * (attempt + 1), undefined, { signal });
+      const wait = retryDelay(attempt, backoffMs, error);
+      if (wait > 0) await sleep(wait);
     }
   }
 }

@@ -7,13 +7,16 @@ import { SandboxManager } from "../../src/sandbox/manager.ts";
 
 const workspace = "/home/leon211/project";
 
-test("workspace modes constrain file paths to the workspace", () => {
+test("workspace modes constrain writes while reads may leave the workspace", () => {
   const sandbox = new SandboxManager("workspace-write", [], workspace);
-  assert.doesNotThrow(() => sandbox.validatePath(join(workspace, "src/index.ts")));
-  assert.throws(() => sandbox.validatePath("/etc/passwd"), /outside workspace/);
-  assert.doesNotThrow(() => sandbox.validatePath(join(workspace, "anything")));
+  assert.doesNotThrow(() => sandbox.validateWritePath(join(workspace, "src/index.ts")));
+  assert.throws(() => sandbox.validateWritePath("/etc/passwd"), /outside workspace/);
+  assert.doesNotThrow(() => sandbox.validateWritePath(join(workspace, "anything")));
+  assert.doesNotThrow(() => sandbox.validateReadPath("/etc/passwd"));
+  assert.doesNotThrow(() => sandbox.validateReadPath(join(workspace, "src/index.ts")));
   const off = new SandboxManager("off", [], workspace);
-  assert.doesNotThrow(() => off.validatePath("/etc/passwd"));
+  assert.doesNotThrow(() => off.validateWritePath("/etc/passwd"));
+  assert.doesNotThrow(() => off.validateReadPath("/etc/passwd"));
 });
 
 test("deny paths expand home and basename patterns at any depth", () => {
@@ -94,7 +97,7 @@ test("an unavailable provider fails closed without trying a host process", async
     async execute() { throw new Error("must not execute"); },
   };
   const sandbox = new SandboxManager("workspace-write", ["private"], process.cwd(), [], "blocked", undefined, false,
-    ["~/bin/tool"], provider);
+    ["~/bin/tool"], [], provider);
   await assert.rejects(sandbox.execute("echo", ["unsafe"], process.cwd(), {}, "ignore"), (error) => {
     assert.equal(error.kind, "backend-unavailable");
     assert.equal(error.enforcement.status, "unavailable");
@@ -114,7 +117,7 @@ test("an unavailable provider is reported before MCP runtime resolution", async 
     },
     async execute() { throw new Error("must not execute"); },
   };
-  const sandbox = new SandboxManager("workspace-write", [], process.cwd(), [], "blocked", undefined, true, [], provider);
+  const sandbox = new SandboxManager("workspace-write", [], process.cwd(), [], "blocked", undefined, true, [], [], provider);
   await assert.rejects(sandbox.executeMcp("/missing/runtime", [], undefined, {}, {}), (error) => {
     assert.equal(error.kind, "backend-unavailable");
     return true;

@@ -7,6 +7,27 @@ import { test } from "node:test";
 import { discoverCodexSkills } from "../../src/skills/codex.ts";
 import { loadSkill } from "../../src/tools/skills.ts";
 
+test("untrusted project skills are listed with their display name but cannot be invoked", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-codex-untrusted-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const home = join(root, "home");
+  const repo = join(root, "repo");
+  await mkdir(join(repo, ".git"), { recursive: true });
+  const folder = join(repo, ".agents", "skills", "project-notes");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "SKILL.md"),
+    "---\nname: Project Notes\ndescription: Project-only guidance.\n---\n\nUse the project conventions.\n");
+  const options = { workspace: repo, env: { HOME: home } };
+  const untrusted = await discoverCodexSkills({ ...options, trustProject: false });
+  const listed = untrusted.find(({ id }) => id === "project-notes");
+  assert.equal(listed?.name, "Project Notes");
+  assert.equal(listed?.trusted, false);
+  assert.equal(listed?.allowImplicit, false);
+  assert.throws(() => loadSkill({ id: "project-notes" }, untrusted), /available skill ID/);
+  const trusted = await discoverCodexSkills({ ...options, trustProject: true });
+  assert.equal(trusted.find(({ id }) => id === "project-notes")?.trusted, true);
+});
+
 test("Codex discovery respects trust, local precedence, aliases, and invocation policies", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-codex-catalog-"));
   t.after(() => rm(root, { force: true, recursive: true }));

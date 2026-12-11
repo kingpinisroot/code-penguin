@@ -181,7 +181,9 @@ else {
             if (next.activeProjectId === id) next.activeProjectId = next.projects[0]?.id;
           }
         } else if (update.kind === "defaults") {
-          const permission = field(update.permission);
+          // The approval mode is now owned by the composer preset; keep a
+          // legacy value untouched when the form does not send one.
+          const permission = update.permission === undefined ? next.defaults?.permission ?? "" : field(update.permission);
           const maxTurns = field(update.maxTurns);
           const provider = field(update.provider);
           const model = field(update.model);
@@ -192,7 +194,14 @@ else {
           if (provider && !prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
             throw new Error("Choose a saved provider and model.");
           }
-          next.defaults = { ...next.defaults, provider, model: provider ? model : "", permission, maxTurns };
+          next.defaults = { ...next.defaults, provider, model: provider ? model : "", maxTurns,
+            ...(update.permission === undefined ? {} : { permission }) };
+        } else if (update.kind === "permissionPreset") {
+          const preset = field(update.preset);
+          if (!["read-only", "workspace-write", "full-access", "custom"].includes(preset)) {
+            throw new Error("Choose a supported permission preset.");
+          }
+          next.defaults = { ...next.defaults, permissionPreset: preset };
         } else if (update.kind === "desktopSandbox") {
           const sandbox = field(update.sandbox);
           if (!["", "off", "read-only", "workspace-write"].includes(sandbox)) throw new Error("Choose a supported shell isolation mode.");
@@ -463,12 +472,13 @@ else {
         return selection.filePaths[0];
       }
     });
-    ipcMain.handle("choose-sources", async (event, kind, multiple = true) => {
+    ipcMain.handle("choose-sources", async (event, kind, multiple = true, defaultPath) => {
       if (!fromWindow(event)) return [];
       if (kind !== "file" && kind !== "folder") return [];
       const selection = await dialog.showOpenDialog(window, {
         title: kind === "file" ? "Select files" : "Select folders",
-        defaultPath: prefs.workspace,
+        // Start from the active project, not the launcher's scratch workspace.
+        defaultPath: typeof defaultPath === "string" && defaultPath.startsWith("/") ? defaultPath : prefs.workspace,
         properties: multiple === false ? [kind === "file" ? "openFile" : "openDirectory"]
           : [kind === "file" ? "openFile" : "openDirectory", "multiSelections"],
       });

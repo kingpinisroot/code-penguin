@@ -105,6 +105,7 @@ function openAICompatibleFactory(defaults: OpenAICompatibleDefaults) {
       baseUrl,
       apiKey,
       defaultModel: model,
+      ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
     });
     return { provider, model, baseUrl };
   };
@@ -169,7 +170,8 @@ PROVIDER_REGISTRY["anthropic"] = async (
     "PENGUIN_API_KEY",
   ]);
   const model = modelName(spec, env, "PENGUIN_ANTHROPIC_MODEL", "claude-sonnet-4-5");
-  const provider = new AnthropicProvider({ baseUrl, apiKey, defaultModel: model });
+  const provider = new AnthropicProvider({ baseUrl, apiKey, defaultModel: model,
+    ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }) });
   return { provider, model, baseUrl };
 };
 
@@ -195,12 +197,15 @@ export function endpointAdapter(baseUrl: string): typeof PROVIDER_ALIASES[number
   return "openai-compatible";
 }
 
-export function endpointProvider(baseUrl: string, model: string, apiKey?: string, adapter = endpointAdapter(baseUrl)): LlmProvider {
+export function endpointProvider(baseUrl: string, model: string, apiKey?: string, adapter = endpointAdapter(baseUrl),
+  timeoutMs?: number): LlmProvider {
   if (adapter === "anthropic") {
     if (!apiKey) throw new ConfigError("This Messages API endpoint requires an API key.");
-    return new AnthropicProvider({ baseUrl, defaultModel: model, apiKey });
+    return new AnthropicProvider({ baseUrl, defaultModel: model, apiKey,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   }
-  return new OpenAICompatibleProvider({ id: adapter, baseUrl, defaultModel: model, apiKey });
+  return new OpenAICompatibleProvider({ id: adapter, baseUrl, defaultModel: model, apiKey,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }) });
 }
 
 /**

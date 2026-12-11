@@ -181,6 +181,16 @@ test("loadConfig validates invalid sandbox mode", async () => {
   await assert.rejects(loadConfig({ penguinHome: home }), ConfigError);
 });
 
+test("sandbox read roots must be absolute or home-relative", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const file = path.join(home, "penguin.json");
+  await fs.writeFile(file, JSON.stringify({ sandbox: { readPaths: ["relative/dir"] } }));
+  await assert.rejects(loadConfig({ penguinHome: home }), /readPaths entries must be absolute/);
+  await fs.writeFile(file, JSON.stringify({ sandbox: { readPaths: ["/srv/data", "~/shared"] } }));
+  assert.deepEqual((await loadConfig({ penguinHome: home })).sandbox.readPaths, ["/srv/data", "~/shared"]);
+});
+
 test("MCP credentials use environment references in config, never plaintext values", async () => {
   const home = tmpDir();
   await fs.mkdir(home, { recursive: true });

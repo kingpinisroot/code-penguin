@@ -38,6 +38,7 @@
   <div class="shell">
     <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
       <div class="brand"><img src="/code-penguin.png" alt="" width="32" height="32"><strong>Code Penguin</strong>
+        <button id="new" class="new" type="button" aria-label="New chat" title="New chat (Ctrl+N)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-new-chat"></use></svg></button>
       </div>
       <div class="sidebar-body" role="region" aria-label="Project navigation and conversations" tabindex="0">
         <div class="workspace-picker">
@@ -83,10 +84,10 @@
     <main>
       <header class="titlebar">
         <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">☰</button>
-        <div class="trail"><span id="area">Chat</span><span id="breadcrumb"></span></div>
+        <div class="trail"><button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden>‹ Chat</button><span id="area">Chat</span><span id="breadcrumb"></span></div>
         <div class="titlebar-actions">
+          <span id="run-timing" class="run-timing" role="status"></span>
           <span id="run-status" role="status"></span>
-        <button id="new" class="new" type="button" aria-label="New chat" title="New chat (Ctrl+N)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-new-chat"></use></svg></button>
           <details id="chat-actions" hidden>
             <summary class="icon" aria-label="Conversation actions" title="Conversation actions">⋯</summary>
             <div class="action-menu">
@@ -119,15 +120,15 @@
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
-            <div id="reasoning-picker">
-              <p id="reasoning-status" role="status" hidden></p>
-              <label for="reasoning-mode"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg><span>Reasoning</span></label>
-              <select id="reasoning-mode" aria-describedby="reasoning-status" disabled></select>
-            </div>
-            <textarea id="prompt" placeholder="Ask Code Penguin… (/ for commands)" rows="2" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette"></textarea>
+            <textarea id="prompt" placeholder="Message or run a task, / commands, @ files and sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Slash commands" hidden></div>
+            <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Files and sessions" hidden></div>
             <div class="composer-controls">
+              <details id="permission-picker">
+                <summary title="Permissions for the next run"><svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-gear"></use></svg><span id="permission-label">Custom</span><span aria-hidden="true">⌄</span></summary>
+                <div class="model-popover permission-popover" id="permission-mode" aria-label="Permissions for the next run"></div>
+              </details>
               <div class="attach-actions">
                 <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
                 <details id="attachment-menu">
@@ -135,25 +136,25 @@
                   <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button></div>
                 </details>
               </div>
-              <div id="permission-picker">
-                <svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-hand"></use></svg>
-                <label class="sr-only" for="permission-mode">Permissions for the next run</label>
-                <select id="permission-mode" disabled></select>
-                <button id="permission-settings" class="quiet-button" type="button" aria-label="Configure default permissions" title="Configure default permissions" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use></svg></button>
-              </div>
               <details id="model-picker">
                 <summary title="Provider and model"><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true">⌄</span></summary>
-                <div class="model-popover">
+                <div class="model-popover unified-picker">
                   <label for="provider">Provider</label><select id="provider" disabled></select>
-                  <label for="model">Model</label><select id="model" disabled></select>
-                  <p id="locked-model-hint" class="muted" hidden>This chat uses its /model selection. Send /model default to reset it.</p>
+                  <div class="model-effort">
+                    <div><label for="model">Model</label><select id="model" size="5" disabled></select></div>
+                    <div id="reasoning-picker">
+                      <label for="reasoning-mode"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>Reasoning</label>
+                      <select id="reasoning-mode" aria-describedby="reasoning-status" disabled></select>
+                      <p id="reasoning-status" role="status" hidden></p>
+                    </div>
+                  </div>
                 </div>
               </details>
               <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
               <button id="stop" type="button" class="stop" hidden>Stop</button>
             </div>
           </form>
-          <div class="compose-meta"><span id="send-hint"></span></div>
+          <div class="compose-meta"><button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span><span id="context-label">Context unavailable</span></button><span id="send-hint"></span></div>
         </div>
       </section>
       <section id="files" class="view sheet" aria-labelledby="files-title" hidden>
@@ -329,8 +330,7 @@
               <div class="fields">
                 <label>Default provider<select name="provider" id="default-provider"></select></label>
                 <label>Default model<select name="model" id="default-model"></select></label>
-                <label>Default permission mode<select name="permission"><option value="">Use configured default</option><option value="default">Default Approvals</option><option value="plan">Plan Only</option><option value="accept-edits">Accept Edits</option><option value="bypass">Bypass Approvals</option></select></label>
-                <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="20"></label>
+                <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="50"></label>
               </div>
               <div class="row-actions">
                 <button type="submit" class="primary" disabled>Save defaults</button>

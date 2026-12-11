@@ -93,6 +93,40 @@ export async function resolveToolPath(
   return resolved;
 }
 
+/**
+ * Resolve a path for a read-only operation. Reads may leave the workspace, but
+ * the sandbox deny list still applies to both the requested path and its real
+ * target, so a symlink cannot bypass a protected path by name.
+ */
+export async function resolveReadableToolPath(
+  workspace: string,
+  inputPath: string,
+  isPathDenied?: PathDenyPredicate,
+): Promise<string> {
+  if (typeof inputPath !== "string" || inputPath.trim().length === 0) {
+    throw new PathSafetyError("Path must be a non-empty string");
+  }
+  const wsReal = await realpathOrSelf(workspace);
+  const requested = path.resolve(wsReal, inputPath);
+  assertPathAllowed(requested, isPathDenied);
+  const resolved = await realpathOrSelf(requested);
+  assertPathAllowed(resolved, isPathDenied);
+  return resolved;
+}
+
+export function isInsideWorkspace(workspace: string, absolute: string): boolean {
+  const relative = path.relative(path.resolve(workspace), absolute);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** Render a path relative to the workspace when inside it, absolute otherwise. */
+export function displayToolPath(workspace: string, absolute: string): string {
+  const relative = path.relative(path.resolve(workspace), absolute);
+  return relative && !relative.startsWith("..") && !path.isAbsolute(relative)
+    ? relative.split(path.sep).join("/")
+    : absolute;
+}
+
 /** `mkdir -p` on the parent directory of `filePath`. */
 export async function ensureParentDir(filePath: string): Promise<string> {
   const dir = path.dirname(filePath);
@@ -242,9 +276,13 @@ export function isReadOnly(arg: WorkspaceArg): boolean {
 export function getPathDenyPredicate(
   arg: WorkspaceArg,
 ): PathDenyPredicate | undefined {
-  if (typeof arg === "object" && arg !== null && typeof arg.isPathDenied === "function") {
+  if (typeof arg !== "object" || arg === null) return undefined;
+  if (typeof arg.isPathDenied === "function") {
     return (absolutePath: string) => arg.isPathDenied!(absolutePath);
   }
+  // Fall back to the sandbox policy so a tool invoked directly still enforces
+  // deny paths and file-type checks.
+  if (arg.sandbox) return (absolutePath: string) => arg.sandbox!.isToolPathDenied(absolutePath);
   return undefined;
 }
 

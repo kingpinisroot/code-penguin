@@ -2,7 +2,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveAllowedToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { displayToolPath, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, isReadOnly, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 import { SandboxManager } from "../sandbox/manager.js";
 import { SandboxFailure } from "../sandbox/contract.js";
 
@@ -66,7 +66,9 @@ function ripgrepSearch(
   const sandboxed = sandbox.getMode() !== "off";
   const resultRoot = sandboxed ? "/workspace" : workspace;
   const relativeRoot = path.relative(workspace, rootAbs);
-  const searchRoot = sandboxed ? path.join(resultRoot, relativeRoot) : rootAbs;
+  const insideWorkspace = relativeRoot === "" || (!relativeRoot.startsWith("..") && !path.isAbsolute(relativeRoot));
+  // Read roots are mounted at their host path, while the project is /workspace.
+  const searchRoot = sandboxed && insideWorkspace ? path.join(resultRoot, relativeRoot) : rootAbs;
   return new Promise((resolve, reject) => {
     const args = [
       "--json",
@@ -135,9 +137,12 @@ function ripgrepSearch(
           const lineNum = rec.data.line_number;
           const text = rec.data.lines?.text ?? "";
           if (filePath === undefined || lineNum === undefined) continue;
-          const relPath = path.relative(resultRoot, filePath).split(path.sep).join("/");
-          if (isPathDenied?.(path.resolve(workspace, relPath))) continue;
-          matches.push({ path: relPath, line: lineNum, content: text.replace(/\n$/, "") });
+          const relative = path.relative(resultRoot, filePath);
+          const absolute = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
+            ? path.resolve(workspace, relative)
+            : path.isAbsolute(filePath) ? filePath : path.resolve(workspace, filePath);
+          if (isPathDenied?.(absolute)) continue;
+          matches.push({ path: displayToolPath(workspace, absolute), line: lineNum, content: text.replace(/\n$/, "") });
           if (matches.length >= cap) break;
         }
         resolve({ matches, truncated: outputTruncated || matches.length >= cap });
@@ -199,7 +204,7 @@ async function fallbackSearch(
       for (let i = 0; i < lines.length; i++) {
         if (re.test(lines[i])) {
           matches.push({
-            path: path.relative(workspace, childAbs).split(path.sep).join("/"),
+            path: displayToolPath(workspace, childAbs),
             line: i + 1,
             content: lines[i],
           });
@@ -221,7 +226,7 @@ export async function grep(args: GrepArgs, ctx?: WorkspaceArg): Promise<GrepResu
     ? ctx.sandbox
     : new SandboxManager(isReadOnly(ctx) ? "read-only" : "workspace-write", [], ws);
   const env = typeof ctx === "object" && ctx?.env ? ctx.env : process.env;
-  const target = await resolveAllowedToolPath(ws, args.path ?? ".", isPathDenied);
+  const target = await resolveReadableToolPath(ws, args.path ?? ".", isPathDenied);
 
   const ripgrep = await ripgrepSearch(ws, target, args.pattern, useRegex, cap + 1, sandbox, env,
     typeof ctx === "object" ? ctx.signal : undefined, isPathDenied);

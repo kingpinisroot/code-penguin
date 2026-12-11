@@ -114,7 +114,15 @@ export interface LoopResult {
   contextWindow?: number;
   contextTokens?: number;
   contextTokensSource?: "reported" | "estimated";
-  stopReason: "complete" | "max-turns" | "aborted";
+  /** Provider stop reason for the last response (for example stop, length, max_tokens). */
+  finishReason?: string;
+  /** True when the provider stopped because the output/token budget was reached. */
+  truncated: boolean;
+  /** Wall time for the whole run, including tool execution. */
+  durationMs: number;
+  /** Time until the first streamed token or reasoning chunk, when one arrived. */
+  firstTokenMs?: number;
+  stopReason: "complete" | "max-turns" | "aborted" | "truncated";
 }
 
 export interface TokenUsage {
@@ -133,6 +141,8 @@ export interface ResponseMetadata {
   contextWindow?: number;
   contextTokens: number;
   contextTokensSource: "reported" | "estimated";
+  finishReason?: string;
+  truncated?: boolean;
   usage: { reported: TokenUsage; estimated: TokenUsage };
 }
 
@@ -148,7 +158,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   if (!opts.prompt.trim() && !opts.attachments?.length && history.length === 0) {
     throw new Error("AgentLoop: a prompt or prior history is required");
   }
-  const requestedTurns = opts.maxTurns ?? 20;
+  const requestedTurns = opts.maxTurns ?? 50;
   if (!Number.isFinite(requestedTurns)) throw new Error("AgentLoop: maxTurns must be finite");
   const maxTurns = Math.max(1, Math.floor(requestedTurns));
   const permissionMode = opts.permissionMode ?? "default";
@@ -201,6 +211,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   let contextWindow: number | undefined;
   let contextTokens: number | undefined;
   let contextTokensSource: ResponseMetadata["contextTokensSource"] | undefined;
+  let finishReason: string | undefined;
+  let truncated = false;
+  const startedAt = Date.now();
+  let firstTokenAt: number | undefined;
+  const noteToken = () => { firstTokenAt ??= Date.now(); };
   let turns = 0;
   let stopReason: LoopResult["stopReason"] = "complete";
   const runCall = async (call: ProviderToolCall) => {
@@ -243,8 +258,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         reasoning: opts.reasoning,
         requireReasoningEffort: opts.requireReasoningEffort,
         signal: opts.signal,
-        onDelta: opts.onDelta ? (text) => opts.onDelta?.(text, turns) : undefined,
-        onReasoning: opts.onReasoning ? (text) => opts.onReasoning?.(turns, text) : undefined,
+        onDelta: opts.onDelta ? (text) => { noteToken(); opts.onDelta?.(text, turns); } : undefined,
+        onReasoning: opts.onReasoning ? (text) => { noteToken(); opts.onReasoning?.(turns, text); } : undefined,
       }).catch((error: unknown) => {
         if (!opts.signal?.aborted) throw error;
         return undefined;
@@ -272,8 +287,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       actualModel = response.model;
       modelSource = actualModel ? "reported" : "requested";
       contextWindow = response.contextWindow ?? contextWindow;
-      contextTokens = reportedPrompt ?? estimateTokens(JSON.stringify(requestMessages));
-      contextTokensSource = reportedPrompt === undefined ? "estimated" : "reported";
+      const requestContextTokens = response.contextTokens ?? reportedPrompt;
+      contextTokens = requestContextTokens ?? estimateTokens(JSON.stringify(requestMessages));
+      contextTokensSource = requestContextTokens === undefined ? "estimated" : "reported";
+      finishReason = response.finishReason;
+      truncated = isTruncatedFinish(finishReason);
       await opts.onResponse?.({
         providerId: route?.id ?? provider.id,
         providerName: route?.name,
@@ -284,6 +302,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         contextWindow,
         contextTokens,
         contextTokensSource,
+        finishReason,
+        truncated,
         usage: structuredClone(usageDetails),
       });
 
@@ -304,15 +324,26 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       await opts.onMessage?.(assistant, { turn: turns, reasoning: response.reasoning });
       if (assistant.content) await emit(opts.ui, { type: "agent_thought", data: assistant.content });
 
+      if (truncated) {
+        // Tool arguments from a truncated completion may be incomplete, and the
+        // model never finished its turn. Do not execute them.
+        stopReason = "truncated";
+        await emit(opts.ui, {
+          type: "log",
+          data: `Response truncated by the model output limit (${finishReason ?? "unknown"}).`,
+        });
+        break;
+      }
       if (!calls.size) break;
 
+      if (turns >= maxTurns) {
+        // Do not run tools whose results the model can no longer consume.
+        stopReason = "max-turns";
+        break;
+      }
       for (const call of calls.values()) await runCall(call);
       if (opts.signal?.aborted) {
         stopReason = "aborted";
-        break;
-      }
-      if (turns >= maxTurns) {
-        stopReason = "max-turns";
         break;
       }
     }
@@ -330,7 +361,14 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   }
   return { messages, turns, finalContent, usage, usageDetails,
     providerId: route?.id ?? provider.id, providerName: route?.name, providerProfileId: route?.profileId,
-    requestedModel: route?.model ?? opts.model, actualModel, modelSource, contextWindow, contextTokens, contextTokensSource, stopReason };
+    requestedModel: route?.model ?? opts.model, actualModel, modelSource, contextWindow, contextTokens, contextTokensSource,
+    finishReason, truncated, stopReason,
+    durationMs: Date.now() - startedAt,
+    ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };
+}
+
+function isTruncatedFinish(reason: string | undefined): boolean {
+  return reason === "length" || reason === "max_tokens" || reason === "max_output_tokens";
 }
 
 function addUsage(target: TokenUsage, key: keyof TokenUsage, value: number | undefined): void {
@@ -543,16 +581,19 @@ async function runOneTool(
     if (!pre.allowed) return toolError(call, `Blocked by hook: ${pre.error ?? "denied"}`);
     const effective = extractTransformedArgs(pre.transformedData) ?? call.args;
 
-    const permission = await checkPermission(call.name, effective, ctx);
-    if (signal?.aborted) return toolError(call, "Run stopped");
-    if (permission !== "allow") return toolError(call, permission);
-
+    // Validate the target before asking for approval: a path the sandbox
+    // rejects must not prompt the user first.
     if (tool.source === "builtin" && !["sourceList", "sourceRead"].includes(call.name)) {
       await ctx.sandbox.validateWorkspace();
     }
     if (signal?.aborted) return toolError(call, "Run stopped");
     const sandboxError = validateSandbox(call.name, effective, ctx.workspace, ctx.sandbox, ctx.opts.memoryDirectory);
     if (sandboxError) return toolError(call, sandboxError);
+    if (signal?.aborted) return toolError(call, "Run stopped");
+
+    const permission = await checkPermission(call.name, effective, ctx);
+    if (signal?.aborted) return toolError(call, "Run stopped");
+    if (permission !== "allow") return toolError(call, permission);
 
     const context: ToolContext = {
       workspace: ctx.workspace,
@@ -719,16 +760,21 @@ function validateSandbox(
   memoryDirectory?: string,
 ): string | undefined {
   try {
+    // Reads may leave the workspace; mutations stay confined to it.
+    const validate = (target: string, write: boolean) =>
+      write ? sandbox.validateWritePath(target) : sandbox.validateReadPath(target);
+    const mutating = EDIT_TOOLS.has(tool);
     if (typeof args.path === "string" && tool !== "sourceList" && tool !== "sourceRead") {
-      sandbox.validatePath(resolveInside(workspace, args.path));
+      validate(resolveInside(workspace, args.path), mutating);
     }
     if (tool.startsWith("memory")) {
       const directory = memoryDirectory ?? ".penguin/memory";
       const target = typeof args.name === "string" ? `${directory}/${args.name}` : directory;
-      sandbox.validatePath(resolveInside(workspace, target));
+      validate(resolveInside(workspace, target), tool === "memoryWrite");
     }
     if (typeof args.cwd === "string") {
-      sandbox.validatePath(resolveInside(workspace, args.cwd));
+      // A shell working directory must stay inside the writable workspace.
+      sandbox.validateWritePath(resolveInside(workspace, args.cwd));
     }
     if (tool === "applyPatch" && typeof args.patch === "string") {
       // Include Move to destinations: a move is still a write to the target.
@@ -736,7 +782,7 @@ function validateSandbox(
         /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm,
       )) {
         const target = match[1].trim();
-        if (target) sandbox.validatePath(resolveInside(workspace, target));
+        if (target) sandbox.validateWritePath(resolveInside(workspace, target));
       }
     }
   } catch (error) {

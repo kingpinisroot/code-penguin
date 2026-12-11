@@ -62,6 +62,10 @@ interface LinuxSandboxOptions {
   runtimeMounts?: readonly RuntimeMount[];
   runtimeLinks?: readonly RuntimeLink[];
   runtimePathDirs?: readonly string[];
+  /** Owner-approved host read roots (mounted read-only). */
+  readPaths?: readonly string[];
+  /** Absolute deny paths, used to mask read roots. */
+  denyPaths?: readonly string[];
   denied: (absolute: string, relative: string) => boolean;
 }
 
@@ -118,6 +122,31 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
     for (const location of ["/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs"]) {
       args.push("--ro-bind-try", location, location);
     }
+  }
+  // Explicit owner-approved read roots. They are mounted before the workspace
+  // so a workspace nested inside a read root stays writable. Deny paths below
+  // a read root are masked again; basename deny rules cannot be enumerated for
+  // an arbitrary host tree and are enforced by the built-in tools instead.
+  // /tmp is a private writable tmpfs; /proc, /dev, /sys and /run are kernel or
+  // host interfaces that must not be exposed to an isolated shell.
+  const isPrivateRuntime = (root: string) => root === "/tmp" || root === "/" ||
+    ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || inside(root, guard) || inside(guard, root));
+  for (const root of options.readPaths ?? []) {
+    if (!path.isAbsolute(root)) continue;
+    if (isPrivateRuntime(root)) {
+      throw new Error(`sandbox.readPaths cannot contain ${root}: choose another directory so the sandbox's private runtime stays intact.`);
+    }
+    if (inside(workspace, root) || options.denied(root, ".")) continue;
+    args.push("--ro-bind-try", root, root);
+  }
+  for (const denied of options.denyPaths ?? []) {
+    if (!path.isAbsolute(denied) || inside(workspace, denied)) continue;
+    const exposed = (options.readPaths ?? []).some((root) => path.isAbsolute(root) && root !== "/" && inside(root, denied));
+    if (!exposed) continue;
+    const info = await fs.lstat(denied).catch(() => undefined);
+    if (!info) continue;
+    if (info.isDirectory()) args.push("--tmpfs", denied, "--remount-ro", denied);
+    else if (info.isFile()) args.push("--ro-bind", "/dev/null", denied);
   }
   args.push(options.mode === "workspace-write" ? "--bind" : "--ro-bind", workspace, VISIBLE_WORKSPACE);
 
@@ -306,6 +335,7 @@ export class LinuxBubblewrapProvider implements SandboxProvider {
         workspace: policy.workspaceRoot, cwd: request.cwd, mode: policy.mode, network: policy.network,
         signal: request.signal, toolEnvironment: request.toolEnvironment,
         runtimeMounts: request.runtimeMounts, runtimeLinks: request.runtimeLinks, runtimePathDirs: request.runtimePathDirs,
+        readPaths: policy.readPaths, denyPaths: policy.denyPaths,
         denied: (absolute, relative) => policy.isPathDenied(absolute) || policy.isPathDenied(relative),
       }, request.stdin);
     } catch (error) {

@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveAllowedToolPath, getPathDenyPredicate, isIgnoredDir, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { resolveReadableToolPath, isInsideWorkspace, getPathDenyPredicate, isIgnoredDir, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
 export interface ListFilesArgs {
   /** Directory to list, relative to the workspace. Defaults to "." */
@@ -80,11 +80,20 @@ export async function listFiles(
   const ws = resolveWorkspace(ctx);
   const isPathDenied = getPathDenyPredicate(ctx);
   const cap = args.maxEntries !== undefined ? Math.max(1, Math.floor(args.maxEntries)) : 500;
-  const target = await resolveAllowedToolPath(ws, args.path ?? ".", isPathDenied);
-  const rel = path.relative(ws, target);
+  const target = await resolveReadableToolPath(ws, args.path ?? ".", isPathDenied);
+  const inside = isInsideWorkspace(ws, target);
+  const rel = inside ? path.relative(ws, target) : "";
   const entries: string[] = [];
   const truncated = await walk(target, rel === "" ? "" : rel, entries, cap, isPathDenied);
-  return { entries, truncated };
+  // Outside the workspace every entry is absolute so it cannot be confused
+  // with a workspace-relative path.
+  return {
+    entries: inside ? entries : entries.map((entry) => {
+      const joined = path.posix.join(target.split(path.sep).join("/"), entry);
+      return entry.endsWith("/") ? `${joined.replace(/\/+$/, "")}/` : joined;
+    }),
+    truncated,
+  };
 }
 
 TOOL_REGISTRY.set(listFilesSpec.name, listFilesSpec);

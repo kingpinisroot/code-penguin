@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { reasoningStatus } from "../../src/llm/reasoning.ts";
-import { desktopModelName } from "../../src/llm/model-names.ts";
-import { desktopReasoningOptions, desktopTarget, migrateProviderPreferences, refreshProviderModelList, updateModelPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
+import { desktopModelName, modelPreference } from "../../src/llm/model-names.ts";
+import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, migrateProviderPreferences, refreshProviderModelList, updateModelPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
 
 test("provider migration keeps endpoint identities, encrypted keys, and real model selections", () => {
   const prefs = {
@@ -96,7 +96,7 @@ test("model catalogs and manual effort settings drive requests without changing 
         { id: messages, display_name: "Messages Display", capabilities: { effort: { supported: true,
           low: { supported: true }, high: { supported: false }, max: { supported: true } } } },
       ] : [
-        { id, name: "Gateway Display", supported_parameters: ["reasoning"], supported_reasoning_efforts: ["minimal", "high", "unknown"] },
+        { id, name: "Gateway Display", context_length: 200000, supported_parameters: ["reasoning"], supported_reasoning_efforts: ["minimal", "high", "unknown"] },
         { id: plain, name: key, supported_parameters: ["reasoning_effort"] },
         { id: "grok-fast-fixture", capabilities: { thinking: { supported: true }, effort: { supported: false } } },
         { id: "text-only", capabilities: { thinking: { supported: false } } },
@@ -115,6 +115,9 @@ test("model catalogs and manual effort settings drive requests without changing 
   assert.equal(desktopModelName(gateway, id), "Gateway Display");
   assert.equal(desktopModelName(gateway, plain), "Plain Model");
   assert.equal(desktopModelName(anthropic, messages), "Messages Display");
+  assert.equal(modelPreference(gateway, id)?.discovered?.contextWindow, 200000);
+  assert.equal(desktopReasoningSource(gateway, id), "advertised");
+  assert.equal(desktopReasoningSource(gateway, "grok-unknown"), "heuristic");
   for (const [model, supportsReasoning] of [["grok-fast-fixture", true], ["text-only", false]]) {
     const status = reasoningStatus("openai-compatible", model, "high", desktopReasoningOptions(gateway, model));
     assert.deepEqual(status.modes, ["default"]);
@@ -138,13 +141,18 @@ test("model catalogs and manual effort settings drive requests without changing 
   await send(gateway, id, "default");
   assert.ok(!Object.hasOwn(observed.at(-1), "reasoning"));
 
-  const settings = { model: plain, name: "My Plain Model", control: "reasoning_effort", levels: ["low", "xhigh"] };
+  const settings = { model: plain, name: "My Plain Model", control: "reasoning_effort", levels: ["low", "xhigh"], contextWindow: "12345" };
   assert.throws(() => updateModelPreferences(gateway, { ...settings, name: key }, key), /without credentials/);
   assert.throws(() => updateModelPreferences(gateway, { ...settings, levels: ["bogus"] }), /supported effort levels/);
+  assert.throws(() => updateModelPreferences(gateway, { ...settings, contextWindow: "0" }), /positive whole number/);
   gateway.modelPreferences = updateModelPreferences(gateway, settings);
+  assert.equal(modelPreference(gateway, plain)?.contextWindow, 12345);
+  assert.equal(desktopReasoningSource(gateway, plain), "manual");
   Object.assign(gateway, await refreshProviderModelList(gateway, credential));
   assert.equal(gateway.encrypted, "ciphertext");
   assert.equal(desktopModelName(gateway, plain), "My Plain Model");
+  // A refresh keeps the owner's explicit limit.
+  assert.equal(modelPreference(gateway, plain)?.contextWindow, 12345);
   await send(gateway, plain, "xhigh");
   assert.equal(observed.at(-1).reasoning_effort, "xhigh");
   assert.equal(observed.at(-1).model, plain);

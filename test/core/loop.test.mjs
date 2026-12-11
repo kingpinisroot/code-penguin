@@ -287,6 +287,54 @@ test("maxTurns stops an endlessly tool-calling model", async () => {
   }
 });
 
+test("the last allowed turn does not execute tools the model cannot follow up on", async () => {
+  const ws = await workspace();
+  try {
+    const provider = providerFrom([() => ({
+      content: "",
+      toolCalls: [{ id: "write-last", name: "writeFile", args: { path: "last.txt", content: "unexpected" } }],
+    })]);
+    const result = await runAgentLoop({
+      prompt: "write on the last turn",
+      workspace: ws.dir,
+      provider,
+      permissionMode: "bypass",
+      maxTurns: 1,
+    });
+    assert.equal(result.stopReason, "max-turns");
+    assert.equal(result.turns, 1);
+    await assert.rejects(readFile(join(ws.dir, "last.txt")), { code: "ENOENT" });
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("a length finish reason is surfaced and its partial tool calls are not executed", async () => {
+  const ws = await workspace();
+  try {
+    const provider = providerFrom([() => ({
+      content: "A partial answer",
+      finishReason: "length",
+      toolCalls: [{ id: "write-partial", name: "writeFile", args: { path: "partial.txt", content: "unexpected" } }],
+    })]);
+    const responses = [];
+    const result = await runAgentLoop({
+      prompt: "truncate",
+      workspace: ws.dir,
+      provider,
+      permissionMode: "bypass",
+      onResponse: (metadata) => responses.push(metadata),
+    });
+    assert.equal(result.stopReason, "truncated");
+    assert.equal(result.truncated, true);
+    assert.equal(result.finishReason, "length");
+    assert.equal(responses.at(-1).truncated, true);
+    await assert.rejects(readFile(join(ws.dir, "partial.txt")), { code: "ENOENT" });
+  } finally {
+    await ws.cleanup();
+  }
+});
+
 test("aborted signal stops before the first model call", async () => {
   const ws = await workspace();
   let calls = 0;

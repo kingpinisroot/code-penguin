@@ -5,7 +5,65 @@ export function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSig
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export async function* readProviderEvents(response: Response): AsyncGenerator<Record<string, any>> {
+export interface RequestDeadline {
+  /** Signal for fetch and body reads. */
+  signal: AbortSignal;
+  /** Headers arrived: switch from the connect budget to the idle budget. */
+  connected(): void;
+  /** Reset the idle budget after stream activity. */
+  touch(): void;
+  /** Release timers and listeners once the request settles. */
+  clear(): void;
+}
+
+const timeoutReason = (message: string): DOMException => new DOMException(message, "TimeoutError");
+
+/**
+ * Bound a provider request without limiting its total generation time: a
+ * connect budget for the response headers and an idle budget that resets on
+ * every received chunk. A long but healthy stream is never aborted.
+ */
+export function requestDeadline(options: {
+  connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  signal?: AbortSignal;
+  label?: string;
+}): RequestDeadline {
+  const { connectTimeoutMs = 30_000, idleTimeoutMs = 120_000, signal, label = "The provider" } = options;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  const arm = (ms: number, reason: string) => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    if (!(ms > 0) || !Number.isFinite(ms)) return;
+    timer = setTimeout(() => controller.abort(timeoutReason(reason)), ms);
+    timer.unref?.();
+  };
+  const forwardAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) forwardAbort();
+  else signal?.addEventListener("abort", forwardAbort, { once: true });
+  arm(connectTimeoutMs, `${label} did not respond within ${Math.round(connectTimeoutMs / 1000)}s.`);
+  return {
+    signal: controller.signal,
+    connected() {
+      if (settled) return;
+      arm(idleTimeoutMs, `${label} stream was idle for ${Math.round(idleTimeoutMs / 1000)}s.`);
+    },
+    touch() {
+      if (settled) return;
+      arm(idleTimeoutMs, `${label} stream was idle for ${Math.round(idleTimeoutMs / 1000)}s.`);
+    },
+    clear() {
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      signal?.removeEventListener("abort", forwardAbort);
+    },
+  };
+}
+
+export async function* readProviderEvents(response: Response, onActivity?: () => void): AsyncGenerator<Record<string, any>> {
   if (!response.body) throw new ProviderResponseError("Provider returned an empty stream.");
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
@@ -17,6 +75,7 @@ export async function* readProviderEvents(response: Response): AsyncGenerator<Re
         throw new ProviderNetworkError("The provider connection ended while reading the response stream.");
       });
       if (value) {
+        onActivity?.();
         size += value.length;
         if (size > 8 * 1024 * 1024) throw new ProviderResponseError("Provider stream exceeds 8 MiB.");
         buffer += value;

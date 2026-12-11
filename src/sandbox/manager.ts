@@ -14,6 +14,8 @@ import { resolveRuntimeVisibility } from "./runtime.js";
 export const DEFAULT_DENY_PATHS = [
   "~/.ssh", "~/.gnupg", "~/.config", "~/.local/share/keyrings", "~/.password-store",
   ".env", ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".docker", ".git-credentials", ".pypirc", ".codex",
+  // The application's own process environment and memory are visible here.
+  "/proc",
 ];
 
 const SENSITIVE_ENV_KEYS = [
@@ -32,7 +34,7 @@ export function createRuntimeSandbox(config: SandboxConfig | undefined, workspac
   plan: boolean, mode: SandboxMode = config?.mode ?? "workspace-write"): SandboxManager {
   return new SandboxManager(plan ? "read-only" : mode, config?.denyPaths ?? [], workspace, config?.envAllowlist ?? [],
     plan ? "blocked" : config?.network ?? "blocked", stateDirectory, config?.allowExternalMcp ?? false,
-    config?.runtimeExecutables ?? []);
+    config?.runtimeExecutables ?? [], config?.readPaths ?? []);
 }
 
 export class SandboxManager {
@@ -40,6 +42,7 @@ export class SandboxManager {
   private denyPaths: string[];
   private denyBasenames: Set<string>;
   private readonly workspaceRoot: string;
+  private readonly readPaths: string[];
   private envAllowlist: Set<string>;
   private readonly policy: SandboxPolicy;
   private readonly provider: SandboxProvider;
@@ -53,6 +56,7 @@ export class SandboxManager {
     stateDirectory?: string,
     readonly allowExternalMcp = false,
     runtimeExecutables: string[] = [],
+    readPaths: string[] = [],
     provider?: SandboxProvider,
   ) {
     this.mode = mode;
@@ -70,11 +74,15 @@ export class SandboxManager {
         : path.resolve(this.workspaceRoot, pattern);
       this.denyPaths.push(path.resolve(expanded));
     }
+    this.readPaths = [...new Set(readPaths.map((pattern) => path.resolve(
+      pattern.startsWith("~") ? path.join(homedir(), pattern.slice(1)) : pattern,
+    )))].filter((entry) => !this.isPathDenied(entry));
     this.provider = provider ?? (mode === "off" ? new HostExecutionProvider() : new LinuxBubblewrapProvider());
     const required = mode === "off" ? [] : ["process isolation", "workspace filesystem policy", "seccomp policy", "network policy"];
     this.policy = Object.freeze({
       mode, workspaceRoot: this.workspaceRoot, network, allowExternalMcp,
-      denyPaths: Object.freeze([...this.denyPaths]), runtimeExecutables: Object.freeze([...runtimeExecutables]),
+      denyPaths: Object.freeze([...this.denyPaths]), readPaths: Object.freeze([...this.readPaths]),
+      runtimeExecutables: Object.freeze([...runtimeExecutables]),
       required: Object.freeze(required),
       isPathDenied: (absolute: string, relative?: string) => this.isPathDenied(absolute) || (!!relative && this.isPathDenied(relative)),
     });
@@ -126,17 +134,36 @@ export class SandboxManager {
     }
   }
 
-  validatePath(targetPath: string): void {
+  /**
+   * Validate a path a tool intends to read. Reading outside the workspace is
+   * allowed in protected modes; deny rules and file-type checks still apply.
+   */
+  validateReadPath(targetPath: string): void {
+    const resolved = path.resolve(targetPath);
+    this.assertPathAllowed(resolved);
+    if (this.mode === "off") return;
+    if (this.isToolPathDenied(resolved)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+  }
+
+  /**
+   * Validate a path a tool intends to mutate. Writes remain confined to the
+   * workspace in every protected mode.
+   */
+  validateWritePath(targetPath: string): void {
     const resolved = path.resolve(targetPath);
     this.assertPathAllowed(resolved);
 
     if (this.mode === "off") return;
     if (this.isToolPathDenied(resolved)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
-    // For read-only and workspace-write, must be within workspace
     if (!resolved.startsWith(this.workspaceRoot + path.sep) && resolved !== this.workspaceRoot) {
       throw new Error(`Sandbox: path outside workspace (${this.mode}): ${resolved}`);
     }
+  }
+
+  /** Backwards-compatible write validation. */
+  validatePath(targetPath: string): void {
+    this.validateWritePath(targetPath);
   }
 
   canWrite(): boolean {

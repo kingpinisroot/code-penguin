@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.2.8-blue?style=for-the-badge" alt="Version 0.2.8" />
+  <img src="https://img.shields.io/badge/Version-0.2.9-blue?style=for-the-badge" alt="Version 0.2.9" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -27,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early release (`0.2.8`). The permission layer is enforced by the
+> Status: early release (`0.2.9`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -68,7 +68,7 @@ uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 
 ```sh
-sudo apt install ./code-penguin-desktop_0.2.8_amd64.deb
+sudo apt install ./code-penguin-desktop_0.2.9_amd64.deb
 ```
 
 The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
@@ -80,7 +80,7 @@ Use the sidebar workspace picker to open a project. In **Settings → Providers 
 choose **Add provider** and enter a name, an API base URL, an API key if required,
 and one or more model IDs. Each provider has its own endpoint, key and model
 list. Code Penguin encrypts saved keys using the system keyring. Choose a
-default provider, model, permission mode, and optional fallback order on the
+default provider, model, and optional fallback order on the
 same page. Existing CLI connections remain available in chat.
 
 The desktop shares the CLI's saved chats. It stores provider profiles and
@@ -183,7 +183,7 @@ Useful `run` flags:
 | `--base-url <url>` | Provider endpoint |
 | `--permission-mode <mode>` | `default`, `plan`, `accept-edits`, `bypass` |
 | `--sandbox <mode>` | `off`, `read-only`, `workspace-write` |
-| `--max-turns <n>` | Hard model-turn cap (default 20) |
+| `--max-turns <n>` | Hard cap on model requests per run (default 50) |
 | `--allowed-tools <list>` | Comma-separated tool allowlist |
 | `--session <id>` / `--continue` | Resume saved state |
 | `--no-session` | Do not persist this run |
@@ -260,7 +260,8 @@ Example settings. Put this in `~/.penguin/penguin.json`, or in a project's
     "provider": "openai-compatible",
     "baseUrl": "http://127.0.0.1:11434/v1",
     "name": "qwen2.5-coder",
-    "apiKeyEnv": "LOCAL_API_KEY"
+    "apiKeyEnv": "LOCAL_API_KEY",
+    "timeoutMs": 180000
   },
   "permissions": {
     "mode": "default",
@@ -271,7 +272,8 @@ Example settings. Put this in `~/.penguin/penguin.json`, or in a project's
   },
   "sandbox": {
     "mode": "workspace-write",
-    "denyPaths": ["~/.ssh", "~/.gnupg", ".env"]
+    "denyPaths": ["~/.ssh", "~/.gnupg", ".env"],
+    "readPaths": ["~/reference-data"]
   },
   "mcpServers": {
     "filesystem": {
@@ -302,13 +304,17 @@ timeouts, and redacted error messages.
 
 Code Penguin has two independent layers:
 
-- **Policy:** the permission engine classifies shell commands and ask-gates
-  mutations. A best-effort denylist blocks common destructive commands (for
+- **Policy:** the permission engine classifies shell commands. Harmless
+  inspection commands (`ls`, `git status`, `rg`, `node --version`, …) run
+  without a prompt; mutations, redirects, substitutions and other complex
+  syntax ask. A best-effort denylist blocks common destructive commands (for
   example recursive deletion targeting protected absolute paths such as `/`,
   `/etc` and `/mnt/data`, parent traversal, unresolved recursive targets, and
-  disk formatting) even when `--yes` is supplied. Plan mode advertises only
-  read-only tools and rejects mutations in the core loop. `--allowed-tools`
-  restricts which agent tools are available.
+  disk formatting) even when `--yes` is supplied. Read tools may read outside
+  the workspace subject to deny rules, while mutations stay confined to it in
+  protected modes. Plan mode advertises only read-only tools and rejects
+  mutations in the core loop. `--allowed-tools` restricts which agent tools are
+  available.
 - **Permission rules:** the first matching rule wins, including `ask`. A Bash
   pattern is a regular expression matched against an entire command segment.
   For example, `git status` covers that exact command, and

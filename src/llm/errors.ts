@@ -5,10 +5,13 @@
 /** A non-2xx HTTP response from a provider. */
 export class ProviderHttpError extends Error {
   readonly status: number;
-  constructor(status: number, body: string) {
+  /** Delay requested by a Retry-After header, when the provider sent one. */
+  readonly retryAfterMs: number | undefined;
+  constructor(status: number, body: string, retryAfterMs?: number) {
     super(`Provider returned HTTP ${status}${body ? `: ${body}` : ""}`);
     this.name = "ProviderHttpError";
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -23,10 +26,13 @@ export class ProviderNetworkError extends Error {
 /** A 2xx response whose payload was missing or malformed. */
 export class ProviderResponseError extends Error {
   readonly status: number | undefined;
-  constructor(message: string, status?: number) {
+  /** A transport-shaped failure that may succeed on a fresh request. */
+  readonly retryable: boolean;
+  constructor(message: string, status?: number, retryable = false) {
     super(status === undefined ? message : `${message} (HTTP ${status})`);
     this.name = "ProviderResponseError";
     this.status = status;
+    this.retryable = retryable;
   }
 }
 
@@ -67,6 +73,7 @@ export function sanitizeSnippet(text: string, secret?: string): string {
 export async function readResponseBody(
   res: Response,
   maxBytes: number = MAX_RESPONSE_BYTES,
+  onActivity?: () => void,
 ): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
@@ -76,6 +83,7 @@ export async function readResponseBody(
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      onActivity?.();
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
@@ -113,6 +121,15 @@ export async function readResponseText(
       `Network error while reading the response body: ${describeError(error, secret)}`,
     );
   }
+}
+
+/** Parse a Retry-After header (seconds or HTTP date) into milliseconds. */
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
 
 /** True for caller/transport aborts, which must not be retried. */

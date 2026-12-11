@@ -27,11 +27,15 @@ export interface ProviderToolCall {
   args: Record<string, unknown>;
 }
 
-export const MAX_REASONING_CHARS = 8_000;
-
+/**
+ * Append readable reasoning without truncating the live stream. The provider
+ * stream itself is byte-bounded (see readProviderEvents); transcripts bound
+ * what they persist separately and mark any truncation explicitly.
+ */
 export function appendReasoning(previous: string, delta: string, notify?: (text: string) => void): string {
-  const next = previous + delta.slice(0, MAX_REASONING_CHARS - previous.length);
-  if (next !== previous) notify?.(next);
+  if (!delta) return previous;
+  const next = previous + delta;
+  notify?.(next);
   return next;
 }
 
@@ -46,6 +50,11 @@ export interface ProviderResponse {
   /** Model and context limit reported by the provider for this response, when available. */
   model?: string;
   contextWindow?: number;
+  /**
+   * Size of the request context in tokens when it differs from billed prompt
+   * tokens (for example Anthropic prompt caching). Falls back to usage.promptTokens.
+   */
+  contextTokens?: number;
   route?: ProviderRoute;
 }
 
@@ -127,6 +136,8 @@ export interface ProviderSpec {
   /** Name of the environment variable holding the API key. */
   apiKeyEnv?: string;
   apiKey?: string;
+  /** Idle timeout for a provider stream, in milliseconds. */
+  timeoutMs?: number;
 }
 
 export type EnvLike = Record<string, string | undefined>;

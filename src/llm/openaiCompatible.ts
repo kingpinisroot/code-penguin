@@ -4,7 +4,7 @@
 // global fetch and AbortSignal.timeout only.
 
 import { attachedImages } from "./images.js";
-import { appendReasoning, MAX_REASONING_CHARS } from "./provider.js";
+import { appendReasoning } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -16,6 +16,7 @@ import type {
 import {
   describeError,
   isAbortError,
+  parseRetryAfter,
   ProviderHttpError,
   ProviderNetworkError,
   ProviderResponseError,
@@ -23,7 +24,7 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
-import { readProviderEvents, requestSignal } from "./stream.js";
+import { readProviderEvents, requestDeadline } from "./stream.js";
 import { retryProviderRequest } from "./routing.js";
 import { listModelMetadata } from "./models.js";
 import { reasoningSetting } from "./reasoning.js";
@@ -35,8 +36,11 @@ export interface OpenAICompatibleOptions {
   baseUrl: string;
   apiKey?: string | undefined;
   defaultModel?: string;
+  /** Idle budget for the stream; reset on every received chunk. */
   timeoutMs?: number;
-  /** Maximum retries after the first attempt. Default 2 (3 attempts total). */
+  /** Budget for the response headers. Default 30s. */
+  connectTimeoutMs?: number;
+  /** Maximum retries after the first attempt. */
   maxRetries?: number;
   /** Base backoff; retries use delay * (attempt + 1). Set 0 in tests. */
   retryDelayMs?: number;
@@ -45,7 +49,8 @@ export interface OpenAICompatibleOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_DELAY_MS = 200;
 
 export class OpenAICompatibleProvider implements LlmProvider {
@@ -54,6 +59,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
   private apiKey?: string;
   private defaultModel: string;
   private timeoutMs: number;
+  private connectTimeoutMs: number;
   private maxRetries: number;
   private retryDelayMs: number;
   private fetchImpl: typeof fetch;
@@ -65,6 +71,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     this.apiKey = opts.apiKey;
     this.defaultModel = opts.defaultModel ?? "gpt-4o-mini";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
     this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
@@ -126,73 +133,84 @@ export class OpenAICompatibleProvider implements LlmProvider {
     body: Record<string, unknown>,
     req: ChatRequest,
   ): Promise<ProviderResponse> {
-    let res: Response;
+    const deadline = requestDeadline({
+      connectTimeoutMs: this.connectTimeoutMs,
+      idleTimeoutMs: this.timeoutMs,
+      signal: req.signal,
+    });
     try {
-      res = await this.fetchImpl(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        redirect: "error",
-        signal: requestSignal(this.timeoutMs, req.signal),
-      });
-    } catch (error) {
-      if (isAbortError(error)) throw error;
-      throw new ProviderNetworkError(
-        `Network error contacting the provider: ${describeError(error, this.apiKey)}`,
-      );
-    }
-
-    if (!res.ok) {
-      const safeBody = await readResponseText(res, this.apiKey);
-      throw new ProviderHttpError(res.status, safeBody);
-    }
-
-    if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
-      let content = "";
-      let reasoning = "";
-      let usage;
-      let finish: string | undefined;
-      let actualModel: string | undefined;
-      let contextWindow: number | undefined;
-      const calls = new Map<number, { id: string; function: { name: string; arguments: string } }>();
-      for await (const event of readProviderEvents(res)) {
-        if (typeof event.model === "string") actualModel = event.model;
-        contextWindow = numOrUndef(event.context_window) ?? contextWindow;
-        usage = event.usage ?? usage;
-        const choice = event.choices?.[0];
-        const delta = choice?.delta;
-        finish = choice?.finish_reason ?? finish;
-        const thought = reasoningText(delta);
-        if (thought) reasoning = appendReasoning(reasoning, thought, req.onReasoning);
-        const text = normalizeContent(delta?.content);
-        if (text) {
-          content += text;
-          req.onDelta?.(text);
-        }
-        for (const part of delta?.tool_calls ?? []) {
-          if (!Number.isInteger(part.index)) continue;
-          const call = calls.get(part.index) ?? { id: "", function: { name: "", arguments: "" } };
-          call.id = part.id ?? call.id;
-          call.function.name += part.function?.name ?? "";
-          call.function.arguments += part.function?.arguments ?? "";
-          calls.set(part.index, call);
-        }
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: deadline.signal,
+        });
+        deadline.connected();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw new ProviderNetworkError(
+          `Network error contacting the provider: ${describeError(error, this.apiKey)}`,
+        );
       }
-      if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.");
-      const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
-      return normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status);
+
+      if (!res.ok) {
+        const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
+        const safeBody = await readResponseText(res, this.apiKey);
+        throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
+      }
+
+      if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
+        let content = "";
+        let reasoning = "";
+        let usage;
+        let finish: string | undefined;
+        let actualModel: string | undefined;
+        let contextWindow: number | undefined;
+        const calls = new Map<number, { id: string; function: { name: string; arguments: string } }>();
+        for await (const event of readProviderEvents(res, () => deadline.touch())) {
+          if (typeof event.model === "string") actualModel = event.model;
+          contextWindow = numOrUndef(event.context_window) ?? contextWindow;
+          usage = event.usage ?? usage;
+          const choice = event.choices?.[0];
+          const delta = choice?.delta;
+          finish = choice?.finish_reason ?? finish;
+          const thought = reasoningText(delta);
+          if (thought) reasoning = appendReasoning(reasoning, thought, req.onReasoning);
+          const text = normalizeContent(delta?.content);
+          if (text) {
+            content += text;
+            req.onDelta?.(text);
+          }
+          for (const part of delta?.tool_calls ?? []) {
+            if (!Number.isInteger(part.index)) continue;
+            const call = calls.get(part.index) ?? { id: "", function: { name: "", arguments: "" } };
+            call.id = part.id ?? call.id;
+            call.function.name += part.function?.name ?? "";
+            call.function.arguments += part.function?.arguments ?? "";
+            calls.set(part.index, call);
+          }
+        }
+        if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.", undefined, true);
+        const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
+        return normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status);
+      }
+      const text = await readResponseBody(res, undefined, () => deadline.touch());
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new ProviderResponseError(
+          `Provider returned invalid JSON: ${sanitizeSnippet(text, this.apiKey)}`,
+          res.status,
+        );
+      }
+      return normalizeResponse(data, this.id, res.status);
+    } finally {
+      deadline.clear();
     }
-    const text = await readResponseBody(res);
-    let data: unknown;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw new ProviderResponseError(
-        `Provider returned invalid JSON: ${sanitizeSnippet(text, this.apiKey)}`,
-        res.status,
-      );
-    }
-    return normalizeResponse(data, this.id, res.status);
   }
 }
 
@@ -275,13 +293,16 @@ function normalizeResponse(
   }
 
   const usage = asRecord(root.usage);
-  const reasoning = reasoningText(message).slice(0, MAX_REASONING_CHARS);
+  const reasoning = reasoningText(message);
+  const promptTokens = numOrUndef(usage?.prompt_tokens);
   return {
     content,
     ...(reasoning.trim() ? { reasoning } : {}),
     toolCalls,
     model: typeof root.model === "string" ? root.model.slice(0, 200) : undefined,
     contextWindow: numOrUndef(root.context_window) ?? numOrUndef(usage?.context_window),
+    // OpenAI prompt_tokens already includes cached input, so it is the context size.
+    ...(promptTokens === undefined ? {} : { contextTokens: promptTokens }),
     finishReason:
       typeof choice.finish_reason === "string" ? choice.finish_reason : "stop",
     usage: usage
@@ -294,11 +315,41 @@ function normalizeResponse(
   };
 }
 
+/**
+ * Readable reasoning across the field names used by compatible providers.
+ * Encrypted/opaque blocks are ignored; only displayable text is returned.
+ */
 function reasoningText(message: Record<string, unknown> | undefined): string {
-  for (const value of [message?.reasoning_content, message?.reasoning]) {
-    if (typeof value === "string" && value) return value;
+  if (!message) return "";
+  for (const value of [message.reasoning_content, message.reasoning, message.thinking]) {
+    const text = textOf(value);
+    if (text) return text;
+  }
+  const details = message.reasoning_details;
+  if (Array.isArray(details)) {
+    return details.map((part) => {
+      const entry = asRecord(part);
+      if (!entry) return "";
+      const type = typeof entry.type === "string" ? entry.type : "";
+      if (type && !/reason|think|summary/i.test(type)) return "";
+      for (const key of ["text", "summary", "content"]) {
+        const text = textOf(entry[key]);
+        if (text) return text;
+      }
+      return "";
+    }).join("");
   }
   return "";
+}
+
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((part) => {
+    if (typeof part === "string") return part;
+    const entry = asRecord(part);
+    return typeof entry?.text === "string" ? entry.text : "";
+  }).join("");
 }
 
 function normalizeContent(content: unknown): string {

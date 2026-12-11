@@ -329,6 +329,48 @@ test("desktop project notes use workspace Markdown and reject stale edits", asyn
   assert.equal(await readFile(file, "utf8"), "# Edited elsewhere\n");
 });
 
+test("permission presets persist per chat and are projected into bootstrap", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "penguin-permission-"));
+  const saved = [];
+  const prefs = { defaults: { permission: "default", sandbox: "workspace-write" } };
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => structuredClone(prefs),
+      async save(update) {
+        saved.push(update);
+        if (update.kind === "permissionPreset") prefs.defaults.permissionPreset = update.preset;
+      },
+      key: async () => undefined,
+      keyStorage: () => false,
+      mcpAuthToken: async () => undefined,
+    },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    await rm(workspace, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", body) => fetch(origin + path, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  const boot = await (await send("/api/bootstrap")).json();
+  assert.equal(boot.preferences.defaults.permissionPreset, "custom");
+  const created = await (await send("/api/sessions", "POST", { title: "Permissions", model: "fixture", projectId: boot.projectId })).json();
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" })).status, 200);
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "full-access");
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "nope" })).status, 400);
+
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
+  assert.ok(saved.some((update) => update.kind === "permissionPreset" && update.preset === "full-access"));
+  assert.equal((await (await send("/api/bootstrap")).json()).preferences.defaults.permissionPreset, "full-access");
+});
+
 test("desktop bootstrap exposes MCP credential metadata without the stored value", async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-mcp-bootstrap-"));
   const previous = process.env.PENGUIN_HOME;

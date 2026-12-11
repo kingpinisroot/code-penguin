@@ -2,7 +2,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
-import { resolveAllowedToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
+import { displayToolPath, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
 export interface GlobArgs {
   pattern: string;
@@ -160,17 +160,16 @@ export async function glob(args: GlobArgs, ctx?: WorkspaceArg): Promise<GlobResu
   const ws = resolveWorkspace(ctx);
   const isPathDenied = getPathDenyPredicate(ctx);
   const cap = args.maxResults !== undefined ? Math.max(1, Math.floor(args.maxResults)) : 500;
-  const base = await resolveAllowedToolPath(ws, args.path ?? ".", isPathDenied);
-  const baseRel = path.relative(ws, base).split(path.sep).join("/");
+  const base = await resolveReadableToolPath(ws, args.path ?? ".", isPathDenied);
 
   // Read one extra so we can report truncation accurately.
   const raw =
     (await nodeGlob(base, args.pattern, cap + 1, isPathDenied)) ??
     (await fallbackGlob(base, args.pattern, cap + 1, isPathDenied));
 
-  const normalized = baseRel === ""
-    ? raw
-    : raw.map((m) => (m === "" ? baseRel : `${baseRel}/${m}`));
+  // Inside the workspace paths stay relative; outside they are absolute so a
+  // result can never be mistaken for a workspace file.
+  const normalized = raw.map((match) => displayToolPath(ws, path.resolve(base, match)));
   const matches = normalized.slice(0, cap).sort((a, b) => a.localeCompare(b));
   return { matches, truncated: raw.length > cap };
 }

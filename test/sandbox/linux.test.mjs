@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
+import { linuxSandboxArgs } from "../../src/sandbox/linux.ts";
 import { bash } from "../../src/tools/bash.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
 
@@ -20,6 +21,49 @@ async function setup(t) {
   return { temp, workspace };
 }
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+test("read roots are mounted read-only and deny paths below them are masked", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-read-roots-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const workspace = join(temp, "project");
+  const readRoot = join(temp, "shared");
+  const secretFile = join(readRoot, "secret.txt");
+  const secretDir = join(readRoot, "private");
+  await Promise.all([mkdir(workspace), mkdir(readRoot)]);
+  await mkdir(secretDir);
+  await writeFile(secretFile, "secret");
+  const args = await linuxSandboxArgs({
+    workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
+    readPaths: [readRoot], denyPaths: [secretFile, secretDir], denied: () => false,
+  });
+  assert.ok(args.includes(readRoot), "read root is mounted");
+  // A root of "/" is rejected so the sandbox's private /proc, /dev and /tmp survive.
+  await assert.rejects(linuxSandboxArgs({
+    workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
+    readPaths: ["/"], denyPaths: [], denied: () => false,
+  }), /cannot contain \//);
+  await assert.rejects(linuxSandboxArgs({
+    workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
+    readPaths: ["/tmp"], denyPaths: [], denied: () => false,
+  }), /cannot contain \/tmp/);
+  const joined = args.join(" ");
+  assert.ok(joined.includes(`--ro-bind /dev/null ${secretFile}`));
+  assert.ok(joined.includes(`--tmpfs ${secretDir} --remount-ro`));
+});
+
+test("a configured read root is readable but not writable in the isolated shell", async (t) => {
+  const { temp, workspace } = await setup(t);
+  const readRoot = join(temp, "shared");
+  await mkdir(readRoot);
+  await writeFile(join(readRoot, "note.txt"), "readable");
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", undefined, false, [], [readRoot]);
+  const result = await bash({
+    command: `set -eu; cat ${quote(join(readRoot, "note.txt"))}; if (echo changed > ${quote(join(readRoot, "note.txt"))}) 2>/dev/null; then exit 40; fi; echo ok`,
+  }, { workspace, sandbox });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.match(result.stdout, /readable/);
+  assert.equal(await readFile(join(readRoot, "note.txt"), "utf8"), "readable");
+});
 
 test("sandbox startup tolerates ordinary file removal and replacement during a directory listing", async (t) => {
   const { workspace } = await setup(t);

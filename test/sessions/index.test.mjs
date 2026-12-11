@@ -274,6 +274,8 @@ test("committed event positions match disk across handles and optional reasoning
   const saved = await loadSession({ id: session.id, penguinHome: home });
   assert.equal(first.eventIndex, 0);
   assert.equal(second.eventIndex, 1);
-  assert.equal(second.event.reasoning, undefined);
+  // Reasoning is bounded but never dropped silently: the transcript carries a marker.
+  assert.match(second.event.reasoning, /reasoning truncated to fit the session event limit/);
+  assert.ok(Buffer.byteLength(JSON.stringify(second.event)) <= 64 * 1024);
   assert.deepEqual(saved.events[second.eventIndex], second.event);
 });

@@ -10,6 +10,8 @@ export interface ProviderProfile extends ModelCatalog {
   baseUrl: string;
   models: string[];
   hasKey?: boolean;
+  /** Optional idle timeout for this endpoint's streams. */
+  timeoutMs?: number;
   /** Retains the protocol of a legacy custom endpoint. */
   adapter?: ReturnType<typeof endpointAdapter>;
   /** Only old profiles with an implicit URL inherited environment credentials. */
@@ -66,6 +68,7 @@ export function migrateProviderPreferences(prefs: StoredPreferences, env: EnvLik
     const savedModels = [...new Set([...(models ?? []), ...(manualModels ?? [])])];
     return [{
       id, label, baseUrl: url, models: savedModels.length ? savedModels : [defaultModelFor(kind)],
+      ...(profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {}),
       ...(encrypted ? { encrypted } : {}),
       ...(adapter ? { adapter } : {}),
       ...(url && !baseUrl && alias ? { legacyProvider: alias } : {}),
@@ -122,6 +125,7 @@ export function updateProviderProfile(
     id, label, baseUrl, models,
     ...(Object.keys(modelPreferences).length ? { modelPreferences } : {}),
     ...(encrypted ? { encrypted } : {}),
+    ...(sameEndpoint && previous.timeoutMs ? { timeoutMs: previous.timeoutMs } : {}),
     ...(sameEndpoint && previous.adapter ? { adapter: previous.adapter } : {}),
     ...(sameEndpoint && previous.legacyProvider && update.clearKey !== true && !apiKey
       ? { legacyProvider: previous.legacyProvider } : {}),
@@ -138,6 +142,18 @@ export function desktopReasoningOptions(profile: ProviderProfile | undefined, mo
   const choice = modelPreference(profile, model);
   const advertised = choice?.discovered?.reasoning;
   return advertised && !advertised.levelsUnknown ? advertised : choice?.reasoning ?? advertised;
+}
+
+/**
+ * Where the effort levels shown in the picker came from. Manual levels are a
+ * user declaration, not a provider capability, and the UI must say so.
+ */
+export function desktopReasoningSource(profile: ProviderProfile | undefined, model: string): "advertised" | "manual" | "heuristic" {
+  const choice = modelPreference(profile, model);
+  const advertised = choice?.discovered?.reasoning;
+  if (advertised && !advertised.levelsUnknown) return "advertised";
+  if (choice?.reasoning) return "manual";
+  return advertised ? "advertised" : "heuristic";
 }
 
 export function updateModelPreferences(profile: ProviderProfile, update: Record<string, unknown>, secret?: string) {
@@ -157,10 +173,21 @@ export function updateModelPreferences(profile: ProviderProfile, update: Record<
     if (!Array.isArray(selected) || selected.some((level) => !valid.includes(level))) throw new Error("Choose supported effort levels.");
     reasoning = { control, levels: valid.filter((level) => selected.includes(level)) };
   }
+  let contextWindow = preference?.contextWindow;
+  if (update.contextWindow !== undefined) {
+    const text = String(update.contextWindow).trim();
+    if (text === "") contextWindow = undefined;
+    else {
+      const value = Number(text);
+      if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Context window must be a positive whole number of tokens.");
+      contextWindow = value;
+    }
+  }
   const modelPreferences = new Map(Object.entries(profile.modelPreferences ?? {}));
-  if (name || reasoning || preference?.discovered) {
+  if (name || reasoning || contextWindow || preference?.discovered) {
     modelPreferences.set(model, {
       ...(name ? { name } : {}), ...(reasoning ? { reasoning } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
       ...(preference?.discovered ? { discovered: preference.discovered } : {}),
     });
   } else modelPreferences.delete(model);
@@ -178,8 +205,8 @@ export function desktopTarget(profile: ProviderProfile, model = profile.models[0
       catch { throw new ConfigError("Unlock the desktop keyring to use the saved API key."); }
       if (!apiKey && profile.hasKey) throw new ConfigError("Could not read the saved API key.");
       const provider = !apiKey && profile.legacyProvider
-        ? (await createConfiguredProvider({ provider: profile.legacyProvider, baseUrl, model })).provider
-        : endpointProvider(baseUrl, model, apiKey, adapter);
+        ? (await createConfiguredProvider({ provider: profile.legacyProvider, baseUrl, model, timeoutMs: profile.timeoutMs })).provider
+        : endpointProvider(baseUrl, model, apiKey, adapter, profile.timeoutMs);
       const chat = provider.chat.bind(provider);
       provider.chat = (request) => chat({
         ...request, reasoningOptions: desktopReasoningOptions(profile, request.model ?? model),
@@ -198,9 +225,10 @@ export async function refreshProviderModelList(profile: ProviderProfile, key?: (
   const modelPreferences = Object.fromEntries(models.flatMap((id) => {
     const saved = modelPreference(profile, id);
     const metadata = catalog.get(id);
-    if (!saved?.name && !saved?.reasoning && !metadata?.name && !metadata?.reasoning) return [];
+    if (!saved?.name && !saved?.reasoning && !saved?.contextWindow && !metadata?.name && !metadata?.reasoning && !metadata?.contextWindow) return [];
     return [[id, { name: saved?.name, reasoning: saved?.reasoning,
-      ...(metadata?.name || metadata?.reasoning ? { discovered: metadata } : {}) }]];
+      ...(saved?.contextWindow ? { contextWindow: saved.contextWindow } : {}),
+      ...(metadata?.name || metadata?.reasoning || metadata?.contextWindow ? { discovered: metadata } : {}) }]];
   }));
   return { models, modelPreferences };
 }

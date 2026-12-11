@@ -6,6 +6,7 @@ import { reasoningLevels, type ReasoningControl, type ReasoningOptions } from ".
 export interface ProviderModel {
   id: string;
   name?: string;
+  contextWindow?: number;
   reasoning?: ReasoningOptions;
 }
 
@@ -68,6 +69,8 @@ export async function listModelMetadata(fetcher: typeof fetch, endpoint: string,
       if (typeof name === "string" && name.trim() && name.length <= 160 &&
           !/[\x00-\x1f\x7f]/.test(name) && (!secret || !name.includes(secret))) model.name = name.trim();
       if (reasoning) model.reasoning = reasoning;
+      const contextWindow = row.context_window ?? row.context_length ?? row.max_input_tokens;
+      if (typeof contextWindow === "number" && Number.isSafeInteger(contextWindow) && contextWindow > 0) model.contextWindow = contextWindow;
       models.set(model.id, model);
       if (models.size >= 1000) return [...models.values()];
     }

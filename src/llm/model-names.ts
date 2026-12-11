@@ -4,6 +4,8 @@ import type { ReasoningOptions } from "./reasoning.js";
 interface ModelPreferences {
   name?: string;
   reasoning?: ReasoningOptions;
+  /** Explicit owner-provided context limit, used when discovery has none. */
+  contextWindow?: number;
   discovered?: Omit<ProviderModel, "id">;
 }
 

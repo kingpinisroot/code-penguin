@@ -24,6 +24,7 @@ import {
   untrustedProjectSettings,
   type PenguinConfig,
   type SandboxMode,
+  type SkillConfig,
 } from "./config/index.js";
 import { runAgentLoop, runStandaloneTool, type LoopResult, type ResponseMetadata } from "./core/loop.js";
 import {
@@ -206,6 +207,8 @@ export interface MainOptions {
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
     persistReasoning?: boolean;
+    /** Desktop permission preset to record on this chat. */
+    permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
     initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;
@@ -330,7 +333,7 @@ export const HELP_TEXT = [
   "  --base-url <url>            OpenAI-compatible/Anthropic endpoint",
   "  --permission-mode <mode>    default | plan | accept-edits | bypass",
   "  --sandbox <mode>            off | read-only | workspace-write",
-  "  --max-turns <n>             Maximum model turns (default 20)",
+  "  --max-turns <n>             Maximum model requests per run (default 50)",
   "  --allowed-tools <list>      Comma-separated tool allowlist",
   "  --file <path>               Read the prompt from a file",
   "  --profile <name>            Named configuration profile",
@@ -413,6 +416,7 @@ function providerSpec(
       (sameProvider ? config.model?.name : undefined),
     name: sameProvider ? config.model?.name : undefined,
     apiKeyEnv: sameProvider ? config.model?.apiKeyEnv : undefined,
+    timeoutMs: sameProvider ? config.model?.timeoutMs : undefined,
   };
 }
 
@@ -582,8 +586,10 @@ function makeApprover(
 /**
  * Convert persisted messages into provider-safe history. Tool call IDs were
  * not part of the original session schema, so deterministic synthetic IDs are
- * assigned in call order. An interrupted trailing tool batch is dropped: it
- * cannot be sent to a provider without fabricating results.
+ * assigned in call order. An interrupted tool batch keeps its assistant call
+ * and receives an explicit "interrupted" result for every missing call: the
+ * model must know that a side effect may already have happened instead of
+ * silently replaying it.
  */
 export function sessionHistory(messages: ReadonlyArray<{
   role: "system" | "user" | "assistant" | "tool";
@@ -596,18 +602,27 @@ export function sessionHistory(messages: ReadonlyArray<{
   let pending: Array<{ sourceId?: string; id: string }> = [];
   let groupStart = -1;
 
-  const dropIncomplete = (): void => {
-    if (pending.length > 0 && groupStart >= 0) {
-      result.splice(groupStart);
-      pending = [];
-      groupStart = -1;
+  const closeIncomplete = (): void => {
+    if (pending.length === 0 || groupStart < 0) return;
+    for (const call of pending) {
+      result.push({
+        role: "tool",
+        toolCallId: call.id,
+        content: JSON.stringify({
+          error: "interrupted before the result was saved; the tool may already have run",
+          interrupted: true,
+          guidance: "Verify the workspace before repeating this call. Do not assume it had no effect.",
+        }),
+      });
     }
+    pending = [];
+    groupStart = -1;
   };
 
   for (const message of messages) {
     if (message.role === "system") continue;
     if (message.role === "assistant") {
-      dropIncomplete();
+      closeIncomplete();
       const calls = (message.tool_calls ?? []).map((call, index) => ({
         id: `history-${result.length}-${index}`,
         name: call.name,
@@ -635,11 +650,11 @@ export function sessionHistory(messages: ReadonlyArray<{
       continue;
     }
     if (message.role === "user") {
-      dropIncomplete();
+      closeIncomplete();
       result.push({ role: "user", content: message.content, ...(message.attachments?.length ? { attachments: message.attachments } : {}) });
     }
   }
-  dropIncomplete();
+  closeIncomplete();
   return result;
 }
 
@@ -749,7 +764,7 @@ async function readStdinPrompt(ctx: Ctx): Promise<string> {
 
 function resultExitCode(result: LoopResult): number {
   if (result.stopReason === "aborted") return 130;
-  if (result.stopReason === "max-turns") return 1;
+  if (result.stopReason === "max-turns" || result.stopReason === "truncated") return 1;
   return 0;
 }
 
@@ -779,6 +794,10 @@ function printRunResult(
         promptTokensSource: result.contextTokensSource,
         windowTokens: result.contextWindow,
       },
+      finishReason: result.finishReason,
+      truncated: result.truncated,
+      durationMs: result.durationMs,
+      firstTokenMs: result.firstTokenMs,
       stopReason: result.stopReason,
     });
     return;
@@ -787,6 +806,8 @@ function printRunResult(
   if (session) line(ctx.stderr, `session: ${session.id}`);
   if (result.stopReason === "max-turns") {
     line(ctx.stderr, `stopped after the ${result.turns}-turn limit`);
+  } else if (result.stopReason === "truncated") {
+    line(ctx.stderr, `response truncated by the model output limit (${result.finishReason ?? "unknown"})`);
   } else if (result.stopReason === "aborted") {
     line(ctx.stderr, "aborted");
   }
@@ -823,11 +844,16 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   if (sessionCtx.session) {
     await ctx.desktop?.onSession?.(sessionCtx.session.id);
     const reasoning = ctx.desktop?.reasoning;
-    if (ctx.desktop?.persistReasoning && reasoning && reasoning !== savedChat.reasoning) {
-      await appendSessionEvent(sessionCtx.session, { type: "meta", chatSettings: { reasoning } });
+    const preset = ctx.desktop?.permissionPreset;
+    const chatSettingsUpdate = {
+      ...(ctx.desktop?.persistReasoning && reasoning && reasoning !== savedChat.reasoning ? { reasoning } : {}),
+      ...(preset && preset !== savedChat.permissionPreset ? { permissionPreset: preset } : {}),
+    };
+    if (Object.keys(chatSettingsUpdate).length) {
+      await appendSessionEvent(sessionCtx.session, { type: "meta", chatSettings: chatSettingsUpdate });
     }
   }
-  const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 20, 1, 500);
+  const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", config.maxTurns ?? 50, 1, 500);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))
     : config.model?.temperature;
@@ -867,9 +893,9 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     for (const skill of config.skills ?? []) skills.set(skill.id, skill);
     const discovered = await discoverCodexSkills({
       workspace: ctx.workspace, trustProject: trustsProject(ctx), env: ctx.env,
-      isPathDenied: (file) => security.sandbox.isPathDenied(file),
     }, [...skills.keys()]);
-    const enabledSkills = [...skills.values(), ...discovered].filter((skill) => skill.enabled !== false);
+    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(), ...discovered];
+    const enabledSkills = catalog.filter((skill) => skill.enabled !== false && skill.trusted !== false);
     const variantMessages: SessionEvent[] = [];
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
@@ -963,6 +989,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           contextWindow: result.contextWindow,
           contextTokens: result.contextTokens,
           contextTokensSource: result.contextTokensSource,
+          finishReason: result.finishReason,
+          truncated: result.truncated,
+          runDurationMs: result.durationMs,
+          firstTokenMs: result.firstTokenMs,
           turns: result.turns,
           stopReason: result.stopReason,
         };

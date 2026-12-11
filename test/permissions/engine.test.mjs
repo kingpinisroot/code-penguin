@@ -50,6 +50,21 @@ test("ordered rules allow specific tools and fall back to the configured default
   assert.equal(new PermissionEngine([], "allow").checkTool("glob", {}), "allow");
 });
 
+test("checkTool auto-allows classified read-only commands and keeps explicit rules authoritative", () => {
+  const engine = new PermissionEngine([], "ask");
+  for (const command of ["ls -la", "node --version", "git status --short", "rg TODO src", "ls | grep src"]) {
+    assert.equal(engine.checkTool("bash", { command }), "allow", command);
+  }
+  for (const command of ["rm file.txt", "npm install express", "cat .env", "ls > out.txt", "find . -name x"]) {
+    assert.equal(engine.checkTool("bash", { command }), "ask", command);
+  }
+  assert.equal(new PermissionEngine([{ tool: "bash", decision: "ask", pattern: "ls.*" }])
+    .checkTool("bash", { command: "ls -la" }), "ask");
+  assert.equal(new PermissionEngine([{ tool: "bash", decision: "deny", pattern: "git status.*" }])
+    .checkTool("bash", { command: "git status" }), "deny");
+  assert.equal(new PermissionEngine([], "allow").checkTool("bash", { command: "rm file.txt" }), "allow");
+});
+
 test("patterns match command/path context and invalid patterns fail closed", () => {
   const engine = new PermissionEngine([
     { tool: "bash", decision: "allow", pattern: "npm test(?: .*)?" },
@@ -237,14 +252,19 @@ test("shell rules match full commands and authorize every segment independently"
   ]);
   for (const operator of [";", "&&", "||", "|", "\n"]) {
     assert.equal(engine.checkTool("bash", `git status ${operator} pwd`), "allow", operator);
-    assert.equal(engine.checkTool("bash", `git status ${operator} date`), "ask", operator);
+    // Both segments are harmless inspection commands.
+    assert.equal(engine.checkTool("bash", `git status ${operator} date`), "allow", operator);
+    assert.equal(engine.checkTool("bash", `git status ${operator} touch file`), "ask", operator);
     assert.equal(engine.checkTool("bash", `git status ${operator} curl example.invalid`), "deny", operator);
   }
-  for (const command of ["mygit status", "git status-more", "git status --short",
-    "echo git status", "git status > file", "git status & pwd", "(git status)",
+  for (const command of ["mygit status", "git status-more",
+    "git status > file", "git status & pwd", "(git status)",
     "git status $OPTION", "git status $(date)", "git status `date`"]) {
     assert.equal(engine.checkTool("bash", command), "ask", command);
   }
+  // Harmless inspection commands are allowed even without an explicit rule.
+  assert.equal(engine.checkTool("bash", "git status --short"), "allow");
+  assert.equal(engine.checkTool("bash", "echo git status"), "allow");
   assert.equal(engine.checkTool("bash", 'echo "a;b" && pwd'), "allow");
   assert.equal(engine.classifyBashCommand("git status; date"), "safe");
   assert.equal(engine.classifyBashCommand("git status; touch file"), "ask");

@@ -382,6 +382,29 @@ test("resuming pairs tool results by saved call ID and keeps legacy positional p
   ]);
 });
 
+test("an interrupted tool batch keeps its call and gets an explicit interrupted result", () => {
+  const history = sessionHistory([
+    { role: "user", content: "Run both." },
+    { role: "assistant", content: "", tool_calls: [
+      { id: "done", name: "writeFile", args: { path: "a" } },
+      { id: "lost", name: "writeFile", args: { path: "b" } },
+    ] },
+    { role: "tool", content: "{\"ok\":true}", tool_call_id: "done" },
+    { role: "user", content: "Carry on." },
+    { role: "assistant", content: "", tool_calls: [{ id: "tail", name: "writeFile", args: { path: "c" } }] },
+  ]);
+  const assistants = history.filter(({ role }) => role === "assistant");
+  const results = history.filter(({ role }) => role === "tool");
+  assert.equal(results.length, 3);
+  assert.equal(results[0].toolCallId, assistants[0].toolCalls[0].id);
+  assert.equal(results[1].toolCallId, assistants[0].toolCalls[1].id);
+  assert.equal(JSON.parse(results[1].content).interrupted, true);
+  // The interrupted assistant turn is retained instead of being replayed blindly.
+  assert.equal(assistants.length, 2);
+  assert.equal(results[2].toolCallId, assistants[1].toolCalls[0].id);
+  assert.equal(JSON.parse(results[2].content).interrupted, true);
+});
+
 test("legacy tool results are linked to their assistant by event order", () => {
   const events = [
     { type: "user", role: "user", content: "Inspect both", timestamp: "now" },

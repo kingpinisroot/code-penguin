@@ -80,7 +80,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
       [...document.querySelectorAll(".brand img, #empty img")].every((img) => img.naturalWidth === 256 && img.naturalHeight === 256)`), "sidebar and welcome branding");
-    assert.ok(await evaluate(`document.querySelector(".titlebar-actions #new").offsetWidth <= 34 &&
+    assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
       document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
       !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button")].map((item) => item.dataset.view)`),
@@ -88,9 +88,19 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     for (const view of ["mcp", "skills", "hooks", "plugins"]) {
       await evaluate(`document.querySelector('#sidebar [data-view="${view}"]').click()`);
       assert.ok(await evaluate(`!document.getElementById("${view}").hidden`), view);
+      assert.equal(await evaluate(`location.hash`), `#${view}`);
+      // Chat stays reachable from the content area, not only from the sidebar.
+      assert.equal(await evaluate(`document.querySelector("#back-to-chat").hidden`), false);
+      await evaluate(`document.querySelector("#back-to-chat").click()`);
+      assert.ok(await evaluate(`!document.querySelector("#chat").hidden`));
     }
-    await evaluate(`document.querySelector(".titlebar-actions #new").click()`);
+    await evaluate(`document.querySelector(".brand #new").click()`);
     assert.ok(await evaluate(`!document.querySelector("#chat").hidden && !document.querySelector("#empty").hidden`));
+    // View changes are addressable: Back returns to the previous section.
+    await evaluate(`document.querySelector('#sidebar [data-view="mcp"]').click()`);
+    await waitFor(() => evaluate(`!document.querySelector("#mcp").hidden`), "mcp view before history back");
+    await evaluate(`history.back()`);
+    await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "history back to chat");
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
@@ -258,6 +268,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       await waitFor(() => evaluate(`Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Workbench fixture"))`), "chat list");
       await evaluate(`Array.from(document.querySelectorAll(".session")).find(node => node.textContent.includes("Workbench fixture")).click()`);
       await waitFor(() => evaluate(`!!document.querySelector(".message.assistant")`), "saved chat");
+      assert.match(await evaluate(`document.querySelector(".message.assistant .response-duration")?.textContent ?? ""`), /\d/);
     };
     await openChat();
     await evaluate(`(() => {
@@ -272,11 +283,12 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       prompt.value = "/";
       prompt.setSelectionRange(1, 1);
       prompt.dispatchEvent(new Event("input", { bubbles: true }));`);
-    await waitFor(() => evaluate(`document.querySelector("#slash-palette").textContent.includes("/reasoning")`), "slash autocomplete");
+    await waitFor(() => evaluate(`document.querySelector("#slash-palette").textContent.includes("/continue")`), "slash autocomplete");
     const visibleCommands = await evaluate(`[...document.querySelectorAll(".slash-name")].map((node) => node.textContent)`);
-    for (const command of ["compact", "fork", "model", "subagent", "mcp", "plugins", "save", "goal", "reasoning", "continue"]) {
+    for (const command of ["compact", "fork", "subagent", "mcp", "plugins", "save", "goal", "continue", "plan", "review"]) {
       assert.ok(visibleCommands.includes("/" + command), command);
     }
+    assert.ok(!visibleCommands.includes("/model") && !visibleCommands.includes("/reasoning"));
     await evaluate(`document.querySelector("#slash-palette button:has(code)").click(); document.querySelector("#prompt").value = "";`);
     await waitFor(() => evaluate(`Array.from(document.querySelector("#reasoning-mode").options).some(({ value }) => value === "high")`), "supported reasoning modes");
     await evaluate(`(() => { const mode = document.querySelector("#reasoning-mode");
@@ -530,11 +542,11 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     const workspace = join(root, "project");
     const folder = join(root, "sources");
     const picture = join(root, "photo.png");
-    const file = join(root, "note.txt");
+    const file = join(workspace, "note.txt");
     const extra = join(root, "remove.zip");
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO5sAAAAASUVORK5CYII=";
-    await Promise.all([mkdir(home), mkdir(workspace), mkdir(folder),
-      writeFile(picture, Buffer.from(png, "base64")), writeFile(file, "A document."), writeFile(extra, "Archive fixture.")]);
+    await Promise.all([mkdir(home), mkdir(workspace).then(() => writeFile(file, "A document.")), mkdir(folder),
+      writeFile(picture, Buffer.from(png, "base64")), writeFile(extra, "Archive fixture.")]);
     const oldHome = process.env.PENGUIN_HOME;
     process.env.PENGUIN_HOME = home;
     t.after(async () => {
@@ -551,7 +563,8 @@ test("composer keeps attachments with their draft and sends a persisted image, f
       chatRequests.push(JSON.parse(Buffer.concat(chunks).toString()));
       await finish.promise;
       response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ choices: [{ message: { content: "Got the attachments." } }] }));
+      response.end(JSON.stringify({ model: "vision-fixture", context_window: 8192, usage: { prompt_tokens: 1024 },
+        choices: [{ message: { content: "Got the attachments." } }] }));
     });
     provider.listen(0, "127.0.0.1");
     await once(provider, "listening");
@@ -565,15 +578,16 @@ test("composer keeps attachments with their draft and sends a persisted image, f
       permissions: { mode: "plan" },
     }));
     const first = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "First chat" });
-    await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "Other chat" });
+    const other = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "Other chat" });
+    await appendSessionEvent(other, { type: "user", role: "user", content: "Remember the deployment checklist." });
     const { url, server } = await startDesktop({ cwd: workspace });
     t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", { source: `
       window.pickerCalls = [];
-      window.penguinDesktop = { chooseSources(kind, multiple) {
-        window.pickerCalls.push([kind, multiple]);
+      window.penguinDesktop = { chooseSources(kind, multiple, defaultPath) {
+        window.pickerCalls.push([kind, multiple, defaultPath]);
         return Promise.resolve(kind === "folder" ? ${JSON.stringify([folder])} : ${JSON.stringify([picture, file, extra, picture])});
       } };
     ` });
@@ -593,19 +607,43 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await waitFor(ready, "desktop file picker");
     assert.equal(await evaluate(`${get("#pending-attachments")}.hidden`), true);
     assert.deepEqual(await pending(), []);
-    assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`), ["provider", "model"]);
+    assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`), ["provider", "model", "reasoning-mode"]);
+    // No configured profile means no pseudo-provider entry (the old DeepSeek leak).
+    assert.deepEqual(await evaluate(`[...${get("#provider")}.options].map(({ textContent, disabled }) => [textContent, disabled])`),
+      [["No provider configured", true]]);
     assert.doesNotMatch(await evaluate(`${get("#model-picker")}.textContent`), /usage|context tokens/i);
-    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Plan only · Default");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     assert.equal(await evaluate(`${get("#reasoning-mode")}.disabled`), true);
+    assert.equal(await evaluate(`${get("#send-hint")}.textContent`), "Enter to send · / for commands");
 
     await open("First chat");
+    const mention = async (value, label) => {
+      await evaluate(`(() => {
+        const input = ${get("#prompt")};
+        input.value = ${JSON.stringify(value)};
+        input.setSelectionRange(input.value.length, input.value.length);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await waitFor(() => evaluate(`${get("#mention-palette [aria-selected=true]")}?.textContent.includes(${JSON.stringify(label)})`), label);
+      await evaluate(`${get("#prompt")}.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))`);
+    };
+    await mention("@note", "Filenote.txt");
+    await waitFor(async () => (await pending()).includes("note.txt"), "file mention attached");
+    await click('#pending-attachments button[aria-label="Remove note.txt"]');
+    await mention("@Other", "Conversation excerptOther chat");
+    await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent.includes("Reference from Other chat")`), "reference picker");
+    assert.ok(await evaluate(`document.querySelector(".excerpt-choice input:checked") !== null`));
+    await click("#confirm");
+    await waitFor(() => evaluate(`${get("#prompt")}.value.includes("Remember the deployment checklist.")`), "editable conversation excerpt");
+    await evaluate(`${get("#prompt")}.value = ""; ${get("#prompt")}.dispatchEvent(new Event("input", { bubbles: true }));`);
     await click("#attach");
     await waitFor(() => evaluate(`${get("#pending-attachments img")}?.naturalWidth === 1`), "a decoded PNG thumbnail");
     assert.deepEqual(await pending(), ["photo.png", "note.txt", "remove.zip"]);
     await click("#attachment-menu summary");
     await click("#attach-folder");
     await waitFor(async () => (await pending()).includes("sources"), "folder attachment");
-    assert.deepEqual(await evaluate("window.pickerCalls"), [["file", true], ["folder", true]]);
+    assert.deepEqual(await evaluate("window.pickerCalls"),
+      [["file", true, workspace], ["folder", true, workspace]]);
     await click('#pending-attachments button[aria-label="Remove remove.zip"]');
     assert.deepEqual(await pending(), ["photo.png", "note.txt", "sources"]);
     await open("Other chat");
@@ -620,6 +658,8 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await click("#send");
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent.includes("no longer exists")`), "failed submission");
     await waitFor(idle, "composer ready after failure");
+    // Errors live in the alert/status area; the composer hint is not repurposed.
+    assert.equal(await evaluate(`${get("#send-hint")}.textContent`), "Enter to send · / for commands");
     assert.deepEqual(await pending(), ["photo.png", "note.txt", "sources"]);
     assert.equal(chatRequests.length, 0);
     await rename(file + ".missing", file);
@@ -639,6 +679,16 @@ test("composer keeps attachments with their draft and sends a persisted image, f
 
     finish.resolve();
     await waitFor(idle, "finished attachment send");
+    await waitFor(() => evaluate(`!${get("#context-indicator")}.disabled`), "context indicator ready");
+    assert.equal(await evaluate(`${get("#context-label")}.textContent`),
+      await evaluate(`(() => { const f = new Intl.NumberFormat(); return \`13% · \${f.format(1024)} / \${f.format(8192)}\`; })()`));
+    assert.match(await evaluate(`${get("#run-timing")}.textContent`), /\d/);
+    await click("#context-indicator");
+    assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Context usage");
+    assert.match(await evaluate(`document.querySelector("#dialog-body").textContent`), /8[.,]192/);
+    await evaluate(`[...document.querySelectorAll("#dialog-body button")].find((item) => item.textContent === "View chat usage").click()`);
+    assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");
+    await evaluate(`document.querySelector("#confirm").click()`);
     const session = await (await fetch(new URL(`/api/sessions/${first.id}`, url), {
       headers: { "X-Penguin-Token": new URL(url).hash.slice(1) },
     })).json();
@@ -649,20 +699,24 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await open("First chat");
     await waitFor(() => evaluate(`${get(".message.user img")}?.naturalWidth === 1`), "reloaded message thumbnail");
     assert.deepEqual(await pending(), []);
-    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Plan only · Default");
-    await evaluate(`(() => {
-      const mode = ${get("#permission-mode")};
-      mode.value = "accept-edits";
-      mode.dispatchEvent(new Event("change"));
-    })()`);
-    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Accept edits");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll("#permission-mode button[data-permission]")].map((item) => item.textContent)`),
+      ["Read Only", "Workspace Write", "Full Access", "Custom"]);
+    await click("#permission-picker summary");
+    await click('[data-permission="workspace-write"]');
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
     await evaluate(`${get("#prompt")}.value = "Continue with the existing attachments.";
       ${get("#composer")}.requestSubmit();`);
     await waitFor(() => chatRequests.length === 2, "one-run permission override");
     assert.ok(chatRequests[1].tools.some(({ function: tool }) => tool.name === "writeFile"));
     assert.deepEqual(chatRequests[1].messages.find(({ role }) => role === "user").content, input.messages.at(-1).content);
     await waitFor(idle, "finished follow-up");
-    assert.equal(await evaluate(`${get("#permission-mode")}.selectedOptions[0].textContent`), "Custom: Plan only · Default");
+    // The preset is no longer a one-shot value: it survives the run...
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
+    // ...and a new chat inherits it instead of silently reverting to Custom.
+    await evaluate(`document.querySelector(".brand #new").click()`);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
+    await open("First chat");
     await click("#chat-actions summary");
     await click("#usage-open");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");

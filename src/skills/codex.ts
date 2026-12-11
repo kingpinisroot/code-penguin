@@ -8,6 +8,8 @@ import { parseSkillMarkdown } from "../plugins/markdown.js";
 export interface CodexSkill extends SkillConfig {
   sourcePath: string;
   allowImplicit: boolean;
+  /** False for project skills discovered without explicit project trust. */
+  trusted: boolean;
 }
 
 interface DiscoveryOptions {
@@ -48,41 +50,47 @@ function inside(root: string, file: string) {
 export async function discoverCodexSkills(options: DiscoveryOptions, nativeIds: readonly string[] = []): Promise<CodexSkill[]> {
   const env = options.env ?? process.env;
   const home = env.HOME || homedir();
-  const project = options.trustProject ? await projectDirectories(options.workspace) : [];
+  const project = await projectDirectories(options.workspace);
   const root = project.at(-1);
+  const projectPaths = (trusted: boolean) => project.flatMap((dir) =>
+    [".agents", ".codex"].map((kind) => ({ directory: path.join(dir, kind, "skills"), root, trusted })));
+  // Trusted project skills win over user skills; untrusted project skills are
+  // still listed but can never shadow a trusted ID or be invoked.
   const paths = [
-    ...project.flatMap((dir) => [".agents", ".codex"].map((kind) => ({ directory: path.join(dir, kind, "skills"), root }))),
+    ...(options.trustProject ? projectPaths(true) : []),
     ...[
       path.join(home, ".agents", "skills"), path.join(env.CODEX_HOME || path.join(home, ".codex"), "skills"), "/etc/codex/skills",
-    ].map((directory) => ({ directory, root: undefined })),
+    ].map((directory) => ({ directory, root: undefined, trusted: true })),
+    ...(options.trustProject ? [] : projectPaths(false)),
   ];
   const directories = new Set<string>();
   const manifests = new Set<string>();
   const names = new Set(nativeIds);
   const skills: CodexSkill[] = [];
-  for (const { directory, root } of paths) {
+  for (const { directory, root: repoRoot, trusted } of paths) {
     const canonical = await realpath(directory).catch(() => undefined);
-    if (!canonical || directories.has(canonical) || (root && !inside(root, canonical))) continue;
+    if (!canonical || directories.has(canonical) || (repoRoot && !inside(repoRoot, canonical))) continue;
     directories.add(canonical);
     const entries = await readdir(canonical, { withFileTypes: true }).catch(() => []);
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       const id = entry.name;
       if ((!entry.isDirectory() && !entry.isSymbolicLink()) || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id) || id.length > 63 || names.has(id)) continue;
       const folder = await realpath(path.join(canonical, id)).catch(() => undefined);
-      if (!folder || (root && !inside(root, folder))) continue;
+      if (!folder || (repoRoot && !inside(repoRoot, folder))) continue;
       const sourcePath = path.join(folder, "SKILL.md");
       if (manifests.has(sourcePath) || options.isPathDenied?.(sourcePath)) continue;
       try {
         const content = await readManifest(sourcePath, 48 * 1024);
         if (!content) continue;
-        const { explicitOnly, ...metadata } = parseSkillMarkdown(content, "", true, 32_000);
-        if (metadata.name !== id || !metadata.description) continue;
+        const { explicitOnly, ...metadata } = parseSkillMarkdown(content, id, true, 32_000);
+        if (!metadata.description) continue;
         const policyPath = path.join(folder, "agents", "openai.yaml");
         const policy = options.isPathDenied?.(policyPath) ? undefined
           : await lstat(path.dirname(policyPath)).then((info) => info.isDirectory()
             ? readManifest(policyPath, 16 * 1024) : undefined).catch(() => undefined);
-        const allowImplicit = !explicitOnly && !/^policy:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(policy ?? "");
-        skills.push({ ...metadata, id, sourcePath, allowImplicit });
+        const allowImplicit = trusted && !explicitOnly &&
+          !/^policy:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(policy ?? "");
+        skills.push({ ...metadata, name: metadata.name || id, id, sourcePath, allowImplicit, trusted });
         names.add(id);
         manifests.add(sourcePath);
       } catch { /* An incomplete or malformed skill does not block the rest of the catalog. */ }

@@ -324,7 +324,7 @@ test("OpenAI-compatible: retries 429 and succeeds", async (t) => {
   assert.equal(server.requests.length, 2);
 });
 
-test("OpenAI-compatible: retries network errors then fails after 2 retries", async () => {
+test("OpenAI-compatible: retries network errors then fails after the retry budget", async () => {
   let attempts = 0;
   const provider = new OpenAICompatibleProvider({
     baseUrl: "http://127.0.0.1:9/v1",
@@ -336,9 +336,9 @@ test("OpenAI-compatible: retries network errors then fails after 2 retries", asy
   });
   await assert.rejects(
     provider.chat({ messages: [{ role: "user", content: "hi" }] }),
-    /gave up after 3 attempts/,
+    /gave up after 6 attempts/,
   );
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 6);
 });
 
 test("OpenAI-compatible: retries a network error and recovers", async () => {

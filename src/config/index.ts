@@ -32,6 +32,8 @@ export interface ModelConfig {
   apiKeyEnv?: string;
   temperature?: number;
   reasoning?: ReasoningMode;
+  /** Idle timeout for provider streams, in milliseconds. */
+  timeoutMs?: number;
   fallbacks?: Array<Omit<ModelConfig, "fallbacks" | "temperature" | "reasoning">>;
 }
 
@@ -46,6 +48,8 @@ export interface SandboxConfig {
   network?: SandboxNetwork;
   allowExternalMcp?: boolean;
   denyPaths?: string[];
+  /** Owner-approved host directories exposed read-only to isolated shells. */
+  readPaths?: string[];
   envAllowlist?: string[];
   runtimeExecutables?: string[];
 }
@@ -123,6 +127,8 @@ export interface PenguinConfig {
   skills?: SkillConfig[];
   compaction?: CompactionConfig;
   cost?: CostConfig;
+  /** Default maximum model requests per run when --max-turns is absent. */
+  maxTurns?: number;
   ui?: UiConfig;
   profiles?: Record<string, Partial<PenguinConfig>>;
 }
@@ -145,6 +151,7 @@ export const DEFAULT_CONFIG: PenguinConfig = {
     network: "blocked",
     allowExternalMcp: false,
     denyPaths: [...DEFAULT_DENY_PATHS],
+    readPaths: [],
     runtimeExecutables: [],
   },
   skills: [
@@ -182,7 +189,7 @@ export const DEFAULT_CONFIG: PenguinConfig = {
   ],
   ui: {
     theme: "auto",
-    enterToSend: false,
+    enterToSend: true,
   },
 };
 
@@ -327,13 +334,17 @@ function validateConfig(
     if (model.reasoning !== undefined && !isReasoningMode(model.reasoning)) {
       throw new ConfigError(`${source}: "model.reasoning" must be a supported reasoning mode`, source);
     }
+    const timeoutMs = (model as ModelConfig).timeoutMs;
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
+      throw new ConfigError(`${source}: "model.timeoutMs" must be a positive integer`, source);
+    }
     if (model.fallbacks !== undefined) {
       if (!Array.isArray(model.fallbacks) || model.fallbacks.length > 10) {
         throw new ConfigError(`${source}: "model.fallbacks" must contain up to 10 provider targets`, source);
       }
       for (const target of model.fallbacks) {
         if (!isPlainObject(target) || !target.provider ||
-            Object.keys(target).some((key) => !["provider", "baseUrl", "name", "apiKeyEnv"].includes(key))) {
+            Object.keys(target).some((key) => !["provider", "baseUrl", "name", "apiKeyEnv", "timeoutMs"].includes(key))) {
           throw new ConfigError(`${source}: invalid fallback provider target`, source);
         }
         validateConfig({ model: target }, `${source}.model.fallbacks`);
@@ -387,7 +398,7 @@ function validateConfig(
     if (sandbox.allowExternalMcp !== undefined && typeof sandbox.allowExternalMcp !== "boolean") {
       throw new ConfigError(`${source}: sandbox.allowExternalMcp must be a boolean.`, source);
     }
-    for (const field of ["denyPaths", "envAllowlist", "runtimeExecutables"] as const) {
+    for (const field of ["denyPaths", "readPaths", "envAllowlist", "runtimeExecutables"] as const) {
       const value = sandbox[field];
       if (value !== undefined && (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry || entry.includes("\0")))) {
         throw new ConfigError(`${source}: sandbox.${field} must contain nonempty strings.`, source);
@@ -397,11 +408,15 @@ function validateConfig(
     if (runtimeExecutables?.some((entry) => !path.isAbsolute(entry) && !entry.startsWith("~/"))) {
       throw new ConfigError(`${source}: sandbox.runtimeExecutables entries must be absolute paths or start with ~/.`, source);
     }
+    const readPaths = (sandbox as unknown as SandboxConfig).readPaths;
+    if (readPaths?.some((entry) => !path.isAbsolute(entry) && !entry.startsWith("~/"))) {
+      throw new ConfigError(`${source}: sandbox.readPaths entries must be absolute paths or start with ~/.`, source);
+    }
   }
 
   const maxTurns = (config as unknown as { maxTurns?: unknown }).maxTurns;
-  if (maxTurns !== undefined && (typeof maxTurns !== "number" || maxTurns < 0)) {
-    throw new ConfigError(`${source}: "maxTurns" must be a non-negative number`, source);
+  if (maxTurns !== undefined && (typeof maxTurns !== "number" || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 500)) {
+    throw new ConfigError(`${source}: "maxTurns" must be an integer between 1 and 500`, source);
   }
   const mcpServers = (config as unknown as PenguinConfig).mcpServers;
   if (mcpServers !== undefined) {
