@@ -1,3 +1,4 @@
+import { hookId } from "./runtime/capabilities.js";
 import { runtimeLink } from "./sessions/index.js";
 // Code Penguin: command-line interface.
 //
@@ -190,6 +191,7 @@ export interface MainOptions {
   env?: Record<string, string | undefined>;
   penguinHome?: string;
   desktop?: {
+    capabilityIds?: ReadonlySet<string>;
     ui?: Ui;
     approveTool?: ToolApprover;
     signal?: AbortSignal;
@@ -394,6 +396,12 @@ async function readConfig(ctx: Ctx): Promise<PenguinConfig> {
       // Missing/malformed project files are handled by loadConfig.
     }
   }
+  const ids = ctx.desktop?.capabilityIds;
+  if (ids) {
+    config.hooks = config.hooks?.filter((hook) => ids.has(hookId(hook)));
+    config.skills = config.skills?.filter((skill) => ids.has(`skill:${skill.id}`));
+    config.mcpServers = Object.fromEntries(Object.entries(config.mcpServers ?? {}).filter(([name]) => ids.has(`mcp:${name}`)));
+  }
   return config;
 }
 
@@ -534,12 +542,10 @@ async function connectConfiguredMcp(
       await ctx.desktop.ui.onEvent({ type: "log", data: `MCP unavailable: ${failure.server}: ${failure.error}` });
     }
   }
-  if (result.connected.length === 0) {
-    await manager.closeAll();
-    return undefined;
-  }
+  // Keep the run-scoped supervisor even when every initial handshake failed.
+  // A later model turn can discover a recovered server. The run owns closeAll.
   if (!boolFlag(ctx.flags, "quiet") && !boolFlag(ctx.flags, "json")) {
-    line(ctx.stderr, `MCP connected: ${result.connected.join(", ")}`);
+    if (result.connected.length) line(ctx.stderr, `MCP connected: ${result.connected.join(", ")}`);
     for (const failure of result.errors) {
       line(ctx.stderr, `MCP unavailable: ${failure.server}: ${failure.error}`);
     }
@@ -821,6 +827,12 @@ function printRunResult(
   }
 }
 
+async function runtimePlugins(ctx: Ctx) {
+  const plugins = await new PluginRegistry(ctx.penguinHome).list();
+  const ids = ctx.desktop?.capabilityIds;
+  return activePluginComponents(ids ? plugins.filter(({ id }) => ids.has(`plugin:${id}`)) : plugins);
+}
+
 async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   const config = await readConfig(ctx);
   if (ctx.desktop?.tool || ctx.desktop?.listTools) {
@@ -828,7 +840,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   }
   const prepared = await prepareProvider(ctx, config);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
-  const plugins = activePluginComponents(await new PluginRegistry(ctx.penguinHome).list());
+  const plugins = await runtimePlugins(ctx);
   const security = await buildSecurity(
     ctx,
     config,
@@ -902,7 +914,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     const discovered = await discoverCodexSkills({
       workspace: ctx.workspace, trustProject: trustsProject(ctx), env: ctx.env,
     }, [...skills.keys()]);
-    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(), ...discovered];
+    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(),
+      ...discovered.filter(({ id }) => !ctx.desktop?.capabilityIds || ctx.desktop.capabilityIds.has(`skill:${id}`))];
     const enabledSkills = catalog.filter((skill) => skill.enabled !== false && skill.trusted !== false);
     const variantMessages: SessionEvent[] = [];
     const runOnce = async (task: string): Promise<LoopResult> => {
@@ -987,6 +1000,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       if (ctx.desktop && sessionCtx.session) {
         const usage: SessionEvent = {
           type: "meta", timestamp: new Date().toISOString(),
+          runtimeState: result.stopReason === "complete" ? "completed" : result.stopReason === "aborted" ? "cancelled" : "failed",
           runUsage: result.usage,
           runUsageDetails: result.usageDetails,
           model: result.requestedModel ?? prepared.model,
@@ -1049,7 +1063,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 }
 
 async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<number> {
-  const plugins = activePluginComponents(await new PluginRegistry(ctx.penguinHome).list());
+  const plugins = await runtimePlugins(ctx);
   const security = await buildSecurity(ctx, config, undefined, plugins.hooks);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const desktop = ctx.desktop!;
@@ -1458,7 +1472,7 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
   }
   if (Object.keys(defs).length === 0) throw new Error("no MCP servers configured");
 
-  const plugins = activePluginComponents(await new PluginRegistry(ctx.penguinHome).list());
+  const plugins = await runtimePlugins(ctx);
   const security = await buildSecurity(ctx, config, undefined, plugins.hooks);
   if (!security.sandbox.permitsExternalMcp()) throw new Error("MCP is disabled by the sandbox policy.");
   const manager = new McpManager();

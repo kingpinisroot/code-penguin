@@ -1,6 +1,9 @@
+import { redactSecretsInString } from "../sessions/index.js";
+import { eligibleResource, resourceHandle, resourceResult, resourceSpec, RESOURCE_TOOL } from "./resources.js";
 import { mcpCredentialHeader } from "./index.js";
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
-// Protocol: JSON-RPC 2.0, MCP 2024-11-05. Stdio uses one JSON object per line.
+// Protocol: JSON-RPC 2.0, MCP 2025-06-18. Stdio uses one JSON object per line.
+import { StringDecoder } from "node:string_decoder";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerDef } from "./index.js";
 import type { ToolSpec } from "../tools/types.js";
@@ -42,6 +45,8 @@ export interface McpClient {
   readonly enforcement: EnforcementReport;
   connected: boolean;
   initialize(): Promise<void>;
+  ping(): Promise<void>;
+  readResource(uri: string): Promise<McpToolResult>;
   listTools(): Promise<ToolSpec[]>;
   listResources(): Promise<{ resources: McpResource[]; truncated: boolean }>;
   callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
@@ -50,6 +55,7 @@ export interface McpClient {
 
 export interface McpClientOptions {
   timeoutMs?: number;
+  healthIntervalMs?: number;
   env?: NodeJS.ProcessEnv;
   clientVersion?: string;
   sandbox?: SandboxManager;
@@ -90,6 +96,11 @@ abstract class BaseMcpClient implements McpClient {
   protected tools: ToolSpec[] = [];
   protected initialized = false;
   private supportsResources = false;
+  private supportsTools = true;
+  private revision = 0;
+  private loadedRevision = -1;
+  private resources: McpResource[] = [];
+  private loading?: Promise<void>;
   protected readonly timeoutMs: number;
   protected readonly clientVersion: string;
   private readonly secrets: string[];
@@ -128,10 +139,11 @@ abstract class BaseMcpClient implements McpClient {
         throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid initialize result`);
       }
       this.supportsResources = Boolean(asRecord(asRecord(info.capabilities)?.resources));
+      this.supportsTools = !this.supportsResources || Boolean(asRecord(asRecord(info.capabilities)?.tools));
       await this.sendNotification("notifications/initialized");
       this.connected = true;
       this.initialized = true;
-      this.tools = await this.fetchTools();
+      await this.listTools();
     } catch (error) {
       if (error instanceof McpProtocolError) throw error;
       const message = error instanceof Error ? error.message : String(error);
@@ -148,8 +160,30 @@ abstract class BaseMcpClient implements McpClient {
     }
   }
 
+  async ping() {
+    this.requireConnected();
+    await this.sendRequest("ping", {});
+  }
+
+  private async refresh(revision: number) {
+    const discovered = this.supportsTools ? await this.fetchTools() : [];
+    // Reserve the local resource tool name on resource-capable servers.
+    const tools = this.supportsResources ? discovered.filter(({ name }) => name !== RESOURCE_TOOL) : discovered;
+    const resources = this.supportsResources ? (await this.listResources()).resources.filter(({ uri }) => eligibleResource(uri)) : [];
+    this.requireConnected();
+    if (resources.length) tools.push(resourceSpec(resources));
+    this.resources = resources;
+    this.tools = tools;
+    this.loadedRevision = revision;
+  }
+
   async listTools(): Promise<ToolSpec[]> {
     this.requireConnected();
+    if (this.loadedRevision !== this.revision) {
+      this.loading ??= this.refresh(this.revision).finally(() => { this.loading = undefined; });
+      await this.loading;
+      if (this.loadedRevision !== this.revision) throw new McpProtocolError("MCP inventory changed during discovery.");
+    }
     return this.tools.map((tool) => ({ ...tool }));
   }
 
@@ -181,8 +215,26 @@ abstract class BaseMcpClient implements McpClient {
     return { resources: [...resources.values()], truncated: true };
   }
 
+  async readResource(uri: string): Promise<McpToolResult> {
+    await this.listTools();
+    if (!this.resources.some((entry) => entry.uri === uri)) throw new McpProtocolError("Resource is not allowlisted.");
+    let result;
+    try { result = asRecord(await this.sendRequest("resources/read", { uri })); }
+    catch (error) {
+      // A server error can echo the private URI. Do not copy it into model history.
+      throw new McpProtocolError("MCP resource read failed.", error instanceof McpProtocolError ? error.code : undefined);
+    }
+    return resourceResult(uri, result?.contents, (text) => this.redactText(text));
+  }
+
   async callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
     this.requireConnected();
+    if (this.loadedRevision !== this.revision) await this.listTools();
+    if (name === RESOURCE_TOOL && this.supportsResources) {
+      const match = this.resources.find(({ uri }) => resourceHandle(uri) === args.id);
+      if (!match || Object.keys(args).length !== 1) throw new McpProtocolError("Resource is not allowlisted.");
+      return this.readResource(match.uri);
+    }
     if (!Object.prototype.hasOwnProperty.call(toToolMap(this.tools), name)) {
       throw new McpProtocolError(`Unknown MCP tool "${name}" on server "${this.serverName}"`);
     }
@@ -195,6 +247,8 @@ abstract class BaseMcpClient implements McpClient {
     if (this.closing) return this.closing;
     this.connected = false;
     this.initialized = false;
+    this.tools = [];
+    this.resources = [];
     this.rejectAll(new McpProtocolError(`MCP server "${this.serverName}" disconnected`));
     return this.closing = this.closeTransport();
   }
@@ -209,7 +263,14 @@ abstract class BaseMcpClient implements McpClient {
   protected handleMessage(message: unknown): void {
     const envelope = asRecord(message) as RpcEnvelope | undefined;
     if (!envelope) return;
-    if (envelope.id === undefined) return; // server notification or malformed; ignore
+    if (envelope.id === undefined) {
+      if (["notifications/tools/list_changed", "notifications/resources/list_changed"].includes(envelope.method ?? "")) {
+        this.revision++;
+        this.tools = [];
+        this.resources = [];
+      }
+      return;
+    }
     const pending = this.pending.get(envelope.id);
     if (!pending) return;
     this.pending.delete(envelope.id);
@@ -250,7 +311,7 @@ abstract class BaseMcpClient implements McpClient {
   }
 
   protected redactText(text: string): string {
-    return this.secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
+    return redactSecretsInString(this.secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text));
   }
 
   protected redactValue<T>(value: T): T {
@@ -293,6 +354,7 @@ abstract class BaseMcpClient implements McpClient {
 
 export class StdioMcpClient extends BaseMcpClient {
   private child?: ChildProcessWithoutNullStreams;
+  private readonly stdoutDecoder = new StringDecoder("utf8");
   private stdoutBuffer = "";
   private stderrBuffer = "";
   private exited = false;
@@ -397,7 +459,7 @@ export class StdioMcpClient extends BaseMcpClient {
   }
 
   private consumeStdout(chunk: Buffer): void {
-    this.stdoutBuffer += chunk.toString("utf8");
+    this.stdoutBuffer += this.stdoutDecoder.write(chunk);
     if (this.stdoutBuffer.length > MAX_MCP_FRAME_BYTES) {
       const error = new McpProtocolError(
         `MCP server "${this.serverName}" exceeded the ${MAX_MCP_FRAME_BYTES}-byte frame limit`,
@@ -426,6 +488,7 @@ export class StdioMcpClient extends BaseMcpClient {
 
 export class HttpMcpClient extends BaseMcpClient {
   private sessionId?: string;
+  private readonly shutdown = new AbortController();
 
   constructor(
     private readonly server: McpServerDef,
@@ -446,15 +509,13 @@ export class HttpMcpClient extends BaseMcpClient {
     }
     const token = server.authToken ?? (server.authTokenEnv ? options.env?.[server.authTokenEnv] ?? process.env[server.authTokenEnv] : undefined);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if ((server.authType || server.authTokenEnv) && url.protocol !== "https:" && !loopback) {
+    if ((server.authType || server.authTokenEnv || server.authToken || Object.keys(server.headers ?? {}).length) && url.protocol !== "https:" && !loopback) {
       throw new McpProtocolError(`MCP HTTP server "${server.name}" requires HTTPS for authentication`);
     }
     this.addSecrets([
       token,
       server.authType === "basic" && token ? Buffer.from(token, "utf8").toString("base64") : undefined,
-      ...Object.entries(server.headers ?? {})
-        .filter(([name]) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)/i.test(name))
-        .map(([, value]) => value),
+      ...Object.values(server.headers ?? {}),
     ]);
     this.enforcement = options.sandbox?.applicationNetworkEnforcement() ?? this.enforcement;
   }
@@ -463,6 +524,7 @@ export class HttpMcpClient extends BaseMcpClient {
     const id = this.nextId++;
     const response = await this.post({ jsonrpc: "2.0", id, method, params });
     const envelope = response as RpcEnvelope;
+    if (!envelope || envelope.id !== id) throw new McpProtocolError("Missing or mismatched MCP response id.");
     if (envelope.error) {
       throw new McpProtocolError(
         `MCP error from "${this.serverName}": ${this.redactText(envelope.error.message ?? "unknown error")}`,
@@ -478,7 +540,7 @@ export class HttpMcpClient extends BaseMcpClient {
   }
 
   protected async closeTransport(): Promise<void> {
-    // Stateless HTTP transport has nothing to close.
+    this.shutdown.abort();
   }
 
   private async post(payload: Record<string, unknown>): Promise<unknown> {
@@ -503,7 +565,8 @@ export class HttpMcpClient extends BaseMcpClient {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        signal: requestSignal(this.timeoutMs, this.options.signal),
+        signal: requestSignal(this.timeoutMs, this.options.signal
+          ? AbortSignal.any([this.shutdown.signal, this.options.signal]) : this.shutdown.signal),
         redirect: "error",
       });
     } catch (error) {
@@ -518,6 +581,7 @@ export class HttpMcpClient extends BaseMcpClient {
     const nextSession = response.headers.get("mcp-session-id");
     if (nextSession) this.sessionId = nextSession;
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       let detail = "";
       if (response.status === 401) detail = " — check the configured credential";
       else if (response.status === 403) detail = " — access forbidden";
@@ -534,7 +598,8 @@ export class HttpMcpClient extends BaseMcpClient {
     const text = await readBoundedHttpBody(response, this.serverName);
     // A notification may legitimately return 202/204 with an empty body.
     if (text.trim() === "") return undefined;
-    return JSON.parse(text);
+    try { return JSON.parse(text); }
+    catch { throw new McpProtocolError(`MCP HTTP server "${this.serverName}" sent invalid JSON`); }
   }
 
   private async readSseResponse(response: Response, id: unknown): Promise<unknown> {
@@ -569,7 +634,8 @@ export class HttpMcpClient extends BaseMcpClient {
             throw new McpProtocolError(`MCP HTTP server "${this.serverName}" sent an invalid stream event`);
           }
           const envelope = asRecord(parsed) as RpcEnvelope | undefined;
-          if (!envelope || envelope.id === undefined || String(envelope.id) !== String(id)) continue;
+          if (envelope?.method && envelope.id === undefined) this.handleMessage(envelope);
+          if (!envelope || envelope.id !== id) continue;
           // The caller expects a complete JSON-RPC envelope, exactly as the
           // non-streaming transport returns it.
           return this.redactValue(envelope);
@@ -642,23 +708,86 @@ export async function createMcpClient(
 /** Manage multiple MCP servers and namespace their tools for the agent loop. */
 export class McpManager {
   private readonly clients = new Map<string, McpClient>();
+  private readonly servers = new Map<string, McpServerDef>();
+  private readonly reconnecting = new Map<string, Promise<void>>();
+  private readonly retryAfter = new Map<string, number>();
+  private options: McpClientOptions = {};
+  private timer?: NodeJS.Timeout;
+  private readonly stopMonitor = () => clearInterval(this.timer);
+  private checking = false;
+  private lifetime = new AbortController();
+
+  private async invalidate(name: string, client: McpClient) {
+    if (this.clients.get(name) !== client) return;
+    this.clients.delete(name);
+    await client.disconnect().catch(() => undefined);
+  }
+
+  private async reconnect(name: string, server: McpServerDef) {
+    const old = this.clients.get(name);
+    if (old) await this.invalidate(name, old);
+    if (this.servers.get(name) !== server || this.options.signal?.aborted) return;
+    try {
+      const next = await createMcpClient(server, this.options);
+      if (this.servers.get(name) !== server || this.options.signal?.aborted) await next.disconnect();
+      else this.clients.set(name, next);
+    } catch { this.retryAfter.set(name, Date.now() + 5000); }
+  }
+
+  private async ensureConnected(name: string) {
+    const server = this.servers.get(name);
+    if (!server || this.clients.get(name)?.connected || this.options.signal?.aborted ||
+        Date.now() < (this.retryAfter.get(name) ?? 0)) return;
+    if (!this.reconnecting.has(name)) {
+      this.reconnecting.set(name, this.reconnect(name, server).finally(() => this.reconnecting.delete(name)));
+    }
+    await this.reconnecting.get(name);
+  }
+
+  async checkHealth() {
+    if (this.checking || this.options.signal?.aborted) return;
+    this.checking = true;
+    try {
+      await Promise.all([...this.servers.keys()].map(async (name) => {
+        const client = this.clients.get(name);
+        if (client?.connected) {
+          try { await client.ping(); }
+          catch { await this.invalidate(name, client); }
+        }
+        await this.ensureConnected(name);
+      }));
+    } finally { this.checking = false; }
+  }
 
   async connectAll(
     servers: Record<string, McpServerDef>,
     options: McpClientOptions = {},
   ): Promise<{ connected: string[]; errors: Array<{ server: string; error: string }> }> {
+    await this.closeAll();
+    this.lifetime = new AbortController();
+    options = { ...options, signal: options.signal
+      ? AbortSignal.any([this.lifetime.signal, options.signal]) : this.lifetime.signal };
+    this.options = options;
     const connected: string[] = [];
     const errors: Array<{ server: string; error: string }> = [];
     for (const [name, config] of Object.entries(servers)) {
       if (options.signal?.aborted) break;
       if (config.disabled) continue;
+      const server = { ...config, name: config.name ?? name };
+      this.servers.set(name, server);
       try {
-        const client = await createMcpClient({ ...config, name: config.name ?? name }, options);
+        const client = await createMcpClient(server, options);
         this.clients.set(name, client);
         connected.push(name);
       } catch (error) {
+        this.retryAfter.set(name, Date.now() + 5000);
         errors.push({ server: name, error: error instanceof Error ? error.message : String(error) });
       }
+    }
+    if (this.servers.size && !options.signal?.aborted) {
+      this.timer = setInterval(() => void this.checkHealth(), options.healthIntervalMs ?? 30_000);
+      this.timer.unref();
+      options.signal?.addEventListener("abort", this.stopMonitor, { once: true });
     }
     return { connected, errors };
   }
@@ -666,9 +795,13 @@ export class McpManager {
   async tools(): Promise<Array<ToolSpec & { server: string; originalName: string }>> {
     const result = new Map<string, ToolSpec & { server: string; originalName: string }>();
     const ambiguous = new Set<string>();
+    await Promise.all([...this.servers.keys()].map((name) => this.ensureConnected(name)));
     for (const [server, client] of this.clients) {
       if (!client.connected) continue;
-      for (const tool of await client.listTools()) {
+      let tools: ToolSpec[];
+      try { tools = await client.listTools(); }
+      catch { await this.invalidate(server, client); continue; }
+      for (const tool of tools) {
         const name = qualifyMcpTool(server, tool.name);
         if (ambiguous.has(name)) continue;
         if (result.delete(name)) ambiguous.add(name);
@@ -682,7 +815,12 @@ export class McpManager {
     const tool = (await this.tools()).find(({ name }) => name === qualifiedName);
     const client = tool && this.clients.get(tool.server);
     if (!tool || !client) throw new McpProtocolError(`Unknown MCP tool "${qualifiedName}"`);
-    return client.callTool(tool.originalName, args);
+    try { return await client.callTool(tool.originalName, args); }
+    catch (error) {
+      // A call may have taken effect. Never replay it after a transport failure.
+      if (!(error instanceof McpProtocolError) || error.code === undefined) await this.invalidate(tool.server, client);
+      throw error;
+    }
   }
 
   get(server: string): McpClient | undefined {
@@ -694,6 +832,12 @@ export class McpManager {
   }
 
   async closeAll(): Promise<void> {
+    this.stopMonitor();
+    this.options.signal?.removeEventListener("abort", this.stopMonitor);
+    this.servers.clear();
+    this.lifetime.abort();
+    await Promise.all(this.reconnecting.values());
+    this.retryAfter.clear();
     await Promise.all([...this.clients.values()].map((client) => client.disconnect().catch(() => undefined)));
     this.clients.clear();
   }

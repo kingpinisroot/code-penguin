@@ -1,3 +1,4 @@
+import { redactStreamingReasoning } from "../sessions/index.js";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import os from "node:os";
@@ -20,10 +21,21 @@ export class RuntimeRpcError extends Error {
 }
 
 export function runtimeRpc(options: { command: string; args: string[]; cwd: string; acp?: boolean }) {
-  // The installed runtime owns its authentication. Never log stderr or copy credentials.
+  // The installed runtime owns authentication. Keep only a bounded diagnostic prefix.
   const environment = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => /^(?:PATH|HOME|USER|LOGNAME|TMPDIR|LANG|LANGUAGE|LC_\w+|XDG_(?:CONFIG|DATA|STATE|CACHE|RUNTIME)_HOME|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|DISPLAY|WAYLAND_DISPLAY|CODEX_HOME|CLOUDSDK_CONFIG|SSL_CERT_(?:FILE|DIR))$/.test(name)));
-  const child = spawn(options.command, options.args, { cwd: options.cwd, env: environment, stdio: ["pipe", "pipe", "ignore"] });
+  const child = spawn(options.command, options.args, { cwd: options.cwd, env: environment, stdio: ["pipe", "pipe", "pipe"] });
+  let diagnostics = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    diagnostics += chunk.slice(0, 8192 - diagnostics.length);
+  });
+  function diagnostic() {
+    const safe = redactStreamingReasoning(diagnostics)
+      .replace(/(?:authorization|cookie|x-api-key|password|token|secret)["']?\s*[:=].*/gi, "[redacted]")
+      .replace(/[\x00-\x1f]+/g, " ").trim().slice(0, 1024);
+    return safe ? ` Diagnostic: ${safe}` : "";
+  }
   const pending = new Map<number, { method: string; resolve(error?: Error, value?: RpcObject): void }>();
   const decoder = new StringDecoder("utf8");
   let remainder = "";
@@ -48,7 +60,7 @@ export function runtimeRpc(options: { command: string; args: string[]; cwd: stri
     onClose(error);
   }
   child.on("error", () => close(new Error(`Could not launch ${options.command}. Install the official CLI and check PATH.`)));
-  child.on("close", () => close(new Error(`${options.command} disconnected. Reopen this chat to resume its saved thread.`)));
+  child.on("close", () => close(new Error(`${options.command} disconnected. Reopen this chat to resume its saved thread.${diagnostic()}`)));
   child.stdin.on("error", () => close(new Error(`${options.command} stopped accepting requests.`)));
   function send(message: RpcObject) {
     if (closed) return;

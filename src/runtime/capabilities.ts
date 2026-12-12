@@ -1,10 +1,21 @@
-import { createHash } from "node:crypto";
-import type { PenguinConfig, SkillConfig } from "../config/index.js";
+import path from "node:path";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { withFileLock } from "../util/fileLock.js";
+import { createHash, randomUUID } from "node:crypto";
+import type { HookDef, PenguinConfig, SkillConfig } from "../config/index.js";
 import type { InstalledPlugin } from "../plugins/index.js";
 import type { CodexSkill } from "../skills/codex.js";
 import type { RuntimeId } from "./agent.js";
 
-interface Capability {
+export function hookId(hook: HookDef) {
+  return `hook:${createHash("sha256").update(JSON.stringify([hook.event, hook.command, hook.matcher])).digest("hex").slice(0, 20)}`;
+}
+
+export interface Capability {
+  requires?: string[];
+  conflicts?: string[];
+  origin?: "configured" | "discovered";
+  revision?: string;
   id: string;
   type: "skill" | "plugin" | "mcp" | "hook";
   name: string;
@@ -19,12 +30,14 @@ interface Capability {
 
 /** Build an inventory over existing configuration owners without loading instructions or credentials. */
 export function capabilityInventory(config: PenguinConfig, discovered: readonly CodexSkill[], installed: readonly InstalledPlugin[], sharedMcp: ReadonlySet<string> = new Set()): Capability[] {
-  const skill = (entry: SkillConfig, source: string): Capability => ({
+  const skill = (entry: SkillConfig, source: string, configured = false): Capability => ({
     id: `skill:${entry.id}`, type: "skill", name: entry.name, description: entry.description, source,
-    supportedRuntimes: ["penguin"], permissions: [], status: entry.enabled === false ? "disabled" : "available",
+    origin: configured ? "configured" : "discovered",
+    revision: configured ? createHash("sha256").update(JSON.stringify([entry.name, entry.instructions])).digest("hex") : undefined,
+    supportedRuntimes: configured ? ["penguin", "codex"] : ["penguin"], permissions: [], status: entry.enabled === false ? "disabled" : "available",
   });
   const result: Capability[] = [
-    ...(config.skills ?? []).map((entry) => skill(entry, "Penguin configuration")),
+    ...(config.skills ?? []).map((entry) => skill(entry, "Penguin configuration", true)),
     ...discovered.map((entry) => {
       const capability = skill(entry, entry.sourcePath);
       if (!entry.trusted) capability.status = "untrusted";
@@ -33,6 +46,8 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
     ...installed.map((plugin): Capability => ({
       id: `plugin:${plugin.id}`, type: "plugin", name: plugin.name, description: plugin.description,
       source: plugin.format === "claude-code" ? "Imported Claude Code plugin" : "Installed Penguin plugin",
+      requires: plugin.commands?.filter((command) => !plugin.skills?.some(({ id }) => id === command.skillId))
+        .map((command) => `skill:${command.skillId}`),
       version: plugin.version, supportedRuntimes: plugin.compatible ? ["penguin"] : [], permissions: plugin.permissions,
       status: !plugin.compatible || plugin.error ? "incompatible" : !plugin.enabled ? "disabled"
         : plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)) ? "available" : "missing-permission",
@@ -47,7 +62,7 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
       status: server.disabled ? "disabled" : "available",
     })),
     ...(config.hooks ?? []).map((hook): Capability => ({
-      id: `hook:${createHash("sha256").update(JSON.stringify([hook.event, hook.command, hook.matcher])).digest("hex").slice(0, 20)}`,
+      id: hookId(hook),
       type: "hook", name: hook.event, source: "Penguin configuration", supportedRuntimes: ["penguin"],
       permissions: ["execute-shell"], status: "available",
     })),
@@ -59,6 +74,101 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
   return [...entries.values()];
 }
 
-export function matchCapabilities(entries: readonly Capability[], runtime: RuntimeId) {
-  return entries.filter((entry) => entry.status === "available" && entry.supportedRuntimes.includes(runtime));
+export type CapabilityAdapter = (entry: Capability) => "default" | "opt-in" | "unsupported" | "vendor-managed";
+
+export const nativeCapabilities: CapabilityAdapter = () => "default";
+export const codexCapabilities: CapabilityAdapter = (entry) =>
+  entry.type === "skill" && entry.origin === "configured" ? "opt-in" : "vendor-managed";
+export const acpCapabilities: CapabilityAdapter = (entry) =>
+  entry.type === "mcp" && entry.supportedRuntimes.includes("antigravity") ? "default" : "unsupported";
+
+type Choices = Record<string, boolean | string>;
+export interface ResolvedCapability extends Capability {
+  state: "active" | "disabled" | "unsupported" | "vendor-managed";
+  reason?: Exclude<Capability["status"], "available"> | "runtime" | "vendor" | "opt-in" | "dependency" | "user";
+  toggleable: boolean;
+}
+
+export function resolveCapabilities(entries: readonly Capability[], adapter: CapabilityAdapter, choices: Choices = {}) {
+  const resolved = new Map<string, ResolvedCapability>();
+  const visiting = new Set<string>();
+  const inventory = new Map(entries.map((entry) => [entry.id, entry]));
+  function visit(entry: Capability): ResolvedCapability {
+    const saved = resolved.get(entry.id);
+    if (saved) return saved;
+    const mode = adapter(entry);
+    const result: ResolvedCapability = { ...entry, state: "disabled", toggleable: false };
+    if (mode === "vendor-managed" || mode === "unsupported") {
+      result.state = mode;
+      result.reason = mode === "vendor-managed" ? "vendor" : "runtime";
+    } else if (entry.status !== "available") result.reason = entry.status;
+    else if (visiting.has(entry.id)) return { ...result, reason: "dependency" };
+    else {
+      visiting.add(entry.id);
+      const dependencyMissing = entry.requires?.some((id) => !inventory.has(id) || visit(inventory.get(id)!).state !== "active");
+      visiting.delete(entry.id);
+      result.toggleable = true;
+      if (choices[entry.id] === false) result.reason = "user";
+      else if (dependencyMissing) result.reason = "dependency";
+      else if (mode === "opt-in" && choices[entry.id] !== (entry.revision ?? true)) result.reason = "opt-in";
+      else result.state = "active";
+    }
+    resolved.set(entry.id, result);
+    return result;
+  }
+  const results = entries.map(visit);
+  const conflicts = new Set<string>();
+  for (const entry of results) if (entry.state === "active") {
+    for (const id of entry.conflicts ?? []) if (resolved.get(id)?.state === "active") {
+      conflicts.add(id);
+      conflicts.add(entry.id);
+    }
+  }
+  for (const id of conflicts) Object.assign(resolved.get(id)!, { state: "disabled", reason: "conflict" });
+  // Dependencies were visited first, so propagate conflicts in insertion order.
+  for (const entry of resolved.values()) if (entry.state === "active" &&
+      entry.requires?.some((id) => resolved.get(id)?.state !== "active")) {
+    entry.state = "disabled";
+    entry.reason = "dependency";
+  }
+  return results;
+}
+
+export class CapabilityStore {
+  private readonly file: string;
+  constructor(home: string, workspace: string, runtime: RuntimeId) {
+    const key = createHash("sha256").update(path.resolve(workspace)).digest("hex");
+    this.file = path.join(home, "capabilities", `${key}.${runtime}.json`);
+  }
+
+  async read(): Promise<Choices> {
+    try {
+      const data = JSON.parse(await readFile(this.file, "utf8"));
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          Object.values(data).some((value) => typeof value !== "boolean" && typeof value !== "string")) {
+        throw new Error("Invalid runtime capability settings.");
+      }
+      return data;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw error;
+    }
+  }
+
+  async toggle(entries: Capability[], adapter: CapabilityAdapter, id: string, enabled: boolean) {
+    await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+    return withFileLock(this.file + ".lock", async () => {
+      const choices = await this.read();
+      const entry = entries.find((item) => item.id === id);
+      if (!entry) throw new Error("Unknown capability.");
+      choices[id] = enabled ? entry.revision ?? true : false;
+      const result = resolveCapabilities(entries, adapter, choices).find((item) => item.id === id)!;
+      if (!result.toggleable || (enabled && result.state !== "active")) return { saved: false, entry: result };
+      const temp = this.file + "." + randomUUID();
+      await writeFile(temp, JSON.stringify(choices), { mode: 0o600, flag: "wx" });
+      try { await rename(temp, this.file); }
+      finally { await rm(temp, { force: true }); }
+      return { saved: true, entry: result };
+    });
+  }
 }

@@ -1,7 +1,8 @@
 import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { VERSION } from "../version.js";
-import type { AgentRuntime, RuntimeConfiguration } from "./agent.js";
+import { acpCapabilities } from "./capabilities.js";
+import { defineRuntime, type RuntimeConfiguration } from "./agent.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, RuntimeRpcError, runtimeRpc, string } from "./rpc.js";
 
 function inside(root: string, file: string) {
@@ -22,11 +23,21 @@ function configOption(options: unknown, category: string) {
   return { id, current, choices: [...choices.values()] };
 }
 
-export const antigravityRuntime: AgentRuntime = {
+export const antigravityRuntime = defineRuntime({
+  features: { requiresWorkspace: true, localTools: false, commands: false, regenerate: false },
+  session: "vendor", modelSource: "session", mcp: "shared-https", steering: false, capabilities: acpCapabilities,
   id: "antigravity",
   label: "Antigravity",
   command: "agy",
   loginCommand: "agy acp --login",
+  async models(_cwd, context) {
+    const configuration = context?.configuration;
+    return configuration?.models.map((model) => {
+      const current = model.id === configuration.model;
+      return { ...model, defaultModel: current, efforts: current ? configuration.efforts.map(({ id }) => id) : [],
+        defaultEffort: current ? configuration.effort : undefined };
+    }) ?? [];
+  },
   async run(turn) {
     turn.signal.throwIfAborted();
     const command = await runtimeExecutable("agy");
@@ -44,6 +55,7 @@ export const antigravityRuntime: AgentRuntime = {
     let sessionId: string | undefined;
     let model: string | undefined;
     let prompting = false;
+    let canClose = false;
     let advertised: unknown;
     const tools = new Map<string, string>();
     function configuration(options: unknown) {
@@ -55,6 +67,9 @@ export const antigravityRuntime: AgentRuntime = {
         models: offeredModel.choices, efforts: offeredEffort.choices };
       turn.onEvent({ type: "configuration", configuration: settings });
     }
+    // Pending ACP requests are rejected by the transport. Close the permission
+    // window synchronously too, including when a decision is still outstanding.
+    rpc.disconnected(() => { prompting = false; });
     const stopAbort = runtimeAbort(turn.signal, () => {
       if (sessionId && prompting) rpc.notify("session/cancel", { sessionId });
     }, () => rpc.stop());
@@ -70,11 +85,25 @@ export const antigravityRuntime: AgentRuntime = {
       const tool = object(params.toolCall);
       const kind = string(tool.kind) || "other";
       const locations = array(tool.locations).map(object).map((entry) => string(entry.path)).filter(Boolean);
-      // The preset decides the policy; the vendor sandbox is the second layer.
-      const allowed = turn.policy === "full-access" ? true
-        : turn.policy === "read-only" ? ["read", "search", "think", "fetch"].includes(kind)
-        : locations.every((location) => inside(turn.cwd, location));
-      const selected = allowed ? allow : deny;
+      const unrestricted = turn.policy === "full-access";
+      const inScope = unrestricted || ((kind !== "edit" || locations.length > 0) &&
+        (tool.locations == null || Array.isArray(tool.locations)) && locations.length === array(tool.locations).length &&
+        (await Promise.all(locations.map((location) => inside(turn.cwd, location) && turn.canEdit(location)))).every(Boolean));
+      const permitted = inScope && (turn.policy !== "read-only" || ["read", "search", "think", "fetch"].includes(kind));
+      const request = { turn: 1, tool: string(tool.title) || "Antigravity tool",
+        args: { kind, locations, input: tool.rawInput, content: tool.content } };
+      let selected = deny;
+      if (permitted && allow) {
+        if (allow.kind === "allow_always") {
+          // A legacy boolean decision means once. Never persist a grant in a restricted session.
+          const reply = unrestricted && await turn.interact?.({ ...request, kind: "permission",
+            reason: "Antigravity can only remember this permission. Always allow this operation?" });
+          if (reply && reply.allow && reply.remember) selected = allow;
+        } else if (unrestricted || await turn.approve({ ...request, reason: "Allow this operation once?" })) {
+          selected = allow;
+        }
+      }
+      if (turn.signal.aborted || !prompting) return cancelled;
       return { outcome: selected && typeof selected.optionId === "string"
         ? { outcome: "selected", optionId: selected.optionId } : cancelled };
     });
@@ -117,11 +146,15 @@ export const antigravityRuntime: AgentRuntime = {
         throw new Error("The installed Antigravity runtime did not advertise HTTP MCP support.");
       }
       const sessionOptions = { cwd: turn.cwd, mcpServers: turn.mcpServers ?? [] };
+      canClose = Boolean(object(capabilities.sessionCapabilities).close);
       const canResume = object(capabilities.sessionCapabilities).resume !== undefined;
       if (turn.threadId && !canResume && capabilities.loadSession !== true) throw new Error("This Antigravity CLI cannot reopen sessions.");
       const opened = turn.threadId
         ? await rpc.request(canResume ? "session/resume" : "session/load", { ...sessionOptions, sessionId: turn.threadId })
         : await rpc.request("session/new", sessionOptions);
+      if (turn.threadId && opened.sessionId != null && opened.sessionId !== turn.threadId) {
+        throw new Error("Antigravity did not reopen the requested session.");
+      }
       sessionId = turn.threadId || string(opened.sessionId);
       if (!sessionId) throw new Error("Antigravity did not return a session ID.");
       model = string(object(opened.models).currentModelId) || undefined;
@@ -153,18 +186,29 @@ export const antigravityRuntime: AgentRuntime = {
           prompt.push({ type: "image", data: image.bytes.toString("base64"), mimeType: image.mimeType });
         }
       }
+      turn.signal.throwIfAborted();
       prompting = true;
       const result = await rpc.request("session/prompt", { sessionId, prompt }, 30 * 60_000);
-      if (result.stopReason === "cancelled") throw new Error("Antigravity turn interrupted.");
+      prompting = false;
+      if (result.stopReason === "cancelled") return { state: "cancelled", code: 0 };
       if (result.stopReason === "refusal") throw new Error("Antigravity declined this request.");
-      if (!["end_turn", "max_tokens", "max_turn_requests"].includes(string(result.stopReason))) {
+      if (result.stopReason === "max_tokens" || result.stopReason === "max_turn_requests") {
+        return { state: "failed", code: 1, stopReason: result.stopReason === "max_tokens" ? "truncated" : "max-turns" };
+      }
+      if (result.stopReason !== "end_turn") {
         throw new Error("Antigravity ended this turn with an unsupported status.");
       }
     } catch (error) {
+      if (prompting && sessionId && !turn.signal.aborted) rpc.notify("session/cancel", { sessionId });
       if (error instanceof RuntimeRpcError && error.code === -32000) {
         throw new Error("Sign in with the official Antigravity CLI using agy acp --login.");
       }
       throw error;
-    } finally { stopAbort(); rpc.stop(); }
+    } finally {
+      prompting = false;
+      if (canClose && sessionId) await rpc.request("session/close", { sessionId }, 2500).catch(() => undefined);
+      stopAbort();
+      rpc.stop();
+    }
   },
-};
+});

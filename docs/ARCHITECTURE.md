@@ -33,6 +33,23 @@ session persistence (`onMessage`), UI events, and the final result. It is
 provider-agnostic: tests inject a deterministic provider, production resolves one
 from configuration.
 
+## Desktop turn flow
+
+The desktop server resolves the runtime from the request and saved session.
+The descriptor supplies model discovery, capability ownership, MCP routing,
+steering and session features. The request planner validates the workspace,
+preset and model selection. Only active connections can unlock credentials.
+
+All three adapters implement `AgentRuntime.run`. Penguin delegates to the CLI
+and its existing loop, tool security and transactional response variants.
+Codex owns App Server threads and Antigravity owns ACP sessions. The shared
+desktop mirror translates normalized session, text, reasoning, activity,
+usage and terminal events into the existing NDJSON stream. Native commits
+are forwarded with their real event indexes. The mirror writes vendor
+transcripts to the same session store while holding the same session lease.
+
+See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundaries.
+
 ## Modules
 
 | Module | Responsibility |
@@ -47,7 +64,7 @@ from configuration.
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
 | `src/sandbox/` | Immutable execution policy, provider contract, runtime grants, and Bubblewrap enforcement |
-| `src/runtime/` | Versioned core prompt and separate user, project and task layers |
+| `src/runtime/` | Runtime registry, adapters, capability resolution, vendor RPC and versioned prompt layers |
 | `src/config/` | Schema, deep merge, layering, validation, durable settings |
 | `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
 | `src/checkpoints/` | Private bounded snapshots, completeness tracking, and exact-ID rewind |

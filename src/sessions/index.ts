@@ -576,6 +576,20 @@ async function writeSessionEvents(
     const firstLine = lines.length;
     const encode = (event: SessionEvent) => {
       let line = JSON.stringify(event);
+      if (event.runtimeInterrupted !== undefined && event.content && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+        // Reserve room for the visible reasoning marker before fitting the answer.
+        const marker = "\n…[response truncated to fit the session event limit]";
+        const base = { ...event, content: marker, reasoning: event.reasoning ? REASONING_EVENT_MARKER : undefined };
+        let low = 0;
+        let high = event.content.length;
+        while (low < high) {
+          const middle = Math.ceil((low + high) / 2);
+          if (Buffer.byteLength(JSON.stringify({ ...base, content: event.content.slice(0, middle) + marker })) <= MAX_EVENT_BYTES) low = middle;
+          else high = middle - 1;
+        }
+        if (low < event.content.length) event.content = event.content.slice(0, low) + marker;
+        line = JSON.stringify(event);
+      }
       if (event.reasoning && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
         event.reasoning = boundedReasoning(event, MAX_EVENT_BYTES);
         line = JSON.stringify(event);
@@ -803,7 +817,7 @@ export function summarizeTokenUsage(events: readonly SessionEvent[]): SessionTok
   const result: SessionTokenUsage = { reported: {}, estimated: {}, legacy: {}, availability: "unavailable" };
   const add = (target: Record<string, number>, source: unknown) => {
     if (!isPlainObject(source)) return;
-    for (const key of ["promptTokens", "completionTokens", "totalTokens"]) {
+    for (const key of ["promptTokens", "completionTokens", "totalTokens", "cachedInputTokens", "reasoningOutputTokens"]) {
       const value = source[key];
       if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
         target[key] = (target[key] ?? 0) + value;

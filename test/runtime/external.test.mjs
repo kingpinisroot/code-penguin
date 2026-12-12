@@ -263,12 +263,20 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
         assert.equal((await request("/api/stop", { id: data.id })).status, 200);
       }
     });
-    assert.equal(stopped.at(-1).data.stopped, true);
+    assert.deepEqual(stopped.at(-1).data, { code: 0, stopped: true });
+    assert.equal(stopped.filter(({ type }) => type === "finished").length, 1);
+    assert.ok(!stopped.some(({ type }) => type === "error"));
     assert.ok(stopped.some(({ type, data }) => type === "message" && data.reasoning === "Summary only."));
     assert.equal((await request("/api/run", { runtime: "penguin", session, prompt: "Switch runtime" })).status, 400);
     if (runtime === "codex") {
       const crashed = await run({ prompt: "Disconnect", session });
       assert.equal(crashed.at(-1).data.code, 1);
+      const repeat = await run({ prompt: "Disconnect", session }, async ({ type, data }) => {
+        if (type === "approval") await request("/api/approval", { id: data.id, allow: false });
+      });
+      assert.equal(repeat.at(-1).data.stopped, true);
+      assert.ok(repeat.some(({ type, data }) => type === "approval" && data.tool === "Repeat interrupted request"));
+      assert.equal(idOf(repeat), undefined);
       const recovered = await run({ prompt: "Recover", session });
       assert.equal(recovered.at(-1).data.code, 0);
     }

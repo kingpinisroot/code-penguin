@@ -129,6 +129,8 @@ export interface LoopResult {
 }
 
 export interface TokenUsage {
+  cachedInputTokens?: number;
+  reasoningOutputTokens?: number;
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
@@ -174,20 +176,24 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
 
   const files = await memory.loadPromptFiles(workspace, opts.penguinHome, opts.projectContext?.loadInstructionFiles !== false);
   const provider = await resolveLoopProvider(opts, env);
-  const allTools = await prepareTools(opts, sandbox);
-  const tools =
-    permissionMode === "plan"
-      ? allTools.filter(({ spec }) => plan.isAllowed(spec.name, "plan"))
-      // A read-only sandbox can still run read-only shell commands, but there
-      // is no reason to advertise mutation tools that are guaranteed to fail.
-      : sandbox.getMode() === "read-only"
-        ? allTools.filter(({ spec }) => !EDIT_TOOLS.has(spec.name))
-        : allTools;
-  const toolSpecs: ProviderToolSpec[] = tools.map(({ spec }) => ({
-    name: spec.name,
-    description: spec.description,
-    inputSchema: spec.inputSchema,
-  }));
+  const availableTools = async () => {
+    const allTools = await prepareTools(opts, sandbox);
+    const tools =
+      permissionMode === "plan"
+        ? allTools.filter(({ spec }) => plan.isAllowed(spec.name, "plan"))
+        // A read-only sandbox can still run read-only shell commands, but there
+        // is no reason to advertise mutation tools that are guaranteed to fail.
+        : sandbox.getMode() === "read-only"
+          ? allTools.filter(({ spec }) => !EDIT_TOOLS.has(spec.name))
+          : allTools;
+    const toolSpecs: ProviderToolSpec[] = tools.map(({ spec }) => ({
+      name: spec.name,
+      description: spec.description,
+      inputSchema: spec.inputSchema,
+    }));
+    return { tools, toolSpecs };
+  };
+  let { tools, toolSpecs } = await availableTools();
   const layers = buildPromptLayers({
     workspace, permission: permissionMode,
     isolation: sandbox.getMode() === "off"
@@ -247,6 +253,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         break;
       }
       turns++;
+      if (turns > 1 && opts.mcpManager) ({ tools, toolSpecs } = await availableTools());
       // Run compact hook before compaction
       await hooks.run("compact", { turns, messageCount: messages.length, workspace, prompt: opts.prompt }, opts.signal).catch(() => undefined);
       if (opts.signal?.aborted) {

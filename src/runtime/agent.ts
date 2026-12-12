@@ -1,4 +1,7 @@
 import type { ResponseMetadata, ToolApprovalRequest } from "../core/loop.js";
+import type { MainOptions } from "../cli.js";
+import type { SessionEvent } from "../sessions/index.js";
+import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
 
 export type RuntimeId = "penguin" | "codex" | "antigravity";
@@ -14,8 +17,10 @@ export interface RuntimeModel {
   id: string;
   name: string;
   defaultModel: boolean;
+  provider?: string;
   efforts: string[];
   defaultEffort?: string;
+  inputModalities?: string[];
 }
 
 export interface RuntimeSelection {
@@ -30,14 +35,42 @@ export interface RuntimeConfiguration {
   efforts: Array<{ id: string; name: string }>;
 }
 
-export interface RuntimeLink {
-  runtime: ExternalRuntimeId;
+export interface RuntimeSession {
+  runtime: RuntimeId;
   threadId: string;
 }
 
+export interface RuntimeLink extends RuntimeSession {
+  runtime: ExternalRuntimeId;
+}
+
+export interface RuntimeTerminal {
+  state: "completed" | "cancelled" | "failed";
+  code: number;
+  error?: string;
+  stopReason?: "max-turns" | "truncated";
+}
+export type RuntimeInteraction = ToolApprovalRequest & {
+  kind: "input" | "elicitation" | "permission";
+};
+export interface InteractionResponse {
+  allow: boolean;
+  remember?: boolean;
+  answers?: Record<string, string[]>;
+  content?: Record<string, unknown>;
+}
+
 export type RuntimeEvent =
-  | { type: "text" | "reasoning"; delta: string }
-  | { type: "activity"; id: string; name: string; status: string; output?: string }
+  | { type: "session"; session: RuntimeSession }
+  | { type: "terminal"; result: RuntimeTerminal }
+  | { type: "start"; turn: number }
+  | { type: "message"; event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }
+  | { type: "preview"; event: SessionEvent; turn: number }
+  | { type: "status"; status: unknown }
+  | { type: "notice"; name: string; data: unknown }
+  | { type: "text" | "reasoning"; delta: string; turn?: number; snapshot?: boolean }
+  | { type: "activity"; id: string; name: string; status: string; output?: string;
+      nativeEvent?: { type: string; data: unknown } }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };
 
@@ -51,6 +84,11 @@ export interface RuntimeMcpHttpServer {
 export interface RuntimeTurn {
   cwd: string;
   threadId?: string;
+  previousTurnId?: string;
+  onTurnId?(id: string): Promise<void>;
+  native?: MainOptions;
+  skills?: Array<{ name: string; instructions: string }>;
+  interact?(request: RuntimeInteraction): Promise<InteractionResponse>;
   policy: RuntimePolicy;
   selection?: RuntimeSelection;
   prompt: string;
@@ -68,13 +106,69 @@ export interface RuntimeTurn {
   onSteer(handler: ((text: string) => Promise<boolean>) | undefined): void;
 }
 
-export interface AgentRuntime {
-  id: ExternalRuntimeId;
+export interface RuntimeDescriptor {
+  id: RuntimeId;
   label: string;
-  command: string;
-  loginCommand: string;
-  models?(cwd: string): Promise<RuntimeModel[]>;
-  run(turn: RuntimeTurn): Promise<void>;
+  command?: string;
+  loginCommand?: string;
+  session: "local" | "vendor";
+  modelSource: "provider" | "catalog" | "session";
+  mcp: "local" | "vendor" | "shared-https";
+  capabilities: CapabilityAdapter;
+  steering: boolean;
+  features: {
+    requiresWorkspace: boolean;
+    localTools: boolean;
+    commands: boolean;
+    regenerate: boolean;
+  };
+  models(cwd: string, context?: {
+    configuration?: RuntimeConfiguration;
+    providers(): Promise<RuntimeModel[]>;
+  }): Promise<RuntimeModel[]>;
+}
+
+export interface AgentRuntime extends RuntimeDescriptor {
+  run(turn: RuntimeTurn): Promise<RuntimeTerminal>;
+}
+
+export function defineRuntime(adapter: RuntimeDescriptor & {
+  run(turn: RuntimeTurn): Promise<void | RuntimeTerminal>;
+}): AgentRuntime {
+  return {
+    ...adapter,
+    async run(turn) {
+      let result: RuntimeTerminal;
+      try {
+        turn.signal.throwIfAborted();
+        if (turn.threadId !== undefined && !/^[\w.:-]{1,256}$/.test(turn.threadId)) throw new Error("Invalid saved thread ID.");
+        let started = false;
+        result = await adapter.run({
+          ...turn,
+          async onThread(threadId) {
+            if (!/^[\w.:-]{1,256}$/.test(threadId) || (turn.threadId && threadId !== turn.threadId)) {
+              throw new Error("The runtime returned an invalid session identifier.");
+            }
+            await turn.onThread(threadId);
+            turn.onEvent({ type: "session", session: { runtime: adapter.id, threadId } });
+          },
+          onEvent(event) {
+            if (event.type === "start") started = true;
+            if (!started && (event.type === "text" || event.type === "reasoning")) {
+              started = true;
+              turn.onEvent({ type: "start", turn: event.turn ?? 1 });
+            }
+            turn.onEvent(event);
+          },
+        }) ?? { state: "completed", code: 0 };
+      } catch (error) {
+        result = { state: "failed", code: 1, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (turn.signal.aborted) result = { state: "cancelled", code: 0 };
+      turn.onEvent({ type: "terminal", result });
+      return result;
+    },
+  };
 }
 
 export function isExternalRuntime(value: unknown): value is ExternalRuntimeId {

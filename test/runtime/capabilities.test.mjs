@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { capabilityInventory, CapabilityStore, resolveCapabilities, nativeCapabilities, codexCapabilities,
+  acpCapabilities } from "../../src/runtime/capabilities.ts";
+import { prepareRuntimeMcp } from "../../src/desktop/runtime-mcp.ts";
+import { runtimes } from "../../src/runtime/registry.ts";
+import { startDesktop } from "../../src/desktop/server.ts";
+
+const skill = { id: "guide", name: "Guide", description: "Fixture", instructions: "private-body" };
+const config = {
+  skills: [skill], hooks: [{ event: "stop", command: "secret-hook-command" }],
+  mcpServers: {
+    safe: { transport: "http", url: "https://example.test", shareWithAntigravity: true },
+    unsafe: { transport: "http", url: "http://example.test", shareWithAntigravity: true },
+    private: { transport: "stdio", command: "not-shared" },
+  },
+};
+
+test("runtime activation honors dependency, conflict, trust, permissions and vendor ownership", async () => {
+  const plugin = { id: "p", name: "p", enabled: true, compatible: true, permissions: ["commands.register"],
+    grantedPermissions: ["commands.register"], commands: [{ name: "p", skillId: "guide" }] };
+  const entries = capabilityInventory(config, [{ ...skill, id: "external", trusted: false, sourcePath: "/external" }],
+    [plugin, { ...plugin, id: "missing", grantedPermissions: [] }], new Set(["safe", "unsafe"]));
+  const resolve = (adapter, choices) => Object.fromEntries(resolveCapabilities(entries, adapter, choices).map((entry) => [entry.id, entry]));
+  const native = resolve(nativeCapabilities, { "skill:guide": false });
+  assert.equal(native["plugin:p"].reason, "dependency");
+  assert.equal(native["plugin:missing"].reason, "missing-permission");
+  assert.equal(native["skill:external"].reason, "untrusted");
+  assert.equal(resolve(nativeCapabilities)["plugin:p"].state, "active");
+  assert.equal(resolve(codexCapabilities)["skill:guide"].reason, "opt-in");
+  assert.equal(resolve(codexCapabilities)["mcp:safe"].state, "vendor-managed");
+  const acp = resolve(acpCapabilities);
+  assert.equal(acp["mcp:unsafe"].state, "unsupported");
+  assert.equal(acp["mcp:private"].state, "unsupported");
+  assert.equal(acp["mcp:safe"].state, "active");
+  const shared = await prepareRuntimeMcp(runtimes.antigravity, new Set(["mcp:safe"]), config.mcpServers,
+    { oauth: async () => "fixture-oauth" });
+  assert.deepEqual(shared.shared.map(({ name }) => name), ["safe"]);
+  assert.equal(shared.shared[0].headers[0].value, "Bearer fixture-oauth");
+  const duplicate = capabilityInventory({ skills: [skill, skill] }, [], []);
+  assert.equal(resolveCapabilities(duplicate, nativeCapabilities)[0].reason, "conflict");
+  entries[0].conflicts = ["mcp:safe"];
+  const conflict = resolve(nativeCapabilities);
+  assert.equal(conflict["skill:guide"].reason, "conflict");
+  assert.equal(conflict["plugin:p"].reason, "dependency");
+});
+
+test("desktop resolves persisted choices per runtime and workspace without returning commands, credentials or instructions", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-activation-"));
+  const home = join(root, "home");
+  const workspace = join(root, "work");
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = home;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(root, { force: true, recursive: true });
+  });
+  const peer = new URL("./peer.mjs", import.meta.url).pathname;
+  const oldPath = process.env.PATH;
+  process.env.PATH = root + ":" + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  await writeFile(join(root, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  const prefs = { skills: [skill], hooks: config.hooks, mcp: { safe: { ...config.mcpServers.safe, authType: "bearer", authToken: "encrypted-private" } } };
+  const { server, url } = await startDesktop({ cwd: workspace, preferences: { get: () => prefs, keyStorage: () => true } });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { origin, hash } = new URL(url);
+  const api = (path, method = "GET", data) => fetch(origin + path, { method, body: JSON.stringify(data),
+    headers: { Origin: origin, "Content-Type": "application/json", "X-Penguin-Token": hash.slice(1) } });
+  const list = async (runtime) => (await (await api("/api/capabilities?includeInactive=true&runtime=" + runtime)).json()).entries;
+  const toggle = async (runtime, id, enabled) => api("/api/capabilities", "PATCH", { runtime, id, enabled });
+  const entries = await list("penguin");
+  const hook = entries.find(({ type }) => type === "hook");
+  assert.doesNotMatch(JSON.stringify(entries), /private-body|secret-hook-command|encrypted-private/);
+  assert.equal((await toggle("penguin", "skill:guide", false)).status, 200);
+  assert.equal((await toggle("penguin", hook.id, false)).status, 200);
+  assert.equal((await toggle("codex", "skill:guide", true)).status, 200);
+  assert.equal((await toggle("antigravity", "mcp:safe", false)).status, 200);
+  assert.equal((await toggle("antigravity", hook.id, true)).status, 409);
+  assert.equal((await toggle("codex", "mcp:safe", true)).status, 409);
+  assert.equal((await list("penguin")).find(({ id }) => id === "skill:guide").reason, "user");
+  assert.equal((await list("codex")).find(({ id }) => id === "skill:guide").state, "active");
+  assert.equal((await list("antigravity")).find(({ id }) => id === "mcp:safe").state, "disabled");
+  assert.equal((await list("penguin")).find(({ id }) => id === "mcp:safe").state, "active");
+  const commands = async () => (await (await api("/api/commands")).json()).commands.map(({ name }) => name);
+  assert.ok(!(await commands()).includes("guide"));
+  assert.equal((await toggle("penguin", "skill:guide", true)).status, 200);
+  assert.ok((await commands()).includes("guide"));
+  const state = await new CapabilityStore(home, workspace, "penguin").read();
+  assert.equal(state[hook.id], false);
+  assert.deepEqual(await new CapabilityStore(home, root, "penguin").read(), {});
+  for (const file of await readdir(join(home, "capabilities"))) {
+    assert.doesNotMatch(await readFile(join(home, "capabilities", file), "utf8"), /private-body|secret-hook-command|encrypted-private/);
+  }
+  const descriptors = (await (await api("/api/runtimes")).json()).descriptors;
+  assert.deepEqual(descriptors.map(({ id }) => id), Object.keys(runtimes));
+  const boot = await (await api("/api/bootstrap")).json();
+  assert.equal(boot.capabilities.activeByRuntime.codex, 1);
+  const run = await api("/api/run", "POST", { runtime: "codex", prompt: "skill" });
+  assert.match(await run.text(), /private-body/);
+  prefs.skills = [{ ...skill, instructions: "changed" }];
+  assert.equal((await list("codex")).find(({ id }) => id === "skill:guide").reason, "opt-in");
+  const interactive = await api("/api/run", "POST", { runtime: "codex", prompt: "interactive" });
+  const events = [];
+  let buffer = "";
+  for await (const chunk of interactive.body.pipeThrough(new TextDecoderStream())) {
+    const lines = (buffer + chunk).split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      const { type, data } = JSON.parse(line);
+      events.push(type);
+      if (type !== "approval") continue;
+      const fields = data.kind === "input" ? { answers: { q: ["blue"] } } : { content: { yes: true } };
+      assert.equal((await api("/api/approval", "POST", { id: data.id, allow: true, ...fields })).status, 200);
+    }
+  }
+  assert.deepEqual(events.filter((type) => type.startsWith("approval")), ["approval", "approval_closed", "approval", "approval_closed"]);
+  assert.ok(!events.includes("error"));
+});
