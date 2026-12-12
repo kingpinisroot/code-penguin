@@ -2,7 +2,8 @@ import { prepareRuntimeMcp, sharedMcpNames } from "./runtime-mcp.js";
 import { capabilityInventory, CapabilityStore, resolveCapabilities } from "../runtime/capabilities.js";
 import type { AgentRuntime, InteractionResponse, RuntimeTerminal } from "../runtime/agent.js";
 import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../runtime/registry.js";
-import { externalChatMessage, runRuntimeChat } from "./runtime-chat.js";
+import { buildHandoff, openHandoff } from "./handoff.js";
+import { runRuntimeChat } from "./runtime-chat.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -19,7 +20,7 @@ import { modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { mcpCatalog } from "../mcp/catalog.js";
 import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
@@ -33,7 +34,7 @@ import { parseSkillMarkdown } from "../plugins/markdown.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
-import { chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
+import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { RequestError, record } from "./request.js";
@@ -527,6 +528,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         .filter((entry) => entry.state === "active").map(({ id }) => id));
       return { entries, discovered, resolve, store, activeIds };
     };
+    const runtimeMcp = (runtime: AgentRuntime, ids: Set<string>, cwd: string, preferences: DesktopPreferences,
+      unavailable: (name: string) => void) => prepareRuntimeMcp(runtime, ids, desktopOverrides(preferences).mcpServers, {
+        token: settings.preferences && ((name) => settings.preferences!.mcpAuthToken(name, cwd)),
+        oauth: (name) => oauthCredential(name, cwd), unavailable,
+      });
     const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
       const inventory = await inventoryFor(config, plugins, runWorkspace, runPrefs);
@@ -699,15 +705,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     const sessionPayload = (session: Awaited<ReturnType<typeof sessionById>>) => {
       const { filePath: _filePath, ...data } = session;
-      const external = runtimeLink(data.events);
-      const events = data.events.filter((event) => !(event.type === "meta" && (event.id === session.id || event.runtimeLink)));
+      const source = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+      const segments = session.runtimeSegments;
+      const current = segments.at(-1)!;
+      // Preserve canonical event indexes without exposing vendor identifiers.
+      const events = source.map(({ runtimeLink: _legacy, runtimeSegments: _private, ...event }) => event);
       const { runPrefs, runWorkspace } = chatContext(undefined, session);
-      const timeline = external ? events.flatMap((event, index) => {
-        const message = externalChatMessage(session.id, event, index);
-        return message ? [message] : [];
-      }) : chatTimeline(session.id, events);
+      const newestFirst = [...segments].reverse();
+      const timeline = chatTimeline(session.id, events).map((item) => {
+        const owner = newestFirst.find((segment) => segment.startEventIndex <= item.eventIndex)!;
+        return segmentMessage(item, events[item.eventIndex], owner.runtime, segments.length > 1, owner !== current);
+      });
       return {
-        ...data, runtime: external?.runtime ?? defaultRuntime.id, events, settings: desktopChatSettings(events, runPrefs),
+        ...data, runtime: current.runtime, events, settings: desktopChatSettings(source, runPrefs),
+        runtimeSegments: segments.map(({ threadId: _private, ...segment }, index) => ({
+          ...segment, settings: desktopChatSettings(source.slice(segment.startEventIndex, segments[index + 1]?.startEventIndex), runPrefs),
+        })),
         timeline, tokenUsage: summarizeTokenUsage(events),
         workspaceFolder: runWorkspace,
       };
@@ -1358,6 +1371,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       deleting = true;
       try {
         const session = await sessionById(variantRoute[1]);
+        if (Number(eventIndex) < (runtimeLink(session.events)?.startEventIndex ?? 0)) {
+          throw new RequestError(400, "Previous segments are read-only.");
+        }
         if (!await selectResponseVariant(session, Number(eventIndex), Number(variant))) {
           throw new RequestError(404, "Response variant not found.");
         }
@@ -1416,16 +1432,94 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     const modelSelectionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/model-selection$/i);
-    if (request.method === "DELETE" && modelSelectionRoute) {
+    if ((request.method === "DELETE" || request.method === "PATCH") && modelSelectionRoute) {
+      const selection = request.method === "PATCH" ? await bodyOf(request) : undefined;
       if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
-        const session = await sessionById(modelSelectionRoute[1]);
-        const release = await claimSession(session.id, randomUUID());
-        try { await appendSessionEvent(session, { type: "meta", chatSettings: { model: null } }); }
-        finally { await release(); }
-        json(response, { model: null });
+        const release = await claimSession(modelSelectionRoute[1], randomUUID());
+        try {
+          const session = await sessionById(modelSelectionRoute[1]);
+          if (session.runtimeSegments.at(-1)?.runtime !== defaultRuntime.id) {
+            throw new RequestError(400, "Choose a model from the active runtime.");
+          }
+          let model: ChatSettings["model"] = null;
+          if (selection) {
+            if (typeof selection.provider !== "string" || typeof selection.model !== "string") {
+              throw new RequestError(400, "Choose a provider and model.");
+            }
+            const { runPrefs } = chatContext(undefined, session);
+            assertModelSelection(runPrefs, selection.provider, selection.model);
+            model = { provider: selection.provider, model: selection.model };
+          }
+          await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
+          json(response, { model });
+        } finally { await release(); }
       } finally { deleting = false; }
+      return;
+    }
+    const switchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/runtime$/i);
+    if (switchRoute && request.method === "POST") {
+      const input = await bodyOf(request);
+      const runtime = runtimeFor(input.runtime);
+      if (!runtime) throw new RequestError(400, "Choose a supported runtime.");
+      if (active || deleting) throw new RequestError(409, "Stop the current turn before switching runtimes.");
+      const id = randomUUID();
+      const abort = new AbortController();
+      active = { id, abort };
+      response.on("close", () => abort.abort());
+      let release: (() => Promise<void>) | undefined;
+      try {
+        release = await claimSession(switchRoute[1], id);
+        const session = await sessionById(switchRoute[1]);
+        const previous = runtimeLink(session.events);
+        if ((previous?.runtime ?? defaultRuntime.id) === runtime.id) {
+          json(response, sessionPayload(session));
+          return;
+        }
+        const { runPrefs, runWorkspace, project } = chatContext(undefined, session);
+        if (runWorkspace !== session.workspace) throw new RequestError(400, "Restore the original workspace before switching.");
+        const config = await chatConfig(runWorkspace, runPrefs);
+        const preset = input.permissionPreset ?? chatSettings(session.events).permissionPreset ?? activePermissionPreset(runPrefs, config);
+        const segmentSettings: ChatSettings = {};
+        if (runtime.modelSource === "provider" && input.runtimeSelection !== undefined) {
+          const { provider, model, effort } = record(input.runtimeSelection);
+          const owner = provider ?? modelSelection(config, runPrefs).provider;
+          if (typeof owner !== "string" || typeof model !== "string" || (effort !== undefined && !isReasoningMode(effort))) {
+            throw new RequestError(400, "Choose a valid provider, model and reasoning effort.");
+          }
+          assertModelSelection(runPrefs, owner, model);
+          segmentSettings.model = { provider: owner, model };
+          if (isReasoningMode(effort)) segmentSettings.reasoning = effort;
+        }
+        const plan = await planRuntimeTurn({ runtime, input: { permissionPreset: preset,
+          runtimeSelection: input.runtimeSelection, reasoning: segmentSettings.reasoning },
+          config, runPrefs, savedChat: segmentSettings, requestedSession: session, runWorkspace,
+          workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments: session.attachments,
+          readOnlyCommand: false, isChatRun: true, key: settings.preferences?.key });
+        if (plan.policy === "full-access" && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
+          throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.");
+        }
+        const inventory = runtime.mcp === "shared-https"
+          ? await inventoryFor(config, await pluginRegistry.list(), runWorkspace, runPrefs) : undefined;
+        const mcp = inventory
+          ? await runtimeMcp(runtime, await inventory.activeIds(runtime), runWorkspace, runPrefs, () => {})
+          : { shared: [], secrets: [] };
+        const handoff = buildHandoff(session.events, mcp.secrets);
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
+        const opened = await openHandoff(runtime, session.id, runWorkspace, handoff, plan.runtimeSelection,
+          mcp.shared, mcp.secrets, signal);
+        signal.throwIfAborted();
+        await appendRuntimeSegment(session, { runtime: runtime.id, label: runtime.label, threadId: opened.threadId },
+          handoff, { ...segmentSettings, permissionPreset: plan.permissionPreset, runtimeSelection: plan.runtimeSelection,
+            runtimeConfiguration: opened.configuration });
+        await release();
+        release = undefined;
+        json(response, sessionPayload(session));
+      } finally {
+        try { await release?.(); }
+        finally { active = undefined; }
+      }
       return;
     }
     const permissionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/permission$/i);
@@ -1525,18 +1619,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const runtime = runtimeFor(input.runtime ?? previousRuntime);
     if (!runtime || (!isChatRun && !runtime.features.localTools)) throw new RequestError(400, "Choose a supported chat runtime.");
     if (requestedSession && runtime.id !== previousRuntime) {
-      throw new RequestError(400, "Start a new chat to change its runtime.");
+      throw new RequestError(400, "Switch the active runtime segment before sending.");
     }
     if (!runtime.features.regenerate && (regenerateRoute || continueSession)) {
       throw new RequestError(400, "Send a follow-up to continue this runtime conversation.");
     }
     let regenerateAt: number | undefined;
     if (regenerateRoute) {
-      if (!Number.isInteger(input.eventIndex) || !requestedSession || !isResponseAnchor(requestedSession.events[Number(input.eventIndex)])) {
+      if (!Number.isInteger(input.eventIndex) || Number(input.eventIndex) < (savedRuntime?.startEventIndex ?? 0) || !requestedSession || !isResponseAnchor(requestedSession.events[Number(input.eventIndex)])) {
         throw new RequestError(400, "Choose an assistant response to regenerate.");
       }
       regenerateAt = Number(input.eventIndex);
-      if (!messagesFromEvents(requestedSession.events, regenerateAt).some((message) => message.role === "user")) {
+      if (!runtimeMessages(requestedSession.events, regenerateAt).some((message) => message.role === "user")) {
         throw new RequestError(400, "The selected response has no preceding user message to regenerate.");
       }
     }
@@ -1559,7 +1653,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     let messageAttachments: SourceReference[] = [];
     let initialTool: ProviderToolCall | undefined;
     const resumedCommand = continueSession && requestedSession
-      ? selectedSessionEvents(requestedSession.events, regenerateAt).reverse().find(({ event }) => event.type === "user")?.event.command?.name
+      ? selectedSessionEvents(requestedSession.events, regenerateAt).reverse().find(({ event, eventIndex }) =>
+        eventIndex >= (savedRuntime?.startEventIndex ?? 0) && event.type === "user")?.event.command?.name
       : undefined;
     let readOnlyCommand = resumedCommand === "plan" || resumedCommand === "review";
     if (isChatRun) {
@@ -1580,14 +1675,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           if (!selectedCommand) throw new RequestError(400, `Unknown or unavailable command: /${slash.name}.`);
           command = { name: selectedCommand.name, skillId: selectedCommand.skillId };
           if (selectedCommand.kind === "continue") {
-            const history = requestedSession && sessionHistory(requestedSession.messages);
+            const history = requestedSession && sessionHistory(runtimeMessages(requestedSession.events));
             if (!history || !history.some((message) => message.role === "user")) {
               throw new RequestError(400, "Choose a conversation with a user message to continue.");
             }
             const hasAttachments = Array.isArray(input.attachments) && input.attachments.length > 0;
             continueSession = !slash.args && !hasAttachments && history.at(-1)?.role !== "assistant";
             prompt = slash.args || (continueSession ? "" : "Continue from where you left off.");
-            const previous = selectedSessionEvents(requestedSession!.events).reverse().find(({ event }) => event.type === "user")?.event.command?.name;
+            const previous = selectedSessionEvents(requestedSession!.events).reverse().find(({ event, eventIndex }) =>
+              eventIndex >= (savedRuntime?.startEventIndex ?? 0) && event.type === "user")?.event.command?.name;
             readOnlyCommand = previous === "plan" || previous === "review";
             if (readOnlyCommand) command.name = previous!;
           } else if (selectedCommand.kind === "plan" || selectedCommand.kind === "review") {
@@ -1640,7 +1736,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const plugins = await pluginRegistry.list();
     const inventory = await inventoryFor(config, plugins, runWorkspace, runPrefs);
     const capabilityIds = await inventory.activeIds(runtime);
-    const history = requestedSession ? messagesFromEvents(requestedSession.events, regenerateAt) : [];
+    const history = requestedSession ? runtimeMessages(requestedSession.events, regenerateAt) : [];
     const attachments = [...new Map([
       ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
     ].map((source) => [source.path, source])).values()];
@@ -1682,7 +1778,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     let release: (() => Promise<void>) | undefined;
     let terminal: RuntimeTerminal;
     try {
-      if (requestedSession) release = await claimSession(requestedSession.id, id);
+      if (requestedSession) {
+        release = await claimSession(requestedSession.id, id);
+        const latest = runtimeLink((await sessionById(requestedSession.id)).events);
+        if (latest?.runtime !== savedRuntime?.runtime || latest?.startEventIndex !== savedRuntime?.startEventIndex || latest?.threadId !== savedRuntime?.threadId) {
+          throw new RequestError(409, "The active runtime changed. Reload this chat.");
+        }
+      }
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
       send("started", { id, command, regenerateAt, runtime: runtime.id, permissionPreset, policy });
@@ -1709,13 +1811,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         return pending;
       };
       const runOverrides = desktopOverrides(runPrefs);
-      const mcp = await prepareRuntimeMcp(runtime, capabilityIds, runOverrides.mcpServers, {
-        token: settings.preferences && ((name) => settings.preferences!.mcpAuthToken(name, runWorkspace)),
-        oauth: (name) => oauthCredential(name, runWorkspace),
-        unavailable(name) {
-          if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
-          send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
-        },
+      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, runPrefs, (name) => {
+        if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
+        send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
       });
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
       terminal = await runRuntimeChat({

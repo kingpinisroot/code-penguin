@@ -280,8 +280,9 @@ const runtimeNames = {};
 const activeRuntime = () => state.session?.runtime || state.draftRuntime || "penguin";
 const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
 const vendorDrafts = new Map();
-const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key;
-const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id]);
+const segmentStart = () => state.session?.runtimeSegments?.at(-1)?.startEventIndex ?? 0;
+const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key + ":" + segmentStart();
+const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id, segmentStart()]);
 const catalog = () => state.catalog?.key === catalogKey() ? state.catalog : undefined;
 const providerRuntime = () => runtimeInfo()?.modelSource === "provider";
 const sessionRuntime = () => runtimeInfo()?.modelSource === "session";
@@ -360,7 +361,7 @@ function renderRuntime() {
   $("runtime-note").textContent = !info.installed ? `Install ${info.label} and sign in with ${info.loginCommand}.`
     : info.features.requiresWorkspace && !activeProject()?.workspace ? "Choose a workspace folder first."
     : `${count} active capabilities · ${info.steering ? "Supports mid-turn guidance" : "Send between turns"}` +
-      (state.session ? " · Switch runtimes in a new chat" : "");
+      (state.session ? " · Switching shares a summary with the selected runtime" : "");
   renderPermission();
 }
 
@@ -432,7 +433,7 @@ function renderModelPicker() {
   } else {
     $("model-choices").replaceChildren(...visible.map((row) => {
       const control = button("", row.apply, "picker-row");
-      control.disabled = state.busy;
+      control.disabled = state.busy || state.operation;
       control.setAttribute("role", "option");
       control.dataset.model = row.key;
       control.setAttribute("aria-selected", String(Boolean(row.selected)));
@@ -740,9 +741,9 @@ function finishTool(tool, content) {
   tool.set(error ? "Failed" : "Completed", error || content, Boolean(error));
 }
 
-function assistantHeading(model) {
+function assistantHeading(model, runtime = activeRuntime()) {
   const heading = el("header");
-  heading.append(runtimeLogo(activeRuntime()), el("span", providerRuntime() ? "Code Penguin" : runtimeInfo().label, "author"));
+  heading.append(runtimeLogo(runtime), el("span", runtime === "penguin" ? "Code Penguin" : runtimeNames[runtime], "author"));
   if (model) heading.append(el("small", model, "response-model"));
   return heading;
 }
@@ -895,7 +896,7 @@ function storageNotice(item) {
 }
 
 function runtimeActivity(item) {
-  const tool = toolActivity({ name: runtimeInfo().label + " activity" });
+  const tool = toolActivity({ name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" });
   tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
   const warning = storageNotice(item);
   if (warning) tool.row.firstElementChild.append(warning);
@@ -914,7 +915,7 @@ function messageNode(item, model) {
     details.append(el("summary", "Conversation hand-off"), markdown(item.content));
     item0.append(details);
   } else {
-    if (isAssistant) item0.append(assistantHeading(modelIdentity(item, model)));
+    if (isAssistant) item0.append(assistantHeading(modelIdentity(item, model), item.runtime));
     if (item.command) item0.append(commandChip(item.command));
     if (item.attachments?.length) {
       const list = el("ul", undefined, "attachment-list");
@@ -998,8 +999,23 @@ function renderMessages(anchorIndex, activeReasoning) {
   const openTools = new Map();
   let previousTimestamp;
   for (const item of timeline) {
+    if (item.runtimeHandoff) {
+      for (const tool of openTools.values()) tool.set("Interrupted");
+      openTools.clear();
+      previousTimestamp = undefined;
+      const segment = state.session.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex);
+      const settings = segment.settings;
+      const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
+      const divider = el("details", undefined, "runtime-divider");
+      const summary = el("summary");
+      summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + segment.label),
+        el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
+      divider.append(summary, el("pre", item.content));
+      items.push(divider);
+      continue;
+    }
     if (item.role === "tool") {
-      if (runtimeInfo().session === "vendor") {
+      if ((item.runtime ?? activeRuntime()) !== "penguin") {
         items.push(runtimeActivity(item));
         continue;
       }
@@ -1035,7 +1051,7 @@ function renderMessages(anchorIndex, activeReasoning) {
     }
   }
   for (const tool of openTools.values()) tool.set("Interrupted");
-  const terminal = state.session?.events?.findLast((event) => event.runtimeState)?.runtimeState;
+  const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if (terminal === "running" || terminal === "failed") {
     items.push(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
       : "Connection interrupted. The runtime may have performed work before the disconnect."));
@@ -1432,7 +1448,7 @@ function resetChat(previousKey = composerKey()) {
     state.attachmentDrafts.delete(previousKey);
     state.drafts.delete(previousKey);
     effort.drafts.delete(previousKey);
-    for (const { id } of state.runtimes) vendorDrafts.delete(id + ":" + previousKey);
+    for (const { id } of state.runtimes) vendorDrafts.delete(id + ":" + previousKey + ":0");
   } else if ($("prompt").value) {
     state.drafts.set(previousKey, $("prompt").value);
   }
@@ -2065,7 +2081,7 @@ function renderModel() {
   const runtime = activeRuntime();
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
-    const model = latestModel(state.session?.events, state.liveModel)?.requestedModel;
+    const model = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
     $("provider-label").textContent = runtimeNames[runtime];
     $("model-label").textContent = selected?.name || (model ? formatModelName(model) : "Runtime default");
     const summary = $("model-picker").firstElementChild;
@@ -3012,7 +3028,7 @@ function renderPermission() {
   const choose = (id) => {
     picker.open = false;
     if (state.busy) return;
-    if (id === "full-access" && active !== "full-access") {
+    if (permissionShell(id) === "off" && active !== id) {
       modal("Enable Full Access?", "Enable Full Access", () => apply(id), [],
         `This allows ${runtimeNames[activeRuntime()]} to run anything on your computer without approval or sandbox restrictions. ${permissionNote(id)}`);
       return;
@@ -3038,34 +3054,60 @@ function renderPermission() {
   $("permission-mode").replaceChildren(...controls, note, configure);
 }
 
-$("runtime").onchange = () => {
-  const next = $("runtime").value;
-  const current = activeRuntime();
-  if (next === current) return;
-  if (state.busy || state.operation) {
-    $("runtime").value = current;
+async function switchRuntime(next, confirmed = false) {
+  const session = state.session;
+  const preset = activePermissionPreset();
+  const full = permissionShell(preset) === "off";
+  if (full && !confirmed) {
+    modal("Enable Full Access?", "Enable Full Access", () => switchRuntime(next, true), [],
+      `Allow ${runtimeNames[next]} to run without sandbox restrictions in this chat?`);
     return;
   }
-  const use = () => {
+  $("model-search").value = "";
+  closeSlash();
+  closeMentions();
+  if (!session) {
     state.draftRuntime = next;
-    $("model-search").value = "";
-    closeSlash();
-    closeMentions();
-    if (state.session) resetChat();
-    else renderModel();
+    renderModel();
     void loadRuntimeModels();
     updateCommandHint();
-  };
-  if (state.session) {
-    // A saved chat is bound to the runtime that owns its thread. Switching
-    // starts a fresh chat instead of corrupting the existing transcript.
-    $("model-picker").open = false;
-    $("runtime").value = current;
-    modal("Switch runtime?", "Start a new chat", use, [],
-      `This chat belongs to ${runtimeNames[current]}. Switching to ${runtimeNames[next]} starts a new chat; the current conversation stays saved.`);
     return;
   }
-  use();
+  state.busy = true;
+  state.tracking++;
+  $("model-picker").open = false;
+  $("run-status").textContent = `Handing off to ${runtimeNames[next]}…`;
+  syncControls();
+  try {
+    await permissionSave;
+    const target = state.runtimes.find(({ id }) => id === next);
+    const runtimeSelection = target.modelSource === "provider" && $("provider").value && $("model").value
+      ? { provider: $("provider").value, model: $("model").value } : undefined;
+    const updated = await request(`/api/sessions/${session.id}/runtime`, "POST", {
+      runtime: next, runtimeSelection, permissionPreset: full ? "full-access" : preset, confirmFullAccess: confirmed,
+    });
+    state.catalog = null;
+    effort.key = "";
+    effort.generation++;
+    effort.drafts.delete(session.id);
+    state.permission = updated.settings.permissionPreset;
+    state.draftRuntime = next;
+    selectSession(updated);
+    void loadRuntimeModels();
+  } catch (error) {
+    $("run-status").textContent = "Handoff failed";
+    notice(error.message);
+  } finally {
+    state.busy = false;
+    renderModel();
+    syncControls();
+  }
+}
+
+$("runtime").onchange = () => {
+  const next = $("runtime").value;
+  $("runtime").value = activeRuntime();
+  if (next !== activeRuntime() && !state.busy && !state.operation && !effort.saving) void switchRuntime(next);
 };
 
 $("model-search").oninput = renderModelPicker;
@@ -3655,18 +3697,27 @@ $("edit-attachments").onclick = () => sourceEditor(false);
 $("edit-project-sources").onclick = () => sourceEditor(true);
 async function selectChatModel() {
   const session = state.session;
-  if (session?.settings?.model) {
+  const selected = { provider: $("provider").value, model: $("model").value };
+  const segmented = session?.runtimeSegments?.length > 1;
+  if (segmented || session?.settings?.model) {
+    state.operation = true;
+    syncControls();
     try {
-      await request(`/api/sessions/${session.id}/model-selection`, "DELETE");
-      if (state.session?.id !== session.id) return;
-      session.settings.model = null;
+      const save = segmented && selected.provider && selected.model;
+      const { model } = await request(`/api/sessions/${session.id}/model-selection`, save ? "PATCH" : "DELETE", save ? selected : undefined);
+      if (state.session !== session) return;
+      session.settings.model = model;
+      if (segmented) session.runtimeSegments.at(-1).settings.model = model;
     } catch (error) {
       notice(error.message);
       renderModel();
       return;
+    } finally {
+      state.operation = false;
+      syncControls();
     }
   }
-  state.selected = { provider: $("provider").value, model: $("model").value };
+  state.selected = selected;
   renderModel();
 }
 
@@ -3880,7 +3931,7 @@ async function downloadSession(id) {
 $("export").onclick = () => { if (state.session) void downloadSession(state.session.id); };
 function contextSnapshot() {
   const runtime = activeRuntime();
-  const latest = latestModel(state.session?.events, state.liveModel);
+  const latest = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel);
   if (runtimeInfo()?.session === "vendor") {
     const selection = vendorSelection()?.model;
     const matching = latest?.providerId === runtime && (!selection || latest.requestedModel === selection);

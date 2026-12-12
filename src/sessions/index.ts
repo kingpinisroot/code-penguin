@@ -45,6 +45,8 @@ export interface SessionEvent {
   reverted?: "undo" | "discarded";
   command?: { name: string; skillId?: string };
   chatSettings?: ChatSettings;
+  runtimeSegments?: RuntimeLink[];
+  runtimeHandoff?: boolean;
   attachments?: SourceReference[];
   tool_calls?: Array<{
     id?: string;
@@ -58,20 +60,48 @@ export interface SessionEvent {
 }
 
 export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
-  const settings: ChatSettings = {};
-  for (const event of events) if (event.type === "meta" && event.chatSettings) Object.assign(settings, event.chatSettings);
+  let settings: ChatSettings = {};
+  for (const event of events) {
+    if (event.type !== "meta") continue;
+    if (event.runtimeSegments) settings = settings.goal ? { goal: settings.goal } : {};
+    if (event.chatSettings) Object.assign(settings, event.chatSettings);
+  }
   if (settings.model?.provider === "mock") settings.model = null;
   return settings;
 }
 
-export function runtimeLink(events: readonly SessionEvent[]): RuntimeLink | undefined {
+/** Event indexes exclude the JSONL file header. Legacy links never split a transcript. */
+export function runtimeSegments(events: readonly SessionEvent[], nativeId?: string): RuntimeLink[] {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
-    const link = event.type === "meta" ? (event.runtimeLink as Partial<RuntimeLink> | undefined) : undefined;
+    if (event.type !== "meta") continue;
+    if (event.runtimeSegments) return event.runtimeSegments;
+    const link = event.runtimeLink as Partial<RuntimeLink> | undefined;
     if (link && isExternalRuntime(link.runtime) && typeof link.threadId === "string" && link.threadId) {
-      return { runtime: link.runtime, threadId: link.threadId };
+      return [{ runtime: link.runtime, threadId: link.threadId, startEventIndex: 0,
+        label: link.runtime === "codex" ? "Codex" : "Antigravity" }];
     }
   }
+  return nativeId ? [{ runtime: "penguin", threadId: nativeId, startEventIndex: 0, label: "Penguin" }] : [];
+}
+
+export function runtimeLink(events: readonly SessionEvent[]) {
+  return runtimeSegments(events).at(-1);
+}
+
+/** Atomically publish both sides of the boundary, after the destination has accepted the handoff. */
+export async function appendRuntimeSegment(session: Session, target: Omit<RuntimeLink, "startEventIndex">,
+  handoff: string, settings: ChatSettings) {
+  const timestamp = nowIso();
+  const expected = session.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+  await writeSessionEvents(session, (events) => {
+    if (JSON.stringify(events) !== JSON.stringify(expected)) throw new Error("Chat changed during handoff. Reopen it and try again.");
+    const segments = runtimeSegments(events, session.id);
+    return [
+      { type: "system", role: "system", runtimeHandoff: true, content: handoff, timestamp },
+      { type: "meta", runtimeSegments: [...segments, { ...target, startEventIndex: events.length }], chatSettings: settings, timestamp },
+    ];
+  });
 }
 
 export interface SessionUsage {
@@ -117,6 +147,7 @@ export interface Session {
   attachments: SourceReference[];
   messages: SessionMessage[];
   events: SessionEvent[];
+  runtimeSegments: RuntimeLink[];
   usage: SessionUsage;
   /** Internal: absolute path of the session file. */
   readonly filePath: string;
@@ -340,9 +371,18 @@ function buildUsage(events: SessionEvent[]): SessionUsage {
   return { messageCount, toolCallCount, totalChars, lastActivity };
 }
 
-export function messagesFromEvents(events: SessionEvent[], end = events.length): SessionMessage[] {
+/** Only the bounded handoff and this segment belong to the target model's context. */
+export function runtimeMessages(events: SessionEvent[], end = events.length): SessionMessage[] {
+  const start = runtimeLink(events)?.startEventIndex ?? 0;
+  const messages = messagesFromEvents(events, end, start);
+  if (events[start]?.runtimeHandoff && messages[0]?.role === "system") messages[0].role = "user";
+  return messages;
+}
+
+export function messagesFromEvents(events: SessionEvent[], end = events.length, start = 0): SessionMessage[] {
   const messages: SessionMessage[] = [];
-  for (const { event: ev } of selectedSessionEvents(events, end)) {
+  for (const { event: ev, eventIndex } of selectedSessionEvents(events, end)) {
+    if (eventIndex < start) continue;
     if (ev.type === "meta" || !ev.role) continue;
     const msg: SessionMessage = { role: ev.role, content: ev.content ?? "" };
     if (ev.type === "user" && ev.attachments?.length) msg.attachments = ev.attachments;
@@ -434,6 +474,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     attachments: [...attachments],
     messages: [],
     events: [],
+    runtimeSegments: runtimeSegments([], id),
     usage: buildUsage([]),
     get filePath() {
       return sessionFilePath(home, id);
@@ -606,6 +647,8 @@ async function writeSessionEvents(
     const isSelectionOnly = saved.length === 1 && saved[0].variantSelection && !saved[0].runUsage;
     const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
       ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
+    // The header is a materialized index. Rebuild it from the canonical events on every write.
+    metaRecord.runtimeSegments = runtimeSegments(events, session.id);
     Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars });
     lines[0] = JSON.stringify(metaRecord);
     if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
@@ -620,6 +663,7 @@ async function writeSessionEvents(
 
     const initialMeta = creating ? saved[0] : session.events.find((item) => item.type === "meta" && item.id === session.id);
     session.events = initialMeta ? [initialMeta, ...events] : events;
+    session.runtimeSegments = metaRecord.runtimeSegments;
     session.messages = messagesFromEvents(events);
     session.updatedAt = updatedAt;
     session.usage = usage;
@@ -741,6 +785,7 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
       : [],
     messages: messagesFromEvents(events),
     events,
+    runtimeSegments: runtimeSegments(events, id),
     usage: buildUsage(events),
     get filePath() {
       return sessionFilePath(home, id);
@@ -856,7 +901,7 @@ export function exportSessionMarkdown(session: Session): string {
   for (const { event: ev } of selectedSessionEvents(session.events.filter((event) => !(event.type === "meta" && event.id === session.id)))) {
     if (ev.type === "meta") continue;
     const time = ev.timestamp ? ` (${ev.timestamp})` : "";
-    const role = ev.role ?? ev.type;
+    const role = ev.runtimeHandoff ? "Runtime handoff" : ev.role ?? ev.type;
     lines.push(`## ${role}${time}`);
     lines.push("");
     if (ev.type === "user" && ev.attachments?.length) {

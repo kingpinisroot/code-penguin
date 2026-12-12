@@ -5,11 +5,12 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
-import { appendSessionEvent, createSession } from "../../src/sessions/index.ts";
+import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
 
@@ -30,7 +31,10 @@ async function browserPage(t, profile) {
   t.after(async () => { child.kill(); await exited; });
   const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
     .catch(() => "")).split("\n")[0], "browser debugger");
-  const [page] = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const page = await waitFor(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+  }, "Chromium page target");
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await once(socket, "open");
   t.after(() => socket.close());
@@ -621,16 +625,12 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#send-hint")}.textContent`), "Enter to send · / for commands");
 
     await open("First chat");
-    // A saved chat can switch runtime, but only by starting a new chat.
+    // Runtime selection remains available on an idle saved chat.
     assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
     await click("#model-picker summary");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
       ["penguin", "codex", "antigravity"]);
-    await click('#runtime-tabs [data-runtime="codex"]');
-    await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Switch runtime?"`), "runtime switch confirmation");
-    assert.match(await evaluate(`document.querySelector("#dialog-body").textContent`), /starts a new chat/);
-    await click("#cancel");
-    assert.equal(await evaluate(`${get("#runtime")}.value`), "penguin");
+    await click("#model-picker summary");
     const mention = async (value, label) => {
       await evaluate(`(() => {
         const input = ${get("#prompt")};
@@ -897,4 +897,96 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await visible('.turn-notice[data-state="interrupted"]');
     assert.equal(await evaluate('document.querySelector(".message.assistant use").getAttribute("href")'), "#i-codex");
     assert.equal(await evaluate('document.querySelector("#run-status").textContent'), "Cancelled");
+  });
+
+test("one saved chat hands off from legacy Codex to Penguin to Antigravity and rolls back a failed switch",
+  { skip: (!executable || typeof WebSocket !== "function") && "Set PENGUIN_TEST_BROWSER to Chromium", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-switch-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const previous = { PATH: process.env.PATH, PENGUIN_HOME: process.env.PENGUIN_HOME };
+    t.after(async () => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rm(root, { force: true, recursive: true, maxRetries: 5 });
+    });
+    await Promise.all([mkdir(home), mkdir(workspace)]);
+    const peer = fileURLToPath(new URL("../runtime/peer.mjs", import.meta.url));
+    for (const command of ["codex", "agy"]) {
+      await writeFile(join(root, command), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+    }
+    process.env.PATH = root + ":" + previous.PATH;
+    process.env.PENGUIN_HOME = home;
+    const calls = [];
+    const provider = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      calls.push(JSON.parse(body));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "Decision: keep the original title." } }] }));
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    t.after(() => { provider.closeAllConnections(); provider.close(); });
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ model: { name: "fixture",
+      provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    const saved = await createSession({ workspace, penguinHome: home, model: "codex", title: "Shared window" });
+    await appendSessionEvent(saved, { type: "meta", runtimeLink: { runtime: "codex", threadId: "legacy" },
+      chatSettings: { permissionPreset: "read-only", runtimeSelection: { model: "old", effort: "high" } } });
+    await appendSessionEvent(saved, { type: "user", role: "user", content: "Review the release." });
+    await appendSessionEvent(saved, { type: "assistant", role: "assistant", content: "TODO: run checks.", reasoning: "hidden thinking" });
+    await appendSessionEvent(saved, { type: "tool", role: "tool", content: "Build successful." });
+    assert.equal(runtimeLink(saved.events).startEventIndex, 0);
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    const click = (selector) => evaluate(`document.querySelector('${selector}').click()`);
+    const ready = () => evaluate('document.querySelector("#new")?.disabled === false');
+    const switchTo = async (id) => {
+      await waitFor(ready, "idle");
+      await click("#model-picker > summary");
+      await click(`#runtime-tabs [data-runtime="${id}"]`);
+      await waitFor(ready, "handoff");
+      assert.equal(await evaluate('document.querySelector("#dialog").open'), false);
+    };
+    const run = async (prompt) => {
+      await evaluate(`document.querySelector("#prompt").value = ${JSON.stringify(prompt)};
+        document.querySelector("#composer").requestSubmit()`);
+      await waitFor(ready, "turn completion");
+    };
+    await send("Page.navigate", { url });
+    await waitFor(() => evaluate('!!document.querySelector(".session")'), "saved chat");
+    await click(".session");
+    await waitFor(() => evaluate('document.querySelector("#runtime").value === "codex"'), "legacy link");
+    await evaluate('document.querySelector("#prompt").value = "Draft"');
+    await switchTo("penguin");
+    assert.equal(await evaluate('document.querySelector("#runtime").value'), "penguin");
+    assert.equal(await evaluate('document.querySelector("#prompt").value'), "Draft");
+    assert.equal(await evaluate('document.querySelector("#permission-label").textContent'), "Read Only");
+    await run("Native follow-up");
+    assert.equal(calls.length, 1);
+    assert.match(JSON.stringify(calls[0].messages), /Build successful/);
+    assert.doesNotMatch(JSON.stringify(calls[0].messages), /hidden thinking|tool_call_id|"role":"tool"/);
+    await switchTo("antigravity");
+    assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
+    const handoff = JSON.parse((await readFile(join(workspace, "handoffs.jsonl"), "utf8")).trim());
+    assert.equal(handoff.acp, true);
+    assert.equal(handoff.input.length, 1);
+    assert.match(handoff.input[0].text, /keep the original title/);
+    await run("reject-handoff");
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
+      ["#i-codex", "#i-penguin", "#i-antigravity"]);
+    assert.equal(await evaluate('document.querySelectorAll(".runtime-divider").length'), 2);
+    assert.equal(await evaluate('document.querySelectorAll(".session").length'), 1);
+    assert.equal(await evaluate('document.querySelector("#breadcrumb").textContent'), "Shared window");
+    const before = await readFile(saved.filePath, "utf8");
+    await switchTo("codex");
+    assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
+    assert.match(await evaluate('document.querySelector("#alert").textContent'), /handoff/);
+    assert.equal(await readFile(saved.filePath, "utf8"), before);
+    const reloaded = await loadSession({ penguinHome: home, id: saved.id });
+    assert.deepEqual(runtimeSegments(reloaded.events).map(({ runtime }) => runtime), ["codex", "penguin", "antigravity"]);
+    assert.equal(runtimeLink(reloaded.events).runtime, "antigravity");
   });

@@ -5,14 +5,8 @@ import type { MainOptions } from "../cli.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
-import { chatMessage } from "./chat.js";
+import { chatMessage, segmentMessage } from "./chat.js";
 import type { PermissionPreset } from "./permissions.js";
-
-export function externalChatMessage(sessionId: string, event: SessionEvent, eventIndex: number) {
-  const message = chatMessage(sessionId, event, eventIndex, false);
-  if (message) message.actions = message.actions.filter((action) => action === "copy");
-  return message && { ...message, runtimeInterrupted: event.runtimeInterrupted === true };
-}
 
 export async function runRuntimeChat(options: {
   native?: MainOptions;
@@ -68,7 +62,7 @@ export async function runRuntimeChat(options: {
   let lastReasoning = "";
   let opened = false;
   let vendorTurnId: string | undefined;
-  const prior = session?.events.slice().reverse().find((event) => event.runtimeState);
+  const prior = session?.events.slice(previous?.startEventIndex).reverse().find((event) => event.runtimeState);
   const uncertain = !local && (prior?.runtimeState === "failed" || prior?.runtimeState === "running");
   if (uncertain) {
     options.send("log", "The last turn may have run before disconnecting. Check its effects before repeating any actions.");
@@ -84,7 +78,8 @@ export async function runRuntimeChat(options: {
       `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}`
     : options.prompt;
   function message(saved: { event: SessionEvent; eventIndex: number }, responseId?: string) {
-    options.send("message", { ...externalChatMessage(session!.id, saved.event, saved.eventIndex), responseId });
+    const view = chatMessage(session!.id, saved.event, saved.eventIndex, false);
+    if (view) options.send("message", { ...segmentMessage(view, saved.event, options.runtime.id, true), responseId });
   }
   const cleanRequest = <T extends ToolApprovalRequest>(request: T): T => ({
     ...request, tool: redactSecretsInString(scrub(request.tool)), reason: redactSecretsInString(scrub(request.reason)),
@@ -125,7 +120,9 @@ export async function runRuntimeChat(options: {
           projectId: options.projectId, model: options.runtime.id, title: (options.prompt || options.attachments[0]?.name || "New chat").slice(0, 80) });
         await options.claimSession(session.id);
       }
-      if (!previous) await appendSessionEvent(session, { type: "meta", runtimeLink: { runtime: options.runtime.id, threadId } });
+      if (!previous) await appendSessionEvent(session, { type: "meta", runtimeSegments: [
+        { runtime: options.runtime.id, threadId, startEventIndex: 0, label: options.runtime.label },
+      ] });
       await appendSessionEvent(session, { type: "meta", chatSettings: {
         permissionPreset: options.permissionPreset, ...(options.selection ? { runtimeSelection: options.selection } : {}),
       } });
@@ -150,7 +147,8 @@ export async function runRuntimeChat(options: {
         const view = chatMessage(sessionId, event.event, event.eventIndex, event.hasPreviousUser);
         if (!view) return;
         if (view.role === "assistant") assistantEventIndex = event.eventIndex;
-        options.send("message", { ...view, responseId: event.turn !== undefined ? options.responseId(event.turn) : undefined,
+        const committed = segmentMessage(view, event.event, options.runtime.id, (session?.runtimeSegments.length ?? 0) > 1);
+        options.send("message", { ...committed, responseId: event.turn !== undefined ? options.responseId(event.turn) : undefined,
           assistantEventIndex: view.role === "tool" ? assistantEventIndex : undefined });
       } else if (event.type === "text" || event.type === "reasoning") {
         const responseId = options.responseId(event.turn ?? 1);

@@ -41,7 +41,8 @@ export interface RuntimeSession {
 }
 
 export interface RuntimeLink extends RuntimeSession {
-  runtime: ExternalRuntimeId;
+  startEventIndex: number;
+  label: string;
 }
 
 export interface RuntimeTerminal {
@@ -85,6 +86,8 @@ export interface RuntimeTurn {
   cwd: string;
   threadId?: string;
   previousTurnId?: string;
+  /** A handoff must be able to reopen this thread on the next turn. */
+  requireResume?: boolean;
   onTurnId?(id: string): Promise<void>;
   native?: MainOptions;
   skills?: Array<{ name: string; instructions: string }>;

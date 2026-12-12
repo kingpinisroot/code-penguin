@@ -48,6 +48,23 @@ usage and terminal events into the existing NDJSON stream. Native commits
 are forwarded with their real event indexes. The mirror writes vendor
 transcripts to the same session store while holding the same session lease.
 
+The canonical JSONL transcript spans runtime segments. The header indexes
+`runtimeSegments` with `runtime`, `threadId`, `startEventIndex` and `label`.
+The store rebuilds this index from segment metadata events on write. Indexes
+are zero-based and exclude the header. Legacy vendor links resolve as one
+segment starting at zero. A plain native chat uses its own ID as the thread
+ID. The desktop response strips private identifiers without shifting indexes.
+
+A runtime switch holds the session run lease. The planner checks the workspace,
+model, permissions and allowed MCP servers. The destination receives a bounded
+text summary of selected events. Vendor adapters initialize a new resumable
+thread and acknowledge the summary under Read Only. The store commits the
+visible handoff and updated segment list together via one atomic replacement.
+If the transcript changed before commit, the switch fails. Native replay starts
+at the active boundary and converts the handoff to user-level context. Earlier
+tool protocols stay in the transcript. Only the goal crosses the settings
+boundary automatically, with permissions resolved again for the destination.
+
 See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundaries.
 
 ## Modules

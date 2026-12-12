@@ -1262,3 +1262,16 @@ input, textarea { caret-color: var(--accent); }
 button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-checked="true"]:hover:enabled { background: var(--accent); border-color: transparent; }
 .capability-toggle[aria-checked="true"]::before { margin-left: auto; background: var(--ink); }
 .capability-toggle:enabled:hover { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.runtime-divider { margin-block: 12px; color: var(--muted); font-size: 12px; }
+.runtime-divider summary { display: flex; align-items: center; gap: 8px; list-style: none; }
+.runtime-divider summary::before, .runtime-divider summary::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--stroke);
+}
+.runtime-divider .runtime-logo { color: var(--accent); }
+.runtime-divider strong { color: var(--text); font-weight: 550; }
+.runtime-divider small { min-width: 0; overflow-wrap: anywhere; }
+.runtime-divider pre { margin-top: 10px; padding: 14px; background: var(--surface); border-radius: 10px; max-height: 36vh; }
+.runtime-divider[open] summary > svg:last-child { transform: rotate(180deg); }

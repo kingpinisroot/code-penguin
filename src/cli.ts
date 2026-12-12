@@ -49,7 +49,7 @@ import {
   appendResponseVariant,
   appendSessionEvent,
   chatSettings,
-  messagesFromEvents,
+  runtimeMessages,
   createSession,
   deleteSession,
   exportSessionMarkdown,
@@ -698,14 +698,13 @@ async function resolveSession(
       id,
       penguinHome: ctx.penguinHome,
     });
-    if (runtimeLink(session.events)) throw new Error("Continue this external runtime chat from the desktop app.");
+    if ((runtimeLink(session.events)?.runtime ?? "penguin") !== "penguin") throw new Error("Continue this external runtime chat from the desktop app.");
     if (session.workspace !== ctx.workspace && !ctx.desktop) {
       throw new Error(
         `Session ${session.id} belongs to ${session.workspace}; use --cwd ${session.workspace} to resume it`,
       );
     }
-    return { session, history: sessionHistory(ctx.desktop?.regenerateAt === undefined
-      ? session.messages : messagesFromEvents(session.events, ctx.desktop.regenerateAt)) };
+    return { session, history: sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt)) };
   }
 
   const session = await createSession({
