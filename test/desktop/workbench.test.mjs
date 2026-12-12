@@ -756,3 +756,145 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await click("#usage-open");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");
   });
+
+test("runtime descriptors drive the picker, capability switches and interactive turn cards",
+  { skip: (!executable || typeof WebSocket !== "function") && "Set PENGUIN_TEST_BROWSER to Chromium", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-integration-"));
+    const workspace = join(root, "project");
+    const home = join(root, "state");
+    await Promise.all([mkdir(workspace), mkdir(home)]);
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, skills: [
+      { id: "fixture-guide", name: "Fixture guide", description: "Test skill", instructions: "Review changes." },
+    ] }));
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = home;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    // Keep the real descriptors and activation store. Substitute only vendor availability and turn traffic.
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const original = window.fetch;
+      window.decisions = [];
+      window.fetch = async (path, options) => {
+        if (path === "/api/runtimes") {
+          const data = await (await original(path, options)).json();
+          Object.assign(data.descriptors.find(d => d.id === "codex"), { installed: true, label: "Fixture CLI" });
+          return Response.json(data);
+        }
+        if (path.startsWith("/api/runtimes/codex/models?")) {
+          return Response.json({ models: [{ id: "fixture", name: "Fixture model", defaultModel: true, efforts: ["high"] }] });
+        }
+        if (path === "/api/run") {
+          window.submission = JSON.parse(options.body);
+          return new Response(new ReadableStream({ start(controller) {
+            window.emit = (type, data) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+            window.finish = () => controller.close();
+            emit("started", { id: "test" });
+            emit("steer_ready", {});
+          } }));
+        }
+        if (path === "/api/approval") {
+          const decision = JSON.parse(options.body);
+          decisions.push(decision);
+          emit("approval_closed", { id: decision.id, allow: decision.allow });
+          return Response.json({ decided: true });
+        }
+        return original(path, options);
+      };
+    ` });
+    const get = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
+    const click = (selector) => evaluate(`${get(selector)}.click()`);
+    const visible = (selector) => waitFor(() => evaluate(`Boolean(${get(selector)}?.offsetHeight)`), selector);
+    await send("Page.navigate", { url });
+    await waitFor(() => evaluate('document.querySelector("#new")?.disabled === false'), "bootstrap");
+    await click('[data-view="skills"]');
+    const skill = '#skills [data-capability="skill:fixture-guide"]';
+    await visible(skill + ' [data-status="active"]');
+    await click('#skills [data-runtime="codex"]');
+    await visible(skill + ' [data-reason="opt-in"]');
+    const count = () => evaluate('document.querySelector("#skills [data-runtime=codex] small").textContent');
+    const initial = parseInt(await count());
+    await click(skill + ' [role="switch"]');
+    await visible(skill + ' [aria-checked="true"]');
+    assert.equal(parseInt(await count()), initial + 1);
+    await click('#skills [data-runtime="antigravity"]');
+    await visible(skill + ' [data-status="unsupported"]');
+    assert.equal(await evaluate(`${get(skill + " button")} === null`), true);
+    await click('#skills [data-runtime="codex"]');
+    await visible(skill + ' [data-status="active"]');
+    await click(skill + ' [role="switch"]');
+    await visible(skill + ' [data-reason="user"]');
+    for (const view of ["mcp", "hooks", "plugins"]) {
+      await click(`[data-view="${view}"]`);
+      await visible(`#${view} .capability-panel [data-runtime="penguin"]`);
+    }
+    await click("#back-to-chat");
+    await click("#model-picker > summary");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#runtime-tabs use"), n => n.getAttribute("href"))`),
+      ["#i-penguin", "#i-codex", "#i-antigravity"]);
+    await click("#runtime-tabs [data-runtime=antigravity]");
+    assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-antigravity");
+    assert.doesNotMatch(await evaluate('document.querySelector("#send-hint").textContent'), /commands|guide/);
+    await click("#runtime-tabs [data-runtime=codex]");
+    await waitFor(() => evaluate('document.querySelector("#model-label").textContent === "Fixture model"'), "vendor model");
+    assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-codex");
+    assert.equal(await evaluate('document.querySelector("#provider-label").textContent'), "Fixture CLI");
+    assert.equal(await evaluate('document.querySelector("#model-picker").open'), true);
+    await click('#effort-choices [data-effort="high"]');
+    await evaluate('document.querySelector("#prompt").value = "Work"; document.querySelector("#composer").requestSubmit()');
+    await waitFor(() => evaluate('document.querySelector("#send-hint").textContent.includes("guide this turn")'), "steering");
+    assert.equal(await evaluate("submission.runtimeSelection.effort"), "high");
+    await evaluate(`emit("runtime_activity", { name: "commandExecution", status: "completed", output: "fixture output" })`);
+    await visible(".tool-status");
+    await click(".tool-status summary");
+    await visible(".tool-result");
+    const ask = async (kind, args) => {
+      await evaluate(`emit("approval", ${JSON.stringify({ id: kind, kind, tool: "Fixture question", args })})`);
+      await visible(`#approval [data-kind="${kind}"]`);
+    };
+    const decide = async (number) => {
+      await click("#approval .primary");
+      await waitFor(() => evaluate(`decisions.length === ${number} && !document.querySelector("#approval form")`), "approval response");
+    };
+    await ask("input", { questions: [
+      { id: "target", question: "Target?", options: [{ label: "Local", description: "This computer" }] },
+      { id: "private", question: "Private?", isSecret: true },
+    ] });
+    await click("#approval .primary");
+    assert.equal(await evaluate("decisions.length"), 0);
+    await evaluate(`document.querySelector("#approval select").selectedIndex = 1;
+      document.querySelector("#approval input[type=password]").value = "private fixture"`);
+    await decide(1);
+    assert.deepEqual(await evaluate("decisions[0].answers"), { target: ["Local"], private: ["private fixture"] });
+    assert.equal(await evaluate('document.body.textContent.includes("private fixture")'), false);
+    await ask("elicitation", { mode: "form", requestedSchema: { type: "object", required: ["count"], properties: {
+      count: { type: "integer", minimum: 1 }, publish: { type: "boolean" }, color: { type: "string", enum: ["ice"] },
+    } } });
+    await evaluate(`document.querySelector("#approval input").value = "3";
+      document.querySelectorAll("#approval select")[0].selectedIndex = 2;
+      document.querySelectorAll("#approval select")[1].selectedIndex = 1`);
+    await decide(2);
+    assert.deepEqual(await evaluate("decisions[1].content"), { count: 3, publish: false, color: "ice" });
+    await ask("elicitation", { mode: "url", url: "https://example.org/confirm" });
+    assert.equal(await evaluate('document.querySelector("#approval code").textContent'), "https://example.org/confirm");
+    await decide(3);
+    await ask("permission", { kind: "edit" });
+    await decide(4);
+    assert.equal(await evaluate("decisions[3].remember"), true);
+    await ask("elicitation", { mode: "url", url: "javascript:alert(1)" });
+    assert.equal(await evaluate('document.querySelector("#approval .primary")'), null);
+    await click("#approval button");
+    await waitFor(() => evaluate("decisions[4]?.allow === false"), "unsafe URL declined");
+    await evaluate(`emit("message", { role: "assistant", content: "Partial…[response truncated to fit the session event limit]", runtimeInterrupted: true });
+      emit("finished", { stopped: true, code: 1 }); finish()`);
+    await visible('.turn-notice[data-state="truncated"]');
+    await visible('.turn-notice[data-state="interrupted"]');
+    assert.equal(await evaluate('document.querySelector(".message.assistant use").getAttribute("href")'), "#i-codex");
+    assert.equal(await evaluate('document.querySelector("#run-status").textContent'), "Cancelled");
+  });
