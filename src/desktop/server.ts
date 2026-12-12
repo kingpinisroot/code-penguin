@@ -38,7 +38,9 @@ import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { RequestError, record } from "./request.js";
-import { gitDiff, gitStatus, parseStagedFlag, parseTreeDepth, workspaceFile, workspaceTree } from "./workbench.js";
+import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseStagedFlag, parseTreeDepth,
+  resolveWorkspaceEntry, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
+import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   providerModels, planRuntimeTurn } from "./runtime-plan.js";
 import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
@@ -47,6 +49,8 @@ export { cleanProviderSelections, migrateProviderPreferences, updateModelPrefere
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
+export { performFileAction } from "./file-actions.js";
+import { handleThreadRoute } from "./threads-api.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -289,14 +293,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     return lease.release;
   };
   const oauthPending = new Map<string, PendingOAuth>();
+  // Server names can be reused after editing or removing an endpoint.
+  const matchesResource = (tokens: OAuthTokens, url?: string) =>
+    Boolean(url && URL.canParse(url) && tokens.resource === new URL(url).href);
   /** A usable OAuth access token for a server, refreshing and persisting it if needed. */
-  const oauthCredential = async (serverName: string, targetWorkspace: string): Promise<string | undefined> => {
+  const oauthCredential = async (serverName: string, targetWorkspace: string, url?: string): Promise<string | undefined> => {
     const preferences = settings.preferences;
     if (!preferences?.mcpOAuth) return undefined;
     let stored: OAuthTokens | undefined;
     try { stored = await preferences.mcpOAuth(serverName, targetWorkspace); }
     catch { return undefined; }
-    if (!stored) return undefined;
+    if (!stored || !matchesResource(stored, url)) return undefined;
     const valid = validAccessToken(stored);
     if (valid) return valid;
     if (!stored.refreshToken || !preferences.saveMcpOAuth) return undefined;
@@ -306,6 +313,71 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       await preferences.saveMcpOAuth(serverName, refreshed, targetWorkspace);
       return refreshed.accessToken;
     } catch { return undefined; }
+  };
+
+  const desktopOverrides = (runPrefs: DesktopPreferences): Partial<PenguinConfig> => ({
+    sandbox: { network: "host", allowExternalMcp: true },
+    ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
+    ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
+    ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
+  });
+  const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
+    workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
+  });
+  const projectState = () => {
+    const prefs = settings.preferences?.get(workspace) ?? {};
+    const projects = projectList(prefs, workspace);
+    const selectedProjectId = projects.some((item) => item.id === prefs.activeProjectId)
+      ? prefs.activeProjectId!
+      : projects.find((item) => item.workspace === workspace)?.id ?? projects[0]?.id;
+    return { prefs, projects, selectedProjectId };
+  };
+  /**
+   * Workbench scope for a project: its run workspace (the launch workspace
+   * when it has none) and the sandbox deny list. Shared by the HTTP routes,
+   * the event stream and the Electron file actions.
+   */
+  const workbenchContext = async (projectParam: string | null, requireActive = false) => {
+    const { prefs, projects, selectedProjectId } = projectState();
+    const projectId = projectParam ?? selectedProjectId ?? "";
+    if (requireActive && projectId !== selectedProjectId) {
+      throw new WorkbenchError(409, "not_active_project", "Switch to this project before using its files.");
+    }
+    const project = projects.find((item) => item.id === projectId);
+    if (!project) throw new RequestError(404, "Project not found.");
+    const runWorkspace = project.workspace || workspace;
+    const config = await chatConfig(runWorkspace, settings.preferences?.get(runWorkspace) ?? prefs);
+    const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+    return { projectId, selectedProjectId, scope: { workspace: runWorkspace, isDenied: (file: string) => sandbox.isPathDenied(file) },
+      denyKey: JSON.stringify(config.sandbox?.denyPaths ?? []) };
+  };
+  const watchers = new WatcherRegistry();
+  interface EventStream { projectId: string; workspace: string; activeProjectId?: string; send(event: object): void; end(reason?: string): void }
+  const streams = new Set<EventStream>();
+  /** After a settings change, close streams whose project or workspace changed and announce activation changes. */
+  const revalidateStreams = () => {
+    if (!streams.size) return;
+    const { projects, selectedProjectId } = projectState();
+    for (const stream of streams) {
+      const project = projects.find((item) => item.id === stream.projectId);
+      if (!project) stream.end("project_removed");
+      else if ((project.workspace || workspace) !== stream.workspace) stream.end("workspace_changed");
+      else if (selectedProjectId !== stream.activeProjectId) {
+        stream.activeProjectId = selectedProjectId;
+        stream.send({ type: "active_project_changed", activeProjectId: selectedProjectId ?? null });
+      }
+    }
+  };
+  /** Validate a reveal/open request for the Electron main process; returns the real path. */
+  const resolveFileAction = async (action: "reveal" | "open", request: unknown) => {
+    const input = record(request);
+    if (typeof input.projectId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(input.projectId)) {
+      throw new RequestError(400, "Invalid project ID.", "invalid_parameter", { parameter: "projectId" });
+    }
+    const { scope } = await workbenchContext(input.projectId, true);
+    const entry = await resolveWorkspaceEntry(scope, input.path);
+    if (action === "open") assertSafeToOpen(entry);
+    return entry;
   };
 
   const serve = async (request: IncomingMessage, response: ServerResponse) => {
@@ -337,7 +409,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const failure = searchParams.get("error_description") ?? searchParams.get("error");
       const code = searchParams.get("code");
       if (failure || !code) {
-        oauthPage(response, 400, `Authorization was not completed${failure ? `: ${failure}` : "."}`);
+        oauthPage(response, 400, "Authorization was not completed. Return to Code Penguin to try again.");
         return;
       }
       try {
@@ -396,29 +468,41 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const runWorkspace = project.workspace || session?.workspace || workspace;
       return { project, projectId, runWorkspace, runPrefs: settings.preferences?.get(runWorkspace) ?? prefs };
     };
-    const desktopOverrides = (runPrefs: DesktopPreferences): Partial<PenguinConfig> => ({
-      sandbox: { network: "host", allowExternalMcp: true },
-      ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-      ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
-      ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
-    });
-    const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
-      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
-    });
-    if (request.method === "GET" && ["/api/workspace/tree", "/api/workspace/file", "/api/git/status", "/api/git/diff"].includes(pathname)) {
+    if (request.method === "GET" && pathname === "/api/workbench/events") {
+      await openEventStream(request, response, searchParams.get("projectId"));
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/workspace/preview") {
+      const { projectId, scope } = await workbenchContext(searchParams.get("projectId"));
+      const preview = await workspacePreview(scope, searchParams.get("path"));
+      // Untrusted bytes: never sniffed, never framed, inert if navigated to.
+      response.writeHead(200, {
+        "Content-Type": preview.contentType, "Content-Length": preview.bytes.length,
+        "Content-Security-Policy": "default-src 'none'; sandbox", "Content-Disposition": "attachment",
+        "Cross-Origin-Resource-Policy": "same-origin", "X-Frame-Options": "DENY",
+        "X-Penguin-Project-Id": encodeURIComponent(projectId), "X-Penguin-Preview-Kind": preview.kind,
+        "X-Penguin-Modified-At": preview.modifiedAt,
+      });
+      response.end(preview.bytes);
+      return;
+    }
+    const workbenchRoutes: Record<string, (scope: WorkbenchScope) => Promise<object>> = {
+      "/api/workspace/tree": (scope) => workspaceTree(scope, searchParams.get("path"), parseTreeDepth(searchParams.get("depth"))),
+      "/api/workspace/file": (scope) => workspaceFile(scope, searchParams.get("path")),
+      "/api/git/status": (scope) => gitStatus(scope),
+      "/api/git/diff": (scope) => gitDiff(scope, searchParams.get("path"), parseStagedFlag(searchParams.get("staged"))),
+      "/api/git/changes": (scope) => gitChangeset(scope, { cursor: searchParams.get("cursor"), limit: searchParams.get("limit"),
+        fingerprint: searchParams.get("fingerprint") }),
+      "/api/git/log": (scope) => gitLog(scope, { path: searchParams.get("path"), revision: searchParams.get("revision"),
+        cursor: searchParams.get("cursor"), limit: searchParams.get("limit") }),
+      "/api/git/blame": (scope) => gitBlame(scope, { path: searchParams.get("path"), revision: searchParams.get("revision"),
+        startLine: searchParams.get("startLine"), lineCount: searchParams.get("lineCount") }),
+    };
+    if (request.method === "GET" && Object.hasOwn(workbenchRoutes, pathname)) {
       // Read-only workbench: the run workspace of the active (or requested)
       // project, filtered by the same sandbox deny list as file mentions.
-      const projectParam = searchParams.get("projectId");
-      const { projectId, runWorkspace, runPrefs } = chatContext(projectParam === null ? undefined : projectParam);
-      const config = await chatConfig(runWorkspace, runPrefs);
-      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
-      const scope = { workspace: runWorkspace, isDenied: (file: string) => sandbox.isPathDenied(file) };
-      const result = pathname === "/api/workspace/tree"
-        ? await workspaceTree(scope, searchParams.get("path"), parseTreeDepth(searchParams.get("depth")))
-        : pathname === "/api/workspace/file" ? await workspaceFile(scope, searchParams.get("path"))
-          : pathname === "/api/git/status" ? await gitStatus(scope)
-            : await gitDiff(scope, searchParams.get("path"), parseStagedFlag(searchParams.get("staged")));
-      json(response, { projectId, ...result });
+      const { projectId, scope } = await workbenchContext(searchParams.get("projectId"));
+      json(response, { projectId, ...await workbenchRoutes[pathname](scope) });
       return;
     }
     if (pathname === "/api/mentions" && request.method === "GET") {
@@ -546,10 +630,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         .filter((entry) => entry.state === "active").map(({ id }) => id));
       return { entries, discovered, resolve, store, activeIds };
     };
-    const runtimeMcp = (runtime: AgentRuntime, ids: Set<string>, cwd: string, preferences: DesktopPreferences,
-      unavailable: (name: string) => void) => prepareRuntimeMcp(runtime, ids, desktopOverrides(preferences).mcpServers, {
+    const runtimeMcp = (runtime: AgentRuntime, ids: Set<string>, cwd: string, servers: PenguinConfig["mcpServers"],
+      unavailable: (name: string) => void) => prepareRuntimeMcp(runtime, ids, servers, {
         token: settings.preferences && ((name) => settings.preferences!.mcpAuthToken(name, cwd)),
-        oauth: (name) => oauthCredential(name, cwd), unavailable,
+        oauth: (name) => oauthCredential(name, cwd, servers?.[name]?.url), unavailable,
       });
     const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
@@ -563,6 +647,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
       let stored: OAuthTokens | undefined;
       try { stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace); } catch { stored = undefined; }
+      if (stored) {
+        const config = await chatConfig(activeWorkspace, activePrefs);
+        if (!matchesResource(stored, config.mcpServers?.[name]?.url)) stored = undefined;
+      }
       json(response, { connected: Boolean(validAccessToken(stored)), expiresAt: stored?.expiresAt,
         refreshable: Boolean(stored?.refreshToken) });
       return;
@@ -571,6 +659,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to manage OAuth.");
       const name = searchParams.get("name") ?? "";
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
+      for (const [state, flow] of oauthPending) {
+        if (flow.name === name && flow.workspace === activeWorkspace) oauthPending.delete(state);
+      }
       await settings.preferences.saveMcpOAuth(name, null, activeWorkspace);
       json(response, { disconnected: true });
       return;
@@ -584,11 +675,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!server || server.disabled) throw new RequestError(400, "Choose an enabled MCP server.");
       if (server.transport !== "http" || !server.url) throw new RequestError(400, "OAuth is only available for HTTP MCP servers.");
       // A stored token may only need a refresh.
-      if (await oauthCredential(name, activeWorkspace)) { json(response, { connected: true }); return; }
+      if (await oauthCredential(name, activeWorkspace, server.url)) { json(response, { connected: true }); return; }
       let probe;
       try { probe = await probeMcpAuthorization(fetch, server.url); }
       catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Could not reach the MCP server."); }
-      if (!probe) { json(response, { connected: true, authorizationRequired: false }); return; }
+      if (!probe) { json(response, { connected: false, supported: false, authorizationRequired: false }); return; }
       let metadata;
       try { metadata = await discoverOAuth(fetch, probe.metadataUrl); }
       catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "OAuth discovery failed."); }
@@ -601,7 +692,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
       const { verifier, challenge } = createPkce();
       const state = createState();
-      for (const [key, pending] of oauthPending) if (pending.expires < Date.now()) oauthPending.delete(key);
+      for (const [key, pending] of oauthPending) {
+        if (pending.expires < Date.now() || (pending.name === name && pending.workspace === activeWorkspace)) oauthPending.delete(key);
+      }
       oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
         resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
       const target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
@@ -832,7 +925,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const saved = desktopChatSettings(session?.events ?? [], runPrefs);
       switch (name) {
         case "compact": {
-          if (args && args !== "off") throw new RequestError(400, "Use /compact or /compact off.");
+          const focus = args.match(/^focus(?:\s+([\s\S]*))?$/i);
+          if (focus) {
+            const text = focus[1]?.trim() ?? "";
+            if (text.length > 2000) throw new RequestError(400, "Keep compaction focus under 2000 characters.");
+            const settings = await saveSettings({ compactFocus: text || null });
+            return { settings, message: text ? "Compaction focus saved for this chat." : "Compaction focus cleared." };
+          }
+          if (args && args !== "off") throw new RequestError(400, "Use /compact, /compact off or /compact focus <instructions>.");
           const settings = await saveSettings({ compact: args !== "off" });
           return { settings, message: args ? "Automatic compaction restored." : "Earlier compaction enabled for this chat. The saved transcript is retained." };
         }
@@ -1183,17 +1283,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const discoveredSkills = inventory.discovered;
       const activeByRuntime = Object.fromEntries(await Promise.all(Object.values(runtimes).map(async (runtime) =>
         [runtime.id, (await inventory.activeIds(runtime)).size])));
-      const catalogAuth = new Map(mcpCatalog(config.mcpServers ?? {}).entries
-        .map((entry) => [entry.id, entry.authentication.type]));
-      const oauthInfo = new Map<string, { required: boolean; status: string }>();
+      const oauthInfo = new Map<string, string>();
       for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
-        if (!server.catalogId || catalogAuth.get(server.catalogId) !== "oauth") continue;
+        if (server.transport !== "http") continue;
         let status = "disconnected";
         try {
           const stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace);
-          if (stored) status = validAccessToken(stored) ? "connected" : "expired";
+          if (stored && matchesResource(stored, server.url)) status = validAccessToken(stored) ? "connected" : "expired";
         } catch { status = "unavailable"; }
-        oauthInfo.set(name, { required: true, status });
+        oauthInfo.set(name, status);
       }
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
@@ -1240,7 +1338,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           return {
             name, transport: value.transport, disabled: Boolean(value.disabled), custom: Boolean(custom), catalogId: value.catalogId,
             shareWithAntigravity: custom?.shareWithAntigravity === true,
-            ...(oauthInfo.get(name) ? { oauth: true, oauthStatus: oauthInfo.get(name)?.status } : {}),
+            ...(oauthInfo.has(name) ? {
+              oauth: true, oauthStatus: oauthInfo.get(name),
+              oauthClientId: value.oauth?.clientId, oauthScopes: value.oauth?.scopes ?? [],
+            } : {}),
             credentialSource: custom?.authToken ? "keyring" : value.authEnv || value.authTokenEnv ? "environment"
               : value.authType ? "required" : value.headers && Object.keys(value.headers).length ? "configured" : "none",
             ...(custom?.transport === "http"
@@ -1308,6 +1409,30 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }
         throw error;
       } finally { deleting = false; }
+    }
+    if ((pathname.startsWith("/api/threads") || pathname === "/api/usage/rate-limits" || pathname.startsWith("/api/context/")) &&
+        await handleThreadRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          penguinHome, projects,
+          busy: () => Boolean(active) || deleting,
+          exclusive: async (action) => {
+            if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+            deleting = true;
+            try { return await action(); } finally { deleting = false; }
+          },
+          sessionById, body: bodyOf, json,
+          projectScope: async (projectId) => {
+            const { scope } = await workbenchContext(projectId);
+            const config = await chatConfig(scope.workspace, settings.preferences?.get(scope.workspace) ?? prefs);
+            return { ...scope, loadInstructionFiles: readRuntimeSettings(config.agent, config.projectContext).project.loadInstructionFiles !== false };
+          },
+          compactionDefaults: async (session) => {
+            const { runWorkspace, runPrefs } = chatContext(undefined, session);
+            const config = await chatConfig(runWorkspace, runPrefs);
+            return { keepMessages: config.compaction?.keepMessages, idleMinutes: config.compaction?.idleMinutes,
+              focus: chatSettings(session.events).compactFocus ?? config.compaction?.focus };
+          },
+        })) {
+      return;
     }
     if (request.method === "GET" && pathname === "/api/sessions") {
       const projectId = searchParams.get("projectId");
@@ -1521,7 +1646,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const inventory = runtime.mcp === "shared-https"
           ? await inventoryFor(config, await pluginRegistry.list(), runWorkspace, runPrefs) : undefined;
         const mcp = inventory
-          ? await runtimeMcp(runtime, await inventory.activeIds(runtime), runWorkspace, runPrefs, () => {})
+          ? await runtimeMcp(runtime, await inventory.activeIds(runtime), runWorkspace, runPrefs.mcp, () => {})
           : { shared: [], secrets: [] };
         const handoff = buildHandoff(session.events, mcp.secrets);
         const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]);
@@ -1829,7 +1954,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         return pending;
       };
       const runOverrides = desktopOverrides(runPrefs);
-      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, runPrefs, (name) => {
+      // Penguin can authenticate harness-configured servers too. Vendor sharing
+      // remains limited to explicit desktop assignments.
+      const servers = runtime.mcp === "local" ? config.mcpServers : runPrefs.mcp;
+      const mcp = await runtimeMcp(runtime, capabilityIds, runWorkspace, servers, (name) => {
         if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
         send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
       });
@@ -1877,7 +2005,67 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     response.end();
   };
 
+  let openingStreams = 0;
+  const openEventStream = async (request: IncomingMessage, response: ServerResponse, projectParam: string | null) => {
+    // Count streams still being set up, so concurrent requests cannot pass the cap together.
+    if (streams.size + openingStreams >= WATCH_LIMITS.maxStreams) {
+      throw new WorkbenchError(429, "too_many_streams", "Too many workbench event streams are open.", { limit: WATCH_LIMITS.maxStreams });
+    }
+    openingStreams++;
+    try { await startEventStream(request, response, projectParam); }
+    finally { openingStreams--; }
+  };
+  const startEventStream = async (request: IncomingMessage, response: ServerResponse, projectParam: string | null) => {
+    const { projectId, selectedProjectId, scope, denyKey } = await workbenchContext(projectParam);
+    const root = await realpath(scope.workspace).catch(() => {
+      throw new WorkbenchError(404, "not_found", "The workspace folder no longer exists.");
+    });
+    const lease = await watchers.acquire(JSON.stringify([root, denyKey]), async () => {
+      const watcher = new WorkspaceWatcher(root, scope.isDenied, { gitDirectory: await gitDirectoryFor(root) });
+      try { await watcher.start(); }
+      catch {
+        watcher.close();
+        throw new WorkbenchError(503, "watch_unavailable", "The workspace cannot be watched for changes.");
+      }
+      return watcher;
+    });
+    response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
+    response.flushHeaders();
+    let sequence = 0;
+    let finished = false;
+    const send = (event: object) => {
+      if (!finished && !response.writableEnded) response.write(`${JSON.stringify({ ...event, projectId, seq: ++sequence })}\n`);
+    };
+    const end = (reason?: string) => {
+      if (finished) return;
+      if (reason) send({ type: "closed", reason });
+      finished = true;
+      clearInterval(ping);
+      unsubscribe();
+      lease.release();
+      streams.delete(stream);
+      response.end();
+    };
+    const stream: EventStream = { projectId, workspace: scope.workspace, activeProjectId: selectedProjectId, send, end };
+    streams.add(stream);
+    const unsubscribe = lease.watcher.subscribe((event) => {
+      if (event.type === "closed") end(event.reason);
+      else send(event);
+    });
+    const ping = setInterval(() => send({ type: "ping" }), WATCH_LIMITS.pingMs);
+    ping.unref();
+    request.on("close", () => end());
+    response.on("close", () => end());
+    // The client may have gone while the watcher was starting.
+    if (response.destroyed || request.destroyed) { end(); return; }
+    const { watcher } = lease;
+    send({ type: "ready", watchedDirectories: watcher.watchedDirectories, limited: watcher.limited, degraded: watcher.degraded,
+      git: watcher.watchingGit, limits: { ...WATCH_LIMITS } });
+  };
+
   const server = createServer((request, response) => {
+    // Settings changes can remove or repoint a streamed project.
+    if (request.method !== "GET") response.once("finish", revalidateStreams);
     void serve(request, response).catch((error: unknown) => {
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.end(); return; }
@@ -1898,5 +2086,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Cannot determine the desktop address.");
   host = `127.0.0.1:${address.port}`;
-  return { url: `http://${host}/#${token}`, server };
+  // End event streams (and their watchers) when the server is closed, so
+  // close() is not held open by long-lived streams.
+  const closeServer = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    for (const stream of [...streams]) stream.end("shutdown");
+    void watchers.closeAll("shutdown");
+    return closeServer(callback);
+  }) as typeof server.close;
+  return {
+    url: `http://${host}/#${token}`, server,
+    /** Main-process only: validated real paths for reveal/open. Never exposed over HTTP. */
+    workbench: { resolveFileAction },
+  };
 }

@@ -5,6 +5,7 @@
 // workspace-relative paths with "/" separators. Nothing here writes to the
 // workspace or the repository.
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -21,6 +22,8 @@ export const WORKBENCH_LIMITS = Object.freeze({
   treeMaxEntries: 2000,
   /** Largest file the read endpoint returns. */
   fileMaxBytes: 1024 * 1024,
+  /** Largest image or PDF the preview endpoint returns. */
+  previewMaxBytes: 10 * 1024 * 1024,
   gitTimeoutMs: 10_000,
   /** Files returned by one status request. */
   gitStatusMaxFiles: 2000,
@@ -28,6 +31,20 @@ export const WORKBENCH_LIMITS = Object.freeze({
   gitStatusMaxBytes: 4 * 1024 * 1024,
   /** Patch text returned by one diff request. */
   gitDiffMaxBytes: 512 * 1024,
+  changesetDefaultPageSize: 20,
+  changesetMaxPageSize: 50,
+  /** Patch text per file and side in a changeset page. */
+  changesetMaxPatchBytes: 64 * 1024,
+  /** Patch text across one changeset page (at least one file is always returned). */
+  changesetMaxPageBytes: 1024 * 1024,
+  logDefaultPageSize: 50,
+  logMaxPageSize: 100,
+  logMaxBodyBytes: 4096,
+  logMaxOutputBytes: 2 * 1024 * 1024,
+  blameDefaultLines: 500,
+  blameMaxLines: 2000,
+  blameMaxFileBytes: 5 * 1024 * 1024,
+  blameMaxOutputBytes: 4 * 1024 * 1024,
 });
 
 /**
@@ -45,7 +62,9 @@ export const WORKBENCH_EXCLUDED_DIRS: ReadonlySet<string> = new Set([
 export type WorkbenchErrorCode =
   | "invalid_path" | "invalid_parameter" | "outside_workspace" | "denied" | "excluded"
   | "not_found" | "not_a_directory" | "not_a_file" | "binary_file" | "file_too_large"
-  | "not_a_git_repository" | "git_unavailable" | "git_timeout" | "git_failed";
+  | "not_a_git_repository" | "git_unavailable" | "git_timeout" | "git_failed"
+  | "unsupported_preview" | "unsafe_to_open" | "not_active_project" | "unknown_revision" | "untracked_file"
+  | "changeset_changed" | "too_many_streams" | "watch_unavailable";
 
 export class WorkbenchError extends RequestError {
   constructor(status: number, code: WorkbenchErrorCode, message: string, details?: Record<string, unknown>) {
@@ -290,8 +309,14 @@ function lineInfo(content: string): Pick<FileResponse, "eol" | "lineCount"> {
   return { eol, lineCount };
 }
 
-/** Read a UTF-8 text file from the workspace. */
-export async function workspaceFile(scope: WorkbenchScope, requestedPath: unknown): Promise<FileResponse> {
+interface WorkspaceBytes { relative: string; name: string; bytes: Buffer; modifiedAt: string }
+
+/**
+ * Securely read a regular workspace file of at most `limit` bytes. Shared by
+ * the text viewer and previews: path validation, symlink resolution, deny
+ * list, hard-link refusal and a post-open location check.
+ */
+async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
   const relative = normalizeRelativePath(requestedPath, true);
   if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not readable here.");
   const root = await workspaceRoot(scope);
@@ -321,7 +346,6 @@ export async function workspaceFile(scope: WorkbenchScope, requestedPath: unknow
     if (opened !== undefined && (!isInside(root, opened) || scope.isDenied(opened))) {
       throw new WorkbenchError(403, "outside_workspace", "The path resolves outside the workspace.");
     }
-    const limit = WORKBENCH_LIMITS.fileMaxBytes;
     if (info.size > limit) {
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${limit} bytes.`, { size: info.size, limit });
     }
@@ -335,19 +359,113 @@ export async function workspaceFile(scope: WorkbenchScope, requestedPath: unknow
     if (length > limit) {
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${limit} bytes.`, { size: length, limit });
     }
-    const bytes = buffer.subarray(0, length);
-    let content: string;
-    try {
-      if (bytes.includes(0)) throw new Error("binary");
-      content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      throw new WorkbenchError(415, "binary_file", "Binary files cannot be shown in the viewer.", { size: length });
-    }
-    const name = relative.slice(relative.lastIndexOf("/") + 1);
-    return { path: relative, name, size: length, modifiedAt: info.mtime.toISOString(), language: languageFor(name),
-      encoding: "utf-8", ...lineInfo(content), content, limits: { maxBytes: limit } };
+    return { relative, name: relative.slice(relative.lastIndexOf("/") + 1), bytes: buffer.subarray(0, length),
+      modifiedAt: info.mtime.toISOString() };
   } finally {
     await handle.close();
+  }
+}
+
+/** Read a UTF-8 text file from the workspace. */
+export async function workspaceFile(scope: WorkbenchScope, requestedPath: unknown): Promise<FileResponse> {
+  const limit = WORKBENCH_LIMITS.fileMaxBytes;
+  const { relative, name, bytes, modifiedAt } = await readWorkspaceBytes(scope, requestedPath, limit);
+  let content: string;
+  try {
+    if (bytes.includes(0)) throw new Error("binary");
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new WorkbenchError(415, "binary_file", "Binary files cannot be shown in the viewer.", { size: bytes.length });
+  }
+  return { path: relative, name, size: bytes.length, modifiedAt, language: languageFor(name),
+    encoding: "utf-8", ...lineInfo(content), content, limits: { maxBytes: limit } };
+}
+
+// ---------------------------------------------------------------------------
+// Previews
+
+export interface PreviewFile {
+  path: string;
+  name: string;
+  kind: "image" | "pdf";
+  contentType: string;
+  modifiedAt: string;
+  bytes: Buffer;
+}
+
+/** Allowlisted preview formats. A file must match both its extension and its magic bytes. */
+const PREVIEW_FORMATS: Array<{ type: string; kind: PreviewFile["kind"]; extensions: string[]; sniff(bytes: Buffer): boolean }> = [
+  { type: "image/png", kind: "image", extensions: ["png"],
+    sniff: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  { type: "image/jpeg", kind: "image", extensions: ["jpg", "jpeg"], sniff: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { type: "image/gif", kind: "image", extensions: ["gif"], sniff: (b) => /^GIF8[79]a$/.test(b.subarray(0, 6).toString("latin1")) },
+  { type: "image/webp", kind: "image", extensions: ["webp"],
+    sniff: (b) => b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WEBP" },
+  { type: "image/avif", kind: "image", extensions: ["avif"],
+    sniff: (b) => b.subarray(4, 8).toString("latin1") === "ftyp" && ["avif", "avis"].includes(b.subarray(8, 12).toString("latin1")) },
+  { type: "image/bmp", kind: "image", extensions: ["bmp"], sniff: (b) => b.subarray(0, 2).toString("latin1") === "BM" && b.length >= 26 },
+  { type: "image/x-icon", kind: "image", extensions: ["ico"], sniff: (b) => b.subarray(0, 4).equals(Buffer.from([0, 0, 1, 0])) },
+  { type: "application/pdf", kind: "pdf", extensions: ["pdf"], sniff: (b) => b.subarray(0, 5).toString("latin1") === "%PDF-" },
+];
+
+export const PREVIEW_EXTENSIONS = PREVIEW_FORMATS.flatMap(({ extensions }) => extensions);
+
+/** Bytes of an allowlisted image or PDF. SVG, HTML and anything unrecognized are refused. */
+export async function workspacePreview(scope: WorkbenchScope, requestedPath: unknown): Promise<PreviewFile> {
+  const relative = normalizeRelativePath(requestedPath, true);
+  const name = relative.slice(relative.lastIndexOf("/") + 1);
+  const extension = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  const format = PREVIEW_FORMATS.find(({ extensions }) => extensions.includes(extension));
+  if (!format) {
+    throw new WorkbenchError(415, "unsupported_preview", "Only PNG, JPEG, GIF, WebP, AVIF, BMP, ICO and PDF files can be previewed.",
+      { supported: PREVIEW_EXTENSIONS });
+  }
+  const limit = WORKBENCH_LIMITS.previewMaxBytes;
+  const file = await readWorkspaceBytes(scope, relative, limit);
+  if (!format.sniff(file.bytes)) {
+    throw new WorkbenchError(415, "unsupported_preview", "The file content does not match its image or PDF type.",
+      { supported: PREVIEW_EXTENSIONS });
+  }
+  return { path: file.relative, name: file.name, kind: format.kind, contentType: format.type, modifiedAt: file.modifiedAt, bytes: file.bytes };
+}
+
+// ---------------------------------------------------------------------------
+// Reveal / open (Electron main process)
+
+export interface WorkspaceEntry {
+  path: string;
+  /** Real absolute location. Only for the main process; never sent to the renderer. */
+  absolute: string;
+  type: "file" | "directory";
+  executable: boolean;
+}
+
+/** Resolve a workspace entry for a desktop file action, with every viewer check. */
+export async function resolveWorkspaceEntry(scope: WorkbenchScope, requestedPath: unknown): Promise<WorkspaceEntry> {
+  const relative = normalizeRelativePath(requestedPath, true);
+  if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not available here.");
+  const root = await workspaceRoot(scope);
+  const real = await resolveInside(root, relative, scope.isDenied);
+  if (gitSegment(toRelative(root, real))) throw new WorkbenchError(403, "denied", "Git internals are not available here.");
+  const info = await fs.stat(real);
+  if (info.isDirectory()) return { path: relative, absolute: real, type: "directory", executable: false };
+  if (!info.isFile()) throw new WorkbenchError(400, "not_a_file", "Only files and folders can be shown.");
+  if (info.nlink > 1) throw new WorkbenchError(403, "denied", "Files with multiple hard links are not available here.");
+  return { path: relative, absolute: real, type: "file", executable: (info.mode & 0o111) !== 0 };
+}
+
+/** Extensions the OS may execute or install instead of opening in a viewer. */
+const LAUNCHABLE = new Set(["desktop", "appimage", "run", "bin", "exe", "msi", "bat", "cmd", "com", "ps1", "vbs", "jar",
+  "command", "app", "deb", "rpm", "sh", "bash", "zsh", "csh", "ksh", "fish", "flatpakref", "flatpakrepo", "snap", "pkg",
+  "dmg", "scr", "lnk", "url", "webloc", "service", "so", "elf"]);
+
+/** Refuse entries the OS default handler could run rather than display. */
+export function assertSafeToOpen(entry: WorkspaceEntry): void {
+  if (entry.type !== "file") throw new WorkbenchError(400, "not_a_file", "Only files can be opened. Use reveal for folders.");
+  const name = entry.path.slice(entry.path.lastIndexOf("/") + 1).toLowerCase();
+  const extension = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : "";
+  if (entry.executable || LAUNCHABLE.has(extension)) {
+    throw new WorkbenchError(403, "unsafe_to_open", "Executable and launcher files are not opened from Code Penguin. Reveal it instead.");
   }
 }
 
@@ -375,7 +493,7 @@ function gitEnvironment(): NodeJS.ProcessEnv {
 // (fsmonitor hooks, external diff drivers, textconv filters). Disable them.
 // `git diff` calls additionally pass --no-ext-diff and --no-textconv.
 const GIT_SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false",
-  "-c", "color.ui=false"];
+  "-c", "color.ui=false", "-c", "log.showSignature=false"];
 
 /** Run git with an argument array (no shell), bounded in time and output. */
 export function runGit(cwd: string, args: string[], maxBytes: number,
@@ -431,6 +549,18 @@ function gitFailure(result: GitResult): WorkbenchError {
 }
 
 interface Repository { prefix: string }
+
+/** Absolute Git directory for the workspace (for change notifications), or null. */
+export async function gitDirectoryFor(workspace: string): Promise<string | null> {
+  const root = await fs.realpath(workspace).catch(() => workspace);
+  try {
+    const result = await runGit(root, ["rev-parse", "--absolute-git-dir"], 8192);
+    const directory = result.stdout.toString("utf8").trim();
+    return result.code === 0 && path.isAbsolute(directory) ? directory : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Detect the repository containing the workspace; undefined if there is none. */
 async function repositoryFor(root: string): Promise<Repository | undefined> {
@@ -659,6 +789,48 @@ async function assertDiffPathInside(root: string, relative: string, isDenied: Pa
   }
 }
 
+export interface FileDiff {
+  binary: boolean;
+  truncated: boolean;
+  additions: number | null;
+  deletions: number | null;
+  patch: string;
+}
+
+/** Git's patch for one status entry and side; the caller has validated the path. */
+async function entryDiff(root: string, status: GitStatusEntry, staged: boolean, maxBytes: number): Promise<FileDiff> {
+  const empty: FileDiff = { binary: false, truncated: false, additions: 0, deletions: 0, patch: "" };
+  if ((staged && !status.staged) || (!staged && !status.unstaged && !status.untracked && !status.conflicted)) return empty;
+  let result: GitResult;
+  if (status.untracked) {
+    if (staged) return empty;
+    // An untracked file is not in the index; compare it with an empty file.
+    // Exit code 1 means "differences found".
+    result = await runGit(root, ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--",
+      "/dev/null", status.path], maxBytes);
+    if (result.code !== 0 && result.code !== 1 && !result.truncated) throw gitFailure(result);
+  } else {
+    // Include a staged rename's source so the patch shows the rename.
+    const pathspec = staged && status.origPath ? [status.origPath, status.path] : [status.path];
+    result = await runGit(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
+      ...(staged ? ["--cached"] : []), "--", ...pathspec], maxBytes);
+    if (result.code !== 0 && !result.truncated) throw gitFailure(result);
+  }
+  let patch = result.stdout.toString("utf8");
+  if (result.truncated) {
+    const newline = patch.lastIndexOf("\n");
+    patch = newline >= 0 ? patch.slice(0, newline + 1) : "";
+  }
+  const binary = /^Binary files .* differ$/m.test(patch) || /^GIT binary patch$/m.test(patch);
+  const stats = binary || result.truncated ? { additions: null, deletions: null } : patchStats(patch);
+  return { binary, truncated: result.truncated, ...stats, patch };
+}
+
+/** Hide protected or .git rename sources. */
+function visibleStatus(root: string, entry: GitStatusEntry, isDenied: PathDenied): GitStatusEntry {
+  return entry.origPath && (gitSegment(entry.origPath) || isDenied(path.join(root, entry.origPath))) ? { ...entry, origPath: null } : entry;
+}
+
 /** Unified diff of one file: worktree vs index, or index vs HEAD when `staged`. */
 export async function gitDiff(scope: WorkbenchScope, requestedPath: unknown, staged: boolean): Promise<GitDiffResponse> {
   const relative = normalizeRelativePath(requestedPath, true);
@@ -677,39 +849,336 @@ export async function gitDiff(scope: WorkbenchScope, requestedPath: unknown, sta
     lookup = await runStatus(root, repository, relative, 256 * 1024);
     status = lookup.files.find((entry) => entry.path === relative) ?? null;
   }
-  if (status?.origPath && (gitSegment(status.origPath) || scope.isDenied(path.join(root, status.origPath)))) {
-    status = { ...status, origPath: null };
-  }
+  if (status) status = visibleStatus(root, status, scope.isDenied);
   if (!status && !exists) throw new WorkbenchError(404, "not_found", "The file does not exist and has no changes.");
   const maxBytes = WORKBENCH_LIMITS.gitDiffMaxBytes;
-  const empty: GitDiffResponse = { path: relative, staged, status, binary: false, truncated: false,
-    additions: 0, deletions: 0, patch: "", limits: { maxBytes } };
-  if (!status || (staged && !status.staged) || (!staged && !status.unstaged && !status.untracked && !status.conflicted)) {
-    return empty;
-  }
+  const diff = status ? await entryDiff(root, status, staged, maxBytes)
+    : { binary: false, truncated: false, additions: 0, deletions: 0, patch: "" };
+  return { path: relative, staged, status, ...diff, limits: { maxBytes } };
+}
 
-  let result: GitResult;
-  if (status.untracked) {
-    if (staged) return empty;
-    // An untracked file is not in the index; compare it with an empty file.
-    // Exit code 1 means "differences found".
-    result = await runGit(root, ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--",
-      "/dev/null", relative], maxBytes);
-    if (result.code !== 0 && result.code !== 1 && !result.truncated) throw gitFailure(result);
+// ---------------------------------------------------------------------------
+// Whole-changeset review
+
+export interface ChangesetFile {
+  entry: GitStatusEntry;
+  /** Index vs HEAD; null when the file has no staged change. */
+  staged: FileDiff | null;
+  /** Worktree vs index (untracked: vs empty; conflicted: combined); null when none. */
+  unstaged: FileDiff | null;
+}
+
+export interface ChangesetResponse {
+  repository: boolean;
+  branch: GitBranch | null;
+  counts: GitStatusResponse["counts"];
+  /** Files in the whole changeset (at most `limits.maxFiles`). */
+  totalFiles: number;
+  /** Identifies the file list; changes when files are added, removed or change state. */
+  fingerprint: string | null;
+  offset: number;
+  files: ChangesetFile[];
+  /** Pass as `cursor` for the next page; null on the last page. */
+  nextCursor: string | null;
+  /** The status listing itself hit `limits.maxFiles`. */
+  statusTruncated: boolean;
+  limits: { maxFiles: number; defaultPageSize: number; maxPageSize: number; maxPatchBytesPerFile: number; maxPageBytes: number };
+}
+
+export function parsePageSize(value: string | null, fallback: number, max: number, parameter = "limit"): number {
+  if (value === null || value === "") return fallback;
+  const size = Number(value);
+  if (!/^\d+$/.test(value) || size < 1 || size > max) {
+    throw new WorkbenchError(400, "invalid_parameter", `${parameter} must be an integer from 1 to ${max}.`, { parameter, max });
+  }
+  return size;
+}
+
+/** Changed files with per-file staged and unstaged diffs, one bounded page at a time. */
+export async function gitChangeset(scope: WorkbenchScope, query: { cursor: string | null; limit: string | null; fingerprint: string | null }): Promise<ChangesetResponse> {
+  const limit = parsePageSize(query.limit, WORKBENCH_LIMITS.changesetDefaultPageSize, WORKBENCH_LIMITS.changesetMaxPageSize);
+  const limits = { maxFiles: WORKBENCH_LIMITS.gitStatusMaxFiles, defaultPageSize: WORKBENCH_LIMITS.changesetDefaultPageSize,
+    maxPageSize: WORKBENCH_LIMITS.changesetMaxPageSize, maxPatchBytesPerFile: WORKBENCH_LIMITS.changesetMaxPatchBytes,
+    maxPageBytes: WORKBENCH_LIMITS.changesetMaxPageBytes };
+  if (query.cursor !== null && !/^\d{1,6}$/.test(query.cursor)) {
+    throw new WorkbenchError(400, "invalid_parameter", "cursor must come from nextCursor.", { parameter: "cursor" });
+  }
+  if (query.fingerprint !== null && !/^[0-9a-f]{64}$/.test(query.fingerprint)) {
+    throw new WorkbenchError(400, "invalid_parameter", "fingerprint must come from a previous page.", { parameter: "fingerprint" });
+  }
+  const status = await gitStatus(scope);
+  if (!status.repository) {
+    return { repository: false, branch: null, counts: status.counts, totalFiles: 0, fingerprint: null, offset: 0,
+      files: [], nextCursor: null, statusTruncated: false, limits };
+  }
+  const fingerprint = createHash("sha256").update(JSON.stringify([status.branch?.oid ?? null,
+    status.files.map(({ path: file, origPath, index, worktree }) => [file, origPath, index, worktree])])).digest("hex");
+  if (query.fingerprint !== null && query.fingerprint !== fingerprint) {
+    throw new WorkbenchError(409, "changeset_changed", "The changed files differ from the previous page. Start again from the first page.");
+  }
+  const offset = query.cursor === null ? 0 : Number(query.cursor);
+  if (offset > status.files.length) throw new WorkbenchError(400, "invalid_parameter", "cursor is past the end.", { parameter: "cursor" });
+  const root = await workspaceRoot(scope);
+  const files: ChangesetFile[] = [];
+  let pageBytes = 0;
+  let next = offset;
+  while (next < status.files.length && files.length < limit) {
+    const entry = status.files[next];
+    const staged = entry.staged ? await entryDiff(root, entry, true, WORKBENCH_LIMITS.changesetMaxPatchBytes) : null;
+    const unstaged = entry.unstaged || entry.untracked || entry.conflicted
+      ? await entryDiff(root, entry, false, WORKBENCH_LIMITS.changesetMaxPatchBytes) : null;
+    const size = Buffer.byteLength(staged?.patch ?? "") + Buffer.byteLength(unstaged?.patch ?? "");
+    // Always return at least one file so a page can make progress.
+    if (files.length && pageBytes + size > WORKBENCH_LIMITS.changesetMaxPageBytes) break;
+    pageBytes += size;
+    files.push({ entry, staged, unstaged });
+    next++;
+  }
+  return { repository: true, branch: status.branch, counts: status.counts, totalFiles: status.files.length, fingerprint, offset,
+    files, nextCursor: next < status.files.length ? String(next) : null, statusTruncated: status.truncated, limits };
+}
+
+// ---------------------------------------------------------------------------
+// History and blame
+
+/** Branch, tag or commit names: no options, ranges, reflog or path syntax. */
+const REVISION = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\.lock$)[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}(?:[~^][0-9]{0,4}){0,8}$/;
+
+/** Validate a revision and resolve it to a commit id; null when `HEAD` has no commits yet. */
+async function resolveRevision(root: string, revision: string | null): Promise<string | null> {
+  const name = revision ?? "HEAD";
+  if (!REVISION.test(name)) {
+    throw new WorkbenchError(400, "invalid_parameter", "revision must be a branch, tag or commit name.", { parameter: "revision" });
+  }
+  // --end-of-options keeps even a validated name from being read as an option.
+  const result = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`], 4096);
+  const oid = result.stdout.toString("utf8").trim();
+  if (result.code === 0 && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(oid)) return oid;
+  if (revision === null) return null; // unborn branch
+  throw new WorkbenchError(404, "unknown_revision", "The revision does not exist.");
+}
+
+export interface GitPerson { name: string; email: string; date: string }
+
+export interface GitCommit {
+  oid: string;
+  parents: string[];
+  author: GitPerson;
+  committer: GitPerson;
+  subject: string;
+  /** Message body after the subject, cut at `limits.maxBodyBytes`. */
+  body: string;
+  bodyTruncated: boolean;
+}
+
+export interface GitLogResponse {
+  /** The filtered path, or null for the whole workspace. */
+  path: string | null;
+  /** Commit id the listing starts from; null when the branch has no commits. */
+  revision: string | null;
+  commits: GitCommit[];
+  nextCursor: string | null;
+  limits: { defaultPageSize: number; maxPageSize: number; maxBodyBytes: number };
+}
+
+/** Validate an optional history path: inside the workspace, not protected, symlinks checked. */
+async function historyPath(root: string, requestedPath: string | null, isDenied: PathDenied): Promise<{ relative: string; exists: boolean; directory: boolean } | null> {
+  const relative = normalizeRelativePath(requestedPath, false);
+  if (!relative) return null;
+  if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not available here.");
+  const requested = path.join(root, relative);
+  if (isDenied(requested)) throw new WorkbenchError(403, "denied", "This path is protected.");
+  const info = await fs.lstat(requested).catch(() => undefined);
+  if (!info) {
+    await assertDiffPathInside(root, relative, isDenied); // checks the nearest existing ancestor
+    return { relative, exists: false, directory: false };
+  }
+  const real = await resolveInside(root, relative, isDenied);
+  if (toRelative(root, real) !== relative) {
+    throw new WorkbenchError(400, "invalid_path", "History is tracked by real path; open the link target instead.");
+  }
+  return { relative, exists: true, directory: info.isDirectory() };
+}
+
+const FIELDS = 10;
+const isoFromIso = (value: string) => { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toISOString(); };
+
+/** Commits reachable from a revision, optionally for one path, newest first. */
+export async function gitLog(scope: WorkbenchScope, query: { path: string | null; revision: string | null; cursor: string | null; limit: string | null }): Promise<GitLogResponse> {
+  const limit = parsePageSize(query.limit, WORKBENCH_LIMITS.logDefaultPageSize, WORKBENCH_LIMITS.logMaxPageSize);
+  const limits = { defaultPageSize: WORKBENCH_LIMITS.logDefaultPageSize, maxPageSize: WORKBENCH_LIMITS.logMaxPageSize,
+    maxBodyBytes: WORKBENCH_LIMITS.logMaxBodyBytes };
+  const root = await workspaceRoot(scope);
+  const target = await historyPath(root, query.path, scope.isDenied);
+  const repository = await repositoryFor(root);
+  if (!repository) throw new WorkbenchError(409, "not_a_git_repository", "The workspace is not a Git repository.");
+  let oid: string | null;
+  let skip = 0;
+  if (query.cursor !== null) {
+    // The cursor pins the starting commit so later pages stay consistent.
+    const match = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\.(\d{1,7})$/.exec(query.cursor);
+    if (!match) throw new WorkbenchError(400, "invalid_parameter", "cursor must come from nextCursor.", { parameter: "cursor" });
+    oid = await resolveRevision(root, match[1]);
+    skip = Number(match[2]);
   } else {
-    // Include a staged rename's source so the patch shows the rename.
-    const pathspec = staged && status.origPath ? [status.origPath, relative] : [relative];
-    result = await runGit(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
-      ...(staged ? ["--cached"] : []), "--", ...pathspec], maxBytes);
-    if (result.code !== 0 && !result.truncated) throw gitFailure(result);
+    oid = await resolveRevision(root, query.revision);
   }
+  const pathFilter = target?.relative ?? null;
+  if (!oid) return { path: pathFilter, revision: null, commits: [], nextCursor: null, limits };
+  const format = ["%H", "%P", "%an", "%ae", "%aI", "%cn", "%ce", "%cI", "%s", "%b"].join("%x00");
+  const follow = target && !target.directory ? ["--follow"] : [];
+  const result = await runGit(root, ["log", "--no-color", "--no-show-signature", "--no-decorate", "--no-mailmap", `--format=${format}`, "-z",
+    `--max-count=${limit + 1}`, `--skip=${skip}`, ...follow, oid, "--", target?.relative ?? "."], WORKBENCH_LIMITS.logMaxOutputBytes);
+  if (result.code !== 0 && !result.truncated) throw gitFailure(result);
+  const fields = result.stdout.toString("utf8").split("\0");
+  const commits: GitCommit[] = [];
+  const maxBody = WORKBENCH_LIMITS.logMaxBodyBytes;
+  for (let index = 0; index + FIELDS <= fields.length; index += FIELDS) {
+    const [hash, parents, an, ae, ad, cn, ce, cd, subject, rawBody] = fields.slice(index, index + FIELDS);
+    if (!/^[0-9a-f]{40,64}$/.test(hash.trim())) break;
+    const body = rawBody.replace(/\n+$/, "");
+    const cut = Buffer.byteLength(body) > maxBody;
+    commits.push({ oid: hash.trim(), parents: parents ? parents.split(" ") : [],
+      author: { name: an, email: ae, date: isoFromIso(ad) }, committer: { name: cn, email: ce, date: isoFromIso(cd) },
+      subject, body: cut ? Buffer.from(body).subarray(0, maxBody).toString("utf8").replace(/\uFFFD$/, "") : body, bodyTruncated: cut });
+  }
+  const more = commits.length > limit || (result.truncated && commits.length > 0);
+  const page = commits.slice(0, limit);
+  return { path: pathFilter, revision: oid, commits: page, nextCursor: more ? `${oid}.${skip + page.length}` : null, limits };
+}
 
-  let patch = result.stdout.toString("utf8");
-  if (result.truncated) {
-    const newline = patch.lastIndexOf("\n");
-    patch = newline >= 0 ? patch.slice(0, newline + 1) : "";
+export interface BlameCommit {
+  oid: string;
+  author: GitPerson & { timezone: string };
+  committer: GitPerson & { timezone: string };
+  summary: string;
+  /** True for the root commit of the blamed range (no earlier history). */
+  boundary: boolean;
+  /** The commit and path this line came from before `oid`, when in the workspace. */
+  previous: { oid: string; path: string } | null;
+}
+
+export interface BlameLine {
+  /** 1-based line number in the blamed file. */
+  line: number;
+  oid: string;
+  /** Line number in `originalPath` at `oid`. */
+  originalLine: number;
+  /** Path at `oid`, workspace-relative; null when outside the workspace. */
+  originalPath: string | null;
+  /** True for working-tree lines not committed yet (oid is all zeros). */
+  uncommitted: boolean;
+  content: string;
+}
+
+export interface GitBlameResponse {
+  path: string;
+  /** Commit id blamed; null for the working tree. */
+  revision: string | null;
+  startLine: number;
+  lines: BlameLine[];
+  /** Keyed by oid; each commit appears once. */
+  commits: Record<string, BlameCommit>;
+  nextStartLine: number | null;
+  truncated: boolean;
+  limits: { defaultLineCount: number; maxLineCount: number; maxFileBytes: number };
+}
+
+const ZERO_OID = /^0+$/;
+
+/** Line authorship for a file range, at a revision or in the working tree. */
+export async function gitBlame(scope: WorkbenchScope, query: { path: string | null; revision: string | null; startLine: string | null; lineCount: string | null }): Promise<GitBlameResponse> {
+  const lineCount = parsePageSize(query.lineCount, WORKBENCH_LIMITS.blameDefaultLines, WORKBENCH_LIMITS.blameMaxLines, "lineCount");
+  const startLine = parsePageSize(query.startLine, 1, 10_000_000, "startLine");
+  const limits = { defaultLineCount: WORKBENCH_LIMITS.blameDefaultLines, maxLineCount: WORKBENCH_LIMITS.blameMaxLines,
+    maxFileBytes: WORKBENCH_LIMITS.blameMaxFileBytes };
+  if (!query.path) throw new WorkbenchError(400, "invalid_path", "Choose a workspace file.");
+  const root = await workspaceRoot(scope);
+  const target = (await historyPath(root, query.path, scope.isDenied))!;
+  if (target.directory) throw new WorkbenchError(400, "not_a_file", "Blame needs a file, not a folder.");
+  const repository = await repositoryFor(root);
+  if (!repository) throw new WorkbenchError(409, "not_a_git_repository", "The workspace is not a Git repository.");
+  const oid = query.revision === null ? null : await resolveRevision(root, query.revision);
+  if (oid === null) {
+    if (!target.exists) {
+      throw new WorkbenchError(404, "not_found", "The file is not in the working tree. Pass a revision to blame a deleted file.");
+    }
+    const info = await fs.stat(path.join(root, target.relative));
+    if (!info.isFile()) throw new WorkbenchError(400, "not_a_file", "Blame needs a regular file.");
+    if (info.size > WORKBENCH_LIMITS.blameMaxFileBytes) {
+      throw new WorkbenchError(413, "file_too_large", `The file is larger than ${WORKBENCH_LIMITS.blameMaxFileBytes} bytes.`,
+        { size: info.size, limit: WORKBENCH_LIMITS.blameMaxFileBytes });
+    }
+    const handle = await fs.open(path.join(root, target.relative), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    try {
+      const head = Buffer.alloc(8000);
+      const { bytesRead } = await handle.read(head, 0, head.length, 0);
+      if (head.subarray(0, bytesRead).includes(0)) throw new WorkbenchError(415, "binary_file", "Binary files have no line history.");
+    } finally { await handle.close(); }
   }
-  const binary = /^Binary files .* differ$/m.test(patch) || /^GIT binary patch$/m.test(patch);
-  const stats = binary || result.truncated ? { additions: null, deletions: null } : patchStats(patch);
-  return { path: relative, staged, status, binary, truncated: result.truncated, ...stats, patch, limits: { maxBytes } };
+  // Ask for one extra line to learn whether another page exists; -L clamps at the end of the file.
+  const result = await runGit(root, ["blame", "--porcelain", "--no-progress", "-L", `${startLine},+${lineCount + 1}`,
+    ...(oid ? [oid] : []), "--", target.relative], WORKBENCH_LIMITS.blameMaxOutputBytes);
+  if (result.code !== 0 && !result.truncated) {
+    const stderr = result.stderr;
+    const short = /has only (\d+) lines?/.exec(stderr);
+    if (short && Number(short[1]) === 0 && startLine === 1) {
+      // An empty file has no lines to blame, which is not an error.
+      return { path: target.relative, revision: oid, startLine, lines: [], commits: {}, nextStartLine: null, truncated: false, limits };
+    }
+    if (short) {
+      throw new WorkbenchError(400, "invalid_parameter", "startLine is past the end of the file.",
+        { parameter: "startLine", lineCount: Number(short[1]) });
+    }
+    if (/no such path/i.test(stderr)) {
+      throw oid ? new WorkbenchError(404, "not_found", "The file does not exist at this revision.")
+        : new WorkbenchError(409, "untracked_file", "The file is not tracked by Git yet.");
+    }
+    throw gitFailure(result);
+  }
+  const local = (repoPath: string) => repository.prefix && !repoPath.startsWith(repository.prefix) ? null
+    : repoPath.slice(repository.prefix.length) || null;
+  const lines: BlameLine[] = [];
+  const commits: Record<string, BlameCommit> = {};
+  const raw = result.stdout.toString("utf8").split("\n");
+  let current: { oid: string; originalLine: number; finalLine: number } | undefined;
+  let info: Record<string, string> = {};
+  let filename: string | null = null;
+  for (const row of raw) {
+    if (!current) {
+      const header = /^([0-9a-f]{40,64}) (\d+) (\d+)(?: \d+)?$/.exec(row);
+      if (header) { current = { oid: header[1], originalLine: Number(header[2]), finalLine: Number(header[3]) }; info = {}; }
+      continue;
+    }
+    if (!row.startsWith("\t")) {
+      const space = row.indexOf(" ");
+      const key = space < 0 ? row : row.slice(0, space);
+      const value = space < 0 ? "" : row.slice(space + 1);
+      if (key === "filename") filename = local(value);
+      else info[key] = value;
+      continue;
+    }
+    const content = row.slice(1);
+    if (content.includes("\0")) throw new WorkbenchError(415, "binary_file", "Binary files have no line history.");
+    const id = current.oid;
+    if (!commits[id] && info.author !== undefined) {
+      const person = (prefix: "author" | "committer") => ({
+        name: info[prefix] ?? "", email: (info[`${prefix}-mail`] ?? "").replace(/^<|>$/g, ""),
+        date: new Date(Number(info[`${prefix}-time`] ?? 0) * 1000).toISOString(), timezone: info[`${prefix}-tz`] ?? "+0000" });
+      const previous = info.previous ? /^([0-9a-f]{40,64}) (.+)$/.exec(info.previous) : null;
+      const previousPath = previous ? local(previous[2]) : null;
+      commits[id] = { oid: id, author: person("author"), committer: person("committer"), summary: info.summary ?? "",
+        boundary: "boundary" in info, previous: previous && previousPath ? { oid: previous[1], path: previousPath } : null };
+    }
+    lines.push({ line: current.finalLine, oid: id, originalLine: current.originalLine, originalPath: filename,
+      uncommitted: ZERO_OID.test(id), content });
+    current = undefined;
+  }
+  const more = lines.length > lineCount;
+  const page = lines.slice(0, lineCount);
+  const used = new Set(page.map(({ oid: id }) => id));
+  for (const id of Object.keys(commits)) if (!used.has(id)) delete commits[id];
+  const last = page.at(-1)?.line;
+  return { path: target.relative, revision: oid, startLine, lines: page, commits,
+    nextStartLine: (more || result.truncated) && last !== undefined ? last + 1 : null, truncated: result.truncated, limits };
 }

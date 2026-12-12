@@ -1,3 +1,5 @@
+import { quickOpen, watchWorkspace } from "./workbench-live.js";
+import { reviewViews } from "./workbench-review.js";
 import dart from "highlight.js/lib/languages/dart";
 import dockerfile from "highlight.js/lib/languages/dockerfile";
 import elixir from "highlight.js/lib/languages/elixir";
@@ -9,13 +11,15 @@ const bytes = (size) => size < 1024 ? `${size} B` : size < 1048576
   ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1048576).toFixed(1)} MiB`;
 
 function failureText({ code, message, details }) {
+  if (code === "untracked_file") return "Untracked file · Blame is available after Git tracks the file.";
+  if (code === "binary_file" && !details?.size) return "Binary file · Line annotations unavailable.";
   if (code === "binary_file") return `Binary file · ${bytes(details.size)}. Only UTF-8 text can be previewed.`;
   if (code === "file_too_large") return `File size ${bytes(details.size)} exceeds the ${bytes(details.limit)} preview limit.`;
   if (code === "not_a_git_repository") return "This workspace is not a Git repository.";
   return message;
 }
 
-export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus }) {
+export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -23,9 +27,33 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const toggle = $("workbench-toggle");
   const tabs = [...panel.querySelectorAll('[role="tab"]')];
   const browser = mountBrowser($, transientMenus);
+  const review = reviewViews({ el, button, patch, loadInto, openFile });
   const views = { files: explorer("files"), diffs: explorer("diffs") };
   let active = "files";
-  let project;
+  let project, stopWatch;
+  const closeQuickOpen = quickOpen({ $, el, request, choose: openFile, currentProject: () => project });
+  function openFile(path, deleted = false) {
+    active = deleted ? "diffs" : "files";
+    setOpen(true);
+    views[active].navigate({ path, kind: deleted ? "diff" : "file", staged: false });
+    $(`${active}-expand`).focus({ preventScroll: true });
+  }
+  function watch() {
+    stopWatch?.();
+    stopWatch = undefined;
+    if (!panel.hidden && project) {
+      stopWatch = watchWorkspace({ projectId: project.id, request, status: $("wb-watch"),
+        syncProject: () => syncProject().catch((error) => notice(error.message)),
+        refresh(event) {
+          for (const [name, view] of Object.entries(views)) {
+            if (active === name) view.refresh(event);
+            else view.invalidate();
+          }
+        },
+      });
+    }
+  }
+  window.addEventListener("pagehide", () => { stopWatch?.(); views.files.reset(); });
 
   function activate(name) {
     active = name;
@@ -40,10 +68,16 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   }
 
   function setOpen(open) {
+    const changed = panel.hidden === open;
     panel.hidden = !open;
+    if (changed) {
+      watch();
+      if (!open) for (const view of Object.values(views)) view.invalidate();
+    }
     toggle.ariaExpanded = String(open);
     if (open) activate(active);
     else {
+      views.files.release();
       browser.layout();
       toggle.focus();
     }
@@ -64,7 +98,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
 
   // The pending node belongs to a single request. Closing a preview, refreshing
   // a list or switching projects detaches it, including nested folder requests.
-  async function loadInto(target, endpoint, query, render) {
+  async function loadInto(target, endpoint, query, render, recover) {
     const pending = el("p", "Loading…", "wb-note");
     target.replaceChildren(pending);
     if (!project) {
@@ -73,10 +107,16 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     }
     const params = new URLSearchParams({ projectId: project.id, ...query });
     try {
-      const data = await request(`/api/${endpoint}?${params}`);
+      const preview = endpoint === "workspace/preview";
+      const response = await request(`/api/${endpoint}?${params}`, "GET", undefined, preview);
+      const data = preview ? {
+        projectId: decodeURIComponent(response.headers.get("X-Penguin-Project-Id")),
+        kind: response.headers.get("X-Penguin-Preview-Kind"), blob: await response.blob(),
+      } : response;
       if (!pending.isConnected || data.projectId !== project?.id) return;
       pending.replaceWith(render(data));
     } catch (error) {
+      if (!pending.isConnected || recover?.(error)) return;
       pending.textContent = failureText(error);
       pending.classList.add("wb-error");
     }
@@ -91,16 +131,103 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     const content = root.querySelector(".wb-content");
     const expand = $(`${name}-expand`);
     const files = name === "files";
+    const actions = el("div", undefined, "wb-actions");
+    content.before(actions);
+    const expanded = new Set();
+    let current, dirty = false, blobUrl;
+    function release() {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+      blobUrl = undefined;
+      content.replaceChildren();
+    }
+    function action(label, handler) {
+      actions.append(button(label, handler, "wb-action"));
+    }
+    function fileActions(path) {
+      const desktop = window.penguinDesktop;
+      const bridge = desktop?.workbench;
+      for (const [method, label] of [["revealFile", "Reveal"], ["openFile", "Open externally"]]) {
+        if (bridge?.[method]) action(label, async () => {
+          const result = await bridge[method]({ projectId: project.id, path });
+          if (!result.ok) notice(result.error);
+        });
+      }
+      if (desktop?.copyCode || navigator.clipboard?.writeText) action("Copy path", async () => {
+        try {
+          if (desktop?.copyCode) await desktop.copyCode(path);
+          else await navigator.clipboard.writeText(path);
+          notice("Workspace-relative path copied.");
+        } catch { notice("Could not copy the path."); }
+      });
+    }
+    function navigate(view) {
+      const { path, kind, staged } = view;
+      current = view;
+      if (files) {
+        for (const row of list.querySelectorAll(".wb-row")) {
+          if (row.title === path) row.setAttribute("aria-current", "true");
+          else row.removeAttribute("aria-current");
+        }
+      }
+      release();
+      dirty = false;
+      actions.replaceChildren();
+      viewer.hidden = false;
+      const title = { log: "History", blame: "Blame", changes: "Changeset" }[kind];
+      pathLabel.textContent = pathLabel.title = [title, path, view.revision?.slice(0, 8)].filter(Boolean).join(" · ");
+      if (kind === "changes" && !view.expanded) view.expanded = new Set();
+      if (path) {
+        if (kind !== "file") action("File", () => openFile(path));
+        if (kind !== "log") action("History", () => navigate({ kind: "log", path }));
+        if (kind !== "blame" && !/\.(png|jpe?g|gif|webp|avif|bmp|ico|pdf)$/i.test(path)) {
+          action("Blame", () => navigate({ kind: "blame", path }));
+        }
+        fileActions(path);
+      }
+      if (kind === "diff") {
+        void loadInto(content, "git/diff", { path, staged }, patch);
+      } else if (kind !== "file") {
+        review.page(content, view, navigate);
+      } else if (/\.pdf$/i.test(path)) {
+        const available = window.penguinDesktop?.workbench?.openFile;
+        content.append(el("p", available ? "Use Open externally to view this PDF in your system viewer."
+          : "Open this PDF in a system viewer. Inline PDF previews are unavailable.", "wb-note"));
+      } else if (/\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(path)) {
+        void loadInto(content, "workspace/preview", { path }, ({ kind, blob }) => {
+          if (kind !== "image" || !blob.type.startsWith("image/")) throw new Error("Unsupported image format.");
+          const image = el("img", undefined, "wb-image");
+          image.alt = path;
+          image.onerror = () => {
+            if (image.isConnected) image.replaceWith(el("p", "Image could not be decoded.", "wb-note"));
+          };
+          blobUrl = URL.createObjectURL(blob);
+          image.src = blobUrl;
+          return image;
+        });
+      } else {
+        void loadInto(content, "workspace/file", { path }, (data) => {
+          if (data.language !== "markdown") return source(data);
+          action(view.raw ? "Preview" : "Source", () => navigate({ ...view, raw: !view.raw }));
+          return view.raw ? source(data) : markdown(data.content);
+        });
+      }
+    }
+    if (!files) {
+      $("review-all").onclick = () => { navigate({ kind: "changes" }); showList(false); };
+      $("git-history").onclick = () => { navigate({ kind: "log" }); showList(false); };
+    }
 
     function showList(show) {
-      list.hidden = heading.parentElement.hidden = !show;
+      list.hidden = !show;
       expand.ariaExpanded = String(show);
     }
     expand.onclick = () => showList(list.hidden);
     function close() {
+      current = undefined;
+      release();
+      actions.replaceChildren();
       list.querySelector("[aria-current]")?.removeAttribute("aria-current");
       viewer.hidden = true;
-      content.replaceChildren();
       showList(true);
     }
     $(`${name}-close`).onclick = close;
@@ -108,11 +235,8 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     function preview(row, path, staged) {
       list.querySelector("[aria-current]")?.removeAttribute("aria-current");
       row.setAttribute("aria-current", "true");
-      viewer.hidden = false;
-      pathLabel.textContent = pathLabel.title = path;
+      navigate({ kind: files ? "file" : "diff", path, staged });
       row.scrollIntoView({ block: "nearest" });
-      if (files) void loadInto(content, "workspace/file", { path }, source);
-      else void loadInto(content, "git/diff", { path, staged }, patch);
     }
 
     function folder(target, path) {
@@ -126,16 +250,24 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
           if (directory) {
             const children = el("div", undefined, "wb-children");
             children.hidden = true;
+            children.dataset.directory = entry.path;
             row.ariaExpanded = "false";
             row.append(icon("right"));
             row.onclick = () => {
               children.hidden = !children.hidden;
               row.ariaExpanded = String(!children.hidden);
-              if (!children.hidden) folder(children, entry.path);
-              else children.replaceChildren();
+              if (!children.hidden) {
+                expanded.add(entry.path);
+                folder(children, entry.path);
+              } else {
+                expanded.delete(entry.path);
+                children.replaceChildren();
+              }
             };
             items.append(row, children);
+            if (expanded.has(entry.path)) row.onclick();
           } else {
+            if (current?.path === entry.path) row.setAttribute("aria-current", "true");
             row.onclick = () => preview(row, entry.path);
             items.append(row);
           }
@@ -167,6 +299,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
         for (const file of files) {
           if (!file[key]) continue;
           const row = button("", () => preview(row, file.path, staged), "wb-row");
+          if (current?.path === file.path && current.staged === staged) row.setAttribute("aria-current", "true");
           row.title = file.origPath ? `${file.origPath} → ${file.path}` : file.path;
           row.dataset.status = file.conflicted ? "U" : staged ? file.index : file.worktree;
           row.append(icon("file"), el("span", row.title), el("b", row.dataset.status));
@@ -178,6 +311,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     }
 
     function load() {
+      if (dirty) return refresh();
       if (list.hasChildNodes()) return;
       heading.textContent = files ? project?.name ?? "Workspace" : "Git changes";
       heading.title = files ? project?.workspace ?? "" : "";
@@ -186,13 +320,33 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     }
     function reset() {
       close();
+      expanded.clear();
       list.replaceChildren();
+      dirty = false;
     }
-    $(`${name}-refresh`).onclick = () => {
-      reset();
-      load();
-    };
-    return { load, reset };
+    function refresh(event) {
+      dirty = false;
+      const workspace = event?.type === "workspace_changed";
+      const all = !event || event.overflow;
+      if (!files || all) {
+        list.replaceChildren();
+        load();
+      } else if (workspace) {
+        if (event.directories.includes("")) folder(list, "");
+        else for (const node of list.querySelectorAll("[data-directory]")) {
+          if (node.isConnected && !node.hidden && event.directories.includes(node.dataset.directory)) {
+            folder(node, node.dataset.directory);
+          }
+        }
+      }
+      if (!current) return;
+      if (current.kind === "file" && !all && !event.paths?.includes(current.path)) return;
+      if (current.kind === "log" && workspace && !all) return;
+      if (current.kind === "changes") current.scroll = content.querySelector(".wb-review")?.scrollTop ?? current.scroll;
+      navigate(current);
+    }
+    $(`${name}-refresh`).onclick = () => refresh();
+    return { load, reset, navigate, refresh, release, invalidate() { dirty = true; } };
   }
 
   function source({ language, content, lineCount, size, eol }) {
@@ -212,15 +366,15 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     return fragment;
   }
 
-  function patch({ patch, staged, additions, deletions, binary, truncated, limits }) {
+  function patch({ patch, staged, additions, deletions, binary, truncated, limits, label }) {
     const fragment = document.createDocumentFragment();
-    const meta = el("div", staged ? "Staged" : "Working tree", "wb-meta");
+    const meta = el("div", label ?? (staged ? "Staged" : "Working tree"), "wb-meta");
     if (binary) meta.append(" · Binary file");
     else if (truncated) meta.append(` · Patch truncated at ${bytes(limits.maxBytes)}`);
-    else meta.append(el("b", `+${additions}`, "wb-plus"), el("b", `−${deletions}`, "wb-minus"));
+    else if (additions != null && deletions != null) meta.append(el("b", `+${additions}`, "wb-plus"), el("b", `−${deletions}`, "wb-minus"));
     fragment.append(meta);
     if (!patch) {
-      if (!truncated && !binary) fragment.append(el("p", "No differences", "wb-note"));
+      if (!label && !truncated && !binary) fragment.append(el("p", "No differences", "wb-note"));
       return fragment;
     }
     const pre = el("pre", undefined, "wb-patch");
@@ -249,9 +403,13 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       const changed = next?.id !== project?.id || next?.workspace !== project?.workspace;
       project = next;
       if (!changed) return;
+      closeQuickOpen();
+      review.reset();
       for (const view of Object.values(views)) view.reset();
+      watch();
       if (!panel.hidden) activate(active);
     },
+    artifact: review.artifact,
     withMenu: browser.withMenu,
   };
 }
@@ -367,7 +525,7 @@ function mountBrowser($, menus) {
 
   function covered() {
     return nativeMenu || document.hidden || $("workbench").hidden || $("panel-browser").hidden ||
-      $("workbench").classList.contains("resizing") || $("dialog").open || $("sidebar").classList.contains("open") ||
+      $("workbench").classList.contains("resizing") || $("dialog").open || $("quick-dialog").open || $("sidebar").classList.contains("open") ||
       menus.some((menu) => menu.open) || document.querySelector("details.session-menu[open], .slash-palette:not([hidden]), #alert:not([hidden])");
   }
   function hide() {
@@ -405,7 +563,7 @@ function mountBrowser($, menus) {
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  for (const node of [...menus, $("dialog"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("alert")]) {
+  for (const node of [...menus, $("dialog"), $("quick-dialog"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("alert")]) {
     observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
   observer.observe($("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });

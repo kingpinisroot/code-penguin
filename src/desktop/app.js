@@ -55,10 +55,10 @@ function pretty(value) {
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
 }
 
-async function request(path, method = "GET", data, raw = false) {
+async function request(path, method = "GET", data, raw = false, signal) {
   const headers = { "X-Penguin-Token": token };
   if (data !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  const response = await fetch(path, { method, headers, signal, body: data === undefined ? undefined : JSON.stringify(data) });
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
     const error = new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
@@ -729,10 +729,11 @@ function toolActivity(call = {}) {
   };
 }
 
-function finishTool(tool, content) {
+function finishTool(tool, content, changes) {
   let error;
   try { error = JSON.parse(content)?.error; } catch { /* Older sessions may have plain-text tool results. */ }
   tool.set(error ? "Failed" : "Completed", error || content, Boolean(error));
+  if (!error) workbench.artifact(tool.row, changes);
 }
 
 function assistantHeading(model, runtime = activeRuntime()) {
@@ -1022,7 +1023,7 @@ function renderMessages(anchorIndex, activeReasoning) {
         tool = toolActivity(call ?? (item.toolCallId !== undefined ? { id: item.toolCallId } : {}));
         items.push(tool.row);
       }
-      finishTool(tool, item.content);
+      finishTool(tool, item.content, item.changes);
       if (item.toolCallId !== undefined) openTools.delete(item.toolCallId);
       if (item.timestamp) previousTimestamp = item.timestamp;
       continue;
@@ -1539,7 +1540,7 @@ async function changeProject(path, method, data) {
   state.busy = true;
   syncControls();
   try {
-    await request(path, method, data);
+    if (path) await request(path, method, data);
     const previous = activeProject()?.id;
     const previousDraft = composerKey();
     await reloadBoot();
@@ -2165,6 +2166,11 @@ async function reloadBoot() {
   const [boot, runtime] = await Promise.all([
     request("/api/bootstrap"), request("/api/runtimes"),
   ]);
+  for (const name of oauthPolls.keys()) {
+    const server = boot.mcp.find((item) => item.name === name);
+    if (state.boot?.projectId !== boot.projectId || !server || server.disabled ||
+        server.transport !== "http" || server.url !== state.boot?.mcp.find((item) => item.name === name)?.url) stopOAuth(name);
+  }
   state.boot = boot;
   state.runtimes = runtime.descriptors;
   for (const { id, label } of state.runtimes) runtimeNames[id] = label;
@@ -2403,7 +2409,7 @@ function editFallbacks() {
   fields, "The agent tries these models in order when its selected provider fails before displaying output.");
 }
 
-const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["basic", "Basic authentication"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
+const httpAuthOptions = [["", "Browser OAuth or no credential"], ["bearer", "Bearer token"], ["basic", "Basic authentication"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
 const mcpConnections = new Map();
 const connectionLabel = {
   connected: "Connected at last check", unavailable: "Connection failed", blocked: "Blocked by sandbox policy",
@@ -2524,17 +2530,27 @@ function renderServers() {
       editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], server.name), "danger"),
     ] : [];
     if (!server.disabled) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
-    if (server.oauth) {
-      actions.unshift(editorButton(server.oauthStatus === "connected" ? "Reconnect OAuth…" : "Connect OAuth…",
-        () => void oauthConnect(server)));
-      if (server.oauthStatus && server.oauthStatus !== "disconnected") {
-        actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
-      }
+    if (remote && !server.disabled && server.oauthStatus !== "connected") {
+      const waiting = oauthPolls.has(server.name);
+      actions.unshift(editorButton(waiting ? "Restart browser sign-in…" : "Sign in with browser…", () => {
+        if (waiting) stopOAuth(server.name);
+        void oauthConnect(server);
+      }));
+    }
+    if (remote && ["connected", "expired"].includes(server.oauthStatus)) {
+      actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
     }
     const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
       server.disabled ? "Disabled" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
     row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
-    if (server.oauth) row.firstElementChild.append(el("small", `OAuth: ${server.oauthStatus ?? "disconnected"}`));
+    if (remote) {
+      const status = server.oauthStatus ?? "disconnected";
+      const badge = el("small", `OAuth · ${status}`, "oauth-state");
+      badge.dataset.status = status;
+      row.firstElementChild.append(badge);
+      if (oauthPolls.has(server.name)) row.firstElementChild.append(el("small", "Waiting for browser authorization…"));
+      if (server.disabled) row.firstElementChild.append(el("small", "Enable the server to try browser sign-in."));
+    }
     if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Also assigned to Antigravity"));
     return row;
   }));
@@ -2543,54 +2559,68 @@ function renderServers() {
 
 const oauthPolls = new Map();
 
-async function oauthConnect(server) {
+function stopOAuth(name) {
+  const flow = oauthPolls.get(name);
+  if (!flow) return;
+  clearTimeout(flow.timer);
+  oauthPolls.delete(name);
+  if (flow.address?.isConnected && $("dialog").open) $("dialog").close();
+}
+
+async function oauthConnect({ name }) {
+  if (oauthPolls.has(name)) return;
+  const flow = {};
+  oauthPolls.set(name, flow);
+  const current = () => oauthPolls.get(name) === flow;
+  const finish = async (message) => {
+    if (!current()) return;
+    stopOAuth(name);
+    notice(message);
+    await reloadBoot().catch((error) => notice(error.message));
+  };
+  renderServers();
+  syncControls();
   try {
-    const result = await request("/api/mcp/oauth/start", "POST", { name: server.name });
-    if (result.connected) {
-      notice(`${server.name} is already connected.`);
-      await reloadBoot();
-      return;
+    const result = await request("/api/mcp/oauth/start", "POST", { name });
+    if (!current()) return;
+    if (result.supported === false) {
+      return finish(`${name} did not advertise OAuth. It may allow anonymous access or require an API key or bearer token.`);
     }
+    if (result.connected) return finish(`${name} is connected.`);
     if (!result.opened) {
-      modal(`Connect ${server.name}`, "Done", () => {}, [
-        el("p", "Open this address to authorize Code Penguin:"), el("code", result.authorizationUrl),
+      flow.address = el("code", result.authorizationUrl);
+      modal(`Connect ${name}`, "Done", () => {}, [
+        el("p", "Open this address in your browser to authorize Code Penguin."),
+        flow.address, copyButton(result.authorizationUrl),
       ]);
       $("cancel").hidden = true;
-    } else {
-      notice("Complete the sign-in in your browser. This list updates when you return.");
+    } else notice("Complete sign-in in your browser. This list will update automatically.");
+    const expires = Date.now() + 10 * 60_000;
+    async function poll() {
+      if (!current()) return;
+      if (Date.now() >= expires) return finish(`Sign-in for ${name} timed out. Start again to retry.`);
+      try {
+        const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
+        if (status.connected) return finish(`${name} is connected.`);
+      } catch {
+        return finish(`Could not check sign-in for ${name}. Try again.`);
+      }
+      if (current()) flow.timer = setTimeout(poll, 2000);
     }
-    pollOAuth(server.name);
-  } catch (error) { notice(error.message); }
+    flow.timer = setTimeout(poll, 1500);
+  } catch (error) {
+    const message = /protected resource metadata.*HTTP (404|405)|did not advertise/i.test(error.message)
+      ? `${name} did not advertise usable OAuth metadata. Check the URL or configure an API key or bearer token.`
+      : error.message;
+    await finish(message);
+  }
 }
 
-function pollOAuth(name) {
-  if (oauthPolls.has(name)) return;
-  const started = Date.now();
-  const timer = setInterval(async () => {
-    if (Date.now() - started > 5 * 60_000) {
-      clearInterval(timer);
-      oauthPolls.delete(name);
-      return;
-    }
-    try {
-      const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
-      if (!status.connected) return;
-      clearInterval(timer);
-      oauthPolls.delete(name);
-      notice(`${name} is connected.`);
-      await reloadBoot();
-    } catch {
-      clearInterval(timer);
-      oauthPolls.delete(name);
-    }
-  }, 2000);
-  oauthPolls.set(name, timer);
-}
-
-async function oauthDisconnect(server) {
+async function oauthDisconnect({ name }) {
+  stopOAuth(name);
   try {
-    await request(`/api/mcp/oauth?name=${encodeURIComponent(server.name)}`, "DELETE");
-    notice(`${server.name} was disconnected.`);
+    await request(`/api/mcp/oauth?name=${encodeURIComponent(name)}`, "DELETE");
+    notice(`${name} was disconnected.`);
     await reloadBoot();
   } catch (error) { notice(error.message); }
 }
@@ -2692,13 +2722,23 @@ function mcpDialog(item, entry) {
     item?.args?.join("\n") ?? (install?.kind === "npm" ? ["-y", install.packageName].join("\n") : undefined),
     { multiline: true, placeholder: "One argument per line" });
   const url = field("Server URL", "url", item?.url ?? install?.url, { type: "url", placeholder: "https://server.example/mcp" });
+  const github = (entry?.id ?? item?.catalogId) === "github";
+  const methods = github ? httpAuthOptions.map(([id, label]) => [id, id === "bearer" ? "GitHub personal access token" : label]) : httpAuthOptions;
   const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType
-    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: httpAuthOptions });
+    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: methods });
   const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
   const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv ?? entry?.authentication.environmentVariable, {
     placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
   });
   const authToken = field("Credential", "authToken", "", { type: "password" });
+  const oauthClientId = field("OAuth client ID (optional)", "oauthClientId", item?.oauthClientId ?? "", {
+    placeholder: "For servers without dynamic client registration",
+  });
+  const oauthScopes = field("OAuth scopes (optional)", "oauthScopes", (item?.oauthScopes ?? []).join(" "), {
+    placeholder: "Space-separated scopes",
+  });
+  const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
+  if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
   const share = field("Use with Antigravity too", "shareWithAntigravity", item?.shareWithAntigravity ?? false, { type: "checkbox" });
   const credential = authToken.lastElementChild;
   const help = el("p", undefined, "mcp-auth-help muted");
@@ -2720,6 +2760,8 @@ function mcpDialog(item, entry) {
     share.lastElementChild.disabled = !http;
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
+    oauthClientId.hidden = oauthScopes.hidden = !http;
+    oauthHelp.hidden = !http;
     authEnv.hidden = http;
     authToken.hidden = http ? !method : !envName;
     command.lastElementChild.required = !http;
@@ -2728,6 +2770,8 @@ function mcpDialog(item, entry) {
     command.lastElementChild.disabled = args.lastElementChild.disabled = http;
     url.lastElementChild.disabled = authType.lastElementChild.disabled = !http;
     authHeaderName.lastElementChild.disabled = authHeaderName.hidden;
+    oauthClientId.lastElementChild.disabled = !http;
+    oauthScopes.lastElementChild.disabled = !http;
     authHeaderName.lastElementChild.required = !authHeaderName.hidden;
     credential.disabled = authToken.hidden;
     credential.required = !credential.disabled && !saved;
@@ -2750,7 +2794,8 @@ function mcpDialog(item, entry) {
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
       ...(entry ? { catalogId: entry.id } : {}) }),
-  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, share, help],
+  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
+    oauthClientId, oauthScopes, oauthHelp, share, help],
   entry ? "Use the installation guide first. Enter the installed executable or server URL, then enable the saved server when you are ready." : undefined);
   (item ? transport : name).lastElementChild.focus();
 }
@@ -3429,7 +3474,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           if (runtimeInfo().session === "vendor") {
             if (!liveActivities.size) append(runtimeActivity(data));
           }
-          else finishTool(getTool({ id: data.toolCallId }), data.content);
+          else finishTool(getTool({ id: data.toolCallId }), data.content, data.changes);
           runningTool = undefined;
           $("run-status").textContent = "Waiting for the model…";
         } else {
@@ -4003,7 +4048,7 @@ menuBounds.observe($("composer"));
 menuBounds.observe($("chat"));
 const transientMenus = ["chat-actions", "project-picker", "model-picker", "permission-picker", "attachment-menu"].map($);
 document.addEventListener("keydown", (event) => {
-  if ($("dialog").open) return;
+  if ($("dialog").open || $("quick-dialog").open) return;
   const openMenu = transientMenus.find((menu) => menu.open);
   if (event.key === "Escape" && openMenu) {
     openMenu.open = false;
@@ -4099,7 +4144,8 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus });
+const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
+  syncProject: () => changeProject() });
 
 document.addEventListener("contextmenu", (event) => {
   const showMenu = window.penguinDesktop?.showContextMenu;

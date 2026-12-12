@@ -33,6 +33,8 @@ export interface ChatSettings {
   compact?: boolean;
   runtimeSelection?: RuntimeSelection;
   runtimeConfiguration?: RuntimeConfiguration;
+  /** Focus instructions recorded in compaction markers for this chat. */
+  compactFocus?: string | null;
 }
 
 export interface SessionEvent {
@@ -131,6 +133,37 @@ export interface SessionMeta {
   parentSessionId?: string;
   branchType?: "fork" | "edit" | "regenerate";
   branchFromEventIndex?: number;
+}
+
+/** Bounded, redacted picker preview kept in the session header. */
+export interface SessionPreview {
+  firstPrompt?: string;
+  lastMessage?: string;
+  lastRole?: "user" | "assistant";
+}
+
+const PREVIEW_CHARS = 200;
+
+function previewText(value: string | undefined): string | undefined {
+  const text = value?.replace(/\s+/g, " ").trim();
+  if (!text) return undefined;
+  const clipped = text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text;
+  return redactSecretsInString(clipped);
+}
+
+/** Compute the picker preview from canonical events (selected variants, visible turns only). */
+export function sessionPreview(events: SessionEvent[]): SessionPreview {
+  let firstPrompt: string | undefined;
+  let last: SessionEvent | undefined;
+  for (const { event } of selectedSessionEvents(events)) {
+    if (event.reverted || event.runtimeHandoff) continue;
+    if (event.type === "user" && event.role === "user") {
+      firstPrompt ??= previewText(event.content);
+      last = event;
+    } else if (event.type === "assistant" && event.role === "assistant" && event.content?.trim()) last = event;
+  }
+  const lastMessage = previewText(last?.content);
+  return { ...(firstPrompt ? { firstPrompt } : {}), ...(lastMessage ? { lastMessage, lastRole: last!.role as "user" | "assistant" } : {}) };
 }
 
 export interface Session {
@@ -458,6 +491,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     attachments,
     createdAt,
     updatedAt: createdAt,
+    lastReadAt: createdAt,
   };
 
   const session: Session = {
@@ -596,7 +630,11 @@ export async function revertSessionTurn(session: Session, direction: "undo" | "r
   return prompt;
 }
 
-async function writeSessionEvents(
+/**
+ * Internal: serialized, locked read-modify-write of a session's events. Event
+ * indexes never shift for appended events; `retain` may rewrite existing ones.
+ */
+export async function writeSessionEvents(
   session: Session,
   buildEvents: (existing: SessionEvent[]) => SessionEvent[],
   creating = false,
@@ -644,12 +682,14 @@ async function writeSessionEvents(
     const events = creating ? [] : [...existing, ...saved];
     const usage = buildUsage(events);
     const metaRecord = JSON.parse(lines[0]);
-    const isSelectionOnly = saved.length === 1 && saved[0].variantSelection && !saved[0].runUsage;
+    // Variant selections and compaction boundaries are maintenance: they keep updatedAt (ordering and unread state).
+    const isSelectionOnly = saved.length === 1 && (saved[0].variantSelection || saved[0].compaction) && !saved[0].runUsage;
     const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
       ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
     // The header is a materialized index. Rebuild it from the canonical events on every write.
     metaRecord.runtimeSegments = runtimeSegments(events, session.id);
-    Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars });
+    Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars,
+      preview: sessionPreview(events) });
     lines[0] = JSON.stringify(metaRecord);
     if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
       for (const [index, event] of saved.entries()) {

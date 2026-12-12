@@ -3,6 +3,7 @@
 // exposing the POST /chat/completions shape. Runtime dependency-free: uses
 // global fetch and AbortSignal.timeout only.
 
+import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, withRateLimits } from "./usage.js";
 import { attachedImages } from "./images.js";
 import { appendReasoning } from "./provider.js";
 import type {
@@ -162,6 +163,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
       }
 
+      const rateLimits = parseRateLimitHeaders(res.headers);
       if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
         let content = "";
         let reasoning = "";
@@ -195,7 +197,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         }
         if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.", undefined, true);
         const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
-        return normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status);
+        return withRateLimits(normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status), rateLimits);
       }
       const text = await readResponseBody(res, undefined, () => deadline.touch());
       let data: unknown;
@@ -207,7 +209,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
           res.status,
         );
       }
-      return normalizeResponse(data, this.id, res.status);
+      return withRateLimits(normalizeResponse(data, this.id, res.status), rateLimits);
     } finally {
       deadline.clear();
     }
@@ -295,6 +297,8 @@ function normalizeResponse(
   const usage = asRecord(root.usage);
   const reasoning = reasoningText(message);
   const promptTokens = numOrUndef(usage?.prompt_tokens);
+  const cache = openAiCacheUsage(usage);
+  const reasoningTokens = openAiReasoningTokens(usage);
   return {
     content,
     ...(reasoning.trim() ? { reasoning } : {}),
@@ -310,8 +314,12 @@ function normalizeResponse(
           promptTokens: numOrUndef(usage.prompt_tokens),
           completionTokens: numOrUndef(usage.completion_tokens),
           totalTokens: numOrUndef(usage.total_tokens),
+          ...(cache?.readTokens === undefined ? {} : { cachedInputTokens: cache.readTokens }),
+          ...(cache?.writeTokens === undefined ? {} : { cacheCreationInputTokens: cache.writeTokens }),
+          ...(reasoningTokens === undefined ? {} : { reasoningOutputTokens: reasoningTokens }),
         }
       : undefined,
+    ...(cache ? { cache } : {}),
   };
 }
 

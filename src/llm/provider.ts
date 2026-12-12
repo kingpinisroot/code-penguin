@@ -46,7 +46,20 @@ export interface ProviderResponse {
   reasoning?: string;
   toolCalls: ProviderToolCall[];
   finishReason?: string;
-  usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+    /** Provider-reported prompt-cache reads. Undefined when not reported. */
+    cachedInputTokens?: number;
+    /** Provider-reported prompt-cache writes. Undefined when not reported. */
+    cacheCreationInputTokens?: number;
+    reasoningOutputTokens?: number;
+  };
+  /** Prompt-cache details exactly as reported; absent when the provider reported none. */
+  cache?: import("./usage.js").ProviderCacheUsage;
+  /** Account rate-limit headers observed on this response. */
+  rateLimits?: import("./usage.js").RateLimitSnapshot;
   /** Model and context limit reported by the provider for this response, when available. */
   model?: string;
   contextWindow?: number;

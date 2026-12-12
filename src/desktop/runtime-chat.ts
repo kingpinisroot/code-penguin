@@ -225,7 +225,10 @@ export async function runRuntimeChat(options: {
         provider: metadata.providerId, providerName: metadata.providerName, model: metadata.requestedModel,
         contextWindow: metadata.contextWindow, contextTokens: metadata.contextTokens,
         contextTokensSource: metadata.contextTokensSource, runUsageDetails: metadata.usage,
+        ...(metadata.rateLimits ? { rateLimits: metadata.rateLimits } : {}),
       } : {}),
+      // Usage attribution by runtime; cache and cost stay absent unless reported.
+      runtime: options.runtime.id,
       runDurationMs: durationMs, firstTokenMs,
     });
   }

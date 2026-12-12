@@ -3,6 +3,7 @@ import type { InstalledPlugin } from "../plugins/index.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import type { RuntimeId } from "../runtime/agent.js";
 import type { SessionEvent } from "../sessions/index.js";
+import { isChangeArtifact } from "../core/changes.js";
 
 const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?$/;
 
@@ -93,7 +94,8 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
       responseModel: event.responseModel,
       toolCalls: event.tool_calls?.map((call, index) => ({ ...call, id: call.id || `history-${eventIndex}-${index}` })),
     } : {}),
-    ...(event.type === "tool" ? { toolCallId: event.tool_call_id } : {}),
+    ...(event.type === "tool" ? { toolCallId: event.tool_call_id,
+      ...(isChangeArtifact(event.changes) ? { changes: event.changes } : {}) } : {}),
     ...(event.type === "user" && event.command ? { command: event.command } : {}),
     ...(event.type === "user" && event.attachments?.length ? { attachments: event.attachments } : {}),
   };

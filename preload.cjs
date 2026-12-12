@@ -3,6 +3,10 @@ const { contextBridge, ipcRenderer } = require("electron");
 // a DOMRect reaches this isolated world without its fields.
 const plainBounds = (bounds) => bounds === undefined ? undefined
   : { x: bounds?.x, y: bounds?.y, width: bounds?.width, height: bounds?.height };
+const fileRequest = (request) => ({
+  projectId: typeof request?.projectId === "string" ? request.projectId : "",
+  path: typeof request?.path === "string" ? request.path : "",
+});
 contextBridge.exposeInMainWorld("penguinDesktop", {
   chooseWorkspace: () => ipcRenderer.invoke("choose-workspace"),
   chooseSources: (kind, multiple, defaultPath) => ipcRenderer.invoke("choose-sources", kind, multiple, defaultPath),
@@ -10,6 +14,12 @@ contextBridge.exposeInMainWorld("penguinDesktop", {
   copyCode: (text) => ipcRenderer.invoke("copy-code", text),
   showContextMenu: (options) => ipcRenderer.invoke("show-context-menu", options),
   onContextMenuAction: (callback) => ipcRenderer.on("context-menu-action", (_event, actionId) => callback(actionId)),
+  // Workbench file actions (src/desktop/WORKBENCH_CONTRACT.md). Only a
+  // project ID and a workspace-relative path cross to the main process.
+  workbench: {
+    revealFile: (request) => ipcRenderer.invoke("workbench:reveal-file", fileRequest(request)),
+    openFile: (request) => ipcRenderer.invoke("workbench:open-file", fileRequest(request)),
+  },
   // Workbench browser (src/desktop/WORKBENCH_CONTRACT.md). Bounds are CSS
   // pixels relative to the renderer viewport, as getBoundingClientRect() reports.
   browser: {

@@ -7,7 +7,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BROWSER_PARTITION, cleanProviderSelections, isAllowedBrowserRequest, isAllowedBrowserUrl, migrateProviderPreferences,
-  normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, startDesktop, updateModelPreferences, updateProviderProfile,
+  normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
+  updateProviderProfile,
 } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
@@ -488,6 +489,19 @@ else {
             const serverConfig = transport === "http"
               ? { transport, url, disabled: update.disabled === true }
               : { transport, command, args, cwd: workspace, disabled: update.disabled === true };
+            if (transport === "http") {
+              const oauthProvided = Object.hasOwn(update, "oauthClientId") || Object.hasOwn(update, "oauthScopes");
+              const clientId = field(update.oauthClientId ?? "", 200);
+              const scopeInput = field(update.oauthScopes ?? "", 4000);
+              const scopes = [...new Set(scopeInput.split(/\s+/).filter(Boolean))];
+              if (scopes.length > 32 || scopes.some((scope) => scope.length > 200)) {
+                throw new Error("Use up to 32 OAuth scopes, each no longer than 200 characters.");
+              }
+              const oauth = oauthProvided
+                ? { ...(clientId ? { clientId } : {}), ...(scopes.length ? { scopes } : {}) }
+                : servers[name]?.oauth;
+              if (oauth && Object.keys(oauth).length) serverConfig.oauth = oauth;
+            }
             const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
             if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw new Error("Choose a valid MCP catalog ID.");
             if (catalogId) serverConfig.catalogId = catalogId;
@@ -698,6 +712,19 @@ else {
         return [localOrigin, `http://localhost:${port}`, `http://[::1]:${port}`];
       },
     });
+    // Reveal/open a workspace file. The renderer sends { projectId, path } only;
+    // the desktop server re-validates both against the active project before
+    // any shell call, and launcher/executable files are never opened.
+    for (const action of ["reveal", "open"]) {
+      ipcMain.handle(`workbench:${action}-file`, (event, request) => {
+        if (!fromWindow(event)) return { ok: false, code: "untrusted_sender", error: "Untrusted sender." };
+        return performFileAction({
+          resolve: (kind, input) => desktop.workbench.resolveFileAction(kind, input),
+          reveal: (absolute) => shell.showItemInFolder(absolute),
+          open: (absolute) => shell.openPath(absolute),
+        }, action, request);
+      });
+    }
     ipcMain.handle("copy-code", (event, text) => {
       if (fromWindow(event) && typeof text === "string" && text.length <= 8 * 1024 * 1024) clipboard.writeText(text);
     });

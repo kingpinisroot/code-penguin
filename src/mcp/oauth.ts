@@ -170,7 +170,7 @@ export function createState(): string {
 export async function registerOAuthClient(fetchImpl: FetchLike, metadata: OAuthMetadata,
   options: { redirectUri: string; scope?: string; signal?: AbortSignal }): Promise<OAuthClient> {
   if (!metadata.registrationEndpoint) {
-    throw new Error("This authorization server requires a pre-registered client. Use a bearer token for this server instead.");
+    throw new Error("This authorization server requires a pre-registered client. Enter its public OAuth client ID and scopes in the server settings.");
   }
   const data = await postJson(fetchImpl, metadata.registrationEndpoint, {
     client_name: "Code Penguin",
@@ -206,7 +206,7 @@ function tokensFrom(data: Record<string, unknown>, base: {
   const accessToken = typeof data.access_token === "string" ? data.access_token : "";
   if (!accessToken) throw new Error("The authorization server did not return an access token.");
   const tokenType = typeof data.token_type === "string" ? data.token_type.toLowerCase() : "bearer";
-  if (tokenType !== "bearer") throw new Error(`Unsupported token type: ${tokenType}.`);
+  if (tokenType !== "bearer") throw new Error("The authorization server returned an unsupported token type.");
   const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0 ? data.expires_in : undefined;
   return {
     accessToken,

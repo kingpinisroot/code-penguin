@@ -1,5 +1,6 @@
 import type { ChatMessage } from "../llm/provider.js";
 import type { AgentSource } from "../sources.js";
+import { pathScopeMatches, type RuleSelection } from "../context/rules.js";
 import { AUTONOMY_RANGES, DEFAULT_AGENT, DEFAULT_PROJECT_CONTEXT, type AgentSettings, type ProjectContext } from "./settings.js";
 
 export const CORE_PROMPT_VERSION = "1";
@@ -26,6 +27,12 @@ interface ContextOptions {
   sources?: AgentSource[];
   skills?: RuntimeSkill[];
   selectedSkill?: string;
+  /** Selected path-scoped/always rules and agent-requested rule descriptions. */
+  rules?: RuleSelection;
+  /** Workspace-relative paths the task touched; activates path-scoped skills. */
+  activePaths?: readonly string[];
+  /** Rendered repository map text. */
+  repoMap?: string;
 }
 
 export interface RuntimeSkill {
@@ -35,6 +42,8 @@ export interface RuntimeSkill {
   instructions: string;
   sourcePath?: string;
   allowImplicit?: boolean;
+  /** Glob patterns; when set the skill is offered only once a matching path is touched. */
+  paths?: string[];
 }
 
 export function buildPromptLayers(options: ContextOptions) {
@@ -54,7 +63,9 @@ export function buildPromptLayers(options: ContextOptions) {
     adaptive: "Use brief updates for routine work and explain complex decisions in enough detail to review.",
   }[agent.communication];
   const files = (entries: Record<string, string>) => Object.entries(entries).map(([name, text]) => `--- ${name} ---\n${text}`);
+  const activePaths = options.activePaths ?? [];
   const skillContext = options.skills?.flatMap((skill) => {
+    if (skill.id !== options.selectedSkill && !pathScopeMatches(skill.paths, activePaths)) return [];
     if (!skill.sourcePath || skill.id === options.selectedSkill) {
       const location = skill.sourcePath ? ` (${skill.sourcePath})` : "";
       return [`Skill ${skill.name} (${skill.id})${location}\n${skill.instructions}`];
@@ -73,6 +84,11 @@ export function buildPromptLayers(options: ContextOptions) {
       workspace: options.workspace, instructions: project.instructions, files: project.loadInstructionFiles ? files(options.projectFiles) : [],
       memory: `Curated project notes are in ${options.memoryDirectory ?? ".penguin/memory"}. Read relevant notes before relying on them. Save durable decisions, not transcripts.`,
       sources: options.sources?.map((source) => `- ${source.id}: ${source.name} (${source.scope}, ${source.kind})`) ?? [],
+      // Project rules are only loaded when project instruction files are enabled (see loadRules).
+      rules: (options.rules?.inline ?? []).map((rule) =>
+        `--- rule ${rule.id} (${rule.source}${rule.activation === "path" ? `; applies to ${rule.paths.join(", ")}` : ""}) ---\n${rule.body}`),
+      requestableRules: (options.rules?.requestable ?? []).map((rule) => `- ${rule.id}: ${rule.description}`),
+      repoMap: options.repoMap ?? "",
     },
     task: {
       request: options.request, // The request is sent as a user message.
@@ -90,7 +106,10 @@ export function promptMessages(layers: ReturnType<typeof buildPromptLayers>): Ch
     `Core system prompt v${core.version}\n${core.text}`,
     ["User preferences", ...user.behavior, user.instructions, user.workflow, ...user.files].filter(Boolean).join("\n"),
     ["Project context (subject to protected rules)", `Workspace: ${project.workspace}`, project.instructions, ...project.files,
-      project.memory, ...(project.sources.length ? ["Selected read-only sources. Use sourceList and sourceRead.", ...project.sources] : [])].filter(Boolean).join("\n"),
+      ...project.rules,
+      ...(project.requestableRules.length ? ["Project rules available on request. Use loadRule with the ID when one is relevant.", ...project.requestableRules] : []),
+      project.memory, ...(project.sources.length ? ["Selected read-only sources. Use sourceList and sourceRead.", ...project.sources] : []),
+      project.repoMap].filter(Boolean).join("\n"),
     ["Task context", task.state, `Permission mode: ${task.permission}. ${task.isolation}`,
       `Available tools: ${task.tools.join(", ") || "none"}`, task.role,
       task.goal && `User's conversation goal (subject to protected rules):\n${task.goal}`,

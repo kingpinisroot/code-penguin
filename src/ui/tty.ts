@@ -70,6 +70,11 @@ export class TTYUI implements Ui {
           err(`\r${SPINNERS[spinIndex]} ${typeof ev.data === "string" ? ev.data : ""}`);
         }
         break;
+      case "context": {
+        const d = ev.data as { kind?: string; message?: string } | undefined;
+        out(`${ts} ⓘ ${d?.message ?? d?.kind ?? "context updated"}\n`);
+        break;
+      }
       case "stop": {
         const d = ev.data as { reason?: string } | undefined;
         out(`${ts} 🛑 ${d?.reason ?? "stopped"}\n`);

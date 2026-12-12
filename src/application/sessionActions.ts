@@ -61,10 +61,18 @@ export function createSessionActions(options: {
           ? { prompt, message: "Last conversation turn hidden. Workspace files were unchanged." }
           : { message: "Conversation turn restored. Workspace files were unchanged." };
       }
-      case "sessionCompact":
-        if (args && args !== "off") throw new Error("Use /compact or /compact off.");
+      case "sessionCompact": {
+        const focus = args.match(/^focus(?:\s+([\s\S]*))?$/i);
+        if (focus) {
+          const text = focus[1]?.trim() ?? "";
+          if (text.length > 2000) throw new Error("Keep compaction focus under 2000 characters.");
+          await edit((session) => appendSessionEvent(session, { type: "meta", chatSettings: { compactFocus: text || null } }));
+          return { message: text ? "Compaction focus saved for this session." : "Compaction focus cleared." };
+        }
+        if (args && args !== "off") throw new Error("Use /compact, /compact off or /compact focus <instructions>.");
         await edit((session) => appendSessionEvent(session, { type: "meta", chatSettings: { compact: args !== "off" } }));
         return { message: args ? "Default compaction restored." : "Earlier context compaction enabled for this session. The transcript is preserved." };
+      }
       case "sessionUsage": {
         noArgs("usage");
         const session = await getSession();

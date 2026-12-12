@@ -1125,6 +1125,276 @@ test("right workbench previews files and both Git columns and keeps native brows
     await until("!snapshot.visible && q('#workbench').hidden");
   });
 
+test("Quick Open, read-only previews, live refresh, changeset review, history, blame and saved tool diffs",
+  { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 45_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-review-ui-"));
+    const workspace = join(root, "project");
+    const previous = process.env.PENGUIN_HOME;
+    const home = process.env.PENGUIN_HOME = join(root, "home");
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    await mkdir(home);
+    await mkdir(join(workspace, "src"), { recursive: true });
+    const git = (...args) => execFileSync("git", args, { cwd: workspace,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    git("init", "-q");
+    const path = "src/LongName.ts";
+    const source = Array.from({ length: 502 }, (_, i) => `const row${i} = 1;\n`).join("");
+    await writeFile(join(workspace, path), source);
+    git("add", ".");
+    git("-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "Initial <img> revision");
+    await writeFile(join(workspace, "intro.md"), "# Safe\n\n<script>alert(1)</script>\n\n[x](javascript:alert) [y](https://example.org)");
+    await writeFile(join(workspace, "paper.pdf"), "%PDF-1.6");
+    await writeFile(join(workspace, "icon.png"), await readFile(new URL("../../src/desktop/icons/256.png", import.meta.url)));
+    for (let i = 0; i < 20; i++) await writeFile(join(workspace, `file-${i}`), "new");
+    const session = await createSession({ workspace, penguinHome: home, model: "fixture", title: "Changes" });
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Update" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "edit", name: "editFile", args: { path } }, { id: "shell", name: "bash", args: {} }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit",
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0,
+        files: [{ path, status: "modified", patch: "--- a/source\n+++ b/source\n@@ -1 +1 @@\n-old\n+new\n", additions: 1, deletions: 1 }] } });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "shell" });
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    const until = (expression) => waitFor(() => evaluate(expression), expression);
+    await until(`document.querySelector(".session")`);
+    await evaluate(`
+      window.q = selector => document.querySelector(selector);
+      window.actions = [];
+      window.penguinDesktop = { workbench: {
+        openFile: async data => { actions.push(data); return {ok:true}; },
+        revealFile: async data => { actions.push(data); return {ok:true}; }
+      }, copyCode: async path => actions.push(path) };
+      window.press = (selector, label) => [...document.querySelectorAll(selector + " button")].find(b => b.textContent === label).click();
+      window.revoked = [];
+      const revoke = URL.revokeObjectURL;
+      URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
+      q(".session").click();
+    `);
+    await until(`q(".wb-artifact .wb-patch .wb-plus")?.textContent.includes("+new")`);
+    assert.equal(await evaluate('document.querySelectorAll(".wb-artifact").length'), 1);
+    await evaluate('press(".wb-artifact", "Open in workbench")');
+    await until('q(".wb-code")?.textContent.includes("row501")');
+    await evaluate('press("#panel-files", "History")');
+    await until('q(".wb-review summary")?.textContent.includes("Initial <img>")');
+    assert.equal(await evaluate('!!q(".wb-review img")'), false);
+    await evaluate('press("#panel-files", "Blame")');
+    await until('q(".wb-blame")?.textContent.includes("row499")');
+    await evaluate('press("#panel-files", "Next")');
+    await until('q(".wb-blame")?.textContent.includes("row501")');
+    assert.equal(await evaluate('q(".wb-blame").children.length'), 2);
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "p", modifiers: 2 });
+    await until('q("#quick-dialog").open');
+    await send("Input.insertText", { text: "lngnm" });
+    await until('q("#quick-results [aria-selected=true]")?.textContent === "src/LongName.ts"');
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" });
+    await until('!q("#quick-dialog").open && q(".wb-code")');
+    await writeFile(join(workspace, path), "const liveUpdate = true;\n");
+    await until('q(".wb-code")?.textContent.includes("liveUpdate")');
+    await evaluate('press("#panel-files", "Reveal"); press("#panel-files", "Copy path")');
+    assert.equal(await evaluate("actions[0].path"), path);
+    assert.ok(await evaluate("actions[0].projectId && actions[1] === actions[0].path"));
+    const select = (name) => evaluate(`q('#panel-files [title="${name}"]').click()`);
+    await select("intro.md");
+    await until('q(".wb-content .markdown h1")?.textContent === "Safe"');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".wb-content a[href]")].map(a=>a.href)'), ["https://example.org/"]);
+    assert.equal(await evaluate('!!q(".wb-content script")'), false);
+    await select("icon.png");
+    await until('q(".wb-image")?.naturalWidth === 256');
+    const blob = await evaluate('q(".wb-image").src');
+    await select("paper.pdf");
+    assert.deepEqual(await evaluate('revoked'), [blob]);
+    assert.ok(await evaluate('!q("iframe, object, embed") && q(".wb-content").textContent.includes("system viewer")'));
+    await evaluate('press("#panel-files", "Open externally"); q("#tab-diffs").click(); q("#review-all").click()');
+    assert.equal(await evaluate("actions[2].path"), "paper.pdf");
+    await until('q("#panel-diffs .wb-review input")');
+    await evaluate('q(".wb-review input").click(); press("#panel-diffs", "Next")');
+    await until('q("#panel-diffs .wb-content").textContent.includes("21–24")');
+    await evaluate('press("#panel-diffs", "Previous")');
+    await until('q("#panel-diffs .wb-review input")?.checked');
+    await evaluate(`
+      const original = window.fetch;
+      window.fetch = (url, opts) => {
+        if (url.startsWith("/api/git/changes?") && url.includes("cursor=")) {
+          window.stalePage = url;
+          window.fetch = original;
+          return Promise.resolve(Response.json({code:"changeset_changed",error:"stale"},{status:409}));
+        }
+        return original(url, opts);
+      };
+      press("#panel-diffs", "Next");
+    `);
+    await until('q("#panel-diffs .wb-content").textContent.includes("Reloaded the first page")');
+    assert.match(await evaluate("stalePage"), /fingerprint=[0-9a-f]{64}/);
+    await evaluate('q("#workbench-close").click()');
+  });
+
+test("HTTP MCP browser sign-in uses a public client without a PAT and reports unsupported servers",
+  { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 30_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-browser-oauth-"));
+    const workspace = join(root, "project");
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = join(root, "home");
+    await Promise.all([mkdir(workspace), mkdir(process.env.PENGUIN_HOME)]);
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const peer = createServer((req, res) => {
+      if (req.url === "/mcp") {
+        res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${origin}/resource"` });
+        return res.end();
+      }
+      const routes = {
+        "/resource": { resource: origin + "/mcp", authorization_servers: [origin] },
+        "/.well-known/oauth-authorization-server": { issuer: origin, authorization_endpoint: origin + "/authorize", token_endpoint: origin + "/token" },
+        "/token": { access_token: "fixture-private-access", refresh_token: "fixture-private-refresh" },
+      };
+      res.end(JSON.stringify(routes[req.url] ?? {}));
+    });
+    peer.listen(0, "127.0.0.1");
+    await once(peer, "listening");
+    const origin = `http://127.0.0.1:${peer.address().port}`;
+    t.after(() => { peer.close(); peer.closeAllConnections(); });
+    const mcp = {
+      github: { catalogId: "github", transport: "http", url: origin + "/mcp" },
+      other: { transport: "http", url: origin + "/public" },
+    };
+    let saved;
+    const tokens = new Map();
+    const { url, server } = await startDesktop({ cwd: workspace, preferences: {
+      get: () => ({ mcp }), keyStorage: () => true, key: async () => undefined,
+      mcpOAuth: async name => tokens.get(name),
+      saveMcpOAuth: async (name, value) => value ? tokens.set(name, value) : tokens.delete(name),
+      save: async update => {
+        saved = update;
+        mcp.github.oauth = { clientId: update.oauthClientId, scopes: update.oauthScopes.split(" ") };
+      },
+    }, openExternal: async () => { throw Error("No default browser"); } });
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    const until = (expr) => waitFor(() => evaluate(expr), expr);
+    await until(`document.querySelector("#new")?.disabled === false`);
+    await evaluate(`
+      window.q = selector => document.querySelector(selector);
+      window.act = (name, label) => {
+        const row = [...document.querySelectorAll("#servers .record")].find(r => r.textContent.startsWith(name));
+        [...row.querySelectorAll("button")].find(b => b.textContent.startsWith(label)).click();
+      };
+      q('#sidebar [data-view=mcp]').click();
+      act("other", "Sign in");
+    `);
+    await until(`q("#alert").textContent.includes("did not advertise OAuth")`);
+    await evaluate('act("github", "Edit")');
+    assert.ok(await evaluate(`q("[name=authType]").textContent.includes("personal access token") && q("[name=authToken]").disabled`));
+    await evaluate(`q("[name=oauthClientId]").value = "public-id"; q("[name=oauthScopes]").value = "repo read:user"; q("#confirm").click()`);
+    await until('!q("#dialog").open');
+    assert.equal(saved.authToken, undefined);
+    await evaluate('act("github", "Sign in")');
+    await until('q("#dialog[open] code")?.textContent.includes("/authorize")');
+    const authorization = new URL(await evaluate('q("#dialog code").textContent'));
+    assert.equal(authorization.searchParams.get("client_id"), "public-id");
+    assert.equal(authorization.searchParams.get("scope"), "repo read:user");
+    const callback = new URL(authorization.searchParams.get("redirect_uri"));
+    callback.searchParams.set("state", authorization.searchParams.get("state"));
+    callback.searchParams.set("code", "test-code");
+    assert.equal((await fetch(callback)).status, 200);
+    await until(`!q("#dialog").open && q('.oauth-state[data-status=connected]')`);
+    assert.doesNotMatch(await evaluate("document.body.innerText"), /fixture-private/);
+    await evaluate('act("github", "Disconnect")');
+    await until(`!q('.oauth-state[data-status=connected]')`);
+    assert.equal(tokens.size, 0);
+  });
+
+test("Quick Open bounds parallel tree requests, preserves selection, cancels and reports partial scans",
+  { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 30_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-quick-open-"));
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = join(root, "home");
+    const projects = ["first", "second"].map(id => ({ id, name: id, workspace: join(root, id), sources: [] }));
+    await Promise.all([mkdir(process.env.PENGUIN_HOME), ...projects.map(p => mkdir(p.workspace))]);
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    let activeProjectId = "first";
+    const { url, server } = await startDesktop({ cwd: projects[0].workspace, preferences: {
+      get: () => ({ projects, activeProjectId }), keyStorage: () => false, key: async () => undefined,
+      save: async update => { activeProjectId = update.id; },
+    } });
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    const until = expression => waitFor(() => evaluate(expression), expression);
+    const key = (key, modifiers = 0) => send("Input.dispatchKeyEvent", { type: "keyDown", key, modifiers });
+    await until('document.querySelector("#new")?.disabled === false');
+    await evaluate(`
+      window.q = selector => document.querySelector(selector);
+      window.pending = new Map();
+      window.calls = 0;
+      window.aborted = 0;
+      window.mode = "delayed";
+      const original = window.fetch;
+      window.fetch = async (target, options) => {
+        if (!target.startsWith("/api/workspace/tree?")) return original(target, options);
+        const params = new URL(target, location.href).searchParams;
+        const projectId = params.get("projectId");
+        const path = params.get("path");
+        const result = entries => Response.json({ projectId, entries, truncated: false });
+        calls++;
+        if (!path) return result(Array.from({ length: 150 }, (_, i) => ({ type: "directory", path: "d" + i })));
+        if (mode === "sparse") return result([]);
+        if (mode === "dense") return result(Array.from({length: 2000}, (_, i) => ({type:"file", path:path+"/"+i})));
+        return new Promise((resolve, reject) => {
+          pending.set(path, files => {
+            pending.delete(path);
+            resolve(result(files.map(name => ({ type: "file", path: path + "/" + name }))));
+          });
+          options.signal.addEventListener("abort", () => {
+            if (pending.delete(path)) aborted++;
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      };
+    `);
+    await key("p", 2);
+    await until("pending.size === 4");
+    assert.equal(await evaluate("calls"), 5);
+    await send("Input.insertText", { text: "ab" });
+    await evaluate('pending.get("d2")(["alphabet.ts", "another-b.ts", "misc.ts"])');
+    await until('q("#quick-results").children.length === 2 && pending.size === 4');
+    await key("ArrowDown");
+    const selected = 'q("#quick-results [aria-selected=true]").textContent';
+    const path = await evaluate(selected);
+    await evaluate('pending.get("d1")(["ab.ts"])');
+    await until('q("#quick-results").firstChild.textContent === "d1/ab.ts"');
+    assert.equal(await evaluate(selected), path);
+    await key("Escape");
+    await until('!q("#quick-dialog").open && aborted === 4');
+    await key("p", 2);
+    await until("pending.size === 4");
+    await evaluate('q("#projects button:not([aria-current])").click()');
+    await until('!q("#quick-dialog").open && aborted === 8 && q("#workspace-name").textContent === "second"');
+    await evaluate('mode = "sparse"; calls = 0');
+    await key("p", 2);
+    await until('q("#quick-count").textContent.includes("Partial results (request limit reached)")');
+    assert.equal(await evaluate("calls"), 128);
+    await evaluate('q("#quick-dialog").close(); mode = "dense"; q("#quick-open").click()');
+    await until('q("#quick-count").textContent.includes("Partial results (entry limit reached)")');
+    assert.match(await evaluate('q("#quick-count").textContent'), /^19850 files/);
+    await until('q("#quick-results").children.length === 80');
+    await key("Escape");
+  });
+
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
 async function threadPage(t, seed) {

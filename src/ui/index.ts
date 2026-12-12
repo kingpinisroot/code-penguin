@@ -11,7 +11,9 @@ export type UiEventType =
   | "agent_finished"
   | "diff"
   | "spin"
-  | "stop";
+  | "stop"
+  /** Context changes: rule activation, compaction and invariant reloads. Never carries file contents. */
+  | "context";
 
 export interface ToolStartData {
   name: string;

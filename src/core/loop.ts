@@ -28,8 +28,17 @@ import { subagentPolicy, type SubagentDef } from "../subagents/index.js";
 import type { SubagentManager } from "../subagents/manager.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import "../llm/registry.js";
+import { captureAfter, captureBefore, CHANGE_TOOLS, newChangeBudget, type ChangeArtifact, type ChangeBudget } from "./changes.js";
+import { loadRules, pathScopeMatches, selectRules, touchedPaths, workspaceRelative, type InstructionRule } from "../context/rules.js";
+import { buildRepoMap, defaultRepoMapCache, identifiersFromText, type RepoMapCache } from "../context/repomap.js";
+import { noopTelemetry, type Telemetry, type TelemetrySpan } from "../telemetry/otel.js";
+import { toolCapability, UsageAttributor, type CapabilityKind, type RunAttribution } from "../usage/attribution.js";
+import { CostAccumulator, priceFor, type CostEstimate } from "../usage/cost.js";
+import { rateLimitRegistry, type RateLimitRegistry } from "../usage/rateLimits.js";
+import { cacheHitRate, type ProviderCacheUsage, type RateLimitSnapshot } from "../llm/usage.js";
+import type { ModelPrice } from "../config/index.js";
 
-const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead", "loadSkill"]);
+const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead", "loadSkill", "loadRule"]);
 const EDIT_TOOLS = new Set(["writeFile", "editFile", "applyPatch", "memoryWrite"]);
 
 export type PermissionMode = PlanPermissionMode | "bypass";
@@ -85,8 +94,14 @@ export interface AgentLoopOptions {
   allowedTools?: string[];
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
-  /** Called for every appended non-system message (session persistence). */
-  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string }) => void | Promise<void>;
+  /**
+   * Called for every appended non-system message (session persistence). Tool
+   * messages from writeFile/editFile/applyPatch carry `changes` when
+   * `captureChanges` is set; it never enters the provider history.
+   */
+  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact }) => void | Promise<void>;
+  /** Record bounded change artifacts for built-in file-writing tools. */
+  captureChanges?: boolean;
   onAssistantStart?: (turn: number) => void;
   onDelta?: (content: string, turn: number) => void;
   onReasoning?: (turn: number, text: string) => void;
@@ -100,6 +115,63 @@ export interface AgentLoopOptions {
   /** Enabled skills to inject into the system prompt. */
   skills?: RuntimeSkill[];
   selectedSkill?: string;
+  /** Load `.penguin/rules` and `<penguinHome>/rules` (default true). */
+  rules?: boolean;
+  /** Rule IDs the user explicitly requested for this run (manual activation). */
+  manualRules?: string[];
+  /** Workspace paths that seed path-scoped rule and skill activation. */
+  activePaths?: string[];
+  /** Add a ranked repository map to the project context. Disabled when omitted. */
+  repoMap?: { tokenBudget?: number; exclude?: string[]; cache?: RepoMapCache };
+  /** Compact once the estimated request size exceeds this many tokens. */
+  compactionTokenThreshold?: number;
+  /** Focus instructions recorded in the compaction marker. */
+  compactionFocus?: string;
+  /** Idle compaction already applied to `history` before this run. */
+  priorCompaction?: PriorCompaction;
+  /** Optional span sink; defaults to a no-op. */
+  telemetry?: Telemetry;
+  /** Runtime ID for usage attribution (default "penguin"). */
+  runtimeId?: string;
+  /** Maps capability keys ("skill:x", "mcp:y", "subagent:z") to the plugin that contributed them. */
+  attributionOrigins?: Record<string, string>;
+  /** User-configured prices. Costs stay unknown without them. */
+  prices?: Record<string, ModelPrice>;
+  /** Registry that receives provider rate-limit headers (default: process-wide registry). */
+  rateLimitRegistry?: RateLimitRegistry;
+}
+
+export interface PriorCompaction {
+  droppedMessages: number;
+  focus?: string;
+}
+
+export interface TurnUsage {
+  turn: number;
+  model?: string;
+  reported: TokenUsage;
+  estimated: TokenUsage;
+  finishReason?: string;
+  cacheHitRate?: number;
+}
+
+export interface CacheStats {
+  /** Sum of provider-reported cache reads; undefined when no response reported cache data. */
+  readTokens?: number;
+  writeTokens?: number;
+  /** Responses whose provider reported cache fields, and those that did not. */
+  reportedResponses: number;
+  unreportedResponses: number;
+  /** Read share of reported input across responses that reported cache data. */
+  hitRate?: number;
+}
+
+export interface CompactionStats {
+  /** Compaction passes that dropped additional messages in this run. */
+  passes: number;
+  droppedMessages: number;
+  /** Times invariant instructions were reloaded from disk after compaction. */
+  reloads: number;
 }
 
 export interface LoopResult {
@@ -126,10 +198,21 @@ export interface LoopResult {
   /** Time until the first streamed token or reasoning chunk, when one arrived. */
   firstTokenMs?: number;
   stopReason: "complete" | "max-turns" | "aborted" | "truncated";
+  /** Per-response usage, newest last (bounded to 500 entries). */
+  turnUsage: TurnUsage[];
+  cache: CacheStats;
+  cost: CostEstimate;
+  attribution: RunAttribution;
+  compaction: CompactionStats;
+  /** Rate-limit headers from the last response that carried them. */
+  rateLimits?: RateLimitSnapshot;
+  /** Rule IDs that were inline in the system prompt at the end of the run. */
+  activeRules: string[];
 }
 
 export interface TokenUsage {
   cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
   reasoningOutputTokens?: number;
   promptTokens?: number;
   completionTokens?: number;
@@ -149,11 +232,15 @@ export interface ResponseMetadata {
   finishReason?: string;
   truncated?: boolean;
   usage: { reported: TokenUsage; estimated: TokenUsage };
+  /** Prompt-cache details of this response, exactly as the provider reported them. */
+  cache?: ProviderCacheUsage;
+  rateLimits?: RateLimitSnapshot;
 }
 
 interface PreparedTool {
   spec: ToolSpec;
   source: "builtin" | "mcp" | "subagent";
+  server?: string;
 }
 
 export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
@@ -174,10 +261,41 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const memory = opts.memoryManager ?? new MemoryFileManager(opts.memoryDirectory);
   const plan = new PlanMode();
 
-  const files = await memory.loadPromptFiles(workspace, opts.penguinHome, opts.projectContext?.loadInstructionFiles !== false);
+  const readProject = opts.projectContext?.loadInstructionFiles !== false;
+  let files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject);
+  const isDenied = (file: string) => sandbox.isToolPathDenied(file);
+  const loadRuleSet = () => opts.rules === false ? Promise.resolve([] as InstructionRule[])
+    : loadRules({ workspace, penguinHome: opts.penguinHome, readProject, isPathDenied: isDenied }).catch(() => [] as InstructionRule[]);
+  let rules = await loadRuleSet();
+  const activePaths = new Set<string>();
+  for (const file of [...(opts.activePaths ?? []), ...(opts.attachments ?? []).map((source) => source.path)]) {
+    const relative = workspaceRelative(workspace, file);
+    if (relative) activePaths.add(relative);
+  }
+  const repoMapCache = opts.repoMap?.cache ?? defaultRepoMapCache;
+  const renderRepoMap = async () => {
+    if (!opts.repoMap) return "";
+    try {
+      const map = await buildRepoMap({
+        workspace, tokenBudget: opts.repoMap.tokenBudget, exclude: opts.repoMap.exclude, cache: repoMapCache,
+        isPathDenied: isDenied, focusPaths: [...activePaths], mentionedIdentifiers: identifiersFromText(opts.prompt), signal: opts.signal,
+      });
+      return map.text;
+    } catch {
+      // The map is an optimization; failing to build it never blocks a run.
+      return "";
+    }
+  };
+  let repoMapText = await renderRepoMap();
+  const telemetry = opts.telemetry ?? noopTelemetry;
+  const runtimeId = opts.runtimeId ?? "penguin";
+  const attributor = new UsageAttributor(runtimeId, opts.attributionOrigins);
+  const costs = new CostAccumulator();
+  const limits = opts.rateLimitRegistry ?? rateLimitRegistry;
   const provider = await resolveLoopProvider(opts, env);
   const availableTools = async () => {
-    const allTools = await prepareTools(opts, sandbox);
+    const allTools = (await prepareTools(opts, sandbox))
+      .filter(({ spec }) => spec.name !== "loadRule" || rules.some((rule) => rule.activation === "agent"));
     const tools =
       permissionMode === "plan"
         ? allTools.filter(({ spec }) => plan.isAllowed(spec.name, "plan"))
@@ -194,17 +312,52 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     return { tools, toolSpecs };
   };
   let { tools, toolSpecs } = await availableTools();
-  const layers = buildPromptLayers({
-    workspace, permission: permissionMode,
-    isolation: sandbox.getMode() === "off"
-      ? "Shells run on the host by explicit configuration."
-      : `Bubblewrap required for shell tools. Project mount /workspace (${sandbox.getMode()}). Shell network: ${sandbox.network}. Setup failure blocks shell execution.`,
-    tools: toolSpecs.map(({ name }) => name), request: opts.prompt, history: history.length > 0, goal: opts.goal,
-    role: opts.systemPrompt, agent: opts.agentSettings, project: opts.projectContext,
-    projectFiles: files.project, userFiles: files.user, memoryDirectory: opts.memoryDirectory,
-    sources: opts.sources, skills: opts.skills, selectedSkill: opts.selectedSkill,
-  });
-  const messages: ChatMessage[] = [promptMessages(layers), ...history];
+  let selectedRules = selectRules(rules, activePaths, opts.manualRules);
+  const systemMessage = () => {
+    selectedRules = selectRules(rules, activePaths, opts.manualRules);
+    return promptMessages(buildPromptLayers({
+      workspace, permission: permissionMode,
+      isolation: sandbox.getMode() === "off"
+        ? "Shells run on the host by explicit configuration."
+        : `Bubblewrap required for shell tools. Project mount /workspace (${sandbox.getMode()}). Shell network: ${sandbox.network}. Setup failure blocks shell execution.`,
+      tools: toolSpecs.map(({ name }) => name), request: opts.prompt, history: history.length > 0, goal: opts.goal,
+      role: opts.systemPrompt, agent: opts.agentSettings, project: opts.projectContext,
+      projectFiles: files.project, userFiles: files.user, memoryDirectory: opts.memoryDirectory,
+      sources: opts.sources, skills: opts.skills, selectedSkill: opts.selectedSkill,
+      rules: selectedRules, activePaths: [...activePaths].sort(), repoMap: repoMapText,
+    }));
+  };
+  const messages: ChatMessage[] = [systemMessage(), ...history];
+  /** Rebuild the system prompt in place; returns true when its content changed. */
+  const refreshSystem = (): boolean => {
+    const next = systemMessage();
+    if (next.content === messages[0].content) return false;
+    messages[0] = next;
+    return true;
+  };
+  /** Instructions injected into the prompt, for usage attribution. */
+  const injectedInstructions = () => {
+    const items: Array<{ kind: CapabilityKind; id: string; chars: number }> = [];
+    for (const rule of selectedRules.inline) items.push({ kind: "rule", id: rule.id, chars: rule.body.length });
+    for (const rule of selectedRules.requestable) items.push({ kind: "rule", id: rule.id, chars: rule.description.length + 16 });
+    for (const skill of opts.skills ?? []) {
+      if (skill.id !== opts.selectedSkill && !pathScopeMatches(skill.paths, activePaths)) continue;
+      if (!skill.sourcePath || skill.id === opts.selectedSkill) items.push({ kind: "skill", id: skill.id, chars: skill.instructions.length });
+      else if (skill.allowImplicit) items.push({ kind: "skill", id: skill.id, chars: (skill.description ?? "").length + 64 });
+    }
+    return items;
+  };
+  /** Re-establish invariants from their current sources (after compaction). */
+  const reloadInvariants = async (): Promise<string[]> => {
+    files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject);
+    rules = await loadRuleSet();
+    repoMapText = await renderRepoMap();
+    ({ tools, toolSpecs } = await availableTools());
+    refreshSystem();
+    return [...Object.keys(files.project).map((name) => `project:${name}`), ...Object.keys(files.user).map((name) => `user:${name}`),
+      ...selectedRules.inline.map((rule) => `rule:${rule.id}`), ...(opts.skills?.length ? ["skills"] : []), ...(repoMapText ? ["repo-map"] : [])];
+  };
+  const runSpan = telemetry.startSpan("penguin.run", { "penguin.runtime": runtimeId, "gen_ai.request.model": opts.model });
   await emit(opts.ui, { type: "log", data: `workspace: ${workspace}` });
   if (opts.prompt || opts.attachments?.length) {
     const message: ChatMessage = {
@@ -231,13 +384,47 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const noteToken = () => { firstTokenAt ??= Date.now(); };
   let turns = 0;
   let stopReason: LoopResult["stopReason"] = "complete";
+  const changeBudget = opts.captureChanges ? newChangeBudget() : undefined;
+  const turnUsage: TurnUsage[] = [];
+  const cacheTotals = { read: 0, write: 0, input: 0, reported: 0, unreported: 0, rated: false };
+  const compaction: CompactionStats = { passes: 0, droppedMessages: 0, reloads: 0 };
+  let lastRateLimits: RateLimitSnapshot | undefined;
   const runCall = async (call: ProviderToolCall) => {
+    const prepared = tools.find((item) => item.spec.name === call.name);
+    const toolSpan = telemetry.startSpan("penguin.tool", { "penguin.tool.name": call.name, "penguin.tool.source": prepared?.source ?? "unknown", "penguin.turn": turns }, runSpan);
+    const started = Date.now();
     const toolResult = await runOneTool(call, {
-      opts, workspace, permissionMode, permissions, plan, sandbox, hooks, env, tools, turns, provider, memory,
+      opts, workspace, permissionMode, permissions, plan, sandbox, hooks, env, tools, turns, provider, memory, changes: changeBudget, rules,
     });
+    const durationMs = Date.now() - started;
+    toolSpan.setAttributes({ "penguin.tool.outcome": toolResult.error ? "error" : "ok", "penguin.duration_ms": durationMs });
+    toolSpan.end();
+    if (prepared) {
+      const capability = toolCapability(call.name, prepared.source, toolResult.args ?? call.args, prepared.server);
+      attributor.recordToolCall(capability.kind, capability.id, { resultChars: toolResult.content.length, durationMs, error: Boolean(toolResult.error) });
+    }
+    if (!toolResult.error && prepared?.source === "builtin") {
+      const touched = touchedPaths(call.name, toolResult.args ?? call.args, workspace);
+      if (CHANGE_TOOLS.has(call.name) && touched.length) repoMapCache.invalidate(workspace, touched);
+      let grew = false;
+      for (const file of touched) if (!activePaths.has(file)) { activePaths.add(file); grew = true; }
+      if (grew) {
+        const before = new Set(selectedRules.inline.map((rule) => rule.id));
+        if (refreshSystem()) {
+          const activated = selectedRules.inline.map((rule) => rule.id).filter((id) => !before.has(id));
+          if (activated.length) {
+            await emit(opts.ui, { type: "context", data: { kind: "rules_activated", rules: activated, message: `Rules activated: ${activated.join(", ")}` } });
+          }
+        }
+      }
+    }
     const message: ChatMessage = { role: "tool", content: toolResult.content, toolCallId: call.id };
     messages.push(message);
-    await opts.onMessage?.(message, { turn: turns });
+    await opts.onMessage?.(message, { turn: turns, ...(toolResult.changes ? { changes: toolResult.changes } : {}) });
+  };
+  const compactionOptions = {
+    prompt: opts.prompt, compactionThreshold: opts.compactionThreshold, compactionKeep: opts.compactionKeep,
+    compactionTokenThreshold: opts.compactionTokenThreshold, compactionFocus: opts.compactionFocus, priorCompaction: opts.priorCompaction,
   };
 
   try {
@@ -260,10 +447,34 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         stopReason = "aborted";
         break;
       }
-      const requestMessages = compactMessages(messages, opts).map((message) => message.attachments?.length
+      let planned = planCompaction(messages, compactionOptions);
+      if (planned.compactedNow > compaction.droppedMessages) {
+        // Compaction is lossy; invariant instructions are re-read from their
+        // current sources instead of trusting whatever survived the window.
+        const compactionSpan = telemetry.startSpan("penguin.compaction", { "penguin.turn": turns }, runSpan);
+        compaction.passes++;
+        compaction.droppedMessages = planned.compactedNow;
+        const reloaded = await reloadInvariants().catch(() => [] as string[]);
+        compaction.reloads++;
+        planned = planCompaction(messages, compactionOptions);
+        compactionSpan.setAttributes({ "penguin.compaction.dropped": planned.dropped, "penguin.compaction.kept": planned.kept,
+          "penguin.compaction.reloaded": reloaded.length });
+        compactionSpan.end();
+        await emit(opts.ui, { type: "context", data: {
+          kind: "compaction", dropped: planned.dropped, kept: planned.kept, reloaded, focus: Boolean(opts.compactionFocus),
+          message: `Compacted ${planned.dropped} earlier messages; reloaded ${reloaded.length} instruction sources.`,
+        } });
+      }
+      const requestMessages = planned.messages.map((message) => message.attachments?.length
         ? { ...message, attachments: message.attachments.filter((source) => !sandbox.isToolPathDenied(source.path)) }
         : message);
+      attributor.recordRequest(tools.map(({ spec, source, server }) => ({
+        ...toolCapability(spec.name, source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
+      })), injectedInstructions());
       opts.onAssistantStart?.(turns);
+      const requestSpan: TelemetrySpan = telemetry.startSpan("penguin.llm.request", {
+        "gen_ai.operation.name": "chat", "gen_ai.system": provider.id, "gen_ai.request.model": opts.model, "penguin.turn": turns,
+      }, runSpan);
       const response = await provider.chat({
         messages: requestMessages,
         tools: toolSpecs.length > 0 ? toolSpecs : undefined,
@@ -276,24 +487,64 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         onReasoning: opts.onReasoning ? (text) => { noteToken(); opts.onReasoning?.(turns, text); } : undefined,
         onStatus: opts.onStatus,
       }).catch((error: unknown) => {
-        if (!opts.signal?.aborted) throw error;
+        if (!opts.signal?.aborted) {
+          requestSpan.fail(error);
+          requestSpan.end();
+          throw error;
+        }
         return undefined;
       });
       if (!response || opts.signal?.aborted) {
+        requestSpan.end();
         stopReason = "aborted";
         break;
       }
       const reportedPrompt = response.usage?.promptTokens;
       const reportedCompletion = response.usage?.completionTokens;
-      addUsage(usageDetails.reported, "promptTokens", reportedPrompt);
-      addUsage(usageDetails.reported, "completionTokens", reportedCompletion);
-      addUsage(usageDetails.reported, "totalTokens", response.usage?.totalTokens);
+      const turnReported: TokenUsage = {};
+      const turnEstimated: TokenUsage = {};
+      addUsage(turnReported, "promptTokens", reportedPrompt);
+      addUsage(turnReported, "completionTokens", reportedCompletion);
+      addUsage(turnReported, "totalTokens", response.usage?.totalTokens);
+      addUsage(turnReported, "cachedInputTokens", response.usage?.cachedInputTokens);
+      addUsage(turnReported, "cacheCreationInputTokens", response.usage?.cacheCreationInputTokens);
+      addUsage(turnReported, "reasoningOutputTokens", response.usage?.reasoningOutputTokens);
       if (reportedPrompt === undefined) {
-        addUsage(usageDetails.estimated, "promptTokens", estimateTokens(JSON.stringify(requestMessages)));
+        addUsage(turnEstimated, "promptTokens", estimateTokens(JSON.stringify(requestMessages)));
       }
       if (reportedCompletion === undefined) {
-        addUsage(usageDetails.estimated, "completionTokens", estimateTokens(response.content + JSON.stringify(response.toolCalls)));
+        addUsage(turnEstimated, "completionTokens", estimateTokens(response.content + JSON.stringify(response.toolCalls)));
       }
+      for (const [key, value] of Object.entries(turnReported)) addUsage(usageDetails.reported, key as keyof TokenUsage, value);
+      for (const [key, value] of Object.entries(turnEstimated)) addUsage(usageDetails.estimated, key as keyof TokenUsage, value);
+      const turnHitRate = cacheHitRate(reportedPrompt, response.cache);
+      if (response.cache) {
+        cacheTotals.reported++;
+        cacheTotals.read += response.cache.readTokens ?? 0;
+        cacheTotals.write += response.cache.writeTokens ?? 0;
+        if (reportedPrompt !== undefined && response.cache.readTokens !== undefined) {
+          cacheTotals.rated = true;
+          cacheTotals.input += response.cache.promptIncludesCache ? reportedPrompt
+            : reportedPrompt + response.cache.readTokens + (response.cache.writeTokens ?? 0);
+        }
+      } else cacheTotals.unreported++;
+      const pricedModel = response.model ?? response.route?.model ?? opts.model;
+      costs.add({ promptTokens: reportedPrompt, completionTokens: reportedCompletion, cache: response.cache },
+        priceFor(opts.prices, response.route?.id ?? provider.id, pricedModel));
+      if (response.rateLimits) {
+        lastRateLimits = response.rateLimits;
+        limits.record({ providerId: response.route?.id ?? provider.id, providerProfileId: response.route?.profileId, model: pricedModel }, response.rateLimits);
+      }
+      if (turnUsage.length >= 500) turnUsage.shift();
+      turnUsage.push({ turn: turns, ...(response.model ? { model: response.model } : {}), reported: turnReported, estimated: turnEstimated,
+        ...(response.finishReason ? { finishReason: response.finishReason } : {}), ...(turnHitRate === undefined ? {} : { cacheHitRate: turnHitRate }) });
+      requestSpan.setAttributes({
+        "gen_ai.response.model": response.model, "gen_ai.response.finish_reasons": response.finishReason,
+        "gen_ai.usage.input_tokens": reportedPrompt, "gen_ai.usage.output_tokens": reportedCompletion,
+        "gen_ai.usage.cache_read_input_tokens": response.cache?.readTokens, "gen_ai.usage.cache_creation_input_tokens": response.cache?.writeTokens,
+        "penguin.provider": response.route?.id ?? provider.id, "penguin.usage.source": reportedPrompt === undefined ? "estimated" : "reported",
+      });
+      requestSpan.end();
       usage.promptTokens += reportedPrompt ?? 0;
       usage.completionTokens += reportedCompletion ?? 0;
       if (route && (route.id !== response.route?.id || route.profileId !== response.route?.profileId ||
@@ -320,6 +571,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         finishReason,
         truncated,
         usage: structuredClone(usageDetails),
+        ...(response.cache ? { cache: response.cache } : {}),
+        ...(response.rateLimits ? { rateLimits: response.rateLimits } : {}),
       });
 
       const calls = new Map<string, ProviderToolCall>();
@@ -362,8 +615,16 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         break;
       }
     }
+  } catch (error) {
+    runSpan.fail(error);
+    throw error;
   } finally {
     await hooks.run("stop", { turns, workspace }, opts.signal).catch(() => undefined);
+    runSpan.setAttributes({ "penguin.turns": turns, "penguin.stop_reason": opts.signal?.aborted ? "aborted" : stopReason, "penguin.truncated": truncated,
+      "penguin.provider": route?.id ?? provider.id, "gen_ai.response.model": actualModel,
+      "gen_ai.usage.input_tokens": usageDetails.reported.promptTokens, "gen_ai.usage.output_tokens": usageDetails.reported.completionTokens,
+      "gen_ai.usage.cache_read_input_tokens": usageDetails.reported.cachedInputTokens, "penguin.cost.status": costs.snapshot().status });
+    runSpan.end();
   }
 
   if (opts.signal?.aborted) stopReason = "aborted";
@@ -378,6 +639,17 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     providerId: route?.id ?? provider.id, providerName: route?.name, providerProfileId: route?.profileId,
     requestedModel: route?.model ?? opts.model, actualModel, modelSource, contextWindow, contextTokens, contextTokensSource,
     finishReason, truncated, stopReason,
+    turnUsage,
+    cache: {
+      ...(cacheTotals.reported ? { readTokens: cacheTotals.read, writeTokens: cacheTotals.write } : {}),
+      reportedResponses: cacheTotals.reported, unreportedResponses: cacheTotals.unreported,
+      ...(cacheTotals.rated && cacheTotals.input > 0 ? { hitRate: Math.min(1, cacheTotals.read / cacheTotals.input) } : {}),
+    },
+    cost: costs.snapshot(),
+    attribution: attributor.snapshot(),
+    compaction,
+    ...(lastRateLimits ? { rateLimits: lastRateLimits } : {}),
+    activeRules: selectedRules.inline.map((rule) => rule.id),
     durationMs: Date.now() - startedAt,
     ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };
 }
@@ -496,7 +768,8 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
   }
   if (opts.mcpManager && sandbox.permitsExternalMcp()) {
     for (const tool of await opts.mcpManager.tools()) {
-      byName.set(tool.name, { spec: tool, source: "mcp" });
+      const server = (tool as { server?: unknown }).server;
+      byName.set(tool.name, { spec: tool, source: "mcp", ...(typeof server === "string" ? { server } : {}) });
     }
   }
   if (opts.subagentManager && opts.subagents && opts.subagents.length > 0) {
@@ -543,6 +816,10 @@ interface ToolRunContext {
   turns: number;
   provider?: LlmProvider;
   memory: MemoryFileManager;
+  /** Per-run patch budget; set only when change artifacts are captured. */
+  changes?: ChangeBudget;
+  /** Loaded rules served by loadRule. */
+  rules?: InstructionRule[];
 }
 
 export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopOptions) {
@@ -575,7 +852,7 @@ export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopO
 async function runOneTool(
   call: ProviderToolCall,
   ctx: ToolRunContext,
-): Promise<{ content: string; error?: string }> {
+): Promise<{ content: string; error?: string; changes?: ChangeArtifact; args?: Record<string, unknown> }> {
   const { signal } = ctx.opts;
   if (signal?.aborted) return toolError(call, "Run stopped");
   const started = Date.now();
@@ -619,16 +896,25 @@ async function runOneTool(
       isPathDenied: (absolutePath: string) => ctx.sandbox.isToolPathDenied(absolutePath),
       sources: ctx.opts.sources,
       skills: ctx.opts.skills,
+      rules: ctx.rules,
       memoryDirectory: ctx.opts.memoryDirectory,
     };
 
     let result: unknown;
+    let changes: ChangeArtifact | undefined;
     if (tool.source === "subagent") {
       result = await runSubagentTask(effective, ctx, call.id);
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
+      // Capture failures never affect the tool call itself.
+      const isDenied = context.isPathDenied!;
+      const captured = ctx.changes && CHANGE_TOOLS.has(call.name)
+        ? await captureBefore(call.name, effective, ctx.workspace, isDenied).catch(() => undefined) : undefined;
       result = await executeTool(call.name, effective, context);
+      if (captured && ctx.changes) {
+        changes = await captureAfter(call.name, call.id, captured, isDenied, ctx.changes).catch(() => undefined);
+      }
     }
     if (signal?.aborted) return toolError(call, "Run stopped");
     const post = await ctx.hooks.run("post_tool", {
@@ -652,7 +938,7 @@ async function runOneTool(
       type: "tool_end",
       data: { id: call.id, tool: call.name, result, durationMs: Date.now() - started },
     });
-    return { content: encoded };
+    return { content: encoded, args: effective, ...(changes ? { changes } : {}) };
   } catch (error) {
     if (signal?.aborted) return toolError(call, "Run stopped");
     const message = error instanceof Error ? error.message : String(error);
@@ -820,31 +1106,71 @@ async function runStartHook(
   if (!result.allowed) throw new Error(`session_start hook failed: ${result.error ?? "denied"}`);
 }
 
-export function compactMessages(
-  messages: ChatMessage[],
-  opts: Pick<AgentLoopOptions, "prompt" | "compactionThreshold" | "compactionKeep">,
-): ChatMessage[] {
-  const threshold = opts.compactionThreshold ?? 80;
-  if (messages.length <= threshold) return messages;
-  const keep = Math.max(2, Math.floor(opts.compactionKeep ?? 30));
-  const system = messages.filter((message) => message.role === "system");
-  const nonSystem = messages.filter((message) => message.role !== "system");
+type CompactionOptions = Pick<AgentLoopOptions, "prompt" | "compactionThreshold" | "compactionKeep" |
+  "compactionTokenThreshold" | "compactionFocus" | "priorCompaction">;
+
+export interface CompactionPlan {
+  messages: ChatMessage[];
+  /** Messages hidden from the request, including an idle compaction applied before the run. */
+  dropped: number;
+  /** Messages hidden by this run's own window. */
+  compactedNow: number;
+  kept: number;
+}
+
+function compactionWindow(nonSystem: ChatMessage[], keep: number): ChatMessage[] {
   let recent = nonSystem.slice(-keep);
   // A compacted window must never start with tool results whose assistant
   // tool_calls were dropped; providers reject that as an invalid transcript.
   while (recent[0]?.role === "tool") recent = recent.slice(1);
-  recent = removeOrphanToolResults(recent);
-  return [
-    ...system,
-    {
-      role: "system",
-      content:
-        `[Earlier ${Math.max(0, messages.length - system.length - recent.length)} messages were compacted. ` +
-        `Original task: ${opts.prompt.slice(0, 4000)}\n` +
-        `Re-inspect files before relying on old details. Continue the original task.]`,
-    },
-    ...recent,
-  ];
+  return removeOrphanToolResults(recent);
+}
+
+export function compactionMarker(dropped: number, prompt: string, focus?: string): ChatMessage {
+  return {
+    role: "system",
+    content:
+      `[Earlier ${Math.max(0, dropped)} messages were compacted. ` +
+      `Original task: ${prompt.slice(0, 4000)}\n` +
+      (focus?.trim() ? `Compaction focus (preserve and prioritize): ${focus.trim().slice(0, 2000)}\n` : "") +
+      `Re-inspect files before relying on old details. Continue the original task.]`,
+  };
+}
+
+/**
+ * Decide what a request sends. Compaction triggers on the message count or,
+ * when configured, on the estimated request size. The window shrinks (never
+ * below two messages) until it fits half of the token threshold.
+ */
+export function planCompaction(messages: ChatMessage[], opts: CompactionOptions): CompactionPlan {
+  const threshold = opts.compactionThreshold ?? 80;
+  const tokenThreshold = opts.compactionTokenThreshold;
+  const system = messages.filter((message) => message.role === "system");
+  const nonSystem = messages.filter((message) => message.role !== "system");
+  const prior = Math.max(0, Math.floor(opts.priorCompaction?.droppedMessages ?? 0));
+  const focus = opts.compactionFocus ?? opts.priorCompaction?.focus;
+  const overTokens = tokenThreshold !== undefined && estimateTokens(JSON.stringify(messages)) > tokenThreshold;
+  if (messages.length <= threshold && !overTokens) {
+    if (!prior) return { messages, dropped: 0, compactedNow: 0, kept: nonSystem.length };
+    return { messages: [...system, compactionMarker(prior, opts.prompt, focus), ...nonSystem], dropped: prior, compactedNow: 0, kept: nonSystem.length };
+  }
+  let keep = Math.max(2, Math.floor(opts.compactionKeep ?? 30));
+  let recent = compactionWindow(nonSystem, keep);
+  if (tokenThreshold !== undefined) {
+    while (keep > 2 && estimateTokens(JSON.stringify(recent)) > tokenThreshold / 2) {
+      keep = Math.max(2, Math.floor(keep / 2));
+      recent = compactionWindow(nonSystem, keep);
+    }
+  }
+  const compactedNow = Math.max(0, nonSystem.length - recent.length);
+  return {
+    messages: [...system, compactionMarker(prior + compactedNow, opts.prompt, focus), ...recent],
+    dropped: prior + compactedNow, compactedNow, kept: recent.length,
+  };
+}
+
+export function compactMessages(messages: ChatMessage[], opts: CompactionOptions): ChatMessage[] {
+  return planCompaction(messages, opts).messages;
 }
 
 function removeOrphanToolResults(messages: ChatMessage[]): ChatMessage[] {
