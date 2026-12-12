@@ -1,0 +1,106 @@
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 8 });
+const count = value => Number.isFinite(value) ? number.format(value) : "Unknown";
+const reasons = {
+  "no-price": "No configured price", "no-reported-usage": "Provider usage missing",
+  "unpriced-cache-tokens": "Incomplete cache pricing", "mixed-currency": "Mixed currencies",
+};
+
+export function renderUsage({ el, usageTable, tokenUsageTable, formatDuration }, data, providers, safe) {
+  const root = document.createDocumentFragment();
+  function section(label) {
+    const details = el("details");
+    details.append(el("summary", label));
+    return details;
+  }
+  function metrics(record) {
+    const rows = [];
+    for (const [source, label] of [["reported", "Reported"], ["estimated", "Estimated"], ["legacy", "Legacy"]]) {
+      const tokens = record[source];
+      if (!tokens || !Object.keys(tokens).length) continue;
+      for (const [key, name] of [["promptTokens", "input"], ["completionTokens", "output"], ["totalTokens", "total"],
+        ["reasoningOutputTokens", "reasoning"], ["cachedInputTokens", "cache read"], ["cacheCreationInputTokens", "cache write"]]) {
+        if (key.startsWith("cache")) {
+          const field = key === "cachedInputTokens" ? "readTokens" : "writeTokens";
+          if (!Number.isFinite(tokens[key]) || Number.isFinite(record.cache?.[field])) continue;
+        }
+        rows.push([`${label} ${name}`, count(tokens[key])]);
+      }
+    }
+    return rows.length ? rows : [["Tokens", "Unknown"]];
+  }
+  function extras({ cost, cache }) {
+    const rows = [];
+    if (Number.isFinite(cost?.amount) && cost.currency && ["priced", "partial"].includes(cost.status)) {
+      rows.push(["Estimated cost", (cost.status === "partial" ? "At least " : "") + count(cost.amount) + " " + safe(cost.currency)]);
+      if (cost.status === "partial" && cost.unpricedRuns) rows.push(["Unpriced runs", count(cost.unpricedRuns)]);
+    }
+    const beforeCache = rows.length;
+    for (const [key, label] of [["readTokens", "Cache read"], ["writeTokens", "Cache write"]]) {
+      // The aggregate may zero-fill the missing side of a provider report.
+      if (Number.isFinite(cache?.[key]) && (cache !== data.cache || data.runs.some(run => Number.isFinite(run.cache?.[key])))) {
+        rows.push([label, count(cache[key])]);
+      }
+    }
+    if (cache === data.cache && rows.length > beforeCache && cache.unreportedRuns) {
+      rows.push(["Runs reporting cache", count(cache.reportedRuns) + " / " + count(data.runs.length)]);
+    }
+    if (Number.isFinite(cache?.hitRate)) rows.push(["Cache hit rate", number.format(cache.hitRate * 100) + "%"]);
+    return rows;
+  }
+  function limits(snapshot) {
+    const rows = [["Observed", new Date(snapshot.observedAt).toLocaleString()]];
+    for (const bucket of snapshot.buckets) {
+      rows.push([safe(bucket.name), `${count(bucket.remaining)} remaining / ${count(bucket.limit)}`]);
+      if (bucket.resetAt) rows.push(["Resets", new Date(bucket.resetAt).toLocaleString()]);
+    }
+    return usageTable(rows);
+  }
+  root.append(tokenUsageTable(data.totals));
+  const totals = extras(data);
+  if (totals.length) root.append(usageTable(totals));
+  if (!data.runs.length) root.append(el("p", "No recorded runs yet.", "muted"));
+  else {
+    const priced = data.runs.some(run => Number.isFinite(run.cost?.amount));
+    root.append(el("p", "Includes discarded regenerations." + (priced ? " Cost estimates use configured prices." : ""), "muted"));
+    const models = section(`By model · ${data.byModel.length}`);
+    for (const model of data.byModel) {
+      models.append(el("h3", [model.provider, model.model || "Unknown model", `${model.runs} runs`].filter(Boolean).map(safe).join(" · ")),
+        usageTable(metrics(model)));
+    }
+    root.append(models);
+    const runs = section(`Recorded runs · ${data.runs.length}`);
+    for (const run of [...data.runs].reverse()) {
+      const group = section([new Date(run.timestamp).toLocaleString(), run.runtime, run.actualModel ?? run.model].filter(Boolean).map(safe).join(" · "));
+      const rows = [...metrics(run), ...extras(run)];
+      if (run.providerName || run.provider) rows.unshift(["Provider", safe(run.providerName || run.provider)]);
+      if (Number.isFinite(run.durationMs)) rows.push(["Duration", formatDuration(run.durationMs)]);
+      if (Number.isFinite(run.turns)) rows.push(["Turns", count(run.turns)]);
+      if (run.stopReason) rows.push(["Stop reason", safe(run.stopReason)]);
+      if (run.cost?.reasons?.length && priced) {
+        rows.push([run.cost.status === "unknown" ? "Cost unknown" : "Pricing gaps", run.cost.reasons.map(key => reasons[key] ?? "Unknown").join(", ")]);
+      }
+      group.append(usageTable(rows));
+      if (run.rateLimits?.buckets?.length) group.append(el("h3", "Rate limits"), limits(run.rateLimits));
+      runs.append(group);
+    }
+    root.append(runs);
+  }
+  if (data.attribution.length) {
+    const attribution = section("Estimated context");
+    attribution.append(el("p", "Separate from provider totals. Plugin rows include their members.", "muted"));
+    for (const item of data.attribution) {
+      attribution.append(el("h3", safe(item.kind) + " · " + safe(item.id)), usageTable([
+        ["Calls", count(item.calls)], ["Errors", count(item.errors)], ["Duration", formatDuration(item.durationMs) || "Unknown"],
+        ["Schema tokens", count(item.schemaTokens)], ["Instruction tokens", count(item.instructionTokens)], ["Result tokens", count(item.resultTokens)],
+      ]));
+    }
+    root.append(attribution);
+  }
+  const rates = section("Provider rate limits");
+  if (!providers?.length) rates.append(el("p", providers ? "Not reported" : "Unavailable", "muted"));
+  for (const provider of providers ?? []) {
+    rates.append(el("h3", [provider.providerId, provider.model].filter(Boolean).map(safe).join(" · ")), limits(provider));
+  }
+  root.append(rates);
+  return root;
+}

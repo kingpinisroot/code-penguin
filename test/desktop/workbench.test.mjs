@@ -443,6 +443,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       row.querySelector("summary").click();
       Array.from(row.querySelectorAll("button")).find(node => node.textContent === "Delete chat").click();
     })()`);
+    await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Delete chat?"`), "branch count before delete");
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
     assert.ok(await evaluate(`document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
@@ -1123,3 +1124,182 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click("#workbench-close");
     await until("!snapshot.visible && q('#workbench').hidden");
   });
+
+const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
+
+async function threadPage(t, seed) {
+  const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
+  const workspace = join(root, "project");
+  const previous = process.env.PENGUIN_HOME;
+  const home = process.env.PENGUIN_HOME = join(root, "home");
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+  await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }));
+  const { url, server } = await startDesktop({ cwd: workspace });
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const { send, evaluate } = await browserPage(t, join(root, "browser"));
+  const until = expression => waitFor(() => evaluate(expression), expression);
+  await send("Page.navigate", { url });
+  await until('document.querySelector(".session") && !document.querySelector("#thread-picker-open").disabled');
+  await evaluate(`window.q = s => document.querySelector(s);
+    window.press = label => [...document.querySelectorAll("#dialog-body button")].find(b => b.textContent === label).click();
+    window.findChat = value => {
+      q("#thread-search").value = value;
+      q("#thread-search").dispatchEvent(new Event("input"));
+    }; void 0`);
+  async function browse(title) {
+    await evaluate(`q("#thread-picker-open").click(); findChat(${JSON.stringify(title)})`);
+    await until(`q(".thread-heading h3")?.textContent === ${JSON.stringify(title)}`);
+  }
+  async function submit(name) {
+    await until(`q("#dialog-title").textContent === ${JSON.stringify(name)} && q("#dialog").open`);
+    await evaluate('q("#confirm").click()');
+    await until('!q("#dialog").open');
+  }
+  return { send, evaluate, until, browse, submit };
+}
+
+test("Slice A picker pages, filters, keyboard selection, metadata, read receipts and archive", threadBrowser, async t => {
+  const { send, evaluate, until, browse, submit } = await threadPage(t, async create => {
+    for (let i = 0; i < 20; i++) await create("Chat " + i);
+    const external = await create("External");
+    await appendSessionEvent(external, { type: "meta", runtimeLink: { runtime: "codex", threadId: "private-id" } });
+    const chat = await create("Research");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "password=secret-example" });
+    await appendSessionEvent(chat, { type: "tool", role: "tool", content: "hidden-result", tool_call_id: "one" });
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 510, height: 680, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q("#thread-picker-open").click()');
+  await until('q(".thread-pages small")?.textContent === "1–20 of 22"');
+  assert.ok(await evaluate('document.activeElement === q("#thread-search") && q("#dialog").scrollWidth <= q("#dialog").clientWidth + 1'));
+  for (let i = 0; i < 2; i++) await send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown" });
+  assert.ok(await evaluate('document.activeElement === q(".thread-row:nth-child(2)[aria-current]")'));
+  await evaluate('press("Next")');
+  await until('q(".thread-pages small").textContent === "21–22 of 22"');
+  await evaluate('findChat("missing chat")');
+  await until('q(".thread-list").textContent.includes("No chats")');
+  await evaluate('findChat("External")');
+  await until('q(".thread-heading h3")?.textContent === "External"');
+  assert.doesNotMatch(await evaluate('q(".thread-preview").textContent'), /private-id|Inject message|Fork…/);
+  await evaluate('findChat("Research")');
+  await until('q(".thread-heading h3")?.textContent === "Research"');
+  assert.doesNotMatch(await evaluate('q(".thread-preview").textContent'), /secret-example|hidden-result/);
+  await evaluate('press("Pin")');
+  await until('q(".thread-actions")?.textContent.includes("Unpin")');
+  if (await evaluate('Boolean(q(".thread-unread"))')) {
+    await evaluate('press("Mark read")');
+    await until('q(".thread-actions")?.textContent.includes("Mark unread")');
+  }
+  await evaluate('press("Mark unread")');
+  await until('q(".thread-unread") && q(".session-row.unread") && q(".thread-heading")');
+  await evaluate('press("Edit tags"); q("#dialog [name=tags]").value = "Ice, glacier"');
+  await submit("Edit tags");
+  await browse("Research");
+  await evaluate('findChat("glacier"); q("#dialog [name=unread]").click()');
+  await until('q(".thread-tags")?.textContent.includes("glacier")');
+  await evaluate('press("Resume")');
+  await until('q(".session-row[aria-current]:not(.unread)") && q(".message.user")');
+  await browse("Research");
+  await evaluate('press("Archive…")');
+  await submit("Archive chat?");
+  await evaluate('q("#thread-picker-open").click(); q("#dialog [name=archived]").value="only"; q("#dialog [name=archived]").dispatchEvent(new Event("change",{bubbles:true}))');
+  await until('q(".thread-heading h3")?.textContent === "Research"');
+  await evaluate('press("Restore…")');
+  await submit("Restore chat?");
+  await browse("Research");
+});
+
+test("Slice A verbatim forks, injection, revert and recursive delete confirmation", threadBrowser, async t => {
+  const { evaluate, until, browse, submit } = await threadPage(t, async create => {
+    const chat = await create("Root");
+    for (const content of ["First", "Second"]) {
+      await appendSessionEvent(chat, { type: "user", role: "user", content });
+      await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Reply" });
+    }
+  });
+  for (const [source, title] of [["Root", "Branch"], ["Branch", "Leaf"]]) {
+    await browse(source);
+    await evaluate(`press("Fork…"); q("#dialog [name=eventIndex]").value="1"; q("#dialog [name=title]").value="${title}"`);
+    await submit("Fork chat");
+    assert.equal(await evaluate('document.querySelectorAll(".message.user").length'), 1);
+  }
+  await browse("Leaf");
+  await evaluate('press("Inject message…"); q("#dialog [name=content]").value="Draft text"');
+  await submit("Inject message");
+  assert.match(await evaluate('q("#messages").textContent'), /Manually added/);
+  await browse("Leaf");
+  await evaluate('press("Revert…")');
+  await submit("Revert conversation?");
+  assert.equal(await evaluate('q("#prompt").value'), "Draft text");
+  await browse("Root");
+  await evaluate('press("Delete…")');
+  await until('q("#dialog-title").textContent === "Delete chat?"');
+  assert.match(await evaluate('q("#dialog-body").textContent'), /2 descendant branches/);
+  assert.equal(await evaluate('q("#dialog [name=descendants]").value'), "detach");
+  await submit("Delete chat?");
+  await browse("Branch");
+  assert.match(await evaluate('q(".thread-heading").textContent'), /Original deleted/);
+  await evaluate('press("Delete…")');
+  await until('q("#dialog [name=descendants]")');
+  await evaluate('q("#dialog [name=descendants]").value = "delete"');
+  await submit("Delete chat?");
+  assert.equal(await evaluate('document.querySelectorAll(".session").length'), 0);
+});
+
+test("Slice A usage distinguishes missing metrics, reported cache, partial prices and estimates", threadBrowser, async t => {
+  const { evaluate, until, browse } = await threadPage(t, async create => {
+    await create("Empty");
+    const chat = await create("Measured");
+    await appendSessionEvent(chat, { type: "meta", model: "alpha",
+      runUsageDetails: { reported: { promptTokens: 100, completionTokens: 0, cachedInputTokens: 80 }, estimated: {} },
+      runCache: { readTokens: 80, hitRate: 0.8, reportedResponses: 1, unreportedResponses: 0 },
+      runCost: { status: "priced", currency: "USD", amount: 0.5, pricedResponses: 1, unpricedResponses: 0, reasons: [], priceSource: "user-config" },
+      runAttribution: { version: 1, basis: "estimated-context", runtime: "penguin", requests: 1,
+        entries: [{ key: "mcp:github", kind: "mcp", id: "github", calls: 1, errors: 0, durationMs: 5, schemaTokens: 10, instructionTokens: 0, resultTokens: 50 }] } });
+    await appendSessionEvent(chat, { type: "meta", model: "beta", runUsageDetails: { reported: {}, estimated: { promptTokens: 25 } } });
+  });
+  await browse("Empty");
+  await evaluate('press("Usage")');
+  await until('q(".thread-usage")?.textContent.includes("No recorded runs")');
+  assert.doesNotMatch(await evaluate('q(".thread-usage").textContent'), /cost|cache/i);
+  await evaluate('q("#confirm").click()');
+  await browse("Measured");
+  await evaluate('press("Usage")');
+  await until('q(".thread-usage")?.textContent.includes("Recorded runs")');
+  const usage = await evaluate('q(".thread-usage").textContent');
+  for (const match of [/By model · 2/, /At least 0[.,]5 USD/, /Cache hit rate80%/, /Reported output0/, /Estimated outputUnknown/,
+    /Estimated context/, /mcp · github/, /Not reported/]) assert.match(usage, match);
+  assert.doesNotMatch(usage, /cache write/i);
+});
+
+test("Slice A retry, safe error messages, pending tools and workspace context", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Pending");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Inspect" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "one", name: "readFile", args: { path: "hidden-argument" } }] });
+  });
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (url, opts) => {
+      if (!url.startsWith("/api/threads?")) return originalFetch(url, opts);
+      window.fetch = originalFetch;
+      return Promise.resolve(Response.json({code:"busy", error:"hidden-error"}, {status:409}));
+    };
+    q("#thread-picker-open").click()`);
+  await until('q(".thread-error")?.textContent.includes("Another operation")');
+  assert.doesNotMatch(await evaluate('q("#dialog").textContent'), /hidden-error/);
+  await evaluate('press("Try again")');
+  await until('q(".thread-heading h3")?.textContent === "Pending"');
+  assert.doesNotMatch(await evaluate('q("#dialog").textContent'), /hidden-argument/);
+  await evaluate('press("Inject message…"); q("#dialog [name=content]").value = "Keep this"; q("#confirm").click()');
+  await until('!q("#dialog-error").hidden && q("#dialog-error").textContent.includes("pending tool calls")');
+  assert.equal(await evaluate('q("#dialog [name=content]").value'), "Keep this");
+  await evaluate('q("#cancel").click(); q("#context-indicator").click(); press("Preview workspace context")');
+  await until('q(".thread-context")?.textContent.includes("Repository map")');
+  await evaluate('q("#dialog [name=paths]").value = "../outside"; press("Preview")');
+  assert.match(await evaluate('q(".thread-context").textContent'), /inside the workspace/);
+});

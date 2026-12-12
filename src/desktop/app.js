@@ -1,9 +1,10 @@
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
+import { mountThreads, displayText } from "./threads-ui.js";
 import { mountWorkbench } from "./workbench-ui.js";
 import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
 import { reasoningLevels } from "../llm/reasoning.js";
-import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
+import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
 
 const $ = (id) => document.getElementById(id);
@@ -25,7 +26,7 @@ if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
 const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
   boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0,
-  selected: null, agents: new Map(), agentHistory: [], logs: [],
+  selected: null, agents: new Map(), agentHistory: [],
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
@@ -235,6 +236,7 @@ function show(name, { push = true } = {}) {
   if (!document.getElementById(name)) return;
   const changed = state.view !== name;
   state.view = name;
+  if (changed && name === "chat" && !state.busy) void threads.shown();
   void loadCapabilities();
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
   for (const nav of document.querySelectorAll("[data-view]")) {
@@ -244,7 +246,7 @@ function show(name, { push = true } = {}) {
   $("back-to-chat").hidden = name === "chat";
   if (changed && push) history.pushState({ view: name }, "", `#${name}`);
   $("area").textContent = document.querySelector(`[data-view="${name}"] span:last-of-type`)?.textContent ?? $(`${name}-title`)?.textContent ?? "";
-  $("breadcrumb").textContent = name === "chat" ? state.session?.title ?? "" : "";
+  $("breadcrumb").textContent = name === "chat" ? displayText(state.session?.title) : "";
   $("chat-actions").hidden = name !== "chat" || !state.session?.id;
   $("chat-actions").open = false;
   $("project-picker").open = false;
@@ -495,6 +497,7 @@ function syncControls() {
       (node.id === "edit-fallbacks" && !profiles().length);
   }
   for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = runLocked;
+  $("thread-picker-open").disabled = runLocked || !project;
   // The running chat stays clickable while its stream is active.
   for (const row of document.querySelectorAll(".session-row")) {
     const open = row.querySelector(".session");
@@ -526,13 +529,20 @@ function syncDraft() {
 
 function renderSessions() {
   const term = $("search").value.trim().toLowerCase();
-  const items = state.sessions.filter((item) => (item.title ?? "").toLowerCase().includes(term));
+  const items = state.sessions.filter(item => [item.title, ...(item.tags ?? [])].join(" ").toLowerCase().includes(term))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   $("sessions").replaceChildren(...items.map((item) => {
     const row = el("div", undefined, "session-row");
     row.dataset.sessionId = item.id;
     const open = button("", () => openSession(item.id), "session");
-    open.append(el("span", item.title || "New chat"), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
-    row.title = item.title || "New chat";
+    open.append(el("span", displayText(item.title || "New chat")), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
+    row.title = displayText(item.title || "New chat");
+    if (item.tags?.length) row.title += " · " + item.tags.map(displayText).join(", ");
+    if (item.pinned) open.prepend(icon("pin"));
+    if (item.unread) {
+      row.classList.add("unread");
+      open.setAttribute("aria-label", "Unread · " + row.title);
+    }
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) open.prepend(icon("fork"));
     if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
@@ -545,6 +555,7 @@ function renderSessions() {
     row.append(open, sessionMenu(item));
     return row;
   }));
+  if (state.moreThreads) $("sessions").append(button("Browse all chats…", threads.picker, "quiet-button"));
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
 }
 
@@ -560,7 +571,7 @@ function sessionMenu(item) {
   const menu = el("details", undefined, "session-menu");
   const summary = el("summary", undefined, "kebab");
   summary.title = "Chat options";
-  summary.setAttribute("aria-label", `Options for ${item.title || "New chat"}`);
+  summary.setAttribute("aria-label", `Options for ${displayText(item.title || "New chat")}`);
   summary.append(icon("kebab"));
   const body = el("div", undefined, "action-menu");
   const place = () => {
@@ -587,18 +598,26 @@ function sessionMenu(item) {
   });
   body.append(
     sessionMenuItem("Rename", () => renameSession(item), undefined, "edit"),
-    sessionMenuItem("Fork chat", () => forkSession(item.id), "Start a new chat with a handoff", "fork"),
+    sessionMenuItem("Chat details", () => threads.manage(item.id), "Tags, usage and conversation actions", "chat"),
+  );
+  if (item.runtime === "penguin") {
+    body.append(sessionMenuItem("Fork chat", () => threads.manage(item.id, "fork"), "Copy messages without a model call", "fork"));
+  }
+  body.append(
+    sessionMenuItem(item.unread ? "Mark read" : "Mark unread", () =>
+      threads.markRead(item.id, !item.unread).catch(error => notice(error.message)), undefined, "check"),
+    sessionMenuItem("Archive chat", () => threads.manage(item.id, "archive"), undefined, "archive"),
   );
   if (state.boot?.capabilities?.openWorkspaceFolder) {
     body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id), undefined, "folder"));
   }
-  body.append(sessionMenuItem("Delete chat", () => confirmDeleteSession(item), undefined, "trash"));
+  body.append(sessionMenuItem("Delete chat", () => threads.manage(item.id, "delete"), undefined, "trash"));
   menu.append(summary, body);
   return menu;
 }
 
 function renameSession(item) {
-  const name = field("Chat name", "title", item.title === "New chat" ? "" : item.title, { required: true, placeholder: "New chat" });
+  const name = field("Chat name", "title", item.title === "New chat" ? "" : displayText(item.title), { required: true, placeholder: "New chat" });
   name.lastElementChild.maxLength = 100;
   modal("Rename chat", "Save name", async (form) => {
     const title = form.get("title").trim();
@@ -607,28 +626,10 @@ function renameSession(item) {
     if (state.session?.id === item.id) {
       state.session.title = title;
       state.session.renamed = true;
-      $("breadcrumb").textContent = title;
+      $("breadcrumb").textContent = displayText(title);
     }
     renderSessions();
   }, [name]);
-}
-
-async function forkSession(id) {
-  if (state.busy) return;
-  state.busy = true;
-  syncControls();
-  $("run-status").textContent = "Forking chat…";
-  let branch;
-  try {
-    branch = await request(`/api/sessions/${id}/fork`, "POST", {});
-    await refreshSessions().catch(() => {});
-  } catch (error) { notice(error.message); }
-  finally {
-    $("run-status").textContent = "";
-    state.busy = false;
-    syncControls();
-  }
-  if (branch) await openSession(branch.id);
 }
 
 async function openWorkspaceFolder(id) {
@@ -636,11 +637,14 @@ async function openWorkspaceFolder(id) {
   catch (error) { notice(error.message); }
 }
 
+let sidebarRequest = 0;
 async function refreshSessions() {
+  const generation = ++sidebarRequest;
   const id = activeProject()?.id;
-  const sessions = id ? await request(`/api/sessions?projectId=${encodeURIComponent(id)}`) : [];
-  if (id !== activeProject()?.id) return;
-  state.sessions = sessions;
+  const page = id ? await threads.api(`/api/threads?limit=100&projectId=${encodeURIComponent(id)}`) : { items: [] };
+  if (generation !== sidebarRequest || id !== activeProject()?.id) return;
+  state.sessions = page.items;
+  state.moreThreads = Boolean(page.nextCursor);
   renderSessions();
   renderBranchOrigin();
 }
@@ -800,8 +804,8 @@ function actionButton(action, sessionId, item) {
     control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
   } else if (action === "regenerate") {
     control.onclick = () => runChat("", true, item.eventIndex);
-  } else {
-    control.onclick = () => updateConversation(sessionId, item.eventIndex, action).catch((error) => notice(error.message));
+  } else if (action === "fork") {
+    control.onclick = () => threads.manage(sessionId, "fork", item.eventIndex);
   }
   return control;
 }
@@ -898,7 +902,8 @@ function messageNode(item, model) {
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.attachments?.length) return null;
   if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
-  const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user";
+  const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
+    && item.content?.startsWith("Conversation hand-off from ");
   const item0 = el("article", undefined, isHandoff ? "message handoff" : `message ${item.role}`);
   if (isHandoff) {
     const details = el("details");
@@ -906,6 +911,7 @@ function messageNode(item, model) {
     item0.append(details);
   } else {
     if (isAssistant) item0.append(assistantHeading(modelIdentity(item, model), item.runtime));
+    if (state.session?.events?.[item.eventIndex]?.injected) item0.append(el("small", "Manually added", "muted"));
     if (item.command) item0.append(commandChip(item.command));
     if (item.attachments?.length) {
       const list = el("ul", undefined, "attachment-list");
@@ -1133,7 +1139,7 @@ function updateMentions() {
     const params = new URLSearchParams({ projectId, q: range.query });
     if (session) params.set("session", session);
     const chats = state.sessions.filter((item) => item.id !== session && (item.title ?? "").toLowerCase().includes(query))
-      .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: item.title || "Untitled chat" }));
+      .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: displayText(item.title || "Untitled chat") }));
     const { files, unavailable } = await request(`/api/mentions?${params}`).catch(() => ({ files: [], unavailable: true }));
     if (generation !== mentions.generation) return;
     mentions.active = 0;
@@ -1328,14 +1334,13 @@ function renderBranchOrigin() {
   origin.append(el("span", label ?? "Branched from"));
   const parent = state.sessions.find(({ id }) => id === session.parentSessionId);
   if (parent) {
-    const link = button(parent.title || "Untitled chat", () => openSession(parent.id, session.branchFromEventIndex), "quiet-button");
+    const link = button(displayText(parent.title || "Untitled chat"), () => openSession(parent.id, session.branchFromEventIndex), "quiet-button");
     link.title = "Open the source message";
     link.disabled = state.busy;
     origin.append(link);
   } else {
-    const missing = el("span", "an unavailable chat");
-    missing.title = session.parentSessionId;
-    origin.append(missing);
+    const detached = state.sessions.find(item => item.id === session.id)?.parentSessionDeleted;
+    origin.append(el("span", detached ? "a deleted chat" : "a chat outside the current list"));
   }
   if (["edit", "regenerate"].includes(session.branchType) && ["user", "tool"].includes(session.messages?.at(-1)?.role)) {
     const resume = button("Generate reply", () => runChat("", true), "quiet-button");
@@ -1369,7 +1374,6 @@ function selectSession(session) {
   closeMentions();
   state.session = session;
   state.liveModel = null;
-  state.logs = [];
   $("run-status").textContent = "";
   renderChat();
   void loadCommands();
@@ -1384,10 +1388,13 @@ async function openSession(id, eventIndex) {
     return;
   }
   const generation = ++state.tracking;
+  const alreadyVisible = state.view === "chat";
   try {
     const session = await request(`/api/sessions/${id}`);
     if (generation !== state.tracking) return;
     selectSession(session);
+    if (alreadyVisible) await threads.shown();
+    if (generation !== state.tracking) return;
     if (Number.isInteger(eventIndex)) {
       const message = $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
       message?.focus({ preventScroll: true });
@@ -1399,20 +1406,20 @@ async function openSession(id, eventIndex) {
 function editMessage(sessionId, eventIndex, content) {
   const body = field("Message", "content", content, { multiline: true, rows: 6, required: true });
   modal("Edit message", "Send edited message", (form) =>
-    updateConversation(sessionId, eventIndex, "edit", form.get("content")), [body],
+    saveEditedMessage(sessionId, eventIndex, form.get("content")), [body],
   "Penguin will continue this conversation from the edited message and replace later messages.");
   body.lastElementChild.focus();
 }
 
-async function updateConversation(sessionId, eventIndex, action, content) {
+async function saveEditedMessage(sessionId, eventIndex, content) {
   if (state.busy || state.session?.id !== sessionId) throw new Error("Reopen the message in its conversation.");
   state.tracking++;
   state.busy = true;
   syncControls();
-  $("run-status").textContent = action === "fork" ? "Preparing hand-off…" : "Saving edited message…";
+  $("run-status").textContent = "Saving edited message…";
   let updated;
   try {
-    updated = await request(`/api/sessions/${sessionId}/${action}`, "POST", { eventIndex, content });
+    updated = await request(`/api/sessions/${sessionId}/edit`, "POST", { eventIndex, content });
     selectSession(updated);
     await refreshSessions().catch((error) => notice(error.message));
   } finally {
@@ -1448,7 +1455,6 @@ function resetChat(previousKey = composerKey()) {
   state.permission = undefined;
   renderPermission();
   state.liveModel = null;
-  state.logs = [];
   $("prompt").value = state.drafts.get(composerKey()) ?? "";
   state.drafts.delete(composerKey());
   $("run-status").textContent = "";
@@ -1463,6 +1469,7 @@ function modal(title, action, submit, fields = [], description) {
   const form = $("dialog-form");
   $("dialog-title").textContent = title;
   $("confirm").textContent = action;
+  $("confirm").classList.remove("thread-delete");
   $("cancel").hidden = false;
   $("dialog-error").hidden = true;
   $("dialog-body").replaceChildren(...fields);
@@ -2030,8 +2037,7 @@ function usageTable(rows) {
   return table;
 }
 
-function tokenUsageTable(detailed = false) {
-  const totals = chatTokenUsage(state.session?.events, state.liveModel, state.session?.tokenUsage);
+function tokenUsageTable(totals) {
   if (totals.availability === "unavailable") return usageTable([["Chat tokens", "Unavailable"]]);
 
   const table = el("table", undefined, "token-usage");
@@ -2048,13 +2054,13 @@ function tokenUsageTable(detailed = false) {
     ["estimated", "Estimated", "Counted locally"],
     ["legacy", "Legacy", "Historical totals from older runs"],
   ]) {
-    const counts = totals[key];
+    const counts = totals[key] ?? {};
     if (!Object.keys(counts).length) continue;
     const row = body.insertRow();
     const source = el("th", name);
     source.scope = "row";
     source.title = description;
-    if (detailed || key === "legacy") source.append(el("small", detailed ? description : "Historical totals"));
+    source.append(el("small", description));
     row.append(source);
     for (const [field] of tokenLabels) {
       const cell = row.insertCell();
@@ -3189,7 +3195,6 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   let lastRunTiming;
   let runStartedAt;
   let runTick;
-  state.logs = [];
   state.liveModel = null;
   renderModel();
   $("run-status").textContent = regenerating ? "Regenerating…" : "Starting…";
@@ -3296,7 +3301,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       const current = state.sessions.find(({ id }) => id === state.session.id);
       if (current) current.title = title;
       renderSessions();
-      $("breadcrumb").textContent = title;
+      $("breadcrumb").textContent = displayText(title);
     }
     const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
     await stream(runPath, {
@@ -3330,7 +3335,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (data.session) {
           state.session = data.session;
           inheritDraft();
-          $("breadcrumb").textContent = data.session.title;
+          $("breadcrumb").textContent = displayText(data.session.title);
           $("chat-actions").hidden = state.view !== "chat";
           void loadCommands();
         }
@@ -3357,7 +3362,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         inheritDraft();
         state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
         renderSessions();
-        $("breadcrumb").textContent = state.session.title;
+        $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
       } else if (type === "model_usage") {
         state.liveModel = data;
@@ -3391,8 +3396,6 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         liveActivities.set(data.name, queue);
         tool.set(data.status, data.output, /failed|error/i.test(data.status));
         $("run-status").textContent = `${data.name} · ${data.status}`;
-        state.logs.push(`${data.name} · ${data.status}${data.output ? `\n${data.output}` : ""}`);
-        if (state.logs.length > 40) state.logs.shift();
       } else if (type === "message_start") {
         $("run-status").textContent = "Waiting for the model…";
         pendingEntry(data.responseId);
@@ -3502,6 +3505,12 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         notice(typeof data === "string" ? data : pretty(data));
       } else if (type === "variant_committed") {
         variantCommitted = true;
+      } else if (type === "context") {
+        if (data.kind === "rules_activated" && Array.isArray(data.rules)) {
+          $("run-status").textContent = `${data.rules.length} context rules activated`;
+        } else if (data.kind === "compaction" && Number.isInteger(data.dropped)) {
+          $("run-status").textContent = `Context compacted · ${data.dropped} messages excluded`;
+        }
       } else if (type === "finished") {
         finished = true;
         state.steer = false;
@@ -3520,10 +3529,6 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
             ? `First token after ${formatDuration(timing.firstTokenMs)}`
             : "Total run time";
         }
-      }
-      if (["log", "tool_start", "tool_end", "tool_error", "approval_closed", "error"].includes(type)) {
-        state.logs.push({ type, data, at });
-        if (state.logs.length > 100) state.logs.shift();
       }
     });
     if (!finished) throw new Error("The connection closed before the run ended.");
@@ -3572,6 +3577,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         else if (!regenerating) scroll.scrollTop = top;
       } else state.session = previous;
       state.liveModel = null;
+      if (finished) await threads.shown();
       await refreshSessions();
       if (state.view === "agents") {
         await refreshAgents();
@@ -3886,7 +3892,7 @@ $("stop").onclick = async () => {
 };
 $("rename").onclick = () => {
   const { title, id } = state.session;
-  const name = field("Chat name", "title", title, { required: true });
+  const name = field("Chat name", "title", displayText(title), { required: true });
   name.lastElementChild.maxLength = 100;
   modal("Rename chat", "Rename chat", async (form) => {
     await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
@@ -3895,19 +3901,7 @@ $("rename").onclick = () => {
     await refreshSessions();
   }, [name]);
 };
-function confirmDeleteSession({ title, id }) {
-  modal("Delete chat?", "Delete chat", async () => {
-    await request(`/api/sessions/${id}`, "DELETE");
-    state.drafts.delete(id);
-    state.attachmentDrafts.delete(id);
-    if (state.session?.id === id) {
-      $("prompt").value = "";
-      resetChat();
-    }
-    await refreshSessions();
-  }, [], `Permanently delete “${title}” and its transcript.`);
-}
-$("delete").onclick = () => { if (state.session) confirmDeleteSession(state.session); };
+$("delete").onclick = () => threads.manage(state.session?.id, "delete");
 async function downloadSession(id) {
   try {
     const response = await request(`/api/sessions/${id}/export`, "GET", undefined, true);
@@ -3981,6 +3975,7 @@ $("context-indicator").onclick = () => {
     $("dialog").close();
     $("usage-open").click();
   }, "quiet-button"));
+  fields.push(button("Preview workspace context", threads.context, "quiet-button"));
   modal("Context usage", "Done", () => {}, fields);
   $("cancel").hidden = true;
 };
@@ -3988,17 +3983,15 @@ $("context-indicator").onclick = () => {
 $("usage-open").onclick = () => {
   const events = transcript(state.session?.events);
   const usage = usageTable([["Messages", events.length], ["Tool calls", events.filter((item) => item.role === "tool").length]]);
-  const logs = state.logs.length ? [activity("Latest run log", state.logs)] : [];
   $("model-picker").open = false;
   $("chat-actions").open = false;
   const { metadata, usage: context } = contextSnapshot();
   const details = [];
-  if (metadata) details.push(el("p", `Last response used ${displayResponseIdentity(metadata)}`));
+  if (metadata) details.push(el("p", `Last response used ${displayText(displayResponseIdentity(metadata))}`));
   if (context) details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"));
   if (metadata?.durationMs !== undefined) details.push(el("p",
     `Run took ${formatDuration(metadata.durationMs)}${metadata.firstTokenMs !== undefined ? ` · first token after ${formatDuration(metadata.firstTokenMs)}` : ""}`, "muted"));
-  modal("Chat usage", "Done", () => {}, [usage, tokenUsageTable(true), ...details, ...logs]);
-  $("cancel").hidden = true;
+  threads.usage(state.session?.id, [usage, ...details]);
 };
 // The welcome composer is centered, so a tall picker can extend past the titlebar.
 function fitComposerMenus() {
@@ -4098,6 +4091,12 @@ document.addEventListener("click", (event) => {
   if ($("sidebar").classList.contains("open") && !$("sidebar").contains(event.target) && !$("menu").contains(event.target)) {
     $("menu").click();
   }
+});
+
+const threads = mountThreads({ $, el, button, icon, field, modal, request, notice, state, activeProject, openSession,
+  refreshSessions, renderSessions, resetChat, runtimeLogo, runtimeNames, usageTable, tokenUsageTable, formatDuration });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
 const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus });
