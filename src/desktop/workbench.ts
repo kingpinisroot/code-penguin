@@ -636,12 +636,17 @@ function fields(record: string, count: number): [string[], string] {
   return [parts, rest];
 }
 
-interface ParsedStatus { branch: GitBranch; files: GitStatusEntry[]; complete: boolean }
+interface ParsedStatus {
+  branch: GitBranch; files: GitStatusEntry[]; complete: boolean;
+  /** Index object names per path (staged content); internal, never returned by the API. */
+  objects: Map<string, string>;
+}
 
 /** Parse `git status --porcelain=v2 -z --branch` output (paths relative to the repository root). */
 export function parsePorcelainV2(output: string, prefix: string, truncated: boolean): ParsedStatus {
   const branch: GitBranch = { head: null, oid: null, upstream: null, ahead: null, behind: null };
   const files: GitStatusEntry[] = [];
+  const objects = new Map<string, string>();
   const records = output.split("\0");
   // The final element is empty after a complete listing; after truncation it
   // is a partial record and must be discarded.
@@ -681,6 +686,8 @@ export function parsePorcelainV2(output: string, prefix: string, truncated: bool
       const filePath = local(repoPath);
       if (!filePath) continue;
       const conflicted = type === "u";
+      // Index mode and object name (mI, hI); the three stages for conflicts.
+      objects.set(filePath, (conflicted ? parts.slice(7, 10) : [parts[4], parts[7]]).join(":"));
       entry = {
         path: filePath, origPath, index: conflicted ? "U" : index_, worktree: conflicted ? "U" : worktree,
         kind: conflicted ? "conflicted" : kindOf(index_, worktree),
@@ -695,7 +702,7 @@ export function parsePorcelainV2(output: string, prefix: string, truncated: bool
     }
     if (entry) files.push(entry);
   }
-  return { branch, files, complete };
+  return { branch, files, complete, objects };
 }
 
 async function runStatus(root: string, repository: Repository, pathspec: string, maxBytes: number) {
@@ -709,11 +716,16 @@ const zeroCounts = () => ({ staged: 0, unstaged: 0, untracked: 0, conflicted: 0 
 
 /** Changed, staged and untracked files under the workspace. */
 export async function gitStatus(scope: WorkbenchScope): Promise<GitStatusResponse> {
+  return (await statusSnapshot(scope)).status;
+}
+
+async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; status: GitStatusResponse; objects: Map<string, string> }> {
   const root = await workspaceRoot(scope);
   const maxFiles = WORKBENCH_LIMITS.gitStatusMaxFiles;
   const repository = await repositoryFor(root);
   if (!repository) {
-    return { repository: false, branch: null, files: [], counts: zeroCounts(), truncated: false, limits: { maxFiles } };
+    return { root, objects: new Map(),
+      status: { repository: false, branch: null, files: [], counts: zeroCounts(), truncated: false, limits: { maxFiles } } };
   }
   const status = await runStatus(root, repository, ".", WORKBENCH_LIMITS.gitStatusMaxBytes);
   const visible = status.files.filter((entry) => !gitSegment(entry.path) && !scope.isDenied(path.join(root, entry.path)))
@@ -726,8 +738,8 @@ export async function gitStatus(scope: WorkbenchScope): Promise<GitStatusRespons
     if (entry.untracked) counts.untracked++;
     if (entry.conflicted) counts.conflicted++;
   }
-  return { repository: true, branch: status.branch, files, counts,
-    truncated: !status.complete || visible.length > maxFiles, limits: { maxFiles } };
+  return { root, objects: status.objects, status: { repository: true, branch: status.branch, files, counts,
+    truncated: !status.complete || visible.length > maxFiles, limits: { maxFiles } } };
 }
 
 export interface GitDiffResponse {
@@ -894,6 +906,39 @@ export function parsePageSize(value: string | null, fallback: number, max: numbe
   return size;
 }
 
+/** The changeset fingerprint: HEAD and the file list with status letters. Content edits do not change it. */
+function changesetFingerprint(status: GitStatusResponse): string {
+  return createHash("sha256").update(JSON.stringify([status.branch?.oid ?? null,
+    status.files.map(({ path: file, origPath, index, worktree }) => [file, origPath, index, worktree])])).digest("hex");
+}
+
+export interface ChangesetSignature {
+  repository: boolean;
+  /** Same value as `fingerprint` from `/api/git/changes`; null outside a repository. */
+  fingerprint: string | null;
+  /**
+   * Also covers staged object names and working-tree file metadata (size,
+   * modification and change time, inode), so content edits change it. Used to
+   * mark reviews stale; not part of the HTTP changeset API.
+   */
+  contentSignature: string | null;
+  status: GitStatusResponse;
+}
+
+/** Fingerprint plus a content-sensitive signature of the current changeset. */
+export async function changesetSignature(scope: WorkbenchScope): Promise<ChangesetSignature> {
+  const { root, status, objects } = await statusSnapshot(scope);
+  if (!status.repository) return { repository: false, fingerprint: null, contentSignature: null, status };
+  const fingerprint = changesetFingerprint(status);
+  const files = await Promise.all(status.files.map(async ({ path: file }) => {
+    const info = await fs.lstat(path.join(root, file), { bigint: true }).catch(() => undefined);
+    return [file, objects.get(file) ?? null,
+      info ? [info.size, info.mtimeNs, info.ctimeNs, info.ino, info.mode].map(String) : null];
+  }));
+  const contentSignature = createHash("sha256").update(JSON.stringify([fingerprint, files])).digest("hex");
+  return { repository: true, fingerprint, contentSignature, status };
+}
+
 /** Changed files with per-file staged and unstaged diffs, one bounded page at a time. */
 export async function gitChangeset(scope: WorkbenchScope, query: { cursor: string | null; limit: string | null; fingerprint: string | null }): Promise<ChangesetResponse> {
   const limit = parsePageSize(query.limit, WORKBENCH_LIMITS.changesetDefaultPageSize, WORKBENCH_LIMITS.changesetMaxPageSize);
@@ -911,8 +956,7 @@ export async function gitChangeset(scope: WorkbenchScope, query: { cursor: strin
     return { repository: false, branch: null, counts: status.counts, totalFiles: 0, fingerprint: null, offset: 0,
       files: [], nextCursor: null, statusTruncated: false, limits };
   }
-  const fingerprint = createHash("sha256").update(JSON.stringify([status.branch?.oid ?? null,
-    status.files.map(({ path: file, origPath, index, worktree }) => [file, origPath, index, worktree])])).digest("hex");
+  const fingerprint = changesetFingerprint(status);
   if (query.fingerprint !== null && query.fingerprint !== fingerprint) {
     throw new WorkbenchError(409, "changeset_changed", "The changed files differ from the previous page. Start again from the first page.");
   }

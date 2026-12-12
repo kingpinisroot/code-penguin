@@ -299,6 +299,8 @@ The `fingerprint` hashes the `HEAD` commit and the list of paths with their stat
 
 Protected files and protected rename sources are left out, as in `/api/git/status`.
 
+The AI Review Workbench reuses this endpoint's files, patches and `fingerprint`; its routes and findings format are in `docs/REVIEW_CONTRACT.md`.
+
 ### `GET /api/git/log?path=&revision=&cursor=&limit=`
 
 Commits reachable from a revision, newest first, optionally limited to one path.

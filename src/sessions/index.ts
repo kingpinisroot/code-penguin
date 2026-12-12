@@ -725,7 +725,8 @@ export async function editSessionMessage(session: Session, index: number, conten
       ? original.command : undefined };
     tail = events.slice(index + 1).filter((event) => {
       const variant = event.responseVariant ?? event.variantSelection;
-      return variant ? variant.eventIndex < index : event.type === "meta" && Boolean(event.chatSettings);
+      // Chat settings and review results describe the chat and workspace, not the edited turn.
+      return variant ? variant.eventIndex < index : event.type === "meta" && Boolean(event.chatSettings || event.review);
     });
     return events.slice(0, index);
   });

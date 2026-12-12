@@ -51,6 +51,7 @@ export { normalizePalette } from "./theme.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
+import { handleReviewRoute } from "./review-api.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -843,8 +844,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { projectId, commands: await commandsFor(runWorkspace, runPrefs) });
       return;
     }
-    const summarizeFork = async (source: Awaited<ReturnType<typeof sessionById>>, eventCount: number) => {
-      const { project: sourceProject, runWorkspace, runPrefs } = chatContext(undefined, source);
+    /** The chat's last provider profile when still available, otherwise the workspace default. */
+    const providerRouteFor = async (source: Awaited<ReturnType<typeof sessionById>>) => {
+      const { runWorkspace, runPrefs } = chatContext(undefined, source);
       const config = await chatConfig(runWorkspace, runPrefs);
       const selected = runPrefs.providers?.find((item) => item.id === runPrefs.defaults?.provider);
       const lastRun = [...source.events].reverse().find((event) => event.type === "meta" && event.runUsage);
@@ -855,8 +857,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         (historicalModel && providerProfile.models.includes(historicalModel) ? historicalModel : undefined) ||
           (providerProfile.id === selected?.id ? runPrefs.defaults?.model : undefined) || providerProfile.models[0],
         settings.preferences?.key) : configuredTarget(config.model);
-      const { provider, model } = await createProviderRoute(target,
+      return createProviderRoute(target,
         desktopFallbacks(runPrefs, target, settings.preferences?.key) ?? (config.model?.fallbacks ?? []).map((fallback) => configuredTarget(fallback)));
+    };
+    const summarizeFork = async (source: Awaited<ReturnType<typeof sessionById>>, eventCount: number) => {
+      const { project: sourceProject, runWorkspace } = chatContext(undefined, source);
+      const { provider, model } = await providerRouteFor(source);
       const project = `${sourceProject.name} (workspace: ${runWorkspace})\nProject sources: ${sourceProject.sources.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join(", ") || "none"}`;
       const attachments = source.attachments.map(({ name, kind, path: file }) => `${name} (${kind}: ${file})`).join("\n") || "none";
       const transcript = selectedSessionEvents(source.events, eventCount).map(({ event }) => {
@@ -1409,6 +1415,35 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }
         throw error;
       } finally { deleting = false; }
+    }
+    if ((pathname === "/api/review" || pathname === "/api/review/run") &&
+        await handleReviewRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          penguinHome, sessionById, body: bodyOf, json,
+          projectOf: (session) => chatContext(undefined, session).projectId,
+          reviewScope: async (projectId) => {
+            const { projectId: id, scope } = await workbenchContext(projectId);
+            const config = await chatConfig(scope.workspace, settings.preferences?.get(scope.workspace) ?? prefs);
+            // `plan` makes the sandbox read-only with network blocked.
+            return { projectId: id, scope, projectContext: readRuntimeSettings(config.agent, config.projectContext).project,
+              sandbox: createRuntimeSandbox(config.sandbox, scope.workspace, penguinHome, true) };
+          },
+          providerFor: providerRouteFor,
+          beginRun: () => {
+            if (active || deleting) throw new RequestError(409, "Another operation is active in this desktop window.", "busy");
+            const id = randomUUID();
+            const abort = new AbortController();
+            active = { id, abort };
+            return { id, abort, end: () => { if (active?.id === id) active = undefined; } };
+          },
+          claimSession: async (sessionId, runId) => {
+            try { return await claimSession(sessionId, runId); }
+            catch (error) {
+              if (error instanceof RequestError && error.status === 409) throw new RequestError(409, error.message, "session_busy");
+              throw error;
+            }
+          },
+        })) {
+      return;
     }
     if ((pathname.startsWith("/api/threads") || pathname === "/api/usage/rate-limits" || pathname.startsWith("/api/context/")) &&
         await handleThreadRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
