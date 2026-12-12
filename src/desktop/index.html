@@ -119,7 +119,7 @@
           <details id="chat-actions" hidden>
             <summary class="icon" aria-label="Conversation actions" title="Conversation actions"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></summary>
             <div class="action-menu">
-              <button id="thread-manage" data-session-control class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Chat details</button>
+              <button id="thread-manage" data-session-control data-run-safe class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Chat details</button>
               <button id="usage-open" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>View usage</button>
               <button id="rename" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-edit"></use></svg>Rename chat</button>
               <button id="export" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-download"></use></svg>Export Markdown</button>
@@ -525,6 +525,15 @@
           <button class="icon" aria-label="Go" title="Go"><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
         </form>
         <div id="browser-status" role="status"></div>
+        <div id="browser-agent" class="browser-agent" hidden>
+          <div class="browser-agent-head">
+            <span class="browser-agent-dot" aria-hidden="true"></span>
+            <div class="browser-agent-text"><strong>Penguin is controlling this browser</strong><small id="browser-agent-action" role="status"></small></div>
+            <button type="button" id="browser-agent-stop" class="quiet-button">Stop run</button>
+          </div>
+          <details id="browser-agent-log"><summary>Activity</summary><ol id="browser-agent-activity" reversed></ol></details>
+        </div>
+        <p id="browser-run-note" class="wb-note" role="status" hidden></p>
         <div id="browser-viewport"></div>
       </section>
     </aside>

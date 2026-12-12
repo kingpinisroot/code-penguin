@@ -23,6 +23,11 @@ export interface ThreadRouteContext {
   busy(): boolean;
   /** Run a mutation with the process-wide busy guard held. */
   exclusive<T>(action: () => Promise<T>): Promise<T>;
+  /**
+   * Stop this window's run if it holds the lease of one of `sessionIds`, wait
+   * until it has finished, then run `action` with the busy guard held.
+   */
+  stopRunThen?<T>(sessionIds: readonly string[], action: () => Promise<T>): Promise<T>;
   sessionById(id: string): Promise<Session>;
   body(request: IncomingMessage): Promise<Record<string, unknown>>;
   json(response: ServerResponse, value: unknown, status?: number): void;
@@ -95,14 +100,24 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
     const threadMatch = pathname.match(THREAD);
     if (threadMatch && (request.method === "PATCH" || request.method === "DELETE")) {
       const id = threadMatch[1];
-      guard(ctx);
       if (request.method === "DELETE") {
         const descendants = searchParams.get("descendants");
         if (descendants !== "detach" && descendants !== "delete") {
           throw new RequestError(400, "Choose descendants=detach or descendants=delete.", "invalid_parameter", { parameter: "descendants" });
         }
-        ctx.json(response, { version: THREAD_API_VERSION,
-          ...await ctx.exclusive(() => deleteThread({ id, descendants, penguinHome: ctx.penguinHome })) });
+        const stopRun = searchParams.get("stopRun");
+        if (stopRun !== null && stopRun !== "true" && stopRun !== "false") {
+          throw new RequestError(400, "stopRun must be true or false.", "invalid_parameter", { parameter: "stopRun" });
+        }
+        const remove = () => deleteThread({ id, descendants, penguinHome: ctx.penguinHome });
+        if (stopRun === "true" && ctx.stopRunThen) {
+          // Stop and delete: the run in an affected chat ends before anything is removed.
+          const targets = descendants === "delete" ? await deleteTargets(ctx.penguinHome, id) : [id];
+          ctx.json(response, { version: THREAD_API_VERSION, ...await ctx.stopRunThen(targets, remove) });
+          return true;
+        }
+        guard(ctx);
+        ctx.json(response, { version: THREAD_API_VERSION, ...await ctx.exclusive(remove) });
         return true;
       }
       const input = await ctx.body(request);
@@ -110,8 +125,12 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
       if (input.descendants !== undefined && (typeof input.descendants !== "boolean" || patch.archived === undefined)) {
         throw new RequestError(400, "descendants applies to archive changes and must be true or false.", "invalid_parameter", { parameter: "descendants" });
       }
+      // Title, pin, tag and read changes only rewrite the header under the
+      // session file lock, which also serializes transcript appends, so they
+      // stay available while a run is active. Archiving stays exclusive.
+      if (patch.archived !== undefined) guard(ctx);
       const session = await ctx.sessionById(id);
-      const updated = await ctx.exclusive(async () => {
+      const updated = patch.archived === undefined ? (await updateThreadMetadata(session, patch), [id]) : await ctx.exclusive(async () => {
         const { archived, ...rest } = patch;
         const result = archived === undefined ? [id]
           : (await archiveThread({ id, archived, includeDescendants: input.descendants === true, penguinHome: ctx.penguinHome })).updated;
@@ -139,7 +158,8 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
       return true;
     }
     if (request.method !== "POST") return false;
-    guard(ctx);
+    // Read receipts only touch the header, like metadata patches.
+    if (verb !== "read") guard(ctx);
     const input = await ctx.body(request);
     const session = await ctx.sessionById(id);
     switch (verb) {
@@ -147,7 +167,7 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
         if (input.unread !== undefined && typeof input.unread !== "boolean") {
           throw new RequestError(400, "unread must be true or false.", "invalid_parameter", { parameter: "unread" });
         }
-        const header = await ctx.exclusive(() => updateThreadMetadata(session, { read: input.unread !== true }));
+        const header = await updateThreadMetadata(session, { read: input.unread !== true });
         ctx.json(response, { version: THREAD_API_VERSION, thread: summaryFromHeader(id, header, ctx.projects) });
         return true;
       }
@@ -201,6 +221,16 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
   } catch (error) {
     translate(error);
   }
+}
+
+/** The chat and every descendant branch. */
+async function deleteTargets(penguinHome: string, id: string): Promise<string[]> {
+  const summaries = await readThreadSummaries({ penguinHome });
+  const targets = [id];
+  for (let index = 0; index < targets.length && targets.length <= summaries.length; index++) {
+    for (const child of childThreadIds(targets[index], summaries)) if (!targets.includes(child)) targets.push(child);
+  }
+  return targets;
 }
 
 async function withLease<T>(ctx: ThreadRouteContext, session: Session, action: () => Promise<T>): Promise<T> {

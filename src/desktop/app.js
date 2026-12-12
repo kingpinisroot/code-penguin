@@ -25,7 +25,7 @@ if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
 }
 const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
-  boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0,
+  boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0, stopDeleting: null,
   selected: null, agents: new Map(), agentHistory: [],
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
@@ -465,9 +465,15 @@ function syncControls() {
   // Settings only feed the next run, so they stay usable during a run while
   // remaining locked during other operations.
   const settingsLocked = operating || (state.busy && !runActive) || !booted;
+  // Rename, details, export and Stop and delete stay usable during a run.
+  const runSafeLocked = operating || (state.busy && !runActive) || !booted;
+  const chatActionsLocked = runSafeLocked || !state.session?.id;
   $("plugin-controls").disabled = settingsLocked;
   for (const toggle of document.querySelectorAll(".capability-toggle")) toggle.disabled = runLocked;
-  for (const id of ["new", "rename", "delete", "export"]) $(id).disabled = runLocked;
+  $("new").disabled = runLocked;
+  for (const id of ["rename", "delete", "export"]) $(id).disabled = chatActionsLocked;
+  $("delete").lastChild.textContent = runActive ? "Stop and delete chat…" : "Delete chat";
+  $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
   $("runtime").disabled = runLocked;
   for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
@@ -497,7 +503,15 @@ function syncControls() {
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
-  for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = runLocked;
+  for (const node of document.querySelectorAll("[data-session-control]")) {
+    node.disabled = node.hasAttribute("data-run-safe") ? runSafeLocked : runLocked;
+  }
+  for (const node of document.querySelectorAll("[data-delete-chat]")) {
+    const running = runActive && state.session?.id === node.dataset.deleteChat;
+    node.disabled = running ? runSafeLocked : runLocked;
+    node.lastChild.textContent = running ? "Stop and delete…" : "Delete chat";
+    node.title = running ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
+  }
   $("thread-picker-open").disabled = runLocked || !project;
   // The running chat stays clickable while its stream is active.
   for (const row of document.querySelectorAll(".session-row")) {
@@ -560,11 +574,13 @@ function renderSessions() {
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
 }
 
-function sessionMenuItem(label, action, title, symbol) {
+function sessionMenuItem(label, action, title, symbol, runSafe = false) {
   const item = button(label, action);
   if (symbol) item.prepend(icon(symbol));
   if (title) item.title = title;
   item.dataset.sessionControl = "";
+  // Run-safe items stay available while a run is active.
+  if (runSafe) item.dataset.runSafe = "";
   return item;
 }
 
@@ -598,8 +614,8 @@ function sessionMenu(item) {
     requestAnimationFrame(place);
   });
   body.append(
-    sessionMenuItem("Rename", () => renameSession(item), undefined, "edit"),
-    sessionMenuItem("Chat details", () => threads.manage(item.id), "Tags, usage and conversation actions", "chat"),
+    sessionMenuItem("Rename", () => renameSession(item), undefined, "edit", true),
+    sessionMenuItem("Chat details", () => threads.manage(item.id), "Tags, usage and conversation actions", "chat", true),
   );
   if (item.runtime === "penguin") {
     body.append(sessionMenuItem("Fork chat", () => threads.manage(item.id, "fork"), "Copy messages without a model call", "fork"));
@@ -612,7 +628,9 @@ function sessionMenu(item) {
   if (state.boot?.capabilities?.openWorkspaceFolder) {
     body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id), undefined, "folder"));
   }
-  body.append(sessionMenuItem("Delete chat", () => threads.manage(item.id, "delete"), undefined, "trash"));
+  const remove = sessionMenuItem("Delete chat", () => threads.manage(item.id, "delete"), undefined, "trash");
+  remove.dataset.deleteChat = item.id;
+  body.append(remove);
   menu.append(summary, body);
   return menu;
 }
@@ -3373,6 +3391,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           }, 1000);
         }
         state.run = data.id;
+        workbench.browserRun?.(data.browser);
         $("run-status").textContent = data.command ? `Running /${data.command.name}…`
           : runtimeInfo().session === "vendor" ? `Opening ${runtimeInfo().label}…`
           : regenerating ? "Regenerating…" : "Starting…";
@@ -3412,6 +3431,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         renderSessions();
         $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
+        syncControls(); // the new chat's run-safe actions become available
       } else if (type === "model_usage") {
         state.liveModel = data;
         renderModel();
@@ -3601,8 +3621,12 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     state.run = null;
     const previewReply = preview?.querySelector(".message.assistant:last-of-type");
     const previewReasoning = reasoningState(previewReply);
+    // Stop and delete: the chat is deleted once this run has ended.
+    const deletingRun = Boolean(state.session?.id) && state.session.id === state.stopDeleting;
     try {
-      if (state.session?.id) {
+      if (deletingRun) {
+        // The delete flow resets the chat when it completes.
+      } else if (state.session?.id) {
         state.session = await request(`/api/sessions/${state.session.id}`);
         if (sessionRuntime() && sent) {
           vendorDrafts.delete(vendorKey());
@@ -3625,8 +3649,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         else if (!regenerating) scroll.scrollTop = top;
       } else state.session = previous;
       state.liveModel = null;
-      if (finished) await threads.shown();
-      await refreshSessions();
+      if (finished && !deletingRun) await threads.shown();
+      if (!deletingRun) await refreshSessions();
       if (state.view === "agents") {
         await refreshAgents();
       }
@@ -3944,9 +3968,13 @@ $("rename").onclick = () => {
   const name = field("Chat name", "title", displayText(title), { required: true });
   name.lastElementChild.maxLength = 100;
   modal("Rename chat", "Rename chat", async (form) => {
-    await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
-    await openSession(id);
-    state.session.renamed = true;
+    const saved = await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
+    if (state.run && state.session?.id === id) {
+      // Keep the live transcript; only the title changes during a run.
+      state.session.title = saved.title;
+      $("breadcrumb").textContent = displayText(saved.title);
+    } else await openSession(id);
+    if (state.session?.id === id) state.session.renamed = true;
     await refreshSessions();
   }, [name]);
 };

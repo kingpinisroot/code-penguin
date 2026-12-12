@@ -6,19 +6,29 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BROWSER_PARTITION, cleanProviderSelections, isAllowedBrowserRequest, isAllowedBrowserUrl, migrateProviderPreferences,
+  BROWSER_PARTITION, BrowserAgent, cleanProviderSelections, isAllowedBrowserRequest, isAllowedBrowserUrl, migrateProviderPreferences,
   normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
   updateProviderProfile,
 } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
 const BROWSER_CHANNEL = "workbench-browser";
+// Isolated world for the agent's fixed page scripts (src/browser/agent.ts).
+// Page scripts cannot read or replace anything defined there.
+const AGENT_WORLD_ID = 1717;
+// CSS-pixel size given to a view the renderer has not laid out yet, so pages
+// the agent opens before the Browser tab is shown still have a viewport.
+const AGENT_DEFAULT_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 
 /**
  * The workbench's embedded browser: one WebContentsView layered over the app
  * renderer, in its own in-memory session, with no Node integration and no app
  * preload. The renderer drives it only through the validated IPC handlers
  * registered here. See src/desktop/WORKBENCH_CONTRACT.md.
+ *
+ * A native Penguin run can drive the same view through the returned
+ * BrowserAgent (src/desktop/BROWSER_AGENT_CONTRACT.md). It never gets a
+ * second browser, arbitrary script execution or the app's IPC.
  */
 function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
   const browserSession = session.fromPartition(BROWSER_PARTITION);
@@ -34,6 +44,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
   let visible = false;
   let requested; // last validated bounds, CSS px relative to the renderer viewport
   let lastError = null;
+  let agent; // BrowserAgent, created below
   const web = () => (view && !view.webContents.isDestroyed() ? view.webContents : undefined);
   const allowed = (url) => isAllowedBrowserUrl(url, blockedOrigins());
   const state = () => {
@@ -46,12 +57,14 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
       canGoBack: contents?.navigationHistory.canGoBack() ?? false,
       canGoForward: contents?.navigationHistory.canGoForward() ?? false,
       error: lastError,
+      agent: agent?.agentState() ?? null,
     };
   };
   const emit = () => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, state());
   };
   const layout = () => {
+    if (view && !requested && !visible) view.setBounds(AGENT_DEFAULT_BOUNDS);
     if (!view || !requested || window.isDestroyed()) return;
     const [width, height] = window.getContentSize();
     view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
@@ -156,6 +169,44 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     },
     "get-state": () => state(),
   };
+  const page = {
+    state: () => ({ ...state(), visible: visible && Boolean(requested) }),
+    load(url) {
+      const contents = ensureView();
+      lastError = null;
+      emit();
+      return contents.loadURL(url); // rejects on failure; details arrive as did-fail-load
+    },
+    history(direction) {
+      const contents = ensureView();
+      if (direction === "reload") { if (contents.getURL()) { lastError = null; contents.reload(); } }
+      else if (direction === "back" && contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+      else if (direction === "forward" && contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+    },
+    stop() { web()?.stop(); },
+    async evaluate(source) {
+      const contents = web();
+      if (!contents || !contents.getURL()) throw new Error("The browser has no page yet. Use browserNavigate first.");
+      return contents.executeJavaScriptInIsolatedWorld(AGENT_WORLD_ID, [{ code: source }], false);
+    },
+    async click(x, y) {
+      const contents = web();
+      if (!contents) throw new Error("The browser has no page yet.");
+      const point = { x: Math.round(x), y: Math.round(y) };
+      contents.sendInputEvent({ type: "mouseMove", ...point });
+      contents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
+      contents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
+    },
+    async pressEnter() {
+      const contents = web();
+      if (!contents) throw new Error("The browser has no page yet.");
+      contents.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
+      contents.sendInputEvent({ type: "char", keyCode: "\r" });
+      contents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
+    },
+    blockedOrigins: () => blockedOrigins(),
+  };
+  agent = new BrowserAgent({ page, onChange: emit });
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, ...args) => {
@@ -176,6 +227,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     if (contents) contents.close();
     view = undefined;
   });
+  return { agent };
 }
 
 app.setName("Code Penguin");
@@ -646,12 +698,15 @@ else {
     window.webContents.session.setPermissionCheckHandler(() => false);
     window.once("ready-to-show", () => window.show());
 
+    let workbenchBrowser;
     const open = async (workspace, register = false) => {
       refreshProjectPrefs();
       const previous = desktop;
       desktop = await startDesktop({
         cwd: workspace,
         preferences,
+        // Native runs drive the workbench browser through this agent.
+        browser: () => workbenchBrowser?.agent,
         async openWorkspaceFolder(directory) {
           const error = await shell.openPath(directory);
           if (error) throw new Error(error);
@@ -703,7 +758,7 @@ else {
     const fromWindow = (event) => event.sender === window.webContents &&
       event.senderFrame === window.webContents.mainFrame &&
       new URL(event.senderFrame.url).origin === localOrigin;
-    createWorkbenchBrowser({
+    workbenchBrowser = createWorkbenchBrowser({
       window, isTrusted: fromWindow,
       // The embedded browser must never load the desktop's own API server.
       blockedOrigins: () => {

@@ -1381,6 +1381,19 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 #browser-toolbar button:last-child svg { transform: rotate(90deg); }
 #browser-status { min-height: 26px; padding-top: 2px; border-bottom: 1px solid var(--stroke); }
 #browser-viewport { flex: 1; background: var(--canvas); }
+.browser-agent { flex: none; padding: 8px 14px; border-bottom: 1px solid var(--stroke); background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: 12px; }
+.browser-agent-head { display: flex; align-items: center; gap: 10px; }
+.browser-agent-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.browser-agent-text small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.browser-agent-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: browser-agent-pulse 1.6s ease-in-out infinite; }
+.browser-agent[data-status="confirming"] .browser-agent-dot { background: var(--warn); }
+@keyframes browser-agent-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .browser-agent-dot { animation: none; } }
+#browser-agent-log summary { cursor: pointer; color: var(--muted); margin-top: 4px; }
+#browser-agent-activity { max-height: 120px; overflow: auto; margin: 4px 0 0; padding-left: 22px; color: var(--muted); }
+#browser-agent-activity li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#browser-agent-activity li:not([data-outcome="ok"]) { color: var(--warn); }
+#browser-run-note { flex: none; margin: 0; padding: 6px 14px; border-bottom: 1px solid var(--stroke); }
 @media (max-width: 1024px) {
   #workbench { position: fixed; inset: 52px 0 0 auto; z-index: 1; box-shadow: var(--elevation); }
 }

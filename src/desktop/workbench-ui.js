@@ -27,7 +27,15 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const panel = $("workbench");
   const toggle = $("workbench-toggle");
   const tabs = [...panel.querySelectorAll('[role="tab"]')];
-  const browser = mountBrowser($, transientMenus);
+  // Agent control reveals the Browser tab (src/desktop/BROWSER_AGENT_CONTRACT.md).
+  const browser = mountBrowser($, transientMenus, {
+    request,
+    reveal() {
+      active = "browser";
+      if (panel.hidden) setOpen(true);
+      else activate("browser");
+    },
+  });
   const review = reviewViews({ el, button, patch, loadInto, openFile });
   const ai = mountAIReview({ $, el, button, request, chat, projectId: () => project?.id,
     visible: () => !panel.hidden && active === "review", close: () => setOpen(false) });
@@ -417,6 +425,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     refreshReview: ai.refresh,
     artifact: review.artifact,
     withMenu: browser.withMenu,
+    browserRun: browser.runStarted,
   };
 }
 
@@ -464,7 +473,10 @@ function installSplitter(panel, handle, layout) {
   resize();
 }
 
-function mountBrowser($, menus) {
+const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
+const BROWSER_OUTCOMES = { error: "failed", declined: "declined", cancelled: "stopped" };
+
+function mountBrowser($, menus, { request, reveal }) {
   const bridge = window.penguinDesktop?.browser;
   const viewport = $("browser-viewport");
   const url = $("browser-url");
@@ -473,7 +485,41 @@ function mountBrowser($, menus) {
   if (!bridge) {
     toolbar.hidden = true;
     status.textContent = "The embedded browser is available in the Electron desktop app.";
-    return { layout() {}, withMenu: (show) => show() };
+    return { layout() {}, withMenu: (show) => show(), runStarted() {} };
+  }
+  // Agent control. Every string shown here comes from page content or the
+  // model, so it is set as text only.
+  let agentRun = null;
+  function renderAgent(agent) {
+    const box = $("browser-agent");
+    if (!agent) {
+      box.hidden = true;
+      agentRun = null;
+      return;
+    }
+    if (agent.runId !== agentRun) {
+      agentRun = agent.runId;
+      $("browser-run-note").hidden = true;
+      reveal();
+    }
+    box.hidden = false;
+    box.dataset.status = agent.status;
+    $("browser-agent-action").textContent = agent.status === "confirming" ? `Waiting for your confirmation · ${agent.action ?? ""}`
+      : agent.action ?? (agent.activity.length ? "Waiting for the next step" : "Starting");
+    $("browser-agent-activity").replaceChildren(...agent.activity.slice().reverse().map((entry) => {
+      const item = document.createElement("li");
+      item.dataset.outcome = entry.outcome;
+      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome]].filter(Boolean).join(" · ");
+      item.title = item.textContent;
+      return item;
+    }));
+    const stop = $("browser-agent-stop");
+    stop.disabled = false;
+    stop.onclick = async () => {
+      stop.disabled = true;
+      try { await request("/api/stop", "POST", { id: agent.runId }); }
+      catch { stop.disabled = false; }
+    };
   }
 
   let showing = false;
@@ -500,6 +546,7 @@ function mountBrowser($, menus) {
       const label = { blocked: "Blocked", load: "Load failed", crashed: "Page crashed" }[state.error.kind];
       report(`${label} · ${state.error.description}`);
     }
+    renderAgent(state.agent ?? null);
   }
 
   async function invoke(method, arg) {
@@ -581,6 +628,13 @@ function mountBrowser($, menus) {
   });
   return {
     layout,
+    /** Say when a run cannot use this browser (the `started` event's `browser` field). */
+    runStarted(info) {
+      const note = $("browser-run-note");
+      const reason = info && !info.available && info.reason && !/only available in the Code Penguin desktop app/.test(info.reason) ? info.reason : "";
+      note.textContent = reason;
+      note.hidden = !reason;
+    },
     async withMenu(show) {
       nativeMenu = true;
       try {

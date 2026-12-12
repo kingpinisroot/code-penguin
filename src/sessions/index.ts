@@ -923,10 +923,11 @@ export function summarizeTokenUsage(events: readonly SessionEvent[]): SessionTok
   return result;
 }
 
-export function exportSessionMarkdown(session: Session): string {
+export function exportSessionMarkdown(session: Session, options: { runInProgress?: boolean } = {}): string {
   const lines: string[] = [];
   lines.push(`# Session ${session.id}`);
   lines.push("");
+  if (options.runInProgress) lines.push("- **Status:** Exported during a run; the last turn may be incomplete.");
   lines.push(`- **Created:** ${session.createdAt}`);
   lines.push(`- **Updated:** ${session.updatedAt}`);
   lines.push(`- **Workspace:** ${session.workspace}`);

@@ -13,6 +13,7 @@ import {
   type ProviderStatus,
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
+import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, type BrowserToolHost } from "../browser/agent.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionDecision, PermissionRule } from "../permissions/index.js";
@@ -85,6 +86,11 @@ export interface AgentLoopOptions {
   approveTool?: ToolApprover;
   ui?: Ui;
   mcpManager?: Pick<McpManager, "tools" | "callTool">;
+  /**
+   * The desktop's embedded browser, bound to this run. Adds the browser tools.
+   * Helper agents never receive it. See src/desktop/BROWSER_AGENT_CONTRACT.md.
+   */
+  browser?: BrowserToolHost;
   /**
    * When provided together with `subagents`, the model can delegate focused
    * work through the `task` tool. Helpers never receive the manager again.
@@ -239,7 +245,7 @@ export interface ResponseMetadata {
 
 interface PreparedTool {
   spec: ToolSpec;
-  source: "builtin" | "mcp" | "subagent";
+  source: "builtin" | "mcp" | "subagent" | "browser";
   server?: string;
 }
 
@@ -298,7 +304,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       .filter(({ spec }) => spec.name !== "loadRule" || rules.some((rule) => rule.activation === "agent"));
     const tools =
       permissionMode === "plan"
-        ? allTools.filter(({ spec }) => plan.isAllowed(spec.name, "plan"))
+        ? allTools.filter(({ spec, source }) => source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan"))
         // A read-only sandbox can still run read-only shell commands, but there
         // is no reason to advertise mutation tools that are guaranteed to fail.
         : sandbox.getMode() === "read-only"
@@ -400,7 +406,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     toolSpan.setAttributes({ "penguin.tool.outcome": toolResult.error ? "error" : "ok", "penguin.duration_ms": durationMs });
     toolSpan.end();
     if (prepared) {
-      const capability = toolCapability(call.name, prepared.source, toolResult.args ?? call.args, prepared.server);
+      const capability = toolCapability(call.name, prepared.source === "browser" ? "builtin" : prepared.source, toolResult.args ?? call.args, prepared.server);
       attributor.recordToolCall(capability.kind, capability.id, { resultChars: toolResult.content.length, durationMs, error: Boolean(toolResult.error) });
     }
     if (!toolResult.error && prepared?.source === "builtin") {
@@ -469,7 +475,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         ? { ...message, attachments: message.attachments.filter((source) => !sandbox.isToolPathDenied(source.path)) }
         : message);
       attributor.recordRequest(tools.map(({ spec, source, server }) => ({
-        ...toolCapability(spec.name, source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
+        ...toolCapability(spec.name, source === "browser" ? "builtin" : source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
       })), injectedInstructions());
       opts.onAssistantStart?.(turns);
       const requestSpan: TelemetrySpan = telemetry.startSpan("penguin.llm.request", {
@@ -799,6 +805,8 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
       },
     });
   }
+  // Added last, so a same-named MCP tool can never stand in for them.
+  if (opts.browser) for (const spec of BROWSER_TOOL_SPECS) byName.set(spec.name, { spec, source: "browser" });
   const allowed = opts.allowedTools ? new Set(opts.allowedTools) : undefined;
   return [...byName.values()].filter(({ spec }) => !allowed || allowed.has(spec.name));
 }
@@ -883,7 +891,7 @@ async function runOneTool(
     if (sandboxError) return toolError(call, sandboxError);
     if (signal?.aborted) return toolError(call, "Run stopped");
 
-    const permission = await checkPermission(call.name, effective, ctx);
+    const permission = await checkPermission(call.name, effective, ctx, tool.source);
     if (signal?.aborted) return toolError(call, "Run stopped");
     if (permission !== "allow") return toolError(call, permission);
 
@@ -904,6 +912,14 @@ async function runOneTool(
     let changes: ChangeArtifact | undefined;
     if (tool.source === "subagent") {
       result = await runSubagentTask(effective, ctx, call.id);
+    } else if (tool.source === "browser" && ctx.opts.browser) {
+      const approve = ctx.opts.approveTool;
+      // Consequential actions always ask, whatever the permission mode.
+      result = await ctx.opts.browser.execute(call.name, effective, {
+        signal,
+        confirm: async ({ reason, args }) => Boolean(approve && !signal?.aborted &&
+          await approve({ tool: call.name, args, reason, turn: ctx.turns })),
+      });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -1018,15 +1034,17 @@ async function checkPermission(
   tool: string,
   args: Record<string, unknown>,
   ctx: ToolRunContext,
+  source: PreparedTool["source"] = "builtin",
 ): Promise<string> {
-  if (ctx.permissionMode === "plan" && !ctx.plan.isAllowed(tool, "plan")) {
+  const browser = source === "browser";
+  if (ctx.permissionMode === "plan" && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
     return `Permission denied: ${tool} is not available in plan mode`;
   }
   if (ctx.sandbox.getMode() === "read-only" && EDIT_TOOLS.has(tool)) {
     return `Permission denied: ${tool} can modify the workspace but the sandbox is read-only`;
   }
 
-  const allowByDefault = READ_ONLY_TOOLS.has(tool) ||
+  const allowByDefault = (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
     (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
   const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;

@@ -36,7 +36,8 @@ import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
-import { claimSessionRun } from "../application/sessionRunLease.js";
+import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
+import { browserUnavailableReason, type BrowserRunHost } from "../browser/agent.js";
 import { RequestError, record } from "./request.js";
 import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseStagedFlag, parseTreeDepth,
   resolveWorkspaceEntry, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
@@ -49,6 +50,7 @@ export { cleanProviderSelections, migrateProviderPreferences, updateModelPrefere
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
+export { BrowserAgent } from "../browser/agent.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
 import { handleReviewRoute } from "./review-api.js";
@@ -228,6 +230,11 @@ interface DesktopOptions {
   openWorkspaceFolder?: (directory: string) => Promise<void>;
   /** Open an authorization URL in the user's browser. */
   openExternal?: (url: string) => Promise<void>;
+  /**
+   * The workbench browser (Electron only). Returns undefined until the window
+   * has created it. See src/desktop/BROWSER_AGENT_CONTRACT.md.
+   */
+  browser?: () => { bind(runId: string): BrowserRunHost } | undefined;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -277,7 +284,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]> }>();
   const token = randomBytes(32).toString("hex");
   let host = "";
-  let active: { id: string; abort: AbortController; steer?: (text: string) => Promise<boolean> } | undefined;
+  /** The window's single run slot. `sessionId` is the chat whose run lease the run holds. */
+  let active: { id: string; abort: AbortController; steer?: (text: string) => Promise<boolean>; sessionId?: string } | undefined;
   let approval: { id: string; decide: (reply: InteractionResponse) => void } | undefined;
   let deleting = false;
   const sessionById = async (id: string) => {
@@ -291,7 +299,30 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const claimSession = async (sessionId: string, runId: string) => {
     const lease = await claimSessionRun(penguinHome, sessionId, runId);
     if (!lease.acquired) throw new RequestError(409, "This session already has an active run.");
+    if (active?.id === runId) active.sessionId = sessionId;
     return lease.release;
+  };
+  /**
+   * Stop this window's run if it holds the lease of one of `sessionIds`, and
+   * wait until it has fully finished: tools returned, final events written,
+   * lease released and the slot freed. Then run `action` while holding the
+   * slot, so no other run can start in between.
+   */
+  const stopRunThen = async <T>(sessionIds: readonly string[], action: () => Promise<T>, timeoutMs = 30_000): Promise<T> => {
+    const target = active;
+    if (target?.sessionId && sessionIds.includes(target.sessionId)) {
+      target.abort.abort();
+      const deadline = Date.now() + timeoutMs;
+      while (active === target) {
+        if (Date.now() >= deadline) {
+          throw new RequestError(409, "The run did not stop in time. Nothing was deleted.", "stop_timeout");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+    deleting = true;
+    try { return await action(); } finally { deleting = false; }
   };
   const oauthPending = new Map<string, PendingOAuth>();
   // Server names can be reused after editing or removing an endpoint.
@@ -1449,6 +1480,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         await handleThreadRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           penguinHome, projects,
           busy: () => Boolean(active) || deleting,
+          stopRunThen,
           exclusive: async (action) => {
             if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
             deleting = true;
@@ -1721,8 +1753,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (request.method === "GET") {
         const session = await sessionById(id);
         if (download) {
+          // loadSession reads one atomically replaced version of the file.
+          const running = Boolean(await sessionRunOwner(penguinHome, session.id).catch(() => undefined));
           response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" });
-          response.end(exportSessionMarkdown(session));
+          response.end(exportSessionMarkdown(session, { runInProgress: running }));
         } else {
           json(response, sessionPayload(session));
         }
@@ -1733,20 +1767,25 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (update && (typeof update.title !== "string" || !update.title.trim() || update.title.length > 100)) {
           throw new RequestError(400, "Enter a chat name under 100 characters.");
         }
+        if (typeof update?.title === "string") {
+          // Renaming only rewrites the header through the session's serialized,
+          // locked writer, so it is safe while a run appends to the transcript.
+          if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+          await renameSession(await sessionById(id), update.title.trim());
+          json(response, { id, title: update.title.trim() });
+          return;
+        }
         if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
         deleting = true;
         try {
-          const session = await sessionById(id);
-          if (typeof update?.title === "string") await renameSession(session, update.title.trim());
-          else {
-            const release = await claimSession(id, randomUUID());
-            try { await deleteSession({ id, penguinHome }); }
-            finally { await release(); }
-          }
+          await sessionById(id);
+          const release = await claimSession(id, randomUUID());
+          try { await deleteSession({ id, penguinHome }); }
+          finally { await release(); }
         } finally {
           deleting = false;
         }
-        json(response, { id, ...(typeof update?.title === "string" ? { title: update.title.trim() } : {}) });
+        json(response, { id });
         return;
       }
     }
@@ -1955,6 +1994,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     response.on("close", () => abort.abort());
     let release: (() => Promise<void>) | undefined;
     let terminal: RuntimeTerminal;
+    // Only native chat runs may drive the workbench browser, one run at a time.
+    const browserBinding = isChatRun && runtime.id === defaultRuntime.id ? settings.browser?.() : undefined;
+    const browserReason = isChatRun ? browserUnavailableReason(runtime, Boolean(browserBinding)) : "Tool requests do not use the workbench browser.";
+    const browser = browserBinding && !browserReason ? browserBinding.bind(id) : undefined;
     try {
       if (requestedSession) {
         release = await claimSession(requestedSession.id, id);
@@ -1965,7 +2008,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
-      send("started", { id, command, regenerateAt, runtime: runtime.id, permissionPreset, policy });
+      send("started", { id, command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
+        browser: { available: Boolean(browser), reason: browser ? null : browserReason } });
       let accepting = true;
       let queue = Promise.resolve();
       const interact = (request: ToolApprovalRequest): Promise<InteractionResponse> => {
@@ -2023,7 +2067,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           providerTarget, fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
           providerName: selected?.label, overrides: { ...runOverrides, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
-          memoryDirectory: runMemory.manager.getBrainPath(),
+          memoryDirectory: runMemory.manager.getBrainPath(), browser,
         } },
       }).finally(() => { accepting = false; });
     } catch (error) {
@@ -2031,6 +2075,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       terminal = { state: "failed", code: 1, error: error instanceof Error ? error.message : String(error) };
     } finally {
       approval?.decide({ allow: false });
+      browser?.end();
       try { await release?.(); }
       finally { active = undefined; }
     }

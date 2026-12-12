@@ -11,6 +11,7 @@ export function displayText(value) {
 const errors = {
   busy: "Another operation is running. Wait for it to finish and try again.",
   session_busy: "A chat affected by this action has an active run. Stop it before trying again.",
+  stop_timeout: "The run did not stop in time. Nothing was deleted.",
   pending_tool_calls: "Wait for all pending tool calls to return before adding a message.",
   external_runtime: "This action is managed by the original runtime.",
   not_found: "This chat is no longer available.",
@@ -39,7 +40,7 @@ export function mountThreads(ui) {
     }
   }
 
-  // Read receipts use the same exclusive backend guard as user mutations.
+  // Serialize this window's thread writes; the server orders them with transcript appends.
   function write(id, suffix, method, data) {
     const pending = writing.then(() => api(endpoint(id) + suffix, method, data));
     writing = pending.catch(() => {});
@@ -221,6 +222,7 @@ export function mountThreads(ui) {
       if (!visible(loading)) return;
       const item = data.summary;
       if (action === "archive" || action === "delete") return await confirmRemoval(data, action, loading);
+      if (action === "stop-delete") return await confirmRemoval(data, "delete", loading, true);
       if (action === "fork" && data.resumable) {
         if (point === undefined || data.forkPoints.includes(point)) return fork(data, point);
         $("dialog-error").textContent = "This message is not a completed fork point. Choose another message with Fork.";
@@ -265,9 +267,20 @@ export function mountThreads(ui) {
       } else target.append(hint("Open this chat to continue in its runtime. Fork, revert, inject and compact are unavailable here."));
       if (data.compaction) target.append(hint(`Compacted context · ${data.compaction.droppedMessages} earlier messages excluded`));
       if (data.canRedo) target.append(hint("Use /redo in the chat to restore a hidden turn."));
-      actions.append(button(item.archived ? "Restore…" : "Archive…", () => manage(id, "archive")),
-        button("Delete…", () => manage(id, "delete"), "danger"));
-      target.append(actions, el("h3", "Recent messages"));
+      actions.append(button(item.archived ? "Restore…" : "Archive…", () => manage(id, "archive")));
+      // While a run is active, history-changing actions stay disabled. The
+      // running chat can still be deleted, after its run has been stopped.
+      const running = runningChat(id);
+      if (state.busy) for (const control of actions.children) control.disabled = true;
+      actions.append(running ? button("Stop and delete…", () => manage(id, "stop-delete"), "danger")
+        : button("Delete…", () => manage(id, "delete"), "danger"));
+      if (state.busy && !running) actions.lastElementChild.disabled = true;
+      target.append(actions);
+      if (state.busy) {
+        target.append(hint(running ? "This chat is running. Stop the run to fork, revert, inject, compact or archive it."
+          : "A run is active. Wait for it to finish to change this chat's history."));
+      }
+      target.append(el("h3", "Recent messages"));
       if (!data.recent.length) target.append(hint("No messages yet."));
       for (const entry of data.recent) {
         const message = el("div", undefined, "thread-excerpt");
@@ -278,14 +291,17 @@ export function mountThreads(ui) {
       if (visible(loading)) failure(target, error, () => detail(target, id, refresh, action, point));
     }
   }
+  const runningChat = (id) => Boolean(state.run) && state.session?.id === id;
   function manage(id, action, point) {
-    if (!id || state.busy) return;
+    // Details stay readable during a run; history changes wait for it to end.
+    if (action === "delete" && runningChat(id)) action = "stop-delete";
+    if (!id || (state.busy && action && action !== "stop-delete")) return;
     const root = el("div", undefined, "thread-preview");
     sheet("Chat details", root);
     void detail(root, id, () => manage(id), action, point);
   }
 
-  async function confirmRemoval(data, action, loading) {
+  async function confirmRemoval(data, action, loading, stopRun = false) {
     const item = data.summary;
     const queue = [...data.children];
     const seen = new Set([item.id]);
@@ -300,17 +316,27 @@ export function mountThreads(ui) {
     }
     const count = seen.size - 1;
     const remove = action === "delete";
-    const verb = remove ? "Delete" : item.archived ? "Restore" : "Archive";
+    const verb = stopRun ? "Stop and delete" : remove ? "Delete" : item.archived ? "Restore" : "Archive";
     const branches = field("Branches", "descendants", "detach", { choices: [
       ["detach", remove ? "Keep all branches and detach them" : "Only this chat"],
       ["delete", `${verb} this chat and all ${count} branches`],
     ] });
-    const warning = hint(remove ? "This permanently deletes the selected transcripts. Workspace files and checkpoints stay intact."
+    const warning = hint(stopRun ? "This stops the running turn, waits for its tools to finish and then permanently deletes the selected transcripts. Workspace files and checkpoints stay intact."
+      : remove ? "This permanently deletes the selected transcripts. Workspace files and checkpoints stay intact."
       : item.archived ? "Restored chats appear in the sidebar again." : "Archived chats remain available under Archived in Resume chat.");
     modal(`${verb} chat?`, verb + " chat", async form => {
       const cascade = form.get("descendants") === "delete";
       if (remove) {
-        const { deleted } = await write(item.id, "?descendants=" + (cascade ? "delete" : "detach"), "DELETE", {});
+        const stopping = stopRun && runningChat(item.id);
+        // The stopped run must not reload the chat it is about to lose.
+        if (stopping) state.stopDeleting = item.id;
+        let deleted;
+        try {
+          ({ deleted } = await write(item.id, "?descendants=" + (cascade ? "delete" : "detach") + (stopping ? "&stopRun=true" : ""), "DELETE", {}));
+        } catch (error) {
+          if (stopping && state.session?.id === item.id) void openSession(item.id);
+          throw error;
+        } finally { if (stopping) state.stopDeleting = null; }
         if (deleted.includes(state.session?.id)) {
           $("prompt").value = "";
           resetChat();

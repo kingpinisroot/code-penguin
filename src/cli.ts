@@ -235,6 +235,8 @@ export interface MainOptions {
     sources?: AgentSource[];
     messageAttachments?: SourceReference[];
     overrides?: Partial<PenguinConfig>;
+    /** The workbench browser bound to this run (Electron desktop only). */
+    browser?: import("./browser/agent.js").BrowserToolHost;
   };
 }
 
@@ -1035,6 +1037,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         approveTool: approver,
         ui,
         mcpManager: mcp,
+        browser: ctx.desktop?.browser,
         subagentManager: subagents,
         subagents: subagents ? defs : undefined,
         allowedTools,
