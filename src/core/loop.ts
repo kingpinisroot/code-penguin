@@ -13,7 +13,8 @@ import {
   type ProviderStatus,
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
-import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, type BrowserToolHost } from "../browser/agent.js";
+import type { GuidanceSource } from "./guidance.js";
+import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionDecision, PermissionRule } from "../permissions/index.js";
@@ -49,6 +50,8 @@ export interface ToolApprovalRequest {
   args: Record<string, unknown>;
   reason: string;
   turn: number;
+  /** The tool call waiting for this decision (matches tool_start.id), when there is one. */
+  callId?: string;
 }
 
 export type ToolApprover = (request: ToolApprovalRequest) => Promise<boolean>;
@@ -92,6 +95,13 @@ export interface AgentLoopOptions {
    */
   browser?: BrowserToolHost;
   /**
+   * Queued user guidance for this run (desktop). Waiting items are delivered as
+   * user messages before the next provider call, never during one or during a
+   * tool. The loop closes the queue when it ends, so undelivered items are
+   * reported. See src/desktop/RUN_TURNS_CONTRACT.md.
+   */
+  guidance?: GuidanceSource;
+  /**
    * When provided together with `subagents`, the model can delegate focused
    * work through the `task` tool. Helpers never receive the manager again.
    */
@@ -105,7 +115,8 @@ export interface AgentLoopOptions {
    * messages from writeFile/editFile/applyPatch carry `changes` when
    * `captureChanges` is set; it never enters the provider history.
    */
-  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact }) => void | Promise<void>;
+  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string } }) =>
+    void | PersistedMessage | Promise<void | PersistedMessage>;
   /** Record bounded change artifacts for built-in file-writing tools. */
   captureChanges?: boolean;
   onAssistantStart?: (turn: number) => void;
@@ -179,6 +190,9 @@ export interface CompactionStats {
   /** Times invariant instructions were reloaded from disk after compaction. */
   reloads: number;
 }
+
+/** What onMessage may report back about a persisted message. */
+export interface PersistedMessage { eventIndex?: number }
 
 export interface LoopResult {
   messages: ChatMessage[];
@@ -428,6 +442,19 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     messages.push(message);
     await opts.onMessage?.(message, { turn: turns, ...(toolResult.changes ? { changes: toolResult.changes } : {}) });
   };
+  /** Commit waiting guidance as user messages for the next model turn. */
+  const deliverGuidance = async () => {
+    const queue = opts.guidance;
+    if (!queue) return;
+    for (const item of queue.take()) {
+      const message: ChatMessage = { role: "user", content: item.text };
+      messages.push(message);
+      const saved = await opts.onMessage?.(message, { turn: turns + 1, guidance: { id: item.id } });
+      const eventIndex = saved && typeof saved === "object" && Number.isInteger(saved.eventIndex) ? saved.eventIndex : undefined;
+      queue.delivered(item.id, { turn: turns + 1, eventIndex });
+    }
+  };
+  let loopFailed = false;
   const compactionOptions = {
     prompt: opts.prompt, compactionThreshold: opts.compactionThreshold, compactionKeep: opts.compactionKeep,
     compactionTokenThreshold: opts.compactionTokenThreshold, compactionFocus: opts.compactionFocus, priorCompaction: opts.priorCompaction,
@@ -445,6 +472,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         stopReason = "aborted";
         break;
       }
+      // Safe boundary: no provider call or tool is running.
+      if (opts.guidance?.hasPending()) await deliverGuidance();
       turns++;
       if (turns > 1 && opts.mcpManager) ({ tools, toolSpecs } = await availableTools());
       // Run compact hook before compaction
@@ -608,7 +637,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         });
         break;
       }
-      if (!calls.size) break;
+      if (!calls.size) {
+        // Guidance that arrived during the final answer gets its own model turn.
+        if (opts.guidance?.hasPending() && turns < maxTurns && !opts.signal?.aborted) continue;
+        break;
+      }
 
       if (turns >= maxTurns) {
         // Do not run tools whose results the model can no longer consume.
@@ -622,9 +655,13 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
     }
   } catch (error) {
+    loopFailed = true;
     runSpan.fail(error);
     throw error;
   } finally {
+    opts.guidance?.close(opts.signal?.aborted ? "stopped" : loopFailed ? "failed"
+      : stopReason === "max-turns" || (opts.guidance.hasPending() && turns >= maxTurns) ? "max_turns"
+        : stopReason === "truncated" ? "truncated" : "completed");
     await hooks.run("stop", { turns, workspace }, opts.signal).catch(() => undefined);
     runSpan.setAttributes({ "penguin.turns": turns, "penguin.stop_reason": opts.signal?.aborted ? "aborted" : stopReason, "penguin.truncated": truncated,
       "penguin.provider": route?.id ?? provider.id, "gen_ai.response.model": actualModel,
@@ -891,7 +928,7 @@ async function runOneTool(
     if (sandboxError) return toolError(call, sandboxError);
     if (signal?.aborted) return toolError(call, "Run stopped");
 
-    const permission = await checkPermission(call.name, effective, ctx, tool.source);
+    const permission = await checkPermission(call.name, effective, ctx, tool.source, call.id);
     if (signal?.aborted) return toolError(call, "Run stopped");
     if (permission !== "allow") return toolError(call, permission);
 
@@ -918,7 +955,7 @@ async function runOneTool(
       result = await ctx.opts.browser.execute(call.name, effective, {
         signal,
         confirm: async ({ reason, args }) => Boolean(approve && !signal?.aborted &&
-          await approve({ tool: call.name, args, reason, turn: ctx.turns })),
+          await approve({ tool: call.name, args, reason, turn: ctx.turns, callId: call.id })),
       });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
@@ -958,8 +995,10 @@ async function runOneTool(
   } catch (error) {
     if (signal?.aborted) return toolError(call, "Run stopped");
     const message = error instanceof Error ? error.message : String(error);
-    await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message } });
-    return toolError(call, message);
+    // Browser failures carry a typed outcome (connection_refused, timeout, …) and the page state.
+    const details = browserErrorData(error);
+    await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message, ...(details ? { details } : {}) } });
+    return toolError(call, message, details);
   }
 }
 
@@ -1035,6 +1074,7 @@ async function checkPermission(
   args: Record<string, unknown>,
   ctx: ToolRunContext,
   source: PreparedTool["source"] = "builtin",
+  callId?: string,
 ): Promise<string> {
   const browser = source === "browser";
   if (ctx.permissionMode === "plan" && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
@@ -1056,6 +1096,7 @@ async function checkPermission(
     args,
     reason: `Tool "${tool}" requires approval`,
     turn: ctx.turns,
+    ...(callId ? { callId } : {}),
   };
   // Run approval_request hook
   const approvalHook = await ctx.hooks.run("approval_request", { tool, args, turn: ctx.turns, workspace: ctx.workspace }, ctx.opts.signal);
@@ -1220,8 +1261,8 @@ function extractTransformedArgs(data: unknown): Record<string, unknown> | undefi
   return undefined;
 }
 
-function toolError(call: ProviderToolCall, reason: string) {
-  return { content: JSON.stringify({ error: reason, tool: call.name }), error: reason };
+function toolError(call: ProviderToolCall, reason: string, details?: object) {
+  return { content: JSON.stringify({ error: reason, tool: call.name, ...(details ? { details } : {}) }), error: reason };
 }
 
 async function notify(

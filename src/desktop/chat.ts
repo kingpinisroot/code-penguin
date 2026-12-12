@@ -98,7 +98,20 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
       ...(isChangeArtifact(event.changes) ? { changes: event.changes } : {}) } : {}),
     ...(event.type === "user" && event.command ? { command: event.command } : {}),
     ...(event.type === "user" && event.attachments?.length ? { attachments: event.attachments } : {}),
+    ...(event.type === "user" && isGuidanceMarker(event.guidance) ? { guidance: { id: event.guidance.id } } : {}),
   };
+}
+
+function isGuidanceMarker(value: unknown): value is { id: string } {
+  return Boolean(value && typeof value === "object" && typeof (value as { id?: unknown }).id === "string");
+}
+
+/**
+ * Stable conversation-turn ID: the message ID of the user event that began
+ * the turn (`${sessionId}:${userEventIndex}`). Guidance messages begin turns too.
+ */
+export function turnIdFor(sessionId: string, userEventIndex: number): string {
+  return `${sessionId}:${userEventIndex}`;
 }
 
 /** Use identical ownership and actions for committed live messages and transcript replay. */
@@ -118,21 +131,24 @@ export function chatTimeline(sessionId: string, events: SessionEvent[]) {
   let assistantEventIndex: number | undefined;
   let pending: NonNullable<SessionEvent["tool_calls"]> = [];
   let legacy = false;
+  let turnId: string | undefined;
   return selectedSessionEvents(events).flatMap(({ event, eventIndex, variantStage, variants }) => {
     const message = chatMessage(sessionId, event, eventIndex, hasUser);
     if (!message) return [];
     if (variantStage) message.actions = [];
-    const item = variants ? { ...message, variants } : message;
     if (message.role === "system") {
       pending = [];
       assistantEventIndex = undefined;
       hasUser = false;
+      turnId = undefined;
     }
     if (message.role === "user") {
       hasUser = true;
       assistantEventIndex = undefined;
       pending = [];
+      turnId = turnIdFor(sessionId, eventIndex);
     }
+    const item = { ...message, ...(variants ? { variants } : {}), ...(turnId ? { turnId } : {}) };
     if (message.role === "assistant") {
       assistantEventIndex = eventIndex;
       pending = [...(message.toolCalls ?? [])];
@@ -143,7 +159,7 @@ export function chatTimeline(sessionId: string, events: SessionEvent[]) {
       const index = legacy ? 0 : pending.findIndex((call) => call.id === message.toolCallId);
       if (index >= 0) {
         const [call] = pending.splice(index, 1);
-        return [{ ...message, toolCallId: call.id, assistantEventIndex }];
+        return [{ ...item, toolCallId: call.id, assistantEventIndex }];
       }
     }
     return [item];

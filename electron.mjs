@@ -44,6 +44,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
   let visible = false;
   let requested; // last validated bounds, CSS px relative to the renderer viewport
   let lastError = null;
+  let httpStatus = null; // HTTP status of the last committed main-frame navigation
   let agent; // BrowserAgent, created below
   const web = () => (view && !view.webContents.isDestroyed() ? view.webContents : undefined);
   const allowed = (url) => isAllowedBrowserUrl(url, blockedOrigins());
@@ -57,6 +58,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
       canGoBack: contents?.navigationHistory.canGoBack() ?? false,
       canGoForward: contents?.navigationHistory.canGoForward() ?? false,
       error: lastError,
+      httpStatus,
       agent: agent?.agentState() ?? null,
     };
   };
@@ -99,9 +101,10 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     contents.on("will-prevent-unload", (event) => event.preventDefault());
     contents.on("did-start-navigation", (event) => {
       if (!event.isMainFrame) return;
-      if (!event.isSameDocument) lastError = null;
+      if (!event.isSameDocument) { lastError = null; httpStatus = null; }
       emit();
     });
+    contents.on("did-navigate", (_event, _url, code) => { httpStatus = Number.isInteger(code) && code > 0 ? code : null; });
     for (const name of ["did-start-loading", "did-stop-loading", "did-navigate", "did-navigate-in-page", "page-title-updated"]) {
       contents.on(name, emit);
     }
@@ -174,8 +177,17 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     load(url) {
       const contents = ensureView();
       lastError = null;
+      httpStatus = null;
       emit();
-      return contents.loadURL(url); // rejects on failure; details arrive as did-fail-load
+      // Rejects with { errno, code } on failure (e.g. -102 ERR_CONNECTION_REFUSED);
+      // did-fail-load records the same failure as lastError for browserState.
+      return contents.loadURL(url).catch((error) => {
+        if (!lastError && typeof error?.errno === "number" && error.errno !== -3) {
+          lastError = { kind: "load", code: error.errno, description: String(error.code ?? "Load failed"), url: String(url).slice(0, 2048) };
+          emit();
+        }
+        throw error;
+      });
     },
     history(direction) {
       const contents = ensureView();

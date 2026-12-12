@@ -25,7 +25,7 @@ function configOption(options: unknown, category: string) {
 
 export const antigravityRuntime = defineRuntime({
   features: { requiresWorkspace: true, localTools: false, commands: false, regenerate: false },
-  session: "vendor", modelSource: "session", mcp: "shared-https", steering: false, capabilities: acpCapabilities,
+  session: "vendor", modelSource: "session", mcp: "shared-https", steering: false, steeringMode: null, capabilities: acpCapabilities,
   id: "antigravity",
   label: "Antigravity",
   command: "agy",

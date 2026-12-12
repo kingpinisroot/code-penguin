@@ -38,7 +38,7 @@ async function modelList(rpc: Awaited<ReturnType<typeof codexConnection>>): Prom
 
 export const codexRuntime = defineRuntime({
   features: { requiresWorkspace: true, localTools: false, commands: false, regenerate: false },
-  session: "vendor", modelSource: "catalog", mcp: "vendor", steering: true, capabilities: codexCapabilities,
+  session: "vendor", modelSource: "catalog", mcp: "vendor", steering: true, steeringMode: "immediate", capabilities: codexCapabilities,
   id: "codex",
   label: "Codex",
   command: "codex",

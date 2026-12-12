@@ -116,7 +116,7 @@ function toRelative(root: string, target: string): string {
   return path.relative(root, target).split(path.sep).join("/");
 }
 
-async function workspaceRoot(scope: WorkbenchScope): Promise<string> {
+export async function workspaceRoot(scope: WorkbenchScope): Promise<string> {
   try { return await fs.realpath(scope.workspace); }
   catch { throw new WorkbenchError(404, "not_found", "The workspace folder no longer exists."); }
 }
@@ -126,7 +126,7 @@ async function workspaceRoot(scope: WorkbenchScope): Promise<string> {
  * symlinks, and prove the requested path and the final target are both inside
  * the workspace and outside the deny list.
  */
-async function resolveInside(root: string, relative: string, isDenied: PathDenied): Promise<string> {
+export async function resolveInside(root: string, relative: string, isDenied: PathDenied): Promise<string> {
   const requested = path.join(root, relative);
   if (isDenied(requested)) throw new WorkbenchError(403, "denied", "This path is protected.");
   let real: string;
@@ -309,14 +309,14 @@ function lineInfo(content: string): Pick<FileResponse, "eol" | "lineCount"> {
   return { eol, lineCount };
 }
 
-interface WorkspaceBytes { relative: string; name: string; bytes: Buffer; modifiedAt: string }
+export interface WorkspaceBytes { relative: string; name: string; bytes: Buffer; modifiedAt: string }
 
 /**
  * Securely read a regular workspace file of at most `limit` bytes. Shared by
  * the text viewer and previews: path validation, symlink resolution, deny
  * list, hard-link refusal and a post-open location check.
  */
-async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
+export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
   const relative = normalizeRelativePath(requestedPath, true);
   if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not readable here.");
   const root = await workspaceRoot(scope);

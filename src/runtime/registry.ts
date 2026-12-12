@@ -14,8 +14,8 @@ export function runtimeFor(value: unknown) {
 }
 
 export async function runtimeDescriptors() {
-  return Promise.all(Object.values(runtimes).map(async ({ id, label, command, loginCommand, session, modelSource, mcp, steering, features }) => ({
-    id, label, loginCommand, session, modelSource, mcp, steering, features,
+  return Promise.all(Object.values(runtimes).map(async ({ id, label, command, loginCommand, session, modelSource, mcp, steering, steeringMode, features }) => ({
+    id, label, loginCommand, session, modelSource, mcp, steering, steeringMode, features,
     policies: ["read-only", "workspace-write", "full-access"], installed: !command || Boolean(await runtimeExecutable(command)),
   })));
 }

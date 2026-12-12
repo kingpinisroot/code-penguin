@@ -37,7 +37,9 @@ import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
-import { browserUnavailableReason, type BrowserRunHost } from "../browser/agent.js";
+import { browserUnavailableReason, type BrowserBindOptions, type BrowserRunHost } from "../browser/agent.js";
+import { GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
+import { PreviewError, WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
 import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseStagedFlag, parseTreeDepth,
   resolveWorkspaceEntry, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
@@ -234,7 +236,7 @@ interface DesktopOptions {
    * The workbench browser (Electron only). Returns undefined until the window
    * has created it. See src/desktop/BROWSER_AGENT_CONTRACT.md.
    */
-  browser?: () => { bind(runId: string): BrowserRunHost } | undefined;
+  browser?: () => { bind(runId: string, options?: BrowserBindOptions): BrowserRunHost } | undefined;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -285,7 +287,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const token = randomBytes(32).toString("hex");
   let host = "";
   /** The window's single run slot. `sessionId` is the chat whose run lease the run holds. */
-  let active: { id: string; abort: AbortController; steer?: (text: string) => Promise<boolean>; sessionId?: string } | undefined;
+  let active: {
+    id: string; abort: AbortController; steer?: (text: string) => Promise<boolean>; sessionId?: string;
+    /** Native runs: guidance queued for the next model-turn boundary. */
+    guidance?: GuidanceQueue;
+  } | undefined;
   let approval: { id: string; decide: (reply: InteractionResponse) => void } | undefined;
   let deleting = false;
   const sessionById = async (id: string) => {
@@ -387,7 +393,30 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   interface EventStream { projectId: string; workspace: string; activeProjectId?: string; send(event: object): void; end(reason?: string): void }
   const streams = new Set<EventStream>();
   /** After a settings change, close streams whose project or workspace changed and announce activation changes. */
+  // Managed read-only preview of the active project's files for the workbench
+  // browser. Stopped when its project stops being active and on shutdown.
+  const preview = new WorkspacePreview();
+  let previewOwner: { projectId: string; workspace: string } | undefined;
+  const previewScope = async (projectId: string) => {
+    const { scope, selectedProjectId: activeProjectId } = await workbenchContext(projectId, true);
+    if (previewOwner && (previewOwner.projectId !== projectId || previewOwner.workspace !== scope.workspace)) await preview.stop();
+    previewOwner = { projectId: activeProjectId ?? projectId, workspace: scope.workspace };
+    return scope;
+  };
+  const stopPreview = async () => {
+    previewOwner = undefined;
+    await preview.stop();
+  };
+  const revalidatePreview = () => {
+    if (!previewOwner) return;
+    const { projects, selectedProjectId } = projectState();
+    const project = projects.find((item) => item.id === previewOwner!.projectId);
+    if (!project || selectedProjectId !== previewOwner.projectId || (project.workspace || workspace) !== previewOwner.workspace) {
+      void stopPreview();
+    }
+  };
   const revalidateStreams = () => {
+    revalidatePreview();
     if (!streams.size) return;
     const { projects, selectedProjectId } = projectState();
     for (const stream of streams) {
@@ -1812,13 +1841,64 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "POST" && pathname === "/api/steer") {
       const { id, text } = await bodyOf(request);
-      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.");
-      if (!active.steer) throw new RequestError(400, "The selected runtime does not accept steering.");
-      if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 32 * 1024) {
-        throw new RequestError(400, "Enter guidance under 32 KiB.");
+      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.", "run_ended");
+      if (!active.steer && !active.guidance) throw new RequestError(400, "The selected runtime does not accept steering.", "steering_unsupported");
+      if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > GUIDANCE_LIMITS.textBytes) {
+        throw new RequestError(400, "Enter guidance under 32 KiB.", "invalid_guidance");
       }
-      if (!await active.steer(text.trim())) throw new RequestError(409, "The runtime no longer accepts input for this turn.");
-      json(response, { steered: true });
+      if (active.guidance) {
+        // Native runs: queued for the next model-turn boundary, never injected
+        // into an active provider call or tool.
+        const submitted = active.guidance.submit(text);
+        if (!submitted.accepted) {
+          if (submitted.reason === "full") {
+            throw new RequestError(429, `At most ${GUIDANCE_LIMITS.pending} guidance messages can wait at once.`, "guidance_queue_full");
+          }
+          if (submitted.reason === "invalid") throw new RequestError(400, "Enter guidance under 32 KiB.", "invalid_guidance");
+          throw new RequestError(409, "The run no longer accepts guidance.", "run_ended");
+        }
+        json(response, { steered: true, delivery: "queued", guidanceId: submitted.id, position: submitted.position });
+        return;
+      }
+      if (!await active.steer!(text.trim())) throw new RequestError(409, "The runtime no longer accepts input for this turn.", "run_ended");
+      json(response, { steered: true, delivery: "immediate" });
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/steer/cancel") {
+      const { id, guidanceId } = await bodyOf(request);
+      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.", "run_ended");
+      if (!active.guidance) throw new RequestError(400, "This run has no queued guidance.", "steering_unsupported");
+      if (typeof guidanceId !== "string") throw new RequestError(400, "Choose queued guidance to cancel.", "invalid_guidance");
+      const outcome = active.guidance.cancel(guidanceId);
+      if (outcome === "unknown") throw new RequestError(404, "This guidance was not found.", "guidance_not_found");
+      if (outcome !== "cancelled") {
+        throw new RequestError(409, outcome === "delivering" || outcome === "delivered"
+          ? "This guidance was already delivered." : "This guidance can no longer be cancelled.", `guidance_${outcome}`);
+      }
+      json(response, { cancelled: true, guidanceId });
+      return;
+    }
+    if (pathname === "/api/preview" && request.method === "GET") {
+      json(response, preview.status());
+      return;
+    }
+    if (pathname === "/api/preview/start" && request.method === "POST") {
+      const input = await bodyOf(request);
+      const projectId = typeof input.projectId === "string" ? input.projectId : selectedProjectId ?? "";
+      const scope = await previewScope(projectId);
+      try {
+        const status = await preview.start(scope);
+        const url = typeof input.path === "string" && input.path ? await preview.urlFor(scope, input.path) : undefined;
+        json(response, { ...status, ...(url ? { url } : {}) });
+      } catch (error) {
+        if (error instanceof PreviewError) throw new RequestError(error.status, error.message, `preview_${error.code}`);
+        throw error;
+      }
+      return;
+    }
+    if (pathname === "/api/preview/stop" && request.method === "POST") {
+      await stopPreview();
+      json(response, preview.status());
       return;
     }
     const regenerateRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/regenerate$/i);
@@ -1997,7 +2077,26 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     // Only native chat runs may drive the workbench browser, one run at a time.
     const browserBinding = isChatRun && runtime.id === defaultRuntime.id ? settings.browser?.() : undefined;
     const browserReason = isChatRun ? browserUnavailableReason(runtime, Boolean(browserBinding)) : "Tool requests do not use the workbench browser.";
-    const browser = browserBinding && !browserReason ? browserBinding.bind(id) : undefined;
+    const browser = browserBinding && !browserReason ? browserBinding.bind(id, {
+      preview: { urlFor: async (file) => {
+        try { return await preview.urlFor(await previewScope(projectId), file); }
+        catch (error) {
+          if (error instanceof RequestError) throw new Error(error.message);
+          throw error;
+        }
+      } },
+    }) : undefined;
+    // Native chat runs accept queued guidance; regenerated responses do not.
+    const guidance = pathname === "/api/run" && runtime.steeringMode === "queued" ? new GuidanceQueue({
+      onUpdate: (update) => send("guidance", guidanceEvent(update)),
+    }) : undefined;
+    const guidanceEvent = (update: GuidanceUpdate) => {
+      const sessionId = active?.id === id ? active.sessionId : undefined;
+      if (update.status !== "delivered" || update.turn === undefined) return update;
+      return { ...update, responseId: `${id}:${update.turn}`,
+        ...(sessionId && update.eventIndex !== undefined ? { messageId: `${sessionId}:${update.eventIndex}`, turnId: `${sessionId}:${update.eventIndex}` } : {}) };
+    };
+    if (guidance) active.guidance = guidance;
     try {
       if (requestedSession) {
         release = await claimSession(requestedSession.id, id);
@@ -2009,7 +2108,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
       send("started", { id, command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
-        browser: { available: Boolean(browser), reason: browser ? null : browserReason } });
+        browser: { available: Boolean(browser), reason: browser ? null : browserReason },
+        guidance: { mode: guidance ? "queued" : runtime.steeringMode === "immediate" ? "immediate" : null,
+          maxPending: guidance ? GUIDANCE_LIMITS.pending : undefined } });
+      if (guidance) send("steer_ready", { id, mode: "queued" });
       let accepting = true;
       let queue = Promise.resolve();
       const interact = (request: ToolApprovalRequest): Promise<InteractionResponse> => {
@@ -2067,7 +2169,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           providerTarget, fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
           providerName: selected?.label, overrides: { ...runOverrides, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
-          memoryDirectory: runMemory.manager.getBrainPath(), browser,
+          memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance,
         } },
       }).finally(() => { accepting = false; });
     } catch (error) {
@@ -2080,6 +2182,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       finally { active = undefined; }
     }
     if (abort.signal.aborted) terminal = { state: "cancelled", code: 0 };
+    if (guidance) {
+      // The loop normally closed it already; this covers runs that failed early.
+      guidance.close(terminal.state === "cancelled" ? "stopped" : terminal.state === "completed" ? "completed" : "failed");
+      send("steer_closed", { id });
+    }
     if (terminal.error) send("error", terminal.error);
     send("finished", { code: terminal.code, stopped: terminal.state === "cancelled" });
     response.end();
@@ -2172,6 +2279,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   server.close = ((callback?: (error?: Error) => void) => {
     for (const stream of [...streams]) stream.end("shutdown");
     void watchers.closeAll("shutdown");
+    void stopPreview();
     return closeServer(callback);
   }) as typeof server.close;
   return {

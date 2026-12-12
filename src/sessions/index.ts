@@ -46,6 +46,8 @@ export interface SessionEvent {
   variantSelection?: { eventIndex: number; id: string };
   reverted?: "undo" | "discarded";
   command?: { name: string; skillId?: string };
+  /** A user message that was queued guidance during a native run. */
+  guidance?: { id: string };
   chatSettings?: ChatSettings;
   runtimeSegments?: RuntimeLink[];
   runtimeHandoff?: boolean;

@@ -7,7 +7,9 @@ import { nativeCapabilities } from "./capabilities.js";
 export const penguinRuntime = defineRuntime({
   features: { requiresWorkspace: false, localTools: true, commands: true, regenerate: true },
   id: "penguin", label: "Penguin", session: "local", modelSource: "provider",
-  mcp: "local", steering: false, capabilities: nativeCapabilities,
+  // Guidance is queued by the desktop server and delivered by the agent loop
+  // at the next model-turn boundary (src/core/guidance.ts).
+  mcp: "local", steering: true, steeringMode: "queued", capabilities: nativeCapabilities,
   async models(_cwd, context) { return context?.providers() ?? []; },
   async run(turn) {
     const native = turn.native;

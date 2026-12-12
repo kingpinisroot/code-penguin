@@ -237,6 +237,8 @@ export interface MainOptions {
     overrides?: Partial<PenguinConfig>;
     /** The workbench browser bound to this run (Electron desktop only). */
     browser?: import("./browser/agent.js").BrowserToolHost;
+    /** Queued guidance for this run; delivered at model-turn boundaries. */
+    guidance?: import("./core/guidance.js").GuidanceSource;
   };
 }
 
@@ -977,7 +979,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         : undefined);
       const selectedSkill = enabledSkills.find((skill) => skill.id === explicitSkill)?.id;
       if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
-      const onMessage = async (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact }) => {
+      const onMessage = async (message: ChatMessage,
+        response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string } }) => {
         if (!sessionCtx.session) return;
         const event = sessionEventFor(message);
         if (message.role === "tool" && response?.changes) {
@@ -987,7 +990,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           if (responseModel) event.responseModel = responseModel;
           if (response?.reasoning) event.reasoning = response.reasoning;
         }
-        if (message.role === "user" && desktop?.command) event.command = desktop.command;
+        if (message.role === "user" && response?.guidance) event.guidance = { id: response.guidance.id };
+        else if (message.role === "user" && desktop?.command) event.command = desktop.command;
         if (desktop?.regenerateAt !== undefined) {
           const preview = { ...event, timestamp: new Date().toISOString() } as SessionEvent;
           variantMessages.push(preview);
@@ -996,9 +1000,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         }
         const saved = await appendSessionEvent(sessionCtx.session, event);
         desktop?.onMessage?.({
-          ...saved, turn: response?.turn,
+          ...saved, turn: response?.guidance ? undefined : response?.turn,
           hasPreviousUser: sessionCtx.session.messages.some((item) => item.role === "user"),
         });
+        return { eventIndex: saved.eventIndex };
       };
       return runAgentLoop({
         prompt: task,
@@ -1038,6 +1043,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         ui,
         mcpManager: mcp,
         browser: ctx.desktop?.browser,
+        // Regenerated responses are previews until committed; they take no guidance.
+        guidance: ctx.desktop?.regenerateAt === undefined ? ctx.desktop?.guidance : undefined,
         subagentManager: subagents,
         subagents: subagents ? defs : undefined,
         allowedTools,

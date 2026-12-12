@@ -51,7 +51,7 @@ const allow = { confirm: async () => true };
 
 test("browser tool calls are validated before anything reaches the page", () => {
   assert.deepEqual(BROWSER_TOOL_SPECS.map((spec) => spec.name),
-    ["browserNavigate", "browserSnapshot", "browserClick", "browserFill", "browserWait", "browserState"]);
+    ["browserNavigate", "browserPreview", "browserSnapshot", "browserClick", "browserFill", "browserWait", "browserState"]);
   assert.deepEqual(parseBrowserCall("browserNavigate", { url: "example.com/a b".replace(" ", "") }),
     { kind: "navigate", url: "https://example.com/ab" });
   assert.deepEqual(parseBrowserCall("browserNavigate", { url: "localhost:3000" }), { kind: "navigate", url: "http://localhost:3000/" });
@@ -146,7 +146,9 @@ test("the controller navigates within the URL policy and records bounded activit
   await assert.rejects(run.execute("browserNavigate", { url: `${APP}/api/bootstrap` }, allow), /cannot be opened/);
   assert.equal(page.calls.some(([name]) => name === "load"), false);
   const result = await run.execute("browserNavigate", { url: "https://example.com" }, allow);
-  assert.deepEqual(result, { ok: true, state: { url: "https://example.com/", title: "Cart", loading: false, canGoBack: true, canGoForward: false } });
+  assert.deepEqual(result, { ok: true,
+    state: { url: "https://example.com/", title: "Cart", loading: false, canGoBack: true, canGoForward: false, httpStatus: null, error: null },
+    navigation: { outcome: "loaded", url: "https://example.com/", httpStatus: null } });
   assert.equal(agent.agentState().runId, "run-1");
   assert.deepEqual(agent.agentState().activity.map(({ action, detail, outcome }) => [action, detail, outcome]),
     [["navigate", `${APP}/api/bootstrap`, "error"], ["navigate", "https://example.com/", "ok"]]);

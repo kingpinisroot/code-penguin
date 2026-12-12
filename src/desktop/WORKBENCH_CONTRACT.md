@@ -612,7 +612,7 @@ interface BrowserState {
 interface BrowserBounds { x: number; y: number; width: number; height: number }
 ```
 
-`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools; see `BROWSER_AGENT_CONTRACT.md`.
+`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`.
 
 **URL rules for `navigate`.** Input is trimmed and may not contain whitespace or be longer than 8192 characters. The scheme is added when missing:
 

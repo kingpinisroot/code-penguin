@@ -5,7 +5,7 @@ import type { MainOptions } from "../cli.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
-import { chatMessage, segmentMessage } from "./chat.js";
+import { chatMessage, segmentMessage, turnIdFor } from "./chat.js";
 import type { PermissionPreset } from "./permissions.js";
 
 export async function runRuntimeChat(options: {
@@ -77,9 +77,31 @@ export async function runRuntimeChat(options: {
     ? `${options.prompt}\n\nAttached workspace paths:\n${options.attachments.map(({ path: file, kind }) =>
       `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}`
     : options.prompt;
+  // Conversation turns (src/desktop/RUN_TURNS_CONTRACT.md): a turn begins with
+  // a committed user message (prompt or delivered guidance) and owns every
+  // assistant message, reasoning block and tool call until the next one.
+  let turnId: string | undefined;
+  function beginTurn(id: string, userEventIndex: number | null, cause: "prompt" | "guidance" | "continue" | "regenerate") {
+    turnId = id;
+    options.send("turn_start", { turnId, sessionId, userEventIndex, cause });
+  }
+  /** Runs without a new user message continue the turn of the last user event. */
+  function ensureTurn() {
+    if (turnId || !sessionId) return;
+    const regenerateAt = options.native?.desktop?.regenerateAt;
+    const events = session?.events ?? [];
+    let index = -1;
+    for (let item = Math.min(regenerateAt ?? events.length, events.length) - 1; item >= 0; item--) {
+      if (events[item].type === "user" && !events[item].reverted) { index = item; break; }
+    }
+    beginTurn(index >= 0 ? turnIdFor(sessionId, index) : `${sessionId}:start`, index >= 0 ? index : null,
+      regenerateAt !== undefined ? "regenerate" : "continue");
+  }
   function message(saved: { event: SessionEvent; eventIndex: number }, responseId?: string) {
     const view = chatMessage(session!.id, saved.event, saved.eventIndex, false);
-    if (view) options.send("message", { ...segmentMessage(view, saved.event, options.runtime.id, true), responseId });
+    if (!view) return;
+    if (view.role === "user") beginTurn(view.id, saved.eventIndex, "prompt");
+    options.send("message", { ...segmentMessage(view, saved.event, options.runtime.id, true), responseId, turnId });
   }
   const cleanRequest = <T extends ToolApprovalRequest>(request: T): T => ({
     ...request, tool: redactSecretsInString(scrub(request.tool)), reason: redactSecretsInString(scrub(request.reason)),
@@ -137,7 +159,8 @@ export async function runRuntimeChat(options: {
       } else if (event.type === "status") options.send("run_status", event.status);
       else if (event.type === "start") {
         lastReasoning = "";
-        options.send("message_start", { responseId: options.responseId(event.turn), sessionId, role: "assistant" });
+        ensureTurn();
+        options.send("message_start", { responseId: options.responseId(event.turn), sessionId, role: "assistant", turnId });
       } else if (event.type === "preview" && sessionId) {
         const view = chatMessage(sessionId, redactEvent(event.event), 0, false);
         if (!view) return;
@@ -147,9 +170,13 @@ export async function runRuntimeChat(options: {
         const view = chatMessage(sessionId, event.event, event.eventIndex, event.hasPreviousUser);
         if (!view) return;
         if (view.role === "assistant") assistantEventIndex = event.eventIndex;
+        if (view.role === "user") {
+          assistantEventIndex = undefined;
+          beginTurn(view.id, event.eventIndex, "guidance" in view && view.guidance ? "guidance" : "prompt");
+        } else ensureTurn();
         const committed = segmentMessage(view, event.event, options.runtime.id, (session?.runtimeSegments.length ?? 0) > 1);
         options.send("message", { ...committed, responseId: event.turn !== undefined ? options.responseId(event.turn) : undefined,
-          assistantEventIndex: view.role === "tool" ? assistantEventIndex : undefined });
+          assistantEventIndex: view.role === "tool" ? assistantEventIndex : undefined, turnId });
       } else if (event.type === "text" || event.type === "reasoning") {
         const responseId = options.responseId(event.turn ?? 1);
         if (local) {
@@ -183,14 +210,16 @@ export async function runRuntimeChat(options: {
           timestamp: "" }).chatSettings?.runtimeConfiguration) as RuntimeConfiguration;
       } else if (event.type === "activity") {
         if (event.nativeEvent) {
-          options.send(event.nativeEvent.type, event.nativeEvent.data);
+          ensureTurn();
+          const data = event.nativeEvent.data;
+          options.send(event.nativeEvent.type, data && typeof data === "object" && !Array.isArray(data) ? { ...data, turnId } : data);
           return;
         }
         const name = redactSecretsInString(scrub(event.name));
         const output = event.output ? redactSecretsInString(scrub(event.output)) : tools.get(event.id)?.output;
         const status = redactSecretsInString(scrub(event.status));
         tools.set(event.id, { name, status, output });
-        options.send("runtime_activity", { name, status, output });
+        options.send("runtime_activity", { name, status, output, turnId });
       }
     },
   });
