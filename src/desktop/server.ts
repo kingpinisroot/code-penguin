@@ -38,6 +38,7 @@ import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { RequestError, record } from "./request.js";
+import { gitDiff, gitStatus, parseStagedFlag, parseTreeDepth, workspaceFile, workspaceTree } from "./workbench.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   providerModels, planRuntimeTurn } from "./runtime-plan.js";
 import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
@@ -45,6 +46,7 @@ import { isPermissionPreset, resolvePermissionPreset } from "./permissions.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
+export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -403,6 +405,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
       workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
     });
+    if (request.method === "GET" && ["/api/workspace/tree", "/api/workspace/file", "/api/git/status", "/api/git/diff"].includes(pathname)) {
+      // Read-only workbench: the run workspace of the active (or requested)
+      // project, filtered by the same sandbox deny list as file mentions.
+      const projectParam = searchParams.get("projectId");
+      const { projectId, runWorkspace, runPrefs } = chatContext(projectParam === null ? undefined : projectParam);
+      const config = await chatConfig(runWorkspace, runPrefs);
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+      const scope = { workspace: runWorkspace, isDenied: (file: string) => sandbox.isPathDenied(file) };
+      const result = pathname === "/api/workspace/tree"
+        ? await workspaceTree(scope, searchParams.get("path"), parseTreeDepth(searchParams.get("depth")))
+        : pathname === "/api/workspace/file" ? await workspaceFile(scope, searchParams.get("path"))
+          : pathname === "/api/git/status" ? await gitStatus(scope)
+            : await gitDiff(scope, searchParams.get("path"), parseStagedFlag(searchParams.get("staged")));
+      json(response, { projectId, ...result });
+      return;
+    }
     if (pathname === "/api/mentions" && request.method === "GET") {
       const sessionId = searchParams.get("session");
       const session = sessionId ? await sessionById(sessionId) : undefined;
@@ -1863,8 +1881,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     void serve(request, response).catch((error: unknown) => {
       if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) { response.end(); return; }
-      json(response, { error: error instanceof Error ? error.message : String(error) },
-        error instanceof RequestError ? error.status : 500);
+      json(response, {
+        error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof RequestError && error.code ? { code: error.code } : {}),
+        ...(error instanceof RequestError && error.details ? { details: error.details } : {}),
+      }, error instanceof RequestError ? error.status : 500);
     });
   });
   await new Promise<void>((resolve, reject) => {

@@ -19,7 +19,7 @@ Follow `.editorconfig`: two spaces, LF line endings, UTF-8, and a final newline.
 
 ## Testing Guidelines
 
-Tests use Node's `node:test` and `node:assert/strict`, executed through `tsx`. Name files `*.test.mjs` and place them alongside the relevant area under `test/`, for example `test/permissions/engine.test.mjs`. Add focused tests for behavior changes and run `npm test` and `npm run typecheck` before submitting. No coverage threshold is configured.
+Tests use Node's `node:test` and `node:assert/strict`, executed through `tsx`. Name files `*.test.mjs` and place them alongside the relevant area under `test/`, for example `test/permissions/engine.test.mjs`. Add focused tests for behavior changes. During iteration, run only the targeted test file(s) (`npx tsx --test test/.../*.test.mjs`) to save time and output tokens; run `npm run typecheck` and `npm test -- --test-reporter=dot` once before finishing to verify the full suite cleanly without noisy logs. No coverage threshold is configured.
 
 ## Commit & Pull Request Guidelines
 

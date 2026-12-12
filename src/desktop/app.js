@@ -1,21 +1,10 @@
 import { marked } from "marked";
-import hljs from "highlight.js/lib/core";
-import javascript from "highlight.js/lib/languages/javascript";
-import typescript from "highlight.js/lib/languages/typescript";
-import python from "highlight.js/lib/languages/python";
-import bash from "highlight.js/lib/languages/bash";
-import json from "highlight.js/lib/languages/json";
-import rust from "highlight.js/lib/languages/rust";
-import xml from "highlight.js/lib/languages/xml";
-import css from "highlight.js/lib/languages/css";
+import hljs from "highlight.js/lib/common";
+import { mountWorkbench } from "./workbench-ui.js";
 import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
 import { reasoningLevels } from "../llm/reasoning.js";
 import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
-
-for (const [name, grammar] of Object.entries({ javascript, typescript, python, bash, json, rust, xml, css })) {
-  hljs.registerLanguage(name, grammar);
-}
 
 const $ = (id) => document.getElementById(id);
 
@@ -71,7 +60,8 @@ async function request(path, method = "GET", data, raw = false) {
   const response = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
-    throw new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
+    const error = new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
+    throw Object.assign(error, { code: failure.code, details: failure.details });
   }
   return raw ? response : response.json();
 }
@@ -2119,6 +2109,7 @@ function renderModel() {
 function renderBoot() {
   const data = state.boot;
   const project = activeProject();
+  workbench.setProject(project);
   $("workspace-name").textContent = project?.name ?? "Choose a project";
   $("workspace").title = project?.workspace ?? "";
   const directory = $("workspace-directory");
@@ -4109,6 +4100,8 @@ document.addEventListener("click", (event) => {
   }
 });
 
+const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus });
+
 document.addEventListener("contextmenu", (event) => {
   const showMenu = window.penguinDesktop?.showContextMenu;
   if (!showMenu || !(event.target instanceof Element)) return;
@@ -4126,7 +4119,7 @@ document.addEventListener("contextmenu", (event) => {
     x = bounds.left;
     y = bounds.bottom;
   }
-  void showMenu({ x, y, actions }).catch((error) => notice(error.message));
+  void workbench.withMenu(() => showMenu({ x, y, actions })).catch((error) => notice(error.message));
 });
 
 void reloadBoot().then(async () => {

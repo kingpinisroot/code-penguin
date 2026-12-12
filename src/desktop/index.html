@@ -42,6 +42,9 @@
       <symbol id="i-up" viewBox="0 0 16 16"><path d="M4 10l4-4 4 4"/></symbol>
       <symbol id="i-left" viewBox="0 0 16 16"><path d="M10 4 6 8l4 4"/></symbol>
       <symbol id="i-right" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></symbol>
+      <symbol id="i-workbench" viewBox="0 0 16 16"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M9.5 2v12"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.4"/><ellipse cx="8" cy="8" rx="2.7" ry="6.4"/><path d="M2 8h12"/></symbol>
+      <symbol id="i-diff" viewBox="0 0 16 16"><rect x="2" y="1.5" width="12" height="13" rx="2"/><path d="M6 5.5h4M8 3.5v4M6 11h4"/></symbol>
       <symbol id="i-panel" viewBox="0 0 16 16"><path d="M2 2h12v12H2zM6 2v12"/></symbol>
       <symbol id="i-terminal" viewBox="0 0 16 16"><path d="M2 4l4 4-4 4m6 0h6"/></symbol>
       <symbol id="i-stop" viewBox="0 0 16 16"><path d="M4 4h8v8H4z"/></symbol>
@@ -121,6 +124,7 @@
               <button id="delete" class="quiet-button danger"><svg class="icon-svg" aria-hidden="true"><use href="#i-trash"></use></svg>Delete chat</button>
             </div>
           </details>
+          <button type="button" class="icon" id="workbench-toggle" title="Toggle workbench" aria-label="Toggle workbench" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg></button>
         </div>
       </header>
       <div id="alert" role="status" hidden><span></span><button aria-label="Dismiss message"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
@@ -445,6 +449,58 @@
         </div>
       </section>
     </main>
+    <aside id="workbench" aria-label="Workbench" hidden>
+      <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" tabindex="0"></div>
+      <div class="wb-top">
+        <div role="tablist" aria-label="Workbench">
+          <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Files</button>
+          <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg>Diffs</button>
+          <button role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg>Browser</button>
+        </div>
+        <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </div>
+      <section id="panel-files" role="tabpanel" aria-labelledby="tab-files">
+        <div class="wb-bar">
+          <span class="wb-heading"></span>
+          <button type="button" class="icon" id="files-refresh" title="Refresh files" aria-label="Refresh files"><svg class="icon-svg" aria-hidden="true"><use href="#i-regenerate"></use></svg></button>
+        </div>
+        <div class="wb-list" aria-label="Files"></div>
+        <div class="wb-viewer" hidden>
+          <div class="wb-bar">
+            <button type="button" class="icon" id="files-expand" title="Toggle list" aria-label="Toggle list" aria-expanded="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-up"></use></svg></button>
+            <span class="wb-path"></span>
+            <button type="button" class="icon" id="files-close" title="Close preview" aria-label="Close preview"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+          </div>
+          <div class="wb-content"></div>
+        </div>
+      </section>
+      <section id="panel-diffs" role="tabpanel" aria-labelledby="tab-diffs" hidden>
+        <div class="wb-bar">
+          <span class="wb-heading"></span>
+          <button type="button" class="icon" id="diffs-refresh" title="Refresh diffs" aria-label="Refresh diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-regenerate"></use></svg></button>
+        </div>
+        <div class="wb-list" aria-label="Diffs"></div>
+        <div class="wb-viewer" hidden>
+          <div class="wb-bar">
+            <button type="button" class="icon" id="diffs-expand" title="Toggle list" aria-label="Toggle list" aria-expanded="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-up"></use></svg></button>
+            <span class="wb-path"></span>
+            <button type="button" class="icon" id="diffs-close" title="Close preview" aria-label="Close preview"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+          </div>
+          <div class="wb-content"></div>
+        </div>
+      </section>
+      <section id="panel-browser" role="tabpanel" aria-labelledby="tab-browser" hidden>
+        <form id="browser-toolbar">
+          <button type="button" class="icon" id="browser-back" title="Back" aria-label="Back"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg></button>
+          <button type="button" class="icon" id="browser-forward" title="Forward" aria-label="Forward"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+          <button type="button" class="icon" id="browser-reload" title="Reload" aria-label="Reload"><svg class="icon-svg" aria-hidden="true"><use href="#i-regenerate"></use></svg></button>
+          <input id="browser-url" aria-label="Address" placeholder="Enter a URL or localhost:port" maxlength="8192" autocomplete="off" spellcheck="false" required>
+          <button class="icon" aria-label="Go" title="Go"><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
+        </form>
+        <div id="browser-status" role="status"></div>
+        <div id="browser-viewport"></div>
+      </section>
+    </aside>
   </div>
   <dialog id="dialog" aria-labelledby="dialog-title">
     <form id="dialog-form">

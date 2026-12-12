@@ -1,12 +1,181 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, session, shell, WebContentsView } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanProviderSelections, migrateProviderPreferences, normalizePalette, startDesktop, updateModelPreferences, updateProviderProfile } from "./dist/desktop/server.mjs";
+import {
+  BROWSER_PARTITION, cleanProviderSelections, isAllowedBrowserRequest, isAllowedBrowserUrl, migrateProviderPreferences,
+  normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, startDesktop, updateModelPreferences, updateProviderProfile,
+} from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
+
+const BROWSER_CHANNEL = "workbench-browser";
+
+/**
+ * The workbench's embedded browser: one WebContentsView layered over the app
+ * renderer, in its own in-memory session, with no Node integration and no app
+ * preload. The renderer drives it only through the validated IPC handlers
+ * registered here. See src/desktop/WORKBENCH_CONTRACT.md.
+ */
+function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
+  const browserSession = session.fromPartition(BROWSER_PARTITION);
+  browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
+  browserSession.setPermissionCheckHandler(() => false);
+  browserSession.setDevicePermissionHandler(() => false);
+  const refuseDownload = (event) => event.preventDefault();
+  browserSession.on("will-download", refuseDownload);
+  browserSession.webRequest.onBeforeRequest((details, done) =>
+    done({ cancel: !isAllowedBrowserRequest(details.url, blockedOrigins()) }));
+
+  let view;
+  let visible = false;
+  let requested; // last validated bounds, CSS px relative to the renderer viewport
+  let lastError = null;
+  const web = () => (view && !view.webContents.isDestroyed() ? view.webContents : undefined);
+  const allowed = (url) => isAllowedBrowserUrl(url, blockedOrigins());
+  const state = () => {
+    const contents = web();
+    return {
+      visible,
+      url: contents?.getURL() ?? "",
+      title: contents?.getTitle() ?? "",
+      loading: contents?.isLoading() ?? false,
+      canGoBack: contents?.navigationHistory.canGoBack() ?? false,
+      canGoForward: contents?.navigationHistory.canGoForward() ?? false,
+      error: lastError,
+    };
+  };
+  const emit = () => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, state());
+  };
+  const layout = () => {
+    if (!view || !requested || window.isDestroyed()) return;
+    const [width, height] = window.getContentSize();
+    view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
+  };
+  const blocked = (url) => {
+    lastError = { kind: "blocked", code: null, description: "This address cannot be opened in the workbench browser.", url: String(url).slice(0, 2048) };
+    emit();
+  };
+  const ensureView = () => {
+    if (web()) return web();
+    view = new WebContentsView({
+      webPreferences: {
+        partition: BROWSER_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false,
+        nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false, webviewTag: false, webSecurity: true,
+        allowRunningInsecureContent: false, experimentalFeatures: false, navigateOnDragDrop: false,
+        safeDialogs: true, spellcheck: false,
+      },
+    });
+    view.setBackgroundColor("#ffffff");
+    view.setVisible(visible);
+    window.contentView.addChildView(view);
+    const contents = view.webContents;
+    // Popups and target=_blank links never create windows; allowed URLs open
+    // in this view and nothing can reach the app renderer.
+    contents.setWindowOpenHandler(({ url }) => {
+      if (allowed(url)) { lastError = null; contents.loadURL(url).catch(() => {}); }
+      else blocked(url);
+      return { action: "deny" };
+    });
+    contents.on("will-navigate", (event) => { if (!allowed(event.url)) { event.preventDefault(); blocked(event.url); } });
+    contents.on("will-redirect", (event) => { if (event.isMainFrame && !allowed(event.url)) { event.preventDefault(); blocked(event.url); } });
+    contents.on("will-prevent-unload", (event) => event.preventDefault());
+    contents.on("did-start-navigation", (event) => {
+      if (!event.isMainFrame) return;
+      if (!event.isSameDocument) lastError = null;
+      emit();
+    });
+    for (const name of ["did-start-loading", "did-stop-loading", "did-navigate", "did-navigate-in-page", "page-title-updated"]) {
+      contents.on(name, emit);
+    }
+    contents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+      if (!isMainFrame || code === -3) return; // -3: aborted by a newer navigation
+      lastError = { kind: "load", code, description, url };
+      emit();
+    });
+    contents.on("render-process-gone", (_event, details) => {
+      lastError = { kind: "crashed", code: null, description: `The page stopped (${details.reason}).`, url: contents.getURL() };
+      emit();
+    });
+    layout();
+    return contents;
+  };
+  const setBounds = (bounds) => {
+    // Validate now so bad input fails the call, then keep the CSS-pixel value
+    // so zoom and window size are re-applied on every layout.
+    normalizeBrowserBounds(bounds, 1, { width: Number.MAX_SAFE_INTEGER, height: Number.MAX_SAFE_INTEGER });
+    requested = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+    layout();
+  };
+  const hide = () => {
+    visible = false;
+    view?.setVisible(false);
+    emit();
+    return state();
+  };
+  const handlers = {
+    show(bounds) {
+      if (bounds !== undefined) setBounds(bounds);
+      if (!requested) throw new Error("Set the browser bounds before showing it.");
+      ensureView();
+      visible = true;
+      view.setVisible(true);
+      layout();
+      emit();
+      return state();
+    },
+    hide,
+    "set-bounds"(bounds) { setBounds(bounds); },
+    navigate(input) {
+      const url = normalizeBrowserUrl(input);
+      if (!allowed(url)) throw new Error("This address cannot be opened in the workbench browser.");
+      const contents = ensureView();
+      lastError = null;
+      contents.loadURL(url).catch(() => {}); // failures arrive as did-fail-load
+      emit();
+      return state();
+    },
+    back() {
+      const contents = web();
+      if (contents?.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+      return state();
+    },
+    forward() {
+      const contents = web();
+      if (contents?.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+      return state();
+    },
+    reload() {
+      const contents = web();
+      if (contents?.getURL()) { lastError = null; contents.reload(); }
+      return state();
+    },
+    "get-state": () => state(),
+  };
+  const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
+  for (const [name, handler] of Object.entries(handlers)) {
+    ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, ...args) => {
+      if (!isTrusted(event)) throw new Error("Untrusted sender.");
+      return handler(...args.slice(0, 1));
+    });
+  }
+  for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) window.on(name, layout);
+  // A renderer reload or workspace switch removes the container the view was
+  // aligned to; hide it until the new renderer shows it again.
+  window.webContents.on("did-start-navigation", (event) => { if (event.isMainFrame && !event.isSameDocument) hide(); });
+  window.webContents.on("render-process-gone", hide);
+  window.once("closed", () => {
+    for (const channel of channels) ipcMain.removeHandler(channel);
+    browserSession.removeListener("will-download", refuseDownload);
+    browserSession.webRequest.onBeforeRequest(null);
+    const contents = web();
+    if (contents) contents.close();
+    view = undefined;
+  });
+}
 
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
@@ -520,6 +689,15 @@ else {
     const fromWindow = (event) => event.sender === window.webContents &&
       event.senderFrame === window.webContents.mainFrame &&
       new URL(event.senderFrame.url).origin === localOrigin;
+    createWorkbenchBrowser({
+      window, isTrusted: fromWindow,
+      // The embedded browser must never load the desktop's own API server.
+      blockedOrigins: () => {
+        if (!localOrigin) return [];
+        const { port } = new URL(localOrigin);
+        return [localOrigin, `http://localhost:${port}`, `http://[::1]:${port}`];
+      },
+    });
     ipcMain.handle("copy-code", (event, text) => {
       if (fromWindow(event) && typeof text === "string" && text.length <= 8 * 1024 * 1024) clipboard.writeText(text);
     });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -82,6 +82,10 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
+    await evaluate(`document.querySelector("#workbench-toggle").click(); document.querySelector("#tab-browser").click()`);
+    assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden &&
+      document.querySelector("#browser-status").textContent.includes("Electron")`));
+    await evaluate(`document.querySelector("#workbench-close").click()`);
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
       [...document.querySelectorAll(".brand img, #empty img")].every((img) => img.naturalWidth === 256 && img.naturalHeight === 256)`), "sidebar and welcome branding");
     assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
@@ -989,4 +993,133 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     const reloaded = await loadSession({ penguinHome: home, id: saved.id });
     assert.deepEqual(runtimeSegments(reloaded.events).map(({ runtime }) => runtime), ["codex", "penguin", "antigravity"]);
     assert.equal(runtimeLink(reloaded.events).runtime, "antigravity");
+  });
+
+test("right workbench previews files and both Git columns and keeps native browser bounds below overlays",
+  { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-right-panel-"));
+    const workspace = join(root, "project");
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = join(root, "home");
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    await mkdir(process.env.PENGUIN_HOME);
+    await mkdir(join(workspace, "src"), { recursive: true });
+    const file = join(workspace, "src", "hello & world.ts");
+    const git = (...args) => execFileSync("git", args, { cwd: workspace,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    git("init", "-q");
+    await writeFile(file, "const staged = true;\n");
+    git("add", ".");
+    await writeFile(file, 'const changed = "<img>";\n');
+    await writeFile(join(workspace, "binary"), Buffer.from([0]));
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.q = selector => document.querySelector(selector);
+      window.calls = [];
+      window.snapshot = { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false, error: null };
+      window.penguinDesktop = { browser: {
+        onState(callback) { window.emitState = callback; return () => {}; },
+        async show(box) { calls.push(["show", box, Object.getPrototypeOf(box) === Object.prototype]); snapshot.visible = true; return snapshot; },
+        async hide() { calls.push(["hide"]); snapshot.visible = false; return snapshot; },
+        async setBounds(box) { calls.push(["bounds", box, Object.getPrototypeOf(box) === Object.prototype]); },
+        async getState() { calls.push(["getState"]); return snapshot; },
+        async navigate(url) {
+          calls.push(["navigate", url]);
+          if (url.startsWith("file:")) throw Error("Error invoking remote method: Error: Blocked address");
+          snapshot.url = "http://" + url + "/";
+          return snapshot;
+        },
+        async back() { calls.push(["back"]); },
+        async forward() { calls.push(["forward"]); },
+        async reload() { calls.push(["reload"]); }
+      }};
+    ` });
+    await send("Page.navigate", { url });
+    const until = (expression) => waitFor(() => evaluate(expression), expression);
+    const click = (selector) => evaluate(`q('${selector}').click()`);
+    await until(`window.q && q('#new')?.disabled === false`);
+    await click("#workbench-toggle");
+    await until(`q('#panel-files [title="src"]')`);
+    assert.ok(await evaluate(`q('main').getBoundingClientRect().right === q('#workbench').getBoundingClientRect().left`));
+    await click('#panel-files [title="src"]');
+    await until(`q('.wb-children button')`);
+    await click(".wb-children button");
+    await until(`q('.wb-code .hljs-keyword')`);
+    assert.equal(await evaluate(`q('.wb-code code').textContent`), await readFile(file, "utf8"));
+    assert.ok(await evaluate(`!q('.wb-code img') && !q('.wb-code').isContentEditable`));
+    await evaluate(`
+      const originalFetch = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        if (String(args[0]).includes("/api/workspace/file")) {
+          window.fetch = originalFetch;
+          await new Promise(resolve => window.resumePreview = resolve);
+        }
+        return response;
+      };
+    `);
+    await click(".wb-children button");
+    await until("!!window.resumePreview");
+    await click('#panel-files [title="binary"]');
+    await until(`q('#panel-files .wb-error')?.textContent.includes('Binary')`);
+    await evaluate("resumePreview()");
+    await click("#tab-diffs");
+    await until(`document.querySelectorAll('#panel-diffs .wb-row').length === 3`);
+    await click('[data-status="A"]');
+    await until(`q('.wb-patch .wb-plus')?.textContent.includes("const staged")`);
+    await click('[data-status="M"]');
+    await until(`q('.wb-patch .wb-plus')?.textContent.includes("const changed")`);
+    assert.ok(await evaluate(`q('.wb-patch .wb-minus').textContent.includes('const staged')`));
+    await click('[data-status="?"]');
+    await until(`q('#panel-diffs .wb-meta')?.textContent.includes('Binary')`);
+    await click("#tab-browser");
+    await until(`calls.some(([name]) => name === "getState")`);
+    const exactBounds = (method) => `(() => {
+      const [, box, plain] = calls.findLast(([name]) => name === "${method}") || [];
+      const rect = q('#browser-viewport').getBoundingClientRect();
+      return plain && box.height > 100 && Object.keys(box).length === 4 &&
+        ["x", "y", "width", "height"].every(key => box[key] === rect[key]);
+    })()`;
+    await until(exactBounds("show"));
+    await evaluate(`q('#workbench-splitter').dispatchEvent(new KeyboardEvent('keydown', {key:"ArrowLeft"}))`);
+    await until(exactBounds("bounds"));
+    const left = await evaluate(`q("#workbench").getBoundingClientRect().left`);
+    for (const [type, x] of [["mousePressed", left], ["mouseMoved", left + 45], ["mouseReleased", left + 45]]) {
+      await send("Input.dispatchMouseEvent", { type, x, y: 120, button: "left", clickCount: 1 });
+    }
+    await until(`snapshot.visible && q("#workbench").getBoundingClientRect().left === ${left + 45}`);
+    await until(exactBounds("show"));
+    await send("Emulation.setDeviceMetricsOverride", { width: 680, height: 600, deviceScaleFactor: 1, mobile: false });
+    await until(exactBounds("bounds"));
+    await click("#menu");
+    await until("!snapshot.visible");
+    await click("#menu");
+    await until("snapshot.visible");
+    await evaluate(`q('#browser-url').value = 'localhost:5173'; q('#browser-toolbar').requestSubmit()`);
+    await until(`q('#browser-url').value === 'http://localhost:5173/'`);
+    await evaluate(`emitState({...snapshot, canGoBack:true, canGoForward:true, title:'Example'})`);
+    for (const action of ["back", "forward", "reload"]) await click("#browser-" + action);
+    assert.deepEqual(await evaluate(`calls.filter(([name]) => ['back','forward','reload'].includes(name))`), [["back"], ["forward"], ["reload"]]);
+    await evaluate(`q('#browser-url').value = 'file:///'; q('#browser-toolbar').requestSubmit()`);
+    await until(`q('#browser-status').textContent === 'Blocked address'`);
+    await evaluate(`q('#model-picker').open = true`);
+    await until("!snapshot.visible");
+    await evaluate(`q('#dialog').showModal(); q('#model-picker').open = false`);
+    assert.equal(await evaluate("snapshot.visible"), false);
+    await evaluate(`q('#dialog').close()`);
+    await until("snapshot.visible");
+    await click("#tab-files");
+    await until("!snapshot.visible");
+    assert.ok(await evaluate(`q('#panel-files .wb-error')?.textContent.includes('Binary')`));
+    await click("#tab-browser");
+    await until("snapshot.visible");
+    await click("#workbench-close");
+    await until("!snapshot.visible && q('#workbench').hidden");
   });
