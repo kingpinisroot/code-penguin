@@ -1,4 +1,5 @@
 import { quickOpen, watchWorkspace } from "./workbench-live.js";
+import { mountAIReview } from "./workbench-ai-review.js";
 import { reviewViews } from "./workbench-review.js";
 import dart from "highlight.js/lib/languages/dart";
 import dockerfile from "highlight.js/lib/languages/dockerfile";
@@ -19,7 +20,7 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject }) {
+export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -28,7 +29,9 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const tabs = [...panel.querySelectorAll('[role="tab"]')];
   const browser = mountBrowser($, transientMenus);
   const review = reviewViews({ el, button, patch, loadInto, openFile });
-  const views = { files: explorer("files"), diffs: explorer("diffs") };
+  const ai = mountAIReview({ $, el, button, request, chat, projectId: () => project?.id,
+    visible: () => !panel.hidden && active === "review", close: () => setOpen(false) });
+  const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
   let active = "files";
   let project, stopWatch;
   const closeQuickOpen = quickOpen({ $, el, request, choose: openFile, currentProject: () => project });
@@ -87,7 +90,8 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   tabs.forEach((tab, index) => {
     tab.onclick = () => activate(tab.id.slice(4));
     tab.onkeydown = (event) => {
-      const next = { ArrowLeft: (index + 2) % 3, ArrowRight: (index + 1) % 3, Home: 0, End: 2 }[event.key];
+      const count = tabs.length;
+      const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key];
       if (next === undefined) return;
       event.preventDefault();
       tabs[next].focus();
@@ -409,6 +413,8 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       watch();
       if (!panel.hidden) activate(active);
     },
+    syncChat: ai.syncChat,
+    refreshReview: ai.refresh,
     artifact: review.artifact,
     withMenu: browser.withMenu,
   };

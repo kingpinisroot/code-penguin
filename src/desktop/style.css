@@ -1501,3 +1501,49 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
   #dialog:has(.thread-picker) { padding: 12px; }
   .thread-usage .token-usage { font-size: 11px; }
 }
+
+/* AI Review lives alongside the Git explorer, with its own scroll position. */
+#workbench { container-type: inline-size; }
+#workbench [role="tab"] { white-space: nowrap; padding-inline: 8px; }
+@container (max-width: 415px) {
+  #workbench [role="tab"] svg { display: none; }
+  #workbench [role="tab"] { font-size: 12px; padding-inline: 6px; }
+  .wb-top { padding-inline: 6px; gap: 2px; }
+}
+#tab-review.review-running { color: var(--accent); }
+#tab-review.review-running::after { content: ""; background: currentColor; width: 6px; height: 6px; border-radius: 50%; }
+#panel-review .wb-bar { border-bottom: 1px solid var(--stroke); }
+#panel-review .wb-bar button { min-height: 29px; font-size: 12px; }
+.review-scroll { overflow: auto; overscroll-behavior: contain; padding: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.review-scroll :is(label, small, summary), #review-status { font-size: 12px; color: var(--muted); }
+.review-scroll label { display: grid; gap: 5px; font-weight: 520; min-width: 0; }
+.review-scroll :is(select, textarea) { width: 100%; min-width: 0; color: var(--text); font-size: 13px; background: var(--canvas); }
+.review-scroll textarea { resize: vertical; min-height: 52px; max-height: 25dvh; }
+.review-scroll details { font-size: 12px; }
+.review-scroll summary { cursor: pointer; font-weight: 530; }
+.review-scroll summary:hover { color: var(--accent); }
+.review-scroll details p { margin-top: 5px; }
+.review-scroll details[open] { max-height: 220px; overflow: auto; }
+.review-scroll > :not(:empty) + :not(:empty) { margin-top: 13px; }
+.review-setup, #review-results, .review-cards, .review-finding { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.review-setup { padding-bottom: 12px; border-bottom: 1px solid var(--stroke); }
+#review-status { color: var(--accent); }
+#review-status:empty, #review-files:empty { display: none; }
+#review-error, .review-warning { padding: 8px 10px; border-radius: 7px; color: var(--warn); background: color-mix(in srgb, currentColor 8%, transparent); }
+#review-error { color: var(--bad); }
+.review-outcome, .review-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.review-outcome { justify-content: space-between; }
+.review-outcome strong { text-transform: capitalize; }
+.review-outcome[data-status="completed"] strong { color: var(--added); }
+.review-outcome[data-status="partial"] strong, .review-badges [data-severity="medium"] { color: var(--warn); }
+.review-outcome[data-status="failed"] strong, .review-badges :is([data-severity="critical"], [data-severity="high"]) { color: var(--bad); }
+.review-finding { background: var(--surface); padding: 13px; border-radius: 11px; border: 1px solid var(--stroke); gap: 7px; }
+.review-finding :is(h3, h4, p) { margin: 0; white-space: pre-wrap; }
+.review-finding h3 { font-size: 14px; line-height: 1.35; }
+.review-finding h4 { font-size: 12px; margin-top: 4px; color: var(--muted); }
+.review-badges strong { color: var(--accent); text-transform: uppercase; letter-spacing: .05em; font-size: 10px; border-radius: 5px; padding: 2px 6px; background: color-mix(in srgb, currentColor 10%, transparent); }
+.review-finding code { font-size: 11px; color: var(--muted); }
+.review-fix { justify-self: start; color: var(--accent); margin-top: 5px; }
+.review-patch { margin: 3px 0; padding: 7px 0; background: var(--canvas); max-height: 190px; overflow: auto; font: 11px/1.65 "Geist Mono", monospace; tab-size: 2; }
+.review-patch :is(mark, span) { display: block; min-width: 100%; width: max-content; padding: 0 7px; color: var(--muted); }
+.review-patch mark { color: var(--text); background: var(--accent-surface); box-shadow: inset 2px 0 var(--accent); }

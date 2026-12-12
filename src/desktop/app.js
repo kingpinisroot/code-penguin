@@ -461,6 +461,7 @@ function syncControls() {
   const runActive = Boolean(state.run);
   // Session and branch controls are locked while anything runs.
   const runLocked = state.busy || operating || !booted;
+  workbench.syncChat(state.session?.id, runLocked);
   // Settings only feed the next run, so they stay usable during a run while
   // remaining locked during other operations.
   const settingsLocked = operating || (state.busy && !runActive) || !booted;
@@ -1352,6 +1353,7 @@ function renderBranchOrigin() {
 }
 
 function renderChat() {
+  workbench.syncChat(state.session?.id, state.busy || Boolean(state.operation));
   renderMessages();
   renderBranchOrigin();
   renderSessions();
@@ -2984,6 +2986,7 @@ async function stream(path, input, event) {
     buffer = lines.pop();
     for (const line of lines) if (line) event(JSON.parse(line));
   }
+  if (buffer.trim()) event(JSON.parse(buffer));
 }
 
 const permissionPresets = [
@@ -3635,6 +3638,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     state.busy = false;
     $("stop").disabled = false;
     syncControls();
+    workbench.refreshReview();
     $("empty").hidden = $("messages").children.length > 0;
     renderModel();
     renderSources();
@@ -4145,7 +4149,32 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
-  syncProject: () => changeProject() });
+  syncProject: () => changeProject(),
+  chat: {
+    stream,
+    lock(active) {
+      if (active) state.tracking++;
+      state.busy = active;
+      $("run-status").textContent = active ? "Reviewing changes…" : "";
+      syncControls();
+    },
+    draft(prompt) {
+      show("chat");
+      const input = $("prompt");
+      // Keep any unsent work and require the ordinary composer submission.
+      const combined = [input.value, prompt].filter(Boolean).join("\n\n");
+      if (combined.length > input.maxLength) {
+        notice("Shorten the current draft before adding this fix prompt.");
+        return;
+      }
+      input.value = combined;
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+      input.setSelectionRange(input.value.length - prompt.length, input.value.length - prompt.length);
+      notice("Review the proposed fix prompt and any existing draft or attachments before sending.");
+    },
+  },
+});
 
 document.addEventListener("contextmenu", (event) => {
   const showMenu = window.penguinDesktop?.showContextMenu;

@@ -1408,7 +1408,7 @@ async function threadPage(t, seed) {
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
-  await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }));
+  await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
   const { url, server } = await startDesktop({ cwd: workspace });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
@@ -1572,4 +1572,142 @@ test("Slice A retry, safe error messages, pending tools and workspace context", 
   await until('q(".thread-context")?.textContent.includes("Repository map")');
   await evaluate('q("#dialog [name=paths]").value = "../outside"; press("Preview")');
   assert.match(await evaluate('q(".thread-context").textContent'), /inside the workspace/);
+});
+
+test("AI Review streams real findings, restores history, drafts fixes and stops without losing results", threadBrowser, async t => {
+  const calls = [];
+  const issue = { path: "app.js", diff: "unstaged", side: "new", startLine: 1, endLine: 2,
+    severity: "high", cwe: "CWE-20", title: "<img src=x> check input", scenario: "Unexpected input", suggestedFix: "Validate it." };
+  const line = "FINDING " + JSON.stringify(issue);
+  const provider = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (calls.length === 2) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: line + "\nStill checking" } }] }) + "\n\n");
+      return;
+    }
+    const content = [line, "FINDING {bad", 'REVIEW_COMPLETE {"summary":"Check the input."}'].join("\n");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  let file;
+  const { send, evaluate, until } = await threadPage(t, async (create, { workspace, home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1,
+      model: { provider: "openai-compatible", name: "test", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await mkdir(join(home, "reviewers"));
+    await writeFile(join(home, "reviewers", "invalid.md"), "---\ntools: [bash]\n---\nBad tool.");
+    await writeFile(join(home, "reviewers", "audit.md"), "---\nname: Audit\nmaxTurns: 4\n---\nCheck inputs.");
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    file = join(workspace, "app.js");
+    await writeFile(file, "const staged = 1;\n");
+    execFileSync("git", ["add", "app.js"], { cwd: workspace });
+    await writeFile(file, "const changed = 2;\ncheck(changed);\n");
+    await writeFile(join(workspace, "binary.bin"), Buffer.from([0, 1, 2]));
+    await create("Review this");
+  });
+  await evaluate('q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('q("#review-status").textContent.includes("saved chat")');
+  assert.ok(await evaluate('q("#review-run").disabled && q("#review-info").textContent.includes("invalid.md")'));
+  await evaluate('q(".session").click()');
+  await until('!q("#review-run").disabled');
+  await evaluate(`q("#reviewer").value="user:audit"; q("#reviewer").dispatchEvent(new Event("change"));
+    q("#review-focus").value="Focus on edge cases"; q("#review-run").click()`);
+  await until('q(".review-outcome")?.dataset.status === "completed"');
+  assert.match(JSON.stringify(calls[0]), /Focus on edge cases/);
+  assert.match(await evaluate('q("#review-saved").value && q("#review-saved").textContent'), /Audit/);
+  assert.match(await evaluate('q("#review-results").textContent'), /1 rejected/);
+  assert.match(await evaluate('q("#review-results").textContent'), /binary.bin · skipped · binary/);
+  assert.ok(await evaluate('!q(".review-finding img") && q(".review-finding h3").textContent.includes("<img")'));
+  assert.match(await evaluate('q(".review-patch mark").textContent'), /changed = 2;[\s\S]*check\(changed\)/);
+  await evaluate('q(".review-fix").click()');
+  assert.match(await evaluate('q("#prompt").value'), /CWE-20[\s\S]*Validate it/);
+  assert.equal(calls.length, 1);
+  await evaluate('q("#review-run").click()');
+  await until('!q("#review-stop").disabled && q(".review-finding")');
+  assert.ok(await evaluate('q("#new").disabled && q("#send").disabled && !q(".review-fix")'));
+  await evaluate('q("#review-stop").click()');
+  await until('q(".review-outcome")?.dataset.status === "cancelled" && !q("#new").disabled');
+  assert.ok(await evaluate('q(".review-finding") && q("#review-saved").options.length === 2'));
+  await send("Page.reload");
+  await until('document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await evaluate('window.q = s => document.querySelector(s); q(".session").click(); q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('q("#review-saved").options.length === 2 && q(".review-patch mark")');
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (url, opts) => {
+      if (url === "/api/run") window.submittedFix = JSON.parse(opts.body);
+      return originalFetch(url, opts);
+    };
+    q(".review-fix").click(); q("#prompt").value += " Only update app.js";`);
+  await until('!q("#send").disabled');
+  assert.equal(await evaluate('Boolean(window.submittedFix)'), false);
+  await evaluate('q("#send").click()');
+  await until('window.submittedFix && !q("#new").disabled && q(".review-finding")');
+  assert.ok(await evaluate('submittedFix.session === q(".session-row[aria-current]").dataset.sessionId && submittedFix.projectId && submittedFix.prompt.endsWith("Only update app.js")'));
+  await writeFile(file, "const changed = 123456;\n");
+  await until('q("#review-results").textContent.includes("Stale")');
+  assert.ok(await evaluate('!q(".review-patch") && !q(".review-fix") && q(".review-finding")'));
+  await evaluate('q("#new").click()');
+  await until('!q(".review-finding") && q("#review-run").disabled && !q("#review-focus").value');
+});
+
+test("AI Review handles stale pages, busy and skipped runs, partial output and storage errors", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Review errors"); });
+  await send("Emulation.setDeviceMetricsOverride", { width: 335, height: 680, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`q(".session").click();
+    const original = window.fetch;
+    window.runs = [];
+    window.pages = [];
+    const file = {path:"old.js",review:"skipped",reason:"binary"};
+    const finding = {path:file.path, severity:"low", title:"Deleted check", scenario:"Failure", side:"old", diff:"staged", startLine:5, endLine:5};
+    window.fetch = async (path, opts) => {
+      if (path.startsWith("/api/git/changes?")) {
+        const query = new URL(path, location.href).searchParams;
+        pages.push(query.get("cursor"));
+        if (pages.length === 2) return Response.json({code:"changeset_changed"}, {status:409});
+        const later = query.has("cursor");
+        return Response.json({projectId:query.get("projectId"), repository:true, fingerprint:"c".repeat(64), totalFiles:2,
+          offset:later ? 1 : 0, nextCursor:later ? null : "opaque", files:[later ?
+          { entry:{path:file.path,kind:"deleted"}, staged:{patch:"@@ -5 +4,0 @@\\n-removed"} } : {entry:{path:"first",kind:"added"}}]});
+      }
+      if (path === "/api/review/run") {
+        const input = JSON.parse(opts.body);
+        runs.push(input);
+        if (runs.length === 1) return Response.json({code:"session_busy"}, {status:409});
+        if (runs.length === 2) return Response.json({code:"nothing_to_review",details:{files:[file]}}, {status:422});
+        const failed = runs.length === 4;
+        const record = {id:"record"+runs.length, reviewer:{name:"Audit"}, status:failed?"failed":"partial",
+          reason:failed?"provider_error":"max_turns",completedAt:new Date().toISOString(), fingerprint:input.fingerprint,
+          files:[{...file,review:"reviewed",reason:null}], findings:[], findingsRemoved:"session_limit", rejected:{total:0}};
+        const events = [
+          {type:"started",data:{...record,id:"run"}},
+          {type:"activity",data:{tool:"readFile",path:"old.js"}},
+          {type:"finding",data:{finding}},
+          ...(failed ? [{type:"error",data:"Provider failed"}] : []),
+          {type:"review",data:{review:record,stale:false,persisted:false,persistError:"write_failed"}},
+          {type:"finished",data:{code:failed?1:0,stopped:false}},
+        ];
+        return new Response(events.map(e=>JSON.stringify(e)).join("\\n"));
+      }
+      return original(path, opts);
+    };`);
+  await until('q(".session-row[aria-current]")');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('!q("#review-run").disabled');
+  assert.deepEqual(await evaluate("pages"), [null, "opaque", null, "opaque"]);
+  assert.ok(await evaluate('q(".wb-top").scrollWidth <= q(".wb-top").clientWidth && q(".review-scroll").scrollWidth <= q(".review-scroll").clientWidth'));
+  for (const message of ["Another window", "binary", "Not saved", "Provider failed"]) {
+    await evaluate('q("#review-run").click()');
+    await until(`!q("#review-run").disabled && q("#panel-review").textContent.includes("${message}")`);
+    if (message === "Not saved") {
+      assert.match(await evaluate('q("#review-results").textContent'), /partial · max turns/);
+      assert.match(await evaluate('q(".review-patch mark").textContent'), /-removed/);
+    }
+  }
+  assert.equal(await evaluate('q(".review-outcome").dataset.status'), "failed");
+  assert.ok(await evaluate('runs.every(r => r.session && r.projectId && r.fingerprint === "c".repeat(64))'));
 });

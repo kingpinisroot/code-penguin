@@ -457,6 +457,7 @@
         <div role="tablist" aria-label="Workbench">
           <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Files</button>
           <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg>Diffs</button>
+          <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>AI Review</button>
           <button role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg>Browser</button>
         </div>
         <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
@@ -493,6 +494,26 @@
             <button type="button" class="icon" id="diffs-close" title="Close preview" aria-label="Close preview"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
           </div>
           <div class="wb-content"></div>
+        </div>
+      </section>
+      <section id="panel-review" role="tabpanel" aria-labelledby="tab-review" hidden>
+        <div class="wb-bar">
+          <span class="wb-heading" id="review-scope"></span>
+          <button type="button" class="icon" id="review-refresh" title="Refresh review" aria-label="Refresh review"><svg class="icon-svg" aria-hidden="true"><use href="#i-regenerate"></use></svg></button>
+          <button type="button" class="primary" id="review-run" disabled>Run review</button>
+          <button type="button" class="danger" id="review-stop" hidden>Stop review</button>
+        </div>
+        <div class="review-scroll" tabindex="0">
+          <div class="review-setup">
+            <label>Read-only reviewer<select id="reviewer"></select></label>
+            <div id="review-info"></div>
+            <label>Focus (optional)<textarea id="review-focus" rows="2" maxlength="4000" placeholder="Where should the reviewer look more closely?"></textarea></label>
+            <div id="review-files"></div>
+          </div>
+          <p id="review-status" role="status"></p>
+          <div id="review-error" role="alert" hidden></div>
+          <label id="review-history" hidden>Review history<select id="review-saved"></select></label>
+          <div id="review-results"></div>
         </div>
       </section>
       <section id="panel-browser" role="tabpanel" aria-labelledby="tab-browser" hidden>
