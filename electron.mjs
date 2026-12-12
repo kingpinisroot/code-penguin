@@ -131,6 +131,50 @@ else {
         if (!keyStorage()) throw new Error("Unlock the desktop keyring to use the saved MCP auth token.");
         return safeStorage.decryptString(Buffer.from(server.authToken, "base64"));
       },
+      async mcpOAuth(serverName, workspace = prefs.workspace) {
+        const saved = prefs.mcpOAuth?.[workspace]?.[serverName];
+        if (!saved?.encrypted) return undefined;
+        if (!keyStorage()) throw new Error("Unlock the desktop keyring to use the saved OAuth token.");
+        let secrets;
+        try { secrets = JSON.parse(safeStorage.decryptString(Buffer.from(saved.encrypted, "base64"))); }
+        catch { throw new Error("Could not read the saved OAuth token."); }
+        return { ...saved, ...secrets };
+      },
+      async saveMcpOAuth(serverName, tokens, workspace = prefs.workspace) {
+        const name = field(serverName, 63);
+        const next = structuredClone(prefs);
+        const servers = next.mcpOAuth?.[workspace] ?? {};
+        if (tokens === null) {
+          delete servers[name];
+          if (next.mcpOAuth) {
+            if (Object.keys(servers).length) next.mcpOAuth[workspace] = servers;
+            else delete next.mcpOAuth[workspace];
+            if (!Object.keys(next.mcpOAuth).length) delete next.mcpOAuth;
+          }
+          await persist(next);
+          return;
+        }
+        if (!keyStorage()) throw new Error("Unlock the desktop keyring to save the OAuth token.");
+        const tokenEndpoint = endpoint(tokens.tokenEndpoint, true);
+        const clientId = field(tokens.clientId, 200);
+        const expiresAt = tokens.expiresAt === undefined ? undefined : Number(tokens.expiresAt);
+        if (expiresAt !== undefined && (!Number.isFinite(expiresAt) || expiresAt < 0)) throw new Error("Invalid OAuth expiry.");
+        const secrets = JSON.stringify({
+          accessToken: field(tokens.accessToken, 20_000),
+          ...(tokens.refreshToken ? { refreshToken: field(tokens.refreshToken, 20_000) } : {}),
+          ...(tokens.clientSecret ? { clientSecret: field(tokens.clientSecret, 2_000) } : {}),
+        });
+        servers[name] = {
+          encrypted: safeStorage.encryptString(secrets).toString("base64"),
+          ...(expiresAt !== undefined ? { expiresAt } : {}), tokenEndpoint, clientId,
+          ...(tokens.scope ? { scope: field(tokens.scope, 2_000) } : {}),
+          ...(tokens.resource ? { resource: field(tokens.resource, 2_000) } : {}),
+          ...(tokens.authorizationServer ? { authorizationServer: field(tokens.authorizationServer, 2_000) } : {}),
+        };
+        next.mcpOAuth ??= {};
+        next.mcpOAuth[workspace] = servers;
+        await persist(next);
+      },
       async save(update, workspace, config) {
         refreshProjectPrefs();
         const next = structuredClone(prefs);
@@ -278,13 +322,22 @@ else {
             const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
             if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw new Error("Choose a valid MCP catalog ID.");
             if (catalogId) serverConfig.catalogId = catalogId;
+            if (update.shareWithAntigravity === "on") {
+              if (transport !== "http" || new URL(url).protocol !== "https:") {
+                throw new Error("Sharing with Antigravity requires an HTTPS MCP endpoint.");
+              }
+              serverConfig.shareWithAntigravity = true;
+            }
             const authType = transport === "http" ? field(update.authType) : "";
             const authHeaderName = authType === "header" ? field(update.authHeaderName, 100) : "";
             const authEnv = transport === "stdio" ? field(update.authEnv, 100) : "";
             const authToken = field(update.authToken ?? "", 4000);
-            if (authType && !["bearer", "api-key", "header"].includes(authType)) throw new Error("Choose Bearer, API key or custom header authentication.");
+            if (authType && !["bearer", "basic", "api-key", "header"].includes(authType)) throw new Error("Choose Bearer, Basic, API key or custom header authentication.");
             if (authType === "header" && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(authHeaderName)) throw new Error("Enter a valid authentication header name.");
             if (authEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(authEnv)) throw new Error("Enter a valid environment variable name.");
+            if (authType === "basic" && authToken && !/^[^:\r\n]+:[^\r\n]+$/.test(authToken)) {
+              throw new Error("Enter the Basic credential in username:password format.");
+            }
             if ((authType || authEnv) && authToken) {
               if (!keyStorage()) throw new Error("Unlock a system keyring to save an MCP credential.");
               serverConfig.authToken = safeStorage.encryptString(authToken).toString("base64");
@@ -419,6 +472,14 @@ else {
         async openWorkspaceFolder(directory) {
           const error = await shell.openPath(directory);
           if (error) throw new Error(error);
+        },
+        async openExternal(url) {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" &&
+              ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname))) {
+            throw new Error("Refusing to open an insecure authorization URL.");
+          }
+          await shell.openExternal(parsed.href);
         },
       });
       const projects = [...(prefs.projects ?? [])];

@@ -15,6 +15,7 @@ function send(message) {
 const errorList = process.argv.includes("--error-list");
 const invalidList = process.argv.includes("--invalid-list");
 const hangCall = process.argv.includes("--hang-call");
+const resources = process.argv.includes("--resources");
 const echoEnv = process.argv.find((arg) => arg.startsWith("--echo-env="))?.slice("--echo-env=".length);
 
 lines.on("line", (line) => {
@@ -30,7 +31,7 @@ lines.on("line", (line) => {
       id: request.id,
       result: {
         protocolVersion: "2024-11-05",
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, ...(resources ? { resources: {} } : {}) },
         serverInfo: { name: "fake", version: "1.0.0" },
       },
     });
@@ -98,6 +99,13 @@ lines.on("line", (line) => {
     } else {
       send({ jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "unknown tool" } });
     }
+    return;
+  }
+  if (request.method === "resources/list" && resources) {
+    const result = request.params.cursor === "page-2"
+      ? { resources: [{ uri: "fixture://secret-uri/document", name: "Fixture document", mimeType: "text/plain" }] }
+      : { resources: [{ uri: "fixture://summary", name: "Summary" }, { name: "Invalid resource" }], nextCursor: "page-2" };
+    send({ jsonrpc: "2.0", id: request.id, result });
     return;
   }
   send({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "method not found" } });

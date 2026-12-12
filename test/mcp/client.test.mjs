@@ -1,6 +1,7 @@
 // Integration tests for the production MCP client and manager
-// (src/mcp/client.ts). Every test talks to a real stdio child process
-// (process.execPath + test/mcp/fakeServer.mjs); no network is used.
+// (src/mcp/client.ts). Stdio tests talk to a real child process
+// (process.execPath + test/mcp/fakeServer.mjs); HTTP tests use loopback or a
+// mocked fetch.
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -370,6 +371,41 @@ test("HTTP MCP rejects an oversized response body", async (t) => {
   );
 });
 
+test("HTTP MCP consumes an SSE response as soon as its matching id arrives", async (t) => {
+  const originalFetch = globalThis.fetch;
+  let cancelled = false;
+  const encoder = new TextEncoder();
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    if (request.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const body = new ReadableStream({
+      start(controller) {
+        if (request.method === "initialize") {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: request.id,
+            result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } })}\n\n`));
+          controller.close();
+          return;
+        }
+        // A notification first, then the matching response; the stream stays open.
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: {} })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: request.id,
+          result: { tools: [{ name: "echo", inputSchema: { type: "object" } }] } })}\n\n`));
+      },
+      cancel() { cancelled = true; },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const client = await createHostClient({ name: "sse", transport: "http", url: "https://example.test/mcp" }, { timeoutMs: 5000 });
+  try {
+    assert.equal(client.connected, true);
+    assert.deepEqual((await client.listTools()).map(({ name }) => name), ["echo"]);
+    assert.equal(cancelled, true, "the reader is cancelled once the response arrives");
+  } finally {
+    await client.disconnect();
+  }
+});
+
 test("HTTPS MCP supports secure credentials in standard and custom headers", async (t) => {
   const originalFetch = globalThis.fetch;
   const requests = [];
@@ -418,6 +454,30 @@ test("HTTPS MCP supports secure credentials in standard and custom headers", asy
     await envClient?.disconnect();
     if (previous === undefined) delete process.env.REMOTE_MCP_TOKEN;
     else process.env.REMOTE_MCP_TOKEN = previous;
+  }
+
+  const basicStart = requests.length;
+  const basic = await createHostClient({
+    name: "basic-auth", transport: "http", url: "https://example.test/mcp",
+    authType: "basic", authToken: "fixture:fixture-secret",
+  });
+  try {
+    assert.equal(basic.connected, true);
+    assert.ok(requests.slice(basicStart).length > 0);
+    assert.ok(requests.slice(basicStart).every(({ options }) =>
+      options.headers.Authorization === "Basic " + Buffer.from("fixture:fixture-secret").toString("base64")));
+  } finally {
+    await basic.disconnect();
+  }
+});
+
+test("HTTP MCP refuses to send credentials over cleartext to a non-loopback host", async () => {
+  for (const definition of [
+    { name: "cleartext-bearer", transport: "http", url: "http://example.test/mcp", authType: "bearer", authToken: "fixture" },
+    { name: "cleartext-env", transport: "http", url: "http://example.test/mcp", authType: "api-key", authTokenEnv: "REMOTE_MCP_TOKEN" },
+    { name: "cleartext-header", transport: "http", url: "http://example.test/mcp", authType: "header", authHeaderName: "X-Key", authToken: "fixture" },
+  ]) {
+    await assert.rejects(createHostClient(definition), /requires HTTPS for authentication/, definition.name);
   }
 });
 

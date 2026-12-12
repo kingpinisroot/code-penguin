@@ -26,7 +26,7 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
       fixture: {
         transport: "stdio",
         command: process.execPath,
-        args: [fixture],
+        args: [fixture, "--resources"],
       },
     },
   }));
@@ -136,6 +136,12 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
     assert.equal(JSON.parse(eventOf(helper, "tool_result").content).agent, "explore");
     const tools = await run("/api/tools", {});
     assert.ok(eventOf(tools, "tools").some((tool) => tool.name === "mcp__fixture__echo"));
+    const probe = await run("/api/tools", { mcpServer: "fixture" });
+    assert.deepEqual(eventOf(probe, "mcp_resources"), { name: "fixture", truncated: false, resources: [
+      { name: "Summary" }, { name: "Fixture document", mimeType: "text/plain" },
+    ] });
+    assert.doesNotMatch(JSON.stringify(probe), /secret-uri/);
+    assert.equal((await send("/api/tools", "POST", { mcpServer: "missing" })).status, 400);
     const echo = await run("/api/tool", {
       name: "mcp__fixture__echo", args: { value: "Hello from Code Penguin" },
     }, async (event) => {
@@ -399,7 +405,7 @@ test("desktop bootstrap exposes MCP credential metadata without the stored value
     assert.deepEqual(boot.appearance, { theme: "light", accent: "purple", systemColor: "penguin" });
     assert.deepEqual(boot.mcp.find((server) => server.name === "testRemote"), {
       name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
-      hasAuth: true, disabled: false, custom: true, credentialSource: "keyring",
+      hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, credentialSource: "keyring",
     });
   } finally {
     const closed = once(server, "close");

@@ -75,7 +75,6 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
         throw new ProviderNetworkError("The provider connection ended while reading the response stream.");
       });
       if (value) {
-        onActivity?.();
         size += value.length;
         if (size > 8 * 1024 * 1024) throw new ProviderResponseError("Provider stream exceeds 8 MiB.");
         buffer += value;
@@ -96,6 +95,9 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
           throw new ProviderResponseError("Provider sent an invalid stream event.");
         }
         if (parsed.error || parsed.type === "error") throw new ProviderResponseError("Provider reported a streaming error.");
+        // Only real events count as activity. SSE comments/keepalives must not
+        // keep a silent stream alive forever.
+        onActivity?.();
         yield parsed;
       }
       if (done) return;

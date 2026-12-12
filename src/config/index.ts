@@ -64,6 +64,7 @@ export interface HookDef {
 export interface McpServerConfig {
   transport: "stdio" | "http";
   catalogId?: string;
+  shareWithAntigravity?: boolean;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -75,8 +76,10 @@ export interface McpServerConfig {
   /** Runtime HTTP credential source; ordinary configs store only the environment variable name. */
   authTokenEnv?: string;
   /** HTTP credential use: standard Bearer, the legacy X-API-Key header, or a named header. */
-  authType?: "bearer" | "api-key" | "header";
+  authType?: "bearer" | "basic" | "api-key" | "header";
   authHeaderName?: string;
+  /** OAuth client settings. Tokens are stored by the desktop credential store. */
+  oauth?: { clientId?: string; scopes?: string[] };
   /** Stdio credential variable name; CLI reads it from the environment, desktop stores its value encrypted. */
   authEnv?: string;
   disabled?: boolean;
@@ -430,7 +433,7 @@ function validateConfig(
       if (!["stdio", "http"].includes(server.transport)) {
         throw new ConfigError(`${source}: MCP server "${name}" has an unsupported transport`, source);
       }
-      if (server.authType !== undefined && !["bearer", "api-key", "header"].includes(server.authType)) {
+      if (server.authType !== undefined && !["bearer", "basic", "api-key", "header"].includes(server.authType)) {
         throw new ConfigError(`${source}: MCP server "${name}" has an unsupported authType`, source);
       }
       if (server.authType && server.transport !== "http") {
@@ -449,6 +452,17 @@ function validateConfig(
       }
       if (server.authHeaderName !== undefined && (typeof server.authHeaderName !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(server.authHeaderName))) {
         throw new ConfigError(`${source}: MCP server "${name}" authHeaderName is invalid`, source);
+      }
+      if (server.oauth !== undefined) {
+        if (!isPlainObject(server.oauth)) throw new ConfigError(`${source}: MCP server "${name}" oauth must be an object`, source);
+        if (server.transport !== "http") throw new ConfigError(`${source}: MCP server "${name}" OAuth requires transport "http"`, source);
+        if (server.oauth.clientId !== undefined && (typeof server.oauth.clientId !== "string" || !server.oauth.clientId.trim() || server.oauth.clientId.length > 200)) {
+          throw new ConfigError(`${source}: MCP server "${name}" oauth.clientId is invalid`, source);
+        }
+        if (server.oauth.scopes !== undefined && (!Array.isArray(server.oauth.scopes) ||
+            server.oauth.scopes.some((scope) => typeof scope !== "string" || !scope.trim() || scope.length > 200))) {
+          throw new ConfigError(`${source}: MCP server "${name}" oauth.scopes are invalid`, source);
+        }
       }
     }
   }

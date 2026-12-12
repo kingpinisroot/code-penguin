@@ -1,3 +1,4 @@
+import { runtimeLink } from "./sessions/index.js";
 // Code Penguin: command-line interface.
 //
 // The CLI is intentionally thin: it loads layered configuration, constructs the
@@ -33,7 +34,7 @@ import {
   type LlmProvider,
   type ProviderSpec,
 } from "./llm/registry.js";
-import type { ChatMessage, ProviderToolCall } from "./llm/provider.js";
+import type { ChatMessage, ProviderStatus, ProviderToolCall } from "./llm/provider.js";
 import type { ReasoningMode } from "./llm/reasoning.js";
 import type { ProviderTarget } from "./llm/routing.js";
 import { PermissionEngine } from "./permissions/engine.js";
@@ -60,7 +61,7 @@ import {
   createCheckpointStore,
   type CheckpointMeta,
 } from "./checkpoints/index.js";
-import { McpManager } from "./mcp/client.js";
+import { McpManager, type McpResource } from "./mcp/client.js";
 import type { McpServerDef } from "./mcp/index.js";
 import { NullUI, type Ui } from "./ui/index.js";
 import { TTYUI } from "./ui/tty.js";
@@ -202,7 +203,9 @@ export interface MainOptions {
     agents?: string[];
     tool?: ProviderToolCall;
     listTools?: boolean;
+    mcpProbe?: string;
     onMcpConnection?: (name: string, status: "connected" | "unavailable" | "blocked") => void;
+    onMcpResources?: (name: string, result: { resources: Array<Omit<McpResource, "uri">>; truncated: boolean }) => void;
     continueSession?: boolean;
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
@@ -212,6 +215,7 @@ export interface MainOptions {
     initialTool?: ProviderToolCall;
     regenerateAt?: number;
     onDelta?: (content: string, turn: number) => void;
+    onStatus?: (status: ProviderStatus) => void;
     onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
     providerName?: string;
     projectId?: string;
@@ -506,6 +510,9 @@ async function connectConfiguredMcp(
   signal?: AbortSignal,
 ): Promise<McpManager | undefined> {
   const defs = mcpDefs(config);
+  if (ctx.desktop?.listTools && ctx.desktop.mcpProbe) {
+    for (const name of Object.keys(defs)) if (name !== ctx.desktop.mcpProbe) delete defs[name];
+  }
   if (!Object.values(defs).some((entry) => !entry.disabled)) return undefined;
   if (!sandbox.permitsExternalMcp()) {
     if (ctx.desktop?.listTools) {
@@ -685,6 +692,7 @@ async function resolveSession(
       id,
       penguinHome: ctx.penguinHome,
     });
+    if (runtimeLink(session.events)) throw new Error("Continue this external runtime chat from the desktop app.");
     if (session.workspace !== ctx.workspace && !ctx.desktop) {
       throw new Error(
         `Session ${session.id} belongs to ${session.workspace}; use --cwd ${session.workspace} to resume it`,
@@ -961,6 +969,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         onAssistantStart: desktop?.onAssistantStart,
         onDelta: desktop?.onDelta,
         onReasoning: desktop?.onReasoning,
+        onStatus: desktop?.onStatus,
         onResponse: (metadata) => {
           const { providerId, providerProfileId, requestedModel, actualModel, modelSource } = metadata;
           responseModel = { providerId, providerName: metadata.providerName || desktop?.providerName || providerId, providerProfileId, requestedModel, actualModel, modelSource };
@@ -1048,6 +1057,18 @@ async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<numb
   try {
     if (desktop.listTools) {
       jsonLine(ctx.stdout, [...TOOL_REGISTRY.values(), ...(await mcp?.tools() ?? [])]);
+      if (mcp && desktop.onMcpResources) {
+        await Promise.all(mcp.list().map(async (name) => {
+          try {
+            const result = await mcp.get(name)!.listResources();
+            if (result.resources.length || result.truncated) {
+              desktop.onMcpResources?.(name, { ...result, resources: result.resources.map(({ name, mimeType }) => ({ name, mimeType })) });
+            }
+          } catch (error) {
+            await desktop.ui?.onEvent({ type: "log", data: `MCP resources unavailable: ${name}: ${error instanceof Error ? error.message : "List failed"}` });
+          }
+        }));
+      }
       return 0;
     }
     const call = desktop.tool!;

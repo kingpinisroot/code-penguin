@@ -355,11 +355,15 @@ test("OpenAI-compatible: retries a network error and recovers", async () => {
       });
     },
   });
+  const statuses = [];
   const response = await provider.chat({
     messages: [{ role: "user", content: "hi" }],
+    onStatus: (status) => statuses.push(status),
   });
   assert.equal(response.content, "recovered");
   assert.equal(attempts, 2);
+  assert.deepEqual(statuses.map(({ phase, attempt }) => [phase, attempt]),
+    [["request", 1], ["retry", 1], ["request", 2]]);
 });
 
 test("OpenAI-compatible: rejects invalid JSON and invalid tool arguments", async (t) => {

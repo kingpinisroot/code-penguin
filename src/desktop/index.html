@@ -136,17 +136,48 @@
                   <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button></div>
                 </details>
               </div>
+              <button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span></button>
               <details id="model-picker">
                 <summary title="Provider and model"><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true">⌄</span></summary>
-                <div class="model-popover unified-picker">
-                  <label for="provider">Provider</label><select id="provider" disabled></select>
-                  <div class="model-effort">
-                    <div><label for="model">Model</label><select id="model" size="5" disabled></select></div>
-                    <div id="reasoning-picker">
-                      <label for="reasoning-mode"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>Reasoning</label>
+                <div class="model-popover runtime-picker">
+                  <div class="picker-head">
+                    <span class="picker-star" aria-hidden="true">★</span>
+                    <label class="sr-only" for="model-search">Search models</label>
+                    <input id="model-search" type="search" placeholder="Search models…" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="picker-columns">
+                    <div class="picker-models">
+                      <div id="runtime-tabs" class="runtime-tabs" role="tablist" aria-label="Runtime"></div>
+                      <div id="model-choices" class="picker-list" role="listbox" aria-label="Models"></div>
+                    </div>
+                    <div class="picker-effort">
+                      <h3 id="effort-title">Reasoning</h3>
+                      <div id="effort-choices" class="picker-list" role="listbox" aria-label="Reasoning effort"></div>
+                      <p id="picker-note" class="runtime-note" role="status" hidden></p>
+                    </div>
+                  </div>
+                  <footer class="picker-foot">
+                    <button id="picker-permission" type="button" class="quiet-button">
+                      <svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg>
+                      <span id="picker-permission-label">Custom</span><span aria-hidden="true">⌃</span>
+                    </button>
+                  </footer>
+                  <div class="picker-state" hidden>
+                    <select id="runtime" disabled><option value="penguin">Code Penguin</option></select>
+                    <div id="codex-selection" class="penguin-selection" hidden>
+                      <select id="codex-model"></select><select id="codex-effort"></select>
+                      <p id="codex-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="antigravity-selection" class="penguin-selection" hidden>
+                      <select id="antigravity-model"></select><select id="antigravity-effort"></select>
+                      <p id="antigravity-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="penguin-selection" class="penguin-selection">
+                      <select id="provider" disabled></select><select id="model" disabled></select>
                       <select id="reasoning-mode" aria-describedby="reasoning-status" disabled></select>
                       <p id="reasoning-status" role="status" hidden></p>
                     </div>
+                    <p id="runtime-note" class="runtime-note" role="status" hidden></p>
                   </div>
                 </div>
               </details>
@@ -154,7 +185,7 @@
               <button id="stop" type="button" class="stop" hidden>Stop</button>
             </div>
           </form>
-          <div class="compose-meta"><button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span><span id="context-label">Context unavailable</span></button><span id="send-hint"></span></div>
+          <div class="compose-meta"><span id="context-label">Context unavailable</span><span id="send-hint"></span></div>
         </div>
       </section>
       <section id="files" class="view sheet" aria-labelledby="files-title" hidden>
@@ -222,7 +253,7 @@
             <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result" aria-live="polite"></div></div>
           </div>
           <div id="mcp-catalog" hidden>
-            <div class="row-actions"><label>Category <select id="mcp-category" disabled></select></label></div>
+            <div class="row-actions"><label>Search <input id="mcp-search" type="search" placeholder="Find an MCP server"></label><label>Category <select id="mcp-category" disabled></select></label></div>
             <p id="mcp-catalog-status" role="status"></p>
             <div id="mcp-catalog-list"></div>
           </div>

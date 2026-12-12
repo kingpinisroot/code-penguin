@@ -1,3 +1,4 @@
+import { mcpCredentialHeader } from "./index.js";
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
 // Protocol: JSON-RPC 2.0, MCP 2024-11-05. Stdio uses one JSON object per line.
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
@@ -10,8 +11,11 @@ import { requestSignal } from "../llm/stream.js";
 
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
-const PROTOCOL_VERSION = "2024-11-05";
+// Sent as the preferred version; a server may negotiate down in initialize.
+const PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_RESOURCE_PAGES = 4;
+const MAX_RESOURCE_RESULTS = 100;
 
 export interface McpContentBlock {
   type: string;
@@ -27,12 +31,19 @@ export interface McpToolResult {
   structuredContent?: Record<string, unknown>;
 }
 
+export interface McpResource {
+  uri: string;
+  name: string;
+  mimeType?: string;
+}
+
 export interface McpClient {
   readonly serverName: string;
   readonly enforcement: EnforcementReport;
   connected: boolean;
   initialize(): Promise<void>;
   listTools(): Promise<ToolSpec[]>;
+  listResources(): Promise<{ resources: McpResource[]; truncated: boolean }>;
   callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
   disconnect(): Promise<void>;
 }
@@ -78,6 +89,7 @@ abstract class BaseMcpClient implements McpClient {
   protected pending = new Map<RpcId, Pending>();
   protected tools: ToolSpec[] = [];
   protected initialized = false;
+  private supportsResources = false;
   protected readonly timeoutMs: number;
   protected readonly clientVersion: string;
   private readonly secrets: string[];
@@ -115,6 +127,7 @@ abstract class BaseMcpClient implements McpClient {
       if (!info || typeof info.protocolVersion !== "string") {
         throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid initialize result`);
       }
+      this.supportsResources = Boolean(asRecord(asRecord(info.capabilities)?.resources));
       await this.sendNotification("notifications/initialized");
       this.connected = true;
       this.initialized = true;
@@ -138,6 +151,34 @@ abstract class BaseMcpClient implements McpClient {
   async listTools(): Promise<ToolSpec[]> {
     this.requireConnected();
     return this.tools.map((tool) => ({ ...tool }));
+  }
+
+  async listResources(): Promise<{ resources: McpResource[]; truncated: boolean }> {
+    this.requireConnected();
+    const resources = new Map<string, McpResource>();
+    let cursor: string | undefined;
+    if (!this.supportsResources) return { resources: [], truncated: false };
+    const seen = new Set<string>();
+    for (let page = 0; page < MAX_RESOURCE_PAGES; page++) {
+      const result = asRecord(await this.sendRequest("resources/list", cursor ? { cursor } : {}));
+      if (!result || !Array.isArray(result.resources)) {
+        throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid resources/list result`);
+      }
+      for (const raw of result.resources) {
+        const resource = asRecord(raw);
+        if (!resource || typeof resource.uri !== "string" || resource.uri.length > 1024 ||
+            typeof resource.name !== "string" || !resource.name.trim()) continue;
+        if (resources.has(resource.uri)) continue;
+        if (resources.size === MAX_RESOURCE_RESULTS) return { resources: [...resources.values()], truncated: true };
+        resources.set(resource.uri, { uri: resource.uri, name: resource.name.slice(0, 200),
+          mimeType: typeof resource.mimeType === "string" ? resource.mimeType.slice(0, 120) : undefined });
+      }
+      cursor = typeof result.nextCursor === "string" && result.nextCursor.length > 0 ? result.nextCursor : undefined;
+      if (!cursor) return { resources: [...resources.values()], truncated: false };
+      if (seen.has(cursor) || cursor.length > 4096) break;
+      seen.add(cursor);
+    }
+    return { resources: [...resources.values()], truncated: true };
   }
 
   async callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
@@ -227,13 +268,19 @@ abstract class BaseMcpClient implements McpClient {
       throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid tools/list result`);
     }
     const tools: ToolSpec[] = [];
+    const names = new Set<string>();
     for (const raw of result.tools) {
       const tool = asRecord(raw);
-      if (!tool || typeof tool.name !== "string" || tool.name.length === 0) continue;
+      if (!tool || typeof tool.name !== "string" || tool.name.length === 0 || names.has(tool.name)) continue;
+      const schema = asRecord(tool.inputSchema);
+      if (!schema || schema.type !== "object" || (schema.properties !== undefined && !isRecord(schema.properties)) ||
+          (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some((name) => typeof name !== "string")))) {
+        continue;
+      }
+      names.add(tool.name);
       tools.push({
-        name: tool.name,
-        description: typeof tool.description === "string" ? tool.description : "",
-        inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : { type: "object", properties: {} },
+        name: tool.name, description: typeof tool.description === "string" ? tool.description : "",
+        inputSchema: schema,
       });
     }
     return tools;
@@ -397,9 +444,14 @@ export class HttpMcpClient extends BaseMcpClient {
     if (server.authType === "header" && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(server.authHeaderName ?? "")) {
       throw new McpProtocolError(`MCP HTTP server "${server.name}" requires a valid auth header name`);
     }
+    const token = server.authToken ?? (server.authTokenEnv ? options.env?.[server.authTokenEnv] ?? process.env[server.authTokenEnv] : undefined);
+    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if ((server.authType || server.authTokenEnv) && url.protocol !== "https:" && !loopback) {
+      throw new McpProtocolError(`MCP HTTP server "${server.name}" requires HTTPS for authentication`);
+    }
     this.addSecrets([
-      server.authToken,
-      server.authTokenEnv ? options.env?.[server.authTokenEnv] ?? process.env[server.authTokenEnv] : undefined,
+      token,
+      server.authType === "basic" && token ? Buffer.from(token, "utf8").toString("base64") : undefined,
       ...Object.entries(server.headers ?? {})
         .filter(([name]) => /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)/i.test(name))
         .map(([, value]) => value),
@@ -441,8 +493,8 @@ export class HttpMcpClient extends BaseMcpClient {
       : undefined);
     if (this.server.authType) {
       if (!token) throw new McpProtocolError(`MCP HTTP server "${this.serverName}" credential is unavailable`);
-      if (this.server.authType === "bearer") headers["Authorization"] = `Bearer ${token}`;
-      else headers[this.server.authType === "api-key" ? "X-API-Key" : this.server.authHeaderName!] = token;
+      const [name, value] = mcpCredentialHeader(this.server.authType, token, this.server.authHeaderName);
+      headers[name] = value;
     }
     if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
     let response: Response;
@@ -473,19 +525,63 @@ export class HttpMcpClient extends BaseMcpClient {
       else if (response.status >= 500) detail = " — server error";
       throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned ${response.status}${detail}`);
     }
+    // Streamable HTTP may answer with SSE that stays open after the response.
+    // Read events incrementally and stop at the matching JSON-RPC id instead
+    // of waiting for the server to close the stream.
+    if (response.headers.get("content-type")?.includes("text/event-stream")) {
+      return this.readSseResponse(response, payload.id);
+    }
     const text = await readBoundedHttpBody(response, this.serverName);
     // A notification may legitimately return 202/204 with an empty body.
     if (text.trim() === "") return undefined;
-    if (response.headers.get("content-type")?.includes("text/event-stream")) {
-      const data = text
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
-        .filter(Boolean);
-      if (data.length === 0) return undefined;
-      return JSON.parse(data[data.length - 1]);
-    }
     return JSON.parse(text);
+  }
+
+  private async readSseResponse(response: Response, id: unknown): Promise<unknown> {
+    if (!response.body) throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned an empty stream`);
+    if (id === undefined) {
+      // A notification needs no response; do not hold the stream open.
+      await response.body.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    let size = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (value) {
+          size += value.length;
+          if (size > MAX_MCP_HTTP_BODY_BYTES) {
+            throw new McpProtocolError(`MCP HTTP server "${this.serverName}" exceeded the ${MAX_MCP_HTTP_BODY_BYTES}-byte response limit`);
+          }
+          buffer += value;
+        }
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() ?? "";
+        if (done && buffer.trim()) events.push(buffer);
+        for (const event of events) {
+          const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart()).join("\n");
+          if (!data) continue;
+          let parsed: unknown;
+          try { parsed = JSON.parse(data); } catch {
+            throw new McpProtocolError(`MCP HTTP server "${this.serverName}" sent an invalid stream event`);
+          }
+          const envelope = asRecord(parsed) as RpcEnvelope | undefined;
+          if (!envelope || envelope.id === undefined || String(envelope.id) !== String(id)) continue;
+          // The caller expects a complete JSON-RPC envelope, exactly as the
+          // non-streaming transport returns it.
+          return this.redactValue(envelope);
+        }
+        if (done) {
+          throw new McpProtocolError(`MCP HTTP server "${this.serverName}" ended the stream before responding`);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
   }
 }
 

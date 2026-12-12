@@ -23,6 +23,8 @@ install -m 755 bin/penguin.js "$app/resources/app/bin/"
 install -d "$app/resources/app/dist/desktop"
 install -m 644 dist/desktop/{server.mjs,app.mjs,index.html,style.css,256.png,brave.svg,geist.woff2,geist-mono.woff2} \
   "$app/resources/app/dist/desktop/"
+install -d "$app/resources/app/dist/desktop/provider-logos"
+install -m 644 dist/desktop/provider-logos/*.svg "$app/resources/app/dist/desktop/provider-logos/"
 tar -xzf dist/code-penguin-tui-linux-x64.tar.gz -C "$app/resources/app" tui
 find "$app/resources/app/dist" -name '*.map' -delete
 for size in 16 32 48 64 128 256; do

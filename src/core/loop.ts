@@ -10,6 +10,7 @@ import {
   type ProviderToolCall,
   type ProviderToolSpec,
   type ProviderRoute,
+  type ProviderStatus,
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
@@ -89,6 +90,8 @@ export interface AgentLoopOptions {
   onAssistantStart?: (turn: number) => void;
   onDelta?: (content: string, turn: number) => void;
   onReasoning?: (turn: number, text: string) => void;
+  /** Provider attempt/retry progress. */
+  onStatus?: (status: ProviderStatus) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
   trackAgents?: boolean;
   /** Keep only the most recent N non-system messages once the conversation grows. */
@@ -175,7 +178,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const tools =
     permissionMode === "plan"
       ? allTools.filter(({ spec }) => plan.isAllowed(spec.name, "plan"))
-      : allTools;
+      // A read-only sandbox can still run read-only shell commands, but there
+      // is no reason to advertise mutation tools that are guaranteed to fail.
+      : sandbox.getMode() === "read-only"
+        ? allTools.filter(({ spec }) => !EDIT_TOOLS.has(spec.name))
+        : allTools;
   const toolSpecs: ProviderToolSpec[] = tools.map(({ spec }) => ({
     name: spec.name,
     description: spec.description,
@@ -260,6 +267,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         signal: opts.signal,
         onDelta: opts.onDelta ? (text) => { noteToken(); opts.onDelta?.(text, turns); } : undefined,
         onReasoning: opts.onReasoning ? (text) => { noteToken(); opts.onReasoning?.(turns, text); } : undefined,
+        onStatus: opts.onStatus,
       }).catch((error: unknown) => {
         if (!opts.signal?.aborted) throw error;
         return undefined;

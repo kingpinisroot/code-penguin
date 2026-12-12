@@ -13,7 +13,7 @@ export interface McpServerDef {
   /** HTTP credential environment variable for portable CLI configuration. */
   authTokenEnv?: string;
   /** HTTP credential use. */
-  authType?: "bearer" | "api-key" | "header";
+  authType?: "bearer" | "basic" | "api-key" | "header";
   authHeaderName?: string;
   /** Stdio credential variable passed only to this server; desktop values are encrypted at rest. */
   authEnv?: string;
@@ -21,3 +21,13 @@ export interface McpServerDef {
 }
 
 export type McpServerConfig = Record<string, McpServerDef>;
+
+/** Build the documented authentication header without normalizing or storing a credential. */
+export function mcpCredentialHeader(kind: NonNullable<McpServerDef["authType"]>, token: string, header?: string): [string, string] {
+  if (kind === "bearer") return ["Authorization", `Bearer ${token}`];
+  if (kind === "basic") {
+    if (!/^[^:\r\n]+:[^\r\n]+$/.test(token)) throw new Error("Basic authentication requires username:password.");
+    return ["Authorization", `Basic ${Buffer.from(token, "utf8").toString("base64")}`];
+  }
+  return [kind === "api-key" ? "X-API-Key" : header!, token];
+}

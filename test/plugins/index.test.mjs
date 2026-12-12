@@ -92,12 +92,12 @@ test("plugin manifests reject unknown permissions and incompatible plugins canno
   const { source, registry } = await fixture();
   const manifestPath = path.join(source, "penguin-plugin.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  manifest.compatibility.minPenguinVersion = "0.3.0";
+  manifest.compatibility.minPenguinVersion = "0.9.0";
   await writeFile(manifestPath, JSON.stringify(manifest));
   const installed = await registry.install(source);
   assert.equal(installed.compatible, false);
   await registry.setPermissions(installed.id, ["tools.register"]);
-  await assert.rejects(registry.setEnabled(installed.id, true), /Requires Penguin 0.3.0 or newer/);
+  await assert.rejects(registry.setEnabled(installed.id, true), /Requires Penguin 0\.9\.0 or newer/);
 });
 
 test("plugin installation rejects symbolic links instead of copying outside files", async () => {

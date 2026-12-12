@@ -288,6 +288,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const beforeNative = requests.length;
   assert.deepEqual((await invoke("/mcp")).servers, [{ name: "bravo", transport: "stdio", disabled: true }]);
   const catalog = await (await send("/api/mcp/catalog?projectId=one")).json();
+  assert.deepEqual(catalog.entries.map(({ id }) => id), ["brave-search", "github", "filesystem", "postgresql", "playwright", "slack", "google-drive", "chrome-devtools", "linear", "notion", "sentry", "memory", "sequential-thinking"]);
+  assert.deepEqual(catalog.entries.filter(({ authentication }) => authentication.type === "oauth").map(({ id }) => id), ["slack", "google-drive", "linear", "notion", "sentry"]);
   assert.deepEqual((await invoke("/mcp catalog")).catalog, catalog);
   assert.equal(catalog.entries[0].installationStatus, "disabled");
   assert.equal(catalog.entries[0].compatibility.runtimeStatus, "unchecked");

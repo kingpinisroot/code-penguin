@@ -1,3 +1,10 @@
+import { mcpCredentialHeader } from "../mcp/index.js";
+import type { RuntimeMcpHttpServer } from "../runtime/agent.js";
+import { capabilityInventory, matchCapabilities } from "../runtime/capabilities.js";
+import { isExternalRuntime, type RuntimePolicy, type RuntimeSelection } from "../runtime/agent.js";
+import { externalRuntimes } from "../runtime/registry.js";
+import { runtimeExecutable } from "../runtime/rpc.js";
+import { externalChatMessage, runExternalChat } from "./external-runs.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -16,8 +23,9 @@ import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactEvent, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { mcpCatalog } from "../mcp/catalog.js";
+import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
@@ -26,7 +34,7 @@ import type { AgentSource, SourceReference } from "../sources.js";
 import { activePluginComponents, PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
 import { discoverCodexSkills } from "../skills/codex.js";
 import { parseSkillMarkdown } from "../plugins/markdown.js";
-import { createRuntimeSandbox } from "../sandbox/manager.js";
+import { createRuntimeSandbox, DEFAULT_DENY_PATHS } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatMessage, chatTimeline, commandCatalog, parseSlashPrompt } from "./chat.js";
@@ -34,7 +42,7 @@ import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun } from "../application/sessionRunLease.js";
 import { ApplicationProviders } from "../application/providers.js";
 import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
-import { derivePermissionPreset, isPermissionPreset, presetApproval, presetSandbox, type PermissionPreset } from "./permissions.js";
+import { derivePermissionPreset, isApprovalMode, isPermissionPreset, isShellMode, resolvePermissionPreset, type ApprovalMode, type PermissionPreset, type ShellMode } from "./permissions.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
@@ -45,6 +53,13 @@ const assets = new Map([
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/code-penguin.png", ["256.png", "image/png"]],
   ["/provider-logos/brave.svg", ["brave.svg", "image/svg+xml"]],
+  ["/provider-logos/github.svg", ["provider-logos/github.svg", "image/svg+xml"]],
+  ["/provider-logos/googledrive.svg", ["provider-logos/googledrive.svg", "image/svg+xml"]],
+  ["/provider-logos/postgresql.svg", ["provider-logos/postgresql.svg", "image/svg+xml"]],
+  ["/provider-logos/linear.svg", ["provider-logos/linear.svg", "image/svg+xml"]],
+  ["/provider-logos/notion.svg", ["provider-logos/notion.svg", "image/svg+xml"]],
+  ["/provider-logos/sentry.svg", ["provider-logos/sentry.svg", "image/svg+xml"]],
+  ["/provider-logos/googlechrome.svg", ["provider-logos/googlechrome.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
   ["/geist-mono.woff2", ["geist-mono.woff2", "font/woff2"]],
 ]);
@@ -60,6 +75,30 @@ function record(value: unknown): Record<string, unknown> {
     throw new RequestError(400, "Expected a JSON object.");
   }
   return value as Record<string, unknown>;
+}
+
+interface PendingOAuth {
+  name: string;
+  workspace: string;
+  verifier: string;
+  client: OAuthClient;
+  metadata: OAuthMetadata;
+  redirectUri: string;
+  resource: string;
+  scope?: string;
+  expires: number;
+}
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g,
+  (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
+
+function oauthPage(response: ServerResponse, status: number, message: string): void {
+  response.writeHead(status, { "Content-Type": "text/html; charset=utf-8" });
+  response.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Code Penguin authorization</title>
+<style>body{font:15px/1.6 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#141d27;color:#d8e0e6}
+main{max-width:34rem;padding:2rem;border:1px solid #2c3b47;border-radius:12px;background:#1a2530}h1{font-size:1.1rem;margin:0 0 .6rem}</style>
+</head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p></main></body></html>`);
 }
 
 async function bodyOf(request: IncomingMessage) {
@@ -206,12 +245,16 @@ interface DesktopOptions {
   profile?: string;
   trustProject?: boolean;
   openWorkspaceFolder?: (directory: string) => Promise<void>;
+  /** Open an authorization URL in the user's browser. */
+  openExternal?: (url: string) => Promise<void>;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
     key(id: string): Promise<string | undefined>;
     keyStorage(): boolean;
     mcpAuthToken(serverName: string, workspace?: string): Promise<string | undefined>;
+    mcpOAuth?(serverName: string, workspace?: string): Promise<OAuthTokens | undefined>;
+    saveMcpOAuth?(serverName: string, tokens: OAuthTokens | null, workspace?: string): Promise<void>;
   };
 }
 
@@ -254,6 +297,16 @@ function activePermissionPreset(prefs: DesktopPreferences, config: PenguinConfig
   );
 }
 
+/** Values a `custom` preset falls back to when it does not pin a mode. */
+function permissionFallback(prefs: DesktopPreferences, config: PenguinConfig): { approval: ApprovalMode; shell: ShellMode } {
+  const approval = prefs.defaults?.permission ?? config.permissions?.mode;
+  const shell = prefs.defaults?.sandbox ?? config.sandbox?.mode;
+  return {
+    approval: isApprovalMode(approval) ? approval : "default",
+    shell: isShellMode(shell) ? shell : "workspace-write",
+  };
+}
+
 function modelSelection(config: PenguinConfig, prefs: DesktopPreferences, saved?: ChatSettings["model"], providerHint?: string, modelHint?: string) {
   const provider = (saved?.provider ?? providerHint ?? prefs.defaults?.provider) || config.model?.provider || "openai-compatible";
   const profile = prefs.providers?.find((item) => item.id === provider);
@@ -290,7 +343,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]> }>();
   const token = randomBytes(32).toString("hex");
   let host = "";
-  let active: { id: string; abort: AbortController } | undefined;
+  let active: { id: string; abort: AbortController; steer?: (text: string) => Promise<boolean> } | undefined;
   let approval: { id: string; decide: (allow: boolean) => void } | undefined;
   let deleting = false;
   const sessionById = async (id: string) => {
@@ -305,6 +358,25 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const lease = await claimSessionRun(penguinHome, sessionId, runId);
     if (!lease.acquired) throw new RequestError(409, "This session already has an active run.");
     return lease.release;
+  };
+  const oauthPending = new Map<string, PendingOAuth>();
+  /** A usable OAuth access token for a server, refreshing and persisting it if needed. */
+  const oauthCredential = async (serverName: string, targetWorkspace: string): Promise<string | undefined> => {
+    const preferences = settings.preferences;
+    if (!preferences?.mcpOAuth) return undefined;
+    let stored: OAuthTokens | undefined;
+    try { stored = await preferences.mcpOAuth(serverName, targetWorkspace); }
+    catch { return undefined; }
+    if (!stored) return undefined;
+    const valid = validAccessToken(stored);
+    if (valid) return valid;
+    if (!stored.refreshToken || !preferences.saveMcpOAuth) return undefined;
+    try {
+      const refreshed = await refreshOAuthTokens(fetch, stored);
+      if (!refreshed) return undefined;
+      await preferences.saveMcpOAuth(serverName, refreshed, targetWorkspace);
+      return refreshed.accessToken;
+    } catch { return undefined; }
   };
 
   const serve = async (request: IncomingMessage, response: ServerResponse) => {
@@ -321,6 +393,35 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const data = await readFile(new URL(file, import.meta.url));
       response.writeHead(200, { "Content-Type": type });
       response.end(data);
+      return;
+    }
+    // OAuth redirect target: the browser has no Penguin token, so this one GET
+    // is authenticated by the single-use, high-entropy state plus PKCE.
+    if (request.method === "GET" && pathname === "/oauth/callback") {
+      const state = searchParams.get("state") ?? "";
+      const pending = oauthPending.get(state);
+      oauthPending.delete(state);
+      if (!pending || pending.expires < Date.now()) {
+        oauthPage(response, 400, "This authorization link expired or was already used. Start again from Code Penguin.");
+        return;
+      }
+      const failure = searchParams.get("error_description") ?? searchParams.get("error");
+      const code = searchParams.get("code");
+      if (failure || !code) {
+        oauthPage(response, 400, `Authorization was not completed${failure ? `: ${failure}` : "."}`);
+        return;
+      }
+      try {
+        const tokens = await exchangeOAuthCode(fetch, {
+          metadata: pending.metadata, code, verifier: pending.verifier, client: pending.client,
+          redirectUri: pending.redirectUri, resource: pending.resource, scope: pending.scope,
+        });
+        if (!settings.preferences?.saveMcpOAuth) throw new Error("The desktop credential store is unavailable.");
+        await settings.preferences.saveMcpOAuth(pending.name, tokens, pending.workspace);
+        oauthPage(response, 200, `Code Penguin is connected to ${pending.name}. You can close this window.`);
+      } catch (error) {
+        oauthPage(response, 400, `Could not finish authorization: ${error instanceof Error ? error.message : "unknown error"}`);
+      }
       return;
     }
     const key = request.headers["x-penguin-token"];
@@ -471,11 +572,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const session = typeof input.session === "string" ? await sessionById(input.session) : undefined;
       const { runWorkspace, runPrefs } = chatContext(input.projectId, session);
       const config = await chatConfig(runWorkspace, runPrefs);
-      const preset = activePermissionPreset(runPrefs, config);
-      const approval = presetApproval(preset) ?? runPrefs.defaults?.permission ?? config.permissions?.mode;
-      const shell = presetSandbox(preset) ?? runPrefs.defaults?.sandbox;
-      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, approval === "plan",
-        shell === "off" || shell === "read-only" || shell === "workspace-write" ? shell : undefined);
+      const resolved = resolvePermissionPreset(activePermissionPreset(runPrefs, config), permissionFallback(runPrefs, config));
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome,
+        resolved.approval === "plan", resolved.shell);
       if (typeof input.path !== "string" || !path.isAbsolute(input.path) || input.path.length > 1024) {
         throw new RequestError(400, "Choose an attachment to preview.");
       }
@@ -497,6 +596,60 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const discovered = await projectSkills(config, plugins, runWorkspace);
       return commandCatalog([...(config.skills ?? []), ...discovered.filter(({ trusted }) => trusted)], plugins);
     };
+    if (pathname === "/api/mcp/oauth/status" && request.method === "GET") {
+      const name = searchParams.get("name") ?? "";
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
+      let stored: OAuthTokens | undefined;
+      try { stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace); } catch { stored = undefined; }
+      json(response, { connected: Boolean(validAccessToken(stored)), expiresAt: stored?.expiresAt,
+        refreshable: Boolean(stored?.refreshToken) });
+      return;
+    }
+    if (pathname === "/api/mcp/oauth" && request.method === "DELETE") {
+      if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to manage OAuth.");
+      const name = searchParams.get("name") ?? "";
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
+      await settings.preferences.saveMcpOAuth(name, null, activeWorkspace);
+      json(response, { disconnected: true });
+      return;
+    }
+    if (pathname === "/api/mcp/oauth/start" && request.method === "POST") {
+      if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to use OAuth.");
+      const { name } = await bodyOf(request);
+      if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
+      const config = await chatConfig(activeWorkspace, activePrefs);
+      const server = config.mcpServers?.[name];
+      if (!server || server.disabled) throw new RequestError(400, "Choose an enabled MCP server.");
+      if (server.transport !== "http" || !server.url) throw new RequestError(400, "OAuth is only available for HTTP MCP servers.");
+      // A stored token may only need a refresh.
+      if (await oauthCredential(name, activeWorkspace)) { json(response, { connected: true }); return; }
+      let probe;
+      try { probe = await probeMcpAuthorization(fetch, server.url); }
+      catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Could not reach the MCP server."); }
+      if (!probe) { json(response, { connected: true, authorizationRequired: false }); return; }
+      let metadata;
+      try { metadata = await discoverOAuth(fetch, probe.metadataUrl); }
+      catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "OAuth discovery failed."); }
+      const redirectUri = `http://127.0.0.1:${new URL(`http://${host}`).port}/oauth/callback`;
+      const scope = server.oauth?.scopes?.length ? server.oauth.scopes.join(" ") : undefined;
+      let client: OAuthClient;
+      try {
+        client = server.oauth?.clientId ? { clientId: server.oauth.clientId }
+          : await registerOAuthClient(fetch, metadata, { redirectUri, scope });
+      } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
+      const { verifier, challenge } = createPkce();
+      const state = createState();
+      for (const [key, pending] of oauthPending) if (pending.expires < Date.now()) oauthPending.delete(key);
+      oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
+        resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
+      const target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
+      let opened = false;
+      if (settings.openExternal) {
+        try { await settings.openExternal(target); opened = true; } catch { opened = false; }
+      }
+      json(response, { authorizationUrl: target, opened });
+      return;
+    }
     if ((request.method === "GET" && pathname === "/api/mcp/catalog") ||
         (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning")) {
       const sessionId = searchParams.get("session");
@@ -531,7 +684,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!settings.preferences) throw new RequestError(409, "Open Code Penguin desktop to refresh a saved provider.");
       const profile = prefs.providers?.find(({ id }) => id === refreshModelsRoute[1]);
       if (!profile) throw new RequestError(404, "Saved provider not found.");
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      // Safe during a run: the active run already resolved its provider.
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
         const discovered = await refreshProviderModelList(profile, settings.preferences.key).catch((error: Error) => {
@@ -584,10 +738,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const config = await chatConfig(runWorkspace, runPrefs);
       const effective = readRuntimeSettings(config.agent, config.projectContext);
       const permissionPreset = activePermissionPreset(runPrefs, config);
-      const configuredShell = runPrefs.defaults?.sandbox || config.sandbox?.mode || "workspace-write";
-      const mode = presetSandbox(permissionPreset) ?? configuredShell;
-      if (mode !== "workspace-write" && mode !== "read-only" && mode !== "off") throw new RequestError(400, "Unknown sandbox mode.");
-      const permissionMode = presetApproval(permissionPreset) ?? runPrefs.defaults?.permission ?? config.permissions?.mode ?? "default";
+      const resolved = resolvePermissionPreset(permissionPreset, permissionFallback(runPrefs, config));
+      const mode = resolved.shell;
+      const permissionMode = resolved.approval ?? "default";
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permissionMode === "plan", mode);
       const effectiveMode = sandbox.getMode();
       const effectiveNetwork = effectiveMode === "off" ? "host" : sandbox.network;
@@ -608,10 +761,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     const sessionPayload = (session: Awaited<ReturnType<typeof sessionById>>) => {
       const { filePath: _filePath, ...data } = session;
-      const events = data.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+      const external = runtimeLink(data.events);
+      const events = data.events.filter((event) => !(event.type === "meta" && (event.id === session.id || event.runtimeLink)));
       const { runPrefs, runWorkspace } = chatContext(undefined, session);
+      const timeline = external ? events.flatMap((event, index) => {
+        const message = externalChatMessage(session.id, event, index);
+        return message ? [message] : [];
+      }) : chatTimeline(session.id, events);
       return {
-        ...data, events, settings: desktopChatSettings(events, runPrefs), timeline: chatTimeline(session.id, events), tokenUsage: summarizeTokenUsage(events),
+        ...data, runtime: external?.runtime ?? "penguin", events, settings: desktopChatSettings(events, runPrefs),
+        timeline, tokenUsage: summarizeTokenUsage(events),
         workspaceFolder: runWorkspace,
       };
     };
@@ -981,7 +1140,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save settings.");
       const update = await bodyOf(request);
       if (update.kind === "providerModelList") throw new RequestError(400, "Use the model list refresh endpoint.");
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      // Configuration changes apply to the next run; the active run captured
+      // its configuration when it started.
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
       try {
         let config: PenguinConfig | undefined;
@@ -999,18 +1160,61 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { saved: true });
       return;
     }
+    if (request.method === "GET" && pathname === "/api/capabilities") {
+      const runtime = searchParams.get("runtime") ?? "all";
+      if (runtime !== "all" && runtime !== "penguin" && !isExternalRuntime(runtime)) throw new RequestError(400, "Choose a supported runtime.");
+      const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
+      const installed = await pluginRegistry.list();
+      const discovered = await projectSkills(config, installed, activeWorkspace);
+      const assigned = new Set(Object.entries(activePrefs.mcp ?? {})
+        .filter(([, server]) => server.shareWithAntigravity === true).map(([name]) => name));
+      const entries = capabilityInventory(config, discovered, installed, assigned);
+      json(response, { entries: runtime === "all" ? entries : matchCapabilities(entries, runtime) });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/runtimes/codex/models") {
+      const sessionId = searchParams.get("session");
+      const session = sessionId ? await sessionById(sessionId) : undefined;
+      const { project, runWorkspace } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      if (!project.workspace) throw new RequestError(400, "Choose a workspace folder first.");
+      const models = await externalRuntimes.codex.models!(runWorkspace);
+      json(response, { models });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/runtimes") {
+      const runtimes = await Promise.all(Object.values(externalRuntimes).map(async ({ id, label, command, loginCommand }) => ({
+        id, label, loginCommand, installed: Boolean(await runtimeExecutable(command)),
+      })));
+      json(response, { runtimes });
+      return;
+    }
     if (request.method === "GET" && pathname === "/api/bootstrap") {
       const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
       const installed = await pluginRegistry.list();
       const selectedModel = modelSelection(config, prefs);
       const permissionPreset = activePermissionPreset(prefs, config);
+      const resolvedPermission = resolvePermissionPreset(permissionPreset, permissionFallback(prefs, config));
       const selectedProfile = prefs.providers?.find((item) => item.id === selectedModel.provider);
       const selectedPreference = modelPreference(selectedProfile, selectedModel.model);
+      const discoveredSkills = await projectSkills(config, installed, activeWorkspace);
+      const capabilities = matchCapabilities(capabilityInventory(config, discoveredSkills, installed), "penguin");
+      const catalogAuth = new Map(mcpCatalog(config.mcpServers ?? {}).entries
+        .map((entry) => [entry.id, entry.authentication.type]));
+      const oauthInfo = new Map<string, { required: boolean; status: string }>();
+      for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
+        if (!server.catalogId || catalogAuth.get(server.catalogId) !== "oauth") continue;
+        let status = "disconnected";
+        try {
+          const stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace);
+          if (stored) status = validAccessToken(stored) ? "connected" : "expired";
+        } catch { status = "unavailable"; }
+        oauthInfo.set(name, { required: true, status });
+      }
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
         native: Boolean(settings.preferences),
-        capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder) },
+        capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder), activeCount: capabilities.length },
         preferences: {
           providers: prefs.providers?.map((profile) => {
             const { id, label, baseUrl, models, hasKey, modelPreferences } = profile;
@@ -1028,8 +1232,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         defaults: {
           provider: selectedModel.provider, model: selectedModel.model,
           cliProvider: config.model?.provider, cliModel: config.model?.name,
-          permission: presetApproval(permissionPreset) ?? prefs.defaults?.permission ?? config.permissions?.mode,
-          sandbox: presetSandbox(permissionPreset) ?? prefs.defaults?.sandbox ?? config.sandbox?.mode,
+          permission: resolvedPermission.approval,
+          sandbox: resolvedPermission.shell,
           maxTurns: prefs.defaults?.maxTurns || String(config.maxTurns ?? 50),
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
         },
@@ -1050,6 +1254,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           const custom = Object.hasOwn(activePrefs.mcp ?? {}, name) ? activePrefs.mcp?.[name] : undefined;
           return {
             name, transport: value.transport, disabled: Boolean(value.disabled), custom: Boolean(custom), catalogId: value.catalogId,
+            shareWithAntigravity: custom?.shareWithAntigravity === true,
+            ...(oauthInfo.get(name) ? { oauth: true, oauthStatus: oauthInfo.get(name)?.status } : {}),
             credentialSource: custom?.authToken ? "keyring" : value.authEnv || value.authTokenEnv ? "environment"
               : value.authType ? "required" : value.headers && Object.keys(value.headers).length ? "configured" : "none",
             ...(custom?.transport === "http"
@@ -1057,8 +1263,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               : { command: custom?.command, args: custom?.args, authEnv: custom?.authEnv, hasAuth: Boolean(custom?.authToken) }),
           };
         }),
-        skills: [...(config.skills ?? []), ...(await projectSkills(config, installed, activeWorkspace))
-          .map(({ instructions: _instructions, ...skill }) => skill)],
+        skills: [...(config.skills ?? []), ...discoveredSkills.map(({ instructions: _instructions, ...skill }) => skill)],
         hooks: config.hooks ?? [],
       });
       return;
@@ -1212,6 +1417,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const [, id, action] = branchRoute;
       const input = await bodyOf(request);
       const source = await sessionById(id);
+      if (runtimeLink(source.events)) throw new RequestError(400, "Change this conversation in its original runtime.");
       const wholeChat = action === "fork" && input.eventIndex === undefined;
       const index = input.eventIndex as number;
       const selectedEvent = source.events[index];
@@ -1334,6 +1540,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { stopping: true });
       return;
     }
+    if (request.method === "POST" && pathname === "/api/steer") {
+      const { id, text } = await bodyOf(request);
+      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.");
+      if (!active.steer) throw new RequestError(400, "The selected runtime does not accept steering.");
+      if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 32 * 1024) {
+        throw new RequestError(400, "Enter guidance under 32 KiB.");
+      }
+      if (!await active.steer(text.trim())) throw new RequestError(409, "The runtime no longer accepts input for this turn.");
+      json(response, { steered: true });
+      return;
+    }
     const regenerateRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/regenerate$/i);
     const isChatRun = pathname === "/api/run" || Boolean(regenerateRoute);
     if (request.method !== "POST" || !(isChatRun || pathname === "/api/tool" || pathname === "/api/tools")) {
@@ -1344,6 +1561,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     let continueSession = Boolean(regenerateRoute) || input.continueSession === true;
     const requestedId = regenerateRoute?.[1] ?? input.session;
     const requestedSession = isChatRun && typeof requestedId === "string" ? await sessionById(requestedId) : undefined;
+    const savedRuntime = requestedSession && runtimeLink(requestedSession.events);
+    const requestedRuntime = input.runtime ?? savedRuntime?.runtime ?? "penguin";
+    if (requestedRuntime !== "penguin" && (!isChatRun || !isExternalRuntime(requestedRuntime))) {
+      throw new RequestError(400, "Choose a supported chat runtime.");
+    }
+    if (requestedSession && requestedRuntime !== (savedRuntime?.runtime ?? "penguin")) {
+      throw new RequestError(400, "Start a new chat to change its runtime.");
+    }
+    const external = isExternalRuntime(requestedRuntime) ? externalRuntimes[requestedRuntime] : undefined;
+    if (external && (regenerateRoute || continueSession)) {
+      throw new RequestError(400, "Send a follow-up to continue this runtime conversation.");
+    }
     let regenerateAt: number | undefined;
     if (regenerateRoute) {
       if (!Number.isInteger(input.eventIndex) || !requestedSession || !isResponseAnchor(requestedSession.events[Number(input.eventIndex)])) {
@@ -1355,6 +1584,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
     }
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
+    let mcpProbe: string | undefined;
+    if (pathname === "/api/tools" && input.mcpServer !== undefined) {
+      const config = await chatConfig(runWorkspace, runPrefs);
+      if (typeof input.mcpServer !== "string" || !Object.hasOwn(config.mcpServers ?? {}, input.mcpServer) ||
+          config.mcpServers?.[input.mcpServer].disabled) {
+        throw new RequestError(400, "Choose an enabled MCP server to check.");
+      }
+      mcpProbe = input.mcpServer;
+    }
     const savedChat = desktopChatSettings(requestedSession?.events ?? [], runPrefs);
     if (input.reasoning !== undefined && !isReasoningMode(input.reasoning)) {
       throw new RequestError(400, "Choose a supported reasoning effort.");
@@ -1377,7 +1615,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       if (!continueSession) {
         const slash = parseSlashPrompt(prompt);
-        if (slash) {
+        if (slash && external) {
+          if (slash.name !== "continue" || !requestedSession) throw new RequestError(400, "Use a regular message in this runtime.");
+          prompt = slash.args || "Continue from where you left off.";
+        } else if (slash) {
           const selectedCommand = (await commandsFor(runWorkspace, runPrefs)).find(({ name }) => name === slash.name);
           if (!selectedCommand) throw new RequestError(400, `Unknown or unavailable command: /${slash.name}.`);
           command = { name: selectedCommand.name, skillId: selectedCommand.skillId };
@@ -1438,6 +1679,43 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         throw new RequestError(400, "The prompt and attachments exceed the message size limit.");
       }
     }
+    let externalPolicy: RuntimePolicy | undefined;
+    let externalSelection: RuntimeSelection | undefined;
+    if (external) {
+      externalSelection = chatSettings(requestedSession?.events ?? []).runtimeSelection;
+      if (input.runtimeSelection !== undefined) {
+        const selection = record(input.runtimeSelection);
+        if (typeof selection.model !== "string" || selection.model.length > 200 ||
+            typeof selection.effort !== "string" || !/^[a-zA-Z0-9_.-]{1,80}$/.test(selection.effort)) {
+          throw new RequestError(400, "Choose a valid runtime model and reasoning effort.");
+        }
+        externalSelection = { model: selection.model, effort: selection.effort };
+      }
+    }
+    if (external) {
+      if (!project.workspace || (savedRuntime && requestedSession?.workspace !== runWorkspace)) {
+        throw new RequestError(400, "Choose the original workspace folder for this runtime conversation.");
+      }
+      const config = await chatConfig(runWorkspace, runPrefs);
+      if (config.sandbox?.denyPaths?.some((entry) => !DEFAULT_DENY_PATHS.includes(entry)) || config.sandbox?.readPaths?.length) {
+        throw new RequestError(400, "This project uses custom Penguin sandbox paths. Use the Penguin runtime here.");
+      }
+      const preset = isPermissionPreset(input.permissionPreset)
+        ? input.permissionPreset
+        : chatSettings(requestedSession?.events ?? []).permissionPreset ?? activePermissionPreset(runPrefs, config);
+      if (!isPermissionPreset(preset)) throw new RequestError(400, "Choose a supported permission preset.");
+      const resolved = resolvePermissionPreset(preset, permissionFallback(runPrefs, config));
+      // Both vendor runtimes receive the same policy semantics: read-only,
+      // workspace-scoped, or unrestricted.
+      externalPolicy = resolved.shell === "off" ? "full-access"
+        : resolved.shell === "read-only" ? "read-only" : "workspace-write";
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, true);
+      for (const attachment of messageAttachments) {
+        try {
+          await resolveAllowedToolPath(runWorkspace, attachment.path, (file) => sandbox.isToolPathDenied(file));
+        } catch { throw new RequestError(400, "Attach only files or folders allowed within the active workspace."); }
+      }
+    }
     const runMemory = memoryForProject(project, runWorkspace);
     const argv = ["run", `--cwd=${runWorkspace}`, ...sharedFlags];
     const overrides = {
@@ -1450,17 +1728,21 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         throw new RequestError(400, "Choose a supported permission preset.");
       }
       const config = await chatConfig(runWorkspace, runPrefs);
-      permissionPreset = isPermissionPreset(input.permissionPreset)
-        ? input.permissionPreset : activePermissionPreset(runPrefs, config);
-      const approval = presetApproval(permissionPreset);
-      if (approval) overrides["permission-mode"] = approval;
-      else if (runPrefs.defaults?.permission) overrides["permission-mode"] = runPrefs.defaults.permission;
-      const shell = presetSandbox(permissionPreset);
-      if (shell) overrides.sandbox = shell;
-      // full-access and custom keep the saved shell isolation instead of broadening it.
+      const requested = isPermissionPreset(input.permissionPreset) ? input.permissionPreset : undefined;
+      permissionPreset = requested ?? activePermissionPreset(runPrefs, config);
+      const resolved = resolvePermissionPreset(permissionPreset, permissionFallback(runPrefs, config));
+      if (requested) {
+        // The composer preset is the user's choice for this run.
+        overrides["permission-mode"] = resolved.approval;
+        overrides.sandbox = resolved.shell;
+      } else {
+        // API clients that pass explicit options keep them.
+        if (overrides["permission-mode"] === undefined) overrides["permission-mode"] = resolved.approval;
+        if (overrides.sandbox === undefined) overrides.sandbox = resolved.shell;
+      }
     }
     let runReasoning: ReturnType<typeof reasoningStatus> | undefined;
-    if (isChatRun) {
+    if (isChatRun && !external) {
       const config = await chatConfig(runWorkspace, runPrefs);
       const selection = modelSelection(config, runPrefs, savedChat.model,
         typeof overrides.provider === "string" ? overrides.provider : undefined,
@@ -1472,17 +1754,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
     }
     if (readOnlyCommand) overrides["permission-mode"] = "plan";
-    if (savedChat.model) {
+    if (!external && savedChat.model) {
       assertModelSelection(runPrefs, savedChat.model.provider, savedChat.model.model);
       Object.assign(overrides, savedChat.model);
       delete overrides["base-url"];
     }
     let providerTarget: ProviderTarget | undefined;
-    if (savedChat.model?.connection) {
+    if (!external && savedChat.model?.connection) {
       providerTarget = new ApplicationProviders(penguinHome, process.env).target(await chatConfig(runWorkspace, runPrefs), savedChat.model);
     }
     const selection = overrides.provider ?? runPrefs.defaults?.provider;
-    const selected = runPrefs.providers?.find((item) => item.id === selection);
+    const selected = external ? undefined : runPrefs.providers?.find((item) => item.id === selection);
     if (selected && !providerTarget) {
       if (overrides.model && !selected.models.includes(String(overrides.model))) {
         throw new RequestError(400, "Choose a saved model for this provider.");
@@ -1546,13 +1828,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (abort.signal.aborted) return Promise.resolve(false);
         return new Promise((resolve) => {
           const approvalId = randomUUID();
-          const deny = () => decide(false);
-          const timeout = setTimeout(deny, 300_000);
-          function decide(allow: boolean) {
+          const deny = () => decide(false, "aborted");
+          const timeout = setTimeout(() => decide(false, "expired"), 300_000);
+          function decide(allow: boolean, reason?: "expired" | "aborted") {
             clearTimeout(timeout);
             abort.signal.removeEventListener("abort", deny);
             approval = undefined;
-            send("approval_closed", { id: approvalId, allow });
+            send("approval_closed", { id: approvalId, allow, ...(reason ? { reason } : {}) });
             resolve(allow);
           }
           approval = { id: approvalId, decide };
@@ -1561,109 +1843,165 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         });
       };
 
-      // Decrypt MCP credentials only when preparing the runtime connection.
-      const runOverrides = desktopOverrides(runPrefs);
-      const mcpServers = { ...runOverrides.mcpServers };
-      if (settings.preferences) {
-        for (const [name, server] of Object.entries(mcpServers)) {
-          const httpAuth = server.transport === "http" && server.authType;
-          const stdioAuth = server.transport === "stdio" && server.authEnv;
-          if (!server.disabled && server.authToken && (httpAuth || stdioAuth)) {
+      if (external && externalPolicy) {
+        const mcpServers: RuntimeMcpHttpServer[] = [];
+        const secrets: string[] = [];
+        if (external.id === "antigravity") {
+          for (const [name, server] of Object.entries(runPrefs.mcp ?? {})) {
+            if (server.disabled || !server.shareWithAntigravity || server.transport !== "http" || !server.url) continue;
+            const url = new URL(server.url);
+            if (url.protocol !== "https:" || url.username || url.password) continue;
+            const headers: RuntimeMcpHttpServer["headers"] = [];
+            const oauthToken = await oauthCredential(name, runWorkspace);
+            if (oauthToken) {
+              headers.push({ name: "Authorization", value: `Bearer ${oauthToken}` });
+              secrets.push(oauthToken);
+            } else if (server.authType) {
+              const token = await settings.preferences?.mcpAuthToken(name, runWorkspace).catch(() => undefined);
+              if (!token) throw new RequestError(400, `Unlock the saved credential for MCP server ${name}.`);
+              const [header, value] = mcpCredentialHeader(server.authType, token, server.authHeaderName);
+              headers.push({ name: header, value });
+              secrets.push(token, value);
+              if (server.authType === "basic") secrets.push(Buffer.from(token, "utf8").toString("base64"));
+            }
+            mcpServers.push({ type: "http", name, url: url.href, headers });
+          }
+        }
+        await runExternalChat({
+          runtime: external, policy: externalPolicy, workspace: runWorkspace, penguinHome, session: requestedSession,
+          projectId, signal: abort.signal, prompt, attachments: messageAttachments, selection: externalSelection, mcpServers, secrets, responseId: responseId(1), send,
+          permissionPreset,
+          claimSession: async (sessionId) => { release ??= await claimSession(sessionId, id); },
+          registerSteer: (handler) => {
+            if (active) active.steer = handler;
+            send(handler ? "steer_ready" : "steer_closed", { id });
+          },
+          canEdit: async (file) => {
+            const config = await chatConfig(runWorkspace, runPrefs);
+            const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
             try {
-              const decrypted = await settings.preferences.mcpAuthToken(name, runWorkspace);
-              if (!decrypted) throw new Error("Save a credential for this server.");
-              mcpServers[name] = httpAuth
-                ? { ...server, authToken: decrypted }
-                : { ...server, authToken: undefined, env: { ...server.env, [server.authEnv!]: decrypted } };
-            } catch {
-              mcpServers[name] = { ...server, authToken: undefined, disabled: true };
-              if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
-              send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
+              const target = await resolveAllowedToolPath(runWorkspace, file, (item) => sandbox.isToolPathDenied(item));
+              await sandbox.validateWritePath(target);
+              return true;
+            } catch { return false; }
+          },
+          approve: (request) => approval ? Promise.resolve(false) : approveTool(request),
+        });
+        code = 0;
+      } else {
+        // Decrypt MCP credentials only when preparing the runtime connection.
+        const runOverrides = desktopOverrides(runPrefs);
+        const mcpServers = { ...runOverrides.mcpServers };
+        if (settings.preferences) {
+          for (const [name, server] of Object.entries(mcpServers)) {
+            if (mcpProbe && name !== mcpProbe) continue;
+            const httpAuth = server.transport === "http" && server.authType;
+            const stdioAuth = server.transport === "stdio" && server.authEnv;
+            if (!server.disabled && server.authToken && (httpAuth || stdioAuth)) {
+              try {
+                const decrypted = await settings.preferences.mcpAuthToken(name, runWorkspace);
+                if (!decrypted) throw new Error("Save a credential for this server.");
+                mcpServers[name] = httpAuth
+                  ? { ...server, authToken: decrypted }
+                  : { ...server, authToken: undefined, env: { ...server.env, [server.authEnv!]: decrypted } };
+              } catch {
+                mcpServers[name] = { ...server, authToken: undefined, disabled: true };
+                if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
+                send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
+              }
+            }
+            if (!server.disabled && server.transport === "http") {
+              // OAuth tokens live in the credential store, not in the config.
+              const oauthToken = await oauthCredential(name, runWorkspace);
+              if (oauthToken) mcpServers[name] = { ...mcpServers[name], authType: "bearer", authToken: oauthToken };
             }
           }
         }
-      }
-      const finalOverrides = { ...runOverrides, mcpServers };
-      const history = requestedSession ? messagesFromEvents(requestedSession.events, regenerateAt) : [];
-      const attachments = new Map([
-        ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
-      ].map((source) => [source.path, source]));
-      const sources = agentSources(project.sources, [...attachments.values()]);
+        const finalOverrides = { ...runOverrides, mcpServers };
+        const history = requestedSession ? messagesFromEvents(requestedSession.events, regenerateAt) : [];
+        const attachments = new Map([
+          ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
+        ].map((source) => [source.path, source]));
+        const sources = agentSources(project.sources, [...attachments.values()]);
 
-      code = await main({
-        argv,
-        stdout: output((line) => {
-          const message = parseLine(line);
-          send(String(message.type ?? "tools"), message);
-        }),
-        stderr: output((line) => {
-          const message = parseLine(line);
-          send(String(message.type ?? "log"), message.error ?? message.data ?? line);
-        }),
-        desktop: {
-          ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
-          approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt, initialTool,
-          permissionPreset,
-          reasoning: runReasoning?.effective,
-          persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
-          // If the UI shows a concrete effort, the request must either send it
-          // or fail clearly; never drop it silently.
-          requireReasoningEffort: runReasoning?.effective !== "default",
-          listTools: pathname === "/api/tools",
-          onMcpConnection: (name, status) => send("mcp_connection", { name, status }),
-          providerTarget,
-          fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
-          providerName: selected?.label,
-          overrides: finalOverrides,
-          onAssistantStart: (turn) => {
-            lastReasoning = "";
-            send("message_start", { responseId: responseId(turn), sessionId, role: "assistant" });
-          },
-          onReasoning: (turn, text) => {
-            const next = redactStreamingReasoning(text);
-            if (next === lastReasoning) return;
-            const update = lastReasoning && next.startsWith(lastReasoning)
-              ? { delta: next.slice(lastReasoning.length) } : { text: next };
-            lastReasoning = next;
-            send("message_reasoning", { responseId: responseId(turn), ...update });
-          },
-          onVariant: (eventIndex) => send("variant_committed", { eventIndex }),
-          onPreviewMessage: (event, turn) => {
-            if (!sessionId) return;
-            const view = chatMessage(sessionId, redactEvent(event), 0, false);
-            if (!view) return;
-            const { id: _id, eventIndex: _index, ...preview } = view;
-            send("message", { ...preview, actions: [], preview: true, responseId: responseId(turn) });
-          },
-          onDelta: (delta, turn) => {
-            send("delta", delta);
-            send("message_delta", { responseId: responseId(turn), delta });
-          },
-          onResponse: (metadata: ResponseMetadata) => send("model_usage", {
-            ...metadata, providerName: metadata.providerName || metadata.providerId,
+        code = await main({
+          argv,
+          stdout: output((line) => {
+            const message = parseLine(line);
+            send(String(message.type ?? "tools"), message);
           }),
-          onSession: async (savedId) => {
-            release ??= await claimSession(savedId, id);
-            sessionId = savedId;
-            send("session", savedId);
+          stderr: output((line) => {
+            const message = parseLine(line);
+            send(String(message.type ?? "log"), message.error ?? message.data ?? line);
+          }),
+          desktop: {
+            ui: { async onEvent(event) { if (event.type !== "agent_thought") send(event.type, event.data); } },
+            approveTool, signal: abort.signal, agents, tool, continueSession, command, regenerateAt, initialTool,
+            permissionPreset,
+            reasoning: runReasoning?.effective,
+            persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
+            // If the UI shows a concrete effort, the request must either send it
+            // or fail clearly; never drop it silently.
+            requireReasoningEffort: runReasoning?.effective !== "default",
+            listTools: pathname === "/api/tools",
+            mcpProbe,
+            onMcpConnection: (name, status) => send("mcp_connection", { name, status }),
+            onMcpResources: (name, result) => send("mcp_resources", { name, ...result }),
+            providerTarget,
+            fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
+            providerName: selected?.label,
+            overrides: finalOverrides,
+            onAssistantStart: (turn) => {
+              lastReasoning = "";
+              send("message_start", { responseId: responseId(turn), sessionId, role: "assistant" });
+            },
+            onReasoning: (turn, text) => {
+              const next = redactStreamingReasoning(text);
+              if (next === lastReasoning) return;
+              const update = lastReasoning && next.startsWith(lastReasoning)
+                ? { delta: next.slice(lastReasoning.length) } : { text: next };
+              lastReasoning = next;
+              send("message_reasoning", { responseId: responseId(turn), ...update });
+            },
+            onStatus: (status) => send("run_status", status),
+            onVariant: (eventIndex) => send("variant_committed", { eventIndex }),
+            onPreviewMessage: (event, turn) => {
+              if (!sessionId) return;
+              const view = chatMessage(sessionId, redactEvent(event), 0, false);
+              if (!view) return;
+              const { id: _id, eventIndex: _index, ...preview } = view;
+              send("message", { ...preview, actions: [], preview: true, responseId: responseId(turn) });
+            },
+            onDelta: (delta, turn) => {
+              send("delta", delta);
+              send("message_delta", { responseId: responseId(turn), delta });
+            },
+            onResponse: (metadata: ResponseMetadata) => send("model_usage", {
+              ...metadata, providerName: metadata.providerName || metadata.providerId,
+            }),
+            onSession: async (savedId) => {
+              release ??= await claimSession(savedId, id);
+              sessionId = savedId;
+              send("session", savedId);
+            },
+            onMessage: ({ event, eventIndex, hasPreviousUser, turn }) => {
+              if (!sessionId) return;
+              const message = chatMessage(sessionId, event, eventIndex, hasPreviousUser);
+              if (!message) return;
+              if (message.role === "assistant") assistantEventIndex = eventIndex;
+              send("message", {
+                ...message,
+                ...(turn !== undefined ? { responseId: responseId(turn) } : {}),
+                ...(message.role === "tool" ? { assistantEventIndex } : {}),
+              });
+            },
+            sources,
+            messageAttachments,
+            projectId,
+            memoryDirectory: runMemory.manager.getBrainPath(),
           },
-          onMessage: ({ event, eventIndex, hasPreviousUser, turn }) => {
-            if (!sessionId) return;
-            const message = chatMessage(sessionId, event, eventIndex, hasPreviousUser);
-            if (!message) return;
-            if (message.role === "assistant") assistantEventIndex = eventIndex;
-            send("message", {
-              ...message,
-              ...(turn !== undefined ? { responseId: responseId(turn) } : {}),
-              ...(message.role === "tool" ? { assistantEventIndex } : {}),
-            });
-          },
-          sources,
-          messageAttachments,
-          projectId,
-          memoryDirectory: runMemory.manager.getBrainPath(),
-        },
-      });
+        });
+      }
     } catch (error) {
       if (!response.headersSent) throw error;
       send("error", error instanceof Error ? error.message : String(error));

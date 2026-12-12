@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ProviderHttpError, ProviderNetworkError, ProviderResponseError } from "./errors.js";
-import { ConfigError, type LlmProvider, type ProviderRoute } from "./provider.js";
+import { ConfigError, type LlmProvider, type ProviderRoute, type ProviderStatus } from "./provider.js";
 
 export interface ProviderTarget {
   id: string;
@@ -83,10 +83,13 @@ function retryDelay(attempt: number, backoffMs: number, error: unknown): number 
 export async function retryProviderRequest<T>(run: (markVisible: () => void) => Promise<T>,
   retries: number, backoffMs: number, signal?: AbortSignal,
   sleep: (ms: number) => Promise<void> = (ms) => delay(ms, undefined, { signal }).then(() => undefined),
+  onStatus?: (status: ProviderStatus) => void,
 ): Promise<T> {
   let visible = false;
+  const maxAttempts = retries + 1;
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
+    onStatus?.({ phase: "request", attempt: attempt + 1, maxAttempts });
     try { return await run(() => { visible = true; }); }
     catch (error) {
       if (visible || signal?.aborted || !isRetryable(error)) throw error;
@@ -103,6 +106,8 @@ export async function retryProviderRequest<T>(run: (markVisible: () => void) => 
         throw error;
       }
       const wait = retryDelay(attempt, backoffMs, error);
+      onStatus?.({ phase: "retry", attempt: attempt + 1, maxAttempts, delayMs: wait,
+        message: error instanceof Error ? error.message : String(error) });
       if (wait > 0) await sleep(wait);
     }
   }

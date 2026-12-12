@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { test } from "node:test";
+
+import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode,
+  probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken } from "../../src/mcp/oauth.ts";
+
+async function mockAuthorizationServer(t) {
+  const seen = { registration: undefined, token: [] };
+  let origin = "";
+  let challenge = "";
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, origin);
+    const send = (status, body) => {
+      response.writeHead(status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(body));
+    };
+    if (url.pathname === "/mcp") {
+      if (request.headers.authorization !== "Bearer access-1") {
+        response.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
+        response.end();
+      } else {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const input = JSON.parse(Buffer.concat(chunks).toString());
+        send(200, { jsonrpc: "2.0", id: input.id, result: { protocolVersion: "2024-11-05", capabilities: {} } });
+      }
+      return;
+    }
+    if (url.pathname === "/.well-known/oauth-protected-resource") {
+      send(200, { resource: `${origin}/mcp`, authorization_servers: [origin] });
+      return;
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      send(200, { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`,
+        registration_endpoint: `${origin}/register`, code_challenge_methods_supported: ["S256"] });
+      return;
+    }
+    if (url.pathname === "/register") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      seen.registration = JSON.parse(Buffer.concat(chunks).toString());
+      send(200, { client_id: "client-1", token_endpoint_auth_method: "none" });
+      return;
+    }
+    if (url.pathname === "/token") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const form = new URLSearchParams(Buffer.concat(chunks).toString());
+      seen.token.push(Object.fromEntries(form));
+      if (form.get("grant_type") === "authorization_code") {
+        assert.equal(form.get("code"), "code-1");
+        assert.equal(form.get("client_id"), "client-1");
+        assert.equal(form.get("redirect_uri"), "http://127.0.0.1:1234/oauth/callback");
+        assert.equal(form.get("resource"), `${origin}/mcp`);
+        const { createHash } = await import("node:crypto");
+        assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"), challenge);
+        send(200, { access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600, token_type: "Bearer", scope: "read" });
+      } else {
+        assert.equal(form.get("grant_type"), "refresh_token");
+        assert.equal(form.get("refresh_token"), "refresh-1");
+        send(200, { access_token: "access-2", expires_in: 3600, token_type: "Bearer" });
+      }
+      return;
+    }
+    send(404, { error: "not found" });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  origin = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return { origin, seen, setChallenge: (value) => { challenge = value; } };
+}
+
+test("MCP OAuth discovers metadata, registers a PKCE client and refreshes tokens", async (t) => {
+  const fixture = await mockAuthorizationServer(t);
+  const probe = await probeMcpAuthorization(fetch, `${fixture.origin}/mcp`);
+  assert.equal(probe.resource, `${fixture.origin}/mcp`);
+  const metadata = await discoverOAuth(fetch, probe.metadataUrl);
+  assert.equal(metadata.authorizationEndpoint, `${fixture.origin}/authorize`);
+  assert.equal(metadata.tokenEndpoint, `${fixture.origin}/token`);
+  assert.equal(metadata.registrationEndpoint, `${fixture.origin}/register`);
+
+  const { verifier, challenge } = createPkce();
+  fixture.setChallenge(challenge);
+  assert.match(verifier, /^[A-Za-z0-9_-]{43,128}$/);
+  const client = await registerOAuthClient(fetch, metadata, {
+    redirectUri: "http://127.0.0.1:1234/oauth/callback", scope: "read",
+  });
+  assert.equal(client.clientId, "client-1");
+  assert.deepEqual(fixture.seen.registration.redirect_uris, ["http://127.0.0.1:1234/oauth/callback"]);
+  assert.equal(fixture.seen.registration.token_endpoint_auth_method, "none");
+
+  const state = createState();
+  assert.ok(state.length >= 32);
+  const target = new URL(authorizationUrl(metadata, {
+    clientId: client.clientId, redirectUri: "http://127.0.0.1:1234/oauth/callback",
+    state, challenge, scope: "read", resource: probe.resource,
+  }));
+  assert.equal(target.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(target.searchParams.get("code_challenge"), challenge);
+  assert.equal(target.searchParams.get("resource"), `${fixture.origin}/mcp`);
+  assert.equal(target.searchParams.get("scope"), "read");
+  assert.equal(target.searchParams.get("state"), state);
+
+  const tokens = await exchangeOAuthCode(fetch, {
+    metadata, code: "code-1", verifier, client,
+    redirectUri: "http://127.0.0.1:1234/oauth/callback", resource: probe.resource, scope: "read",
+  });
+  assert.equal(tokens.accessToken, "access-1");
+  assert.equal(tokens.refreshToken, "refresh-1");
+  assert.equal(tokens.scope, "read");
+  assert.equal(validAccessToken(tokens), "access-1");
+  assert.equal(validAccessToken({ ...tokens, expiresAt: Date.now() - 1000 }), undefined);
+
+  const refreshed = await refreshOAuthTokens(fetch, { ...tokens, expiresAt: Date.now() - 1000 });
+  assert.equal(refreshed.accessToken, "access-2");
+  assert.equal(refreshed.refreshToken, "refresh-1", "the old refresh token is retained when none is returned");
+  assert.equal(fixture.seen.token.length, 2);
+});
+
+test("OAuth refuses insecure endpoints and non-loopback cleartext", async () => {
+  await assert.rejects(probeMcpAuthorization(fetch, "http://example.com/mcp"), /HTTPS/);
+  await assert.rejects(discoverOAuth(fetch, "http://example.com/.well-known/oauth-protected-resource"), /HTTPS/);
+  await assert.rejects(registerOAuthClient(fetch, {
+    authorizationEndpoint: "https://example.com/authorize", tokenEndpoint: "https://example.com/token",
+    authorizationServer: "https://example.com",
+  }, { redirectUri: "http://127.0.0.1:1/callback" }), /pre-registered client/);
+});

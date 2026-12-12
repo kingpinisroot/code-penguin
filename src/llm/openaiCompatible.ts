@@ -124,7 +124,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       ...req,
       onDelta: req.onDelta && ((text) => { if (text) markVisible(); req.onDelta!(text); }),
       onReasoning: req.onReasoning && ((text) => { if (text) markVisible(); req.onReasoning!(text); }),
-    }), this.maxRetries, this.retryDelayMs, req.signal);
+    }), this.maxRetries, this.retryDelayMs, req.signal, undefined, req.onStatus);
   }
 
   private async postOnce(

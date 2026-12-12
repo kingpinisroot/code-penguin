@@ -1,3 +1,4 @@
+import { isExternalRuntime, type RuntimeConfiguration, type RuntimeLink, type RuntimeSelection } from "../runtime/agent.js";
 // PENGUIN: robust JSONL session store.
 // One `<id>.jsonl` per session under <penguinHome>/sessions.
 // Line 1 is the session meta; subsequent lines are events.
@@ -30,6 +31,8 @@ export interface ChatSettings {
   /** Desktop permission preset chosen for this chat. */
   permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
   compact?: boolean;
+  runtimeSelection?: RuntimeSelection;
+  runtimeConfiguration?: RuntimeConfiguration;
 }
 
 export interface SessionEvent {
@@ -59,6 +62,16 @@ export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
   for (const event of events) if (event.type === "meta" && event.chatSettings) Object.assign(settings, event.chatSettings);
   if (settings.model?.provider === "mock") settings.model = null;
   return settings;
+}
+
+export function runtimeLink(events: readonly SessionEvent[]): RuntimeLink | undefined {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    const link = event.type === "meta" ? (event.runtimeLink as Partial<RuntimeLink> | undefined) : undefined;
+    if (link && isExternalRuntime(link.runtime) && typeof link.threadId === "string" && link.threadId) {
+      return { runtime: link.runtime, threadId: link.threadId };
+    }
+  }
 }
 
 export interface SessionUsage {
@@ -434,6 +447,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
 /** Create a new append-only session that keeps a selected prefix of another chat. */
 export async function createSessionBranch(options: CreateSessionBranchOptions): Promise<Session> {
   const { source, eventCount, branchType, branchFromEventIndex, penguinHome, title } = options;
+  if (runtimeLink(source.events)) throw new Error("Branch this conversation in its original runtime.");
   const sourceEvents = source.events.filter((event) => !(event.type === "meta" && event.id === source.id));
   if (!Number.isInteger(eventCount) || eventCount < 0 || eventCount > sourceEvents.length ||
       (branchFromEventIndex === undefined
@@ -523,6 +537,7 @@ export function sessionHistoryActions(events: readonly SessionEvent[]) {
 
 /** Hide or restore one conversation turn without changing event indices. */
 export async function revertSessionTurn(session: Session, direction: "undo" | "redo"): Promise<string> {
+  if (runtimeLink(session.events)) throw new Error("Undo and redo must be performed in the original runtime.");
   let prompt = "";
   await writeSessionEvents(session, () => [], false, (events) => {
     let index = direction === "redo" ? events.findIndex((event) => event.type === "user" && event.reverted === "undo") : events.length - 1;
@@ -602,6 +617,7 @@ async function writeSessionEvents(
 
 /** Replace the edited turn atomically, retaining prefix variants and chat settings. */
 export async function editSessionMessage(session: Session, index: number, content: string): Promise<void> {
+  if (runtimeLink(session.events)) throw new Error("Edit this message in its original runtime.");
   let tail: SessionEvent[] = [];
   let edited: SessionEvent;
   await writeSessionEvents(session, () => [edited, ...tail], false, (events) => {

@@ -86,6 +86,22 @@ test("retry budget uses exponential backoff and honors Retry-After", async () =>
   assert.deepEqual(waits, [5000]);
 });
 
+test("retry status reports every attempt and the backoff before the next one", async () => {
+  const statuses = [];
+  let attempts = 0;
+  const result = await retryProviderRequest(async () => {
+    if (++attempts < 3) throw new ProviderNetworkError("offline");
+    return "ok";
+  }, 2, 100, undefined, async () => {}, (status) => statuses.push(status));
+  assert.equal(result, "ok");
+  assert.deepEqual(statuses.map(({ phase, attempt, maxAttempts }) => [phase, attempt, maxAttempts]), [
+    ["request", 1, 3], ["retry", 1, 3], ["request", 2, 3], ["retry", 2, 3], ["request", 3, 3],
+  ]);
+  const waits = statuses.filter(({ phase }) => phase === "retry").map(({ delayMs }) => delayMs);
+  assert.ok(waits[0] >= 100 && waits[0] <= 150, String(waits[0]));
+  assert.ok(waits[1] >= 200 && waits[1] <= 300, String(waits[1]));
+});
+
 test("timeouts retry only before visible output", async () => {
   let attempts = 0;
   const timeout = () => new DOMException("The provider stream was idle for 120s.", "TimeoutError");

@@ -124,6 +124,32 @@ test("a long but active provider stream is not aborted by the idle deadline", as
   assert.equal(result.content, "abcde");
 });
 
+test("SSE keepalives do not defeat the idle deadline", async () => {
+  const encoder = new TextEncoder();
+  let deadlineSignal;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "http://localhost",
+    timeoutMs: 40,
+    connectTimeoutMs: 1000,
+    maxRetries: 0,
+    fetchImpl: async (_url, init) => {
+      deadlineSignal = init.signal;
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          if (deadlineSignal.aborted) {
+            controller.error(deadlineSignal.reason);
+            return;
+          }
+          await delay(10);
+          // Comments are transport keepalives, not model activity.
+          controller.enqueue(encoder.encode(": keepalive\n\n"));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  await assert.rejects(provider.chat({ messages: [], onDelta() {} }), (error) => error?.name === "TimeoutError");
+});
+
 test("long reasoning streams are delivered without truncation", async () => {
   const chunks = Array.from({ length: 200 }, (_, index) => `thought-${index}-`.padEnd(100, "x"));
   const expected = chunks.join("");

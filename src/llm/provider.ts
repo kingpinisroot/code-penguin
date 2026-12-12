@@ -79,6 +79,17 @@ export interface LlmProviderTool {
   inputSchema: object;
 }
 
+/** Coarse progress for the renderer while a provider request is in flight. */
+export interface ProviderStatus {
+  phase: "request" | "retry";
+  attempt: number;
+  maxAttempts: number;
+  /** Backoff before the next attempt (retry phase only). */
+  delayMs?: number;
+  /** Redacted failure reason (retry phase only). */
+  message?: string;
+}
+
 export interface ChatRequest {
   messages: ChatMessage[];
   tools?: LlmProviderTool[];
@@ -91,6 +102,8 @@ export interface ChatRequest {
   onDelta?: (content: string) => void;
   /** Bounded cumulative readable reasoning for the current response. */
   onReasoning?: (text: string) => void;
+  /** Attempt/retry progress, so a slow or recovering request is not silent. */
+  onStatus?: (status: ProviderStatus) => void;
 }
 
 /** A normalized LLM provider. Streaming is optional in v1. */

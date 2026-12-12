@@ -580,7 +580,10 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     const first = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "First chat" });
     const other = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "Other chat" });
     await appendSessionEvent(other, { type: "user", role: "user", content: "Remember the deployment checklist." });
-    const { url, server } = await startDesktop({ cwd: workspace });
+    const { url, server } = await startDesktop({ cwd: workspace, preferences: {
+      get: () => ({}), save: async () => {}, key: async () => undefined,
+      keyStorage: () => false, mcpAuthToken: async () => undefined,
+    } });
     t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.enable");
@@ -607,7 +610,8 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await waitFor(ready, "desktop file picker");
     assert.equal(await evaluate(`${get("#pending-attachments")}.hidden`), true);
     assert.deepEqual(await pending(), []);
-    assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`), ["provider", "model", "reasoning-mode"]);
+    assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`),
+      ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort", "provider", "model", "reasoning-mode"]);
     // No configured profile means no pseudo-provider entry (the old DeepSeek leak).
     assert.deepEqual(await evaluate(`[...${get("#provider")}.options].map(({ textContent, disabled }) => [textContent, disabled])`),
       [["No provider configured", true]]);
@@ -617,6 +621,16 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#send-hint")}.textContent`), "Enter to send · / for commands");
 
     await open("First chat");
+    // A saved chat can switch runtime, but only by starting a new chat.
+    assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
+    await click("#model-picker summary");
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
+      ["penguin", "codex", "antigravity"]);
+    await click('#runtime-tabs [data-runtime="codex"]');
+    await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Switch runtime?"`), "runtime switch confirmation");
+    assert.match(await evaluate(`document.querySelector("#dialog-body").textContent`), /starts a new chat/);
+    await click("#cancel");
+    assert.equal(await evaluate(`${get("#runtime")}.value`), "penguin");
     const mention = async (value, label) => {
       await evaluate(`(() => {
         const input = ${get("#prompt")};
@@ -676,10 +690,26 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.ok(input.tools.every(({ function: tool }) => tool.name !== "writeFile"));
     assert.match(input.messages[0].content, /note\.txt/);
     assert.match(input.messages[0].content, /sources/);
+    // A run no longer locks the rest of the app: settings stay usable and the
+    // running chat stays reachable from another view.
+    assert.equal(await evaluate(`${get("#add-provider")}.disabled`), false);
+    assert.equal(await evaluate(`${get("#runtime")}.disabled`), true);
+    // Configuration writes apply to the next run and are accepted mid-run.
+    await evaluate(`window.__preferenceStatus = "pending";
+      fetch("/api/preferences", { method: "PUT",
+        headers: { "X-Penguin-Token": sessionStorage.getItem("penguin-token"), "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "appearance", theme: "light", accent: "green", systemColor: "penguin", palette: {} }) })
+        .then((response) => { window.__preferenceStatus = response.status; });`);
+    await waitFor(() => evaluate(`window.__preferenceStatus !== "pending"`), "mid-run preference write");
+    assert.equal(await evaluate(`window.__preferenceStatus`), 200);
+    await evaluate(`document.querySelector('#sidebar [data-view="mcp"]').click()`);
+    assert.ok(await evaluate(`!document.querySelector("#mcp").hidden`));
+        await evaluate(`document.querySelector(".session-row.running .session").click()`);
+    await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "return to the running chat");
 
     finish.resolve();
     await waitFor(idle, "finished attachment send");
-    await waitFor(() => evaluate(`!${get("#context-indicator")}.disabled`), "context indicator ready");
+    await waitFor(() => evaluate(`${get("#context-label")}.textContent.startsWith("13%")`), "reported context usage");
     assert.equal(await evaluate(`${get("#context-label")}.textContent`),
       await evaluate(`(() => { const f = new Intl.NumberFormat(); return \`13% · \${f.format(1024)} / \${f.format(8192)}\`; })()`));
     assert.match(await evaluate(`${get("#run-timing")}.textContent`), /\d/);
@@ -702,6 +732,11 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#permission-mode button[data-permission]")].map((item) => item.textContent)`),
       ["Read Only", "Workspace Write", "Full Access", "Custom"]);
+    // Full Access is a sandbox removal and needs a second, explicit decision.
+    await click('[data-permission="full-access"]');
+    assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Enable Full Access?");
+    await evaluate(`document.querySelector("#cancel").click()`);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     await click("#permission-picker summary");
     await click('[data-permission="workspace-write"]');
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");

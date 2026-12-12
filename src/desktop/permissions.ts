@@ -7,8 +7,22 @@ export type PermissionPreset = typeof PERMISSION_PRESETS[number];
 export type ApprovalMode = "default" | "plan" | "accept-edits" | "bypass";
 export type ShellMode = "off" | "read-only" | "workspace-write";
 
+export interface PermissionResolution {
+  preset: PermissionPreset;
+  approval: ApprovalMode | undefined;
+  shell: ShellMode;
+}
+
 export function isPermissionPreset(value: unknown): value is PermissionPreset {
   return typeof value === "string" && PERMISSION_PRESETS.some((preset) => preset === value);
+}
+
+export function isApprovalMode(value: unknown): value is ApprovalMode {
+  return value === "default" || value === "plan" || value === "accept-edits" || value === "bypass";
+}
+
+export function isShellMode(value: unknown): value is ShellMode {
+  return value === "off" || value === "read-only" || value === "workspace-write";
 }
 
 /**
@@ -17,26 +31,36 @@ export function isPermissionPreset(value: unknown): value is PermissionPreset {
  */
 export function derivePermissionPreset(approval?: string, sandbox?: string): PermissionPreset {
   if (approval === "plan") return "read-only";
+  if (approval === "bypass") {
+    if (sandbox === "off") return "full-access";
+    if (sandbox === "read-only") return "read-only";
+    if (sandbox === "workspace-write") return "workspace-write";
+  }
   if (approval === "accept-edits" && (sandbox ?? "workspace-write") === "workspace-write") return "workspace-write";
-  if (approval === "bypass") return "full-access";
   return "custom";
 }
 
-/** Approval mode requested by a preset, if the preset pins one. */
-export function presetApproval(preset: PermissionPreset): ApprovalMode | undefined {
+/**
+ * Resolve a preset into the values a run receives.
+ *
+ * The three explicit presets always bypass approval prompts: the OS sandbox is
+ * the boundary. Read Only cannot write because its shell is read-only,
+ * Workspace Write can do anything inside the workspace because its shell is
+ * workspace-scoped, and Full Access removes the shell boundary entirely. This
+ * keeps the label and the effective permissions in agreement.
+ */
+export function resolvePermissionPreset(
+  preset: PermissionPreset,
+  fallback: { approval?: ApprovalMode; shell?: ShellMode } = {},
+): PermissionResolution {
   switch (preset) {
-    case "read-only": return "plan";
-    case "workspace-write": return "accept-edits";
-    case "full-access": return "bypass";
-    default: return undefined;
-  }
-}
-
-/** Shell isolation requested by a preset, if the preset pins one. */
-export function presetSandbox(preset: PermissionPreset): ShellMode | undefined {
-  switch (preset) {
-    case "read-only": return "read-only";
-    case "workspace-write": return "workspace-write";
-    default: return undefined;
+    case "read-only":
+      return { preset, approval: "bypass", shell: "read-only" };
+    case "workspace-write":
+      return { preset, approval: "bypass", shell: "workspace-write" };
+    case "full-access":
+      return { preset, approval: "bypass", shell: "off" };
+    default:
+      return { preset, approval: fallback.approval, shell: fallback.shell ?? "workspace-write" };
   }
 }

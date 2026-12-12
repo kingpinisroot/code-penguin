@@ -35,7 +35,7 @@ if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
 }
 const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
-  boot: null, sessions: [], session: null, view: "chat", busy: false, tracking: 0,
+  boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0,
   selected: null, agents: new Map(), agentHistory: [], logs: [],
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
@@ -187,45 +187,298 @@ function activeProject() {
   return state.boot?.projects.find(({ id }) => id === state.boot.projectId);
 }
 
+const runtimeNames = { penguin: "Code Penguin", codex: "Codex", antigravity: "Antigravity" };
+const activeRuntime = () => state.session?.runtime || state.draftRuntime || "penguin";
+const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
+const codexDrafts = new Map();
+const antigravityDrafts = new Map();
+const codexCatalogs = new Map();
+const currentCodexSelection = () => codexDrafts.get(composerKey()) ?? state.session?.settings?.runtimeSelection;
+const currentAntigravitySelection = () => state.session
+  ? antigravityDrafts.get(state.session.id) ?? state.session.settings?.runtimeSelection
+  : undefined;
+
+function renderAntigravitySelection() {
+  const configuration = state.session?.settings?.runtimeConfiguration;
+  const selection = currentAntigravitySelection();
+  const model = $("antigravity-model");
+  const effort = $("antigravity-effort");
+  choices(model, [["", "Use session setting"], ...(configuration?.models ?? []).map(({ id, name }) => [id, name])],
+    selection?.model ?? configuration?.model);
+  const pendingModelChange = model.value && model.value !== configuration?.model;
+  const advertised = pendingModelChange ? [] : configuration?.efforts ?? [];
+  choices(effort, [["default", "Use session setting"], ...advertised.map(({ id, name }) => [id, name])], selection?.effort);
+  model.disabled = state.busy || !configuration?.models.length;
+  effort.disabled = state.busy || !advertised.length;
+  const currentEffort = advertised.find(({ id }) => id === configuration?.effort)?.name;
+  $("antigravity-model-note").textContent = pendingModelChange ? "Reasoning choices update after the model changes on the next turn."
+    : currentEffort ? `Current session reasoning is ${currentEffort}.`
+    : configuration?.models.length ? "" : "Start a turn to discover the settings Antigravity supports in this session.";
+}
+
+function renderCodexSelection() {
+  const selection = currentCodexSelection();
+  const catalog = codexCatalogs.get(state.session?.projectId ?? activeProject()?.id);
+  const models = catalog?.models ?? [];
+  const selected = models.find(({ id, defaultModel }) => selection?.model ? id === selection.model : defaultModel);
+  const model = $("codex-model");
+  const effort = $("codex-effort");
+  choices(model, [["", "Codex default"], ...models.map(({ id, name }) => [id, name])], selection?.model);
+  const advertised = (selected?.efforts ?? []).map((effort) => [effort, effortLabel(effort)]);
+  choices(effort, [["default", "Auto"], ...advertised], selection?.effort);
+  model.disabled = state.busy || !models.length;
+  effort.disabled = state.busy || !advertised.length;
+  $("codex-model-note").textContent = catalog?.error ??
+    (!catalog?.models ? "Opening the picker checks the official CLI for available models." :
+      selection?.effort && selection.effort !== effort.value ? "Saved effort is unavailable. Auto is selected." : "");
+  return { model, effort, selected };
+}
+
+async function loadCodexSelection() {
+  const projectId = state.session?.projectId ?? activeProject()?.id;
+  if (!projectId || !runtimeInfo()?.installed) return;
+  const cached = codexCatalogs.get(projectId);
+  if (cached?.models || cached?.loading) return;
+  codexCatalogs.set(projectId, { loading: true });
+  const params = new URLSearchParams({ projectId });
+  if (state.session?.id) params.set("session", state.session.id);
+  try {
+    const { models } = await request(`/api/runtimes/codex/models?${params}`);
+    codexCatalogs.set(projectId, { models });
+  } catch (error) {
+    codexCatalogs.set(projectId, { error: error.message });
+  }
+  if (activeRuntime() === "codex") renderModel();
+}
+
+
+function renderRuntime() {
+  const id = activeRuntime();
+  const native = id === "penguin";
+  const info = runtimeInfo();
+  const select = $("runtime");
+  const values = [["penguin", "Code Penguin"], ...(state.runtimes ?? []).map(({ id, label }) => [id, label])];
+  if (!values.some(([value]) => value === id)) values.push([id, runtimeNames[id]]);
+  choices(select, values, id);
+  select.disabled = Boolean(state.busy || state.operation || !state.boot);
+  $("penguin-selection").hidden = !native;
+  $("codex-selection").hidden = id !== "codex";
+  $("antigravity-selection").hidden = id !== "antigravity";
+  if (id === "antigravity") renderAntigravitySelection();
+  $("runtime-note").hidden = false;
+  $("runtime-note").textContent = native
+    ? `${state.boot?.capabilities?.activeCount ?? 0} enabled Penguin capabilities.${state.session ? " Start a new chat to switch runtimes." : ""}`
+    : !info?.installed ? `Install the official ${runtimeNames[id]} CLI, then sign in using ${info?.loginCommand ??
+      (id === "codex" ? "codex login" : "agy acp --login") }.`
+    : id === "antigravity" ? "Uses Antigravity’s own tools and permission rules with its terminal sandbox enabled."
+    : "Uses the Codex sandbox. Command escalations outside the sandbox are declined.";
+  renderPermission();
+}
+
+function pickerModelRows() {
+  const runtime = activeRuntime();
+  const rows = [];
+  if (runtime === "penguin") {
+    for (const profile of profiles()) {
+      for (const id of profile.models) {
+        rows.push({
+          key: `${profile.id}:${id}`, name: desktopModelName(profile, id), owner: profile.label,
+          badge: (profile.label || "P").slice(0, 1).toUpperCase(),
+          selected: $("provider").value === profile.id && $("model").value === id,
+          apply: () => {
+            $("provider").value = profile.id;
+            $("provider").dispatchEvent(new Event("change"));
+            choices($("model"), modelOptions(profile.id), id);
+            $("model").dispatchEvent(new Event("change"));
+          },
+        });
+      }
+    }
+    return rows;
+  }
+  if (runtime === "codex") {
+    const catalog = codexCatalogs.get(state.session?.projectId ?? activeProject()?.id);
+    for (const model of catalog?.models ?? []) {
+      rows.push({
+        key: model.id, name: model.name, owner: "Codex", badge: "C",
+        selected: $("codex-model").value === model.id,
+        apply: () => {
+          $("codex-model").value = model.id;
+          $("codex-effort").value = "default";
+          selectCodexModel();
+        },
+      });
+    }
+    return rows;
+  }
+  const configuration = state.session?.settings?.runtimeConfiguration;
+  for (const model of configuration?.models ?? []) {
+    rows.push({
+      key: model.id, name: model.name, owner: "Antigravity", badge: "A",
+      selected: $("antigravity-model").value === model.id,
+      apply: () => {
+        $("antigravity-model").value = model.id;
+        $("antigravity-model").dispatchEvent(new Event("change"));
+      },
+    });
+  }
+  return rows;
+}
+
+function pickerEffortRows() {
+  const runtime = activeRuntime();
+  if (runtime === "penguin") {
+    return (effort.data?.modes ?? []).map((mode) => ({
+      key: mode, name: effortLabel(mode), selected: $("reasoning-mode").value === mode,
+      apply: () => {
+        $("reasoning-mode").value = mode;
+        $("reasoning-mode").dispatchEvent(new Event("change"));
+      },
+    }));
+  }
+  if (runtime === "codex") {
+    const catalog = codexCatalogs.get(state.session?.projectId ?? activeProject()?.id);
+    const model = catalog?.models?.find(({ id }) => id === $("codex-model").value);
+    return ["default", ...(model?.efforts ?? [])].map((level) => ({
+      key: level, name: level === "default" ? "Auto" : effortLabel(level),
+      selected: $("codex-effort").value === level,
+      apply: () => {
+        $("codex-effort").value = level;
+        selectCodexModel();
+      },
+    }));
+  }
+  const configuration = state.session?.settings?.runtimeConfiguration;
+  return ["default", ...(configuration?.efforts ?? []).map(({ id }) => id)].map((level) => ({
+    key: level, name: level === "default" ? "Use session setting" : effortLabel(level),
+    selected: $("antigravity-effort").value === level,
+    apply: () => {
+      $("antigravity-effort").value = level;
+      $("antigravity-effort").dispatchEvent(new Event("change"));
+    },
+  }));
+}
+
+/** Two-pane model/effort picker. The native selects remain the state owners. */
+function renderModelPicker() {
+  if (!state.boot) return;
+  const runtime = activeRuntime();
+  const tabs = [["penguin", "Code Penguin"], ...(state.runtimes ?? []).map(({ id, label }) => [id, label])];
+  if (!tabs.some(([id]) => id === runtime)) tabs.push([runtime, runtimeNames[runtime]]);
+  $("runtime-tabs").replaceChildren(...tabs.map(([id, label]) => {
+    const control = button(label, () => {
+      if (id === runtime || state.busy) return;
+      $("runtime").value = id;
+      $("runtime").dispatchEvent(new Event("change"));
+    }, "runtime-tab");
+    control.dataset.runtime = id;
+    control.setAttribute("aria-pressed", String(id === runtime));
+    control.disabled = Boolean(state.busy);
+    return control;
+  }));
+
+  const search = $("model-search").value.trim().toLowerCase();
+  const rows = pickerModelRows();
+  const visible = rows.filter((row) => !search || `${row.name} ${row.owner}`.toLowerCase().includes(search));
+  if (!visible.length) {
+    const catalog = codexCatalogs.get(state.session?.projectId ?? activeProject()?.id);
+    $("model-choices").replaceChildren(el("p", runtime === "codex"
+      ? catalog?.error ?? (catalog?.loading ? "Opening Codex…" : "No Codex models available.")
+      : runtime === "antigravity" ? "Start an Antigravity turn to discover its models."
+      : "Add a provider in Settings to choose a model.", "picker-empty"));
+  } else {
+    $("model-choices").replaceChildren(...visible.map((row) => {
+      const control = button("", row.apply, "picker-row");
+      control.dataset.model = row.key;
+      control.setAttribute("aria-selected", String(Boolean(row.selected)));
+      const copy = el("span", undefined, "picker-copy");
+      copy.append(el("strong", row.name), el("small", row.owner));
+      control.append(el("span", row.badge, "picker-badge"), copy);
+      if (row.selected) control.append(icon("check"));
+      return control;
+    }));
+  }
+
+  const efforts = pickerEffortRows();
+  $("effort-title").textContent = `${runtime === "penguin" ? "" : `${runtimeNames[runtime]} `}Reasoning`;
+  $("effort-choices").replaceChildren(...(efforts.length ? efforts.map((row) => {
+    const control = button(row.name, row.apply, "picker-row effort-row");
+    control.dataset.effort = row.key;
+    control.setAttribute("aria-selected", String(Boolean(row.selected)));
+    if (row.selected) control.append(icon("check"));
+    return control;
+  }) : [el("p", "No reasoning options.", "picker-empty")]));
+
+  const note = (runtime === "penguin"
+    ? [$("reasoning-status").textContent, $("runtime-note").textContent]
+    : [$("codex-model-note").textContent, $("antigravity-model-note").textContent, $("runtime-note").textContent])
+    .find(Boolean) ?? "";
+  $("picker-note").textContent = note;
+  $("picker-note").hidden = !note;
+}
+
 function syncControls() {
-  const busy = state.busy || !state.boot;
-  $("plugin-controls").disabled = busy;
-  for (const id of ["new", "rename", "delete", "export"]) $(id).disabled = busy;
-  $("provider").disabled = $("model").disabled = busy || !profiles().length;
-  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = busy;
-  for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = busy;
-  for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = busy || control.hasAttribute("data-variant-boundary");
-  if ($("resume-branch")) $("resume-branch").hidden = busy;
+  const booted = Boolean(state.boot);
+  const operating = Boolean(state.operation);
+  const runActive = Boolean(state.run);
+  // Session and branch controls are locked while anything runs.
+  const runLocked = state.busy || operating || !booted;
+  // Settings only feed the next run, so they stay usable during a run while
+  // remaining locked during other operations.
+  const settingsLocked = operating || (state.busy && !runActive) || !booted;
+  $("plugin-controls").disabled = settingsLocked;
+  for (const id of ["new", "rename", "delete", "export"]) $(id).disabled = runLocked;
+  $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
+  $("runtime").disabled = runLocked;
+  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
+  for (const control of document.querySelectorAll("[data-branch-action]:not([data-read-only]), #branch-origin button")) control.disabled = runLocked;
+  for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = runLocked || control.hasAttribute("data-variant-boundary");
+  if ($("resume-branch")) $("resume-branch").hidden = runLocked;
   syncDraft();
-  $("send").hidden = Boolean(state.run);
+  const steering = Boolean(state.run && state.steer);
+  $("send").hidden = Boolean(state.run) && !steering;
   $("stop").hidden = !state.run;
   const project = activeProject();
-  for (const option of $("projects").children) option.disabled = busy || !state.boot?.native;
+  for (const option of $("projects").children) option.disabled = runLocked || !state.boot?.native;
   for (const id of ["rename-project", "delete-project", "edit-project-sources", "add-note", "import-note"]) {
-    $(id).disabled = busy || !state.boot?.native || !project;
+    $(id).disabled = runLocked || !state.boot?.native || !project;
   }
-  $("new").disabled = busy || !project;
-  $("edit-attachments").disabled = busy || !state.session?.id;
+  $("new").disabled = runLocked || !project;
+  $("edit-attachments").disabled = runLocked || !state.session?.id;
   const picker = window.penguinDesktop?.chooseSources;
-  $("attach").disabled = $("attach-folder").disabled = busy || !project || !picker || state.picking;
+  $("attach").disabled = $("attach-folder").disabled = runLocked || !project || !picker || state.picking;
   $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
-  for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = busy || state.picking;
+  for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = runLocked || state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
-  $("discover").disabled = busy || !project || !state.boot?.mcp.some((item) => !item.disabled);
-  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,#composer-settings button,[data-edit],.session")) {
-    node.disabled = busy || (!node.matches(".session") && !state.boot?.native) ||
+  $("discover").disabled = runLocked || !project || !state.boot?.mcp.some((item) => !item.disabled);
+  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
+    node.disabled = settingsLocked || !state.boot?.native ||
+      (runActive && node.matches("#add-note,#import-note")) ||
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
-  for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = busy;
+  for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = runLocked;
+  // The running chat stays clickable while its stream is active.
+  for (const row of document.querySelectorAll(".session-row")) {
+    const open = row.querySelector(".session");
+    if (!open) continue;
+    const running = Boolean(state.run && state.session?.id === row.dataset.sessionId);
+    open.disabled = runLocked && !running;
+  }
   syncAppearance();
   syncReasoningControls();
 }
 
 function syncDraft() {
-  const ready = activeProject() && !state.busy && !effort.saving && Boolean(effort.data || effort.error) && !state.picking;
+  const project = activeProject();
+  const steering = Boolean(state.run && state.steer);
+  const runtimeReady = activeRuntime() === "penguin" ? !effort.saving && Boolean(effort.data || effort.error)
+    : Boolean(project?.workspace && runtimeInfo()?.installed);
+  const ready = project && (steering || (!state.busy && runtimeReady)) && !state.picking;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
   $("send").disabled = !ready || !drafted;
+  $("send").title = steering ? "Send guidance to the running turn"
+    : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
 }
 
 function renderSessions() {
@@ -233,13 +486,19 @@ function renderSessions() {
   const items = state.sessions.filter((item) => (item.title ?? "").toLowerCase().includes(term));
   $("sessions").replaceChildren(...items.map((item) => {
     const row = el("div", undefined, "session-row");
+    row.dataset.sessionId = item.id;
     const open = button("", () => openSession(item.id), "session");
     open.append(el("span", item.title || "New chat"), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
     row.title = item.title || "New chat";
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) row.classList.add("branch-session");
     if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
-    open.disabled = state.busy;
+    const running = Boolean(state.run && state.session?.id === item.id);
+    open.disabled = state.busy && !running;
+    if (running) {
+      row.classList.add("running");
+      open.title = "Return to the running chat";
+    }
     row.append(open, sessionMenu(item));
     return row;
   }));
@@ -477,7 +736,9 @@ function actionButton(action, sessionId, item) {
   control.title = def.title;
   control.setAttribute("aria-label", def.title);
   control.dataset.branchAction = "";
-  control.disabled = state.busy;
+  // Copy is read-only and stays available during a run.
+  if (action === "copy") control.dataset.readOnly = "";
+  control.disabled = state.busy && action !== "copy";
   control.append(icon(def.icon));
   if (action === "copy") {
     control.onclick = async () => {
@@ -588,7 +849,7 @@ function messageNode(item, model) {
       item0.append(list);
     }
     if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
-    if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning));
+    if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
   }
   if (Number.isInteger(item.eventIndex)) {
     item0.dataset.eventIndex = item.eventIndex;
@@ -877,7 +1138,8 @@ function updateSlash() {
   slash.open = true;
   slash.active = 0;
   slash.items = state.commands.filter(({ name, label }) =>
-    !query || name.includes(query) || label.toLowerCase().includes(query));
+    (activeRuntime() === "penguin" || (name === "continue" && state.session)) &&
+    (!query || name.includes(query) || label.toLowerCase().includes(query)));
   palette.replaceChildren();
   input.removeAttribute("aria-activedescendant");
   palette.hidden = false;
@@ -1021,7 +1283,11 @@ function selectSession(session) {
 }
 
 async function openSession(id, eventIndex) {
-  if (state.busy) return;
+  if (state.busy) {
+    // The running chat stays reachable while other views are open.
+    if (id === state.session?.id) show("chat");
+    return;
+  }
   const generation = ++state.tracking;
   try {
     const session = await request(`/api/sessions/${id}`);
@@ -1077,6 +1343,8 @@ function resetChat(previousKey = composerKey()) {
     state.attachmentDrafts.delete(previousKey);
     state.drafts.delete(previousKey);
     effort.drafts.delete(previousKey);
+    codexDrafts.delete(previousKey);
+    antigravityDrafts.delete(previousKey);
   } else if ($("prompt").value) {
     state.drafts.set(previousKey, $("prompt").value);
   }
@@ -1539,7 +1807,7 @@ function syncAppearance() {
   applyPalette(preview, draftPalette);
   syncPalettePicker();
   const saved = state.boot?.appearance;
-  form.querySelector('button[type="submit"]').disabled = state.busy || !state.boot?.native || !form.checkValidity() ||
+  form.querySelector('button[type="submit"]').disabled = state.operation || (state.busy && !state.run) || !state.boot?.native || !form.checkValidity() ||
     (appearanceFields.every((key) => form.elements[key].value === saved?.[key]) &&
       Object.keys(paletteVariables).every((key) => draftPalette[key] === saved?.palette?.[key]));
 }
@@ -1588,7 +1856,7 @@ function reasoningPath() {
 function syncReasoningControls() {
   const picker = $("reasoning-mode");
   picker.disabled = state.busy || effort.saving || !effort.data || effort.data.modes.length === 1;
-  $("reasoning-picker").setAttribute("aria-busy", String(effort.saving || (!effort.data && !effort.error)));
+  $("effort-choices")?.setAttribute("aria-busy", String(effort.saving || (!effort.data && !effort.error)));
 }
 
 function renderReasoning() {
@@ -1606,9 +1874,13 @@ function renderReasoning() {
   syncReasoningControls();
   summaryEffort();
   renderContextUsage();
+  renderModelPicker();
 }
 
 function summaryEffort() {
+  // External runtimes set their own effort label in renderModel; do not
+  // overwrite it with the Penguin reasoning selection.
+  if (activeRuntime() !== "penguin") return;
   const mode = $("reasoning-mode").value;
   $("model-picker").firstElementChild.dataset.effort = effort.data?.modes.length > 1 ? effortLabel(mode) : "";
 }
@@ -1648,6 +1920,14 @@ function formatDuration(ms) {
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
   return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
 }
+
+const toolPhases = {
+  readFile: "Reading a file…", listFiles: "Listing files…", glob: "Finding files…", grep: "Searching files…",
+  bash: "Running a command…", writeFile: "Writing a file…", editFile: "Editing a file…", applyPatch: "Applying changes…",
+  memorySearch: "Checking project memory…", memoryRead: "Reading project memory…", memoryWrite: "Saving to project memory…",
+  task: "Delegating to a helper…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
+};
+const toolPhase = (name) => toolPhases[name] ?? (name ? `Running ${name}…` : "Running a tool…");
 const tokenLabels = [["promptTokens", "Input"], ["completionTokens", "Output"], ["totalTokens", "Total"]];
 
 function usageTable(rows) {
@@ -1693,6 +1973,27 @@ function tokenUsageTable(detailed = false) {
 
 function renderModel() {
   if (!state.boot) return;
+  renderRuntime();
+  const runtime = activeRuntime();
+  if (runtime !== "penguin") {
+    const choice = runtime === "codex" ? renderCodexSelection() : null;
+    const configuration = runtime === "antigravity" ? state.session?.settings?.runtimeConfiguration : undefined;
+    const agyModel = configuration?.models.find(({ id }) => id === $("antigravity-model").value);
+    const model = latestModel(state.session?.events, state.liveModel)?.requestedModel;
+    $("provider-label").textContent = runtimeNames[runtime];
+    $("model-label").textContent = choice?.selected?.name || agyModel?.name || (model ? formatModelName(model) : "Runtime default");
+    const summary = $("model-picker").firstElementChild;
+    const agyEffort = $("antigravity-effort").value || "default";
+    summary.dataset.effort = choice?.selected?.efforts?.length ? effortLabel(choice.effort.value)
+      : configuration?.efforts.find(({ id }) => id === (agyModel?.id !== configuration.model ? undefined
+        : agyEffort === "default" ? configuration.effort : agyEffort))?.name ?? "";
+    summary.title = runtimeNames[runtime];
+    summary.setAttribute("aria-label", `Runtime: ${runtimeNames[runtime]}`);
+    renderContextUsage();
+    renderModelPicker();
+    syncDraft();
+    return;
+  }
   const chatModel = state.session?.settings?.model;
   const profile = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value));
   const provider = chatModel
@@ -1711,6 +2012,7 @@ function renderModel() {
     choices($("model"), modelOptions(profile.id), chatModel.model);
   }
   renderContextUsage();
+  renderModelPicker();
   void loadReasoning();
 }
 
@@ -1766,7 +2068,11 @@ function renderBoot() {
 }
 async function reloadBoot() {
   state.commandsKey = effort.key = "";
-  state.boot = await request("/api/bootstrap");
+  const [boot, runtime] = await Promise.all([
+    request("/api/bootstrap"), request("/api/runtimes").catch(() => ({ runtimes: [] })),
+  ]);
+  state.boot = boot;
+  state.runtimes = runtime.runtimes;
   mcpConnections.clear();
   renderBoot();
   if (state.view === "mcp" && !$("mcp-catalog").hidden) void loadMcpCatalog();
@@ -1798,8 +2104,8 @@ function editorButton(label, action, cls) {
 }
 
 async function changePlugin(path, method, data) {
-  if (state.busy) throw new Error("Wait for the current operation to finish.");
-  state.busy = true;
+  if (state.operation) throw new Error("Wait for the current operation to finish.");
+  state.operation = true;
   syncControls();
   try {
     const { plugin, id } = await request(path, method, data);
@@ -1807,7 +2113,7 @@ async function changePlugin(path, method, data) {
     if (plugin) state.boot.plugins.push(plugin);
     renderPlugins();
   } finally {
-    state.busy = false;
+    state.operation = false;
     syncControls();
   }
 }
@@ -1883,8 +2189,8 @@ function renderProviders() {
     const status = el("p", undefined, "provider-refresh-status");
     status.setAttribute("role", "status");
     const refresh = editorButton("Refresh model list", async () => {
-      if (state.busy) return;
-      state.busy = true;
+      if (state.operation) return;
+      state.operation = true;
       syncControls();
       status.textContent = "Refreshing model list…";
       let updated = false;
@@ -1895,7 +2201,7 @@ function renderProviders() {
         notice(`Refreshed ${profile.label}. ${models.length} model${models.length === 1 ? "" : "s"} available.`);
       } catch (error) { status.textContent = error.message; }
       finally {
-        state.busy = false;
+        state.operation = false;
         syncControls();
         if (updated) $("providers").querySelector(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
       }
@@ -1999,7 +2305,7 @@ function editFallbacks() {
   fields, "The agent tries these models in order when its selected provider fails before displaying output.");
 }
 
-const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
+const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["basic", "Basic authentication"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
 const mcpConnections = new Map();
 const connectionLabel = {
   connected: "Connected at last check", unavailable: "Connection failed", blocked: "Blocked by sandbox policy",
@@ -2059,8 +2365,10 @@ function catalogLink(label, url) {
 function renderMcpCatalog() {
   if (!catalogData) return;
   const category = $("mcp-category").value;
-  const entries = catalogData.entries.filter((entry) => !category || entry.category === category);
-  $("mcp-catalog-status").textContent = entries.length ? "" : "No entries in this category.";
+  const query = $("mcp-search").value.trim().toLowerCase();
+  const entries = catalogData.entries.filter((entry) => (!category || entry.category === category) &&
+    `${entry.name} ${entry.description} ${entry.provider.name}`.toLowerCase().includes(query));
+  $("mcp-catalog-status").textContent = entries.length ? "" : "No matching MCP servers.";
   $("mcp-catalog-list").replaceChildren(...entries.map((entry) => {
     const card = el("article", undefined, "catalog-entry");
     const header = el("header");
@@ -2073,15 +2381,16 @@ function renderMcpCatalog() {
       image.src = entry.provider.logoUrl;
     }
     const title = el("div");
-    title.append(el("h3", entry.name), el("p", entry.provider.name, "muted"));
+    title.append(el("h3", entry.name), el("p", `${entry.provider.name} · ${entry.provider.type}`, "muted"));
     header.append(logo, title);
     const details = usageTable([
       ["Configuration", { "not-configured": "Not configured", disabled: "Configured and disabled", configured: "Configured" }[entry.installationStatus]],
-      ["Installation", "Manual setup · package presence not checked"],
-      ["Authentication", `API key · ${entry.authentication.environmentVariable}`],
-      ["Runtime", `Node.js ${entry.compatibility.minimumNodeMajor}+ · ${entry.compatibility.transports.join(", ").toUpperCase()} · Compatibility not checked`],
+      ["Installation", entry.installation.kind === "hosted" ? "Hosted endpoint" : "Manual setup · package presence not checked"],
+      ["Authentication", entry.authentication.detail ?? `API key · ${entry.authentication.environmentVariable}`],
+      ["Transport", entry.compatibility.transports.join(", ").toUpperCase() +
+        (entry.compatibility.minimumNodeMajor ? ` · Node.js ${entry.compatibility.minimumNodeMajor}+` : "")],
       ["Permissions", entry.permissions.map((permission) => ({
-        "external-mcp": "External MCP approval", "outbound-network": "Outbound network access",
+        "external-mcp": "External MCP approval", "outbound-network": "Outbound network access", "local-files": "Local file access",
       })[permission] ?? permission).join(", ")],
     ]);
     for (const { name, disabled, transportSupported } of entry.configurations) {
@@ -2092,12 +2401,15 @@ function renderMcpCatalog() {
     }
     const actions = el("div", undefined, "row-actions");
     actions.append(catalogLink("Documentation", entry.documentationUrl), catalogLink("Installation guide", entry.installation.instructionsUrl));
-    if (entry.configurations.length) {
-      actions.append(button("View configured servers", () => showMcpCatalog(false)));
-    } else if (state.boot.native && activeProject()) {
+    if (entry.configurations.length) actions.append(button("View configured servers", () => showMcpCatalog(false)));
+    if (entry.authentication.type === "oauth") {
+      actions.append(el("small", "Penguin does not start OAuth flows; paste a bearer token here or sign in through a runtime that supports OAuth.", "muted"));
+    }
+    if (state.boot.native && activeProject()) {
       actions.append(editorButton("Configure server…", () => mcpDialog(undefined, entry)));
     }
-    card.append(header, el("p", entry.description), el("code", entry.installation.packageName), details, actions);
+    const location = entry.installation.packageName ?? entry.installation.command ?? entry.installation.url;
+    card.append(header, el("p", entry.description), el("code", location), details, actions);
     return card;
   }));
 }
@@ -2108,15 +2420,81 @@ function renderServers() {
     const remote = server.transport === "http";
     const endpoint = remote && URL.canParse(server.url) ? new URL(server.url) : null;
     const transport = endpoint ? endpoint.protocol.slice(0, -1).toUpperCase() : remote ? "HTTP(S)" : "Local process";
-    const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, server.custom ? [
+    const actions = server.custom ? [
       editorButton("Edit", () => mcpDialog(server)),
       editorButton(server.disabled ? "Enable" : "Disable", () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice(error.message))),
       editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], server.name), "danger"),
-    ] : [], server.disabled ? "Disabled" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
+    ] : [];
+    if (!server.disabled) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
+    if (server.oauth) {
+      actions.unshift(editorButton(server.oauthStatus === "connected" ? "Reconnect OAuth…" : "Connect OAuth…",
+        () => void oauthConnect(server)));
+      if (server.oauthStatus && server.oauthStatus !== "disconnected") {
+        actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
+      }
+    }
+    const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
+      server.disabled ? "Disabled" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
     row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
+    if (server.oauth) row.firstElementChild.append(el("small", `OAuth: ${server.oauthStatus ?? "disconnected"}`));
+    if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Also assigned to Antigravity"));
     return row;
   }));
   if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
+}
+
+const oauthPolls = new Map();
+
+async function oauthConnect(server) {
+  try {
+    const result = await request("/api/mcp/oauth/start", "POST", { name: server.name });
+    if (result.connected) {
+      notice(`${server.name} is already connected.`);
+      await reloadBoot();
+      return;
+    }
+    if (!result.opened) {
+      modal(`Connect ${server.name}`, "Done", () => {}, [
+        el("p", "Open this address to authorize Code Penguin:"), el("code", result.authorizationUrl),
+      ]);
+      $("cancel").hidden = true;
+    } else {
+      notice("Complete the sign-in in your browser. This list updates when you return.");
+    }
+    pollOAuth(server.name);
+  } catch (error) { notice(error.message); }
+}
+
+function pollOAuth(name) {
+  if (oauthPolls.has(name)) return;
+  const started = Date.now();
+  const timer = setInterval(async () => {
+    if (Date.now() - started > 5 * 60_000) {
+      clearInterval(timer);
+      oauthPolls.delete(name);
+      return;
+    }
+    try {
+      const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
+      if (!status.connected) return;
+      clearInterval(timer);
+      oauthPolls.delete(name);
+      notice(`${name} is connected.`);
+      await reloadBoot();
+    } catch {
+      clearInterval(timer);
+      oauthPolls.delete(name);
+    }
+  }, 2000);
+  oauthPolls.set(name, timer);
+}
+
+async function oauthDisconnect(server) {
+  try {
+    await request(`/api/mcp/oauth?name=${encodeURIComponent(server.name)}`, "DELETE");
+    notice(`${server.name} was disconnected.`);
+    await reloadBoot();
+  } catch (error) { notice(error.message); }
 }
 
 function renderSkills() {
@@ -2205,16 +2583,25 @@ function hookDialog(item) {
 function mcpDialog(item, entry) {
   const name = field("Server name", "name", item?.name ?? entry?.id, { required: true, placeholder: "workspace-tools" });
   name.lastElementChild.readOnly = Boolean(item);
-  const transport = field("Connection", "transport", item?.transport ?? "stdio", { choices: [["stdio", "Local process (stdio)"], ["http", "Remote server (HTTP or HTTPS)"]] });
-  const command = field("Executable", "command", item?.command, { placeholder: "/path/to/server" });
-  const args = field("Arguments", "args", item?.args?.join("\n"), { multiline: true, placeholder: "One argument per line" });
-  const url = field("Server URL", "url", item?.url, { type: "url", placeholder: "https://server.example/mcp" });
-  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType : "", { choices: httpAuthOptions });
+  const transports = [["stdio", "Local process (stdio)"], ["http", "Remote server (HTTP or HTTPS)"]];
+  const allowed = entry?.compatibility.transports;
+  const install = entry?.installation;
+  const transport = field("Connection", "transport", item?.transport ?? allowed?.[0] ?? "stdio",
+    { choices: allowed ? transports.filter(([id]) => allowed.includes(id)) : transports });
+  const command = field("Executable", "command",
+    item?.command ?? install?.command ?? (install?.kind === "npm" ? "npx" : undefined), { placeholder: "/path/to/server" });
+  const args = field("Arguments", "args",
+    item?.args?.join("\n") ?? (install?.kind === "npm" ? ["-y", install.packageName].join("\n") : undefined),
+    { multiline: true, placeholder: "One argument per line" });
+  const url = field("Server URL", "url", item?.url ?? install?.url, { type: "url", placeholder: "https://server.example/mcp" });
+  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType
+    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: httpAuthOptions });
   const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
   const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv ?? entry?.authentication.environmentVariable, {
     placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
   });
   const authToken = field("Credential", "authToken", "", { type: "password" });
+  const share = field("Use with Antigravity too", "shareWithAntigravity", item?.shareWithAntigravity ?? false, { type: "checkbox" });
   const credential = authToken.lastElementChild;
   const help = el("p", undefined, "mcp-auth-help muted");
   help.id = "mcp-auth-help";
@@ -2231,6 +2618,8 @@ function mcpDialog(item, entry) {
         JSON.stringify(args.lastElementChild.value.trim().split("\n").filter(Boolean)) === JSON.stringify(item.args ?? []));
     command.hidden = args.hidden = http;
     url.hidden = !http;
+    share.hidden = !http;
+    share.lastElementChild.disabled = !http;
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
     authEnv.hidden = http;
@@ -2244,7 +2633,7 @@ function mcpDialog(item, entry) {
     authHeaderName.lastElementChild.required = !authHeaderName.hidden;
     credential.disabled = authToken.hidden;
     credential.required = !credential.disabled && !saved;
-    credential.placeholder = saved ? "••••••••" : "";
+    credential.placeholder = saved ? "••••••••" : method === "basic" ? "username:password" : "";
     if (authToken.hidden) {
       help.textContent = item?.hasAuth ? "Saving will remove the stored credential." : http ? "" : "Penguin passes the credential only to this server’s process.";
     } else if (saved) {
@@ -2263,7 +2652,7 @@ function mcpDialog(item, entry) {
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
       ...(entry ? { catalogId: entry.id } : {}) }),
-  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, help],
+  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, share, help],
   entry ? "Use the installation guide first. Enter the installed executable or server URL, then enable the saved server when you are ready." : undefined);
   (item ? transport : name).lastElementChild.focus();
 }
@@ -2334,9 +2723,9 @@ async function stream(path, input, event) {
 }
 
 const permissionPresets = [
-  ["read-only", "Read Only", "shield", "Read and plan. Workspace edits and mutating tools are disabled."],
-  ["workspace-write", "Workspace Write", "edit", "Allow workspace edits. Other sensitive actions still require approval."],
-  ["full-access", "Full Access", "warning", "Skip approval prompts. The saved shell isolation still applies."],
+  ["read-only", "Read Only", "shield", "Reads only. Writes are blocked by the runtime sandbox."],
+  ["workspace-write", "Workspace Write", "edit", "No approvals. Writes stay inside the workspace."],
+  ["full-access", "Full Access", "warning", "No approvals and no sandbox. Everything is allowed."],
   ["custom", "Custom", "gear", "Use the saved runtime defaults."],
 ];
 
@@ -2352,6 +2741,7 @@ function activePermissionPreset() {
 function permissionShell(preset) {
   if (preset === "read-only") return "read-only";
   if (preset === "workspace-write") return "workspace-write";
+  if (preset === "full-access") return "off";
   return state.boot?.defaults?.sandbox || "workspace-write";
 }
 
@@ -2376,39 +2766,135 @@ async function persistPermissionPreset(preset) {
   if (permissionSave === task) permissionSave = undefined;
 }
 
+function permissionNote(preset) {
+  const runtime = activeRuntime();
+  const shell = { "read-only": "Read-only shell", "workspace-write": "Workspace write shell", off: "Host shell (no sandbox)" }[permissionShell(preset)]
+    ?? "Workspace write shell";
+  if (runtime === "codex") {
+    if (preset === "custom") return "Codex uses its configured sandbox.";
+    return preset === "read-only" ? "Codex sandbox: read-only."
+      : preset === "workspace-write" ? "Codex sandbox: workspace-write."
+      : "Codex sandbox: full access (no sandbox).";
+  }
+  if (runtime === "antigravity") {
+    if (preset === "custom") return "Antigravity uses its configured permissions.";
+    return preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed."
+      : preset === "workspace-write" ? "Antigravity: tool permissions are limited to the workspace."
+      : "Antigravity: no sandbox; every tool permission is allowed.";
+  }
+  return preset === "custom" ? "Uses permissions.mode and sandbox.mode from configuration."
+    : `No approval prompts. Shell isolation: ${shell}.`;
+}
+
 function renderPermission() {
   const active = activePermissionPreset();
   const picker = $("permission-picker");
   const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
   $("permission-label").textContent = label;
+  if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
   $("permission-icon").setAttribute("href", `#i-${symbol}`);
   picker.dataset.mode = active;
   picker.firstElementChild.title = description;
-  const shell = { "read-only": "Read-only shell", "workspace-write": "Workspace write shell", off: "Host shell" }[permissionShell(active)]
-    ?? "Workspace write shell";
-  const note = active === "custom"
-    ? el("p", "Uses permissions.mode and sandbox.mode from configuration.", "permission-note")
-    : el("p", `Shell isolation: ${shell}`, "permission-note");
+
+  const apply = (id) => {
+    state.permission = id;
+    renderPermission();
+    void persistPermissionPreset(id);
+    picker.firstElementChild.focus();
+  };
+  const choose = (id) => {
+    picker.open = false;
+    if (state.busy) return;
+    if (id === "full-access" && active !== "full-access") {
+      modal("Enable Full Access?", "Enable Full Access", () => apply(id), [],
+        `This allows ${runtimeNames[activeRuntime()]} to run anything on your computer without approval or sandbox restrictions. ${permissionNote(id)}`);
+      return;
+    }
+    apply(id);
+  };
+
+  const controls = permissionPresets.map(([id, label, symbol]) => {
+    const control = button("", () => choose(id), "quiet-button");
+    control.dataset.permission = id;
+    control.setAttribute("aria-pressed", String(id === active));
+    control.title = permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "";
+    control.append(icon(symbol), label);
+    return control;
+  });
   const configure = button("Open settings…", () => {
     picker.open = false;
     show("settings");
     document.querySelector('[data-settings="providers"]').click();
   }, "quiet-button permission-configure");
-  $("permission-mode").replaceChildren(...permissionPresets.map(([id, label, symbol, description]) => {
-    const control = button("", () => {
-      picker.open = false;
-      if (state.busy) return;
-      state.permission = id;
-      renderPermission();
-      void persistPermissionPreset(id);
-      picker.firstElementChild.focus();
-    }, "quiet-button");
-    control.dataset.permission = id;
-    control.setAttribute("aria-pressed", String(id === active));
-    control.title = description;
-    control.append(icon(symbol), label);
-    return control;
-  }), note, configure);
+  const note = el("p", permissionNote(active), "permission-note");
+  if (active === "full-access") note.classList.add("permission-danger");
+  $("permission-mode").replaceChildren(...controls, note, configure);
+}
+
+$("runtime").onchange = () => {
+  const next = $("runtime").value;
+  const current = activeRuntime();
+  if (next === current) return;
+  if (state.busy || state.operation) {
+    $("runtime").value = current;
+    return;
+  }
+  const use = () => {
+    state.draftRuntime = next;
+    renderModel();
+    if (next === "codex") void loadCodexSelection();
+    updateCommandHint();
+  };
+  if (state.session) {
+    // A saved chat is bound to the runtime that owns its thread. Switching
+    // starts a fresh chat instead of corrupting the existing transcript.
+    $("model-picker").open = false;
+    $("runtime").value = current;
+    modal("Switch runtime?", "Start a new chat", use, [],
+      `This chat belongs to ${runtimeNames[current]}. Switching to ${runtimeNames[next]} starts a new chat; the current conversation stays saved.`);
+    return;
+  }
+  use();
+};
+
+$("model-search").oninput = renderModelPicker;
+$("picker-permission").onclick = () => {
+  $("model-picker").open = false;
+  $("permission-picker").open = true;
+  $("permission-picker").scrollIntoView({ block: "nearest" });
+};
+
+$("model-picker").addEventListener("toggle", () => {
+  if ($("model-picker").open && activeRuntime() === "codex") void loadCodexSelection();
+});
+function selectCodexModel() {
+  const previous = currentCodexSelection();
+  const selection = { model: $("codex-model").value, effort: $("codex-effort").value || "default" };
+  codexDrafts.set(composerKey(), selection);
+  const { effort } = renderCodexSelection();
+  if (effort.value !== selection.effort) {
+    codexDrafts.set(composerKey(), { ...selection, effort: "default" });
+    if (previous?.effort !== "default") notice("Codex switched to Auto because the selected model does not advertise that effort.");
+  }
+  renderModel();
+}
+$("codex-model").onchange = $("codex-effort").onchange = selectCodexModel;
+$("antigravity-model").onchange = $("antigravity-effort").onchange = (event) => {
+  if (state.busy || !state.session?.id) return;
+  antigravityDrafts.set(state.session.id, { model: $("antigravity-model").value,
+    effort: event.target.id === "antigravity-model" ? "default" : $("antigravity-effort").value });
+  renderModel();
+};
+
+async function steer(text) {
+  const id = state.run;
+  if (!id || !state.steer) return;
+  try {
+    await request("/api/steer", "POST", { id, text });
+    $("prompt").value = "";
+    syncDraft();
+    notice("Guidance sent to the running turn.");
+  } catch (error) { notice(error.message); }
 }
 
 async function runChat(prompt, continueSession = false, regenerateAt) {
@@ -2417,8 +2903,15 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   if (permissionSave) await permissionSave;
   const projectId = state.session?.projectId ?? activeProject()?.id;
   if (state.busy || state.picking || effort.saving || !projectId) return;
-  const chosenReasoning = effort.drafts.get(composerKey());
-  const reasoning = effort.error ? "default" : effort.data?.modes.includes(chosenReasoning) ? chosenReasoning : undefined;
+  const runtime = activeRuntime();
+  const savedSelection = runtime === "codex" ? currentCodexSelection() : undefined;
+  const codexModels = savedSelection && codexCatalogs.get(projectId)?.models;
+  const runtimeSelection = runtime === "antigravity" ? currentAntigravitySelection() : savedSelection && {
+    ...savedSelection, effort: codexModels ? $("codex-effort").value : savedSelection.effort,
+  };
+  const chosenReasoning = runtime === "penguin" ? effort.drafts.get(composerKey()) : undefined;
+  const reasoning = runtime === "penguin"
+    ? effort.error ? "default" : effort.data?.modes.includes(chosenReasoning) ? chosenReasoning : undefined : undefined;
   const reasoningKey = composerKey();
   const permission = activePermissionPreset();
   const attachments = continueSession ? [] : pendingAttachments();
@@ -2455,6 +2948,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   let lastStopReason;
   let lastRunTiming;
   let runStartedAt;
+  let runTick;
   state.logs = [];
   state.liveModel = null;
   renderModel();
@@ -2566,21 +3060,32 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     }
     const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
     await stream(runPath, {
-      prompt, session: state.session?.id, projectId, continueSession,
+      prompt, session: state.session?.id, projectId, continueSession, runtime, runtimeSelection,
       ...(attachments.length ? { attachments } : {}),
       ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       permissionPreset: permission,
-      options: { provider: $("provider").value, model: $("model").value },
+      options: runtime === "penguin" ? { provider: $("provider").value, model: $("model").value } : {},
     }, ({ type, data, at }) => {
       if (type === "started") {
+        state.steer = false;
         $("run-timing").textContent = "";
         $("run-timing").title = "";
         runStartedAt = at;
         lastRunTiming = undefined;
+        clearInterval(runTick);
+        if (Number.isFinite(at)) {
+          runTick = setInterval(() => {
+            $("run-timing").textContent = formatDuration(Date.now() - at);
+          }, 1000);
+        }
         state.run = data.id;
-        $("run-status").textContent = data.command ? `Running /${data.command.name}…` : regenerating ? "Regenerating…" : "Starting…";
+        $("run-status").textContent = data.command ? `Running /${data.command.name}…`
+          : runtime === "codex" ? "Opening Codex…"
+          : runtime === "antigravity" ? "Opening Antigravity…"
+          : regenerating ? "Regenerating…" : "Starting…";
         syncControls();
+        renderSessions();
       } else if (type === "command_result") {
         sent = true;
         if (data.session) {
@@ -2607,7 +3112,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "session") {
         if (state.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
-        state.session = { id: data, projectId, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
+        if (runtime === "codex" && runtimeSelection) codexDrafts.set(data, runtimeSelection);
+        state.session = { id: data, projectId, runtime, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
           settings: permission ? { permissionPreset: permission } : {} };
         inheritDraft();
         state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
@@ -2617,20 +3123,40 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "model_usage") {
         state.liveModel = data;
         renderModel();
+      } else if (type === "run_status") {
+        if (data.phase === "retry") {
+          $("run-status").textContent = `Retrying in ${formatDuration(data.delayMs ?? 0)} · attempt ${Math.min(data.attempt + 1, data.maxAttempts)}/${data.maxAttempts}`;
+          $("run-status").dataset.state = "retry";
+        } else if (data.phase === "request") {
+          $("run-status").textContent = data.attempt > 1
+            ? `Requesting again · attempt ${data.attempt}/${data.maxAttempts}`
+            : "Waiting for the model…";
+          $("run-status").dataset.state = "active";
+        }
+      } else if (type === "steer_ready") {
+        state.steer = true;
+        syncControls();
+      } else if (type === "steer_closed") {
+        state.steer = false;
+        syncControls();
+      } else if (type === "runtime_activity") {
+        $("run-status").textContent = `${data.name} · ${data.status}`;
+        state.logs.push(`${data.name} · ${data.status}${data.output ? `\n${data.output}` : ""}`);
+        if (state.logs.length > 40) state.logs.shift();
       } else if (type === "message_start") {
-        $("run-status").textContent = "Generating…";
+        $("run-status").textContent = "Waiting for the model…";
         pendingEntry(data.responseId);
       } else if (type === "message_reasoning") {
-        $("run-status").textContent = "Thinking…";
+        $("run-status").textContent = "Thinking about the answer…";
         const entry = pendingEntry(data.responseId);
         if (typeof data.text === "string" || typeof data.delta === "string") {
           entry.reasoning = data.text ?? ((entry.reasoning ?? "") + data.delta);
           scheduleRender();
         }
       } else if (type === "message_delta") {
-        $("run-status").textContent = "Generating…";
+        $("run-status").textContent = "Writing the answer…";
         const entry = pendingEntry(data.responseId);
-        entry.text += data.delta;
+        entry.text = data.text ?? entry.text + data.delta;
         scheduleRender();
       } else if (type === "delta") {
         // Legacy text stream: consume it only when no identified message stream is active.
@@ -2644,12 +3170,13 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (data.role === "user") {
           sent = true;
           acceptAttachments();
-          $("run-status").textContent = "Generating…";
+          $("run-status").textContent = "Waiting for the model…";
         }
         if (data.role === "tool") {
-          finishTool(getTool({ id: data.toolCallId }), data.content);
+          if (runtime !== "penguin") append(messageNode(data, state.liveModel));
+          else finishTool(getTool({ id: data.toolCallId }), data.content);
           runningTool = undefined;
-          $("run-status").textContent = "Generating…";
+          $("run-status").textContent = "Waiting for the model…";
         } else {
           const node = messageNode(data, state.liveModel);
           const entry = data.role === "assistant" ? pending.get(data.responseId) ?? pending.get("delta") : undefined;
@@ -2670,11 +3197,13 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "tool_start") {
         runningTool = getTool(data);
         runningTool.set("Running");
-        $("run-status").textContent = `Running ${data.name}…`;
+        $("run-status").textContent = toolPhase(data.name);
       } else if (type === "tool_end") {
         toolCalls.get(data.id)?.set("Completed");
+        $("run-status").textContent = "Reading the tool result…";
       } else if (type === "tool_error") {
         toolCalls.get(data.id)?.set("Failed", data.error, true);
+        $("run-status").textContent = "Tool failed · continuing…";
       } else if (type === "approval") {
         $("run-status").textContent = "Waiting for approval";
         $("run-status").dataset.state = "approval";
@@ -2682,9 +3211,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         approve(data);
       } else if (type === "approval_closed") {
         $("approval").replaceChildren();
+        if (data.reason === "expired") notice("The approval request expired after five minutes and was denied.");
         $("run-status").dataset.state = "active";
-        $("run-status").textContent = "Running tool…";
-        runningTool?.set("Running");
+        $("run-status").textContent = data.allow ? "Running tool…" : "Continuing…";
+        runningTool?.set(data.allow ? "Running" : "Denied");
       } else if (type === "agent_started") {
         state.agents.set(data.id, { ...data, at, session: state.session?.id, events: [] });
         renderAgents();
@@ -2721,6 +3251,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         variantCommitted = true;
       } else if (type === "finished") {
         finished = true;
+        state.steer = false;
+        clearInterval(runTick);
         clearPending();
         $("run-status").textContent = data.stopped ? "Stopped"
           : lastStopReason === "max-turns" ? "Turn limit reached"
@@ -2746,6 +3278,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     notice(error.message);
     $("run-status").textContent = "Run interrupted";
   } finally {
+    state.steer = false;
+    clearInterval(runTick);
     let partial = "";
     let partialReasoning = "";
     for (const entry of pending.values()) {
@@ -2764,6 +3298,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     try {
       if (state.session?.id) {
         state.session = await request(`/api/sessions/${state.session.id}`);
+        if (runtime === "antigravity" && sent) antigravityDrafts.delete(state.session.id);
         if (chosenReasoning && state.session.settings?.reasoning === chosenReasoning) {
           effort.drafts.delete(reasoningKey);
           effort.drafts.delete(state.session.id);
@@ -2800,17 +3335,18 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   }
 }
 
-async function discover() {
+async function discover(server) {
   if (state.busy) return;
   state.busy = true;
   syncControls();
   const result = $("mcp-result");
-  const status = el("p", "Checking configured servers…", "muted");
+  const status = el("p", server ? `Checking ${server}…` : "Checking configured servers…", "muted");
   result.replaceChildren(status);
-  mcpConnections.clear();
+  if (server) mcpConnections.delete(server);
+  else mcpConnections.clear();
   let hasResults = false;
   try {
-    await stream("/api/tools", { projectId: activeProject()?.id }, ({ type, data }) => {
+    await stream("/api/tools", { projectId: activeProject()?.id, mcpServer: server }, ({ type, data }) => {
       if (type === "tools") {
         hasResults = true;
         const tools = data.filter((tool) => tool.name.startsWith("mcp__"));
@@ -2818,6 +3354,9 @@ async function discover() {
         for (const tool of tools) result.append(activity(tool.name, tool.description));
       } else if (type === "mcp_connection") {
         mcpConnections.set(data.name, data.status);
+      } else if (type === "mcp_resources") {
+        result.append(activity(`${data.name} resources`, data.resources.map(({ name, mimeType }) =>
+          mimeType ? `${name} · ${mimeType}` : name).join("\n") + (data.truncated ? "\n… Additional resources available" : "")));
       } else if (type === "error" || type === "log") {
         result.append(el("p", typeof data === "string" ? data : pretty(data), "connection-issue"));
       }
@@ -3057,16 +3596,21 @@ $("install-plugin").onclick = installPlugin;
 $("add-mcp").onclick = () => mcpDialog();
 $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
+$("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
 $("add-skill").onclick = () => skillDialog();
 $("import-skill").onclick = importSkill;
 $("add-hook").onclick = () => hookDialog();
-$("discover").onclick = discover;
+$("discover").onclick = () => void discover();
 $("composer").onsubmit = (event) => {
   event.preventDefault();
   closeSlash();
   closeMentions();
   const prompt = $("prompt").value.trim();
+  if (state.run && state.steer) {
+    if (prompt) void steer(prompt);
+    return;
+  }
   if (prompt || pendingAttachments().length) void runChat(prompt);
 };
 $("stop").onclick = async () => {
@@ -3111,10 +3655,17 @@ async function downloadSession(id) {
 }
 $("export").onclick = () => { if (state.session) void downloadSession(state.session.id); };
 function contextSnapshot() {
+  const runtime = activeRuntime();
+  const latest = latestModel(state.session?.events, state.liveModel);
+  if (runtime !== "penguin") {
+    const selection = runtime === "codex" ? currentCodexSelection()?.model : currentAntigravitySelection()?.model;
+    const matching = latest?.providerId === runtime && (!selection || latest.requestedModel === selection);
+    return { provider: runtimeNames[runtime], model: matching ? latest.requestedModel : selection, latest,
+      matching, usage: matching ? contextUsage(latest) : null };
+  }
   const configured = state.session?.settings?.model;
   const provider = configured?.provider || $("provider").value || effort.data?.provider;
   const model = configured?.model || $("model").value || effort.data?.model;
-  const latest = latestModel(state.session?.events, state.liveModel);
   const matching = Boolean(model) && latest?.requestedModel === model &&
     (latest?.providerProfileId ?? latest?.providerId) === provider;
   const profile = profiles().find(({ id }) => id === provider);
@@ -3136,20 +3687,26 @@ function renderContextUsage() {
   indicator.title = usage ? `Last request context (${usage.source}): ${label}` : label;
   indicator.setAttribute("aria-label", indicator.title);
   indicator.style.setProperty("--context-progress", usage ? `${Math.min(1, usage.utilization) * 100}%` : "0%");
-  indicator.disabled = !matching;
+  indicator.disabled = false;
 }
 
 $("context-indicator").onclick = () => {
-  const { provider, model, matching, catalogWindow, usage } = contextSnapshot();
+  const { provider, model, matching, latest, catalogWindow, usage } = contextSnapshot();
+  const count = matching && Number.isFinite(latest.contextTokens) ? latest.contextTokens : undefined;
+  const source = usage?.source ?? (matching ? latest.contextTokensSource : undefined);
   const rows = [
     ["Provider", provider || "Not selected"],
     ["Model", model || "Not selected"],
-    ["Last request context", usage ? `${formatTokens.format(usage.tokens)} tokens`
+    ["Last request context", count !== undefined ? `${formatTokens.format(count)} tokens`
       : matching ? "Count unavailable" : "No request for this model yet"],
     ["Context limit", usage ? formatTokens.format(usage.window)
       : catalogWindow ? formatTokens.format(catalogWindow) : "Not configured"],
     ["Utilization", usage ? `${Math.round(usage.utilization * 100)}%` : "Unavailable"],
-    ["Source", usage ? usage.source : "Provider metadata or a saved model limit"],
+    ["Remaining budget", usage ? `${formatTokens.format(Math.max(0, usage.window - usage.tokens))} tokens` : "Unavailable"],
+    ["Usage source", source === "reported" ? "Reported by the provider or runtime" :
+      source === "estimated" ? "Local estimate" : "Unavailable"],
+    ["Context limit source", matching && latest.contextWindow ? "Last response metadata" :
+      catalogWindow ? "Model configuration or catalog" : "Unavailable"],
   ];
   const ring = el("div", undefined, "context-detail-ring");
   ring.style.setProperty("--context-progress", usage ? `${Math.min(1, usage.utilization) * 100}%` : "0%");
@@ -3246,7 +3803,7 @@ $("prompt").addEventListener("keydown", (event) => {
     }
     if (event.key === "Escape") { event.preventDefault(); closeSlash(); return; }
   }
-  if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || state.busy) return;
+  if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || (state.busy && !state.steer)) return;
   const modified = event.ctrlKey || event.metaKey;
   if (modified !== Boolean(state.boot?.defaults.enterToSend)) {
     event.preventDefault();
