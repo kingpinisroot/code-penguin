@@ -319,7 +319,7 @@ Each chat looks up its run by `sessionId`.
 - **Approvals.** `approval` events carry `runId`. Show them in the owning chat, and give other chats with pending approvals a badge (`GET /api/runs` → `pendingApprovals`). Include `runId` in `POST /api/approval`. 409 `approval_expired` means the card is stale; remove it.
 - **Sidebar.** Show a running indicator for every chat whose `sessionId` appears in `GET /api/runs`. Call it on load and reload to reattach. Streams themselves cannot be reattached; show "Running…" until the transcript refreshes after the run.
 - **Browser.** When `started.browser.available` is false with the "Another conversation is using the workbench browser" reason, show it inline. The run continues without browser tools.
-- **Disabled actions.** Fork, revert, inject, compact, archive, delete, model, permission and reasoning changes, variants and runtime switch are disabled only for the chat with a run. 409 `session_busy` carries the reason. Window-wide settings (skills, plugins, memory, hooks, capability toggles, project settings) stay disabled while any run is active (409 `busy`).
+- **Disabled actions.** Fork, revert, inject, compact, archive, delete, model, permission and reasoning changes, variants and runtime switch are disabled only for the chat with a run. 409 `session_busy` carries the reason. Window-wide settings (plugins, memory, hooks, capability toggles, project settings) stay disabled while any run is active (409 `busy`). Skill switches and edits through `/api/skills`, artifacts and memory-draft decisions do not wait for runs (see the next section).
 - **Project switching** is allowed during runs. Runs keep going in their own project. Keep their indicators in the project list.
 
 ### Global MCP servers
@@ -338,3 +338,78 @@ Each chat looks up its run by `sessionId`.
   - `kind: "context"`: "This conversation is too long for the model's context window." Show `/compact`, Fork and New chat actions, and no Continue.
 - `turn_limit` events with `action: "continued"` can show a quiet status: "Continued automatically ({autoContinued}/{autoContinueLimit})".
 - Settings: add "Automatic continuations" (0–10, default 0) next to the turn limit. Save it as `autoContinue` (a string) in the `defaults` preference update and read it from `bootstrap.defaults.autoContinue`.
+
+## Artifacts, global skills and Memory Drafts (Astra)
+
+Backend contracts: `ARTIFACTS_CONTRACT.md`, `SKILLS_CONTRACT.md` and
+`MEMORY_DRAFTS_CONTRACT.md`; new workbench stream events are in
+`WORKBENCH_CONTRACT.md`. All changes are additive. Error bodies are
+`{ error, code, details? }`; branch on `code`, not on the message.
+
+### Artifacts
+
+- **Panel.** Give each conversation an Artifacts panel or tab. Load it with `GET /api/sessions/:id/artifacts` (metadata only); open one with `GET …/artifacts/:artifactId`. Reload the list when a chat opens, because artifacts survive reloads and do not depend on runs.
+- **Live updates.**
+  - Run stream `artifact` events (`action`, `runId`, `sessionId`, `toolCallId`, `artifact`, `content`): show the artifact as it changes. If it is open, replace its content and bump the shown revision. Route by `sessionId`, as for other run events.
+  - Workbench `artifact_changed` events cover changes from elsewhere. Refetch an open artifact when its `revision` differs; close it on `removed`.
+- **Tool row.** The tool call is named `artifactWrite`. Render it as "Created artifact {title}" or "Updated artifact {title}" with an Open action. The tool result holds `artifactId`.
+- **Rendering.** Markdown is untrusted:
+  - show raw HTML as text, with no scripts, iframes or event handlers;
+  - links never navigate the app; open them externally;
+  - do not load remote images automatically.
+
+  Show `format: "code"` as escaped text. `language` is only a highlighting hint.
+- **Save a message.** Add "Save as artifact" to assistant messages: `POST /api/sessions/:id/artifacts { messageId }`. `messageId` is the timeline item `id`. On 400 `invalid_message`, hide the action for that message.
+- **Editing.** `PATCH …/:artifactId { title?, content?, baseRevision }`. On 409 `revision_conflict`, keep the user's text and offer "Reload latest" (`details.revision`) or "Copy my edits".
+- **Remove.** `DELETE …/:artifactId`, with a confirmation that says the conversation is unchanged.
+- **Errors to show.**
+  - `content_too_large` and `storage_limit`: "Artifacts are limited to 256 KiB each and 4 MiB per conversation."
+  - `artifact_limit`: "This conversation already has 50 artifacts."
+  - `title_too_long`: inline field error.
+  - `format_unavailable`: not reachable from the UI today.
+
+### Skills
+
+- **One list.** Use `GET /api/skills?projectId=` as the single skills list. Remove skill rows from the capability list (`type: "skill"` in `/api/capabilities`) so no skill has two switches. The capability list keeps plugins, MCP servers and hooks.
+- **Row.** Show `name`, `description` and a source badge from `source.kind`:
+  - `builtin` → "Built-in"
+  - `penguin` → "Yours"
+  - `config` → "penguin.json"
+  - `plugin` → "Plugin: …"
+  - `codex` → "Codex"
+  - `codex-system` → "Codex built-in"
+  - `agents` → "~/.agents"
+  - `system` → "System"
+  - `project` → "This project"
+
+  Show `source.path` as a secondary line or tooltip. If `shadows` is non-empty, add "Also defined in: …" (hidden copies are never loaded). If `sameName` is set, show the ID next to the name.
+- **Switch.**
+  - `PATCH /api/skills/:id { enabled }` when `toggleable` is true. Global skills say "Applies to all projects"; `scope: "project"` says "This project only".
+  - When `toggleable` is false:
+    - `state: "untrusted"`: show "Trust this project to use its skills";
+    - plugin skills: show "Managed by plugin {name}" and link to the plugin.
+- **Edit and remove.** Show Edit and Remove only when `editable` and `removable` are true. Edit with `PUT /api/skills/:id { name, description, instructions, tags, revision }`, sending the `revision` from the GET. Remove with `DELETE /api/skills/:id?revision=`.
+  - Other sources show a read-only view of `instructions` from `GET /api/skills/:id`, with the note "Managed by {source.label}". A 403 `skill_protected` means the list is stale; refresh it.
+- **Create.** `POST /api/skills { name, description, instructions, tags }`. On 409 `skill_exists`, ask for another ID (the `id` field). Import still uses `POST /api/skills/import`.
+- **Detail.** `state` and `reason` describe the open project for Penguin runs:
+  - `reason: "user"`: "Turned off";
+  - `"default_disabled"`: "Off by default";
+  - `"conflict"`: "Conflicts with another capability".
+- **Timing.** Changes apply to the next run; say so when a run is active. `/api/skills` routes do not wait for runs; a 409 `busy` only means another short write is in progress, so retry.
+- **Upgrade note.** After upgrading, skills the user had turned off in any project stay off everywhere. Removed built-ins stay off rather than disappearing. No UI action is needed.
+
+### Memory Drafts
+
+- **Badge.** Show a "Memory drafts" badge with the pending count from `GET /api/memory/drafts?projectId=&status=pending` (`pending`). Refresh it on:
+  - the run stream `memory_draft` event (`duplicate: true` means nothing new);
+  - the workbench `memory_draft_changed` event;
+  - a project switch.
+- **Review list.** Each draft shows `title`, `reason`, the proposing conversation (`origin.sessionId`, linkable), `createdAt`, and the Markdown `content`, rendered like an artifact. The actions are **Accept** and **Dismiss**. Do not use "Remove" or "Delete".
+- **Accept** opens a small confirm with an editable filename (default: the title as `title-words.md`) and optionally editable content. `POST /api/memory/drafts/:id/accept { projectId, name?, content? }`:
+  - 200: show "Saved to project memory as {note.name}" and link to the memory note.
+  - 409 `memory_conflict`: "A note named {details.name} already exists." Prefill `details.suggestion` and let the user retry. The existing note is untouched.
+  - 409 `workspace_changed` or `workspace_missing`, or a draft with `stale: true`: disable Accept and say "Proposed for this project's previous folder." Dismiss stays available.
+  - 409 `desktop_required`: hide Accept outside the installed app.
+- **Dismiss.** `POST /api/memory/drafts/:id/dismiss { projectId }`. No confirmation is needed: nothing is deleted, and the agent will not suggest it again for 90 days. Move the draft to a collapsed "Dismissed" section, using `status=dismissed`.
+- **In chat.** The tool row `proposeMemory` reads "Suggested a memory note: {title}" with a "Review" link to the drafts list. The agent cannot accept its own drafts; there is no tool for that.
+- **Accepted drafts** stay in an "Accepted" section with `acceptedAs.name`.

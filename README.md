@@ -152,10 +152,12 @@ read-only. Protected shell modes require Bubblewrap. The denylist remains a sepa
   sandboxed native hooks. Claude Code Markdown plugins can contribute
   namespaced skills, commands, and helpers.
 - **Codex skills:** Discover `SKILL.md` in `~/.agents/skills`,
-  `${CODEX_HOME:-~/.codex}/skills`, and `/etc/codex/skills`. Trusted projects
-  also discover skills in `.agents/skills` and `.codex/skills` up to the
-  repository root. Native skills retain precedence. Use `/skill-id` in
-  desktop chat to explicitly invoke a skill.
+  `${CODEX_HOME:-~/.codex}/skills` (including Codex's bundled `.system`
+  skills), and `/etc/codex/skills`. Trusted projects also discover skills in
+  `.agents/skills` and `.codex/skills` up to the repository root. Native skills
+  retain precedence. Enabling or disabling a skill applies to every project
+  (`~/.penguin/skills/activation.json`); repository skills stay per project.
+  Use `/skill-id` in desktop chat to explicitly invoke a skill.
 - **Automation:** one JSON result object on stdout in `--json` mode; progress and
   tool output go to stderr.
 - **No runtime dependency tree:** the release bundle is one JS file.

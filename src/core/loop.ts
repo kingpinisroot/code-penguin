@@ -105,6 +105,15 @@ export interface AgentLoopOptions {
    */
   browser?: BrowserToolHost;
   /**
+   * Tools supplied by the desktop host for this run, such as artifacts and
+   * project-memory drafts. They write only application-managed records the
+   * user reviews, so they are allowed by default and in plan mode; permission
+   * rules can still deny them or require approval. Helper agents never
+   * receive them. See src/desktop/ARTIFACTS_CONTRACT.md and
+   * src/desktop/MEMORY_DRAFTS_CONTRACT.md.
+   */
+  hostTools?: HostToolProvider;
+  /**
    * Queued user guidance for this run (desktop). Waiting items are delivered as
    * user messages before the next provider call, never during one or during a
    * tool. The loop closes the queue when it ends, so undelivered items are
@@ -294,9 +303,15 @@ export interface ResponseMetadata {
   rateLimits?: RateLimitSnapshot;
 }
 
+/** Desktop-supplied tools; see AgentLoopOptions.hostTools. */
+export interface HostToolProvider {
+  specs: readonly ToolSpec[];
+  execute(name: string, args: Record<string, unknown>, context: { signal?: AbortSignal; callId: string }): Promise<unknown>;
+}
+
 interface PreparedTool {
   spec: ToolSpec;
-  source: "builtin" | "mcp" | "subagent" | "browser";
+  source: "builtin" | "mcp" | "subagent" | "browser" | "host";
   server?: string;
 }
 
@@ -361,7 +376,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       .filter(({ spec }) => spec.name !== "loadRule" || rules.some((rule) => rule.activation === "agent"));
     const tools =
       permissionMode === "plan"
-        ? allTools.filter(({ spec, source }) => source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan"))
+        ? allTools.filter(({ spec, source }) => source === "host" || (source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan")))
         // A read-only sandbox can still run read-only shell commands, but there
         // is no reason to advertise mutation tools that are guaranteed to fail.
         : sandbox.getMode() === "read-only"
@@ -463,7 +478,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     toolSpan.setAttributes({ "penguin.tool.outcome": toolResult.error ? "error" : "ok", "penguin.duration_ms": durationMs });
     toolSpan.end();
     if (prepared) {
-      const capability = toolCapability(call.name, prepared.source === "browser" ? "builtin" : prepared.source, toolResult.args ?? call.args, prepared.server);
+      const capability = toolCapability(call.name, prepared.source === "browser" || prepared.source === "host" ? "builtin" : prepared.source, toolResult.args ?? call.args, prepared.server);
       attributor.recordToolCall(capability.kind, capability.id, { resultChars: toolResult.content.length, durationMs, error: Boolean(toolResult.error) });
     }
     if (!toolResult.error && prepared?.source === "builtin") {
@@ -562,7 +577,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         ? { ...message, attachments: message.attachments.filter((source) => !sandbox.isToolPathDenied(source.path)) }
         : message);
       attributor.recordRequest(tools.map(({ spec, source, server }) => ({
-        ...toolCapability(spec.name, source === "browser" ? "builtin" : source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
+        ...toolCapability(spec.name, source === "browser" || source === "host" ? "builtin" : source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
       })), injectedInstructions());
       opts.onAssistantStart?.(turns);
       const requestSpan: TelemetrySpan = telemetry.startSpan("penguin.llm.request", {
@@ -914,6 +929,7 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
   }
   // Added last, so a same-named MCP tool can never stand in for them.
   if (opts.browser) for (const spec of BROWSER_TOOL_SPECS) byName.set(spec.name, { spec, source: "browser" });
+  if (opts.hostTools) for (const spec of opts.hostTools.specs) byName.set(spec.name, { spec, source: "host" });
   const allowed = opts.allowedTools ? new Set(opts.allowedTools) : undefined;
   return [...byName.values()].filter(({ spec }) => !allowed || allowed.has(spec.name));
 }
@@ -995,7 +1011,9 @@ async function runOneTool(
       await ctx.sandbox.validateWorkspace();
     }
     if (signal?.aborted) return toolError(call, "Run stopped");
-    const sandboxError = validateSandbox(call.name, effective, ctx.workspace, ctx.sandbox, ctx.opts.memoryDirectory);
+    // Host tools take no workspace paths; their records live in application storage.
+    const sandboxError = tool.source === "host" ? undefined
+      : validateSandbox(call.name, effective, ctx.workspace, ctx.sandbox, ctx.opts.memoryDirectory);
     if (sandboxError) return toolError(call, sandboxError);
     if (signal?.aborted) return toolError(call, "Run stopped");
 
@@ -1035,6 +1053,8 @@ async function runOneTool(
         images = [{ mimeType: image.mimeType, data: image.data }];
       }
       result = rest;
+    } else if (tool.source === "host" && ctx.opts.hostTools) {
+      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -1157,14 +1177,15 @@ async function checkPermission(
   callId?: string,
 ): Promise<string> {
   const browser = source === "browser";
-  if (ctx.permissionMode === "plan" && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
+  const host = source === "host";
+  if (ctx.permissionMode === "plan" && !host && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
     return `Permission denied: ${tool} is not available in plan mode`;
   }
   if (ctx.sandbox.getMode() === "read-only" && EDIT_TOOLS.has(tool)) {
     return `Permission denied: ${tool} can modify the workspace but the sandbox is read-only`;
   }
 
-  const allowByDefault = (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
+  const allowByDefault = host || (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
     (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
   const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;

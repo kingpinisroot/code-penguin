@@ -9,6 +9,7 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { discoverCodexSkills } from "./skills/codex.js";
+import { readSkillActivation } from "./skills/activation.js";
 import { spawn, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { constants as fsConstants } from "node:fs";
@@ -238,6 +239,8 @@ export interface MainOptions {
     overrides?: Partial<PenguinConfig>;
     /** The workbench browser bound to this run (Electron desktop only). */
     browser?: import("./browser/agent.js").BrowserToolHost;
+    /** Desktop-supplied tools for this run (artifacts, memory drafts). */
+    hostTools?: import("./core/loop.js").HostToolProvider;
     /** Queued guidance for this run; delivered at model-turn boundaries. */
     guidance?: import("./core/guidance.js").GuidanceSource;
   };
@@ -970,8 +973,20 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     const discovered = await discoverCodexSkills({
       workspace: ctx.workspace, trustProject: trustsProject(ctx), env: ctx.env,
     }, [...skills.keys()]);
-    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(),
-      ...discovered.filter(({ id }) => !ctx.desktop?.capabilityIds || ctx.desktop.capabilityIds.has(`skill:${id}`))];
+    // The desktop resolves activation (global skill choices included) into
+    // capabilityIds. The CLI applies the same global choices itself; plugin
+    // skills follow their plugin, and repository skills stay per project.
+    const configured = new Set((config.skills ?? []).map(({ id }) => id));
+    const activation = ctx.desktop?.capabilityIds ? undefined : await readSkillActivation(ctx.penguinHome).catch(() => undefined);
+    const choice = (skill: SkillConfig & { location?: string }) =>
+      skill.location === "project" || (!configured.has(skill.id) && !("location" in skill)) ? undefined : activation?.skills[`skill:${skill.id}`];
+    const allowed = (id: string) => !ctx.desktop?.capabilityIds || ctx.desktop.capabilityIds.has(`skill:${id}`) ||
+      (!configured.has(id) && !discovered.some((skill) => skill.id === id));
+    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(), ...discovered].filter(({ id }) => allowed(id))
+      .map((skill) => {
+        const saved = choice(skill);
+        return saved ? { ...skill, enabled: saved.enabled } : skill;
+      });
     const enabledSkills = catalog.filter((skill) => skill.enabled !== false && skill.trusted !== false);
     const variantMessages: SessionEvent[] = [];
     const { telemetry } = await resolveTelemetry({ enabled: telemetryRequested(ctx.env, config.telemetry?.otel?.enabled), version: VERSION });
@@ -1048,6 +1063,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         ui,
         mcpManager: mcp,
         browser: ctx.desktop?.browser,
+        hostTools: ctx.desktop?.hostTools,
         // Regenerated responses are previews until committed; they take no guidance.
         guidance: ctx.desktop?.regenerateAt === undefined ? ctx.desktop?.guidance : undefined,
         subagentManager: subagents,

@@ -106,6 +106,31 @@ export class MemoryFileManager {
     }
   }
 
+  /**
+   * Create a new note and never replace one: the note is linked into place,
+   * which fails with EEXIST when the name is taken (also by a symlink).
+   */
+  async createBrainFile(projectPath: string, content: string, name: string): Promise<string> {
+    this.assertBrainName(name);
+    if (Buffer.byteLength(content, "utf8") > MAX_MEMORY_BYTES) {
+      throw new Error(`Memory note exceeds ${MAX_MEMORY_BYTES} bytes: ${name}`);
+    }
+    const directory = await this.brainDirectory(projectPath, true);
+    const filePath = path.join(directory!, name);
+    const temporary = path.join(directory!, `.${name}.${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(temporary, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+      await fs.link(temporary, filePath).catch(async (error: NodeJS.ErrnoException) => {
+        // File systems without hard links: exclusive create is still no-overwrite.
+        if (error.code !== "EPERM" && error.code !== "ENOTSUP" && error.code !== "EOPNOTSUPP") throw error;
+        await fs.writeFile(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+      });
+    } finally {
+      await fs.unlink(temporary).catch(() => undefined);
+    }
+    return filePath;
+  }
+
   async searchBrainFiles(projectPath: string, query: string): Promise<Array<{ name: string; matches: string[] }>> {
     const files = await this.listBrainFiles(projectPath);
     const terms = query.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);

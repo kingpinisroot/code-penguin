@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BROWSER_PARTITION, BrowserAgent, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
-  mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, storedMcpOAuth,
+  mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, storedMcpOAuth,
   normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
   updateProviderProfile,
 } from "./dist/desktop/server.mjs";
@@ -317,6 +317,17 @@ else {
       const result = migrateMcpPreferences(migrated);
       if (result.changed) {
         await grantMcpServers(penguinHome, result.grants);
+        await persist(migrated);
+      }
+    }
+    {
+      // Desktop skills no longer replace the configured list, and activation
+      // is global. Record disabled and removed skills first, so a failed write
+      // only repeats an idempotent migration.
+      const migrated = structuredClone(prefs);
+      const result = migrateSkillPreferences(migrated);
+      if (result.changed) {
+        await migrateSkillActivation(penguinHome, result.disabled);
         await persist(migrated);
       }
     }
@@ -653,11 +664,13 @@ else {
         } else if (["skill", "removeSkill", "toggleSkill"].includes(update.kind)) {
           const id = field(update.id, 63);
           if (!/^[a-z0-9-]+$/.test(id)) throw new Error("Skill ID must be lowercase letters, numbers, and hyphens only.");
-          next.skills ??= structuredClone(config?.skills ?? []);
+          // The profile holds only the user's own skills; configured and built-in ones stay where they are.
+          next.skills ??= [];
           const skills = next.skills;
           const index = skills.findIndex((item) => item.id === id);
           if (update.kind === "removeSkill") {
             if (index >= 0) skills.splice(index, 1);
+            if (!skills.length) delete next.skills;
           } else if (update.kind === "toggleSkill") {
             if (index >= 0) skills[index].enabled = skills[index].enabled === false;
           } else {

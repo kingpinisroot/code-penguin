@@ -50,8 +50,22 @@ import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderP
 import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
 import { handleSidechatRoute } from "./sidechat-api.js";
+import { ArtifactStore, type Artifact } from "./artifacts.js";
+import { handleArtifactRoute } from "./artifacts-api.js";
+import { MemoryDraftStore, type MemoryDraft } from "./memory-drafts.js";
+import { draftView, handleMemoryDraftRoute } from "./memory-drafts-api.js";
+import { handleSkillRoute } from "./skills-api.js";
+import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
+import { desktopTools } from "./agent-tools.js";
+import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
+import type { ShadowedSkill } from "../skills/codex.js";
 import { isPermissionPreset, resolvePermissionPreset } from "./permissions.js";
 export { desktopMcpServers, grantMcpServers, mcpServerScope, migrateMcpPreferences, storedMcpOAuth } from "./mcp-preferences.js";
+export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
+export { migrateSkillActivation, readSkillActivation } from "../skills/activation.js";
+export { ARTIFACT_LIMITS, ArtifactStore } from "./artifacts.js";
+export { MEMORY_DRAFT_LIMITS, MemoryDraftStore } from "./memory-drafts.js";
+export { discoverCodexSkills } from "../skills/codex.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
@@ -290,6 +304,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   if (!(await stat(workspace)).isDirectory()) throw new Error(`Workspace is not a directory: ${workspace}`);
   const penguinHome = penguinHomeFromEnv();
   const pluginRegistry = new PluginRegistry(penguinHome);
+  // Fold legacy per-workspace skill choices into the global store once.
+  await migrateSkillActivation(penguinHome).catch(() => undefined);
   const scope = { workspace, penguinHome };
   const sharedFlags = ["--json"];
   if (settings.profile) sharedFlags.push(`--profile=${settings.profile}`);
@@ -368,15 +384,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     } catch { return undefined; }
   };
 
+  // Desktop skills no longer replace the configured list; chatConfig merges
+  // them (see SKILLS_CONTRACT.md), so overrides carry no skills.
   const desktopOverrides = (runPrefs: DesktopPreferences): Partial<PenguinConfig> => ({
     sandbox: { network: "host", allowExternalMcp: true },
     ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-    ...(runPrefs.skills ? { skills: runPrefs.skills } : {}),
     ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
   });
-  const chatConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
+  /** Configuration before the desktop's own skills are merged in (built-ins or penguin.json). */
+  const baseConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
     workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
   });
+  const skillActivation = () => readSkillActivation(penguinHome).catch(() => undefined);
+  /** Effective configuration: user skills hide same-ID configured ones; global choices set `enabled`. */
+  const chatConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
+    const [config, activation] = await Promise.all([baseConfig(runWorkspace, runPrefs), skillActivation()]);
+    return { ...config, skills: desktopSkills(config.skills, runPrefs.skills, activation) };
+  };
   const projectState = () => {
     const prefs = settings.preferences?.get(workspace) ?? {};
     const projects = projectList(prefs, workspace);
@@ -414,6 +438,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // Sidechats run beside the main run slot; see SIDECHAT_CONTRACT.md.
   const sidechatStore = new SidechatStore(penguinHome);
   const sidechats = new SidechatManager();
+  // Conversation artifacts and project memory drafts live in application
+  // storage, beside transcripts and project memory, never inside them.
+  const artifactStore = new ArtifactStore(penguinHome);
+  const memoryDrafts = new MemoryDraftStore(penguinHome);
+  /** Send an event to every workbench event stream of a project. */
+  const broadcast = (projectId: string | undefined, event: object) => {
+    if (!projectId) return;
+    for (const stream of streams) if (stream.projectId === projectId) stream.send(event);
+  };
+  const artifactEvent = (sessionId: string, action: "created" | "updated" | "removed", artifact: Partial<Artifact> & { id: string }) => ({
+    type: "artifact_changed", action, sessionId, artifactId: artifact.id,
+    ...(action === "removed" ? {} : { revision: artifact.revision, title: artifact.title, updatedBy: artifact.updatedBy }),
+  });
+  const draftEvent = (action: "proposed" | "accepted" | "dismissed", draft: MemoryDraft) => ({
+    type: "memory_draft_changed", action, draftId: draft.id, status: draft.status, title: draft.title,
+  });
   let previewOwner: { projectId: string; workspace: string } | undefined;
   const previewScope = async (projectId: string) => {
     const { scope, selectedProjectId: activeProjectId } = await workbenchContext(projectId, true);
@@ -692,22 +732,63 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       response.end(image.bytes);
       return;
     }
-    const projectSkills = (config: PenguinConfig, plugins: InstalledPlugin[], runWorkspace: string) => {
+    const projectSkills = (config: PenguinConfig, plugins: InstalledPlugin[], runWorkspace: string, shadowed?: ShadowedSkill[]) => {
       // Skill discovery is an application read with its own file-safety checks;
       // it must not inherit the shell sandbox deny list (which includes .codex).
       return discoverCodexSkills({
-        workspace: runWorkspace, trustProject,
+        workspace: runWorkspace, trustProject, shadowed,
       }, [...(config.skills ?? []).map(({ id }) => id), ...activePluginComponents(plugins).skills.map(({ id }) => id)]);
     };
     const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {
-      const discovered = await projectSkills(config, plugins, cwd);
+      const shadowed: ShadowedSkill[] = [];
+      const [discovered, activation] = await Promise.all([projectSkills(config, plugins, cwd, shadowed), skillActivation()]);
       const assigned = sharedMcpNames(preferences.mcp);
       const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {});
       const store = (runtime: AgentRuntime) => new CapabilityStore(penguinHome, cwd, runtime.id);
-      const resolve = async (runtime: AgentRuntime) => resolveCapabilities(entries, runtime.capabilities, await store(runtime).read());
+      // Skills follow one global choice; repository skills keep the workspace's choice.
+      const projectScoped = new Set(discovered.filter(({ location }) => location === "project").map(({ id }) => `skill:${id}`));
+      const isGlobalSkill = (id: string) => id.startsWith("skill:") && !projectScoped.has(id);
+      // A saved choice is the user's, not the definition's default: report it as such (reason "user").
+      for (const entry of entries) {
+        if (isGlobalSkill(entry.id) && entry.status === "disabled" && activation?.skills[entry.id]) entry.status = "available";
+      }
+      const choices = async (runtime: AgentRuntime) => {
+        const saved = Object.fromEntries(Object.entries(await store(runtime).read()).filter(([id]) => !isGlobalSkill(id)));
+        for (const [id, entry] of Object.entries(activation?.skills ?? {})) {
+          if (!isGlobalSkill(id)) continue;
+          if (!entry.enabled) saved[id] = false;
+          else if (entry.revision) saved[id] = entry.revision;
+        }
+        return saved;
+      };
+      const resolve = async (runtime: AgentRuntime) => resolveCapabilities(entries, runtime.capabilities, await choices(runtime));
       const activeIds = async (runtime: AgentRuntime) => new Set((await resolve(runtime))
         .filter((entry) => entry.state === "active").map(({ id }) => id));
-      return { entries, discovered, resolve, store, activeIds };
+      return { entries, discovered, shadowed, activation, resolve, store, activeIds, isGlobalSkill };
+    };
+    /** The global skill catalog as seen from a project. */
+    const skillCatalogFor = async (projectId: string | null) => {
+      const { runWorkspace, runPrefs } = chatContext(projectId ?? undefined);
+      const [base, config, plugins] = await Promise.all([baseConfig(runWorkspace, runPrefs), chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
+      const inventory = await inventoryFor(config, plugins, runWorkspace, runPrefs);
+      const resolved = await inventory.resolve(defaultRuntime);
+      const pluginStates = new Map(resolved.filter(({ type }) => type === "plugin").map(({ id, state }) => [id.slice(7), state === "active"]));
+      const user = runPrefs.skills ?? [];
+      const skills = buildSkillCatalog({
+        configured: base.skills ?? [], user, discovered: inventory.discovered, shadowed: inventory.shadowed,
+        plugins: plugins.flatMap((plugin) => (plugin.skills ?? []).map((skill) => ({ skill, pluginId: plugin.id, pluginName: plugin.name,
+          active: pluginStates.get(plugin.id) === true }))),
+        activation: inventory.activation ?? { version: 1, skills: {} },
+        projectChoices: await inventory.store(defaultRuntime).read(), resolved,
+      });
+      const definitions = new Map<string, { instructions: string; path?: string }>();
+      for (const skill of [...(config.skills ?? []), ...plugins.flatMap((plugin) => plugin.skills ?? [])]) {
+        if (!definitions.has(skill.id)) definitions.set(skill.id, { instructions: skill.instructions });
+      }
+      for (const skill of inventory.discovered) {
+        if (!definitions.has(skill.id)) definitions.set(skill.id, { instructions: skill.instructions, path: skill.sourcePath });
+      }
+      return { skills, detail: (id: string) => definitions.get(id), workspace: runWorkspace, inventory };
     };
     const runtimeMcp = (runtime: AgentRuntime, ids: Set<string>, cwd: string, servers: PenguinConfig["mcpServers"],
       unavailable: (name: string) => void) => prepareRuntimeMcp(runtime, ids, servers, {
@@ -1150,7 +1231,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
 
     const configOptions = { workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject };
-    const effectiveOverrides = desktopOverrides(activePrefs);
     if (pathname === "/api/skills/import" && request.method === "POST") {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to import skills.");
       const input = await bodyOf(request);
@@ -1166,8 +1246,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try {
-        const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
-        const used = new Set([...(config.skills ?? []), ...(settings.preferences.get(activeWorkspace).skills ?? [])].map((skill) => skill.id));
+        const config = await chatConfig(activeWorkspace, activePrefs);
+        // Every catalog ID is taken, discovered ones included: an import never hides another skill.
+        const used = new Set((await skillCatalogFor(selectedProjectId ?? null)).skills.map(({ id }) => id));
         const base = slug(imported.name);
         const id = used.has(base) ? `${base}-${randomUUID().slice(0, 8)}` : base;
         const skill = { id, ...imported, enabled: true };
@@ -1254,6 +1335,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         deleting = true;
         try { await settings.preferences.save({ kind: "projectDelete", id }, workspace); }
         finally { deleting = false; }
+        // The project's memory drafts go with it; its memory notes stay in its folder.
+        await memoryDrafts.removeProject(id).catch(() => undefined);
         json(response, { id, deleted: true, sourcesDeleted: false, conversationsDeleted: false });
         return;
       }
@@ -1308,10 +1391,30 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             throw new RequestError(409, "This name is already used by a harness MCP server.");
           }
         }
-        if (["skill", "toggleSkill", "removeSkill", "hook", "removeHook"].includes(String(update.kind))) {
-          config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
+        if (["hook", "removeHook"].includes(String(update.kind))) config = await chatConfig(activeWorkspace, activePrefs);
+        let skillChoice: { id: string; enabled: boolean; revision?: string } | undefined;
+        if (["skill", "toggleSkill", "removeSkill"].includes(String(update.kind))) {
+          // Same rules as /api/skills: one global activation, and only the
+          // user's own skills can be changed or removed.
+          const id = typeof update.id === "string" ? update.id.trim() : "";
+          const skill = (await skillCatalogFor(selectedProjectId ?? null)).skills.find((entry) => entry.id === id);
+          if (update.kind === "toggleSkill") {
+            if (!skill?.toggleable) throw new RequestError(409, "This skill cannot be switched here.", "skill_not_toggleable");
+            await setSkillActivation(penguinHome, id, !skill.enabled, !skill.enabled ? skill.revision : undefined);
+            json(response, { saved: true });
+            return;
+          }
+          if (skill && !skill.editable) {
+            throw new RequestError(403, "Only your own skills can be changed or removed.", "skill_protected", { source: skill.source.kind });
+          }
+          if (update.kind === "skill" && typeof update.name === "string" && typeof update.instructions === "string") {
+            const enabled = update.enabled === "on" || update.enabled === "true" || update.enabled === true;
+            skillChoice = { id, enabled, revision: skillRevision({ name: update.name.trim(), instructions: update.instructions.trim() }) };
+          }
         }
         await settings.preferences.save(update, activeWorkspace, config);
+        if (skillChoice) await setSkillActivation(penguinHome, skillChoice.id, skillChoice.enabled, skillChoice.revision);
+        if (update.kind === "removeSkill" && typeof update.id === "string") await clearSkillActivation(penguinHome, update.id.trim()).catch(() => undefined);
         // Adding a global server while a project is open enables it for that
         // project only; other projects opt in from their capability settings.
         const savedName = typeof update.name === "string" ? update.name.trim() : "";
@@ -1335,6 +1438,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const { id, enabled } = patch;
         if (typeof id !== "string" || typeof enabled !== "boolean" || !inventory.entries.some((entry) => entry.id === id)) {
           throw new RequestError(400, "Choose an existing capability and a boolean enabled value.");
+        }
+        const entry = inventory.entries.find((item) => item.id === id)!;
+        if (inventory.isGlobalSkill(id) && entry.status !== "untrusted") {
+          // One global choice per skill: the same control as PATCH /api/skills/:id.
+          await setSkillActivation(penguinHome, id.slice(6), enabled, enabled ? entry.revision : undefined);
+          const updated = await inventoryFor(await chatConfig(runWorkspace, runPrefs), await pluginRegistry.list(), runWorkspace, runPrefs);
+          json(response, { runtime: runtime.id, saved: true, scope: "global",
+            entry: (await updated.resolve(runtime)).find((item) => item.id === id) });
+          return;
         }
         const result = await inventory.store(runtime).toggle(inventory.entries, runtime.capabilities, id, enabled);
         json(response, { runtime: runtime.id, ...result }, result.saved ? 200 : 409);
@@ -1366,7 +1478,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     if (request.method === "GET" && pathname === "/api/bootstrap") {
-      const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
+      const config = await chatConfig(activeWorkspace, activePrefs);
       const installed = await pluginRegistry.list();
       const selectedModel = modelSelection(config, prefs);
       const permissionPreset = activePermissionPreset(prefs, config);
@@ -1456,7 +1568,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     if (request.method === "GET" && pathname === "/api/plugins") {
-      const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
+      const config = await chatConfig(activeWorkspace, activePrefs);
       json(response, pluginInventory(config, await pluginRegistry.list()));
       return;
     }
@@ -1535,6 +1647,75 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               throw error;
             }
           },
+        })) {
+      return;
+    }
+    /** Short exclusive writes; they do not wait for runs. */
+    const exclusive = async <T>(action: () => Promise<T>) => {
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+      deleting = true;
+      try { return await action(); } finally { deleting = false; }
+    };
+    if (pathname.startsWith("/api/sessions/") && /\/artifacts(?:\/[^/]+)?$/i.test(pathname) &&
+        await handleArtifactRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          store: artifactStore, sessionById, body: bodyOf, json,
+          changed: (session, action, artifact) => {
+            let projectId: string | undefined;
+            try { projectId = chatContext(undefined, session).projectId; } catch { projectId = undefined; }
+            broadcast(projectId, artifactEvent(session.id, action, artifact));
+          },
+        })) {
+      return;
+    }
+    if (pathname.startsWith("/api/memory/drafts") &&
+        await handleMemoryDraftRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          store: memoryDrafts, body: bodyOf, json, exclusive, canWrite: Boolean(settings.preferences),
+          project: (id) => {
+            const project = requireProject(id ?? selectedProjectId ?? "");
+            const brain = memoryForProject(project);
+            return {
+              id: project.id, workspace: project.workspace,
+              createNote: async (name, content) => {
+                if (project.workspace && !(await stat(project.workspace).then((info) => info.isDirectory(), () => false))) {
+                  throw new RequestError(409, "The project's folder no longer exists.", "workspace_missing");
+                }
+                return brain.manager.createBrainFile(brain.workspace, content, name);
+              },
+              noteNames: () => brain.manager.listBrainFiles(brain.workspace),
+            };
+          },
+          changed: (projectId, action, draft) => broadcast(projectId, draftEvent(action, draft)),
+        })) {
+      return;
+    }
+    if ((pathname === "/api/skills" || (pathname.startsWith("/api/skills/") && pathname !== "/api/skills/import")) &&
+        await handleSkillRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          catalog: (projectId) => skillCatalogFor(projectId),
+          setEnabled: async (projectId, skill, enabled) => {
+            if (skill.scope === "global") {
+              await setSkillActivation(penguinHome, skill.id, enabled, enabled ? skill.revision : undefined);
+              return;
+            }
+            // Repository skills: this workspace's choice, for every runtime that offers it.
+            const { inventory } = await skillCatalogFor(projectId);
+            for (const runtime of Object.values(runtimes)) {
+              const result = await inventory.store(runtime).toggle(inventory.entries, runtime.capabilities, `skill:${skill.id}`, enabled);
+              if (runtime.id === defaultRuntime.id && !result.saved) {
+                throw new RequestError(409, "This skill cannot be switched in this project.", "skill_not_toggleable");
+              }
+            }
+          },
+          userSkills: settings.preferences ? {
+            list: () => settings.preferences!.get(activeWorkspace).skills ?? [],
+            save: async (skill) => {
+              await settings.preferences!.save({ kind: "skill", ...skill, enabled: skill.enabled === false ? "false" : "true" }, activeWorkspace);
+            },
+            remove: async (id) => {
+              await settings.preferences!.save({ kind: "removeSkill", id }, activeWorkspace);
+              await clearSkillActivation(penguinHome, id).catch(() => undefined);
+            },
+          } : null,
+          body: bodyOf, json, exclusive,
         })) {
       return;
     }
@@ -2195,6 +2376,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         ...(sessionId && update.eventIndex !== undefined ? { messageId: `${sessionId}:${update.eventIndex}`, turnId: `${sessionId}:${update.eventIndex}` } : {}) };
     };
     if (guidance) active.guidance = guidance;
+    // Native chat runs may create artifacts and propose memory drafts. Both
+    // land in application storage; only the user can accept a draft.
+    const hostTools = isChatRun && runtime.id === defaultRuntime.id ? desktopTools({
+      runId: id, projectId, memoryWorkspace: project.workspace, sessionId: () => active.sessionId,
+      artifacts: artifactStore, drafts: memoryDrafts,
+      onArtifact: (action, artifact, toolCallId) => {
+        const { content, ...meta } = artifact;
+        send("artifact", { action, runId: id, sessionId: artifact.sessionId, toolCallId, artifact: meta, content });
+        broadcast(projectId, artifactEvent(artifact.sessionId, action, artifact));
+      },
+      onDraft: (draft, duplicate, toolCallId) => {
+        send("memory_draft", { action: "proposed", runId: id, sessionId: active.sessionId ?? null, projectId, toolCallId, duplicate,
+          draft: draftView(draft, project.workspace) });
+        if (!duplicate) broadcast(projectId, draftEvent("proposed", draft));
+      },
+    }) : undefined;
     try {
       if (requestedSession) {
         release = await claimSession(requestedSession.id, id);
@@ -2266,9 +2463,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           reasoning: runReasoning?.effective, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
           requireReasoningEffort: runReasoning?.effective !== "default", listTools: pathname === "/api/tools", mcpProbe,
           providerTarget, fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
-          providerName: selected?.label, overrides: { ...runOverrides, mcpServers: mcp.local },
+          providerName: selected?.label, overrides: { ...runOverrides, skills: config.skills, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
-          memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance,
+          memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance, hostTools,
         } },
       }).finally(() => { accepting = false; });
     } catch (error) {
