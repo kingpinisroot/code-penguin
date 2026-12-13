@@ -1,7 +1,7 @@
 // PENGUIN: Memory file manager - loads/saves PENGUIN.md and AGENTS.md (M3).
 import path from "path";
 import fs from "fs/promises";
-import { randomUUID } from "node:crypto";
+import { writeAtomic, withParent } from "../tools/fsutil.js";
 import { MEMORY_DIRECTORY, MEMORY_FILES } from "./index.js";
 import { readBoundedFile } from "../util/fsx.js";
 
@@ -51,15 +51,7 @@ export class MemoryFileManager {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    // An unpredictable name created exclusively cannot be pre-planted as a
-    // symlink that redirects the write.
-    const temporary = path.join(root, `.${name}.${randomUUID()}.tmp`);
-    try {
-      await fs.writeFile(temporary, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
-      await fs.rename(temporary, filePath);
-    } finally {
-      await fs.unlink(temporary).catch(() => undefined);
-    }
+    await writeAtomic(filePath, content, 0o644);
   }
 
   async listBrainFiles(projectPath: string): Promise<string[]> {
@@ -83,11 +75,7 @@ export class MemoryFileManager {
     });
     if (!info.isFile() || info.isSymbolicLink()) throw new Error(`Memory note is not a regular file: ${name}`);
     if (info.size > MAX_MEMORY_BYTES) throw new Error(`Memory note exceeds ${MAX_MEMORY_BYTES} bytes: ${name}`);
-    const content = await fs.readFile(filePath, "utf8");
-    if (Buffer.byteLength(content, "utf8") > MAX_MEMORY_BYTES) {
-      throw new Error(`Memory note exceeds ${MAX_MEMORY_BYTES} bytes: ${name}`);
-    }
-    return content;
+    return (await readBoundedFile(filePath, { strictPath: true, maxBytes: MAX_MEMORY_BYTES })).data.toString("utf8");
   }
 
   async writeBrainFile(projectPath: string, content: string, name: string): Promise<void> {
@@ -104,13 +92,7 @@ export class MemoryFileManager {
     if (info && (!info.isFile() || info.isSymbolicLink())) {
       throw new Error(`Refusing to overwrite a non-regular memory note: ${name}`);
     }
-    const temporary = path.join(directory!, `.${name}.${randomUUID()}.tmp`);
-    try {
-      await fs.writeFile(temporary, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
-      await fs.rename(temporary, filePath);
-    } finally {
-      await fs.unlink(temporary).catch(() => undefined);
-    }
+    await writeAtomic(filePath, content, 0o644, info ?? "absent");
   }
 
   /**
@@ -124,17 +106,10 @@ export class MemoryFileManager {
     }
     const directory = await this.brainDirectory(projectPath, true);
     const filePath = path.join(directory!, name);
-    const temporary = path.join(directory!, `.${name}.${randomUUID()}.tmp`);
-    try {
-      await fs.writeFile(temporary, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
-      await fs.link(temporary, filePath).catch(async (error: NodeJS.ErrnoException) => {
-        // File systems without hard links: exclusive create is still no-overwrite.
-        if (error.code !== "EPERM" && error.code !== "ENOTSUP" && error.code !== "EOPNOTSUPP") throw error;
-        await fs.writeFile(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
-      });
-    } finally {
-      await fs.unlink(temporary).catch(() => undefined);
-    }
+    await writeAtomic(filePath, content, 0o644, "absent").catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPERM" && error.code !== "ENOTSUP" && error.code !== "EOPNOTSUPP") throw error;
+      await withParent(filePath, target => fs.writeFile(target, content, { encoding: "utf8", flag: "wx", mode: 0o644 }));
+    });
     return filePath;
   }
 
@@ -200,7 +175,7 @@ export class MemoryFileManager {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         if (!create) return null;
-        await fs.mkdir(current, { mode: 0o755 });
+        await withParent(current, target => fs.mkdir(target, { mode: 0o755 }));
       }
     }
     return directory;
@@ -213,7 +188,7 @@ export class MemoryFileManager {
       if (!info.isFile() || info.nlink > 1) return null;
       // The bounded read re-checks the type on the open descriptor and never
       // follows a symlink, so a swap after lstat cannot redirect it.
-      const { data, truncated } = await readBoundedFile(filePath, { maxBytes: MAX_MEMORY_BYTES, truncate: true });
+      const { data, truncated } = await readBoundedFile(filePath, { strictPath: true, maxBytes: MAX_MEMORY_BYTES, truncate: true });
       return data.toString("utf8") + (truncated ? "\n\n[memory truncated]\n" : "");
     } catch {
       return null;

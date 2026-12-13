@@ -55,7 +55,7 @@ export async function editFile(
     throw new Error("editFile: oldString must be non-empty");
   }
 
-  const { content, truncated } = await readCapped(
+  const { content, truncated, identity } = await readCapped(
     target,
     MAX_WRITE_BYTES,
     MAX_WRITE_BYTES,
@@ -101,7 +101,7 @@ export async function editFile(
     );
   }
 
-  await writeAtomic(target, updated);
+  await writeAtomic(target, updated, undefined, identity);
   return { path: args.path, replacements };
 }
 

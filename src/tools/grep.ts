@@ -1,3 +1,4 @@
+import { readBoundedFile } from "../util/fsx.js";
 import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
@@ -184,20 +185,9 @@ async function fallbackSearch(
         continue;
       }
       if (!d.isFile() || d.isSymbolicLink()) continue;
-      let stat;
-      try {
-        stat = await fsp.stat(childAbs);
-      } catch {
-        continue;
-      }
-      // Skip likely-binary files by a cheap size guard.
-      if (stat.size > 2 * 1024 * 1024) continue;
-      let buf;
-      try {
-        buf = await fsp.readFile(childAbs);
-      } catch {
-        continue;
-      }
+      const file = await readBoundedFile(childAbs, { strictPath: true, maxBytes: 2 * 1024 * 1024 }).catch(() => undefined);
+      if (!file) continue;
+      const buf = file.data;
       if (buf.includes(0)) continue;
       const text = buf.toString("utf8");
       const lines = text.split("\n");

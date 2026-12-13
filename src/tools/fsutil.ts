@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { descriptorPath } from "../util/fsx.js";
 
@@ -158,7 +159,7 @@ export async function ensureParentDir(filePath: string): Promise<string> {
     throw new PathSafetyError(`Symlink component rejected: ${existing}`);
   }
   for (const directory of missing.reverse()) {
-    await fs.mkdir(directory).catch((error: NodeJS.ErrnoException) => {
+    await withParent(directory, target => fs.mkdir(target)).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
     });
     const info = await fs.lstat(directory);
@@ -169,7 +170,10 @@ export async function ensureParentDir(filePath: string): Promise<string> {
   return dir;
 }
 
+export type FileIdentity = { dev: number; ino: number };
+
 export interface ReadCappedResult {
+  identity: FileIdentity;
   content: string;
   truncated: boolean;
   sizeBytes: number;
@@ -206,8 +210,10 @@ export async function readCapped(
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
-    if (options.isPathDenied) {
+    if (options.isPathDenied || options.noFollow) {
       const real = await descriptorPath(handle.fd);
+      if (options.noFollow && (real ?? await fs.realpath(filePath)) !== path.resolve(filePath)) throw new PathSafetyError("File moved since validation");
+      if (stat.nlink !== 1) throw new PathSafetyError("Access denied to multiply linked file");
       if (real) assertPathAllowed(real, options.isPathDenied);
     }
     // Do not fs.readFile() an arbitrarily large file only to slice it. Cap the
@@ -232,67 +238,90 @@ export async function readCapped(
     let content = buf.subarray(0, bytesRead).toString("utf8");
     const truncated = after.size > bytesRead || content.length > maxChars;
     if (content.length > maxChars) content = content.slice(0, maxChars);
-    return { content, truncated, sizeBytes: stat.size, mode: stat.mode & 0o777 };
+    return { identity: { dev: stat.dev, ino: stat.ino }, content, truncated, sizeBytes: stat.size, mode: stat.mode & 0o777 };
   } finally {
     await handle.close();
   }
 }
 
-export interface WriteAtomicResult {
-  bytes: number;
+// Keep the verified directory open across the mutation. On Linux, subsequent
+// lookups through its descriptor cannot follow a substituted parent symlink.
+export async function withParent<T>(file: string, operation: (target: string) => Promise<T>): Promise<T> {
+  const parent = path.dirname(file);
+  const moved = () => new PathSafetyError(`Write target moved outside its validated directory: ${file}`);
+  if (process.platform !== "linux") {
+    if (await fs.realpath(parent) !== parent) throw moved();
+    return operation(file);
+  }
+  const dir = await fs.open(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOTDIR" || error.code === "ELOOP") throw moved();
+      throw error;
+    });
+  try {
+    if (await descriptorPath(dir.fd) !== parent) throw moved();
+    return await operation(`/proc/self/fd/${dir.fd}/${path.basename(file)}`);
+  } finally { await dir.close(); }
 }
 
-/**
- * Atomically write `content` to `filePath`: write a temp file in the same
- * directory then rename it over the destination, so readers never observe a
- * partial file and a crash cannot leave a truncated target behind.
- */
-export async function writeAtomic(
-  filePath: string,
-  content: string | Buffer,
-  mode?: number,
-): Promise<WriteAtomicResult> {
+async function verifyEntry(target: string, expected: FileIdentity) {
+  const stat = await fs.lstat(target);
+  if (!stat.isFile() || stat.dev !== expected.dev || stat.ino !== expected.ino) {
+    throw new PathSafetyError("File changed since validation");
+  }
+}
+
+export function unlinkVerified(file: string, expected: FileIdentity) {
+  return withParent(file, async target => {
+    await verifyEntry(target, expected);
+    await fs.unlink(target);
+  });
+}
+
+export interface WriteAtomicResult {
+  bytes: number;
+  identity: FileIdentity;
+}
+
+/** Publish a complete file. Linking, unlike renaming, atomically refuses
+ * an occupied destination even when it appeared after patch validation. */
+export async function writeAtomic(filePath: string, content: string | Buffer, mode?: number,
+  expected?: FileIdentity | "absent"): Promise<WriteAtomicResult> {
   const data = typeof content === "string" ? Buffer.from(content, "utf8") : content;
-  if (data.length > MAX_WRITE_BYTES) {
-    throw new Error(
-      `Refusing to write ${data.length} bytes (limit ${MAX_WRITE_BYTES})`,
-    );
-  }
-  if (mode === undefined) {
-    const stat = await fs.lstat(filePath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (stat?.isFile()) mode = stat.mode & 0o777;
-  }
-  const dir = path.dirname(filePath);
-  const tmp = path.join(
-    dir,
-    `.${path.basename(filePath)}.penguin-${process.pid}-${Date.now()}-${Math
-      .random()
-      .toString(36)
-      .slice(2, 8)}.tmp`,
-  );
-  const handle = await fs.open(tmp, "wx", mode === undefined ? 0o666 : 0o600);
-  try {
+  if (data.length > MAX_WRITE_BYTES) throw new Error(`Refusing to write ${data.length} bytes (limit ${MAX_WRITE_BYTES})`);
+  return withParent(filePath, async target => {
+    if (mode === undefined && expected !== "absent") {
+      const stat = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (stat?.isSymbolicLink()) throw new PathSafetyError("Symlink component rejected");
+      if (stat?.isFile()) mode = stat.mode & 0o777;
+    }
+    const tmp = path.join(path.dirname(target), `.penguin-${randomUUID()}.tmp`);
+    const handle = await fs.open(tmp, "wx", mode === undefined ? 0o666 : 0o600);
+    let cleanup = true;
     try {
-      // The temporary file must sit in the directory that was validated. If a
-      // parent was swapped for a symlink, the rename below would also fail:
-      // its source is looked up through the same, now different, parent.
-      const real = await descriptorPath(handle.fd);
-      if (real && path.dirname(real) !== dir) {
-        throw new PathSafetyError(`Write target moved outside its validated directory: ${filePath}`);
-      }
+      const { dev, ino } = await handle.stat();
+      const identity = { dev, ino };
       await handle.writeFile(data);
       if (mode !== undefined) await handle.chmod(mode & 0o777);
+      const real = await descriptorPath(handle.fd);
+      if (real && real !== path.join(path.dirname(filePath), path.basename(tmp))) {
+        throw new PathSafetyError("Temporary file moved since validation");
+      }
+      await verifyEntry(tmp, identity);
+      if (expected === "absent") await fs.link(tmp, target);
+      else {
+        if (expected) await verifyEntry(target, expected);
+        await fs.rename(tmp, target);
+        cleanup = false;
+      }
+      return { bytes: data.length, identity };
     } finally {
+      if (cleanup) await fs.unlink(tmp).catch(() => {});
       await handle.close();
     }
-    await fs.rename(tmp, filePath);
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
-  return { bytes: data.length };
+  });
 }
 
 /** True when `name` is a directory the tools should skip entirely. */

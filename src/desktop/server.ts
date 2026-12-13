@@ -69,6 +69,7 @@ export { discoverCodexSkills } from "../skills/codex.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
+export { browserProxy } from "./browser-network.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { BrowserAgent } from "../browser/agent.js";
 export { performFileAction } from "./file-actions.js";
@@ -2601,6 +2602,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     /** Main-process only: the window's active runs, for example to confirm quitting. */
     runs: { list: () => runs.list() },
     /** Main-process only: validated real paths for reveal/open. Never exposed over HTTP. */
-    workbench: { resolveFileAction },
+    workbench: { resolveFileAction, previewOrigin: () => preview.status().origin },
   };
 }

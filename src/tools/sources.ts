@@ -106,7 +106,7 @@ export async function sourceRead(args: SourceReadArgs, sources: AgentSource[] = 
   if (isPathDenied?.(target)) throw new Error("This source path is blocked by the project deny rules.");
   // Opened without following a final symlink and checked on the descriptor,
   // so swapping the file after validation cannot redirect or stall the read.
-  const content = await readBoundedFile(target, { maxBytes: 2 * 1024 * 1024 })
+  const content = await readBoundedFile(target, { strictPath: true, maxBytes: 2 * 1024 * 1024 })
     .then((result) => result.data.toString("utf8"))
     .catch((error: NodeJS.ErrnoException & { code?: string }) => {
       if (error.code === "ENOENT") throw error;

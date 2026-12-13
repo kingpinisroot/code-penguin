@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { tmpdir } from "node:os";
+import { readBoundedFile } from "../util/fsx.js";
 import { IGNORE_DIRS } from "../tools/fsutil.js";
 import { RequestError } from "./request.js";
 
@@ -316,7 +318,7 @@ export interface WorkspaceBytes { relative: string; name: string; bytes: Buffer;
  * the text viewer and previews: path validation, symlink resolution, deny
  * list, hard-link refusal and a post-open location check.
  */
-export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
+export async function openWorkspaceFile(scope: WorkbenchScope, requestedPath: unknown, limit: number) {
   const relative = normalizeRelativePath(requestedPath, true);
   if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not readable here.");
   const root = await workspaceRoot(scope);
@@ -343,13 +345,23 @@ export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: u
     // Re-check the opened file's real location to close the window between
     // resolution and open (an intermediate directory replaced by a symlink).
     const opened = await fs.readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined);
-    if (opened !== undefined && (!isInside(root, opened) || scope.isDenied(opened))) {
+    if ((process.platform === "linux" && opened !== real) || (opened !== undefined && (!isInside(root, opened) || scope.isDenied(opened)))) {
       throw new WorkbenchError(403, "outside_workspace", "The path resolves outside the workspace.");
     }
     if (info.size > limit) {
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${limit} bytes.`, { size: info.size, limit });
     }
-    const buffer = Buffer.alloc(limit + 1);
+    return { handle, info, relative, real, root };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
+  const { handle, info, relative } = await openWorkspaceFile(scope, requestedPath, limit);
+  try {
+    const buffer = Buffer.alloc(info.size + 1);
     let length = 0;
     while (length < buffer.length) {
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
@@ -359,6 +371,7 @@ export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: u
     if (length > limit) {
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${limit} bytes.`, { size: length, limit });
     }
+    if (length !== info.size) throw new WorkbenchError(409, "not_found", "File changed during the read. Refresh and retry.");
     return { relative, name: relative.slice(relative.lastIndexOf("/") + 1), bytes: buffer.subarray(0, length),
       modifiedAt: info.mtime.toISOString() };
   } finally {
@@ -481,6 +494,10 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
   return {
     ...env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_NO_LAZY_FETCH: "1",
     GIT_OPTIONAL_LOCKS: "0", // never refresh/write the index from a read
     GIT_TERMINAL_PROMPT: "0",
     GIT_LITERAL_PATHSPECS: "1", // user paths are never pathspec magic or globs
@@ -493,14 +510,14 @@ function gitEnvironment(): NodeJS.ProcessEnv {
 // (fsmonitor hooks, external diff drivers, textconv filters). Disable them.
 // `git diff` calls additionally pass --no-ext-diff and --no-textconv.
 const GIT_SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false",
-  "-c", "color.ui=false", "-c", "log.showSignature=false"];
+  "-c", "color.ui=false", "-c", "log.showSignature=false", "-c", "core.hooksPath=/dev/null",
+  "-c", "submodule.recurse=false", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false"];
 
 /** Run git with an argument array (no shell), bounded in time and output. */
-export function runGit(cwd: string, args: string[], maxBytes: number,
-  timeoutMs: number = WORKBENCH_LIMITS.gitTimeoutMs): Promise<GitResult> {
+function spawnGit(cwd: string, args: string[], maxBytes: number, timeoutMs: number, env = gitEnvironment()): Promise<GitResult> {
   return new Promise((resolve, reject) => {
     const child = spawn("git", [...GIT_SAFETY, ...args], {
-      cwd, env: gitEnvironment(), stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true,
+      cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true,
     });
     const chunks: Buffer[] = [];
     let size = 0;
@@ -537,6 +554,48 @@ export function runGit(cwd: string, args: string[], maxBytes: number,
       resolve({ stdout: Buffer.concat(chunks), stderr, code, truncated });
     });
   });
+}
+
+// A deny list of driver names cannot cover arbitrary filter.<name>.clean
+// or process commands selected by .gitattributes. Discover metadata using
+// plumbing only, then give commands that read files a config-free Git dir.
+// Never fall back to the real config if construction fails.
+export async function runGit(cwd: string, args: string[], maxBytes: number,
+  timeoutMs: number = WORKBENCH_LIMITS.gitTimeoutMs): Promise<GitResult> {
+  if (args[0] === "rev-parse") return spawnGit(cwd, args, maxBytes, timeoutMs);
+  const discovery = await spawnGit(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel",
+    "--absolute-git-dir", "--git-common-dir", "--show-object-format"], 65536, timeoutMs);
+  const [tree, local, common, format, extra] = discovery.stdout.toString().split("\n");
+  if (discovery.code || discovery.truncated || extra !== "" || ![tree, local, common].every(p => p && path.isAbsolute(p)) ||
+      !isInside(tree, cwd) || !["sha1", "sha256"].includes(format)) throw gitFailure(discovery);
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "penguin-git-"));
+  try {
+    const env = { ...gitEnvironment(), GIT_DIR: dir, GIT_WORK_TREE: tree, GIT_INDEX_FILE: path.join(local, "index") };
+    const settings: string[] = [];
+    if (format === "sha256") await fs.writeFile(path.join(dir, "config"),
+      "[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n", { flag: "wx" });
+    // Preserve tracking branch information and common working-tree settings.
+    const options = await spawnGit(cwd, ["config", "--null", "--get-regexp",
+      "^(branch\\..*\\.(remote|merge)|remote\\..*\\.fetch|core\\.(filemode|ignorecase|autocrlf|eol))$"], 65536, timeoutMs);
+    if (!options.truncated && options.code === 0) for (const pair of options.stdout.toString().split("\0")) {
+      const split = pair.indexOf("\n");
+      if (split > 0 && /^[a-zA-Z0-9._/-]+$/.test(pair.slice(0, split))) {
+        settings.push("-c", pair.slice(0, split) + "=" + pair.slice(split + 1));
+      }
+    }
+    const head = await readBoundedFile(path.join(local, "HEAD"), { strictPath: true, maxBytes: 8192 });
+    await fs.writeFile(path.join(dir, "HEAD"), head.data, { flag: "wx" });
+    for (const entry of ["refs", "objects", "packed-refs", "shallow", "info"]) {
+      const source = path.join(common, entry);
+      if (await fs.lstat(source).catch(() => undefined)) {
+        await fs.symlink(source, path.join(dir, entry), ["objects", "refs", "info"].includes(entry) ? "junction" : "file");
+      }
+    }
+    return await spawnGit(cwd, [...settings, ...args], maxBytes, timeoutMs, env);
+  } catch (error) {
+    if (error instanceof WorkbenchError) throw error;
+    throw new WorkbenchError(500, "git_failed", "Git metadata could not be opened safely.");
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 }
 
 function gitFailure(result: GitResult): WorkbenchError {
@@ -1071,7 +1130,7 @@ export async function gitLog(scope: WorkbenchScope, query: { path: string | null
   if (!oid) return { path: pathFilter, revision: null, commits: [], nextCursor: null, limits };
   const format = ["%H", "%P", "%an", "%ae", "%aI", "%cn", "%ce", "%cI", "%s", "%b"].join("%x00");
   const follow = target && !target.directory ? ["--follow"] : [];
-  const result = await runGit(root, ["log", "--no-color", "--no-show-signature", "--no-decorate", "--no-mailmap", `--format=${format}`, "-z",
+  const result = await runGit(root, ["log", "--no-ext-diff", "--no-textconv", "--no-color", "--no-show-signature", "--no-decorate", "--no-mailmap", `--format=${format}`, "-z",
     `--max-count=${limit + 1}`, `--skip=${skip}`, ...follow, oid, "--", target?.relative ?? "."], WORKBENCH_LIMITS.logMaxOutputBytes);
   if (result.code !== 0 && !result.truncated) throw gitFailure(result);
   const fields = result.stdout.toString("utf8").split("\0");
@@ -1153,7 +1212,7 @@ export async function gitBlame(scope: WorkbenchScope, query: { path: string | nu
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${WORKBENCH_LIMITS.blameMaxFileBytes} bytes.`,
         { size: info.size, limit: WORKBENCH_LIMITS.blameMaxFileBytes });
     }
-    const handle = await fs.open(path.join(root, target.relative), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const { handle } = await openWorkspaceFile(scope, target.relative, WORKBENCH_LIMITS.blameMaxFileBytes);
     try {
       const head = Buffer.alloc(8000);
       const { bytesRead } = await handle.read(head, 0, head.length, 0);
@@ -1161,7 +1220,7 @@ export async function gitBlame(scope: WorkbenchScope, query: { path: string | nu
     } finally { await handle.close(); }
   }
   // Ask for one extra line to learn whether another page exists; -L clamps at the end of the file.
-  const result = await runGit(root, ["blame", "--porcelain", "--no-progress", "-L", `${startLine},+${lineCount + 1}`,
+  const result = await runGit(root, ["blame", "--no-ext-diff", "--no-textconv", "--porcelain", "--no-progress", "-L", `${startLine},+${lineCount + 1}`,
     ...(oid ? [oid] : []), "--", target.relative], WORKBENCH_LIMITS.blameMaxOutputBytes);
   if (result.code !== 0 && !result.truncated) {
     const stderr = result.stderr;

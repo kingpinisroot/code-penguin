@@ -164,7 +164,7 @@ function isSecretFile(name: string): boolean {
 async function gitignorePatterns(workspace: string): Promise<GlobMatcher[]> {
   // .gitignore is repository content: never follow it elsewhere or read an
   // unbounded amount (only the first 500 lines are used).
-  const content = await readBoundedFile(path.join(workspace, ".gitignore"), { maxBytes: 256 * 1024, truncate: true })
+  const content = await readBoundedFile(path.join(workspace, ".gitignore"), { strictPath: true, maxBytes: 256 * 1024, truncate: true })
     .then((result) => result.data.toString("utf8"), () => "");
   const patterns: GlobMatcher[] = [];
   for (const raw of content.split(/\r?\n/).slice(0, 500)) {
@@ -255,7 +255,7 @@ function extractIdentifiers(content: string): string[] {
 async function analyze(file: Discovered, cache: Map<string, FileEntry>): Promise<FileEntry | undefined> {
   const previous = cache.get(file.relative);
   if (previous && previous.mtimeMs === file.mtimeMs && previous.size === file.size) return previous;
-  const buffer = await fs.readFile(file.absolute).catch(() => undefined);
+  const buffer = await readBoundedFile(file.absolute, { strictPath: true, maxBytes: file.size }).then(result => result.data).catch(() => undefined);
   if (!buffer || buffer.includes(0)) { cache.delete(file.relative); return undefined; }
   const content = buffer.toString("utf8");
   const entry: FileEntry = {

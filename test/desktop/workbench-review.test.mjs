@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -399,4 +399,31 @@ test("reveal and open resolve only validated files in the active project", { tim
   assert.equal(outside.code, "outside_workspace");
   noAbsolute(root, [refused, outside], "file action errors");
   assert.equal(calls.length, 3, "no shell call for refused requests");
+});
+
+test("automatic Git reads ignore helper programs including attribute filters and textconv", async t => {
+  const root = await fixture(t, "penguin-inert-git-");
+  const workspace = join(root, "repo");
+  await mkdir(workspace);
+  git(workspace, "init", "-q");
+  await writeFile(join(workspace, "file.txt"), "first\n");
+  await writeFile(join(workspace, ".gitattributes"), "*.txt filter=fixture diff=fixture\n");
+  git(workspace, "add", "-A");
+  commit(workspace, "initial");
+  await writeFile(join(workspace, "file.txt"), "second\n");
+  const helper = join(root, "helper");
+  const marker = join(root, "was-run");
+  await writeFile(helper, `#!/bin/sh\necho ran >> "${marker}"\nexit 1\n`, { mode: 0o700 });
+  for (const key of ["core.fsmonitor", "diff.external", "diff.fixture.command", "diff.fixture.textconv",
+    "filter.fixture.clean", "filter.fixture.process", "filter.fixture.smudge", "gpg.program"]) {
+    git(workspace, "config", key, helper);
+  }
+  git(workspace, "config", "log.showSignature", "true");
+  const { get } = await desktop(t, workspace);
+  assert.ok((await get("/api/git/status")).files.some(file => file.path === "file.txt"));
+  assert.match((await get("/api/git/diff?path=file.txt")).patch, /\+second/);
+  assert.equal((await get("/api/git/changes")).totalFiles, 1);
+  assert.equal((await get("/api/git/log?path=file.txt")).commits.length, 1);
+  assert.equal((await get("/api/git/blame?path=file.txt")).lines[0].content, "second");
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
 });

@@ -10,6 +10,7 @@
 //   manual  - only when explicitly requested by ID (for example `/rule <id>`)
 // Cursor-style `globs` and `alwaysApply` keys are accepted as aliases.
 
+import { readTextFile } from "../util/fsx.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { matchesAnyGlob, compileGlob, normalizeRelativePath } from "../util/glob.js";
@@ -104,7 +105,7 @@ async function readBounded(file: string): Promise<string | undefined> {
   const info = await fs.lstat(file).catch(() => undefined);
   // Hard links and symlinks could expose files from elsewhere on the host.
   if (!info?.isFile() || info.nlink > 1 || info.size > RULE_LIMITS.fileBytes) return undefined;
-  return fs.readFile(file, "utf8").catch(() => undefined);
+  return readTextFile(file, { strictPath: true, maxBytes: RULE_LIMITS.fileBytes }).catch(() => undefined);
 }
 
 async function rulesIn(directory: string, scope: InstructionRule["scope"], label: string, options: LoadRulesOptions) {

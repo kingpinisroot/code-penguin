@@ -79,7 +79,7 @@ export async function dedicatedWorkspace(directory: string): Promise<string> {
   return workspace;
 }
 
-export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<string[]> {
+export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: fs.FileHandle[]): Promise<string[]> {
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
@@ -131,24 +131,54 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions): Promise<st
   // host interfaces that must not be exposed to an isolated shell.
   const isPrivateRuntime = (root: string) => root === "/tmp" || root === "/" ||
     ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || inside(root, guard) || inside(guard, root));
+  // The actual launcher passes its fd table. Keep each root pinned until
+  // Bubblewrap takes over, including during the potentially long tree scan.
+  async function bindRoot(source: string, destination: string, expected: BigIntStats, writable = false) {
+    if ((!expected.isDirectory() && !expected.isFile()) || await fs.realpath(source) !== source) {
+      throw new Error(`Unsafe sandbox mount source: ${source}`);
+    }
+    if (!handles) {
+      args.push(writable ? "--bind" : "--ro-bind", source, destination);
+      return;
+    }
+    const handle = await fs.open(source, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const fd = 6 + handles.length;
+    handles.push(handle);
+    const info = await handle.stat({ bigint: true });
+    if (info.dev !== expected.dev || info.ino !== expected.ino || await fs.readlink(`/proc/self/fd/${handle.fd}`) !== source) {
+      throw new Error("Sandbox mount changed during setup.");
+    }
+    args.push(writable ? "--bind-fd" : "--ro-bind-fd", String(fd), destination);
+  }
+  const readRoots: string[] = [];
   for (const root of options.readPaths ?? []) {
     if (!path.isAbsolute(root)) continue;
     if (isPrivateRuntime(root)) {
       throw new Error(`sandbox.readPaths cannot contain ${root}: choose another directory so the sandbox's private runtime stays intact.`);
     }
     if (inside(workspace, root) || options.denied(root, ".")) continue;
-    args.push("--ro-bind-try", root, root);
+    const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!info) continue;
+    await bindRoot(root, root, info);
+    readRoots.push(root);
   }
   for (const denied of options.denyPaths ?? []) {
     if (!path.isAbsolute(denied) || inside(workspace, denied)) continue;
-    const exposed = (options.readPaths ?? []).some((root) => path.isAbsolute(root) && root !== "/" && inside(root, denied));
+    const exposed = readRoots.some((root) => path.isAbsolute(root) && root !== "/" && inside(root, denied));
     if (!exposed) continue;
-    const info = await fs.lstat(denied).catch(() => undefined);
+    const info = await fs.lstat(denied).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
     if (!info) continue;
+    if (info.isSymbolicLink() || await fs.realpath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
+      throw new Error("Protected read-root path is unsafe or a symlink.");
+    }
     if (info.isDirectory()) args.push("--tmpfs", denied, "--remount-ro", denied);
     else if (info.isFile()) args.push("--ro-bind", "/dev/null", denied);
   }
-  args.push(options.mode === "workspace-write" ? "--bind" : "--ro-bind", workspace, VISIBLE_WORKSPACE);
+  await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
 
   let entries = 0;
   const hardlinks = new Map<string, { links: number; paths: string[] }>();
@@ -269,7 +299,7 @@ export async function spawnIsolated(
       }
       runtimeHandles.push(handle);
     }
-    const args = await linuxSandboxArgs(options);
+    const args = await linuxSandboxArgs(options, runtimeHandles);
     options.signal?.throwIfAborted();
     const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
       if (value === undefined) return [];

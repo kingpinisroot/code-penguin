@@ -402,7 +402,9 @@ Git runs via `spawn("git", args)` with no shell. User input is passed only as a 
 
 - `LC_ALL=C`, so error messages can be recognized.
 
-Repository settings that could run programs or change output are disabled: `-c core.fsmonitor=false`, `core.untrackedCache=false`, `core.quotePath=false`, `color.ui=false` and `log.showSignature=false`, plus `--no-ext-diff` and `--no-textconv` on diffs and `--no-show-signature` on logs. Each command is killed after 10 s or when it passes its output limit. Git's stderr is never returned, because it can contain absolute paths.
+Automatic Git operations use a temporary Git directory with a bounded HEAD snapshot, the original index, object store and refs. Only tracking branch, fetch refspec and basic file-mode, case and line-ending settings are carried over. Metadata discovery uses Git plumbing in the original repository. The workbench ignores global and system Git configuration and disables lazy fetching. Repository filter drivers, hooks and signature programs are unavailable to worktree commands. This can change how filtered files, including LFS files, appear. Shell Git commands retain their normal configuration and may run configured helpers.
+
+Additional flags include `-c core.fsmonitor=false`, `core.untrackedCache=false`, `core.quotePath=false`, `color.ui=false` and `log.showSignature=false`, plus `--no-ext-diff` and `--no-textconv` on diffs, log and blame, and `--no-show-signature` on logs. Each command is killed after 10 s or when it passes its output limit. Git's stderr is never returned, because it can contain absolute paths.
 
 ## Live refresh: `GET /api/workbench/events`
 
@@ -627,7 +629,7 @@ interface BrowserBounds { x: number; y: number; width: number; height: number }
 - `localhost`, `127.x.x.x`, `0.0.0.0` and `[::1]` get `http://`.
 - Anything else gets `https://`.
 
-For example, `localhost:5173` becomes `http://localhost:5173/` and `example.com` becomes `https://example.com/`. Explicit `http(s)://` input is kept as written. Other schemes reject, including `javascript:`, `file:`, `data:`, `about:`, `chrome:`, `view-source:`, `ws:` and `mailto:`. Embedded credentials and the desktop's own origin also reject.
+Local development addresses require explicit [window approval](BROWSER_AGENT_CONTRACT.md#action-policy) after normalization. For example, `localhost:5173` becomes `http://localhost:5173/` and `example.com` becomes `https://example.com/`. Explicit `http(s)://` input is kept as written. Other schemes reject, including `javascript:`, `file:`, `data:`, `about:`, `chrome:`, `view-source:`, `ws:` and `mailto:`. Embedded credentials and the desktop's own origin also reject.
 
 ### Bounds and layout
 

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BROWSER_PARTITION, BrowserAgent, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
+  BROWSER_PARTITION, BrowserAgent, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
   mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, storedMcpOAuth,
   normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
   updateProviderProfile,
@@ -31,15 +31,26 @@ const AGENT_DEFAULT_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
  * BrowserAgent (src/desktop/BROWSER_AGENT_CONTRACT.md). It never gets a
  * second browser, arbitrary script execution or the app's IPC.
  */
-function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
+async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins, previewOrigin }) {
   const browserSession = session.fromPartition(BROWSER_PARTITION);
+  const proxy = await browserProxy({ blockedOrigins, previewOrigin });
+  window.once("closed", () => proxy.close());
+  // Apply before creating any view, including the first sign-in page. Keep
+  // cookies and storage in the same partition and drop old pooled sockets.
+  await browserSession.setProxy({ mode: "fixed_servers", proxyRules: `socks5://127.0.0.1:${proxy.port}`, proxyBypassRules: "<-loopback>" });
+  await browserSession.closeAllConnections();
   browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
   browserSession.setPermissionCheckHandler(() => false);
   browserSession.setDevicePermissionHandler(() => false);
   const refuseDownload = (event) => event.preventDefault();
   browserSession.on("will-download", refuseDownload);
-  browserSession.webRequest.onBeforeRequest((details, done) =>
-    done({ cancel: !isAllowedBrowserRequest(details.url, blockedOrigins()) }));
+  browserSession.webRequest.onBeforeRequest((details, done) => {
+    if (!isAllowedBrowserRequest(details.url, blockedOrigins())) return done({ cancel: true });
+    void proxy.network.allowsRequest(new URL(details.url)).then(allowed => {
+      if (!allowed && details.resourceType === "mainFrame") blocked(details.url);
+      done({ cancel: !allowed });
+    }, () => done({ cancel: true }));
+  });
 
   let view;
   let visible = false;
@@ -73,7 +84,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
   };
   const blocked = (url) => {
-    lastError = { kind: "blocked", code: null, description: "This address cannot be opened in the workbench browser.", url: String(url).slice(0, 2048) };
+    lastError = { kind: "blocked", code: null, description: "Address blocked. To allow a local development server, enter its URL in the Browser address bar.", url: String(url).slice(0, 2048) };
     emit();
   };
   const ensureView = () => {
@@ -90,6 +101,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     view.setVisible(visible);
     window.contentView.addChildView(view);
     const contents = view.webContents;
+    contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
     // Popups and target=_blank links never create windows; allowed URLs open
     // in this view and nothing can reach the app renderer.
     contents.setWindowOpenHandler(({ url }) => {
@@ -111,6 +123,7 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     }
     contents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
       if (!isMainFrame || code === -3) return; // -3: aborted by a newer navigation
+      if (code === -20 && lastError?.kind === "blocked") return;
       lastError = { kind: "load", code, description, url };
       emit();
     });
@@ -147,9 +160,18 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
     },
     hide,
     "set-bounds"(bounds) { setBounds(bounds); },
-    navigate(input) {
+    async navigate(input) {
       const url = normalizeBrowserUrl(input);
       if (!allowed(url)) throw new Error("This address cannot be opened in the workbench browser.");
+      await proxy.network.userNavigation(new URL(url), async ({ host, address, port }) => {
+        if (port === proxy.port) return false;
+        const { response } = await dialog.showMessageBox(window, {
+          type: "warning", buttons: ["Cancel", "Allow for this window"], defaultId: 0, cancelId: 0,
+          message: "Allow this local development target?",
+          detail: `Host: ${host}\nAddress: ${address}\nPort: ${port}\n\nPages and the agent in this browser can contact this exact target until the window closes. Only allow a service you trust.`,
+        });
+        return response === 1;
+      });
       const contents = ensureView();
       lastError = null;
       contents.loadURL(url).catch(() => {}); // failures arrive as did-fail-load
@@ -828,7 +850,8 @@ else {
     const fromWindow = (event) => event.sender === window.webContents &&
       event.senderFrame === window.webContents.mainFrame &&
       new URL(event.senderFrame.url).origin === localOrigin;
-    workbenchBrowser = createWorkbenchBrowser({
+    workbenchBrowser = await createWorkbenchBrowser({
+      previewOrigin: () => desktop?.workbench.previewOrigin(),
       window, isTrusted: fromWindow,
       // The embedded browser must never load the desktop's own API server.
       blockedOrigins: () => {

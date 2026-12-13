@@ -155,3 +155,101 @@ test("bounded reads enforce size limits, refuse symlinks, and verify the real pa
     verify: () => { throw new Error("denied by verifier"); },
   }), /denied by verifier/);
 });
+
+function move(destination, tail = "") {
+  return { patch: `*** Begin Patch
+*** Update File: start.txt
+*** Move to: ${destination}
+@@ body
+-original
++changed
+${tail}*** End Patch` };
+}
+
+test("patch moves reject occupied, identical, denied and symlink targets before any change", async t => {
+  const { workspace, outside, context } = await fixture(t);
+  const source = join(workspace, "start.txt");
+  await writeFile(source, "original\n");
+  await writeFile(join(workspace, "occupied"), "keep");
+  await symlink(join(outside, "missing"), join(workspace, "dangling"));
+  await symlink(join(workspace, "occupied"), join(workspace, "alias"));
+  for (const dest of ["occupied", "src", "./start.txt", "alias", "dangling", "../outside/secret.txt"]) {
+    await assert.rejects(executeTool("applyPatch", move(dest), context), /exists|Symlink|outside|denied/);
+    assert.equal(await readFile(source, "utf8"), "original\n");
+  }
+  await assert.rejects(executeTool("applyPatch", move("safe.txt"), { workspace, isPathDenied: p => p.endsWith("/safe.txt") }), /denied/);
+  assert.equal(await readFile(join(workspace, "occupied"), "utf8"), "keep");
+  const next = join(workspace, "START.txt");
+  if (await stat(next).catch(() => undefined)) await assert.rejects(executeTool("applyPatch", move("START.txt"), context), /exists/);
+  else {
+    await executeTool("applyPatch", move("START.txt"), context);
+    assert.equal(await readFile(next, "utf8"), "changed\n");
+    await assert.rejects(stat(source), { code: "ENOENT" });
+  }
+});
+
+test("patch no-clobber publication handles late arrivals and rolls back a previous move", async t => {
+  const { workspace, context } = await fixture(t);
+  const fs = (await import("node:fs/promises")).default;
+  const source = join(workspace, "start.txt");
+  await writeFile(source, "original\n");
+  const link = fs.link;
+  t.mock.method(fs, "link", async (temp, target) => {
+    if (target.endsWith("/late.txt")) await writeFile(join(workspace, "late.txt"), "arrived");
+    return link(temp, target);
+  });
+  await assert.rejects(executeTool("applyPatch", move("late.txt"), context), /EEXIST/);
+  assert.equal(await readFile(source, "utf8"), "original\n");
+  assert.equal(await readFile(join(workspace, "late.txt"), "utf8"), "arrived");
+  await fs.unlink(join(workspace, "late.txt"));
+  await assert.rejects(executeTool("applyPatch", move("moved.txt", "*** Add File: late.txt\n+later\n"), context), /EEXIST/);
+  assert.equal(await readFile(source, "utf8"), "original\n");
+  assert.equal(await readFile(join(workspace, "late.txt"), "utf8"), "arrived");
+  await assert.rejects(stat(join(workspace, "moved.txt")), { code: "ENOENT" });
+});
+
+test("descriptor anchored mutation resists an ancestor swap during publication", async t => {
+  const { workspace, outside } = await fixture(t);
+  const fs = (await import("node:fs/promises")).default;
+  const src = join(workspace, "src");
+  const rename = fs.rename;
+  await writeFile(join(outside, "app.ts"), "untouched");
+  t.mock.method(fs, "rename", async (temp, target) => {
+    await rename(src, join(workspace, "old"));
+    await symlink(outside, src);
+    return rename(temp, target);
+  });
+  if (process.platform === "linux") {
+    await writeAtomic(join(src, "app.ts"), "updated");
+    assert.equal(await readFile(join(workspace, "old", "app.ts"), "utf8"), "updated");
+  } else await assert.rejects(writeAtomic(join(src, "app.ts"), "updated"));
+  assert.equal(await readFile(join(outside, "app.ts"), "utf8"), "untouched");
+});
+
+test("source and context reads reject ancestor aliases and hard links on the opened descriptor", async t => {
+  const { workspace, outside } = await fixture(t);
+  const fs = (await import("node:fs/promises")).default;
+  const source = { id: "local", kind: "folder", name: "work", path: workspace };
+  const attached = join(workspace, "src", "app.ts");
+  await fs.link(join(outside, "secret.txt"), join(workspace, "alias"));
+  await assert.rejects(sourceRead({ sourceId: "local", path: "alias" }, [source]), /regular file/);
+  await fs.rename(join(workspace, "src"), join(workspace, "original"));
+  await symlink(outside, join(workspace, "src"));
+  await writeFile(join(outside, "app.ts"), "private");
+  await assert.rejects(readBoundedFile(attached, { strictPath: true }), { code: "denied" });
+  await assert.rejects(readCapped(attached, 100, 100, { noFollow: true }), /moved|Symlink/);
+});
+
+test("patch move rolls back the destination when source removal fails", async t => {
+  const { workspace, context } = await fixture(t);
+  const fs = (await import("node:fs/promises")).default;
+  await writeFile(join(workspace, "start.txt"), "original\n");
+  const unlink = fs.unlink;
+  t.mock.method(fs, "unlink", async file => {
+    if (file.endsWith("/start.txt")) throw new Error("simulated source removal failure");
+    await unlink(file);
+  });
+  await assert.rejects(executeTool("applyPatch", move("out.txt"), context), /simulated source removal/);
+  assert.equal(await readFile(join(workspace, "start.txt"), "utf8"), "original\n");
+  await assert.rejects(stat(join(workspace, "out.txt")), { code: "ENOENT" });
+});

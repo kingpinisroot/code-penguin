@@ -23,10 +23,10 @@ async function waitFor(check, description) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function browserPage(t, profile) {
+async function browserPage(t, profile, switches = []) {
   const child = spawn(executable, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
     "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0",
-    `--user-data-dir=${profile}`, "--window-size=1200,760", "about:blank"], { stdio: "ignore" });
+    `--user-data-dir=${profile}`, "--window-size=1200,760", ...switches, "about:blank"], { stdio: "ignore" });
   const exited = once(child, "exit");
   t.after(async () => { child.kill(); await exited; });
   const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
@@ -2477,4 +2477,39 @@ test("Skills edit and remove use the global user definition and current revision
   await submit("Remove skill?");
   assert.deepEqual(skills, []);
   assert.ok(await evaluate('!q("[data-skill=my-workflow]")'));
+});
+
+test("Chromium routes local redirects, subresources and WebSockets through browser policy", threadBrowser, async t => {
+  const { browserProxy } = await import("../../src/desktop/browser-network.ts");
+  const root = await mkdtemp(join(tmpdir(), "penguin-browser-network-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const proxy = await browserProxy({ blockedOrigins: () => [], previewOrigin: () => undefined, resolve: async () => ["127.0.0.1"] });
+  t.after(() => proxy.close());
+  let contacts = 0;
+  const target = createServer((_req, res) => { contacts++; res.end("private"); });
+  target.on("upgrade", (_req, socket) => { contacts++; socket.destroy(); });
+  const listen = async server => {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    return "http://127.0.0.1:" + server.address().port;
+  };
+  const secret = await listen(target);
+  const local = await listen(createServer((req, res) => {
+    if (req.url === "/redirect") { res.writeHead(302, { Location: secret }); res.end(); return; }
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<title>Allowed</title><script>
+      window.failures=0;
+      fetch("${secret}").catch(()=>failures++);
+      new WebSocket("${secret.replace("http:", "ws:")}").onerror=()=>failures++;
+      </script>`);
+  }));
+  await proxy.network.userNavigation(new URL(local), async () => true);
+  const { send, evaluate } = await browserPage(t, join(root, "profile"),
+    ["--proxy-server=socks5://127.0.0.1:" + proxy.port, "--proxy-bypass-list=<-loopback>"]);
+  await send("Page.navigate", { url: local });
+  await waitFor(() => evaluate('document.title==="Allowed" && window.failures===2'), "blocked subrequests");
+  const redirect = await send("Page.navigate", { url: local + "/redirect" });
+  assert.match(redirect.errorText, /SOCKS|PROXY/);
+  assert.equal(contacts, 0);
 });

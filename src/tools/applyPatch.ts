@@ -1,4 +1,3 @@
-import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
@@ -7,6 +6,8 @@ import {
   getPathDenyPredicate,
   readCapped,
   writeAtomic,
+  unlinkVerified,
+  type FileIdentity,
   ensureParentDir,
   MAX_WRITE_BYTES,
   type WorkspaceArg,
@@ -16,7 +17,7 @@ import {
 } from "./fsutil.js";
 
 async function readForPatch(target: string, label: string, isPathDenied?: PathDenyPredicate): Promise<PatchSnapshot> {
-  const { content, truncated, mode } = await readCapped(
+  const { content, truncated, mode, identity } = await readCapped(
     target,
     MAX_WRITE_BYTES,
     MAX_WRITE_BYTES,
@@ -27,7 +28,7 @@ async function readForPatch(target: string, label: string, isPathDenied?: PathDe
       `applyPatch: ${label} exceeds the ${MAX_WRITE_BYTES}-byte edit limit`,
     );
   }
-  return { content, mode };
+  return { content, mode, identity };
 }
 
 export interface ApplyPatchArgs {
@@ -82,12 +83,14 @@ interface ParsedPatch {
 }
 
 interface PatchSnapshot {
+  identity: FileIdentity;
   content: string;
   mode: number;
 }
 
 interface RawChange {
   op: PatchOp;
+  source: string;
   before: PatchSnapshot | null; // null => file did not exist
   after: string | null; // null => file should not exist after
   finalPath: string; // resolved path after move (or original)
@@ -275,7 +278,8 @@ export async function applyPatch(
   const parsed = parsePatch(patch);
 
   // Resolve every path first and detect conflicts between operations.
-  const resolvedPaths = new Map<string, string>();
+  const resolvedPaths = new Set<string>();
+  const paths = new Map<PatchOp, { source: string; finalPath: string }>();
   for (const op of parsed.ops) {
     const target = op.kind === "update" && op.moveTo ? op.moveTo : op.path;
     const abs = await resolve(target);
@@ -283,129 +287,61 @@ export async function applyPatch(
     if (resolvedPaths.has(abs) || resolvedPaths.has(source)) {
       throw new Error(`applyPatch: duplicate operation for path '${target}'`);
     }
-    resolvedPaths.set(abs, abs);
-    resolvedPaths.set(source, source);
-  }
-
-  // Read current state of every touched path into memory before writing.
-  const rawChanges: RawChange[] = [];
-  const deletedTargets = new Set<string>();
-  for (const op of parsed.ops) {
-    if (op.kind === "add") {
-      let exists: boolean;
-      try {
-        await fsp.access(await resolve(op.path));
-        exists = true;
-      } catch {
-        exists = false;
-      }
-      if (exists) {
-        throw new Error(`applyPatch: Add File failed for ${op.path}: file already exists`);
-      }
-      const target = await resolve(op.path);
-      rawChanges.push({
-        op,
-        before: null,
-        after: op.content.join("\n") + (op.content.length > 0 ? "\n" : ""),
-        finalPath: target,
+    resolvedPaths.add(abs);
+    resolvedPaths.add(source);
+    if (op.kind === "add" || (op.kind === "update" && op.moveTo)) {
+      const exists = await fsp.lstat(abs).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
       });
-    } else if (op.kind === "delete") {
-      const target = await resolve(op.path);
-      let before: PatchSnapshot;
-      try {
-        before = await readForPatch(target, op.path, isPathDenied);
-      } catch {
-        throw new Error(`applyPatch: Delete File failed for ${op.path}: file not found`);
-      }
-      deletedTargets.add(target);
-      rawChanges.push({ op, before, after: null, finalPath: target });
-    } else {
-      const source = await resolve(op.path);
-      let before: PatchSnapshot;
-      try {
-        before = await readForPatch(source, op.path, isPathDenied);
-      } catch {
-        throw new Error(`applyPatch: Update File failed for ${op.path}: file not found`);
-      }
-      const after = applyHunks(before.content, op.hunks, op.path);
-      const finalPath = op.moveTo ? await resolve(op.moveTo) : source;
-      rawChanges.push({ op, before, after, finalPath });
+      if (exists) throw new Error(`applyPatch: ${op.kind === "add" ? "Add File" : "Move"} failed for ${target}: file already exists`);
     }
+    paths.set(op, { source, finalPath: abs });
   }
 
-  // Detect add-vs-delete/update collisions on the same path.
-  for (const c of rawChanges) {
-    if (c.op.kind === "add" && deletedTargets.has(c.finalPath)) {
-      throw new Error(
-        `applyPatch: conflicting operations target the same path '${c.op.path}'`,
-      );
+  const rawChanges: RawChange[] = [];
+  for (const op of parsed.ops) {
+    const { source, finalPath } = paths.get(op)!;
+    if (op.kind === "add") {
+      rawChanges.push({ op, source, finalPath, before: null, after: op.content.join("\n") + (op.content.length ? "\n" : "") });
+      continue;
     }
+    const before = await readForPatch(source, op.path, isPathDenied).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      throw new Error(`applyPatch: ${op.kind === "delete" ? "Delete" : "Update"} File failed for ${op.path}: file not found`);
+    });
+    rawChanges.push({ op, source, finalPath, before,
+      after: op.kind === "delete" ? null : applyHunks(before.content, op.hunks, op.path) });
   }
 
-  // Apply changes, recording what we touched so we can restore on failure.
-  const touched = new Map<string, PatchSnapshot | null>();
+  // Register undo only after a successful mutation. Restore a removed
+  // source before removing its new destination, without clobbering arrivals.
+  const undo: Array<() => Promise<unknown>> = [];
   const added: string[] = [];
   const updated: string[] = [];
   const deleted: string[] = [];
 
-  const rollback = async (): Promise<Error[]> => {
-    const failures: Error[] = [];
-    for (const [absPath, snap] of touched.entries()) {
-      try {
-        if (snap === null) {
-          await fsp.unlink(absPath).catch((err) => {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-          });
-        } else {
-          await ensureParentDir(absPath);
-          await writeAtomic(absPath, snap.content, snap.mode);
-        }
-      } catch (rollbackError) {
-        failures.push(
-          new Error(
-            `failed to restore ${absPath}: ${
-              rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
-            }`,
-          ),
-        );
-      }
-    }
-    return failures;
-  };
-
   try {
-    for (const c of rawChanges) {
-      const source = await resolve(c.op.path);
-
-      if (!touched.has(source)) {
-        touched.set(source, c.before);
+    for (const { op, source, finalPath, before, after } of rawChanges) {
+      if (after !== null) {
+        await ensureParentDir(finalPath);
+        const replacing = before && finalPath === source;
+        const { identity } = await writeAtomic(finalPath, after, before?.mode, replacing ? before.identity : "absent");
+        if (replacing) undo.push(() => writeAtomic(source, before.content, before.mode, identity));
+        else undo.push(() => unlinkVerified(finalPath, identity));
+        if (op.kind === "add") added.push(op.path);
+        if (op.kind === "update") updated.push(op.moveTo ?? op.path);
       }
-      if (c.finalPath !== source && !touched.has(c.finalPath)) {
-        let existed: PatchSnapshot | null = null;
-        try {
-          existed = await readForPatch(c.finalPath, c.op.path, isPathDenied);
-        } catch {
-          existed = null;
-        }
-        touched.set(c.finalPath, existed);
-      }
-
-      if (c.after === null) {
-        await fsp.unlink(source);
-        deleted.push(c.op.path);
-      } else {
-        await ensureParentDir(c.finalPath);
-        await writeAtomic(c.finalPath, c.after, c.before?.mode);
-        if (c.finalPath !== source) {
-          await fsp.unlink(source);
-        }
-        if (c.op.kind === "add") added.push(c.op.path);
-        else if (c.op.kind === "update") updated.push(c.op.moveTo ?? c.op.path);
-        else if (c.op.kind === "delete") deleted.push(c.op.path);
+      if (before && (after === null || source !== finalPath)) {
+        await unlinkVerified(source, before.identity);
+        undo.push(() => writeAtomic(source, before.content, before.mode, "absent"));
+        if (after === null) deleted.push(op.path);
       }
     }
   } catch (err) {
-    const rollbackErrors = await rollback();
+    const rollbackErrors: unknown[] = [];
+    for (const restore of undo.reverse()) {
+      try { await restore(); } catch (error) { rollbackErrors.push(error); }
+    }
     if (rollbackErrors.length > 0) {
       throw new AggregateError(
         [err, ...rollbackErrors],
