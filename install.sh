@@ -145,11 +145,11 @@ else
   [ -f "$ROOT/src/cli.ts" ] ||
     die "src/cli.ts is missing; this is not a complete source checkout"
   [ -d "$ROOT/node_modules" ] ||
-    die "dependencies are not installed; run 'npm install' in $ROOT first"
+    die "dependencies are not installed; run 'npm ci' in $ROOT first"
 
   note "Building dist/penguin.mjs ..."
   if ! (cd "$ROOT" && npm run build); then
-    die "build failed; run 'npm install' in $ROOT and try again"
+    die "build failed; run 'npm ci' in $ROOT and try again"
   fi
   [ -f "$DIST_FILE" ] ||
     die "the build finished but dist/penguin.mjs was not produced"

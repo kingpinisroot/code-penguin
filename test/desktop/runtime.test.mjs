@@ -99,7 +99,7 @@ test("runtime settings persist and assemble protected, user, project and task la
   await assert.rejects(readFile(join(workspace, "never-created")), { code: "ENOENT" });
   const [system, user] = requests[0].messages;
   const content = system.content;
-  for (const section of ["Core system prompt v1", "User preferences", "Project context", "Task context"]) {
+  for (const section of ["Core system prompt v2", "User preferences", "Project context", "Task context"]) {
     assert.ok(content.includes(section), section);
   }
   assert.ok(content.indexOf("protected rules") > content.indexOf("User preferences"));
@@ -120,7 +120,7 @@ test("runtime settings persist and assemble protected, user, project and task la
   assert.deepEqual(updatedProject.project, { instructions: "Project setting example.", loadInstructionFiles: false });
   await (await send("/api/run", "POST", { prompt: "Check reset" })).text();
   const reset = requests.at(-1).messages[0].content;
-  assert.match(reset, /Core system prompt v1/);
+  assert.match(reset, /Core system prompt v2/);
   assert.match(reset, /88\/100/);
   assert.doesNotMatch(reset, /Call me Reviewer|Check the fixture before editing|Use the project fixture convention/);
 });

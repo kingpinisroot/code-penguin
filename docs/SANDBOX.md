@@ -1,6 +1,6 @@
 # Linux sandbox and agent runtime
 
-Code Penguin 0.2.3 routes Bash, shell hooks, plugin hooks and stdio MCP through one sandbox contract. In protected modes Bubblewrap is the Linux provider. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → General → Runtime diagnostics → Test shell isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure. Host mode is a separate explicit choice and reports partial enforcement.
+Code Penguin routes Bash, shell hooks, plugin hooks and stdio MCP through one sandbox contract. In protected modes Bubblewrap is the Linux provider. Install the distribution package at `/usr/bin/bwrap`. Run `penguin doctor --cwd /path/to/project` or **Settings → General → Runtime diagnostics → Test shell isolation**. Both execute a probe with the real workspace mounts and filter. Missing prerequisites, namespace errors, denied working directories, mount failures, or filter failures block the command. Code Penguin does not switch to host execution after a failure. Host mode is a separate explicit choice and reports partial enforcement.
 
 Bubblewrap manages the mount and namespace lifecycle without a privileged
 application helper. Raw `unshare` would leave mount setup and teardown in the
