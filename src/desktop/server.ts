@@ -67,7 +67,7 @@ export { ARTIFACT_LIMITS, ArtifactStore } from "./artifacts.js";
 export { MEMORY_DRAFT_LIMITS, MemoryDraftStore } from "./memory-drafts.js";
 export { discoverCodexSkills } from "../skills/codex.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
-import type { ThemePalette } from "./theme.js";
+import { normalizePalette, type ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 export { browserProxy } from "./browser-network.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
@@ -274,7 +274,7 @@ interface DesktopOptions {
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
   defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean };
-  appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
+  appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
   /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
   /**
@@ -1511,6 +1511,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         } catch { status = "unavailable"; }
         oauthInfo.set(name, status);
       }
+      const palette = normalizePalette(prefs.appearance?.palette);
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
@@ -1527,7 +1528,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           theme: prefs.appearance?.theme ?? "system",
           accent: prefs.appearance?.accent ?? "green",
           systemColor: prefs.appearance?.systemColor ?? "penguin",
-          ...(Object.keys(prefs.appearance?.palette ?? {}).length ? { palette: prefs.appearance?.palette } : {}),
+          ...(prefs.appearance?.density === "compact" ? { density: "compact" } : {}),
+          ...(Object.keys(palette).length ? { palette } : {}),
         },
         keyStorage: settings.preferences?.keyStorage(),
         defaults: {

@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.3.9-blue?style=for-the-badge" alt="Version 0.3.9" />
+  <img src="https://img.shields.io/badge/Version-0.3.10-blue?style=for-the-badge" alt="Version 0.3.10" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -31,7 +31,7 @@ shell commands. It comes in three interfaces that share sessions and settings:
 
 The CLI is a single bundled ESM file with no production npm dependencies.
 
-> **Status: early access (0.3.9).** Read the [security model](#security-model)
+> **Status: early access (0.3.10).** Read the [security model](#security-model)
 > before running it on a repository you do not trust.
 
 ## Contents
@@ -77,7 +77,7 @@ it from a checkout with Node.js 22.12+ and Bun 1.4.5+, then install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.3.9_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.3.10_amd64.deb
 ```
 
 Open **Code Penguin** from Applications. To use the terminal UI from the
@@ -114,7 +114,7 @@ dangerous-command denylist still applies and plan mode stays read-only.
 ### Desktop
 
 1. Open a project with the workspace picker in the sidebar.
-2. In **Settings → Providers & Models**, choose **Add provider** and enter a
+2. In **Settings → Models**, choose **Add provider** and enter a
    name, the API base URL, an API key if required, and one or more model IDs.
    Saved keys are encrypted with the system keyring.
 3. Pick a default provider and model, then start a chat.

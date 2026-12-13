@@ -176,7 +176,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
   const drafts = $("draft-body");
   const feedback = $("draft-status");
   const badge = $("draft-count");
-  let project, epoch = 0, installed;
+  let project, epoch = 0, installed, lastPending;
   const stale = new Set();
   const draftPath = (id, action) => `/api/memory/drafts/${encodeURIComponent(id)}/${action}`;
   const query = status => "/api/memory/drafts?" + new URLSearchParams({ projectId: project.id, status });
@@ -278,7 +278,13 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
     try {
       const data = await request(query("pending"));
       if (key !== epoch || data.projectId !== project.id) return;
-      badge.textContent = data.pending || "";
+      if (data.pending !== lastPending) {
+        badge.textContent = data.pending || "";
+        if (lastPending !== undefined && !$("workbench").hidden) {
+          $("action-announcement").textContent = "Pending memory drafts: " + data.pending;
+        }
+        lastPending = data.pending;
+      }
       // Accepted and Dismissed appear only once they hold a draft.
       const history = ["accepted", "dismissed"].filter(status => data.counts?.[status] > 0).map(status =>
         historySection(status, Boolean(drafts.querySelector(`[data-status="${status}"][open]`)), data.counts[status]));
@@ -286,6 +292,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
         ...data.drafts.map(card), ...history);
     } catch (error) {
       if (key !== epoch) return;
+      lastPending = undefined;
       badge.textContent = "";
       drafts.replaceChildren(el("p", error.message, "wb-error"));
     }
@@ -297,6 +304,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
       project = next;
       installed = native();
       stale.clear();
+      lastPending = undefined;
       badge.textContent = feedback.textContent = drafts.textContent = "";
       void loadDrafts();
     },

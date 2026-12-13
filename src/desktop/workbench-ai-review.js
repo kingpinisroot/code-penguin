@@ -74,7 +74,11 @@ export function mountAIReview(ui) {
     refresh.disabled = reviewer.disabled = history.disabled = Boolean(loading || running);
     focus.disabled = Boolean(running);
     for (const fix of results.querySelectorAll(".review-fix")) fix.disabled = Boolean(locked || loading || running);
-    if (!running) status.textContent = loading ? "Loading reviewers and changes…" : wait;
+    const reason = loading ? "Loading reviewers and changes…" : wait ||
+      (!changes?.totalFiles ? "No changes to review." : !reviewer.value ? "Select a reviewer." : "");
+    if (start.disabled) start.setAttribute("aria-description", reason || "Review unavailable.");
+    else start.removeAttribute("aria-description");
+    if (!running && status.textContent !== (loading ? reason : wait)) status.textContent = loading ? reason : wait;
     $("tab-review").classList.toggle("review-running", Boolean(running));
   }
   function reviewerInfo() {

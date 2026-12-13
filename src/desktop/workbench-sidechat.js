@@ -53,9 +53,14 @@ export function mountSidechat({ $, el, button, request, markdown, chat }) {
     $("sidechat-stop").hidden = !busy;
     $("sidechat-stop").disabled = !record?.runId || record.stopping;
     $("sidechat-clear").disabled = locked || busy || !record.messages.length;
-    $("sidechat-status").textContent = record?.phase || (!record ? "Open a saved chat to ask a question."
+    const status = record?.phase || (!record ? "Open a saved chat to ask a question."
       : length > limit ? "Shorten your question to " + limit + " characters."
       : record.data && !label ? errors.invalid_model : "");
+    // Delta events also call controls. Only announce phase transitions.
+    if ($("sidechat-status").textContent !== status) $("sidechat-status").textContent = status;
+    const ask = $("sidechat-send");
+    if (ask.disabled) ask.setAttribute("aria-description", status || (!length ? "Enter a question." : "Confirm the current selection."));
+    else ask.removeAttribute("aria-description");
     const usage = record?.data?.sidechat?.usage;
     $("sidechat-usage").textContent = length ? length + " / " + limit : usage
       ? [usage.responses + (usage.responses === 1 ? " reply" : " replies"),

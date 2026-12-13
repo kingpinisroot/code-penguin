@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
+import { contrastRatio } from "../../src/desktop/theme.ts";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
@@ -109,10 +110,10 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await waitFor(() => evaluate(`!document.querySelector("#mcp").hidden`), "mcp view before history back");
     await evaluate(`history.back()`);
     await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "history back to chat");
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["general", "providers", "behavior", "prompt"]);
+      ["interface", "agent", "models", "integrations", "workspace", "security"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
     assert.match(await status("sandbox-mcp-status"), /Configured MCP integrations are allowed/);
@@ -122,9 +123,10 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     assert.deepEqual(saved.sandbox, { network: "blocked", allowExternalMcp: false,
       denyPaths: ["private.txt"], runtimeExecutables: ["/usr/bin/true"] });
 
-    await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
+    await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     assert.ok(await evaluate(`document.querySelector("#agent-settings").offsetHeight > 0 &&
-      document.querySelector("#project-behavior").offsetHeight > 0`));
+      document.querySelector("#prompt-settings").offsetHeight > 0`));
+    await evaluate(`document.querySelector('[data-settings="workspace"]').click()`);
     const checkboxAlignment = () => evaluate(`(() => {
       const field = document.querySelector('#project-behavior input[type="checkbox"]');
       const instructions = document.querySelector("#project-behavior textarea").getBoundingClientRect();
@@ -147,12 +149,12 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await evaluate("window.previousPage = true");
     await send("Page.reload");
     await waitFor(() => evaluate(`!window.previousPage && document.querySelector("#new")?.disabled === false`), "desktop reload");
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="behavior"]').click()`);
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="agent"]').click()`);
     await waitFor(() => evaluate(`document.querySelector("#project-behavior")?.elements.instructions.value === "Keep the fixture focused."`), "reloaded project behavior");
     assert.equal(await evaluate(`document.querySelector("#project-behavior").elements.loadInstructionFiles.checked`), false);
   });
 
-test("workbench scrolls without chrome and keeps live reasoning on navigable response variants",
+test("workbench uses thin scrollbars and keeps live reasoning on navigable response variants",
   { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "penguin-workbench-"));
     const home = join(root, "home");
@@ -310,7 +312,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
         node.scrollTop = 90;
         return [getComputedStyle(node).scrollbarWidth, node.scrollHeight > node.clientHeight, node.scrollTop];
       })()`);
-      assert.equal(scroll[0], "none", selector);
+      assert.equal(scroll[0], "thin", selector);
       assert.equal(scroll[1], true, selector);
       assert.ok(scroll[2] > 0, selector);
     }
@@ -351,7 +353,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       const code = document.querySelector(".code-block pre");
       code.scrollLeft = 100;
       return [getComputedStyle(code).scrollbarWidth, code.scrollLeft > 0];
-    })()`), ["none", true]);
+    })()`), ["thin", true]);
 
     await evaluate(`document.querySelector('[aria-label="Regenerate this response"]').click()`);
     try {
@@ -376,6 +378,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector('[aria-label="Previous response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector(".response-variants")?.textContent.includes("A1")`), "previous alternative");
     assert.equal(await evaluate(`document.querySelector(".reasoning-body").textContent.trim()`), "Original reasoning.");
+    assert.equal(await evaluate(`document.querySelector("#action-announcement").textContent`), "Response 1 of 2");
     assert.match(await evaluate(`document.querySelector(".response-model").textContent`), /Fixture Original/);
     await evaluate(`document.querySelector('[aria-label="Next response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector('[aria-label="Previous response"]:enabled')`), "next alternative");
@@ -395,12 +398,12 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.ok(mcpRequests > callsBeforeProbe);
     assert.equal(await evaluate(`document.querySelector("#mcp-catalog-list a").protocol`), "https:");
     await evaluate(`document.querySelector('[data-view="settings"]').click()`);
-    await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
+    await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#agent-settings input[type="checkbox"]'), input => input.checked)`),
       [false, true, true, true, true]);
-    assert.ok(await evaluate(`document.querySelector('[data-settings-panel="general"]').hidden &&
-      !document.querySelector('[data-settings-panel="security"]')`));
+    assert.ok(await evaluate(`document.querySelector('[data-settings-panel="interface"]').hidden &&
+      document.querySelector('[data-settings-panel="security"]').hidden`));
     await evaluate(`(() => {
       const field = document.querySelector("#autonomy");
       field.value = 85;
@@ -409,13 +412,13 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.match(await evaluate(`document.querySelector("#autonomy-value").textContent`), /85 · Autonomous/);
     await evaluate(`document.querySelector("#agent-settings").requestSubmit()`);
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Settings saved."`), "saved behavior");
-    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
+    assert.ok(await evaluate(`document.querySelector("#prompt-settings").offsetHeight > 0`));
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
-    await evaluate(`document.querySelector('[data-settings="general"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
+    await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
     await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes("Full enforcement verified")`), "sandbox diagnostic");
     assert.match(await evaluate(`document.querySelector("#sandbox-mcp-status").textContent`), /partial/);
     await evaluate(`document.querySelector('[data-view="settings"]').click();`);
-    await evaluate(`document.querySelector('[data-settings="general"]').click();
+    await evaluate(`document.querySelector('[data-settings="interface"]').click();
       const picker = document.querySelector("#palette-color");
       picker.value = "#456789";
       picker.dispatchEvent(new Event("input", { bubbles: true }));`);
@@ -436,7 +439,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       fields[2].dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     assert.equal(await evaluate(`document.querySelector("#palette-hex").value`), "#00ff00");
-    await evaluate(`document.querySelector("#appearance").requestSubmit()`);
+    await waitFor(() => evaluate(`document.querySelector("#appearance-status").textContent === "Saved"`), "appearance autosave");
     await waitFor(() => evaluate(`getComputedStyle(document.documentElement).backgroundColor === "rgb(18, 52, 86)"`), "saved theme");
     assert.deepEqual(appearance.palette, { background: "#123456", accent: "#00ff00" });
     await evaluate("window.previousPage = true");
@@ -453,7 +456,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
     assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .chat-text").textContent.includes("Alternative answer.")`));
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="providers"]').click();
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="models"]').click();
       document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
     refreshModels.resolve();
@@ -2064,6 +2067,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   await evaluate('submit("Cancel this")');
   await until('q("#guidance [data-guidance-id] button") && !q("#prompt").value');
   assert.match(await evaluate('q("#guidance").innerText'), /Queued for the next step/);
+  assert.equal(await evaluate('q("#action-announcement").textContent'), "Guidance · Queued for the next step");
   await evaluate('q("#guidance button").click()');
   await until('q("#guidance [data-status=cancelled]")');
   for (const text of ["First note", "Second note"]) {
@@ -2666,6 +2670,7 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   assert.equal(await evaluate('q("#dialog textarea").value'), "Edited");
   await evaluate('q("#confirm").click()');
   await until('q("#draft-count").textContent==="2" && !card("Tests") && !q("#dialog").open');
+  assert.equal(await evaluate('q("#action-announcement").textContent'), "Pending memory drafts: 2");
   assert.equal(await readFile(join(folder, "tests.md"), "utf8"), "untouched");
   assert.equal((await readFile(join(folder, suggestion), "utf8")).trim(), "Edited");
   assert.ok(await evaluate(`q("#draft-status").textContent.includes(${JSON.stringify(suggestion)})`));
@@ -2793,4 +2798,122 @@ test("Chromium routes local redirects, subresources and WebSockets through brows
   const redirect = await send("Page.navigate", { url: local + "/redirect" });
   assert.match(redirect.errorText, /SOCKS|PROXY/);
   assert.equal(contacts, 0);
+});
+
+test("Ice Line themes, keyboard focus, Settings search and serialized appearance autosave", threadBrowser, async t => {
+  let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: { text: "#zzz", unknown: "x" } };
+  const writes = [];
+  let rejectNext = false;
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Ice Line");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Show me" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "An example.\n\n```js\nlet count = 0;\n```" });
+  }, {
+    get: () => ({ appearance }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      assert.equal(update.kind, "appearance");
+      writes.push(update);
+      if (rejectNext) throw new Error("Cannot write preferences");
+      if (writes.length === 1) await delay(500);
+      appearance = update;
+    },
+  });
+  await evaluate(`q(".session").click();
+    window.input = (selector, value) => {
+      const field = q(selector);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    window.ring = (selector, surface = selector) => {
+      q(selector).focus();
+      const style = getComputedStyle(q(surface));
+      return q(selector).matches(":focus-visible") && style.outlineWidth === "2px" &&
+        style.outlineColor === "rgb(255, 255, 255)" && style.boxShadow.includes("rgb(16, 17, 20)");
+    }; void 0`);
+  await until('q(".code-head button") && !q("#runtime").disabled');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  assert.ok(await evaluate(`ring("#prompt", ".composer") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
+  assert.ok(await evaluate(`q("#send:disabled").getAttribute("aria-description") && !q("#guidance[aria-live], #draft-count[aria-live]")`));
+  assert.ok(await evaluate('q("#chat-actions").open=true; ring("#usage-open")'));
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#agent-settings fieldset").disabled');
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(18, 19, 21)");
+  assert.ok(await evaluate(`ring("#settings-search") && ring("[name=theme]:checked", "[name=theme]:checked + span")`), "settings keyboard focus");
+  for (const [query, selector] of [
+    ["autonomy", "#autonomy"], ["project instructions", "#project-behavior textarea"],
+    ["default provider", "#default-provider"], ["MCP servers", "[data-open-view=mcp]"],
+    ["test shell", "#probe-sandbox"], ["hue", "#palette-hue"], ["density", "[name=density]"],
+  ]) {
+    await evaluate(`input("#settings-search", "${query}"); q("#settings-results button").click()`);
+    assert.ok(await evaluate(`document.activeElement === q("${selector}") && q("${selector}").getClientRects().length > 0`), query);
+  }
+  await evaluate('input("#settings-search", ""); input("#palette-hex", "#oops")');
+  assert.ok(await evaluate('!q("#palette-hex").checkValidity() && q("#palette-error").textContent.includes("HEX")'));
+  assert.equal(writes.length, 0);
+  await evaluate('input("#palette-role", "text"); input("#palette-role", "background"); q("[value=light]").click()');
+  await waitFor(() => writes.length === 1, "first appearance write");
+  await evaluate('input("[name=density]", "compact")');
+  await until('q("#appearance-status").textContent === "Saved" && document.documentElement.dataset.density === "compact"');
+  assert.equal(appearance.theme, "light");
+  assert.deepEqual(appearance.palette, {});
+  assert.equal(await evaluate('q("#palette-hex").value'), "#oops");
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(250, 251, 252)");
+  assert.ok(await evaluate('ring("#palette-role")'));
+  await evaluate('input("#palette-hex", "#121315")');
+  await until('q("#appearance-status").textContent === "Saved"');
+  assert.ok(await evaluate(`!q("#theme-override").hidden && q("[name=theme]").getAttribute("aria-describedby") === "theme-override" &&
+    [document.documentElement, q("#appearance-preview")].every(node => getComputedStyle(node).colorScheme === "dark")`),
+    "native controls follow custom contrast, with the theme override explained");
+  await evaluate('input("#palette-hex", "#777777"); input("#palette-role", "text"); input("#palette-hex", "#777777")');
+  await until('q("#appearance-status").textContent === "Saved"');
+  assert.ok(await evaluate('q("#palette-contrast").textContent.includes("adjusted") && ring("#palette-hex")'), "custom focus");
+  const foreground = await evaluate('getComputedStyle(document.documentElement).getPropertyValue("--text")');
+  assert.ok(contrastRatio(foreground, "#777777") >= 4.5);
+  rejectNext = true;
+  await evaluate('q("[value=dark]").click()');
+  await until('q("#appearance-status").textContent.startsWith("Not saved")');
+  assert.equal(await evaluate('q("[name=theme]:checked").value'), "light");
+  assert.equal(appearance.density, "compact");
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
+  for (const category of ["interface", "agent", "models", "integrations", "workspace", "security"]) {
+    assert.ok(await evaluate(`q("[data-settings=${category}]").click();
+      q(".settings-detail").scrollWidth <= q(".settings-detail").clientWidth + 1`), category);
+  }
+  await evaluate('q("[data-settings=integrations]").click(); q("[data-open-view=skills]").click()');
+  assert.ok(await evaluate('!q("#skills").hidden && document.activeElement === q("#skills-title")'));
+});
+
+test("compact workbench keeps all seven named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Workbench layout"); });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await evaluate('q("#workbench-toggle").click(); q("#workbench-splitter").focus()');
+  const key = async key => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key });
+  };
+  await key("ArrowLeft");
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
+  assert.equal(await evaluate('sessionStorage.getItem("workbench-width")'), "464");
+  await send("Page.reload");
+  await until('!window.q && document.querySelector(".session")');
+  await evaluate('window.q = s => document.querySelector(s); q("#workbench-toggle").click()');
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
+  await evaluate('q("#tab-files").focus()');
+  await key("End");
+  assert.ok(await evaluate(`document.activeElement === q("#tab-drafts[aria-selected=true]") &&
+    getComputedStyle(q("#tab-drafts")).boxShadow.includes("inset") &&
+    getComputedStyle(q("#tab-drafts")).transitionDuration === "0s" &&
+    getComputedStyle(q(".browser-agent-dot")).animationName === "none"`));
+  for (const width of [320, 390, 720, 1550]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 650, deviceScaleFactor: 1, mobile: false });
+    if (width === 1550) { await evaluate('q("#workbench-splitter").focus()'); await key("End"); }
+    assert.ok(await evaluate(`(() => {
+      const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
+      return new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 7 &&
+        tabs.every(tab => tab.ariaLabel === tab.title && tab.offsetWidth >= 24 && tab.querySelector("svg").getBoundingClientRect().width >= 16 &&
+          tab.getBoundingClientRect().right <= q("#workbench-close").getBoundingClientRect().left) &&
+        q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;
+    })()`), "all tabs at " + width);
+  }
 });

@@ -400,6 +400,7 @@ else {
             theme: prefs.appearance?.theme ?? "system",
             accent: prefs.appearance?.accent ?? "green",
             systemColor: prefs.appearance?.systemColor ?? "penguin",
+            density: prefs.appearance?.density === "compact" ? "compact" : "normal",
             palette: normalizePalette(prefs.appearance?.palette),
           },
           ...(() => {
@@ -487,8 +488,14 @@ else {
           const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
           if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose"].includes(accent) ||
               !["penguin", "slate", "ocean", "sand"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
-          next.appearance = { theme, accent, systemColor,
-            palette: normalizePalette(update.palette ?? previous.palette) };
+          const density = update.density ?? previous.density ?? "normal";
+          if (!["normal", "compact"].includes(density)) throw new Error("Choose a supported density.");
+          const palette = normalizePalette(update.palette ?? previous.palette);
+          if (update.palette !== undefined && (!update.palette || typeof update.palette !== "object" ||
+              Array.isArray(update.palette) || Object.keys(update.palette).length !== Object.keys(palette).length)) {
+            throw new Error("Use six-digit HEX colors for the custom palette.");
+          }
+          next.appearance = { theme, accent, systemColor, density, palette };
         } else if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
           next.projects ??= [];
           if (update.kind === "projectCreate" || update.kind === "projectUpdate") {

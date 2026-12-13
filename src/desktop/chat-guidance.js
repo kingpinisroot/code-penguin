@@ -3,7 +3,7 @@ const reasons = {
   run_completed: "Run ended before delivery", run_failed: "Run failed",
 };
 
-export function guidanceQueue({ $, el, button, state, request, notice, syncDraft, cards }) {
+export function guidanceQueue({ $, el, button, state, request, notice, announce, syncDraft, cards }) {
   // Unsent text stays local to the chat. Only the server's committed user
   // message belongs in the transcript.
   const tray = $("guidance");
@@ -56,6 +56,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, syncDraft
     if (status === "delivered") {
       run.final.add(id);
       if (card) remove(card);
+      if (run.session === state.session?.id) announce("Guidance delivered.");
       return;
     }
     if (!card) {
@@ -83,7 +84,10 @@ export function guidanceQueue({ $, el, button, state, request, notice, syncDraft
     }
     card.node.replaceChildren(el("p", card.text), line);
     show();
-    if (!card.node.hidden) tray.scrollTop = tray.scrollHeight;
+    if (!card.node.hidden) {
+      tray.scrollTop = tray.scrollHeight;
+      announce("Guidance · " + label);
+    }
   }
   async function send(text) {
     const run = active;

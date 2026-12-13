@@ -8,9 +8,17 @@ import { mountWorkbench } from "./workbench-ui.js";
 import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
 import { reasoningLevels } from "../llm/reasoning.js";
 import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
-import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
+import { mountAppearance } from "./appearance.js";
+import { mountSettings } from "./settings-ui.js";
 
 const $ = (id) => document.getElementById(id);
+
+document.addEventListener("scroll", ({ target }) => {
+  if (target instanceof Element) target.classList.add("scrolling");
+}, true);
+document.addEventListener("scrollend", ({ target }) => {
+  if (target instanceof Element) target.classList.remove("scrolling");
+}, true);
 
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -170,7 +178,9 @@ async function loadCapabilities(runtime = activeRuntime()) {
   else title.after(panel);
   const tabs = el("div", undefined, "capability-tabs");
   const list = el("div", "Checking runtime access…");
-  list.setAttribute("aria-live", "polite");
+  const summary = el("span", "", "sr-only");
+  summary.setAttribute("role", "status");
+  panel.append(summary);
   panel.append(el("h2", "Runtime access"), tabs, list);
   const counts = state.boot.capabilities.activeByRuntime;
   const projectId = activeProject()?.id;
@@ -227,14 +237,16 @@ async function loadCapabilities(runtime = activeRuntime()) {
         toggle.setAttribute("role", "switch");
         toggle.setAttribute("aria-checked", String(enabled));
         toggle.setAttribute("aria-label", entry.name + " for " + runtimeNames[runtime]);
+        if (entry.reason) toggle.setAttribute("aria-description", reasonLabels[entry.reason] ?? entry.reason);
         toggle.disabled = settingsBusy();
         row.append(toggle);
       }
       return row;
     });
+    summary.textContent = runtimeNames[runtime] + " · " + rows.length + " configured entries";
     list.replaceChildren(...(rows.length ? rows : [el("p", "No configured entries in this project.", "muted")]));
   } catch (error) {
-    list.textContent = error.message;
+    list.textContent = summary.textContent = error.message;
     list.append(button("Retry", () => loadCapabilities(runtime)));
   }
 }
@@ -463,6 +475,11 @@ function renderModelPicker() {
   $("picker-note").hidden = !note;
 }
 
+function describeDisabled(control, reason) {
+  if (control.disabled) control.setAttribute("aria-description", reason);
+  else control.removeAttribute("aria-description");
+}
+
 function syncControls() {
   const booted = Boolean(state.boot);
   const operating = Boolean(state.operation);
@@ -491,7 +508,11 @@ function syncControls() {
   $("runtime").disabled = runLocked;
   for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
   for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
-  for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = runLocked || control.hasAttribute("data-variant-boundary");
+  for (const control of document.querySelectorAll("[data-variant-step]")) {
+    const boundary = control.hasAttribute("data-variant-boundary");
+    control.disabled = runLocked || boundary;
+    describeDisabled(control, boundary ? "No more responses in this direction." : "Wait for the current operation to finish.");
+  }
   if ($("resume-branch")) $("resume-branch").hidden = runLocked;
   syncDraft();
   const steering = Boolean(state.run && state.steer);
@@ -523,7 +544,24 @@ function syncControls() {
   }
   $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
   syncSessionControls(runLocked, runSafeLocked);
-  syncAppearance();
+  $("settings-permissions").disabled = runLocked || !project;
+  for (const link of document.querySelectorAll('[data-open-view="memory"], [data-open-view="files"]')) {
+    link.disabled = !project;
+    describeDisabled(link, "Select a project first.");
+  }
+  const locked = !booted ? "Loading settings." : "Wait for the current operation to finish.";
+  const desktop = "Available in the desktop app.";
+  for (const node of document.querySelectorAll("#settings button, [data-edit], #add-mcp, #add-hook, #add-skill, #import-skill")) {
+    if (node.dataset.openView) continue;
+    const nativeOnly = node.matches("[data-edit], #defaults button, #composer-settings button, #add-provider, #add-mcp, #add-hook, #add-skill, #import-skill");
+    describeDisabled(node, nativeOnly && !state.boot?.native ? desktop :
+      node.id === "edit-fallbacks" && !profiles().length ? "Add a provider first." :
+      !project && node.id === "settings-permissions" ? "Select a project first." : locked);
+  }
+  for (const id of ["new", "files-open", "memory-open", "thread-picker-open", "attach", "attach-folder", "discover"]) {
+    describeDisabled($(id), !project ? "Select a project first." : id.startsWith("attach") && !picker ? desktop :
+      id === "discover" && !runLocked ? "Enable an MCP server for this project first." : locked);
+  }
   syncReasoningControls();
 }
 
@@ -568,6 +606,8 @@ function syncDraft() {
   $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
     : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
   $("send").ariaLabel = $("send").title;
+  describeDisabled($("send"), !project ? "Select a project first." : !drafted ? "Enter a message or attach a file." :
+    missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable." : "Wait for the current operation to finish.");
 }
 
 function renderSessions() {
@@ -1138,7 +1178,7 @@ function responseNavigation(sessionId, item) {
     return control;
   };
   const indicator = el("span", `A${selected} / ${count}`);
-  indicator.setAttribute("aria-live", "polite");
+  indicator.setAttribute("role", "img");
   indicator.setAttribute("aria-label", `Response ${selected} of ${count}`);
   nav.append(arrow(-1, "left", "Previous response"), indicator, arrow(1, "right", "Next response"));
   return nav;
@@ -1153,6 +1193,8 @@ async function showVariant(sessionId, eventIndex, variant, step) {
     const session = await request(`/api/sessions/${sessionId}/variants`, "PATCH", { eventIndex, variant });
     state.session = session;
     renderMessages(eventIndex);
+    const selected = responseNode(eventIndex)?.querySelector(".response-variants span");
+    if (selected && state.view === "chat") $("action-announcement").textContent = selected.ariaLabel;
     renderModel();
     renderBranchOrigin();
   } catch (error) {
@@ -1340,7 +1382,10 @@ function chatView(messages, status, timing, approval) {
   const view = { messages, status, timing, approval, approvals: new Map(), steer: false };
   view.turns = conversationTurns(messages, el, assistantHeading);
   view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
-    notice: text => runNotice(view, text) });
+    notice: text => runNotice(view, text),
+    announce: text => {
+      if (view === currentView && state.view === "chat") $("action-announcement").textContent = text;
+    } });
   return view;
 }
 let currentView = chatView($("messages"), $("run-status"), $("run-timing"), $("approval"));
@@ -1389,6 +1434,7 @@ function mountConversation(session) {
   if (old !== view) {
     clearTimeout(announcementTimer);
     $("response-announcement").textContent = "";
+    $("action-announcement").textContent = "";
     if (!old.messages.contains(old.approval)) old.approval.remove();
     old.messages.replaceWith(view.messages);
     old.status.replaceWith(view.status);
@@ -2444,54 +2490,8 @@ function importNote() {
   "Penguin copies the Markdown into this project's memory.");
 }
 
-const appearanceFields = ["theme", "accent", "systemColor"];
-const paletteVariables = { background: "--canvas", surface: "--surface", text: "--text", accent: "--accent" };
-const hsbFields = ["palette-hue", "palette-saturation", "palette-brightness"];
-let draftPalette = {};
-
-function applyPalette(node, palette) {
-  for (const [role, variable] of Object.entries(paletteVariables)) {
-    if (palette[role]) node.style.setProperty(variable, palette[role]);
-    else node.style.removeProperty(variable);
-  }
-  if (palette.accent) node.style.setProperty("--ink", accentInk(palette.accent));
-  else node.style.removeProperty("--ink");
-}
-
-function showPaletteColor() {
-  const color = draftPalette[$("palette-role").value] ?? "";
-  $("palette-hex").value = color;
-  $("palette-hex").setCustomValidity("");
-  syncPalettePicker();
-  hexToHsb($("palette-color").value).forEach((value, index) => { $(hsbFields[index]).value = value; });
-}
-
-function syncPalettePicker() {
-  const role = $("palette-role").value;
-  const preview = $("appearance-preview");
-  const swatch = role === "surface" ? preview.querySelector(".preview-composer")
-    : role === "accent" ? preview.querySelector(".preview-composer b") : preview;
-  const css = getComputedStyle(swatch)[role === "text" ? "color" : "backgroundColor"];
-  const rgb = css.match(/^rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)$/)?.slice(1);
-  const color = draftPalette[role] ?? (rgb ? "#" + rgb.map((value) => Number(value).toString(16).padStart(2, "0")).join("") : "#17262c");
-  const picker = $("palette-color");
-  if (picker.value !== color) {
-    picker.value = color;
-    if (!draftPalette[role]) hexToHsb(color).forEach((value, index) => { $(hsbFields[index]).value = value; });
-  }
-}
-
-function syncAppearance() {
-  const form = $("appearance");
-  const preview = $("appearance-preview");
-  for (const key of appearanceFields) preview.dataset[key] = form.elements[key].value;
-  applyPalette(preview, draftPalette);
-  syncPalettePicker();
-  const saved = state.boot?.appearance;
-  form.querySelector('button[type="submit"]').disabled = state.operation || (state.busy && !state.run) || !state.boot?.native || !form.checkValidity() ||
-    (appearanceFields.every((key) => form.elements[key].value === saved?.[key]) &&
-      Object.keys(paletteVariables).every((key) => draftPalette[key] === saved?.palette?.[key]));
-}
+const renderAppearance = mountAppearance({ $, state, request });
+const refreshSettingsSearch = mountSettings({ $, show, button, el });
 
 const profiles = () => state.boot?.preferences.providers ?? [];
 function providerOptions(defaults = false) {
@@ -2722,16 +2722,20 @@ function renderBoot() {
   $("defaults").elements.autoContinue.value = data.defaults.autoContinue ?? "0";
   $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
   $("composer-settings").elements.enterToSend.value = String(data.defaults.enterToSend);
-  for (const key of appearanceFields) {
-    $("appearance").elements[key].value = data.appearance[key];
-    document.documentElement.dataset[key] = data.appearance[key];
-  }
-  draftPalette = { ...data.appearance.palette };
-  applyPalette(document.documentElement, draftPalette);
-  showPaletteColor();
+  renderAppearance(data.appearance);
+  $("settings-trust").textContent = data.trustProject
+    ? "Project configuration is trusted for hooks, providers and policy."
+    : "Project configuration is restricted to presentation settings.";
+  $("settings-runtimes").replaceChildren(...state.runtimes.map(runtime => {
+    const row = record(runtime.label, runtime.installed ? "Installed" : "Unavailable");
+    row.dataset.search = runtime.label + " runtime";
+    row.tabIndex = -1;
+    return row;
+  }));
   const roster = $("agent-roster");
   roster.replaceChildren(...data.agents.map((helper) => record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy")));
   renderProviders();
+  refreshSettingsSearch();
   renderPlugins();
   renderServers();
   void skills.load();
@@ -2852,7 +2856,10 @@ function renderPlugins() {
       changePlugin(path, "PATCH", { enabled: !plugin.enabled }).catch((error) => notice(error.message)));
     const granted = plugin.permissions.filter((permission) => plugin.grantedPermissions.includes(permission)).length;
     toggle.disabled = !plugin.enabled && (!plugin.compatible || granted !== plugin.permissions.length);
-    if (toggle.disabled) toggle.title = plugin.compatibilityError || "Grant every requested permission to enable this plugin.";
+    if (toggle.disabled) {
+      toggle.title = plugin.compatibilityError || "Grant every requested permission to enable this plugin.";
+      describeDisabled(toggle, toggle.title);
+    }
     const actions = [toggle];
     if (plugin.permissions.length) actions.push(button("Permissions…", () => pluginPermissions(plugin)));
     actions.push(button("Uninstall", () => modal(`Uninstall ${plugin.name}?`, "Uninstall plugin", () =>
@@ -3592,7 +3599,7 @@ const permissionPresets = [
   ["read-only", "Read Only", "shield", "Reads only. Writes are blocked by the runtime sandbox."],
   ["workspace-write", "Workspace Write", "edit", "No approvals. Writes stay inside the workspace."],
   ["full-access", "Full Access", "warning", "No approvals and no sandbox. Everything is allowed."],
-  ["custom", "Custom", "gear", "Use the saved runtime defaults."],
+  ["custom", "Custom", "adjustments", "Use the saved runtime defaults."],
 ];
 
 function defaultPermissionPreset() {
@@ -3659,8 +3666,8 @@ function renderPermission() {
   const active = activePermissionPreset();
   const picker = $("permission-picker");
   const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
-  picker.firstElementChild.setAttribute("aria-label", "Permissions: " + label);
   $("permission-label").textContent = label;
+  picker.firstElementChild.setAttribute("aria-label", "Permissions for the next run: " + label);
   if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
   $("permission-icon").setAttribute("href", `#i-${symbol}`);
   picker.dataset.mode = active;
@@ -3695,7 +3702,11 @@ function renderPermission() {
   const configure = button("Open settings…", () => {
     picker.open = false;
     show("settings");
-    document.querySelector('[data-settings="providers"]').click();
+    $("settings-search").value = "";
+    refreshSettingsSearch();
+    const security = document.querySelector('[data-settings="security"]');
+    security.click();
+    security.focus();
   }, "quiet-button permission-configure");
   const note = el("p", permissionNote(active), "permission-note");
   if (active === "full-access") note.classList.add("permission-danger");
@@ -4416,6 +4427,7 @@ async function discover(server) {
   syncControls();
   const result = $("mcp-result");
   const status = el("p", server ? `Checking ${server}…` : "Checking configured servers…", "muted");
+  status.setAttribute("role", "status");
   result.replaceChildren(status);
   if (server) mcpConnections.delete(server);
   else mcpConnections.clear();
@@ -4536,14 +4548,6 @@ $("provider").onchange = () => {
   void selectChatModel();
 };
 $("model").onchange = () => void selectChatModel();
-$("settings-categories").onclick = (event) => {
-  const category = event.target.closest("[data-settings]")?.dataset.settings;
-  if (!category) return;
-  for (const control of $("settings-categories").children) {
-    control.setAttribute("aria-pressed", String(control.dataset.settings === category));
-  }
-  for (const panel of document.querySelectorAll("[data-settings-panel]")) panel.hidden = panel.dataset.settingsPanel !== category;
-};
 $("autonomy").oninput = describeAgentSettings;
 $("prompt-settings").elements.promptMode.onchange = describeAgentSettings;
 const saveForm = (id, field, values) => {
@@ -4615,61 +4619,6 @@ $("composer-settings").onsubmit = async (event) => {
     await save({ kind: "composer", enterToSend: event.currentTarget.elements.enterToSend.value });
     notice("Send shortcut saved.");
   } catch (error) { notice(error.message); }
-};
-$("appearance").oninput = () => {
-  $("appearance-status").textContent = "";
-  syncAppearance();
-};
-$("palette-role").oninput = showPaletteColor;
-$("palette-color").oninput = () => {
-  draftPalette[$("palette-role").value] = $("palette-color").value;
-  showPaletteColor();
-  syncAppearance();
-};
-$("palette-hex").oninput = (event) => {
-  const field = event.currentTarget;
-  const value = field.value.trim().toLowerCase();
-  const valid = /^#[\da-f]{6}$/.test(value);
-  field.setCustomValidity(!value || valid ? "" : "Enter a six-digit HEX color.");
-  if (valid) {
-    draftPalette[$("palette-role").value] = value;
-    hexToHsb(value).forEach((number, index) => { $(hsbFields[index]).value = number; });
-  } else if (!value) delete draftPalette[$("palette-role").value];
-};
-for (const id of hsbFields) {
-  $(id).oninput = () => {
-    if (hsbFields.some((key) => !$(key).checkValidity() || $(key).value === "")) return;
-    const color = hsbToHex(...hsbFields.map((key) => $(key).valueAsNumber));
-    draftPalette[$("palette-role").value] = color;
-    $("palette-hex").value = color;
-    $("palette-hex").setCustomValidity("");
-  };
-}
-$("palette-reset").onclick = () => {
-  delete draftPalette[$("palette-role").value];
-  showPaletteColor();
-  syncAppearance();
-};
-$("appearance").onsubmit = async (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector('button[type="submit"]');
-  if (submit.disabled) return;
-  const appearance = { ...Object.fromEntries(new FormData(form)), palette: { ...draftPalette } };
-  const controls = [...form.querySelectorAll("fieldset")];
-  for (const group of controls) group.disabled = true;
-  submit.disabled = true;
-  try {
-    await request("/api/preferences", "PUT", { ...appearance, kind: "appearance" });
-    state.boot.appearance = appearance;
-    for (const key of appearanceFields) document.documentElement.dataset[key] = appearance[key];
-    applyPalette(document.documentElement, appearance.palette);
-    $("appearance-status").textContent = "Appearance saved.";
-  } catch (error) { $("appearance-status").textContent = error.message; }
-  finally {
-    for (const group of controls) group.disabled = false;
-    syncAppearance();
-  }
 };
 $("dialog").addEventListener("close", () => {
   for (const field of $("dialog-body").querySelectorAll('input[type="password"]')) field.value = "";
