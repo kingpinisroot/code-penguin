@@ -405,6 +405,7 @@ test("desktop bootstrap exposes MCP credential metadata without the stored value
     assert.deepEqual(boot.appearance, { theme: "light", accent: "purple", systemColor: "penguin" });
     assert.deepEqual(boot.mcp.find((server) => server.name === "testRemote"), {
       name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
+      oauth: true, oauthStatus: "disconnected", oauthScopes: [],
       hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, credentialSource: "keyring",
     });
   } finally {

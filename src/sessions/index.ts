@@ -33,6 +33,8 @@ export interface ChatSettings {
   compact?: boolean;
   runtimeSelection?: RuntimeSelection;
   runtimeConfiguration?: RuntimeConfiguration;
+  /** Focus instructions recorded in compaction markers for this chat. */
+  compactFocus?: string | null;
 }
 
 export interface SessionEvent {
@@ -44,7 +46,11 @@ export interface SessionEvent {
   variantSelection?: { eventIndex: number; id: string };
   reverted?: "undo" | "discarded";
   command?: { name: string; skillId?: string };
+  /** A user message that was queued guidance during a native run. */
+  guidance?: { id: string };
   chatSettings?: ChatSettings;
+  runtimeSegments?: RuntimeLink[];
+  runtimeHandoff?: boolean;
   attachments?: SourceReference[];
   tool_calls?: Array<{
     id?: string;
@@ -58,20 +64,48 @@ export interface SessionEvent {
 }
 
 export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
-  const settings: ChatSettings = {};
-  for (const event of events) if (event.type === "meta" && event.chatSettings) Object.assign(settings, event.chatSettings);
+  let settings: ChatSettings = {};
+  for (const event of events) {
+    if (event.type !== "meta") continue;
+    if (event.runtimeSegments) settings = settings.goal ? { goal: settings.goal } : {};
+    if (event.chatSettings) Object.assign(settings, event.chatSettings);
+  }
   if (settings.model?.provider === "mock") settings.model = null;
   return settings;
 }
 
-export function runtimeLink(events: readonly SessionEvent[]): RuntimeLink | undefined {
+/** Event indexes exclude the JSONL file header. Legacy links never split a transcript. */
+export function runtimeSegments(events: readonly SessionEvent[], nativeId?: string): RuntimeLink[] {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
-    const link = event.type === "meta" ? (event.runtimeLink as Partial<RuntimeLink> | undefined) : undefined;
+    if (event.type !== "meta") continue;
+    if (event.runtimeSegments) return event.runtimeSegments;
+    const link = event.runtimeLink as Partial<RuntimeLink> | undefined;
     if (link && isExternalRuntime(link.runtime) && typeof link.threadId === "string" && link.threadId) {
-      return { runtime: link.runtime, threadId: link.threadId };
+      return [{ runtime: link.runtime, threadId: link.threadId, startEventIndex: 0,
+        label: link.runtime === "codex" ? "Codex" : "Antigravity" }];
     }
   }
+  return nativeId ? [{ runtime: "penguin", threadId: nativeId, startEventIndex: 0, label: "Penguin" }] : [];
+}
+
+export function runtimeLink(events: readonly SessionEvent[]) {
+  return runtimeSegments(events).at(-1);
+}
+
+/** Atomically publish both sides of the boundary, after the destination has accepted the handoff. */
+export async function appendRuntimeSegment(session: Session, target: Omit<RuntimeLink, "startEventIndex">,
+  handoff: string, settings: ChatSettings) {
+  const timestamp = nowIso();
+  const expected = session.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+  await writeSessionEvents(session, (events) => {
+    if (JSON.stringify(events) !== JSON.stringify(expected)) throw new Error("Chat changed during handoff. Reopen it and try again.");
+    const segments = runtimeSegments(events, session.id);
+    return [
+      { type: "system", role: "system", runtimeHandoff: true, content: handoff, timestamp },
+      { type: "meta", runtimeSegments: [...segments, { ...target, startEventIndex: events.length }], chatSettings: settings, timestamp },
+    ];
+  });
 }
 
 export interface SessionUsage {
@@ -103,6 +137,37 @@ export interface SessionMeta {
   branchFromEventIndex?: number;
 }
 
+/** Bounded, redacted picker preview kept in the session header. */
+export interface SessionPreview {
+  firstPrompt?: string;
+  lastMessage?: string;
+  lastRole?: "user" | "assistant";
+}
+
+const PREVIEW_CHARS = 200;
+
+function previewText(value: string | undefined): string | undefined {
+  const text = value?.replace(/\s+/g, " ").trim();
+  if (!text) return undefined;
+  const clipped = text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text;
+  return redactSecretsInString(clipped);
+}
+
+/** Compute the picker preview from canonical events (selected variants, visible turns only). */
+export function sessionPreview(events: SessionEvent[]): SessionPreview {
+  let firstPrompt: string | undefined;
+  let last: SessionEvent | undefined;
+  for (const { event } of selectedSessionEvents(events)) {
+    if (event.reverted || event.runtimeHandoff) continue;
+    if (event.type === "user" && event.role === "user") {
+      firstPrompt ??= previewText(event.content);
+      last = event;
+    } else if (event.type === "assistant" && event.role === "assistant" && event.content?.trim()) last = event;
+  }
+  const lastMessage = previewText(last?.content);
+  return { ...(firstPrompt ? { firstPrompt } : {}), ...(lastMessage ? { lastMessage, lastRole: last!.role as "user" | "assistant" } : {}) };
+}
+
 export interface Session {
   id: string;
   createdAt: string;
@@ -117,6 +182,7 @@ export interface Session {
   attachments: SourceReference[];
   messages: SessionMessage[];
   events: SessionEvent[];
+  runtimeSegments: RuntimeLink[];
   usage: SessionUsage;
   /** Internal: absolute path of the session file. */
   readonly filePath: string;
@@ -340,9 +406,18 @@ function buildUsage(events: SessionEvent[]): SessionUsage {
   return { messageCount, toolCallCount, totalChars, lastActivity };
 }
 
-export function messagesFromEvents(events: SessionEvent[], end = events.length): SessionMessage[] {
+/** Only the bounded handoff and this segment belong to the target model's context. */
+export function runtimeMessages(events: SessionEvent[], end = events.length): SessionMessage[] {
+  const start = runtimeLink(events)?.startEventIndex ?? 0;
+  const messages = messagesFromEvents(events, end, start);
+  if (events[start]?.runtimeHandoff && messages[0]?.role === "system") messages[0].role = "user";
+  return messages;
+}
+
+export function messagesFromEvents(events: SessionEvent[], end = events.length, start = 0): SessionMessage[] {
   const messages: SessionMessage[] = [];
-  for (const { event: ev } of selectedSessionEvents(events, end)) {
+  for (const { event: ev, eventIndex } of selectedSessionEvents(events, end)) {
+    if (eventIndex < start) continue;
     if (ev.type === "meta" || !ev.role) continue;
     const msg: SessionMessage = { role: ev.role, content: ev.content ?? "" };
     if (ev.type === "user" && ev.attachments?.length) msg.attachments = ev.attachments;
@@ -418,6 +493,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     attachments,
     createdAt,
     updatedAt: createdAt,
+    lastReadAt: createdAt,
   };
 
   const session: Session = {
@@ -434,6 +510,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
     attachments: [...attachments],
     messages: [],
     events: [],
+    runtimeSegments: runtimeSegments([], id),
     usage: buildUsage([]),
     get filePath() {
       return sessionFilePath(home, id);
@@ -555,7 +632,11 @@ export async function revertSessionTurn(session: Session, direction: "undo" | "r
   return prompt;
 }
 
-async function writeSessionEvents(
+/**
+ * Internal: serialized, locked read-modify-write of a session's events. Event
+ * indexes never shift for appended events; `retain` may rewrite existing ones.
+ */
+export async function writeSessionEvents(
   session: Session,
   buildEvents: (existing: SessionEvent[]) => SessionEvent[],
   creating = false,
@@ -603,10 +684,14 @@ async function writeSessionEvents(
     const events = creating ? [] : [...existing, ...saved];
     const usage = buildUsage(events);
     const metaRecord = JSON.parse(lines[0]);
-    const isSelectionOnly = saved.length === 1 && saved[0].variantSelection && !saved[0].runUsage;
+    // Variant selections and compaction boundaries are maintenance: they keep updatedAt (ordering and unread state).
+    const isSelectionOnly = saved.length === 1 && (saved[0].variantSelection || saved[0].compaction) && !saved[0].runUsage;
     const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
       ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
-    Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars });
+    // The header is a materialized index. Rebuild it from the canonical events on every write.
+    metaRecord.runtimeSegments = runtimeSegments(events, session.id);
+    Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars,
+      preview: sessionPreview(events) });
     lines[0] = JSON.stringify(metaRecord);
     if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
       for (const [index, event] of saved.entries()) {
@@ -620,6 +705,7 @@ async function writeSessionEvents(
 
     const initialMeta = creating ? saved[0] : session.events.find((item) => item.type === "meta" && item.id === session.id);
     session.events = initialMeta ? [initialMeta, ...events] : events;
+    session.runtimeSegments = metaRecord.runtimeSegments;
     session.messages = messagesFromEvents(events);
     session.updatedAt = updatedAt;
     session.usage = usage;
@@ -641,7 +727,8 @@ export async function editSessionMessage(session: Session, index: number, conten
       ? original.command : undefined };
     tail = events.slice(index + 1).filter((event) => {
       const variant = event.responseVariant ?? event.variantSelection;
-      return variant ? variant.eventIndex < index : event.type === "meta" && Boolean(event.chatSettings);
+      // Chat settings and review results describe the chat and workspace, not the edited turn.
+      return variant ? variant.eventIndex < index : event.type === "meta" && Boolean(event.chatSettings || event.review);
     });
     return events.slice(0, index);
   });
@@ -741,6 +828,7 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
       : [],
     messages: messagesFromEvents(events),
     events,
+    runtimeSegments: runtimeSegments(events, id),
     usage: buildUsage(events),
     get filePath() {
       return sessionFilePath(home, id);
@@ -837,10 +925,11 @@ export function summarizeTokenUsage(events: readonly SessionEvent[]): SessionTok
   return result;
 }
 
-export function exportSessionMarkdown(session: Session): string {
+export function exportSessionMarkdown(session: Session, options: { runInProgress?: boolean } = {}): string {
   const lines: string[] = [];
   lines.push(`# Session ${session.id}`);
   lines.push("");
+  if (options.runInProgress) lines.push("- **Status:** Exported during a run; the last turn may be incomplete.");
   lines.push(`- **Created:** ${session.createdAt}`);
   lines.push(`- **Updated:** ${session.updatedAt}`);
   lines.push(`- **Workspace:** ${session.workspace}`);
@@ -856,7 +945,7 @@ export function exportSessionMarkdown(session: Session): string {
   for (const { event: ev } of selectedSessionEvents(session.events.filter((event) => !(event.type === "meta" && event.id === session.id)))) {
     if (ev.type === "meta") continue;
     const time = ev.timestamp ? ` (${ev.timestamp})` : "";
-    const role = ev.role ?? ev.type;
+    const role = ev.runtimeHandoff ? "Runtime handoff" : ev.role ?? ev.type;
     lines.push(`## ${role}${time}`);
     lines.push("");
     if (ev.type === "user" && ev.attachments?.length) {

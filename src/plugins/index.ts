@@ -388,9 +388,16 @@ export class PluginRegistry {
 export function activePluginComponents(plugins: InstalledPlugin[]) {
   const enabled = plugins.filter((plugin) => plugin.enabled &&
     plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)));
+  // Capability keys ("skill:<id>", "subagent:<name>") to plugin IDs, for usage attribution.
+  const origins: Record<string, string> = {};
+  for (const plugin of enabled) {
+    for (const skill of plugin.skills ?? []) origins[`skill:${skill.id}`] = plugin.id;
+    for (const agent of plugin.agents ?? []) origins[`subagent:${agent.name}`] = plugin.id;
+  }
   return {
     skills: enabled.flatMap((plugin) => plugin.skills ?? []),
     agents: enabled.flatMap((plugin) => plugin.agents ?? []),
     hooks: enabled.flatMap((plugin) => plugin.hooks ?? []),
+    origins,
   };
 }

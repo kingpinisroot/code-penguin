@@ -100,15 +100,50 @@ export interface SkillConfig {
   enabled?: boolean;
   /** Optional: tags for categorization */
   tags?: string[];
+  /** Glob patterns; the skill is offered only once the task touches a matching path. */
+  paths?: string[];
 }
 
 export interface CompactionConfig {
+  /** Compact once the estimated request size exceeds this many tokens. */
   thresholdTokens?: number;
   summaryTokens?: number;
+  /** Compact once the conversation exceeds this many messages (default 80). */
+  thresholdMessages?: number;
+  /** Recent messages kept verbatim after compaction (default 30). */
+  keepMessages?: number;
+  /** Standing focus instructions recorded in every compaction marker. */
+  focus?: string;
+  /** Minimum idle minutes before a session may be compacted between runs (default 10). */
+  idleMinutes?: number;
+}
+
+/** User-supplied model prices. Costs are never computed without an explicit price. */
+export interface ModelPrice {
+  /** Currency code for every rate in this entry, for example "USD". */
+  currency: string;
+  inputPerMillion: number;
+  outputPerMillion: number;
+  /** Price for provider-reported cache reads; without it cached tokens are left unpriced. */
+  cachedInputPerMillion?: number;
+  /** Price for provider-reported cache writes; without it cache writes are left unpriced. */
+  cacheWritePerMillion?: number;
 }
 
 export interface CostConfig {
   warnUsd?: number;
+  /** Keyed by "<provider>/<model>" or "<model>". Only read from user configuration. */
+  prices?: Record<string, ModelPrice>;
+}
+
+export interface ContextConfig {
+  repoMap?: { enabled?: boolean; tokenBudget?: number; exclude?: string[] };
+  rules?: { enabled?: boolean };
+}
+
+export interface TelemetryConfig {
+  /** Emit OpenTelemetry spans through @opentelemetry/api when it is installed. Content is never recorded. */
+  otel?: { enabled?: boolean };
 }
 
 export interface UiConfig {
@@ -130,6 +165,8 @@ export interface PenguinConfig {
   skills?: SkillConfig[];
   compaction?: CompactionConfig;
   cost?: CostConfig;
+  context?: ContextConfig;
+  telemetry?: TelemetryConfig;
   /** Default maximum model requests per run when --max-turns is absent. */
   maxTurns?: number;
   ui?: UiConfig;
@@ -417,6 +454,8 @@ function validateConfig(
     }
   }
 
+  validateContextConfig(config as unknown as PenguinConfig, source);
+
   const maxTurns = (config as unknown as { maxTurns?: unknown }).maxTurns;
   if (maxTurns !== undefined && (typeof maxTurns !== "number" || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 500)) {
     throw new ConfigError(`${source}: "maxTurns" must be an integer between 1 and 500`, source);
@@ -465,6 +504,59 @@ function validateConfig(
         }
       }
     }
+  }
+}
+
+function validateContextConfig(config: PenguinConfig, source: string): void {
+  const positive = (value: unknown, max: number) => value === undefined || (Number.isInteger(value) && (value as number) > 0 && (value as number) <= max);
+  const compaction = config.compaction;
+  if (compaction !== undefined) {
+    if (!isPlainObject(compaction)) throw new ConfigError(`${source}: "compaction" must be an object`, source);
+    for (const [key, max] of [["thresholdTokens", 10_000_000], ["summaryTokens", 1_000_000], ["thresholdMessages", 10_000],
+      ["keepMessages", 10_000], ["idleMinutes", 60 * 24 * 365]] as const) {
+      if (!positive(compaction[key], max)) throw new ConfigError(`${source}: "compaction.${key}" must be a positive integer`, source);
+    }
+    if (compaction.focus !== undefined && (typeof compaction.focus !== "string" || compaction.focus.length > 2000)) {
+      throw new ConfigError(`${source}: "compaction.focus" must be a string under 2000 characters`, source);
+    }
+  }
+  const cost = config.cost;
+  if (cost !== undefined) {
+    if (!isPlainObject(cost)) throw new ConfigError(`${source}: "cost" must be an object`, source);
+    if (cost.warnUsd !== undefined && (typeof cost.warnUsd !== "number" || !(cost.warnUsd >= 0))) {
+      throw new ConfigError(`${source}: "cost.warnUsd" must be a non-negative number`, source);
+    }
+    if (cost.prices !== undefined) {
+      if (!isPlainObject(cost.prices)) throw new ConfigError(`${source}: "cost.prices" must be an object`, source);
+      for (const [key, price] of Object.entries(cost.prices)) {
+        const rates = ["inputPerMillion", "outputPerMillion", "cachedInputPerMillion", "cacheWritePerMillion"] as const;
+        if (!key || key.length > 300 || !isPlainObject(price) || typeof price.currency !== "string" || !/^[A-Z]{3}$/.test(price.currency) ||
+            rates.some((rate) => (rate === "inputPerMillion" || rate === "outputPerMillion" || price[rate] !== undefined) &&
+              (typeof price[rate] !== "number" || !Number.isFinite(price[rate]) || (price[rate] as number) < 0))) {
+          throw new ConfigError(`${source}: "cost.prices.${key}" needs a 3-letter currency and non-negative per-million rates`, source);
+        }
+      }
+    }
+  }
+  const context = config.context;
+  if (context !== undefined) {
+    if (!isPlainObject(context)) throw new ConfigError(`${source}: "context" must be an object`, source);
+    const repoMap = context.repoMap;
+    if (repoMap !== undefined && (!isPlainObject(repoMap) ||
+        (repoMap.enabled !== undefined && typeof repoMap.enabled !== "boolean") || !positive(repoMap.tokenBudget, 16_384) ||
+        (repoMap.exclude !== undefined && (!Array.isArray(repoMap.exclude) || repoMap.exclude.length > 100 ||
+          repoMap.exclude.some((item) => typeof item !== "string" || !item || item.length > 512))))) {
+      throw new ConfigError(`${source}: "context.repoMap" is invalid`, source);
+    }
+    if (context.rules !== undefined && (!isPlainObject(context.rules) ||
+        (context.rules.enabled !== undefined && typeof context.rules.enabled !== "boolean"))) {
+      throw new ConfigError(`${source}: "context.rules" is invalid`, source);
+    }
+  }
+  const telemetry = config.telemetry;
+  if (telemetry !== undefined && (!isPlainObject(telemetry) || (telemetry.otel !== undefined &&
+      (!isPlainObject(telemetry.otel) || (telemetry.otel.enabled !== undefined && typeof telemetry.otel.enabled !== "boolean"))))) {
+    throw new ConfigError(`${source}: "telemetry" is invalid`, source);
   }
 }
 
@@ -596,7 +688,12 @@ export function filterUntrustedProjectConfig(
   }
   if (config.ui !== undefined) safe.ui = { ...config.ui, theme: config.ui.theme, enterToSend: config.ui.enterToSend };
   if (config.compaction !== undefined) safe.compaction = config.compaction;
-  if (config.cost !== undefined) safe.cost = config.cost;
+  // Prices from a repository could misstate spending; only user configuration may set them.
+  if (config.cost !== undefined) {
+    const { prices: _prices, ...cost } = config.cost;
+    safe.cost = cost;
+  }
+  if (config.context !== undefined) safe.context = config.context;
   if (config.projectContext !== undefined) safe.projectContext = config.projectContext;
   return safe;
 }
@@ -612,6 +709,8 @@ export function untrustedProjectSettings(
   if (config.sandbox !== undefined) found.push("sandbox");
   if (config.agent !== undefined) found.push("agent");
   if (config.profiles !== undefined) found.push("profiles");
+  if (config.telemetry !== undefined) found.push("telemetry");
+  if (config.cost?.prices !== undefined) found.push("cost.prices");
   const model = config.model;
   if (model) {
     for (const key of ["provider", "baseUrl", "name", "apiKeyEnv", "fallbacks"] as const) {

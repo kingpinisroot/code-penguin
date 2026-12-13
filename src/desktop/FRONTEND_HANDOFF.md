@@ -233,3 +233,31 @@ Markdown export endpoint with the ID returned by `/save`.
   `bootstrap.capabilities.openWorkspaceFolder` to show the native action.
   The browser server returns 501. Session details include `workspaceFolder`
   for a browser copy-path fallback. A missing native workspace returns 404.
+
+### Chat actions during a run
+
+A desktop window has one run slot. While a run is active, these actions stay
+available; everything else that changes history still returns 409 `busy`.
+
+| Action | Route | During a run |
+| --- | --- | --- |
+| Rename any chat | `PATCH /api/sessions/:id` `{ title }` | Allowed. The title is written to the session header through the same serialized, locked writer as the transcript, so running appends are kept. |
+| Chat details | `GET /api/threads/:id/preview` | Allowed (read-only). Fork, Revert, Inject, Compact and Archive stay disabled with a visible reason; the running chat offers Stop and delete instead of Delete. |
+| Pin, tags, read state | `PATCH /api/threads/:id` without `archived`, `POST /api/threads/:id/read` | Allowed. Header-only changes under the session file lock. Archiving still returns 409 `busy`. |
+| Export Markdown | `GET /api/sessions/:id/export` | Allowed. The export is read from one atomic version of the file. While the chat has a live run, it starts with `- **Status:** Exported during a run; the last turn may be incomplete.` |
+| Stop and delete | `DELETE /api/threads/:id?descendants=detach\|delete&stopRun=true` | See below. |
+
+**Stop and delete.** With `stopRun=true`, if a run in this window holds the lease of a chat being deleted (the chat, or a branch when `descendants=delete`), the server:
+1. stops that run, as `POST /api/stop` does;
+2. waits up to 30 s for it to finish: tools return, final transcript events are written, the lease is released and the run slot is freed;
+3. applies the normal delete and cascade semantics while holding the slot, so no new run can start in between.
+
+The response is the normal delete response. The stopped run's stream still ends with `finished { stopped: true }`.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 409 | `stop_timeout` | The run did not finish within 30 s. Nothing was deleted. |
+| 409 | `session_busy` | A run in another window or process holds a lease. That run cannot be stopped from here. |
+| 409 | `busy` | The window is busy with an operation other than a run in an affected chat. |
+
+Without `stopRun`, deleting while a run is active still returns 409 `busy`. A session is never deleted while one of its tool calls is running.

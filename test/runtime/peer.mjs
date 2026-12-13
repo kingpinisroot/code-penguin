@@ -30,6 +30,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "turn/start" || method === "session/prompt") {
     const input = acp ? params.prompt : params.input;
     const prompt = input[0].text;
+    if (prompt.startsWith("Runtime handoff.")) {
+      appendFileSync("handoffs.jsonl", JSON.stringify({ acp, input }) + "\n");
+      if (prompt.includes("reject-handoff")) process.exit(2);
+    }
     promptId = id;
     if (!acp) {
       if (prompt === "schema") appendFileSync("turn.json", JSON.stringify(params));

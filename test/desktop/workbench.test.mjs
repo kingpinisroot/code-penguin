@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
-import { appendSessionEvent, createSession } from "../../src/sessions/index.ts";
+import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
 
@@ -30,7 +31,10 @@ async function browserPage(t, profile) {
   t.after(async () => { child.kill(); await exited; });
   const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
     .catch(() => "")).split("\n")[0], "browser debugger");
-  const [page] = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const page = await waitFor(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+  }, "Chromium page target");
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await once(socket, "open");
   t.after(() => socket.close());
@@ -78,6 +82,10 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
+    await evaluate(`document.querySelector("#workbench-toggle").click(); document.querySelector("#tab-browser").click()`);
+    assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden &&
+      document.querySelector("#browser-status").textContent.includes("Electron")`));
+    await evaluate(`document.querySelector("#workbench-close").click()`);
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
       [...document.querySelectorAll(".brand img, #empty img")].every((img) => img.naturalWidth === 256 && img.naturalHeight === 256)`), "sidebar and welcome branding");
     assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
@@ -349,6 +357,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
         reasoning: document.querySelector(".pending .reasoning-body")?.innerHTML })`);
       throw new Error(`${error.message}: ${JSON.stringify(observed)}, ${chatRequests.length} provider requests`);
     }
+    assert.equal(await evaluate('document.querySelectorAll(".chat-turn .message.assistant > header").length'), 1);
     await evaluate(`document.querySelector(".pending .reasoning summary").click()`);
     continueReasoning.resolve();
     await waitFor(() => evaluate(`document.querySelector(".pending .reasoning").open &&
@@ -370,7 +379,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`!window.previousPage`), "page reload");
     await openChat();
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
-      document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+      document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#mcp-catalog-tab").click();`);
     await waitFor(() => evaluate(`document.querySelector("#mcp-catalog-list").textContent.includes("Brave Search")`), "catalog loaded");
     await waitFor(() => evaluate(`document.querySelector(".catalog-logo img")?.naturalWidth > 0`), "bundled provider logo");
@@ -435,9 +444,10 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       row.querySelector("summary").click();
       Array.from(row.querySelectorAll("button")).find(node => node.textContent === "Delete chat").click();
     })()`);
+    await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Delete chat?"`), "branch count before delete");
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
-    assert.ok(await evaluate(`document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+    assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="providers"]').click();
       document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
@@ -505,7 +515,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector("#dialog-form").requestSubmit();`);
     await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
-      document.querySelector(".message.assistant .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
+      document.querySelector(".message.assistant .assistant-response > .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
     assert.equal(chatRequests.at(-1).reasoning_effort, "low");
     assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "low");
@@ -621,16 +631,12 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#send-hint")}.textContent`), "Enter to send · / for commands");
 
     await open("First chat");
-    // A saved chat can switch runtime, but only by starting a new chat.
+    // Runtime selection remains available on an idle saved chat.
     assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
     await click("#model-picker summary");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
       ["penguin", "codex", "antigravity"]);
-    await click('#runtime-tabs [data-runtime="codex"]');
-    await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Switch runtime?"`), "runtime switch confirmation");
-    assert.match(await evaluate(`document.querySelector("#dialog-body").textContent`), /starts a new chat/);
-    await click("#cancel");
-    assert.equal(await evaluate(`${get("#runtime")}.value`), "penguin");
+    await click("#model-picker summary");
     const mention = async (value, label) => {
       await evaluate(`(() => {
         const input = ${get("#prompt")};
@@ -799,6 +805,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
             emit("steer_ready", {});
           } }));
         }
+        if (path === "/api/steer") return Response.json({ steered: true, delivery: "immediate" });
         if (path === "/api/approval") {
           const decision = JSON.parse(options.body);
           decisions.push(decision);
@@ -850,6 +857,9 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await evaluate('document.querySelector("#prompt").value = "Work"; document.querySelector("#composer").requestSubmit()');
     await waitFor(() => evaluate('document.querySelector("#send-hint").textContent.includes("guide this turn")'), "steering");
     assert.equal(await evaluate("submission.runtimeSelection.effort"), "high");
+    await evaluate('document.querySelector("#prompt").value = "Adjust"; document.querySelector("#composer").requestSubmit()');
+    await waitFor(() => evaluate('document.querySelector("#alert").textContent.includes("Sent to the running turn")'), "Codex guidance");
+    assert.ok(await evaluate('document.querySelector("#guidance").hidden'));
     await evaluate(`emit("runtime_activity", { name: "commandExecution", status: "completed", output: "fixture output" })`);
     await visible(".tool-status");
     await click(".tool-status summary");
@@ -898,3 +908,978 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     assert.equal(await evaluate('document.querySelector(".message.assistant use").getAttribute("href")'), "#i-codex");
     assert.equal(await evaluate('document.querySelector("#run-status").textContent'), "Cancelled");
   });
+
+test("one saved chat hands off from legacy Codex to Penguin to Antigravity and rolls back a failed switch",
+  { skip: (!executable || typeof WebSocket !== "function") && "Set PENGUIN_TEST_BROWSER to Chromium", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-switch-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const previous = { PATH: process.env.PATH, PENGUIN_HOME: process.env.PENGUIN_HOME };
+    t.after(async () => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rm(root, { force: true, recursive: true, maxRetries: 5 });
+    });
+    await Promise.all([mkdir(home), mkdir(workspace)]);
+    const peer = fileURLToPath(new URL("../runtime/peer.mjs", import.meta.url));
+    for (const command of ["codex", "agy"]) {
+      await writeFile(join(root, command), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+    }
+    process.env.PATH = root + ":" + previous.PATH;
+    process.env.PENGUIN_HOME = home;
+    const calls = [];
+    const provider = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      calls.push(JSON.parse(body));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "Decision: keep the original title." } }] }));
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    t.after(() => { provider.closeAllConnections(); provider.close(); });
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ model: { name: "fixture",
+      provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    const saved = await createSession({ workspace, penguinHome: home, model: "codex", title: "Shared window" });
+    await appendSessionEvent(saved, { type: "meta", runtimeLink: { runtime: "codex", threadId: "legacy" },
+      chatSettings: { permissionPreset: "read-only", runtimeSelection: { model: "old", effort: "high" } } });
+    await appendSessionEvent(saved, { type: "user", role: "user", content: "Review the release." });
+    await appendSessionEvent(saved, { type: "assistant", role: "assistant", content: "TODO: run checks.", reasoning: "hidden thinking" });
+    await appendSessionEvent(saved, { type: "tool", role: "tool", content: "Build successful." });
+    assert.equal(runtimeLink(saved.events).startEventIndex, 0);
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    const click = (selector) => evaluate(`document.querySelector('${selector}').click()`);
+    const ready = () => evaluate('document.querySelector("#new")?.disabled === false');
+    const switchTo = async (id) => {
+      await waitFor(ready, "idle");
+      await click("#model-picker > summary");
+      await click(`#runtime-tabs [data-runtime="${id}"]`);
+      await waitFor(ready, "handoff");
+      assert.equal(await evaluate('document.querySelector("#dialog").open'), false);
+    };
+    const run = async (prompt) => {
+      await evaluate(`document.querySelector("#prompt").value = ${JSON.stringify(prompt)};
+        document.querySelector("#composer").requestSubmit()`);
+      await waitFor(ready, "turn completion");
+    };
+    await send("Page.navigate", { url });
+    await waitFor(() => evaluate('!!document.querySelector(".session")'), "saved chat");
+    await click(".session");
+    await waitFor(() => evaluate('document.querySelector("#runtime").value === "codex"'), "legacy link");
+    await evaluate('document.querySelector("#prompt").value = "Draft"');
+    await switchTo("penguin");
+    assert.equal(await evaluate('document.querySelector("#runtime").value'), "penguin");
+    assert.equal(await evaluate('document.querySelector("#prompt").value'), "Draft");
+    assert.equal(await evaluate('document.querySelector("#permission-label").textContent'), "Read Only");
+    await run("Native follow-up");
+    assert.equal(calls.length, 1);
+    assert.match(JSON.stringify(calls[0].messages), /Build successful/);
+    assert.doesNotMatch(JSON.stringify(calls[0].messages), /hidden thinking|tool_call_id|"role":"tool"/);
+    await switchTo("antigravity");
+    assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
+    const handoff = JSON.parse((await readFile(join(workspace, "handoffs.jsonl"), "utf8")).trim());
+    assert.equal(handoff.acp, true);
+    assert.equal(handoff.input.length, 1);
+    assert.match(handoff.input[0].text, /keep the original title/);
+    await run("reject-handoff");
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
+      ["#i-codex", "#i-penguin", "#i-antigravity"]);
+    assert.equal(await evaluate('document.querySelectorAll(".runtime-divider").length'), 2);
+    assert.equal(await evaluate('document.querySelectorAll(".session").length'), 1);
+    assert.equal(await evaluate('document.querySelector("#breadcrumb").textContent'), "Shared window");
+    const before = await readFile(saved.filePath, "utf8");
+    await switchTo("codex");
+    assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
+    assert.match(await evaluate('document.querySelector("#alert").textContent'), /handoff/);
+    assert.equal(await readFile(saved.filePath, "utf8"), before);
+    const reloaded = await loadSession({ penguinHome: home, id: saved.id });
+    assert.deepEqual(runtimeSegments(reloaded.events).map(({ runtime }) => runtime), ["codex", "penguin", "antigravity"]);
+    assert.equal(runtimeLink(reloaded.events).runtime, "antigravity");
+  });
+
+test("right workbench previews files and both Git columns and keeps native browser bounds below overlays",
+  { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-right-panel-"));
+    const workspace = join(root, "project");
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = join(root, "home");
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    await mkdir(process.env.PENGUIN_HOME);
+    await mkdir(join(workspace, "src"), { recursive: true });
+    const file = join(workspace, "src", "hello & world.ts");
+    const git = (...args) => execFileSync("git", args, { cwd: workspace,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    git("init", "-q");
+    await writeFile(file, "const staged = true;\n");
+    git("add", ".");
+    await writeFile(file, 'const changed = "<img>";\n');
+    await writeFile(join(workspace, "binary"), Buffer.from([0]));
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.q = selector => document.querySelector(selector);
+      window.calls = [];
+      window.snapshot = { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false, error: null };
+      window.penguinDesktop = { browser: {
+        onState(callback) { window.emitState = callback; return () => {}; },
+        async show(box) { calls.push(["show", box, Object.getPrototypeOf(box) === Object.prototype]); snapshot.visible = true; return snapshot; },
+        async hide() { calls.push(["hide"]); snapshot.visible = false; return snapshot; },
+        async setBounds(box) { calls.push(["bounds", box, Object.getPrototypeOf(box) === Object.prototype]); },
+        async getState() { calls.push(["getState"]); return snapshot; },
+        async navigate(url) {
+          calls.push(["navigate", url]);
+          if (url.startsWith("file:")) throw Error("Error invoking remote method: Error: Blocked address");
+          snapshot.url = "http://" + url + "/";
+          return snapshot;
+        },
+        async back() { calls.push(["back"]); },
+        async forward() { calls.push(["forward"]); },
+        async reload() { calls.push(["reload"]); }
+      }};
+    ` });
+    await send("Page.navigate", { url });
+    const until = (expression) => waitFor(() => evaluate(expression), expression);
+    const click = (selector) => evaluate(`q('${selector}').click()`);
+    await until(`window.q && q('#new')?.disabled === false`);
+    await click("#workbench-toggle");
+    await until(`q('#panel-files [title="src"]')`);
+    assert.ok(await evaluate(`q('main').getBoundingClientRect().right === q('#workbench').getBoundingClientRect().left`));
+    await click('#panel-files [title="src"]');
+    await until(`q('.wb-children button')`);
+    await click(".wb-children button");
+    await until(`q('.wb-code .hljs-keyword')`);
+    assert.equal(await evaluate(`q('.wb-code code').textContent`), await readFile(file, "utf8"));
+    assert.ok(await evaluate(`!q('.wb-code img') && !q('.wb-code').isContentEditable`));
+    await evaluate(`
+      const originalFetch = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        if (String(args[0]).includes("/api/workspace/file")) {
+          window.fetch = originalFetch;
+          await new Promise(resolve => window.resumePreview = resolve);
+        }
+        return response;
+      };
+    `);
+    await click(".wb-children button");
+    await until("!!window.resumePreview");
+    await click('#panel-files [title="binary"]');
+    await until(`q('#panel-files .wb-error')?.textContent.includes('Binary')`);
+    await evaluate("resumePreview()");
+    await click("#tab-diffs");
+    await until(`document.querySelectorAll('#panel-diffs .wb-row').length === 3`);
+    await click('[data-status="A"]');
+    await until(`q('.wb-patch .wb-plus')?.textContent.includes("const staged")`);
+    await click('[data-status="M"]');
+    await until(`q('.wb-patch .wb-plus')?.textContent.includes("const changed")`);
+    assert.ok(await evaluate(`q('.wb-patch .wb-minus').textContent.includes('const staged')`));
+    await click('[data-status="?"]');
+    await until(`q('#panel-diffs .wb-meta')?.textContent.includes('Binary')`);
+    await click("#tab-browser");
+    await until(`calls.some(([name]) => name === "getState")`);
+    const exactBounds = (method) => `(() => {
+      const [, box, plain] = calls.findLast(([name]) => name === "${method}") || [];
+      const rect = q('#browser-viewport').getBoundingClientRect();
+      return plain && box.height > 100 && Object.keys(box).length === 4 &&
+        ["x", "y", "width", "height"].every(key => box[key] === rect[key]);
+    })()`;
+    await until(exactBounds("show"));
+    await evaluate(`q('#workbench-splitter').dispatchEvent(new KeyboardEvent('keydown', {key:"ArrowLeft"}))`);
+    await until(exactBounds("bounds"));
+    const left = await evaluate(`q("#workbench").getBoundingClientRect().left`);
+    for (const [type, x] of [["mousePressed", left], ["mouseMoved", left + 45], ["mouseReleased", left + 45]]) {
+      await send("Input.dispatchMouseEvent", { type, x, y: 120, button: "left", clickCount: 1 });
+    }
+    await until(`snapshot.visible && q("#workbench").getBoundingClientRect().left === ${left + 45}`);
+    await until(exactBounds("show"));
+    await send("Emulation.setDeviceMetricsOverride", { width: 680, height: 600, deviceScaleFactor: 1, mobile: false });
+    await until(exactBounds("bounds"));
+    await click("#menu");
+    await until("!snapshot.visible");
+    await click("#menu");
+    await until("snapshot.visible");
+    await evaluate(`q('#browser-url').value = 'localhost:5173'; q('#browser-toolbar').requestSubmit()`);
+    await until(`q('#browser-url').value === 'http://localhost:5173/'`);
+    await evaluate(`emitState({...snapshot, canGoBack:true, canGoForward:true, title:'Example'})`);
+    for (const action of ["back", "forward", "reload"]) await click("#browser-" + action);
+    assert.deepEqual(await evaluate(`calls.filter(([name]) => ['back','forward','reload'].includes(name))`), [["back"], ["forward"], ["reload"]]);
+    await evaluate(`q('#browser-url').value = 'file:///'; q('#browser-toolbar').requestSubmit()`);
+    await until(`q('#browser-status').textContent === 'Blocked address'`);
+    await evaluate(`q('#model-picker').open = true`);
+    await until("!snapshot.visible");
+    await evaluate(`q('#dialog').showModal(); q('#model-picker').open = false`);
+    assert.equal(await evaluate("snapshot.visible"), false);
+    await evaluate(`q('#dialog').close()`);
+    await until("snapshot.visible");
+    await click("#tab-files");
+    await until("!snapshot.visible");
+    assert.ok(await evaluate(`q('#panel-files .wb-error')?.textContent.includes('Binary')`));
+    await click("#tab-browser");
+    await until("snapshot.visible");
+    await click("#workbench-close");
+    await until("!snapshot.visible && q('#workbench').hidden");
+  });
+
+test("Quick Open, read-only previews, live refresh, changeset review, history, blame and saved tool diffs",
+  { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 45_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-review-ui-"));
+    const workspace = join(root, "project");
+    const previous = process.env.PENGUIN_HOME;
+    const home = process.env.PENGUIN_HOME = join(root, "home");
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    await mkdir(home);
+    await mkdir(join(workspace, "src"), { recursive: true });
+    const git = (...args) => execFileSync("git", args, { cwd: workspace,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    git("init", "-q");
+    const path = "src/LongName.ts";
+    const source = Array.from({ length: 502 }, (_, i) => `const row${i} = 1;\n`).join("");
+    await writeFile(join(workspace, path), source);
+    git("add", ".");
+    git("-c", "user.name=Tester", "-c", "user.email=t@example.org", "commit", "-qm", "Initial <img> revision");
+    await writeFile(join(workspace, "intro.md"), "# Safe\n\n<script>alert(1)</script>\n\n[x](javascript:alert) [y](https://example.org)");
+    await writeFile(join(workspace, "paper.pdf"), "%PDF-1.6");
+    await writeFile(join(workspace, "icon.png"), await readFile(new URL("../../src/desktop/icons/256.png", import.meta.url)));
+    for (let i = 0; i < 20; i++) await writeFile(join(workspace, `file-${i}`), "new");
+    const session = await createSession({ workspace, penguinHome: home, model: "fixture", title: "Changes" });
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Update" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "edit", name: "editFile", args: { path } }, { id: "shell", name: "bash", args: {} }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit",
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0,
+        files: [{ path, status: "modified", patch: "--- a/source\n+++ b/source\n@@ -1 +1 @@\n-old\n+new\n", additions: 1, deletions: 1 }] } });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "shell" });
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    const until = (expression) => waitFor(() => evaluate(expression), expression);
+    await until(`document.querySelector(".session")`);
+    await evaluate(`
+      window.q = selector => document.querySelector(selector);
+      window.actions = [];
+      window.penguinDesktop = { workbench: {
+        openFile: async data => { actions.push(data); return {ok:true}; },
+        revealFile: async data => { actions.push(data); return {ok:true}; }
+      }, copyCode: async path => actions.push(path) };
+      window.press = (selector, label) => [...document.querySelectorAll(selector + " button")].find(b => b.textContent === label).click();
+      window.revoked = [];
+      const revoke = URL.revokeObjectURL;
+      URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
+      q(".session").click();
+    `);
+    await until(`q(".wb-artifact .wb-patch .wb-plus")?.textContent.includes("+new")`);
+    assert.equal(await evaluate('document.querySelectorAll(".wb-artifact").length'), 1);
+    await evaluate('press(".wb-artifact", "Open in workbench")');
+    await until('q(".wb-code")?.textContent.includes("row501")');
+    await evaluate('press("#panel-files", "History")');
+    await until('q(".wb-review summary")?.textContent.includes("Initial <img>")');
+    assert.equal(await evaluate('!!q(".wb-review img")'), false);
+    await evaluate('press("#panel-files", "Blame")');
+    await until('q(".wb-blame")?.textContent.includes("row499")');
+    await evaluate('press("#panel-files", "Next")');
+    await until('q(".wb-blame")?.textContent.includes("row501")');
+    assert.equal(await evaluate('q(".wb-blame").children.length'), 2);
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "p", modifiers: 2 });
+    await until('q("#quick-dialog").open');
+    await send("Input.insertText", { text: "lngnm" });
+    await until('q("#quick-results [aria-selected=true]")?.textContent === "src/LongName.ts"');
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" });
+    await until('!q("#quick-dialog").open && q(".wb-code")');
+    await writeFile(join(workspace, path), "const liveUpdate = true;\n");
+    await until('q(".wb-code")?.textContent.includes("liveUpdate")');
+    await evaluate('press("#panel-files", "Reveal"); press("#panel-files", "Copy path")');
+    assert.equal(await evaluate("actions[0].path"), path);
+    assert.ok(await evaluate("actions[0].projectId && actions[1] === actions[0].path"));
+    const select = (name) => evaluate(`q('#panel-files [title="${name}"]').click()`);
+    await select("intro.md");
+    await until('q(".wb-content .markdown h1")?.textContent === "Safe"');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".wb-content a[href]")].map(a=>a.href)'), ["https://example.org/"]);
+    assert.equal(await evaluate('!!q(".wb-content script")'), false);
+    await select("icon.png");
+    await until('q(".wb-image")?.naturalWidth === 256');
+    const blob = await evaluate('q(".wb-image").src');
+    await select("paper.pdf");
+    assert.deepEqual(await evaluate('revoked'), [blob]);
+    assert.ok(await evaluate('!q("iframe, object, embed") && q(".wb-content").textContent.includes("system viewer")'));
+    await evaluate('press("#panel-files", "Open externally"); q("#tab-diffs").click(); q("#review-all").click()');
+    assert.equal(await evaluate("actions[2].path"), "paper.pdf");
+    await until('q("#panel-diffs .wb-review input")');
+    await evaluate('q(".wb-review input").click(); press("#panel-diffs", "Next")');
+    await until('q("#panel-diffs .wb-content").textContent.includes("21–24")');
+    await evaluate('press("#panel-diffs", "Previous")');
+    await until('q("#panel-diffs .wb-review input")?.checked');
+    await evaluate(`
+      const original = window.fetch;
+      window.fetch = (url, opts) => {
+        if (url.startsWith("/api/git/changes?") && url.includes("cursor=")) {
+          window.stalePage = url;
+          window.fetch = original;
+          return Promise.resolve(Response.json({code:"changeset_changed",error:"stale"},{status:409}));
+        }
+        return original(url, opts);
+      };
+      press("#panel-diffs", "Next");
+    `);
+    await until('q("#panel-diffs .wb-content").textContent.includes("Reloaded the first page")');
+    assert.match(await evaluate("stalePage"), /fingerprint=[0-9a-f]{64}/);
+    await evaluate('q("#workbench-close").click()');
+  });
+
+test("HTTP MCP browser sign-in uses a public client without a PAT and reports unsupported servers",
+  { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 30_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-browser-oauth-"));
+    const workspace = join(root, "project");
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = join(root, "home");
+    await Promise.all([mkdir(workspace), mkdir(process.env.PENGUIN_HOME)]);
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const peer = createServer((req, res) => {
+      if (req.url === "/mcp") {
+        res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${origin}/resource"` });
+        return res.end();
+      }
+      const routes = {
+        "/resource": { resource: origin + "/mcp", authorization_servers: [origin] },
+        "/.well-known/oauth-authorization-server": { issuer: origin, authorization_endpoint: origin + "/authorize", token_endpoint: origin + "/token" },
+        "/token": { access_token: "fixture-private-access", refresh_token: "fixture-private-refresh" },
+      };
+      res.end(JSON.stringify(routes[req.url] ?? {}));
+    });
+    peer.listen(0, "127.0.0.1");
+    await once(peer, "listening");
+    const origin = `http://127.0.0.1:${peer.address().port}`;
+    t.after(() => { peer.close(); peer.closeAllConnections(); });
+    const mcp = {
+      github: { catalogId: "github", transport: "http", url: origin + "/mcp" },
+      other: { transport: "http", url: origin + "/public" },
+    };
+    let saved;
+    const tokens = new Map();
+    const { url, server } = await startDesktop({ cwd: workspace, preferences: {
+      get: () => ({ mcp }), keyStorage: () => true, key: async () => undefined,
+      mcpOAuth: async name => tokens.get(name),
+      saveMcpOAuth: async (name, value) => value ? tokens.set(name, value) : tokens.delete(name),
+      save: async update => {
+        saved = update;
+        mcp.github.oauth = { clientId: update.oauthClientId, scopes: update.oauthScopes.split(" ") };
+      },
+    }, openExternal: async () => { throw Error("No default browser"); } });
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    const until = (expr) => waitFor(() => evaluate(expr), expr);
+    await until(`document.querySelector("#new")?.disabled === false`);
+    await evaluate(`
+      window.q = selector => document.querySelector(selector);
+      window.act = (name, label) => {
+        const row = [...document.querySelectorAll("#servers .record")].find(r => r.textContent.startsWith(name));
+        [...row.querySelectorAll("button")].find(b => b.textContent.startsWith(label)).click();
+      };
+      q('#sidebar [data-view=mcp]').click();
+      act("other", "Sign in");
+    `);
+    await until(`q("#alert").textContent.includes("did not advertise OAuth")`);
+    await evaluate('act("github", "Edit")');
+    assert.ok(await evaluate(`q("[name=authType]").textContent.includes("personal access token") && q("[name=authToken]").disabled`));
+    await evaluate(`q("[name=oauthClientId]").value = "public-id"; q("[name=oauthScopes]").value = "repo read:user"; q("#confirm").click()`);
+    await until('!q("#dialog").open');
+    assert.equal(saved.authToken, undefined);
+    await evaluate('act("github", "Sign in")');
+    await until('q("#dialog[open] code")?.textContent.includes("/authorize")');
+    const authorization = new URL(await evaluate('q("#dialog code").textContent'));
+    assert.equal(authorization.searchParams.get("client_id"), "public-id");
+    assert.equal(authorization.searchParams.get("scope"), "repo read:user");
+    const callback = new URL(authorization.searchParams.get("redirect_uri"));
+    callback.searchParams.set("state", authorization.searchParams.get("state"));
+    callback.searchParams.set("code", "test-code");
+    assert.equal((await fetch(callback)).status, 200);
+    await until(`!q("#dialog").open && q('.oauth-state[data-status=connected]')`);
+    assert.doesNotMatch(await evaluate("document.body.innerText"), /fixture-private/);
+    await evaluate('act("github", "Disconnect")');
+    await until(`!q('.oauth-state[data-status=connected]')`);
+    assert.equal(tokens.size, 0);
+  });
+
+test("Quick Open bounds parallel tree requests, preserves selection, cancels and reports partial scans",
+  { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 30_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-quick-open-"));
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = join(root, "home");
+    const projects = ["first", "second"].map(id => ({ id, name: id, workspace: join(root, id), sources: [] }));
+    await Promise.all([mkdir(process.env.PENGUIN_HOME), ...projects.map(p => mkdir(p.workspace))]);
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    let activeProjectId = "first";
+    const { url, server } = await startDesktop({ cwd: projects[0].workspace, preferences: {
+      get: () => ({ projects, activeProjectId }), keyStorage: () => false, key: async () => undefined,
+      save: async update => { activeProjectId = update.id; },
+    } });
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    await send("Page.navigate", { url });
+    const until = expression => waitFor(() => evaluate(expression), expression);
+    const key = (key, modifiers = 0) => send("Input.dispatchKeyEvent", { type: "keyDown", key, modifiers });
+    await until('document.querySelector("#new")?.disabled === false');
+    await evaluate(`
+      window.q = selector => document.querySelector(selector);
+      window.pending = new Map();
+      window.calls = 0;
+      window.aborted = 0;
+      window.mode = "delayed";
+      const original = window.fetch;
+      window.fetch = async (target, options) => {
+        if (!target.startsWith("/api/workspace/tree?")) return original(target, options);
+        const params = new URL(target, location.href).searchParams;
+        const projectId = params.get("projectId");
+        const path = params.get("path");
+        const result = entries => Response.json({ projectId, entries, truncated: false });
+        calls++;
+        if (!path) return result(Array.from({ length: 150 }, (_, i) => ({ type: "directory", path: "d" + i })));
+        if (mode === "sparse") return result([]);
+        if (mode === "dense") return result(Array.from({length: 2000}, (_, i) => ({type:"file", path:path+"/"+i})));
+        return new Promise((resolve, reject) => {
+          pending.set(path, files => {
+            pending.delete(path);
+            resolve(result(files.map(name => ({ type: "file", path: path + "/" + name }))));
+          });
+          options.signal.addEventListener("abort", () => {
+            if (pending.delete(path)) aborted++;
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      };
+    `);
+    await key("p", 2);
+    await until("pending.size === 4");
+    assert.equal(await evaluate("calls"), 5);
+    await send("Input.insertText", { text: "ab" });
+    await evaluate('pending.get("d2")(["alphabet.ts", "another-b.ts", "misc.ts"])');
+    await until('q("#quick-results").children.length === 2 && pending.size === 4');
+    await key("ArrowDown");
+    const selected = 'q("#quick-results [aria-selected=true]").textContent';
+    const path = await evaluate(selected);
+    await evaluate('pending.get("d1")(["ab.ts"])');
+    await until('q("#quick-results").firstChild.textContent === "d1/ab.ts"');
+    assert.equal(await evaluate(selected), path);
+    await key("Escape");
+    await until('!q("#quick-dialog").open && aborted === 4');
+    await key("p", 2);
+    await until("pending.size === 4");
+    await evaluate('q("#projects button:not([aria-current])").click()');
+    await until('!q("#quick-dialog").open && aborted === 8 && q("#workspace-name").textContent === "second"');
+    await evaluate('mode = "sparse"; calls = 0');
+    await key("p", 2);
+    await until('q("#quick-count").textContent.includes("Partial results (request limit reached)")');
+    assert.equal(await evaluate("calls"), 128);
+    await evaluate('q("#quick-dialog").close(); mode = "dense"; q("#quick-open").click()');
+    await until('q("#quick-count").textContent.includes("Partial results (entry limit reached)")');
+    assert.match(await evaluate('q("#quick-count").textContent'), /^19850 files/);
+    await until('q("#quick-results").children.length === 80');
+    await key("Escape");
+  });
+
+const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
+
+async function threadPage(t, seed) {
+  const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
+  const workspace = join(root, "project");
+  const previous = process.env.PENGUIN_HOME;
+  const home = process.env.PENGUIN_HOME = join(root, "home");
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+  await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
+  const { url, server } = await startDesktop({ cwd: workspace });
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const { send, evaluate } = await browserPage(t, join(root, "browser"));
+  const until = expression => waitFor(() => evaluate(expression), expression);
+  await send("Page.navigate", { url });
+  await until('document.querySelector(".session") && !document.querySelector("#thread-picker-open").disabled');
+  await evaluate(`window.q = s => document.querySelector(s);
+    window.press = label => [...document.querySelectorAll("#dialog-body button")].find(b => b.textContent === label).click();
+    window.findChat = value => {
+      q("#thread-search").value = value;
+      q("#thread-search").dispatchEvent(new Event("input"));
+    }; void 0`);
+  async function browse(title) {
+    await evaluate(`q("#thread-picker-open").click(); findChat(${JSON.stringify(title)})`);
+    await until(`q(".thread-heading h3")?.textContent === ${JSON.stringify(title)}`);
+  }
+  async function submit(name) {
+    await until(`q("#dialog-title").textContent === ${JSON.stringify(name)} && q("#dialog").open`);
+    await evaluate('q("#confirm").click()');
+    await until('!q("#dialog").open');
+  }
+  return { send, evaluate, until, browse, submit };
+}
+
+test("Slice A picker pages, filters, keyboard selection, metadata, read receipts and archive", threadBrowser, async t => {
+  const { send, evaluate, until, browse, submit } = await threadPage(t, async create => {
+    for (let i = 0; i < 20; i++) await create("Chat " + i);
+    const external = await create("External");
+    await appendSessionEvent(external, { type: "meta", runtimeLink: { runtime: "codex", threadId: "private-id" } });
+    const chat = await create("Research");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "password=secret-example" });
+    await appendSessionEvent(chat, { type: "tool", role: "tool", content: "hidden-result", tool_call_id: "one" });
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 510, height: 680, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q("#thread-picker-open").click()');
+  await until('q(".thread-pages small")?.textContent === "1–20 of 22"');
+  assert.ok(await evaluate('document.activeElement === q("#thread-search") && q("#dialog").scrollWidth <= q("#dialog").clientWidth + 1'));
+  for (let i = 0; i < 2; i++) await send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown" });
+  assert.ok(await evaluate('document.activeElement === q(".thread-row:nth-child(2)[aria-current]")'));
+  await evaluate('press("Next")');
+  await until('q(".thread-pages small").textContent === "21–22 of 22"');
+  await evaluate('findChat("missing chat")');
+  await until('q(".thread-list").textContent.includes("No chats")');
+  await evaluate('findChat("External")');
+  await until('q(".thread-heading h3")?.textContent === "External"');
+  assert.doesNotMatch(await evaluate('q(".thread-preview").textContent'), /private-id|Inject message|Fork…/);
+  await evaluate('findChat("Research")');
+  await until('q(".thread-heading h3")?.textContent === "Research"');
+  assert.doesNotMatch(await evaluate('q(".thread-preview").textContent'), /secret-example|hidden-result/);
+  await evaluate('press("Pin")');
+  await until('q(".thread-actions")?.textContent.includes("Unpin")');
+  if (await evaluate('Boolean(q(".thread-unread"))')) {
+    await evaluate('press("Mark read")');
+    await until('q(".thread-actions")?.textContent.includes("Mark unread")');
+  }
+  await evaluate('press("Mark unread")');
+  await until('q(".thread-unread") && q(".session-row.unread") && q(".thread-heading")');
+  await evaluate('press("Edit tags"); q("#dialog [name=tags]").value = "Ice, glacier"');
+  await submit("Edit tags");
+  await browse("Research");
+  await evaluate('findChat("glacier"); q("#dialog [name=unread]").click()');
+  await until('q(".thread-tags")?.textContent.includes("glacier")');
+  await evaluate('press("Resume")');
+  await until('q(".session-row[aria-current]:not(.unread)") && q(".message.user")');
+  await browse("Research");
+  await evaluate('press("Archive…")');
+  await submit("Archive chat?");
+  await evaluate('q("#thread-picker-open").click(); q("#dialog [name=archived]").value="only"; q("#dialog [name=archived]").dispatchEvent(new Event("change",{bubbles:true}))');
+  await until('q(".thread-heading h3")?.textContent === "Research"');
+  await evaluate('press("Restore…")');
+  await submit("Restore chat?");
+  await browse("Research");
+});
+
+test("Slice A verbatim forks, injection, revert and recursive delete confirmation", threadBrowser, async t => {
+  const { evaluate, until, browse, submit } = await threadPage(t, async create => {
+    const chat = await create("Root");
+    for (const content of ["First", "Second"]) {
+      await appendSessionEvent(chat, { type: "user", role: "user", content });
+      await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Reply" });
+    }
+  });
+  for (const [source, title] of [["Root", "Branch"], ["Branch", "Leaf"]]) {
+    await browse(source);
+    await evaluate(`press("Fork…"); q("#dialog [name=eventIndex]").value="1"; q("#dialog [name=title]").value="${title}"`);
+    await submit("Fork chat");
+    assert.equal(await evaluate('document.querySelectorAll(".message.user").length'), 1);
+  }
+  await browse("Leaf");
+  await evaluate('press("Inject message…"); q("#dialog [name=content]").value="Draft text"');
+  await submit("Inject message");
+  assert.match(await evaluate('q("#messages").textContent'), /Manually added/);
+  await browse("Leaf");
+  await evaluate('press("Revert…")');
+  await submit("Revert conversation?");
+  assert.equal(await evaluate('q("#prompt").value'), "Draft text");
+  await browse("Root");
+  await evaluate('press("Delete…")');
+  await until('q("#dialog-title").textContent === "Delete chat?"');
+  assert.match(await evaluate('q("#dialog-body").textContent'), /2 descendant branches/);
+  assert.equal(await evaluate('q("#dialog [name=descendants]").value'), "detach");
+  await submit("Delete chat?");
+  await browse("Branch");
+  assert.match(await evaluate('q(".thread-heading").textContent'), /Original deleted/);
+  await evaluate('press("Delete…")');
+  await until('q("#dialog [name=descendants]")');
+  await evaluate('q("#dialog [name=descendants]").value = "delete"');
+  await submit("Delete chat?");
+  assert.equal(await evaluate('document.querySelectorAll(".session").length'), 0);
+});
+
+test("Slice A usage distinguishes missing metrics, reported cache, partial prices and estimates", threadBrowser, async t => {
+  const { evaluate, until, browse } = await threadPage(t, async create => {
+    await create("Empty");
+    const chat = await create("Measured");
+    await appendSessionEvent(chat, { type: "meta", model: "alpha",
+      runUsageDetails: { reported: { promptTokens: 100, completionTokens: 0, cachedInputTokens: 80 }, estimated: {} },
+      runCache: { readTokens: 80, hitRate: 0.8, reportedResponses: 1, unreportedResponses: 0 },
+      runCost: { status: "priced", currency: "USD", amount: 0.5, pricedResponses: 1, unpricedResponses: 0, reasons: [], priceSource: "user-config" },
+      runAttribution: { version: 1, basis: "estimated-context", runtime: "penguin", requests: 1,
+        entries: [{ key: "mcp:github", kind: "mcp", id: "github", calls: 1, errors: 0, durationMs: 5, schemaTokens: 10, instructionTokens: 0, resultTokens: 50 }] } });
+    await appendSessionEvent(chat, { type: "meta", model: "beta", runUsageDetails: { reported: {}, estimated: { promptTokens: 25 } } });
+  });
+  await browse("Empty");
+  await evaluate('press("Usage")');
+  await until('q(".thread-usage")?.textContent.includes("No recorded runs")');
+  assert.doesNotMatch(await evaluate('q(".thread-usage").textContent'), /cost|cache/i);
+  await evaluate('q("#confirm").click()');
+  await browse("Measured");
+  await evaluate('press("Usage")');
+  await until('q(".thread-usage")?.textContent.includes("Recorded runs")');
+  const usage = await evaluate('q(".thread-usage").textContent');
+  for (const match of [/By model · 2/, /At least 0[.,]5 USD/, /Cache hit rate80%/, /Reported output0/, /Estimated outputUnknown/,
+    /Estimated context/, /mcp · github/, /Not reported/]) assert.match(usage, match);
+  assert.doesNotMatch(usage, /cache write/i);
+});
+
+test("Slice A retry, safe error messages, pending tools and workspace context", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Pending");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Inspect" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "one", name: "readFile", args: { path: "hidden-argument" } }] });
+  });
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (url, opts) => {
+      if (!url.startsWith("/api/threads?")) return originalFetch(url, opts);
+      window.fetch = originalFetch;
+      return Promise.resolve(Response.json({code:"busy", error:"hidden-error"}, {status:409}));
+    };
+    q("#thread-picker-open").click()`);
+  await until('q(".thread-error")?.textContent.includes("Another operation")');
+  assert.doesNotMatch(await evaluate('q("#dialog").textContent'), /hidden-error/);
+  await evaluate('press("Try again")');
+  await until('q(".thread-heading h3")?.textContent === "Pending"');
+  assert.doesNotMatch(await evaluate('q("#dialog").textContent'), /hidden-argument/);
+  await evaluate('press("Inject message…"); q("#dialog [name=content]").value = "Keep this"; q("#confirm").click()');
+  await until('!q("#dialog-error").hidden && q("#dialog-error").textContent.includes("pending tool calls")');
+  assert.equal(await evaluate('q("#dialog [name=content]").value'), "Keep this");
+  await evaluate('q("#cancel").click(); q("#context-indicator").click(); press("Preview workspace context")');
+  await until('q(".thread-context")?.textContent.includes("Repository map")');
+  await evaluate('q("#dialog [name=paths]").value = "../outside"; press("Preview")');
+  assert.match(await evaluate('q(".thread-context").textContent'), /inside the workspace/);
+});
+
+test("AI Review streams real findings, restores history, drafts fixes and stops without losing results", threadBrowser, async t => {
+  const calls = [];
+  const issue = { path: "app.js", diff: "unstaged", side: "new", startLine: 1, endLine: 2,
+    severity: "high", cwe: "CWE-20", title: "<img src=x> check input", scenario: "Unexpected input", suggestedFix: "Validate it." };
+  const line = "FINDING " + JSON.stringify(issue);
+  const provider = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (calls.length === 2) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: line + "\nStill checking" } }] }) + "\n\n");
+      return;
+    }
+    const content = [line, "FINDING {bad", 'REVIEW_COMPLETE {"summary":"Check the input."}'].join("\n");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  let file;
+  const { send, evaluate, until } = await threadPage(t, async (create, { workspace, home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1,
+      model: { provider: "openai-compatible", name: "test", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await mkdir(join(home, "reviewers"));
+    await writeFile(join(home, "reviewers", "invalid.md"), "---\ntools: [bash]\n---\nBad tool.");
+    await writeFile(join(home, "reviewers", "audit.md"), "---\nname: Audit\nmaxTurns: 4\n---\nCheck inputs.");
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    file = join(workspace, "app.js");
+    await writeFile(file, "const staged = 1;\n");
+    execFileSync("git", ["add", "app.js"], { cwd: workspace });
+    await writeFile(file, "const changed = 2;\ncheck(changed);\n");
+    await writeFile(join(workspace, "binary.bin"), Buffer.from([0, 1, 2]));
+    await create("Review this");
+  });
+  await evaluate('q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('q("#review-status").textContent.includes("saved chat")');
+  assert.ok(await evaluate('q("#review-run").disabled && q("#review-info").textContent.includes("invalid.md")'));
+  await evaluate('q(".session").click()');
+  await until('!q("#review-run").disabled');
+  await evaluate(`q("#reviewer").value="user:audit"; q("#reviewer").dispatchEvent(new Event("change"));
+    q("#review-focus").value="Focus on edge cases"; q("#review-run").click()`);
+  await until('q(".review-outcome")?.dataset.status === "completed"');
+  assert.match(JSON.stringify(calls[0]), /Focus on edge cases/);
+  assert.match(await evaluate('q("#review-saved").value && q("#review-saved").textContent'), /Audit/);
+  assert.match(await evaluate('q("#review-results").textContent'), /1 rejected/);
+  assert.match(await evaluate('q("#review-results").textContent'), /binary.bin · skipped · binary/);
+  assert.ok(await evaluate('!q(".review-finding img") && q(".review-finding h3").textContent.includes("<img")'));
+  assert.match(await evaluate('q(".review-patch mark").textContent'), /changed = 2;[\s\S]*check\(changed\)/);
+  await evaluate('q(".review-fix").click()');
+  assert.match(await evaluate('q("#prompt").value'), /CWE-20[\s\S]*Validate it/);
+  assert.equal(calls.length, 1);
+  await evaluate('q("#review-run").click()');
+  await until('!q("#review-stop").disabled && q(".review-finding")');
+  assert.ok(await evaluate('q("#new").disabled && q("#send").disabled && !q(".review-fix")'));
+  await evaluate('q("#review-stop").click()');
+  await until('q(".review-outcome")?.dataset.status === "cancelled" && !q("#new").disabled');
+  assert.ok(await evaluate('q(".review-finding") && q("#review-saved").options.length === 2'));
+  await send("Page.reload");
+  await until('document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await evaluate('window.q = s => document.querySelector(s); q(".session").click(); q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('q("#review-saved").options.length === 2 && q(".review-patch mark")');
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (url, opts) => {
+      if (url === "/api/run") window.submittedFix = JSON.parse(opts.body);
+      return originalFetch(url, opts);
+    };
+    q(".review-fix").click(); q("#prompt").value += " Only update app.js";`);
+  await until('!q("#send").disabled');
+  assert.equal(await evaluate('Boolean(window.submittedFix)'), false);
+  await evaluate('q("#send").click()');
+  await until('window.submittedFix && !q("#new").disabled && q(".review-finding")');
+  assert.ok(await evaluate('submittedFix.session === q(".session-row[aria-current]").dataset.sessionId && submittedFix.projectId && submittedFix.prompt.endsWith("Only update app.js")'));
+  await writeFile(file, "const changed = 123456;\n");
+  await until('q("#review-results").textContent.includes("Stale")');
+  assert.ok(await evaluate('!q(".review-patch") && !q(".review-fix") && q(".review-finding")'));
+  await evaluate('q("#new").click()');
+  await until('!q(".review-finding") && q("#review-run").disabled && !q("#review-focus").value');
+});
+
+test("AI Review handles stale pages, busy and skipped runs, partial output and storage errors", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Review errors"); });
+  await send("Emulation.setDeviceMetricsOverride", { width: 335, height: 680, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`q(".session").click();
+    const original = window.fetch;
+    window.runs = [];
+    window.pages = [];
+    const file = {path:"old.js",review:"skipped",reason:"binary"};
+    const finding = {path:file.path, severity:"low", title:"Deleted check", scenario:"Failure", side:"old", diff:"staged", startLine:5, endLine:5};
+    window.fetch = async (path, opts) => {
+      if (path.startsWith("/api/git/changes?")) {
+        const query = new URL(path, location.href).searchParams;
+        pages.push(query.get("cursor"));
+        if (pages.length === 2) return Response.json({code:"changeset_changed"}, {status:409});
+        const later = query.has("cursor");
+        return Response.json({projectId:query.get("projectId"), repository:true, fingerprint:"c".repeat(64), totalFiles:2,
+          offset:later ? 1 : 0, nextCursor:later ? null : "opaque", files:[later ?
+          { entry:{path:file.path,kind:"deleted"}, staged:{patch:"@@ -5 +4,0 @@\\n-removed"} } : {entry:{path:"first",kind:"added"}}]});
+      }
+      if (path === "/api/review/run") {
+        const input = JSON.parse(opts.body);
+        runs.push(input);
+        if (runs.length === 1) return Response.json({code:"session_busy"}, {status:409});
+        if (runs.length === 2) return Response.json({code:"nothing_to_review",details:{files:[file]}}, {status:422});
+        const failed = runs.length === 4;
+        const record = {id:"record"+runs.length, reviewer:{name:"Audit"}, status:failed?"failed":"partial",
+          reason:failed?"provider_error":"max_turns",completedAt:new Date().toISOString(), fingerprint:input.fingerprint,
+          files:[{...file,review:"reviewed",reason:null}], findings:[], findingsRemoved:"session_limit", rejected:{total:0}};
+        const events = [
+          {type:"started",data:{...record,id:"run"}},
+          {type:"activity",data:{tool:"readFile",path:"old.js"}},
+          {type:"finding",data:{finding}},
+          ...(failed ? [{type:"error",data:"Provider failed"}] : []),
+          {type:"review",data:{review:record,stale:false,persisted:false,persistError:"write_failed"}},
+          {type:"finished",data:{code:failed?1:0,stopped:false}},
+        ];
+        return new Response(events.map(e=>JSON.stringify(e)).join("\\n"));
+      }
+      return original(path, opts);
+    };`);
+  await until('q(".session-row[aria-current]")');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('!q("#review-run").disabled');
+  assert.deepEqual(await evaluate("pages"), [null, "opaque", null, "opaque"]);
+  assert.ok(await evaluate('q(".wb-top").scrollWidth <= q(".wb-top").clientWidth && q(".review-scroll").scrollWidth <= q(".review-scroll").clientWidth'));
+  for (const message of ["Another window", "binary", "Not saved", "Provider failed"]) {
+    await evaluate('q("#review-run").click()');
+    await until(`!q("#review-run").disabled && q("#panel-review").textContent.includes("${message}")`);
+    if (message === "Not saved") {
+      assert.match(await evaluate('q("#review-results").textContent'), /partial · max turns/);
+      assert.match(await evaluate('q(".review-patch mark").textContent'), /-removed/);
+    }
+  }
+  assert.equal(await evaluate('q(".review-outcome").dataset.status'), "failed");
+  assert.ok(await evaluate('runs.every(r => r.session && r.projectId && r.fingerprint === "c".repeat(64))'));
+});
+
+test("turn renderer keeps Bash, approvals, browser failures and streamed responses under one header", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Turns"); });
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (path, opts) => {
+      if (path === "/api/run") return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type, data, at:Date.now()})+"\\n"));
+        window.finish = () => c.close();
+        emit("started", {id:"run", guidance:{mode:"queued"}});
+        emit("steer_ready", {mode:"queued"});
+        emit("turn_start", {turnId:"s:0",cause:"prompt"});
+        emit("message", {turnId:"s:0",role:"user",content:"Run it"});
+        emit("message_start", {turnId:"s:0",responseId:"r1"});
+        emit("message_reasoning", {responseId:"r1",delta:"Considering"});
+      }}));
+      if (path === "/api/steer") return new Promise(resolve => {
+        window.ack = () => resolve(Response.json({steered:true,delivery:"queued",guidanceId:"missed",position:1}));
+      });
+      return originalFetch(path,opts);
+    };
+    window.submit = text => { q("#prompt").value=text; q("#composer").requestSubmit() };
+    window.tool = id => q('[data-call-id="'+id+'"]');
+    submit("Run it")`);
+  await until('q(".pending .reasoning-body")?.textContent.includes("Considering")');
+  await evaluate(`window.firstHeader=q(".assistant > header");
+    const bash={id:"shell",name:"bash",args:{command:"npm test && echo <ok>"}};
+    emit("message",{turnId:"s:0",role:"assistant",responseId:"r1",content:"Checking",reasoning:"Considering",toolCalls:[bash]});
+    emit("tool_start",{...bash,turnId:"s:0"});
+    emit("tool_start",{turnId:"s:0",id:"browser",name:"browserNavigate",args:{url:"http://localhost:9000"}})`);
+  await until('tool("shell")?.dataset.state === "running" && tool("browser")');
+  assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
+  await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
+  await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
+  assert.equal(await evaluate('tool("browser").dataset.state'), "running");
+  await evaluate('emit("approval_closed",{id:"ask",allow:true})');
+  await until('tool("shell").dataset.state==="running" && !q("#approval form")');
+  await evaluate(`const result={exitCode:0, stdout:"verbose text",stderr:""};
+    emit("tool_end",{turnId:"s:0",id:"shell",tool:"bash",result});
+    emit("message",{turnId:"s:0",role:"tool",toolCallId:"shell",content:JSON.stringify(result)});
+    emit("tool_error",{id:"browser",turnId:"s:0",tool:"browserNavigate",error:"Failed",details:{outcome:"connection_refused"}});
+    for (const exitCode of [1,124,130]) {
+      const id = "call"+exitCode;
+      emit("tool_start",{turnId:"s:0",id,name:"bash",args:{command:"exit "+exitCode}});
+      emit("tool_end",{turnId:"s:0",id,tool:"bash",result:{exitCode}});
+    }
+    emit("turn_start",{turnId:"s:0",cause:"continue"});
+    emit("message_start",{responseId:"r2",turnId:"s:0"});
+    emit("model_usage",{providerName:"Fixture",actualModel:"second"});
+    emit("message_delta",{responseId:"r2",delta:"All done"})`);
+  await until('q(".pending-stage")?.textContent.includes("All done")');
+  assert.ok(await evaluate('firstHeader === q(".assistant header") && firstHeader.textContent.includes("Fixture / Second")'));
+  assert.equal(await evaluate('document.querySelectorAll(".message.assistant header").length'), 1);
+  assert.equal(await evaluate('document.querySelectorAll(".assistant .tool-status").length'), 5);
+  assert.deepEqual(await evaluate('["shell","browser","call1","call124","call130"].map(id=>tool(id).querySelector(".tool-state").textContent)'),
+    ["Completed · exit 0", "Failed · connection_refused", "Failed · exit 1", "Timed out · exit 124", "Stopped · exit 130"]);
+  assert.ok(await evaluate('!tool("shell").open && !tool("shell").innerText.includes("verbose text") && tool("shell").textContent.includes("verbose text")'));
+  await evaluate('submit("Keep this guidance")');
+  await until('q("#guidance [data-status=sending]")?.textContent.includes("Keep this guidance")');
+  await evaluate('emit("guidance",{id:"missed",status:"queued",text:"Keep this guidance",position:1})');
+  await until('q("#guidance [data-status=queued]")');
+  await evaluate(`emit("guidance",{id:"missed",status:"not_delivered",reason:"max_turns"});
+    ack();
+    emit("message",{turnId:"s:0",responseId:"r2",role:"assistant",content:"All done"});
+    emit("tool_start",{turnId:"s:0",id:"unfinished",name:"bash",args:{command:"sleep 1"}});
+    emit("finished",{code:0,stopped:true}); finish()`);
+  await until('!q("#new").disabled && q("#guidance [data-status=not_delivered]")');
+  assert.match(await evaluate('q("#guidance").innerText'), /Keep this guidance[\s\S]*Not delivered · Turn limit reached/);
+  assert.equal(await evaluate('tool("unfinished").dataset.state'), "stopped");
+  await evaluate('q("#guidance button").click()');
+  assert.equal(await evaluate('q("#prompt").value'), "Keep this guidance");
+});
+
+test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let requests = 0;
+  const provider = createServer(async (req, res) => {
+    for await (const chunk of req) { /* drain */ }
+    const index = requests++;
+    await gates[index]?.promise;
+    const message = index === 0 ? { content: "Checking files", tool_calls: [{ id: "list", type: "function",
+      function: { name: "listFiles", arguments: '{"path":"."}' } }] } : { content: "Finished with guidance" };
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [
+      { message, finish_reason: index === 0 ? "tool_calls" : "stop" },
+    ] }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { for (const gate of gates) gate.resolve(); provider.closeAllConnections(); provider.close(); });
+  const { send, evaluate, until } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, model: { name: "fixture",
+      provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await create("Guided");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate('window.submit = text => {q("#prompt").value=text; q("#composer").requestSubmit()}; submit("Look around")');
+  await waitFor(() => requests > 0, "first provider request");
+  await until('q("#send-hint").textContent.includes("queue guidance")');
+  await evaluate('submit("Cancel this")');
+  await until('q("#guidance [data-guidance-id] button") && !q("#prompt").value');
+  assert.match(await evaluate('q("#guidance").innerText'), /Queued for the next step/);
+  await evaluate('q("#guidance button").click()');
+  await until('q("#guidance [data-status=cancelled]")');
+  for (const text of ["First note", "Second note"]) {
+    await evaluate(`submit("${text}")`);
+    await until(`q("#guidance").textContent.includes("${text}") && !q("#prompt").value`);
+  }
+  assert.equal(await evaluate('q("#guidance").childElementCount'), 3);
+  gates[0].resolve();
+  await until('q(".chat-turn:last-child .pending") && document.querySelectorAll(".guidance-delivered").length === 2');
+  const structure = `[...document.querySelectorAll(".chat-turn")].map(turn => [turn.dataset.turnId,
+    turn.querySelector(".user .markdown").textContent, turn.querySelectorAll(".assistant > header").length,
+    turn.querySelectorAll(".assistant .tool-status").length])`;
+  const live = await evaluate(structure);
+  assert.deepEqual(live.map(turn => turn.slice(1)), [["Look around", 1, 1], ["First note", 0, 0], ["Second note", 1, 0]]);
+  assert.equal(await evaluate('q("#guidance").childElementCount'), 1);
+  gates[1].resolve();
+  await until('!q("#new").disabled && q("#messages").textContent.includes("Finished with guidance")');
+  assert.deepEqual(await evaluate(structure), live);
+  assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
+  await send("Page.reload");
+  await until('!window.q && document.querySelector(".session")');
+  await evaluate('document.querySelector(".session").click()');
+  await until('document.querySelector(".chat-turn:last-child .assistant-response")');
+  assert.deepEqual(await evaluate(structure), live);
+  assert.doesNotMatch(await evaluate('document.querySelector("#messages").textContent'), /Cancel this/);
+});
+
+test("turn renderer replays saved Bash and browser outcomes with or without turn IDs", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Stored turns");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    await save("user", "Check build");
+    await save("assistant", "Testing", { responseModel: "First", tool_calls: [
+      { id: "cmd", name: "bash", args: { command: "npm test" } },
+      { id: "page", name: "browserPreview", args: { path: "index.html" } },
+    ] });
+    await save("tool", JSON.stringify({ exitCode: 124, stderr: "long output" }), { tool_call_id: "cmd" });
+    await save("tool", JSON.stringify({ error: "Unavailable", details: { outcome: "preview_unavailable" } }), { tool_call_id: "page" });
+    await save("assistant", "", { reasoning: "Trying again", tool_calls: [{ id: "retry", name: "bash", args: { command: "npm run check" } }] });
+    await save("tool", JSON.stringify({ exitCode: 130 }), { tool_call_id: "retry" });
+    await save("assistant", "Stopped testing", { responseModel: "Last" });
+    await save("user", "Summarize");
+    await save("assistant", "Summary");
+  });
+  for (const legacy of [false, true]) {
+    if (legacy) {
+      await evaluate(`q("#new").click();
+        const original = window.fetch;
+        window.fetch = async (path, opts) => {
+          const response = await original(path, opts);
+          if (!path.startsWith("/api/sessions/")) return response;
+          const session = await response.json();
+          for (const item of session.timeline) delete item.turnId;
+          return Response.json(session);
+        }; void 0`);
+    }
+    await evaluate('q(".session").click()');
+    await until('q(".chat-turn:last-child .assistant-response")?.textContent.includes("Summary")');
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), t =>
+      [t.querySelectorAll(".assistant header").length, t.querySelectorAll(".tool-status").length])`), [[1, 3], [1, 0]]);
+    assert.equal(await evaluate('q(".response-model").textContent'), "Last");
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-state"), s => s.textContent)'),
+      ["Timed out · exit 124", "Failed · preview_unavailable", "Stopped · exit 130"]);
+    assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label code").innerText === "npm test"'));
+  }
+});

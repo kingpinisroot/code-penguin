@@ -1,6 +1,6 @@
 # Desktop runtimes
 
-Choose a runtime in the composer’s model picker before starting a chat. Existing conversations retain their runtime; choosing another runtime in a saved chat asks to start a new chat, and the old conversation stays saved. Penguin stores a local transcript and the identifier used to reopen the external thread. The vendor CLI owns its own history and authentication.
+Use the composer’s model picker to switch runtimes while idle. The chat keeps its ID, draft, title and transcript. Each switch adds an expandable handoff divider and starts a fresh segment. Choose the active segment’s model and effort in the picker. Earlier messages retain their original runtime badges.
 
 | Runtime | Connection | Permissions |
 | --- | --- | --- |
@@ -13,11 +13,19 @@ Install the official CLI for the external runtime you want to use. Sign in with 
 - [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server)
 - [Antigravity ACP documentation](https://antigravity.google/docs/cli/acp/)
 
+## Handoffs
+
+Stop a running turn and wait for it to finish before switching. Selecting another runtime shares up to 12 KiB of text with that destination. Expand the divider to review the saved summary. Penguin extracts the goal, lines about decisions and open tasks, recent messages and tool outcomes from the selected transcript. The extraction uses keyword matching and can miss implicit decisions. Excerpts have visible truncation markers. Private reasoning, attachment bytes, tool arguments and vendor protocol messages are excluded.
+
+A vendor receives a read-only acknowledgement request on a new thread, which can consume vendor tokens. Penguin declines interactive grants during this request. A native segment uses the same summary as context on the next turn. Switching back to a vendor creates another fresh thread. Follow-ups within a segment resume only that segment’s thread.
+
+A rejected, timed-out or failed handoff keeps the prior segment active. The destination may have received the summary before a failure. Review the error before retrying. Full Access requires confirmation for each destination, even when the previous segment already had it.
+
 ## Session and execution boundaries
 
 Penguin locks the local session while a runtime is active. Starting a follow-up resumes the existing vendor thread and sends only the new turn. It never automatically retries an external turn after connection loss because the runtime may have executed tools before it disconnected. Partial received text and available reasoning are saved. The Stop button sends the vendor cancellation request and closes a connection that fails to acknowledge it.
 
-The workspace folder is required for external chats. A project with custom sandbox read or deny paths stays on Penguin. Read Only for Antigravity is a Penguin-enforced permission policy, not an OS read-only sandbox. Full Access removes the vendor sandbox and is confirmed in the composer before selection; it runs with your account’s full privileges. The vendors’ runtime-specific tools and data-access rules continue to apply. External chat edits, forks, and regeneration must be performed in the original runtime. Native Penguin conversations retain those desktop operations.
+The workspace folder is required for external chats. A project with custom sandbox read or deny paths stays on Penguin. Read Only for Antigravity is a Penguin-enforced permission policy, not an OS read-only sandbox. Full Access removes the vendor sandbox and is confirmed in the composer before selection; it runs with your account’s full privileges. The vendors’ runtime-specific tools and data-access rules continue to apply. Earlier segments are read-only. The active Penguin segment can regenerate its own replies. Editing and branching remain available in single-runtime Penguin chats.
 
 Codex publishes its models and configurable efforts through `model/list`. Automatic effort follows the advertised model default. The first Antigravity turn uses the runtime’s selected settings. Later turns can change the model and reasoning through the options advertised by that ACP session. After a model switch, the runtime supplies the new model’s supported reasoning choices. The context gauge displays reported context usage when the runtime publishes both counts and labels native local estimates accordingly.
 
@@ -25,7 +33,7 @@ Codex publishes its models and configurable efforts through `model/list`. Automa
 
 The Desktop capability inventory indexes skill, plugin, MCP, and hook metadata from their existing configuration owners. Inventory queries omit skill instructions, shell hook commands, and credentials. Availability reflects the stored configuration and compatibility checks. Use **Check connection** for a fresh connection to a single enabled MCP server, or **Check connections** to check all of them. The results list tools and, when advertised by the server, resource names. Resource discovery does not open or download the resources.
 
-Catalog entries are curated from vendor and maintainer documentation. Saving a catalog entry leaves it disabled until the user enables it. GitHub can use a personal access token. Filesystem, pgEdge PostgreSQL, Playwright and Chrome DevTools require an installed server. The desktop MCP UI supports OAuth for HTTP servers when the authorization server offers dynamic client registration (PKCE, state validation, encrypted access/refresh tokens, automatic refresh). Without dynamic registration a client ID must be configured, or the user can paste a bearer token. Slack requires a registered Slack app. Google Drive requires an AI-agent OAuth client. Vendors’ native MCP configuration remains available in the corresponding CLI.
+Catalog entries are curated from vendor and maintainer documentation. Saving a catalog entry leaves it disabled until the user enables it. GitHub supports browser OAuth when its hosted endpoint advertises OAuth, and can also use a personal access token. Filesystem, pgEdge PostgreSQL, Playwright and Chrome DevTools require an installed server. The desktop MCP UI can try OAuth for any configured HTTP server. The authorization server must advertise MCP OAuth metadata and either support dynamic client registration or have a public client ID configured on that MCP server. Penguin uses PKCE and state validation, stores access and refresh tokens in the desktop credential store, and refreshes tokens when needed. If a server does not advertise OAuth, configure its API key or bearer token instead. Slack may require a registered Slack app; Google Drive may require an AI-agent OAuth client. Vendors’ native MCP configuration remains available in the corresponding CLI.
 
 An enabled HTTPS MCP server configured in the desktop app can be explicitly shared with Antigravity. Penguin decrypts its credential immediately before opening the ACP session and sends it through the local protocol transport. The installed ACP peer must advertise HTTP MCP support. Codex manages its own MCP connections, hooks, plugins and vendor skills. A user can separately opt configured Penguin skills into Codex. The adapter sends those instructions as additional user text on each turn. Changing the skill requires a new opt-in. Disabling it stops future injection. Earlier messages remain in the vendor thread.
 
@@ -44,7 +52,9 @@ Use the existing desktop token and same-origin mutation checks. The optional `pr
 | `GET /api/bootstrap` | `capabilities.activeByRuntime` gives active counts. `activeCount` remains the Penguin count. |
 | `GET /api/capabilities` | Inventory metadata. Add `runtime=codex` for active entries, or `runtime=codex&includeInactive=true` to inspect every decision. |
 | `PATCH /api/capabilities` | Send `{"runtime":"codex","id":"skill:guide","enabled":true}`. Returns `saved` and the resolved `entry`. A blocked change returns HTTP 409. Refresh the list after changes because dependent entries may change too. |
-| `POST /api/run` | Existing request fields and NDJSON events. `started` includes `runtime`, `permissionPreset` and effective `policy`. |
+| `POST /api/sessions/:id/runtime` | Send `runtime`, optionally `runtimeSelection` (model and effort, plus an optional native provider) and `permissionPreset`. Full Access requires both `permissionPreset: "full-access"` and `confirmFullAccess: true`. Returns the updated session. HTTP 409 means the chat or window is busy. |
+| `GET /api/sessions/:id` | `runtimeSegments` lists public runtime IDs, labels, start event indexes and settings. The active segment is last. Vendor thread IDs remain private. Timeline entries carry `runtime` and dividers have `runtimeHandoff: true`. |
+| `POST /api/run` | Omit `runtime` to use the active segment. A conflicting runtime requires the switch endpoint first. `started` includes `runtime`, `permissionPreset` and effective `policy`. |
 | `POST /api/approval` | Send `id` and boolean `allow`. Structured replies are described below. An expired ID returns HTTP 409. |
 
 The capability `status` describes its owner configuration. The resolved `state` is `active`, `disabled`, `unsupported` or `vendor-managed`. Use `toggleable` and `reason` to explain choices. Reasons include `user`, `opt-in`, `dependency`, `conflict`, `untrusted`, `disabled`, `incompatible`, `missing-permission`, `vendor` and `runtime`. Antigravity only receives servers already approved for sharing. A vendor-managed entry does not imply that the vendor has installed it.

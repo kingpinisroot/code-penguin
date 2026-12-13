@@ -25,7 +25,7 @@ function configOption(options: unknown, category: string) {
 
 export const antigravityRuntime = defineRuntime({
   features: { requiresWorkspace: true, localTools: false, commands: false, regenerate: false },
-  session: "vendor", modelSource: "session", mcp: "shared-https", steering: false, capabilities: acpCapabilities,
+  session: "vendor", modelSource: "session", mcp: "shared-https", steering: false, steeringMode: null, capabilities: acpCapabilities,
   id: "antigravity",
   label: "Antigravity",
   command: "agy",
@@ -148,7 +148,7 @@ export const antigravityRuntime = defineRuntime({
       const sessionOptions = { cwd: turn.cwd, mcpServers: turn.mcpServers ?? [] };
       canClose = Boolean(object(capabilities.sessionCapabilities).close);
       const canResume = object(capabilities.sessionCapabilities).resume !== undefined;
-      if (turn.threadId && !canResume && capabilities.loadSession !== true) throw new Error("This Antigravity CLI cannot reopen sessions.");
+      if ((turn.threadId || turn.requireResume) && !canResume && capabilities.loadSession !== true) throw new Error("This Antigravity CLI cannot reopen sessions.");
       const opened = turn.threadId
         ? await rpc.request(canResume ? "session/resume" : "session/load", { ...sessionOptions, sessionId: turn.threadId })
         : await rpc.request("session/new", sessionOptions);

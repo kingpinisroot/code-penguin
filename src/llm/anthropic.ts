@@ -5,6 +5,7 @@
 // blocks inside a user message. This provider translates the normalized
 // conversation into that shape.
 
+import { anthropicCacheUsage, parseRateLimitHeaders, withRateLimits } from "./usage.js";
 import { attachedImages } from "./images.js";
 import { appendReasoning } from "./provider.js";
 import type {
@@ -174,6 +175,7 @@ export class AnthropicProvider implements LlmProvider {
         throw new ProviderHttpError(res.status, safeBody, retryAfterMs);
       }
 
+      const rateLimits = parseRateLimitHeaders(res.headers);
       if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
       const content: Array<Record<string, unknown>> = [];
       const args = new Map<number, string>();
@@ -226,7 +228,7 @@ export class AnthropicProvider implements LlmProvider {
         }
       }
       if (reasoning) content.push({ type: "thinking", thinking: reasoning });
-      return normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status);
+      return withRateLimits(normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status), rateLimits);
     }
       const text = await readResponseBody(res, undefined, () => deadline.touch());
       let data: Record<string, unknown>;
@@ -246,7 +248,7 @@ export class AnthropicProvider implements LlmProvider {
         );
       }
 
-      return normalizeAnthropicResponse(data, res.status);
+      return withRateLimits(normalizeAnthropicResponse(data, res.status), rateLimits);
     } finally {
       deadline.clear();
     }
@@ -370,6 +372,7 @@ function normalizeAnthropicResponse(
   const usage = isRecord(data.usage) ? data.usage : undefined;
   const promptTokens = numOrUndef(usage?.input_tokens);
   const completionTokens = numOrUndef(usage?.output_tokens);
+  const cache = anthropicCacheUsage(usage);
   // input_tokens excludes cached prompt tokens; the context consumed by the
   // request is the sum of fresh, cache-creation and cache-read input.
   const contextTokens = [usage?.input_tokens, usage?.cache_creation_input_tokens, usage?.cache_read_input_tokens]
@@ -391,8 +394,11 @@ function normalizeAnthropicResponse(
           ...(numOrUndef(usage.total_tokens) !== undefined
             ? { totalTokens: numOrUndef(usage.total_tokens) }
             : {}),
+          ...(cache?.readTokens === undefined ? {} : { cachedInputTokens: cache.readTokens }),
+          ...(cache?.writeTokens === undefined ? {} : { cacheCreationInputTokens: cache.writeTokens }),
         }
       : undefined,
+    ...(cache ? { cache } : {}),
   };
 }
 

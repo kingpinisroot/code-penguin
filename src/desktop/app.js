@@ -1,21 +1,13 @@
+import { conversationTurns, toolOutcome } from "./chat-turns.js";
+import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
-import hljs from "highlight.js/lib/core";
-import javascript from "highlight.js/lib/languages/javascript";
-import typescript from "highlight.js/lib/languages/typescript";
-import python from "highlight.js/lib/languages/python";
-import bash from "highlight.js/lib/languages/bash";
-import json from "highlight.js/lib/languages/json";
-import rust from "highlight.js/lib/languages/rust";
-import xml from "highlight.js/lib/languages/xml";
-import css from "highlight.js/lib/languages/css";
+import hljs from "highlight.js/lib/common";
+import { mountThreads, displayText } from "./threads-ui.js";
+import { mountWorkbench } from "./workbench-ui.js";
 import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
 import { reasoningLevels } from "../llm/reasoning.js";
-import { chatTokenUsage, latestModel, contextUsage, responseIdentity } from "./model-usage.js";
+import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
-
-for (const [name, grammar] of Object.entries({ javascript, typescript, python, bash, json, rust, xml, css })) {
-  hljs.registerLanguage(name, grammar);
-}
 
 const $ = (id) => document.getElementById(id);
 
@@ -35,8 +27,8 @@ if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
 }
 const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
-  boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0,
-  selected: null, agents: new Map(), agentHistory: [], logs: [],
+  boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0, stopDeleting: null,
+  selected: null, agents: new Map(), agentHistory: [],
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
@@ -65,13 +57,14 @@ function pretty(value) {
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
 }
 
-async function request(path, method = "GET", data, raw = false) {
+async function request(path, method = "GET", data, raw = false, signal) {
   const headers = { "X-Penguin-Token": token };
   if (data !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  const response = await fetch(path, { method, headers, signal, body: data === undefined ? undefined : JSON.stringify(data) });
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
-    throw new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
+    const error = new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
+    throw Object.assign(error, { code: failure.code, details: failure.details });
   }
   return raw ? response : response.json();
 }
@@ -245,6 +238,7 @@ function show(name, { push = true } = {}) {
   if (!document.getElementById(name)) return;
   const changed = state.view !== name;
   state.view = name;
+  if (changed && name === "chat" && !state.busy) void threads.shown();
   void loadCapabilities();
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
   for (const nav of document.querySelectorAll("[data-view]")) {
@@ -254,7 +248,7 @@ function show(name, { push = true } = {}) {
   $("back-to-chat").hidden = name === "chat";
   if (changed && push) history.pushState({ view: name }, "", `#${name}`);
   $("area").textContent = document.querySelector(`[data-view="${name}"] span:last-of-type`)?.textContent ?? $(`${name}-title`)?.textContent ?? "";
-  $("breadcrumb").textContent = name === "chat" ? state.session?.title ?? "" : "";
+  $("breadcrumb").textContent = name === "chat" ? displayText(state.session?.title) : "";
   $("chat-actions").hidden = name !== "chat" || !state.session?.id;
   $("chat-actions").open = false;
   $("project-picker").open = false;
@@ -280,8 +274,9 @@ const runtimeNames = {};
 const activeRuntime = () => state.session?.runtime || state.draftRuntime || "penguin";
 const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
 const vendorDrafts = new Map();
-const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key;
-const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id]);
+const segmentStart = () => state.session?.runtimeSegments?.at(-1)?.startEventIndex ?? 0;
+const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key + ":" + segmentStart();
+const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id, segmentStart()]);
 const catalog = () => state.catalog?.key === catalogKey() ? state.catalog : undefined;
 const providerRuntime = () => runtimeInfo()?.modelSource === "provider";
 const sessionRuntime = () => runtimeInfo()?.modelSource === "session";
@@ -360,7 +355,7 @@ function renderRuntime() {
   $("runtime-note").textContent = !info.installed ? `Install ${info.label} and sign in with ${info.loginCommand}.`
     : info.features.requiresWorkspace && !activeProject()?.workspace ? "Choose a workspace folder first."
     : `${count} active capabilities · ${info.steering ? "Supports mid-turn guidance" : "Send between turns"}` +
-      (state.session ? " · Switch runtimes in a new chat" : "");
+      (state.session ? " · Switching shares a summary with the selected runtime" : "");
   renderPermission();
 }
 
@@ -432,7 +427,7 @@ function renderModelPicker() {
   } else {
     $("model-choices").replaceChildren(...visible.map((row) => {
       const control = button("", row.apply, "picker-row");
-      control.disabled = state.busy;
+      control.disabled = state.busy || state.operation;
       control.setAttribute("role", "option");
       control.dataset.model = row.key;
       control.setAttribute("aria-selected", String(Boolean(row.selected)));
@@ -468,12 +463,20 @@ function syncControls() {
   const runActive = Boolean(state.run);
   // Session and branch controls are locked while anything runs.
   const runLocked = state.busy || operating || !booted;
+  workbench.syncChat(state.session?.id, runLocked);
+  guidance.show();
   // Settings only feed the next run, so they stay usable during a run while
   // remaining locked during other operations.
   const settingsLocked = operating || (state.busy && !runActive) || !booted;
+  // Rename, details, export and Stop and delete stay usable during a run.
+  const runSafeLocked = operating || (state.busy && !runActive) || !booted;
+  const chatActionsLocked = runSafeLocked || !state.session?.id;
   $("plugin-controls").disabled = settingsLocked;
   for (const toggle of document.querySelectorAll(".capability-toggle")) toggle.disabled = runLocked;
-  for (const id of ["new", "rename", "delete", "export"]) $(id).disabled = runLocked;
+  $("new").disabled = runLocked;
+  for (const id of ["rename", "delete", "export"]) $(id).disabled = chatActionsLocked;
+  $("delete").lastChild.textContent = runActive ? "Stop and delete chat…" : "Delete chat";
+  $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
   $("runtime").disabled = runLocked;
   for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
@@ -503,7 +506,16 @@ function syncControls() {
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
-  for (const node of document.querySelectorAll("[data-session-control]")) node.disabled = runLocked;
+  for (const node of document.querySelectorAll("[data-session-control]")) {
+    node.disabled = node.hasAttribute("data-run-safe") ? runSafeLocked : runLocked;
+  }
+  for (const node of document.querySelectorAll("[data-delete-chat]")) {
+    const running = runActive && state.session?.id === node.dataset.deleteChat;
+    node.disabled = running ? runSafeLocked : runLocked;
+    node.lastChild.textContent = running ? "Stop and delete…" : "Delete chat";
+    node.title = running ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
+  }
+  $("thread-picker-open").disabled = runLocked || !project;
   // The running chat stays clickable while its stream is active.
   for (const row of document.querySelectorAll(".session-row")) {
     const open = row.querySelector(".session");
@@ -524,24 +536,34 @@ function syncDraft() {
   const runtimeReady = !missingModel && info?.installed && (!info.features.requiresWorkspace || project?.workspace)
     && (!providerRuntime() || (!effort.saving && Boolean(effort.data || effort.error)));
   const shortcut = state.boot?.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
-  $("send-hint").textContent = steering ? `${shortcut} to guide this turn`
+  const queued = guidance.mode === "queued";
+  $("send-hint").textContent = guidance.sending ? "Sending guidance…" : steering
+    ? queued ? `${shortcut} to queue guidance for the next step` : `${shortcut} to guide this turn`
     : `${shortcut} to send` + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "");
   const ready = project && (steering || (!state.busy && runtimeReady)) && !state.picking;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
-  $("send").disabled = !ready || !drafted;
-  $("send").title = steering ? "Send guidance to the running turn"
+  $("send").disabled = !ready || !drafted || guidance.sending;
+  $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
     : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
+  $("send").ariaLabel = $("send").title;
 }
 
 function renderSessions() {
   const term = $("search").value.trim().toLowerCase();
-  const items = state.sessions.filter((item) => (item.title ?? "").toLowerCase().includes(term));
+  const items = state.sessions.filter(item => [item.title, ...(item.tags ?? [])].join(" ").toLowerCase().includes(term))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   $("sessions").replaceChildren(...items.map((item) => {
     const row = el("div", undefined, "session-row");
     row.dataset.sessionId = item.id;
     const open = button("", () => openSession(item.id), "session");
-    open.append(el("span", item.title || "New chat"), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
-    row.title = item.title || "New chat";
+    open.append(el("span", displayText(item.title || "New chat")), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
+    row.title = displayText(item.title || "New chat");
+    if (item.tags?.length) row.title += " · " + item.tags.map(displayText).join(", ");
+    if (item.pinned) open.prepend(icon("pin"));
+    if (item.unread) {
+      row.classList.add("unread");
+      open.setAttribute("aria-label", "Unread · " + row.title);
+    }
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) open.prepend(icon("fork"));
     if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
@@ -554,14 +576,17 @@ function renderSessions() {
     row.append(open, sessionMenu(item));
     return row;
   }));
+  if (state.moreThreads) $("sessions").append(button("Browse all chats…", threads.picker, "quiet-button"));
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
 }
 
-function sessionMenuItem(label, action, title, symbol) {
+function sessionMenuItem(label, action, title, symbol, runSafe = false) {
   const item = button(label, action);
   if (symbol) item.prepend(icon(symbol));
   if (title) item.title = title;
   item.dataset.sessionControl = "";
+  // Run-safe items stay available while a run is active.
+  if (runSafe) item.dataset.runSafe = "";
   return item;
 }
 
@@ -569,7 +594,7 @@ function sessionMenu(item) {
   const menu = el("details", undefined, "session-menu");
   const summary = el("summary", undefined, "kebab");
   summary.title = "Chat options";
-  summary.setAttribute("aria-label", `Options for ${item.title || "New chat"}`);
+  summary.setAttribute("aria-label", `Options for ${displayText(item.title || "New chat")}`);
   summary.append(icon("kebab"));
   const body = el("div", undefined, "action-menu");
   const place = () => {
@@ -595,19 +620,29 @@ function sessionMenu(item) {
     requestAnimationFrame(place);
   });
   body.append(
-    sessionMenuItem("Rename", () => renameSession(item), undefined, "edit"),
-    sessionMenuItem("Fork chat", () => forkSession(item.id), "Start a new chat with a handoff", "fork"),
+    sessionMenuItem("Rename", () => renameSession(item), undefined, "edit", true),
+    sessionMenuItem("Chat details", () => threads.manage(item.id), "Tags, usage and conversation actions", "chat", true),
+  );
+  if (item.runtime === "penguin") {
+    body.append(sessionMenuItem("Fork chat", () => threads.manage(item.id, "fork"), "Copy messages without a model call", "fork"));
+  }
+  body.append(
+    sessionMenuItem(item.unread ? "Mark read" : "Mark unread", () =>
+      threads.markRead(item.id, !item.unread).catch(error => notice(error.message)), undefined, "check"),
+    sessionMenuItem("Archive chat", () => threads.manage(item.id, "archive"), undefined, "archive"),
   );
   if (state.boot?.capabilities?.openWorkspaceFolder) {
     body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id), undefined, "folder"));
   }
-  body.append(sessionMenuItem("Delete chat", () => confirmDeleteSession(item), undefined, "trash"));
+  const remove = sessionMenuItem("Delete chat", () => threads.manage(item.id, "delete"), undefined, "trash");
+  remove.dataset.deleteChat = item.id;
+  body.append(remove);
   menu.append(summary, body);
   return menu;
 }
 
 function renameSession(item) {
-  const name = field("Chat name", "title", item.title === "New chat" ? "" : item.title, { required: true, placeholder: "New chat" });
+  const name = field("Chat name", "title", item.title === "New chat" ? "" : displayText(item.title), { required: true, placeholder: "New chat" });
   name.lastElementChild.maxLength = 100;
   modal("Rename chat", "Save name", async (form) => {
     const title = form.get("title").trim();
@@ -616,28 +651,10 @@ function renameSession(item) {
     if (state.session?.id === item.id) {
       state.session.title = title;
       state.session.renamed = true;
-      $("breadcrumb").textContent = title;
+      $("breadcrumb").textContent = displayText(title);
     }
     renderSessions();
   }, [name]);
-}
-
-async function forkSession(id) {
-  if (state.busy) return;
-  state.busy = true;
-  syncControls();
-  $("run-status").textContent = "Forking chat…";
-  let branch;
-  try {
-    branch = await request(`/api/sessions/${id}/fork`, "POST", {});
-    await refreshSessions().catch(() => {});
-  } catch (error) { notice(error.message); }
-  finally {
-    $("run-status").textContent = "";
-    state.busy = false;
-    syncControls();
-  }
-  if (branch) await openSession(branch.id);
 }
 
 async function openWorkspaceFolder(id) {
@@ -645,11 +662,14 @@ async function openWorkspaceFolder(id) {
   catch (error) { notice(error.message); }
 }
 
+let sidebarRequest = 0;
 async function refreshSessions() {
+  const generation = ++sidebarRequest;
   const id = activeProject()?.id;
-  const sessions = id ? await request(`/api/sessions?projectId=${encodeURIComponent(id)}`) : [];
-  if (id !== activeProject()?.id) return;
-  state.sessions = sessions;
+  const page = id ? await threads.api(`/api/threads?limit=100&projectId=${encodeURIComponent(id)}`) : { items: [] };
+  if (generation !== sidebarRequest || id !== activeProject()?.id) return;
+  state.sessions = page.items;
+  state.moreThreads = Boolean(page.nextCursor);
   renderSessions();
   renderBranchOrigin();
 }
@@ -713,17 +733,29 @@ function activity(label, value, error = false) {
 
 function toolActivity(call = {}) {
   const row = el("details", undefined, "tool-status");
+  if (call.id) row.dataset.callId = call.id;
   const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
+  const bash = name === "bash";
   const status = el("span", "Queued", "tool-state");
   const output = el("div", undefined, "tool-output");
+  const label = el("span", bash ? "Bash" : name, "tool-label");
+  const symbol = /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
   row.append(el("summary"), output);
-  const symbol = /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
-  row.firstElementChild.append(icon(symbol), el("span", name, "tool-label"), status, icon("right"));
-  if (call.args !== undefined) output.append(el("h3", "Arguments"), el("pre", pretty(call.args)));
+  row.firstElementChild.append(icon(symbol), label, status, icon("right"));
+  function describe(args) {
+    if (!args) return;
+    if (bash && args.command) {
+      label.replaceChildren(el("span", "Bash"), el("code", displayText(args.command)));
+    }
+    const safe = name === "browserFill" ? { ...args, value: "[hidden]" }
+      : bash && args.command ? { ...args, command: displayText(args.command) } : args;
+    output.replaceChildren(el("h3", "Arguments"), el("pre", pretty(safe)));
+  }
+  describe(call.args);
   return {
-    row,
-    set(label, content, failed = false) {
-      status.textContent = label;
+    row, describe, bash,
+    set(label, content, failed = false, detail) {
+      status.textContent = [label, detail].filter(Boolean).join(" · ");
       row.dataset.state = failed ? "failed" : label.toLowerCase();
       if (content !== undefined) {
         const result = output.querySelector(".tool-result");
@@ -734,15 +766,16 @@ function toolActivity(call = {}) {
   };
 }
 
-function finishTool(tool, content) {
-  let error;
-  try { error = JSON.parse(content)?.error; } catch { /* Older sessions may have plain-text tool results. */ }
-  tool.set(error ? "Failed" : "Completed", error || content, Boolean(error));
+function finishTool(tool, content, changes) {
+  const { label, detail, output } = toolOutcome(content, tool.bash);
+  tool.set(label, output || content, label === "Failed", detail);
+  tool.finished = true;
+  if (label === "Completed") workbench.artifact(tool.row, changes);
 }
 
-function assistantHeading(model) {
+function assistantHeading(model, runtime = activeRuntime()) {
   const heading = el("header");
-  heading.append(runtimeLogo(activeRuntime()), el("span", providerRuntime() ? "Code Penguin" : runtimeInfo().label, "author"));
+  heading.append(runtimeLogo(runtime), el("span", runtime === "penguin" ? "Code Penguin" : runtimeNames[runtime], "author"));
   if (model) heading.append(el("small", model, "response-model"));
   return heading;
 }
@@ -809,8 +842,8 @@ function actionButton(action, sessionId, item) {
     control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
   } else if (action === "regenerate") {
     control.onclick = () => runChat("", true, item.eventIndex);
-  } else {
-    control.onclick = () => updateConversation(sessionId, item.eventIndex, action).catch((error) => notice(error.message));
+  } else if (action === "fork") {
+    control.onclick = () => threads.manage(sessionId, "fork", item.eventIndex);
   }
   return control;
 }
@@ -895,26 +928,31 @@ function storageNotice(item) {
 }
 
 function runtimeActivity(item) {
-  const tool = toolActivity({ name: runtimeInfo().label + " activity" });
+  const tool = toolActivity({ name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" });
   tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
   const warning = storageNotice(item);
   if (warning) tool.row.firstElementChild.append(warning);
   return tool.row;
 }
 
-function messageNode(item, model) {
+function messageNode(item) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.attachments?.length) return null;
   if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
-  const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user";
-  const item0 = el("article", undefined, isHandoff ? "message handoff" : `message ${item.role}`);
+  const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
+    && item.content?.startsWith("Conversation hand-off from ");
+  const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
   if (isHandoff) {
     const details = el("details");
     details.append(el("summary", "Conversation hand-off"), markdown(item.content));
     item0.append(details);
   } else {
-    if (isAssistant) item0.append(assistantHeading(modelIdentity(item, model)));
+    if (item.guidance?.id) {
+      item0.dataset.guidanceId = item.guidance.id;
+      item0.append(el("small", "Guidance delivered", "guidance-delivered"));
+    }
+    if (state.session?.events?.[item.eventIndex]?.injected) item0.append(el("small", "Manually added", "muted"));
     if (item.command) item0.append(commandChip(item.command));
     if (item.attachments?.length) {
       const list = el("ul", undefined, "attachment-list");
@@ -922,8 +960,8 @@ function messageNode(item, model) {
       list.append(...item.attachments.map((file) => attachmentItem(file, { session: item.sessionId ?? state.session?.id })));
       item0.append(list);
     }
-    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
+    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
   }
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
@@ -951,13 +989,14 @@ function timelineFallback(events = []) {
   const items = [];
   let hasUser = false;
   for (const [eventIndex, event] of events.entries()) {
-    if (!["user", "assistant", "tool"].includes(event.role)) continue;
+    if (event.reverted || !["user", "assistant", "tool"].includes(event.role)) continue;
     const actions = [];
     if (event.content) actions.push("copy");
     if (event.role === "user") { actions.push("edit"); hasUser = true; }
     actions.push("fork");
     if (event.role === "assistant" && hasUser) actions.push("regenerate");
-    items.push({ ...event, eventIndex, actions });
+    items.push({ ...event, eventIndex, actions, toolCalls: event.toolCalls ?? event.tool_calls,
+      toolCallId: event.toolCallId ?? event.tool_call_id });
   }
   return items;
 }
@@ -985,7 +1024,10 @@ function savedModels(events = []) {
   return models;
 }
 
-function renderMessages(anchorIndex, activeReasoning) {
+const turns = conversationTurns($("messages"), el, assistantHeading);
+const guidance = guidanceQueue({ $, el, button, state, request, notice, syncDraft });
+
+function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const scroll = $("scroll");
   const scrollTop = scroll.scrollTop;
   const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
@@ -994,57 +1036,75 @@ function renderMessages(anchorIndex, activeReasoning) {
     [node.dataset.reasoningKey, reasoningState(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
-  const items = [];
+  turns.reset();
+  guidance.reconcile(timeline);
+  guidance.show();
   const openTools = new Map();
   let previousTimestamp;
   for (const item of timeline) {
-    if (item.role === "tool") {
-      if (runtimeInfo().session === "vendor") {
-        items.push(runtimeActivity(item));
-        continue;
-      }
-      let tool = item.toolCallId !== undefined ? openTools.get(item.toolCallId) : undefined;
-      if (!tool) {
-        const call = timeline.find((owner) => owner.role === "assistant" && owner.eventIndex === item.assistantEventIndex)
-          ?.toolCalls?.find((entry) => entry.id === item.toolCallId);
-        tool = toolActivity(call ?? (item.toolCallId !== undefined ? { id: item.toolCallId } : {}));
-        items.push(tool.row);
-      }
-      finishTool(tool, item.content);
-      if (item.toolCallId !== undefined) openTools.delete(item.toolCallId);
-      if (item.timestamp) previousTimestamp = item.timestamp;
+    if (item.runtimeHandoff) {
+      for (const tool of openTools.values()) tool.set("Interrupted");
+      openTools.clear();
+      previousTimestamp = undefined;
+      const segment = state.session.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex);
+      const settings = segment.settings;
+      const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
+      const divider = el("details", undefined, "runtime-divider");
+      const summary = el("summary");
+      summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + segment.label),
+        el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
+      divider.append(summary, el("pre", item.content));
+      turns.divider(divider);
       continue;
     }
-    const node = messageNode(item, models.get(item.eventIndex));
-    if (node) {
-      if (item.role === "assistant" && item.timestamp && previousTimestamp) {
+    if (item.role === "user") {
+      turns.user(item, messageNode(item));
+      previousTimestamp = item.timestamp;
+      continue;
+    }
+    const turn = turns.resolve(item.turnId);
+    const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
+    if (item.role === "tool") {
+      if ((item.runtime ?? activeRuntime()) !== "penguin") {
+        block.append(runtimeActivity(item));
+        continue;
+      }
+      let tool = openTools.get(item.toolCallId);
+      if (!tool) {
+        tool = toolActivity({ id: item.toolCallId, name: item.name });
+        block.append(tool.row);
+      }
+      finishTool(tool, item.content, item.changes);
+      openTools.delete(item.toolCallId);
+    } else {
+      const node = messageNode(item);
+      if (node) block.append(node);
+      if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
         const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
         if (Number.isFinite(elapsed) && elapsed >= 0) {
           const label = el("small", formatDuration(elapsed), "response-duration");
           label.title = "Time since the previous message in this chat";
-          node.querySelector("header")?.append(label);
+          turn.header.append(label);
         }
       }
-      items.push(node);
+      for (const call of item.toolCalls ?? []) {
+        const tool = toolActivity(call);
+        openTools.set(call.id, tool);
+        block.append(tool.row);
+      }
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
-    for (const call of item.toolCalls ?? []) {
-      const tool = toolActivity(call);
-      if (call.id) openTools.set(call.id, tool);
-      items.push(tool.row);
-    }
   }
-  for (const tool of openTools.values()) tool.set("Interrupted");
-  const terminal = state.session?.events?.findLast((event) => event.runtimeState)?.runtimeState;
+  for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
+  const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if (terminal === "running" || terminal === "failed") {
-    items.push(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
+    $("messages").append(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
       : "Connection interrupted. The runtime may have performed work before the disconnect."));
-  } else if (terminal === "cancelled") items.push(turnNotice(terminal, "Turn cancelled."));
+  } else if (terminal === "cancelled") $("messages").append(turnNotice(terminal, "Turn cancelled."));
   if (terminal && !state.busy) $("run-status").textContent = terminal === "running" ? "Interrupted" : formatModelName(terminal);
-  $("messages").replaceChildren(...items);
-  $("empty").hidden = items.length > 0;
-  for (const node of items) {
-    if (node.dataset.reasoningKey) restoreReasoning(node, open.get(node.dataset.reasoningKey));
+  $("empty").hidden = $("messages").childElementCount > 0;
+  for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
+    restoreReasoning(node, open.get(node.dataset.reasoningKey));
   }
   if (anchorIndex !== undefined) {
     const current = responseNode(anchorIndex);
@@ -1127,7 +1187,7 @@ function updateMentions() {
     const params = new URLSearchParams({ projectId, q: range.query });
     if (session) params.set("session", session);
     const chats = state.sessions.filter((item) => item.id !== session && (item.title ?? "").toLowerCase().includes(query))
-      .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: item.title || "Untitled chat" }));
+      .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: displayText(item.title || "Untitled chat") }));
     const { files, unavailable } = await request(`/api/mentions?${params}`).catch(() => ({ files: [], unavailable: true }));
     if (generation !== mentions.generation) return;
     mentions.active = 0;
@@ -1322,14 +1382,13 @@ function renderBranchOrigin() {
   origin.append(el("span", label ?? "Branched from"));
   const parent = state.sessions.find(({ id }) => id === session.parentSessionId);
   if (parent) {
-    const link = button(parent.title || "Untitled chat", () => openSession(parent.id, session.branchFromEventIndex), "quiet-button");
+    const link = button(displayText(parent.title || "Untitled chat"), () => openSession(parent.id, session.branchFromEventIndex), "quiet-button");
     link.title = "Open the source message";
     link.disabled = state.busy;
     origin.append(link);
   } else {
-    const missing = el("span", "an unavailable chat");
-    missing.title = session.parentSessionId;
-    origin.append(missing);
+    const detached = state.sessions.find(item => item.id === session.id)?.parentSessionDeleted;
+    origin.append(el("span", detached ? "a deleted chat" : "a chat outside the current list"));
   }
   if (["edit", "regenerate"].includes(session.branchType) && ["user", "tool"].includes(session.messages?.at(-1)?.role)) {
     const resume = button("Generate reply", () => runChat("", true), "quiet-button");
@@ -1340,6 +1399,7 @@ function renderBranchOrigin() {
 }
 
 function renderChat() {
+  workbench.syncChat(state.session?.id, state.busy || Boolean(state.operation));
   renderMessages();
   renderBranchOrigin();
   renderSessions();
@@ -1363,7 +1423,6 @@ function selectSession(session) {
   closeMentions();
   state.session = session;
   state.liveModel = null;
-  state.logs = [];
   $("run-status").textContent = "";
   renderChat();
   void loadCommands();
@@ -1378,10 +1437,13 @@ async function openSession(id, eventIndex) {
     return;
   }
   const generation = ++state.tracking;
+  const alreadyVisible = state.view === "chat";
   try {
     const session = await request(`/api/sessions/${id}`);
     if (generation !== state.tracking) return;
     selectSession(session);
+    if (alreadyVisible) await threads.shown();
+    if (generation !== state.tracking) return;
     if (Number.isInteger(eventIndex)) {
       const message = $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
       message?.focus({ preventScroll: true });
@@ -1393,20 +1455,20 @@ async function openSession(id, eventIndex) {
 function editMessage(sessionId, eventIndex, content) {
   const body = field("Message", "content", content, { multiline: true, rows: 6, required: true });
   modal("Edit message", "Send edited message", (form) =>
-    updateConversation(sessionId, eventIndex, "edit", form.get("content")), [body],
+    saveEditedMessage(sessionId, eventIndex, form.get("content")), [body],
   "Penguin will continue this conversation from the edited message and replace later messages.");
   body.lastElementChild.focus();
 }
 
-async function updateConversation(sessionId, eventIndex, action, content) {
+async function saveEditedMessage(sessionId, eventIndex, content) {
   if (state.busy || state.session?.id !== sessionId) throw new Error("Reopen the message in its conversation.");
   state.tracking++;
   state.busy = true;
   syncControls();
-  $("run-status").textContent = action === "fork" ? "Preparing hand-off…" : "Saving edited message…";
+  $("run-status").textContent = "Saving edited message…";
   let updated;
   try {
-    updated = await request(`/api/sessions/${sessionId}/${action}`, "POST", { eventIndex, content });
+    updated = await request(`/api/sessions/${sessionId}/edit`, "POST", { eventIndex, content });
     selectSession(updated);
     await refreshSessions().catch((error) => notice(error.message));
   } finally {
@@ -1432,7 +1494,7 @@ function resetChat(previousKey = composerKey()) {
     state.attachmentDrafts.delete(previousKey);
     state.drafts.delete(previousKey);
     effort.drafts.delete(previousKey);
-    for (const { id } of state.runtimes) vendorDrafts.delete(id + ":" + previousKey);
+    for (const { id } of state.runtimes) vendorDrafts.delete(id + ":" + previousKey + ":0");
   } else if ($("prompt").value) {
     state.drafts.set(previousKey, $("prompt").value);
   }
@@ -1442,7 +1504,6 @@ function resetChat(previousKey = composerKey()) {
   state.permission = undefined;
   renderPermission();
   state.liveModel = null;
-  state.logs = [];
   $("prompt").value = state.drafts.get(composerKey()) ?? "";
   state.drafts.delete(composerKey());
   $("run-status").textContent = "";
@@ -1457,6 +1518,7 @@ function modal(title, action, submit, fields = [], description) {
   const form = $("dialog-form");
   $("dialog-title").textContent = title;
   $("confirm").textContent = action;
+  $("confirm").classList.remove("thread-delete");
   $("cancel").hidden = false;
   $("dialog-error").hidden = true;
   $("dialog-body").replaceChildren(...fields);
@@ -1526,7 +1588,7 @@ async function changeProject(path, method, data) {
   state.busy = true;
   syncControls();
   try {
-    await request(path, method, data);
+    if (path) await request(path, method, data);
     const previous = activeProject()?.id;
     const previousDraft = composerKey();
     await reloadBoot();
@@ -2024,8 +2086,7 @@ function usageTable(rows) {
   return table;
 }
 
-function tokenUsageTable(detailed = false) {
-  const totals = chatTokenUsage(state.session?.events, state.liveModel, state.session?.tokenUsage);
+function tokenUsageTable(totals) {
   if (totals.availability === "unavailable") return usageTable([["Chat tokens", "Unavailable"]]);
 
   const table = el("table", undefined, "token-usage");
@@ -2042,13 +2103,13 @@ function tokenUsageTable(detailed = false) {
     ["estimated", "Estimated", "Counted locally"],
     ["legacy", "Legacy", "Historical totals from older runs"],
   ]) {
-    const counts = totals[key];
+    const counts = totals[key] ?? {};
     if (!Object.keys(counts).length) continue;
     const row = body.insertRow();
     const source = el("th", name);
     source.scope = "row";
     source.title = description;
-    if (detailed || key === "legacy") source.append(el("small", detailed ? description : "Historical totals"));
+    source.append(el("small", description));
     row.append(source);
     for (const [field] of tokenLabels) {
       const cell = row.insertCell();
@@ -2065,7 +2126,7 @@ function renderModel() {
   const runtime = activeRuntime();
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
-    const model = latestModel(state.session?.events, state.liveModel)?.requestedModel;
+    const model = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
     $("provider-label").textContent = runtimeNames[runtime];
     $("model-label").textContent = selected?.name || (model ? formatModelName(model) : "Runtime default");
     const summary = $("model-picker").firstElementChild;
@@ -2103,6 +2164,7 @@ function renderModel() {
 function renderBoot() {
   const data = state.boot;
   const project = activeProject();
+  workbench.setProject(project);
   $("workspace-name").textContent = project?.name ?? "Choose a project";
   $("workspace").title = project?.workspace ?? "";
   const directory = $("workspace-directory");
@@ -2152,6 +2214,11 @@ async function reloadBoot() {
   const [boot, runtime] = await Promise.all([
     request("/api/bootstrap"), request("/api/runtimes"),
   ]);
+  for (const name of oauthPolls.keys()) {
+    const server = boot.mcp.find((item) => item.name === name);
+    if (state.boot?.projectId !== boot.projectId || !server || server.disabled ||
+        server.transport !== "http" || server.url !== state.boot?.mcp.find((item) => item.name === name)?.url) stopOAuth(name);
+  }
   state.boot = boot;
   state.runtimes = runtime.descriptors;
   for (const { id, label } of state.runtimes) runtimeNames[id] = label;
@@ -2390,7 +2457,7 @@ function editFallbacks() {
   fields, "The agent tries these models in order when its selected provider fails before displaying output.");
 }
 
-const httpAuthOptions = [["", "None"], ["bearer", "Bearer token"], ["basic", "Basic authentication"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
+const httpAuthOptions = [["", "Browser OAuth or no credential"], ["bearer", "Bearer token"], ["basic", "Basic authentication"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
 const mcpConnections = new Map();
 const connectionLabel = {
   connected: "Connected at last check", unavailable: "Connection failed", blocked: "Blocked by sandbox policy",
@@ -2511,17 +2578,27 @@ function renderServers() {
       editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], server.name), "danger"),
     ] : [];
     if (!server.disabled) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
-    if (server.oauth) {
-      actions.unshift(editorButton(server.oauthStatus === "connected" ? "Reconnect OAuth…" : "Connect OAuth…",
-        () => void oauthConnect(server)));
-      if (server.oauthStatus && server.oauthStatus !== "disconnected") {
-        actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
-      }
+    if (remote && !server.disabled && server.oauthStatus !== "connected") {
+      const waiting = oauthPolls.has(server.name);
+      actions.unshift(editorButton(waiting ? "Restart browser sign-in…" : "Sign in with browser…", () => {
+        if (waiting) stopOAuth(server.name);
+        void oauthConnect(server);
+      }));
+    }
+    if (remote && ["connected", "expired"].includes(server.oauthStatus)) {
+      actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
     }
     const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
       server.disabled ? "Disabled" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
     row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
-    if (server.oauth) row.firstElementChild.append(el("small", `OAuth: ${server.oauthStatus ?? "disconnected"}`));
+    if (remote) {
+      const status = server.oauthStatus ?? "disconnected";
+      const badge = el("small", `OAuth · ${status}`, "oauth-state");
+      badge.dataset.status = status;
+      row.firstElementChild.append(badge);
+      if (oauthPolls.has(server.name)) row.firstElementChild.append(el("small", "Waiting for browser authorization…"));
+      if (server.disabled) row.firstElementChild.append(el("small", "Enable the server to try browser sign-in."));
+    }
     if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Also assigned to Antigravity"));
     return row;
   }));
@@ -2530,54 +2607,68 @@ function renderServers() {
 
 const oauthPolls = new Map();
 
-async function oauthConnect(server) {
+function stopOAuth(name) {
+  const flow = oauthPolls.get(name);
+  if (!flow) return;
+  clearTimeout(flow.timer);
+  oauthPolls.delete(name);
+  if (flow.address?.isConnected && $("dialog").open) $("dialog").close();
+}
+
+async function oauthConnect({ name }) {
+  if (oauthPolls.has(name)) return;
+  const flow = {};
+  oauthPolls.set(name, flow);
+  const current = () => oauthPolls.get(name) === flow;
+  const finish = async (message) => {
+    if (!current()) return;
+    stopOAuth(name);
+    notice(message);
+    await reloadBoot().catch((error) => notice(error.message));
+  };
+  renderServers();
+  syncControls();
   try {
-    const result = await request("/api/mcp/oauth/start", "POST", { name: server.name });
-    if (result.connected) {
-      notice(`${server.name} is already connected.`);
-      await reloadBoot();
-      return;
+    const result = await request("/api/mcp/oauth/start", "POST", { name });
+    if (!current()) return;
+    if (result.supported === false) {
+      return finish(`${name} did not advertise OAuth. It may allow anonymous access or require an API key or bearer token.`);
     }
+    if (result.connected) return finish(`${name} is connected.`);
     if (!result.opened) {
-      modal(`Connect ${server.name}`, "Done", () => {}, [
-        el("p", "Open this address to authorize Code Penguin:"), el("code", result.authorizationUrl),
+      flow.address = el("code", result.authorizationUrl);
+      modal(`Connect ${name}`, "Done", () => {}, [
+        el("p", "Open this address in your browser to authorize Code Penguin."),
+        flow.address, copyButton(result.authorizationUrl),
       ]);
       $("cancel").hidden = true;
-    } else {
-      notice("Complete the sign-in in your browser. This list updates when you return.");
+    } else notice("Complete sign-in in your browser. This list will update automatically.");
+    const expires = Date.now() + 10 * 60_000;
+    async function poll() {
+      if (!current()) return;
+      if (Date.now() >= expires) return finish(`Sign-in for ${name} timed out. Start again to retry.`);
+      try {
+        const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
+        if (status.connected) return finish(`${name} is connected.`);
+      } catch {
+        return finish(`Could not check sign-in for ${name}. Try again.`);
+      }
+      if (current()) flow.timer = setTimeout(poll, 2000);
     }
-    pollOAuth(server.name);
-  } catch (error) { notice(error.message); }
+    flow.timer = setTimeout(poll, 1500);
+  } catch (error) {
+    const message = /protected resource metadata.*HTTP (404|405)|did not advertise/i.test(error.message)
+      ? `${name} did not advertise usable OAuth metadata. Check the URL or configure an API key or bearer token.`
+      : error.message;
+    await finish(message);
+  }
 }
 
-function pollOAuth(name) {
-  if (oauthPolls.has(name)) return;
-  const started = Date.now();
-  const timer = setInterval(async () => {
-    if (Date.now() - started > 5 * 60_000) {
-      clearInterval(timer);
-      oauthPolls.delete(name);
-      return;
-    }
-    try {
-      const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
-      if (!status.connected) return;
-      clearInterval(timer);
-      oauthPolls.delete(name);
-      notice(`${name} is connected.`);
-      await reloadBoot();
-    } catch {
-      clearInterval(timer);
-      oauthPolls.delete(name);
-    }
-  }, 2000);
-  oauthPolls.set(name, timer);
-}
-
-async function oauthDisconnect(server) {
+async function oauthDisconnect({ name }) {
+  stopOAuth(name);
   try {
-    await request(`/api/mcp/oauth?name=${encodeURIComponent(server.name)}`, "DELETE");
-    notice(`${server.name} was disconnected.`);
+    await request(`/api/mcp/oauth?name=${encodeURIComponent(name)}`, "DELETE");
+    notice(`${name} was disconnected.`);
     await reloadBoot();
   } catch (error) { notice(error.message); }
 }
@@ -2679,13 +2770,23 @@ function mcpDialog(item, entry) {
     item?.args?.join("\n") ?? (install?.kind === "npm" ? ["-y", install.packageName].join("\n") : undefined),
     { multiline: true, placeholder: "One argument per line" });
   const url = field("Server URL", "url", item?.url ?? install?.url, { type: "url", placeholder: "https://server.example/mcp" });
+  const github = (entry?.id ?? item?.catalogId) === "github";
+  const methods = github ? httpAuthOptions.map(([id, label]) => [id, id === "bearer" ? "GitHub personal access token" : label]) : httpAuthOptions;
   const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType
-    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: httpAuthOptions });
+    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: methods });
   const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
   const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv ?? entry?.authentication.environmentVariable, {
     placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
   });
   const authToken = field("Credential", "authToken", "", { type: "password" });
+  const oauthClientId = field("OAuth client ID (optional)", "oauthClientId", item?.oauthClientId ?? "", {
+    placeholder: "For servers without dynamic client registration",
+  });
+  const oauthScopes = field("OAuth scopes (optional)", "oauthScopes", (item?.oauthScopes ?? []).join(" "), {
+    placeholder: "Space-separated scopes",
+  });
+  const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
+  if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
   const share = field("Use with Antigravity too", "shareWithAntigravity", item?.shareWithAntigravity ?? false, { type: "checkbox" });
   const credential = authToken.lastElementChild;
   const help = el("p", undefined, "mcp-auth-help muted");
@@ -2707,6 +2808,8 @@ function mcpDialog(item, entry) {
     share.lastElementChild.disabled = !http;
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
+    oauthClientId.hidden = oauthScopes.hidden = !http;
+    oauthHelp.hidden = !http;
     authEnv.hidden = http;
     authToken.hidden = http ? !method : !envName;
     command.lastElementChild.required = !http;
@@ -2715,6 +2818,8 @@ function mcpDialog(item, entry) {
     command.lastElementChild.disabled = args.lastElementChild.disabled = http;
     url.lastElementChild.disabled = authType.lastElementChild.disabled = !http;
     authHeaderName.lastElementChild.disabled = authHeaderName.hidden;
+    oauthClientId.lastElementChild.disabled = !http;
+    oauthScopes.lastElementChild.disabled = !http;
     authHeaderName.lastElementChild.required = !authHeaderName.hidden;
     credential.disabled = authToken.hidden;
     credential.required = !credential.disabled && !saved;
@@ -2737,7 +2842,8 @@ function mcpDialog(item, entry) {
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
       ...(entry ? { catalogId: entry.id } : {}) }),
-  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken, share, help],
+  [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
+    oauthClientId, oauthScopes, oauthHelp, share, help],
   entry ? "Use the installation guide first. Enter the installed executable or server URL, then enable the saved server when you are ready." : undefined);
   (item ? transport : name).lastElementChild.focus();
 }
@@ -2926,6 +3032,7 @@ async function stream(path, input, event) {
     buffer = lines.pop();
     for (const line of lines) if (line) event(JSON.parse(line));
   }
+  if (buffer.trim()) event(JSON.parse(buffer));
 }
 
 const permissionPresets = [
@@ -3012,7 +3119,7 @@ function renderPermission() {
   const choose = (id) => {
     picker.open = false;
     if (state.busy) return;
-    if (id === "full-access" && active !== "full-access") {
+    if (permissionShell(id) === "off" && active !== id) {
       modal("Enable Full Access?", "Enable Full Access", () => apply(id), [],
         `This allows ${runtimeNames[activeRuntime()]} to run anything on your computer without approval or sandbox restrictions. ${permissionNote(id)}`);
       return;
@@ -3038,34 +3145,60 @@ function renderPermission() {
   $("permission-mode").replaceChildren(...controls, note, configure);
 }
 
-$("runtime").onchange = () => {
-  const next = $("runtime").value;
-  const current = activeRuntime();
-  if (next === current) return;
-  if (state.busy || state.operation) {
-    $("runtime").value = current;
+async function switchRuntime(next, confirmed = false) {
+  const session = state.session;
+  const preset = activePermissionPreset();
+  const full = permissionShell(preset) === "off";
+  if (full && !confirmed) {
+    modal("Enable Full Access?", "Enable Full Access", () => switchRuntime(next, true), [],
+      `Allow ${runtimeNames[next]} to run without sandbox restrictions in this chat?`);
     return;
   }
-  const use = () => {
+  $("model-search").value = "";
+  closeSlash();
+  closeMentions();
+  if (!session) {
     state.draftRuntime = next;
-    $("model-search").value = "";
-    closeSlash();
-    closeMentions();
-    if (state.session) resetChat();
-    else renderModel();
+    renderModel();
     void loadRuntimeModels();
     updateCommandHint();
-  };
-  if (state.session) {
-    // A saved chat is bound to the runtime that owns its thread. Switching
-    // starts a fresh chat instead of corrupting the existing transcript.
-    $("model-picker").open = false;
-    $("runtime").value = current;
-    modal("Switch runtime?", "Start a new chat", use, [],
-      `This chat belongs to ${runtimeNames[current]}. Switching to ${runtimeNames[next]} starts a new chat; the current conversation stays saved.`);
     return;
   }
-  use();
+  state.busy = true;
+  state.tracking++;
+  $("model-picker").open = false;
+  $("run-status").textContent = `Handing off to ${runtimeNames[next]}…`;
+  syncControls();
+  try {
+    await permissionSave;
+    const target = state.runtimes.find(({ id }) => id === next);
+    const runtimeSelection = target.modelSource === "provider" && $("provider").value && $("model").value
+      ? { provider: $("provider").value, model: $("model").value } : undefined;
+    const updated = await request(`/api/sessions/${session.id}/runtime`, "POST", {
+      runtime: next, runtimeSelection, permissionPreset: full ? "full-access" : preset, confirmFullAccess: confirmed,
+    });
+    state.catalog = null;
+    effort.key = "";
+    effort.generation++;
+    effort.drafts.delete(session.id);
+    state.permission = updated.settings.permissionPreset;
+    state.draftRuntime = next;
+    selectSession(updated);
+    void loadRuntimeModels();
+  } catch (error) {
+    $("run-status").textContent = "Handoff failed";
+    notice(error.message);
+  } finally {
+    state.busy = false;
+    renderModel();
+    syncControls();
+  }
+}
+
+$("runtime").onchange = () => {
+  const next = $("runtime").value;
+  $("runtime").value = activeRuntime();
+  if (next !== activeRuntime() && !state.busy && !state.operation && !effort.saving) void switchRuntime(next);
 };
 
 $("model-search").oninput = renderModelPicker;
@@ -3091,17 +3224,6 @@ for (const select of document.querySelectorAll('.picker-state select[id$="-model
     });
     renderModel();
   };
-}
-
-async function steer(text) {
-  const id = state.run;
-  if (!id || !state.steer) return;
-  try {
-    await request("/api/steer", "POST", { id, text });
-    $("prompt").value = "";
-    syncDraft();
-    notice("Guidance sent to the running turn.");
-  } catch (error) { notice(error.message); }
 }
 
 async function runChat(prompt, continueSession = false, regenerateAt) {
@@ -3148,7 +3270,14 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   const toolCalls = new Map();
   const liveActivities = new Map();
   const pending = new Map();
-  let runningTool;
+  let approvalTool;
+  let stopped = false;
+  function clearApproval() {
+    const approval = $("approval");
+    approval.replaceChildren();
+    $("guidance").before(approval);
+    approvalTool = undefined;
+  }
   let sent = false;
   let finished = false;
   let variantCommitted = false;
@@ -3156,7 +3285,6 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   let lastRunTiming;
   let runStartedAt;
   let runTick;
-  state.logs = [];
   state.liveModel = null;
   renderModel();
   $("run-status").textContent = regenerating ? "Regenerating…" : "Starting…";
@@ -3168,10 +3296,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   }
   $("empty").hidden = true;
   syncControls();
-  function append(item) {
+  function append(item, turn = turns.resolve()) {
     const scroll = $("scroll");
     const follow = followingChat(scroll);
-    if (item) (preview ?? $("messages")).append(item);
+    if (item) (preview ?? turns.assistant(turn, runtime)).append(item);
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   function thinkingLabel(label = "Thinking…") {
@@ -3180,16 +3308,16 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     item.append(el("span", label));
     return item;
   }
-  function pendingEntry(id) {
+  function pendingEntry(id, turnId) {
     let entry = pending.get(id);
     if (!entry) {
-      const article = el("article", undefined, "message assistant pending");
-      article.append(assistantHeading(modelIdentity(null, state.liveModel)));
+      const turn = turns.resolve(turnId);
+      const article = el("article", undefined, "assistant-response pending");
       const stage = el("div", undefined, "pending-stage");
       stage.append(thinkingLabel());
       article.append(stage);
-      pending.set(id, entry = { node: article, stage, text: "", reasoning: undefined, details: null });
-      append(article);
+      pending.set(id, entry = { turn, node: article, stage, text: "", reasoning: undefined, details: null });
+      append(article, turn);
     }
     return entry;
   }
@@ -3217,7 +3345,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (entry.reasoning !== undefined && entry.renderedReasoning !== entry.reasoning) {
           if (!entry.details) {
             entry.details = reasoningBlock(entry.reasoning, { streaming: true });
-            entry.stage.after(entry.details);
+            entry.stage.before(entry.details);
           } else {
             const body = entry.details.lastElementChild;
             // The reasoning pane is its own scroll container. Follow new text
@@ -3246,12 +3374,13 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       renderTimer = 0;
     }
   }
-  function getTool(call) {
+  function getTool(call, turn, start = false) {
     let tool = toolCalls.get(call.id);
-    if (!tool) {
+    if (!tool || tool.turn !== turn || (start && tool.finished)) {
       tool = toolActivity(call);
+      tool.turn = turn;
       toolCalls.set(call.id, tool);
-      append(tool.row);
+      append(tool.row, turn);
     }
     return tool;
   }
@@ -3263,7 +3392,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       const current = state.sessions.find(({ id }) => id === state.session.id);
       if (current) current.title = title;
       renderSessions();
-      $("breadcrumb").textContent = title;
+      $("breadcrumb").textContent = displayText(title);
     }
     const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
     await stream(runPath, {
@@ -3287,6 +3416,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           }, 1000);
         }
         state.run = data.id;
+        guidance.start(data.id, data.guidance ? data.guidance.mode : runtimeInfo().steeringMode);
+        workbench.browserRun?.(data.browser);
         $("run-status").textContent = data.command ? `Running /${data.command.name}…`
           : runtimeInfo().session === "vendor" ? `Opening ${runtimeInfo().label}…`
           : regenerating ? "Regenerating…" : "Starting…";
@@ -3297,7 +3428,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (data.session) {
           state.session = data.session;
           inheritDraft();
-          $("breadcrumb").textContent = data.session.title;
+          $("breadcrumb").textContent = displayText(data.session.title);
           $("chat-actions").hidden = state.view !== "chat";
           void loadCommands();
         }
@@ -3316,6 +3447,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         }
         notice(data.message);
       } else if (type === "session") {
+        guidance.bind(data);
         if (state.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
         if (runtimeSelection) vendorDrafts.set(vendorKey(data), runtimeSelection);
@@ -3324,10 +3456,17 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         inheritDraft();
         state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
         renderSessions();
-        $("breadcrumb").textContent = state.session.title;
+        $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
+        syncControls(); // the new chat's run-safe actions become available
+      } else if (type === "turn_start") {
+        if (data.turnId) turns.begin(data.turnId, data.cause);
+        state.liveModel = null;
+      } else if (type === "guidance") {
+        guidance.event(data);
       } else if (type === "model_usage") {
         state.liveModel = data;
+        turns.model(turns.resolve(data.turnId), modelIdentity(null, data));
         renderModel();
       } else if (type === "run_status") {
         if (data.phase === "retry") {
@@ -3340,29 +3479,28 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           $("run-status").dataset.state = "active";
         }
       } else if (type === "steer_ready") {
-        state.steer = runtimeInfo().steering;
+        state.steer = runtimeInfo().steering && guidance.mode !== null;
         syncControls();
       } else if (type === "steer_closed") {
         state.steer = false;
         syncControls();
       } else if (type === "runtime_activity") {
         // The stream supplies names and snapshots. Keep concurrent starts separate.
-        const queue = liveActivities.get(data.name) ?? [];
+        const key = JSON.stringify([data.turnId, data.name]);
+        const queue = liveActivities.get(key) ?? [];
         const done = /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
         let tool = done ? queue.shift() : undefined;
         if (!tool) {
           tool = toolActivity(data);
-          append(tool.row);
+          append(tool.row, turns.resolve(data.turnId));
           if (!done) queue.push(tool);
         }
-        liveActivities.set(data.name, queue);
+        liveActivities.set(key, queue);
         tool.set(data.status, data.output, /failed|error/i.test(data.status));
         $("run-status").textContent = `${data.name} · ${data.status}`;
-        state.logs.push(`${data.name} · ${data.status}${data.output ? `\n${data.output}` : ""}`);
-        if (state.logs.length > 40) state.logs.shift();
       } else if (type === "message_start") {
         $("run-status").textContent = "Waiting for the model…";
-        pendingEntry(data.responseId);
+        pendingEntry(data.responseId, data.turnId);
       } else if (type === "message_reasoning") {
         $("run-status").textContent = "Thinking about the answer…";
         const entry = pendingEntry(data.responseId);
@@ -3383,22 +3521,30 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           scheduleRender();
         }
       } else if (type === "message") {
-        if (data.role === "assistant") toolCalls.clear();
         if (data.role === "user") {
           sent = true;
           acceptAttachments();
+          if (data.guidance?.id) guidance.delivered(data.guidance.id);
+          const scroll = $("scroll");
+          const follow = followingChat(scroll);
+          turns.user(data, messageNode(data));
+          if (follow) scroll.scrollTop = scroll.scrollHeight;
           $("run-status").textContent = "Waiting for the model…";
-        }
-        if (data.role === "tool") {
+        } else if (data.role === "tool") {
+          const turn = turns.resolve(data.turnId);
           if (runtimeInfo().session === "vendor") {
-            if (!liveActivities.size) append(runtimeActivity(data));
+            if (!liveActivities.size) append(runtimeActivity(data), turn);
+          } else {
+            const tool = getTool({ id: data.toolCallId, name: data.name }, turn);
+            if (!tool.finished || !tool.row.querySelector(".tool-result")) finishTool(tool, data.content, data.changes);
+            else workbench.artifact(tool.row, data.changes);
           }
-          else finishTool(getTool({ id: data.toolCallId }), data.content);
-          runningTool = undefined;
           $("run-status").textContent = "Waiting for the model…";
         } else {
-          const node = messageNode(data, state.liveModel);
-          const entry = data.role === "assistant" ? pending.get(data.responseId) ?? pending.get("delta") : undefined;
+          const entry = pending.get(data.responseId) ?? pending.get("delta");
+          const turn = entry?.turn ?? turns.resolve(data.turnId);
+          turns.model(turn, modelIdentity(data, state.liveModel));
+          const node = messageNode(data);
           if (entry) {
             const open = reasoningState(entry.node);
             const scroll = $("scroll");
@@ -3410,31 +3556,34 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
               restoreReasoning(node, open);
             } else entry.node.remove();
             if (follow) scroll.scrollTop = scroll.scrollHeight;
-          } else append(node);
-          for (const call of data.toolCalls ?? []) getTool(call);
+          } else append(node, turn);
+          for (const call of data.toolCalls ?? []) getTool(call, turn, true);
         }
       } else if (type === "tool_start") {
-        runningTool = getTool(data);
-        runningTool.set("Running");
+        const tool = getTool(data, turns.resolve(data.turnId), true);
+        tool.describe(data.args);
+        tool.set("Running");
         $("run-status").textContent = toolPhase(data.name);
-      } else if (type === "tool_end") {
-        toolCalls.get(data.id)?.set("Completed");
-        $("run-status").textContent = "Reading the tool result…";
-      } else if (type === "tool_error") {
-        toolCalls.get(data.id)?.set("Failed", data.error, true);
-        $("run-status").textContent = "Tool failed · continuing…";
+      } else if (type === "tool_end" || type === "tool_error") {
+        const tool = getTool({ id: data.id, name: data.tool }, turns.resolve(data.turnId));
+        finishTool(tool, type === "tool_end" ? data.result : { error: data.error || "Tool failed", details: data.details });
+        $("run-status").textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
       } else if (type === "approval") {
         $("run-status").textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
         $("run-status").dataset.state = "approval";
-        runningTool?.set("Needs approval");
+        approvalTool = data.callId ? toolCalls.get(data.callId) : undefined;
+        approvalTool?.set("Waiting for approval");
         approve(data);
+        append($("approval"), approvalTool?.turn ?? turns.resolve(data.turnId));
+        if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
+        $("approval").scrollIntoView({ block: "nearest" });
       } else if (type === "approval_closed") {
         if ($("approval").firstElementChild?.dataset.requestId !== String(data.id)) return;
-        $("approval").replaceChildren();
+        if (approvalTool && !approvalTool.finished) approvalTool.set(data.allow ? "Running" : "Denied");
+        clearApproval();
         if (data.reason === "expired") notice("The approval request expired after five minutes and was denied.");
         $("run-status").dataset.state = "active";
         $("run-status").textContent = data.allow ? "Running tool…" : "Continuing…";
-        runningTool?.set(data.allow ? "Running" : "Denied");
       } else if (type === "agent_started") {
         state.agents.set(data.id, { ...data, at, session: state.session?.id, events: [] });
         renderAgents();
@@ -3469,8 +3618,15 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         notice(typeof data === "string" ? data : pretty(data));
       } else if (type === "variant_committed") {
         variantCommitted = true;
+      } else if (type === "context") {
+        if (data.kind === "rules_activated" && Array.isArray(data.rules)) {
+          $("run-status").textContent = `${data.rules.length} context rules activated`;
+        } else if (data.kind === "compaction" && Number.isInteger(data.dropped)) {
+          $("run-status").textContent = `Context compacted · ${data.dropped} messages excluded`;
+        }
       } else if (type === "finished") {
         finished = true;
+        stopped = data.stopped || lastStopReason === "aborted";
         state.steer = false;
         clearInterval(runTick);
         clearPending();
@@ -3488,10 +3644,6 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
             : "Total run time";
         }
       }
-      if (["log", "tool_start", "tool_end", "tool_error", "approval_closed", "error"].includes(type)) {
-        state.logs.push({ type, data, at });
-        if (state.logs.length > 100) state.logs.shift();
-      }
     });
     if (!finished) throw new Error("The connection closed before the run ended.");
   } catch (error) {
@@ -3507,16 +3659,20 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       if (entry.reasoning && !partialReasoning) partialReasoning = entry.reasoning;
     }
     clearPending();
-    $("approval").replaceChildren();
+    clearApproval();
     delete $("run-status").dataset.state;
     for (const tool of toolCalls.values()) {
-      if (!["completed", "failed"].includes(tool.row.dataset.state)) tool.set("Interrupted");
+      if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
     state.run = null;
-    const previewReply = preview?.querySelector(".message.assistant:last-of-type");
+    const previewReply = preview?.querySelector(".assistant-response:last-of-type");
     const previewReasoning = reasoningState(previewReply);
+    // Stop and delete: the chat is deleted once this run has ended.
+    const deletingRun = Boolean(state.session?.id) && state.session.id === state.stopDeleting;
     try {
-      if (state.session?.id) {
+      if (deletingRun) {
+        // The delete flow resets the chat when it completes.
+      } else if (state.session?.id) {
         state.session = await request(`/api/sessions/${state.session.id}`);
         if (sessionRuntime() && sent) {
           vendorDrafts.delete(vendorKey());
@@ -3534,16 +3690,18 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         const scroll = $("scroll");
         const follow = !regenerating && followingChat(scroll);
         const top = scroll.scrollTop;
-        renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined);
+        renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined, stopped);
         if (follow) scroll.scrollTop = scroll.scrollHeight;
         else if (!regenerating) scroll.scrollTop = top;
       } else state.session = previous;
       state.liveModel = null;
-      await refreshSessions();
+      if (finished && !deletingRun) await threads.shown();
+      if (!deletingRun) await refreshSessions();
       if (state.view === "agents") {
         await refreshAgents();
       }
     } catch (error) { notice(error.message); }
+    guidance.end(stopped);
     if (!sent && !continueSession && !$("prompt").value) $("prompt").value = prompt;
     preview?.remove();
     if (partial && !regenerating) append(activity("Partial reply / Interrupted", partial));
@@ -3551,6 +3709,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     state.busy = false;
     $("stop").disabled = false;
     syncControls();
+    workbench.refreshReview();
     $("empty").hidden = $("messages").children.length > 0;
     renderModel();
     renderSources();
@@ -3655,18 +3814,27 @@ $("edit-attachments").onclick = () => sourceEditor(false);
 $("edit-project-sources").onclick = () => sourceEditor(true);
 async function selectChatModel() {
   const session = state.session;
-  if (session?.settings?.model) {
+  const selected = { provider: $("provider").value, model: $("model").value };
+  const segmented = session?.runtimeSegments?.length > 1;
+  if (segmented || session?.settings?.model) {
+    state.operation = true;
+    syncControls();
     try {
-      await request(`/api/sessions/${session.id}/model-selection`, "DELETE");
-      if (state.session?.id !== session.id) return;
-      session.settings.model = null;
+      const save = segmented && selected.provider && selected.model;
+      const { model } = await request(`/api/sessions/${session.id}/model-selection`, save ? "PATCH" : "DELETE", save ? selected : undefined);
+      if (state.session !== session) return;
+      session.settings.model = model;
+      if (segmented) session.runtimeSegments.at(-1).settings.model = model;
     } catch (error) {
       notice(error.message);
       renderModel();
       return;
+    } finally {
+      state.operation = false;
+      syncControls();
     }
   }
-  state.selected = { provider: $("provider").value, model: $("model").value };
+  state.selected = selected;
   renderModel();
 }
 
@@ -3832,7 +4000,7 @@ $("composer").onsubmit = (event) => {
   const prompt = $("prompt").value.trim();
   syncDraft();
   if (state.run && state.steer) {
-    if (prompt) void steer(prompt);
+    if (prompt) void guidance.send(prompt);
     return;
   }
   if (!$("send").disabled && (prompt || pendingAttachments().length)) void runChat(prompt);
@@ -3844,28 +4012,20 @@ $("stop").onclick = async () => {
 };
 $("rename").onclick = () => {
   const { title, id } = state.session;
-  const name = field("Chat name", "title", title, { required: true });
+  const name = field("Chat name", "title", displayText(title), { required: true });
   name.lastElementChild.maxLength = 100;
   modal("Rename chat", "Rename chat", async (form) => {
-    await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
-    await openSession(id);
-    state.session.renamed = true;
+    const saved = await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
+    if (state.run && state.session?.id === id) {
+      // Keep the live transcript; only the title changes during a run.
+      state.session.title = saved.title;
+      $("breadcrumb").textContent = displayText(saved.title);
+    } else await openSession(id);
+    if (state.session?.id === id) state.session.renamed = true;
     await refreshSessions();
   }, [name]);
 };
-function confirmDeleteSession({ title, id }) {
-  modal("Delete chat?", "Delete chat", async () => {
-    await request(`/api/sessions/${id}`, "DELETE");
-    state.drafts.delete(id);
-    state.attachmentDrafts.delete(id);
-    if (state.session?.id === id) {
-      $("prompt").value = "";
-      resetChat();
-    }
-    await refreshSessions();
-  }, [], `Permanently delete “${title}” and its transcript.`);
-}
-$("delete").onclick = () => { if (state.session) confirmDeleteSession(state.session); };
+$("delete").onclick = () => threads.manage(state.session?.id, "delete");
 async function downloadSession(id) {
   try {
     const response = await request(`/api/sessions/${id}/export`, "GET", undefined, true);
@@ -3880,7 +4040,7 @@ async function downloadSession(id) {
 $("export").onclick = () => { if (state.session) void downloadSession(state.session.id); };
 function contextSnapshot() {
   const runtime = activeRuntime();
-  const latest = latestModel(state.session?.events, state.liveModel);
+  const latest = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel);
   if (runtimeInfo()?.session === "vendor") {
     const selection = vendorSelection()?.model;
     const matching = latest?.providerId === runtime && (!selection || latest.requestedModel === selection);
@@ -3939,6 +4099,7 @@ $("context-indicator").onclick = () => {
     $("dialog").close();
     $("usage-open").click();
   }, "quiet-button"));
+  fields.push(button("Preview workspace context", threads.context, "quiet-button"));
   modal("Context usage", "Done", () => {}, fields);
   $("cancel").hidden = true;
 };
@@ -3946,17 +4107,15 @@ $("context-indicator").onclick = () => {
 $("usage-open").onclick = () => {
   const events = transcript(state.session?.events);
   const usage = usageTable([["Messages", events.length], ["Tool calls", events.filter((item) => item.role === "tool").length]]);
-  const logs = state.logs.length ? [activity("Latest run log", state.logs)] : [];
   $("model-picker").open = false;
   $("chat-actions").open = false;
   const { metadata, usage: context } = contextSnapshot();
   const details = [];
-  if (metadata) details.push(el("p", `Last response used ${displayResponseIdentity(metadata)}`));
+  if (metadata) details.push(el("p", `Last response used ${displayText(displayResponseIdentity(metadata))}`));
   if (context) details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"));
   if (metadata?.durationMs !== undefined) details.push(el("p",
     `Run took ${formatDuration(metadata.durationMs)}${metadata.firstTokenMs !== undefined ? ` · first token after ${formatDuration(metadata.firstTokenMs)}` : ""}`, "muted"));
-  modal("Chat usage", "Done", () => {}, [usage, tokenUsageTable(true), ...details, ...logs]);
-  $("cancel").hidden = true;
+  threads.usage(state.session?.id, [usage, ...details]);
 };
 // The welcome composer is centered, so a tall picker can extend past the titlebar.
 function fitComposerMenus() {
@@ -3968,7 +4127,7 @@ menuBounds.observe($("composer"));
 menuBounds.observe($("chat"));
 const transientMenus = ["chat-actions", "project-picker", "model-picker", "permission-picker", "attachment-menu"].map($);
 document.addEventListener("keydown", (event) => {
-  if ($("dialog").open) return;
+  if ($("dialog").open || $("quick-dialog").open) return;
   const openMenu = transientMenus.find((menu) => menu.open);
   if (event.key === "Escape" && openMenu) {
     openMenu.open = false;
@@ -4058,6 +4217,40 @@ document.addEventListener("click", (event) => {
   }
 });
 
+const threads = mountThreads({ $, el, button, icon, field, modal, request, notice, state, activeProject, openSession,
+  refreshSessions, renderSessions, resetChat, runtimeLogo, runtimeNames, usageTable, tokenUsageTable, formatDuration });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
+});
+
+const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
+  syncProject: () => changeProject(),
+  chat: {
+    stream,
+    lock(active) {
+      if (active) state.tracking++;
+      state.busy = active;
+      $("run-status").textContent = active ? "Reviewing changes…" : "";
+      syncControls();
+    },
+    draft(prompt) {
+      show("chat");
+      const input = $("prompt");
+      // Keep any unsent work and require the ordinary composer submission.
+      const combined = [input.value, prompt].filter(Boolean).join("\n\n");
+      if (combined.length > input.maxLength) {
+        notice("Shorten the current draft before adding this fix prompt.");
+        return;
+      }
+      input.value = combined;
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+      input.setSelectionRange(input.value.length - prompt.length, input.value.length - prompt.length);
+      notice("Review the proposed fix prompt and any existing draft or attachments before sending.");
+    },
+  },
+});
+
 document.addEventListener("contextmenu", (event) => {
   const showMenu = window.penguinDesktop?.showContextMenu;
   if (!showMenu || !(event.target instanceof Element)) return;
@@ -4075,7 +4268,7 @@ document.addEventListener("contextmenu", (event) => {
     x = bounds.left;
     y = bounds.bottom;
   }
-  void showMenu({ x, y, actions }).catch((error) => notice(error.message));
+  void workbench.withMenu(() => showMenu({ x, y, actions })).catch((error) => notice(error.message));
 });
 
 void reloadBoot().then(async () => {

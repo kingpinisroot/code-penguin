@@ -259,6 +259,7 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
     }
     const stopped = await run({ prompt: "Stop", session }, async ({ type }, events) => {
       if (type === "message_delta") {
+        assert.equal((await request(`/api/sessions/${session}/runtime`, { runtime: "penguin" })).status, 409);
         const { data } = events.find(({ type: name }) => name === "started");
         assert.equal((await request("/api/stop", { id: data.id })).status, 200);
       }
@@ -279,6 +280,26 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       assert.equal(idOf(repeat), undefined);
       const recovered = await run({ prompt: "Recover", session });
       assert.equal(recovered.at(-1).data.code, 0);
+      const route = `/api/sessions/${session}/runtime`;
+      assert.equal((await request(route, { runtime: "penguin", permissionPreset: "full-access" })).status, 400);
+      const local = await (await request(route, { runtime: "penguin", permissionPreset: "full-access", confirmFullAccess: true })).json();
+      assert.equal(local.id, session);
+      assert.equal(local.settings.permissionPreset, "full-access");
+      assert.equal(local.settings.runtimeSelection, undefined);
+      assert.equal((await request(route, { runtime: "antigravity" })).status, 400);
+      const selection = { model: "fixture-agy", effort: "low" };
+      const target = await (await request(route, { runtime: "antigravity", runtimeSelection: selection, permissionPreset: "read-only" })).json();
+      assert.equal(target.id, session);
+      assert.deepEqual(target.runtimeSegments.map(({ runtime }) => runtime), ["codex", "penguin", "antigravity"]);
+      assert.deepEqual(target.runtimeSegments[0].settings.runtimeSelection, runtimeSelection);
+      assert.deepEqual(target.settings.runtimeSelection, selection);
+      assert.equal(target.settings.runtimeConfiguration.effort, "low");
+      assert.equal(target.settings.permissionPreset, "read-only");
+      assert.doesNotMatch(JSON.stringify(target), /threadId|fixture-mcp-secret/);
+      const next = await run({ session, prompt: "Set reasoning" });
+      assert.equal(next.find(({ type }) => type === "started").data.runtime, "antigravity");
+      assert.equal(next.at(-1).data.code, 0);
+      assert.ok(next.some(({ type, data }) => type === "message" && data.content === "Resumed existing thread."));
     }
   }
 });

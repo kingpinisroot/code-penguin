@@ -37,6 +37,10 @@ async function fixture(t) {
       }
       return;
     }
+    if (url.pathname === "/public") {
+      json(200, { jsonrpc: "2.0", id: 1, result: {} });
+      return;
+    }
     if (url.pathname === "/.well-known/oauth-protected-resource") {
       json(200, { resource: `${state.origin}/mcp`, authorization_servers: [state.origin] });
       return;
@@ -85,7 +89,8 @@ test("desktop completes an MCP OAuth flow and uses the stored token", { timeout:
     openExternal: async (target) => { opened.push(target); },
     preferences: {
       get: () => ({ mcp: {
-        fixture: { transport: "http", url: `${peer.origin}/mcp`, catalogId: "linear" },
+        fixture: { transport: "http", url: `${peer.origin}/mcp`, oauth: { clientId: "pre-registered-client", scopes: ["repo", "read:user"] } },
+        public: { transport: "http", url: `${peer.origin}/public` },
       } }),
       save: async () => {},
       key: async () => undefined,
@@ -108,10 +113,18 @@ test("desktop completes an MCP OAuth flow and uses the stored token", { timeout:
   const boot = await (await send("/api/bootstrap")).json();
   assert.equal(boot.mcp.find(({ name }) => name === "fixture").oauth, true);
   assert.equal(boot.mcp.find(({ name }) => name === "fixture").oauthStatus, "disconnected");
+  assert.equal(boot.mcp.find(({ name }) => name === "fixture").oauthClientId, "pre-registered-client");
+  assert.deepEqual(boot.mcp.find(({ name }) => name === "fixture").oauthScopes, ["repo", "read:user"]);
+  assert.equal(boot.mcp.find(({ name }) => name === "public").oauth, true,
+    "unlisted HTTP MCP servers can try OAuth discovery too");
+  assert.deepEqual(await (await send("/api/mcp/oauth/start", "POST", { name: "public" })).json(),
+    { connected: false, supported: false, authorizationRequired: false });
 
   const started = await (await send("/api/mcp/oauth/start", "POST", { name: "fixture" })).json();
   assert.equal(started.opened, true);
   assert.equal(opened[0], started.authorizationUrl);
+  assert.equal(new URL(started.authorizationUrl).searchParams.get("client_id"), "pre-registered-client");
+  assert.equal(new URL(started.authorizationUrl).searchParams.get("scope"), "repo read:user");
   const state = new URL(started.authorizationUrl).searchParams.get("state");
   assert.ok(state);
 
@@ -127,6 +140,10 @@ test("desktop completes an MCP OAuth flow and uses the stored token", { timeout:
   assert.equal(stored.get("fixture").refreshToken, "refresh-1");
   assert.equal((await (await send("/api/mcp/oauth/status?name=fixture")).json()).connected, true);
 
+  for (const route of ["/api/bootstrap", "/api/mcp/oauth/status?name=fixture"]) {
+    const body = await (await send(route)).text();
+    assert.doesNotMatch(body, /access-1|refresh-1|accessToken|refreshToken|clientSecret/);
+  }
   const tools = await send("/api/tools", "POST", { mcpServer: "fixture" });
   assert.equal(tools.status, 200);
   const events = (await tools.text()).trim().split("\n").map((line) => JSON.parse(line));
@@ -134,6 +151,13 @@ test("desktop completes an MCP OAuth flow and uses the stored token", { timeout:
   assert.ok(peer.authorization.includes("Bearer access-1"));
   assert.equal(peer.toolsCalls, 1);
 
+  stored.get("fixture").expiresAt = Date.now() - 1;
+  const expired = (await (await send("/api/bootstrap")).json()).mcp.find(({ name }) => name === "fixture");
+  assert.equal(expired.oauthStatus, "expired");
+  stored.get("fixture").expiresAt = Date.now() + 3600000;
+  stored.get("fixture").resource = peer.origin + "/another-server";
+  assert.equal((await (await send("/api/mcp/oauth/status?name=fixture")).json()).connected, false);
+  assert.equal((await (await send("/api/bootstrap")).json()).mcp.find(({ name }) => name === "fixture").oauthStatus, "disconnected");
   assert.equal((await send("/api/mcp/oauth?name=fixture", "DELETE")).status, 200);
   assert.equal(stored.size, 0);
 });

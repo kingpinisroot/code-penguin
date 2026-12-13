@@ -1,0 +1,186 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { appendSessionEvent, createSession, loadSession, messagesFromEvents } from "../../src/sessions/index.ts";
+import {
+  archiveThread, compactedMessages, compactThreadIdle, decodeCursor, deleteThread, forkThread, injectThreadMessage, isTurnBoundary,
+  listThreadPage, readThreadSummaries, revertThread, threadPickerDetail, threadUsageBreakdown, updateThreadMetadata, validateMetadataPatch,
+  validatePageOptions, childThreadIds,
+} from "../../src/sessions/threads.ts";
+import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
+
+async function home(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-threads-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function chat(penguinHome, title, turns = 2) {
+  const session = await createSession({ workspace: "/tmp/project", model: "m", penguinHome, title });
+  for (let index = 0; index < turns; index++) {
+    await appendSessionEvent(session, { type: "user", role: "user", content: `${title} question ${index}` });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: `${title} answer ${index}` });
+  }
+  return session;
+}
+
+test("pagination is keyset-stable, validated and filter-bound", async (t) => {
+  const penguinHome = await home(t);
+  for (let index = 0; index < 5; index++) await chat(penguinHome, `chat ${index}`, 1);
+  const first = await listThreadPage({ penguinHome, limit: 2 });
+  assert.equal(first.items.length, 2);
+  assert.equal(first.total, 5);
+  // A thread created between pages appears at the top and never shifts later pages.
+  await chat(penguinHome, "newcomer", 1);
+  const second = await listThreadPage({ penguinHome, limit: 2, cursor: first.nextCursor });
+  const third = await listThreadPage({ penguinHome, limit: 2, cursor: second.nextCursor });
+  const seen = [...first.items, ...second.items, ...third.items].map((item) => item.id);
+  assert.equal(new Set(seen).size, 5);
+  assert.equal(third.nextCursor, null);
+  assert.ok(!seen.includes((await listThreadPage({ penguinHome, limit: 1 })).items[0].id));
+  assert.throws(() => decodeCursor("not-a-cursor!", {}), /cursor/);
+  await assert.rejects(listThreadPage({ penguinHome, limit: 2, cursor: first.nextCursor, query: "chat" }), /different query/);
+  assert.throws(() => validatePageOptions({ limit: "1000" }), /limit/);
+  assert.throws(() => validatePageOptions({ archived: "maybe" }), /archived/);
+  const search = await listThreadPage({ penguinHome, query: "newcomer question" });
+  assert.deepEqual(search.items.map((item) => item.title), ["newcomer"]);
+  assert.equal(search.items[0].preview.firstPrompt, "newcomer question 0");
+  assert.equal(search.items[0].preview.lastMessage, "newcomer answer 0");
+});
+
+test("metadata: archive, pin, tags and unread state", async (t) => {
+  const penguinHome = await home(t);
+  const session = await chat(penguinHome, "meta", 1);
+  let [summary] = await readThreadSummaries({ penguinHome });
+  // A run appended events after creation, so the thread is unread until marked read.
+  assert.equal(summary.unread, true);
+  await updateThreadMetadata(session, { read: true });
+  [summary] = await readThreadSummaries({ penguinHome });
+  assert.equal(summary.unread, false);
+  await updateThreadMetadata(session, { read: false, pinned: true, tags: ["review", "slice a"] });
+  [summary] = await readThreadSummaries({ penguinHome });
+  assert.deepEqual([summary.unread, summary.pinned, summary.tags], [true, true, ["review", "slice a"]]);
+  await archiveThread({ id: session.id, archived: true, penguinHome });
+  assert.equal((await listThreadPage({ penguinHome })).total, 0);
+  assert.equal((await listThreadPage({ penguinHome, archived: "only" })).items[0].archived, true);
+  assert.throws(() => validateMetadataPatch({ tags: ["bad/tag"] }), /tags/);
+  assert.throws(() => validateMetadataPatch({ owner: "x" }), /Unknown field/);
+  // Writing events keeps header metadata.
+  await appendSessionEvent(session, { type: "user", role: "user", content: "later" });
+  [summary] = await readThreadSummaries({ penguinHome });
+  assert.deepEqual([summary.archived, summary.pinned, summary.preview.lastMessage], [true, true, "later"]);
+});
+
+test("fork copies a verbatim prefix at a turn boundary and records the checkpoint", async (t) => {
+  const penguinHome = await home(t);
+  const source = await chat(penguinHome, "source", 2);
+  await appendSessionEvent(source, { type: "assistant", role: "assistant", content: "", tool_calls: [{ id: "t1", name: "readFile", args: { path: "a" } }] });
+  // Indexes exclude the header line, as in every API.
+  const events = source.events.filter((event) => !(event.type === "meta" && event.id === source.id));
+  assert.equal(isTurnBoundary(events, 3), true);
+  assert.equal(isTurnBoundary(events, 4), false);
+  await assert.rejects(forkThread(source, { penguinHome, eventIndex: 4 }), /tool calls/);
+  const branch = await forkThread(source, { penguinHome, eventIndex: 1, checkpointId: "cp-1" });
+  const loaded = await loadSession({ id: branch.id, penguinHome });
+  assert.deepEqual(loaded.messages.map((message) => message.content), ["source question 0", "source answer 0"]);
+  const summaries = await readThreadSummaries({ penguinHome });
+  const summary = summaries.find((item) => item.id === branch.id);
+  assert.deepEqual([summary.parentSessionId, summary.branchType, summary.checkpointId, summary.unread], [source.id, "fork", "cp-1", false]);
+  assert.deepEqual(childThreadIds(source.id, summaries), [branch.id]);
+  // Whole-chat fork stops before the unresolved tool call.
+  const whole = await loadSession({ id: (await forkThread(source, { penguinHome })).id, penguinHome });
+  assert.equal(whole.messages.length, 4);
+  await assert.rejects(forkThread(source, { penguinHome, eventIndex: 0, checkpointId: "../etc" }), /checkpoint/);
+});
+
+test("revert hides later turns non-destructively; inject appends without a run", async (t) => {
+  const penguinHome = await home(t);
+  const session = await chat(penguinHome, "revert", 3);
+  await assert.rejects(revertThread(session, 1), /visible user message/);
+  const result = await revertThread(session, 2);
+  assert.deepEqual(result, { revertedEvents: 4, prompt: "revert question 1" });
+  const reloaded = await loadSession({ id: session.id, penguinHome });
+  assert.equal(reloaded.events.length, 6);
+  // Reverted turns stay in the file but leave the visible transcript.
+  assert.equal(reloaded.messages.filter((message) => message.role === "user").length, 1);
+  const detail = threadPickerDetail(reloaded, (await readThreadSummaries({ penguinHome }))[0], []);
+  assert.deepEqual(detail.recent.map((item) => item.text), ["revert question 0", "revert answer 0"]);
+  assert.equal(detail.canRedo, true);
+  const injected = await injectThreadMessage(reloaded, { role: "user", content: "Context: the API is frozen." });
+  assert.equal(injected.eventIndex, 6);
+  assert.equal(reloaded.events.at(-1).injected.source, "api");
+  await appendSessionEvent(reloaded, { type: "assistant", role: "assistant", content: "", tool_calls: [{ id: "t", name: "grep", args: {} }] });
+  await assert.rejects(injectThreadMessage(reloaded, { role: "user", content: "x" }), /tool calls/);
+  await assert.rejects(injectThreadMessage(reloaded, { role: "system", content: "x" }), /role/);
+});
+
+test("idle compaction records a safe boundary that resumed runs honor", async (t) => {
+  const penguinHome = await home(t);
+  const session = await chat(penguinHome, "idle", 6);
+  const notIdle = await compactThreadIdle(session, { penguinHome, keepMessages: 4, idleMinutes: 10 });
+  assert.deepEqual(notIdle, { status: "skipped", reason: "not-idle" });
+  const later = new Date(Date.now() + 60 * 60_000);
+  const result = await compactThreadIdle(session, { penguinHome, keepMessages: 3, idleMinutes: 10, now: later, focus: "keep decisions" });
+  assert.equal(result.status, "compacted");
+  // keep=3 starts mid-turn; the boundary moves forward to the next user message.
+  assert.equal(result.boundary.boundaryEventIndex, 10);
+  assert.equal(result.boundary.droppedMessages, 10);
+  const reloaded = await loadSession({ id: session.id, penguinHome });
+  const compacted = compactedMessages(messagesFromEvents, reloaded.events, 0);
+  assert.deepEqual(compacted.messages.map((message) => message.content), ["idle question 5", "idle answer 5"]);
+  assert.deepEqual(compacted.prior, { droppedMessages: 10, focus: "keep decisions" });
+  // The transcript itself is unchanged.
+  assert.equal(reloaded.messages.length, 12);
+  assert.deepEqual(await compactThreadIdle(reloaded, { penguinHome, keepMessages: 3, now: later }), { status: "skipped", reason: "already-compacted" });
+  const lease = await claimSessionRun(penguinHome, session.id, "busy-run");
+  try {
+    await assert.rejects(compactThreadIdle(reloaded, { penguinHome, keepMessages: 2, force: true }), /active run/);
+  } finally { await lease.release(); }
+});
+
+test("delete requires explicit descendant semantics and refuses busy threads", async (t) => {
+  const penguinHome = await home(t);
+  const root = await chat(penguinHome, "root", 1);
+  const child = await forkThread(root, { penguinHome, eventIndex: 1 });
+  const grandchild = await forkThread(await loadSession({ id: child.id, penguinHome }), { penguinHome, eventIndex: 1 });
+  const other = await chat(penguinHome, "other", 1);
+  await assert.rejects(deleteThread({ id: root.id, descendants: "maybe", penguinHome }), /descendants/);
+  const lease = await claimSessionRun(penguinHome, grandchild.id, "running");
+  await assert.rejects(deleteThread({ id: root.id, descendants: "delete", penguinHome }), /active run/);
+  await lease.release();
+  assert.equal((await readThreadSummaries({ penguinHome })).length, 4);
+  const detached = await deleteThread({ id: root.id, descendants: "detach", penguinHome });
+  assert.deepEqual(detached, { deleted: [root.id], detached: [child.id] });
+  const childSummary = (await readThreadSummaries({ penguinHome })).find((item) => item.id === child.id);
+  assert.equal(childSummary.parentSessionDeleted, true);
+  const cascade = await deleteThread({ id: child.id, descendants: "delete", penguinHome });
+  assert.deepEqual(cascade.deleted, [child.id, grandchild.id]);
+  assert.deepEqual((await readThreadSummaries({ penguinHome })).map((item) => item.id), [other.id]);
+  const runs = await fs.readdir(path.join(penguinHome, "runs")).catch(() => []);
+  assert.deepEqual(runs.filter((name) => name.includes(grandchild.id)), []);
+  await assert.rejects(deleteThread({ id: root.id, descendants: "detach", penguinHome }), /not found/);
+});
+
+test("usage breakdown keeps reported, estimated, cache, cost and attribution separate", () => {
+  const events = [
+    { type: "user", role: "user", content: "q", timestamp: "t0" },
+    { type: "meta", timestamp: "t1", provider: "anthropic", model: "m1", runtime: "penguin",
+      runUsageDetails: { reported: { promptTokens: 100, completionTokens: 10, cachedInputTokens: 80 }, estimated: {} },
+      runCache: { readTokens: 80, writeTokens: 0, reportedResponses: 1, unreportedResponses: 0, hitRate: 0.44 },
+      runCost: { status: "priced", currency: "USD", amount: 0.5, pricedResponses: 1, unpricedResponses: 0, reasons: [], priceSource: "user-config" },
+      runAttribution: { version: 1, basis: "estimated-context", runtime: "penguin", requests: 1,
+        entries: [{ key: "mcp:github", kind: "mcp", id: "github", calls: 2, errors: 0, durationMs: 5, schemaTokens: 10, instructionTokens: 0, resultTokens: 50 }] } },
+    { type: "meta", timestamp: "t2", provider: "codex", runtime: "codex", runUsageDetails: { reported: {}, estimated: { promptTokens: 40 } } },
+    { type: "meta", timestamp: "t3", runUsage: { promptTokens: 7 } },
+  ];
+  const breakdown = threadUsageBreakdown(events);
+  assert.equal(breakdown.runs.length, 3);
+  assert.deepEqual(breakdown.runs.map((run) => run.runtime), ["penguin", "codex", "penguin"]);
+  assert.deepEqual(breakdown.cache, { readTokens: 80, writeTokens: 0, reportedRuns: 1, unreportedRuns: 2 });
+  assert.deepEqual(breakdown.cost, { status: "partial", currency: "USD", amount: 0.5, pricedRuns: 1, unpricedRuns: 2 });
+  assert.equal(breakdown.attribution[0].resultTokens, 50);
+  assert.equal(breakdown.totals.reported.promptTokens, 100);
+  assert.equal(breakdown.totals.legacy.promptTokens, 7);
+});

@@ -1,0 +1,641 @@
+# Desktop workbench contract
+
+This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, live refresh, inline change artifacts in chat, reveal/open file actions and an embedded browser. There is no terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` and `preload.cjs`.
+
+Everything here is read-only. No endpoint or bridge method stages, unstages, commits, resets, checks out or otherwise changes the repository, and none writes to the workspace. "Viewed" markers in the changeset review are renderer state; the server does not store them.
+
+Contents:
+
+- HTTP API: tree, file, preview, Git status, diff, changeset, log and blame
+- Live refresh: `GET /api/workbench/events`
+- Inline change artifacts in chat
+- Reveal and open: `window.penguinDesktop.workbench`
+- Embedded browser: `window.penguinDesktop.browser`
+
+## HTTP API
+
+All endpoints are `GET` requests to the local desktop server and need the usual `X-Penguin-Token` header. They are read-only: nothing writes to the workspace, the index or the repository.
+
+**Workspace.** Each request uses the run workspace of the active project, the same folder agent runs use. A project without a workspace falls back to the workspace the desktop launched with. Pass `projectId=<id>` to target another project; an unknown ID returns 404. Every success response includes `projectId`, so a response that arrives after a project switch can be discarded.
+
+**Paths.** Every `path` is workspace-relative and uses `/` separators. The root is `""`. Leading `./`, `.` segments and repeated slashes are normalized away. Responses never contain absolute paths. Requests are rejected for:
+
+- an absolute path or one starting with `~` (`invalid_path`)
+- control characters or more than 4096 characters (`invalid_path`)
+- any `..` segment, even one that would resolve back inside (`outside_workspace`)
+
+**Symlinks.** The server follows symlinks and checks the final target. A link whose target is outside the workspace, protected or broken is left out of the tree and returns an error if requested. A link to a location inside the workspace is listed with `symlink: true` under the link's own path. Symlinked folders are never expanded inline; request them with `?path=<link path>`.
+
+**Protected paths** are hidden from every listing and return `denied` when requested. They come from the sandbox deny list: `.env`, `.env.*` (except `.env.example`), `.ssh`, `.gnupg`, `.aws`, `.kube`, `.netrc`, `.npmrc`, `.docker`, `.git-credentials`, `.pypirc`, `.codex`, the Penguin state directory, and any user or project `sandbox.denyPaths`. The file and diff endpoints also refuse `.git` internals.
+
+The file endpoint also refuses files with more than one hard link, because a hard link can expose a protected file under another name.
+
+**Excluded folders** are left out of the tree, and requesting one with `tree?path=` returns `excluded`: `.git`, `node_modules`, `dist`, `.penguin`, `.hg`, `.svn`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache`, `.cache`, `.vite`, `coverage`, `.nyc_output`, `__pycache__`, `.venv`, `venv`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.gradle`, `.terraform`, `.direnv`, `bower_components`, `target`, `build`, `out`.
+
+Files inside an excluded folder, other than `.git`, can still be opened with `/api/workspace/file`. This lets a tracked file in, for example, `build/` open from the Git list.
+
+### Errors
+
+Errors use an HTTP status and this body:
+
+```ts
+{ error: string; code: WorkbenchErrorCode; details?: Record<string, unknown> }
+```
+
+`error` is a readable message that can be shown to the user. Base UI behavior on `code`. Bad or missing tokens and unknown projects return the server's usual `{ error }` body, with no `code`.
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
+| `invalid_path` | 400 | Missing, empty, absolute, `~`, too long or contains control characters |
+| `invalid_parameter` | 400 | Bad `depth`, `staged`, `limit`, `cursor`, `fingerprint`, `revision`, `startLine` or `lineCount`; `details.parameter` names it |
+| `outside_workspace` | 403 | `..` segment, or the path or its symlink target is outside the workspace |
+| `denied` | 403 | Protected path, `.git` internals, a hard-linked file or an unreadable file |
+| `excluded` | 403 | Tree request for a generated or dependency folder |
+| `not_found` | 404 | The path does not exist (diff: it does not exist and has no Git change) |
+| `not_a_directory` | 400 | Tree request for a file |
+| `not_a_file` | 400 | File or diff request for a folder; file request for a socket, FIFO or device |
+| `binary_file` | 415 | Contains a NUL byte or is not valid UTF-8; `details.size` |
+| `file_too_large` | 413 | Over the limit; `details: { size, limit }` |
+| `not_a_git_repository` | 409 | Diff requested in a workspace that is not a Git repository |
+| `git_unavailable` | 503 | `git` is not installed or not on `PATH` |
+| `git_timeout` | 504 | A Git command took longer than 10 s; `details.limit` in ms |
+| `git_failed` | 500 | Git returned an error, such as a repository owned by another user (`safe.directory`) |
+| `unsupported_preview` | 415 | Preview of a format outside the allowlist, or content that does not match its extension; `details.supported` lists extensions |
+| `unknown_revision` | 404 | Log or blame `revision` does not name a commit |
+| `untracked_file` | 409 | Blame of a file Git does not track yet |
+| `changeset_changed` | 409 | Changeset `fingerprint` no longer matches; restart from the first page |
+| `too_many_streams` | 429 | Event stream cap reached; `details.limit` |
+| `watch_unavailable` | 503 | The workspace folder cannot be watched (for example, the OS watch limit is exhausted) |
+| `not_active_project` | 409 | Reveal/open for a project that is not the active one (bridge only) |
+| `unsafe_to_open` | 403 | Open requested for an executable or launcher file (bridge only) |
+
+### Limits
+
+| Limit | Value |
+| --- | --- |
+| Path length | 4096 characters |
+| Tree `depth` | default 1, maximum 4 |
+| Tree entries per response, across all levels | 2000 |
+| File size | 1 MiB (1,048,576 bytes) |
+| Git command runtime | 10 s per command |
+| Git status files | 2000 (raw output capped at 4 MiB) |
+| Diff patch | 512 KiB |
+| Preview file | 10 MiB (10,485,760 bytes) |
+| Changeset page | default 20 files, maximum 50 |
+| Changeset patch per file and side | 64 KiB |
+| Changeset patch text per page | 1 MiB (at least one file is always returned) |
+| Log page | default 50 commits, maximum 100; body 4096 bytes per commit; raw output 2 MiB |
+| Blame page | default 500 lines, maximum 2000; working-tree file 5 MiB; raw output 4 MiB |
+
+Responses echo the limits that apply to them in `limits`.
+
+### `GET /api/workspace/tree?path=<relative-dir>&depth=<1-4>`
+
+`path` defaults to the workspace root. `depth` is the number of levels to load; `1` returns direct children only.
+
+```ts
+interface TreeResponse {
+  projectId: string;
+  path: string;                // normalized requested directory; "" for the root
+  depth: number;
+  entries: TreeEntry[];
+  truncated: boolean;          // the 2000-entry limit was reached
+  limits: { maxDepth: 4; maxEntries: 2000 };
+}
+interface TreeEntry {
+  name: string;
+  path: string;                // workspace-relative; for a symlink, the link's own path
+  type: "file" | "directory";  // a symlink reports its target's type
+  symlink: boolean;
+  size?: number;               // bytes; files only
+  children?: TreeEntry[];      // directories loaded in this response; see below
+}
+```
+
+Directories are listed before files, and each group is sorted by name. Sockets, FIFOs, devices and names containing control characters are left out.
+
+`children` is present, possibly as `[]`, when the response loaded that directory. When it is absent, the directory has not been loaded yet. That happens beyond `depth`, for symlinked folders, and for folders that were not reached before the entry limit. To load one, request `?path=<entry.path>`. The tree is filled breadth-first, so when `truncated` is true the deepest levels are missing first, and the directory being read when the limit was reached may be partial. A good approach is to fetch `depth=1` or `2` and load more as folders are expanded.
+
+### `GET /api/workspace/file?path=<relative-file>`
+
+```ts
+interface FileResponse {
+  projectId: string;
+  path: string;                // normalized; the requested path even if it goes through a symlink
+  name: string;
+  size: number;                // bytes
+  modifiedAt: string;          // ISO 8601
+  language: string | null;     // highlight.js language guessed from the name, e.g. "typescript"
+  encoding: "utf-8";
+  eol: "lf" | "crlf" | "mixed" | "none";
+  lineCount: number;           // 0 for an empty file; a final newline does not add a line
+  content: string;             // full text, never partial
+  limits: { maxBytes: 1048576 };
+}
+```
+
+The endpoint returns only regular UTF-8 text files of 1 MiB or less. A leading byte-order mark is removed. Use `modifiedAt` and `size` to tell whether a reopened file changed.
+
+### `GET /api/workspace/preview?path=<relative-file>`
+
+Returns the raw bytes of an image or PDF for previewing. It is not JSON. Markdown, SVG, HTML and every other text format stay in `/api/workspace/file` as plain text; the backend never renders them.
+
+| Extension | `Content-Type` | Kind |
+| --- | --- | --- |
+| `png` | `image/png` | `image` |
+| `jpg`, `jpeg` | `image/jpeg` | `image` |
+| `gif` | `image/gif` | `image` |
+| `webp` | `image/webp` | `image` |
+| `avif` | `image/avif` | `image` |
+| `bmp` | `image/bmp` | `image` |
+| `ico` | `image/x-icon` | `image` |
+| `pdf` | `application/pdf` | `pdf` |
+
+The extension (case-insensitive) chooses the format, and the file's leading bytes must match that format's signature. A mismatch returns `unsupported_preview`, so a renamed HTML or SVG file is never served. Files are read with the same checks as the file endpoint: protected paths, symlink targets, hard links, regular files only, and at most 10 MiB (`file_too_large` above it).
+
+Success response headers:
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | From the table above, never sniffed (`X-Content-Type-Options: nosniff`) |
+| `Content-Length` | Size in bytes |
+| `Content-Security-Policy` | `default-src 'none'; sandbox` |
+| `Content-Disposition` | `attachment` |
+| `Cross-Origin-Resource-Policy` | `same-origin` |
+| `X-Frame-Options` | `DENY` |
+| `Cache-Control` | `no-store` |
+| `X-Penguin-Project-Id` | Project ID, URI-encoded (`decodeURIComponent`) |
+| `X-Penguin-Preview-Kind` | `image` or `pdf` |
+| `X-Penguin-Modified-At` | ISO 8601 modification time |
+
+Errors use the usual JSON error body, so check `response.ok` before reading bytes.
+
+**Consuming previews.** The token header means the URL cannot be used directly as an `<img src>`. Fetch the bytes and use a blob URL:
+
+```js
+const response = await fetch(`/api/workspace/preview?path=${encodeURIComponent(path)}`, { headers: { "X-Penguin-Token": token } });
+if (!response.ok) throw await response.json();
+const url = URL.createObjectURL(await response.blob());
+image.src = url;            // the app CSP allows img-src blob:
+// URL.revokeObjectURL(url) when the preview is replaced or closed
+```
+
+- Images: show them only in `<img>` or draw them to a `<canvas>`. Never insert them with `innerHTML`, `<object>`, `<embed>` or `<iframe>`.
+- PDF: the app CSP blocks frames and objects, and Electron's built-in PDF plugin is not enabled, so a blob URL cannot be framed. Render the `ArrayBuffer` with a renderer-side viewer such as pdf.js (worker and scripts from `'self'`), or offer `penguinDesktop.workbench.openFile` to open it in the system viewer.
+- Do not navigate the app window or the embedded browser to a preview URL. If it happens anyway, the response is a sandboxed, non-framable download.
+
+### `GET /api/git/status`
+
+```ts
+interface GitStatusResponse {
+  projectId: string;
+  repository: boolean;         // false: not a Git workspace; branch null, files []
+  branch: null | {
+    head: string | null;       // branch name; null when detached
+    oid: string | null;        // commit id; null before the first commit
+    upstream: string | null;
+    ahead: number | null;      // null without an upstream
+    behind: number | null;
+  };
+  files: GitStatusEntry[];     // Git's order: tracked changes by path, then untracked by path
+  counts: { staged: number; unstaged: number; untracked: number; conflicted: number };
+  truncated: boolean;          // more than 2000 files, or output over 4 MiB
+  limits: { maxFiles: 2000 };
+}
+type GitStatusCode = "." | "M" | "T" | "A" | "D" | "R" | "C" | "U" | "?";
+interface GitStatusEntry {
+  path: string;                // relative to the workspace, not the repository root
+  origPath: string | null;     // source of a rename or copy, when inside the workspace and not protected
+  index: GitStatusCode;        // staged column ("." = unchanged, "?" = untracked)
+  worktree: GitStatusCode;     // unstaged column
+  kind: "modified" | "added" | "deleted" | "renamed" | "copied" | "typechange" | "untracked" | "conflicted";
+  staged: boolean;             // index !== "."  (false for conflicts)
+  unstaged: boolean;           // worktree !== "."  (false for conflicts)
+  untracked: boolean;
+  conflicted: boolean;
+  submodule: boolean;
+}
+```
+
+The `index` and `worktree` letters work directly as badges. Use the booleans for the Staged, Changes and Untracked filters. A file can be both `staged` and `unstaged`; show it in both lists. `counts` are computed from the returned `files`.
+
+Untracked files are listed one by one; folders are not collapsed. Ignored files and protected paths are left out. If the workspace is a subfolder of a larger repository, only changes inside the workspace are reported, with workspace-relative paths. Submodule working trees are not scanned, so only submodule commit changes appear.
+
+### `GET /api/git/diff?path=<relative-file>&staged=<true|false>`
+
+`staged` accepts `true`, `1`, `false`, `0` or an empty value, and defaults to `false`. With `false`, the diff compares the working tree with the index. With `true`, it compares the index with `HEAD`.
+
+```ts
+interface GitDiffResponse {
+  projectId: string;
+  path: string;
+  staged: boolean;
+  status: GitStatusEntry | null;  // null: the file has no changes
+  binary: boolean;
+  truncated: boolean;             // patch cut at a line boundary at 512 KiB
+  additions: number | null;       // null when binary or truncated
+  deletions: number | null;
+  patch: string;                  // unified diff with "diff --git" headers; "" when nothing differs
+  limits: { maxBytes: 524288 };
+}
+```
+
+| Case | Result |
+| --- | --- |
+| Modified or typechange | Normal unified diff |
+| Deleted file | Diff with `deleted file mode`; the path does not need to exist |
+| Untracked file, `staged=false` | Diff against an empty file (`new file mode`) |
+| Untracked file, `staged=true` | Empty `patch`, with `status` set |
+| Staged rename, `staged=true` | Diff includes `rename from` and `rename to` |
+| Unstaged change requested with `staged=true`, or the reverse | `patch: ""`, `additions: 0`, `deletions: 0` |
+| Conflicted file, `staged=false` | Git's combined diff |
+| Binary file | `binary: true`; `patch` holds only Git's `Binary files … differ` header |
+| Unchanged existing file | `status: null`, `patch: ""` |
+| Path that does not exist and is unchanged | 404 `not_found` |
+
+Paths are passed to Git literally, so `*.ts` names a file called `*.ts` and is not a glob.
+
+### `GET /api/git/changes?cursor=&limit=&fingerprint=`
+
+The whole changeset, one bounded page at a time: every file from `/api/git/status`, in the same order, with its staged and unstaged diffs. There is no aggregate patch.
+
+| Parameter | Meaning |
+| --- | --- |
+| `limit` | Files per page, 1–50, default 20 |
+| `cursor` | `nextCursor` from the previous page; omit for the first page |
+| `fingerprint` | `fingerprint` from the first page; optional, but send it with every later page |
+
+```ts
+interface ChangesetResponse {
+  projectId: string;
+  repository: boolean;            // false: not a Git workspace; files [] and fingerprint null
+  branch: GitStatusResponse["branch"];
+  counts: GitStatusResponse["counts"];   // for the whole changeset
+  totalFiles: number;             // files in the whole changeset (at most 2000)
+  fingerprint: string | null;     // 64 hex characters; see below
+  offset: number;                 // index of files[0] in the whole changeset
+  files: ChangesetFile[];
+  nextCursor: string | null;      // null on the last page
+  statusTruncated: boolean;       // the status listing itself hit 2000 files or 4 MiB
+  limits: { maxFiles: 2000; defaultPageSize: 20; maxPageSize: 50; maxPatchBytesPerFile: 65536; maxPageBytes: 1048576 };
+}
+interface ChangesetFile {
+  entry: GitStatusEntry;          // as in /api/git/status
+  staged: FileDiff | null;        // index vs HEAD; null when entry.staged is false
+  unstaged: FileDiff | null;      // worktree vs index; untracked: vs empty file; conflicted: combined diff
+}
+interface FileDiff {
+  binary: boolean;
+  truncated: boolean;             // patch cut at a line boundary at 64 KiB
+  additions: number | null;       // null when binary or truncated
+  deletions: number | null;
+  patch: string;                  // same format as /api/git/diff
+}
+```
+
+A page ends at `limit` files, or earlier when the patch text would pass 1 MiB. Every page contains at least one file, so paging always moves forward. The diff for a single side is capped at 64 KiB; use `/api/git/diff` (512 KiB) to show more of one file.
+
+The `fingerprint` hashes the `HEAD` commit and the list of paths with their status letters. When later pages are requested with it and the changeset has changed in between (a file was added, removed, staged, renamed or committed), the server returns 409 `changeset_changed`. Start again from the first page. Edits that only change content within a file do not alter the fingerprint; a `git_changed` or `workspace_changed` event is the signal to reload diffs already shown.
+
+Protected files and protected rename sources are left out, as in `/api/git/status`.
+
+The AI Review Workbench reuses this endpoint's files, patches and `fingerprint`; its routes and findings format are in `docs/REVIEW_CONTRACT.md`.
+
+### `GET /api/git/log?path=&revision=&cursor=&limit=`
+
+Commits reachable from a revision, newest first, optionally limited to one path.
+
+| Parameter | Meaning |
+| --- | --- |
+| `path` | Workspace-relative file or folder; omit for the whole workspace. A file's history follows renames (`--follow`). |
+| `revision` | Branch, tag or commit to start from; default `HEAD` |
+| `limit` | Commits per page, 1–100, default 50 |
+| `cursor` | `nextCursor` from the previous page. It pins the starting commit, so new commits do not shift later pages; `revision` is ignored when a cursor is given. |
+
+```ts
+interface GitLogResponse {
+  projectId: string;
+  path: string | null;            // normalized path filter
+  revision: string | null;        // resolved commit id; null when the branch has no commits yet
+  commits: GitCommit[];
+  nextCursor: string | null;      // "<commit id>.<skip>"; treat as opaque
+  limits: { defaultPageSize: 50; maxPageSize: 100; maxBodyBytes: 4096 };
+}
+interface GitCommit {
+  oid: string;                    // full commit id (40 hex, or 64 for SHA-256 repositories)
+  parents: string[];
+  author: { name: string; email: string; date: string };     // ISO 8601
+  committer: { name: string; email: string; date: string };
+  subject: string;
+  body: string;                   // message after the subject, cut at 4096 bytes
+  bodyTruncated: boolean;
+}
+```
+
+A path that no longer exists, such as a deleted file, is accepted when it was inside the workspace, and its history is returned. A path that never existed returns an empty `commits` list. Untracked files also return an empty list. If the workspace is a subfolder of a larger repository, the whole-workspace log is limited to that folder. Signatures, decorations, mailmap and display settings from the repository configuration are not applied. Commit messages and names are author-controlled text; render them as text.
+
+### `GET /api/git/blame?path=&revision=&startLine=&lineCount=`
+
+Who last changed each line of a file, a range at a time.
+
+| Parameter | Meaning |
+| --- | --- |
+| `path` | Workspace-relative file; required |
+| `revision` | Commit to blame at. Omit it to blame the working-tree file, including uncommitted lines. |
+| `startLine` | First line, 1-based, default 1 |
+| `lineCount` | Lines per page, 1–2000, default 500 |
+
+```ts
+interface GitBlameResponse {
+  projectId: string;
+  path: string;
+  revision: string | null;        // resolved commit id; null for the working tree
+  startLine: number;
+  lines: BlameLine[];
+  commits: Record<string, BlameCommit>;  // keyed by oid; only commits used on this page
+  nextStartLine: number | null;   // pass as startLine for the next page; null at the end
+  truncated: boolean;             // Git's output passed 4 MiB; the page ends early
+  limits: { defaultLineCount: 500; maxLineCount: 2000; maxFileBytes: 5242880 };
+}
+interface BlameLine {
+  line: number;                   // line number in the blamed file
+  oid: string;                    // all zeros for uncommitted lines
+  originalLine: number;           // line number in originalPath at oid
+  originalPath: string | null;    // workspace-relative; null when outside the workspace
+  uncommitted: boolean;
+  content: string;                // line text without the newline
+}
+interface BlameCommit {
+  oid: string;
+  author: { name: string; email: string; date: string; timezone: string };    // timezone like "+0100"
+  committer: { name: string; email: string; date: string; timezone: string };
+  summary: string;
+  boundary: boolean;              // first commit of the history
+  previous: { oid: string; path: string } | null;   // where the lines came from before oid
+}
+```
+
+| Case | Result |
+| --- | --- |
+| Untracked file | 409 `untracked_file` |
+| Deleted file, no `revision` | 404 `not_found`; pass a `revision` where it still existed |
+| File missing at `revision` | 404 `not_found` |
+| Binary file | 415 `binary_file` |
+| Working-tree file over 5 MiB | 413 `file_too_large` |
+| Folder | 400 `not_a_file` |
+| `startLine` past the end | 400 `invalid_parameter` with `details: { parameter: "startLine", lineCount }` |
+| Empty file | `lines: []`, `nextStartLine: null` |
+| Symlink | 400 `invalid_path`; history is by real path, so blame the target |
+
+**Revision input.** `revision` accepts branch, tag and commit names: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit, at most 200 characters, optionally followed by up to eight `~N` or `^N` suffixes. Ranges (`..`), reflog syntax (`@{…}`), `:path` syntax, options and whitespace are rejected with `invalid_parameter`. The name is resolved with `git rev-parse --verify --end-of-options <name>^{commit}`; only the resulting commit id is passed to `log` or `blame`. Unknown names return 404 `unknown_revision`.
+
+Log and blame paths go through the same validation as the other endpoints, plus: `.git` internals and protected paths return `denied`, and a path through a symlink returns `invalid_path`.
+
+### Git safety
+
+Git runs via `spawn("git", args)` with no shell. User input is passed only as a pathspec after `--`, or as a validated revision through `rev-parse --end-of-options`, and is never used to build a command string. Git runs in the workspace with these settings:
+
+- All inherited `GIT_*` environment variables are removed.
+- `GIT_OPTIONAL_LOCKS=0`, so a read never refreshes the index.
+- `GIT_LITERAL_PATHSPECS=1`.
+- `GIT_TERMINAL_PROMPT=0`.
+
+- `LC_ALL=C`, so error messages can be recognized.
+
+Repository settings that could run programs or change output are disabled: `-c core.fsmonitor=false`, `core.untrackedCache=false`, `core.quotePath=false`, `color.ui=false` and `log.showSignature=false`, plus `--no-ext-diff` and `--no-textconv` on diffs and `--no-show-signature` on logs. Each command is killed after 10 s or when it passes its output limit. Git's stderr is never returned, because it can contain absolute paths.
+
+## Live refresh: `GET /api/workbench/events`
+
+A long-lived stream of change notifications for one project. `EventSource` cannot send the token header, so this is a streaming `fetch`. The response is `application/x-ndjson`: one JSON object per line.
+
+```js
+const response = await fetch(`/api/workbench/events?projectId=${encodeURIComponent(id)}`,
+  { headers: { "X-Penguin-Token": token }, signal: controller.signal });
+if (!response.ok) throw await response.json();   // 429 too_many_streams, 503 watch_unavailable, 404 …
+const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+let buffer = "";
+for (;;) {
+  const { value, done } = await reader.read();
+  if (done) break;                                  // stream ended: see "Reconnecting"
+  buffer += value;
+  const lines = buffer.split("\n");
+  buffer = lines.pop();
+  for (const line of lines) if (line) handle(JSON.parse(line));
+}
+```
+
+`projectId` is optional and defaults to the active project. The stream watches that project's run workspace, the same folder the other endpoints use. Abort the controller to close it.
+
+Every event has `type`, `projectId` and `seq`, a counter that starts at 1 for each stream.
+
+```ts
+type WorkbenchEvent = { projectId: string; seq: number } & (
+  | { type: "ready"; watchedDirectories: number; limited: boolean; degraded: boolean; git: boolean;
+      limits: { maxDirectories: 2000; debounceMs: 250; maxDelayMs: 1000; maxPathsPerEvent: 200; maxStreams: 8; pingMs: 25000 } }
+  | { type: "workspace_changed"; directories: string[]; paths: string[]; overflow: boolean }
+  | { type: "git_changed" }
+  | { type: "watch_status"; watchedDirectories: number; limited: boolean; degraded: boolean }
+  | { type: "active_project_changed"; activeProjectId: string | null }
+  | { type: "ping" }
+  | { type: "closed"; reason: "workspace_removed" | "project_removed" | "workspace_changed" | "shutdown" }
+);
+```
+
+| Event | Meaning and what to do |
+| --- | --- |
+| `ready` | Always first. `git` is true when the repository's index, `HEAD` and branch refs are watched. |
+| `workspace_changed` | Files or folders were created, changed, renamed or deleted. `directories` are the folders whose listings may have changed (`""` is the root); reload those tree nodes if they are expanded. `paths` are the entries that changed; reload an open file or preview whose path is listed. All paths are workspace-relative and sorted. With `overflow: true`, the lists were cut at 200 entries: reload everything visible. Also refresh Git status, because a workspace change usually changes status too. |
+| `git_changed` | The index, `HEAD` or a local branch changed, for example after `git add`, a commit or a checkout outside the app. Refresh Git status, open diffs, the changeset and history. |
+| `watch_status` | `limited` became true (the 2000-folder cap or the OS watch limit was reached; some folders are not watched) or `degraded` became true (a watcher failed). Keep the stream, but show manual refresh, and refresh on focus. |
+| `active_project_changed` | The active project changed. This stream keeps watching its own project; switch streams if the workbench follows the active project. Reveal/open only work for the active project. |
+| `ping` | Keep-alive every 25 s. Treat 60 s without any line as a dead connection. |
+| `closed` | Last event before the server ends the stream. `workspace_removed`: the folder was deleted. `project_removed`: the project was deleted. `workspace_changed`: the project now points to another folder; reconnect. `shutdown`: the app is closing. |
+
+Bursts are debounced: events are sent 250 ms after the last file-system change, and at most 1 s after the first change of a continuous burst. One burst produces at most one `workspace_changed` followed by at most one `git_changed`.
+
+**What is watched.** Each real folder in the workspace has its own non-recursive watcher. Folders are added breadth-first up to 2000 per workspace. New folders are picked up as they appear, and deleted folders are dropped. Protected paths, excluded folders (the tree's list, including `.git` and `node_modules`) and names with control characters are neither watched nor reported. Symlinks are reported when they change but never followed, so nothing outside the workspace is watched. Inside `.git`, only the Git directory itself and `refs/heads` are watched, ignoring `*.lock` files. In a linked worktree, branch refs live in the main repository and are not watched; `HEAD` and the index still are. Changes inside excluded folders such as `node_modules`, `dist` and `build` are not reported.
+
+Streams for the same workspace share one set of watchers. Watchers are released when the last stream closes. At most 8 streams can be open per app; one per window is enough.
+
+**Reconnecting.** Events that happen while no stream is open are lost. After any disconnection (the read ends without a `closed` event, a network error, or a `ping` timeout), reconnect with backoff, for example 1 s, 2 s, 4 s and so on up to 30 s. After the new `ready`, refetch the tree nodes, Git status and open files that are visible. After `closed`:
+
+- `workspace_changed`: reconnect immediately.
+- `project_removed` or `workspace_removed`: do not reconnect until the user selects a project.
+- `shutdown`: do not reconnect.
+
+A 429 means other streams are still open; close unused ones and retry with backoff. A 503 `watch_unavailable` means live refresh is not possible for this workspace; fall back to manual refresh.
+
+## Inline change artifacts in chat
+
+When the agent changes files with the built-in `writeFile`, `editFile` or `applyPatch` tools, the tool result message carries a structured, bounded diff of what actually changed on disk. It is computed from before and after snapshots of each target file, not from the tool's arguments, so it shows the real result: a failed or refused call has no artifact.
+
+Where artifacts appear:
+
+- Live: on `message` events of `/api/run` with `role: "tool"`, as `data.changes`.
+- Saved chats: on tool events in `GET /api/sessions/:id`, both in `events[].changes` and on the matching `timeline` item. Artifacts are stored in the session file, so they reappear when a chat is reopened, also after a restart.
+- Tool messages in both places also carry `toolCallId`. In the timeline it matches a call in `toolCalls` of the assistant message at `assistantEventIndex`.
+
+Artifacts are kept out of the model's context: providers never receive them.
+
+```ts
+interface ChangeArtifact {
+  version: 1;
+  tool: "writeFile" | "editFile" | "applyPatch";
+  toolCallId: string;
+  files: ChangeFile[];            // at most 20
+  omittedFiles: number;           // changed files beyond 20 (no entries)
+}
+interface ChangeFile {
+  path: string;                   // workspace-relative, "/" separators; never absolute or with ".."
+  previousPath: string | null;    // source of an applyPatch move ("*** Move to:"); null otherwise
+  status: "added" | "modified" | "deleted" | "renamed";
+  additions: number | null;       // whole-file counts, even when the patch is cut or omitted
+  deletions: number | null;       // null when binary, too large or unreadable
+  binary: boolean;
+  patch: string | null;           // unified diff, see below; null when omitted
+  omitted: null | "binary" | "too_large" | "unreadable" | "file_limit" | "call_limit" | "run_limit" | "session_limit";
+  truncated: boolean;             // patch present but cut at a line boundary
+  redacted: boolean;              // secret-looking values in the patch were masked
+}
+```
+
+`patch` starts with `--- a/<old path>` or `--- /dev/null`, then `+++ b/<path>` or `+++ /dev/null`, then hunks with Git-style `@@ -a,b +c,d @@` headers and three lines of context. A missing final newline is marked with `\ No newline at end of file`. There is no `diff --git` line. Very different files, more than 2000 line edits apart, are shown as one block that removes every old line and adds every new line.
+
+| `omitted` | Meaning |
+| --- | --- |
+| `binary` | The file contains a NUL byte or is not valid UTF-8, before or after |
+| `too_large` | The file is over 1 MiB, before or after |
+| `unreadable` | The file could not be read; protected files are always `unreadable` |
+| `file_limit` | The patch passed 16 KiB for this file; `truncated` is true when part of it is kept |
+| `call_limit` | The patch would pass 40 KiB for this tool call, or the saved event would pass 60 KiB |
+| `run_limit` | The patch would pass 256 KiB for this agent run (one user message) |
+| `session_limit` | The session file passed 4 MiB; only the file list is stored |
+
+A partial patch is kept only when it holds at least one whole hunk; otherwise `patch` is null.
+
+**Redaction.** Before an artifact is stored or sent, the patch text is redacted. That covers private-key blocks, AWS access key IDs, GitHub, Slack and Google API tokens, JWTs, and values assigned to names such as `password`, `token`, `secret` or `api_key`. The session writer redacts again on save. Redaction can over-match, for example `token = getToken()` in code, so a masked line in an artifact does not always mean the file contains a secret. Use `/api/git/diff` to see the real file diff.
+
+**Supported operations:**
+
+| Operation | Captured |
+| --- | --- |
+| `writeFile` (create or overwrite) | Yes |
+| `editFile` | Yes |
+| `applyPatch`: add, update, delete, move (`*** Move to:`) | Yes, one entry per file |
+| A rewrite with identical content | No artifact (nothing changed) |
+| `bash` and other shell commands | No |
+| MCP tools | No |
+| Subagents (`task`) | No; their writes are not attributed to the parent's tool calls |
+| External runtimes (Codex, Antigravity) | No |
+| Standalone tool runs (`/api/tool`) | No |
+| Calls whose result a `post_tool` hook blocked, or that were stopped mid-call | No, although the file may have changed; a hook that only transforms the result keeps the artifact |
+| Writes to a symlink inside the workspace | Listed with `omitted: "unreadable"`, no patch |
+| Paths outside the workspace | No (the tools refuse them) |
+
+Unsupported operations simply have no `changes` field on their tool message. Do not show "no changes" for them; show the normal tool result. Treat a missing or unrecognized `changes` value, or a `version` other than 1, as no artifact. Sessions saved before this feature have no artifacts.
+
+To show the current state of a file after a run, use the Git endpoints: artifacts describe each call at the time it ran, and later calls or other programs may have changed the file since.
+
+## Reveal and open: `window.penguinDesktop.workbench`
+
+Two narrow Electron bridge methods for workspace files. Both are only in the desktop app.
+
+| Method | Effect |
+| --- | --- |
+| `revealFile({ projectId, path })` | Shows the file or folder in the system file manager (`shell.showItemInFolder`) |
+| `openFile({ projectId, path })` | Opens the file with the OS default application (`shell.openPath`) |
+
+Both resolve to a result and never reject:
+
+```ts
+type FileActionResult = { ok: true } | { ok: false; code: string; error: string };
+```
+
+The preload passes only `projectId` and `path` as strings; any other fields are dropped. The main process then checks everything again:
+
+- The request must come from the app's top frame and origin (`untrusted_sender`).
+- `projectId` must be a valid ID (`invalid_parameter`) and the **active** project (`not_active_project`).
+- `path` gets the full workspace path validation: relative, no `..`, inside the project's run workspace after following symlinks, not protected, not in `.git`, no hard-linked files (`invalid_path`, `outside_workspace`, `denied`, `not_found`).
+- `openFile` accepts only regular files (`not_a_file`; reveal folders instead). It refuses executable files and launcher or installer types (`unsafe_to_open`): `.desktop`, `.sh` and other shell scripts, `.AppImage`, `.run`, `.bin`, `.exe`, `.msi`, `.bat`, `.cmd`, `.com`, `.ps1`, `.vbs`, `.jar`, `.command`, `.app`, `.deb`, `.rpm`, `.flatpakref`, `.flatpakrepo`, `.snap`, `.pkg`, `.dmg`, `.scr`, `.lnk`, `.url`, `.webloc`, `.service`, `.so` and `.elf`.
+- If no application can open the file, the result is `action_failed`.
+
+Other failures are reported as `action_failed` with a generic message. The renderer never receives an absolute path, and there is no way to open arbitrary paths or URLs or run commands. Show `error` to the user on failure.
+
+IPC channels, for reference: `workbench:reveal-file` and `workbench:open-file` (invokes).
+
+## Embedded browser (Electron)
+
+The browser is an Electron `WebContentsView` layered over the renderer. The main process owns it, and the renderer controls it through `window.penguinDesktop.browser`. `webviewTag` stays disabled.
+
+### Isolation
+
+- It uses its own session, partition `penguin-workbench-browser`. The partition is in memory, so cookies and storage do not survive a restart and are never shared with the app.
+- Pages run with `sandbox`, `contextIsolation` and `webSecurity` enabled, Node integration disabled everywhere, and no preload. Pages cannot see `penguinDesktop`.
+- Only `http:` and `https:` top-level pages are allowed. Subresources may also use `ws:`, `wss:`, `data:` and `blob:`.
+- These are blocked: URLs with embedded credentials, every other scheme, and every request to the desktop's own server (`127.0.0.1`, `localhost` or `[::1]` on its port).
+- All permission requests are denied: camera, microphone, geolocation, notifications, clipboard, devices and others. Downloads are cancelled. `beforeunload` prompts are ignored.
+- `window.open` and `target=_blank` never create a window. An allowed URL opens in the same view; anything else is blocked. The browser can never navigate the app renderer.
+- When a page navigates or redirects to a blocked URL, it stays where it was, and state reports `error.kind: "blocked"`. Chromium itself also blocks some navigations, such as web to `file:`; those leave the page unchanged without an error.
+
+### Preload bridge: `window.penguinDesktop.browser`
+
+All methods return Promises. A rejection carries an `Error` whose message is suitable for display. Electron prefixes it with `Error invoking remote method …`, so strip everything up to the last `Error: `.
+
+| Method | Resolves | Notes |
+| --- | --- | --- |
+| `show(bounds?)` | `BrowserState` | Creates the view on first use and shows it. Rejects if no bounds were ever supplied. |
+| `hide()` | `BrowserState` | Hides the view and keeps the page loaded. |
+| `setBounds(bounds)` | `undefined` | Repositions the view. Call it whenever the container moves or resizes. |
+| `navigate(url)` | `BrowserState` | Address-bar input; see URL rules below. Resolves once navigation starts. Load progress and failures arrive as state events. |
+| `back()` / `forward()` | `BrowserState` | Does nothing when not possible. |
+| `reload()` | `BrowserState` | Does nothing before the first navigation. |
+| `getState()` | `BrowserState` | Current snapshot. |
+| `onState(callback)` | unsubscribe function | `callback(state: BrowserState)` on every change: loading, navigation, title, errors, show/hide. Call the returned function to remove the listener. |
+
+IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin.
+
+```ts
+interface BrowserState {
+  visible: boolean;
+  url: string;          // "" before the first navigation
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  error: null | {
+    kind: "load" | "blocked" | "crashed";
+    code: number | null;  // Chromium net error for "load" (e.g. -105), otherwise null
+    description: string;  // e.g. "ERR_NAME_NOT_RESOLVED"
+    url: string;
+  };                      // cleared when a new main-frame navigation starts
+}
+interface BrowserBounds { x: number; y: number; width: number; height: number }
+```
+
+`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`.
+
+**URL rules for `navigate`.** Input is trimmed and may not contain whitespace or be longer than 8192 characters. The scheme is added when missing:
+
+- `localhost`, `127.x.x.x`, `0.0.0.0` and `[::1]` get `http://`.
+- Anything else gets `https://`.
+
+For example, `localhost:5173` becomes `http://localhost:5173/` and `example.com` becomes `https://example.com/`. Explicit `http(s)://` input is kept as written. Other schemes reject, including `javascript:`, `file:`, `data:`, `about:`, `chrome:`, `view-source:`, `ws:` and `mailto:`. Embedded credentials and the desktop's own origin also reject.
+
+### Bounds and layout
+
+`bounds` is in **CSS pixels relative to the top-left corner of the renderer viewport**, the coordinate space of `Element.getBoundingClientRect()`. The main process multiplies by the renderer zoom factor to get window DIPs, rounds the result, and clamps it to the window content area. You do not need to handle zoom or device pixel ratio.
+
+The values must be finite numbers, with `width` and `height` of 0 or more. Pass a **plain object**. A `DOMRect` loses its fields when it crosses the context bridge.
+
+```js
+const box = container.getBoundingClientRect();
+await penguinDesktop.browser.setBounds({ x: box.x, y: box.y, width: box.width, height: box.height });
+```
+
+The renderer is responsible for keeping the view aligned:
+
+- Call `setBounds` from a `ResizeObserver` on the browser container and from a window `resize` listener. Panel resizes, splitter drags and sidebar toggles change the container without resizing the window. Requesting one update per animation frame is enough.
+- The view is a native layer drawn above all renderer content, so DOM menus, popovers and modals cannot appear over it. Call `hide()`, or set zero-size bounds, while an overlay covers the browser area, and `show()` afterwards. Also call `hide()` when the Browser tab is not active.
+- When the window is resized, the main process re-clamps the last bounds to the new content size, so the view never extends past the window before the renderer's next `setBounds`.
+- A renderer reload or project switch hides the view automatically, because the old container no longer exists. The page stays loaded. After remounting, call `show(bounds)` and then `getState()` to restore the toolbar.
+- When the window closes, the view, its WebContents and all IPC handlers are destroyed.

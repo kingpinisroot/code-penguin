@@ -28,7 +28,10 @@ import {
   type SandboxMode,
   type SkillConfig,
 } from "./config/index.js";
-import { runAgentLoop, runStandaloneTool, type LoopResult, type ResponseMetadata } from "./core/loop.js";
+import { runAgentLoop, runStandaloneTool, type LoopResult, type PriorCompaction, type ResponseMetadata } from "./core/loop.js";
+import { compactedMessages } from "./sessions/threads.js";
+import { resolveTelemetry, telemetryRequested } from "./telemetry/otel.js";
+import { DEFAULT_REPO_MAP_TOKENS, MAX_REPO_MAP_TOKENS } from "./context/repomap.js";
 import {
   configuredTarget,
   createProviderRoute,
@@ -49,12 +52,13 @@ import {
   appendResponseVariant,
   appendSessionEvent,
   chatSettings,
-  messagesFromEvents,
+  runtimeMessages,
   createSession,
   deleteSession,
   exportSessionMarkdown,
   listSessions,
   loadSession,
+  messagesFromEvents,
   type Session,
   type SessionEvent,
 } from "./sessions/index.js";
@@ -74,6 +78,7 @@ import type { AgentSource, SourceReference } from "./sources.js";
 import { activePluginComponents, PluginRegistry } from "./plugins/index.js";
 import { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "./projects/index.js";
 import { runApplicationHost } from "./application/host.js";
+import { CHANGE_LIMITS, withoutPatches, type ChangeArtifact } from "./core/changes.js";
 
 /* -------------------------------------------------------------------------- */
 /* Arguments                                                                   */
@@ -102,6 +107,8 @@ const BOOLEAN_FLAGS = new Set([
   "all",
   "quiet",
   "trust-project",
+  "repo-map",
+  "no-repo-map",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -228,6 +235,10 @@ export interface MainOptions {
     sources?: AgentSource[];
     messageAttachments?: SourceReference[];
     overrides?: Partial<PenguinConfig>;
+    /** The workbench browser bound to this run (Electron desktop only). */
+    browser?: import("./browser/agent.js").BrowserToolHost;
+    /** Queued guidance for this run; delivered at model-turn boundaries. */
+    guidance?: import("./core/guidance.js").GuidanceSource;
   };
 }
 
@@ -346,6 +357,8 @@ export const HELP_TEXT = [
   "  --session <id>              Resume this session",
   "  --continue                  Resume the latest session in this workspace",
   "  --no-session                Do not persist this conversation",
+  "  --repo-map[=TOKENS]         Add a ranked repository map to the prompt (default 1024 tokens)",
+  "  --no-repo-map               Disable the repository map even when configured",
   "  --checkpoint                Capture a workspace checkpoint before running",
   "  --json                      Print one machine-readable result object",
   "  --yes, -y, --yolo           Approve otherwise ask-gated tools (dangerous commands stay denied)",
@@ -671,9 +684,30 @@ export function sessionHistory(messages: ReadonlyArray<{
   return result;
 }
 
+/**
+ * Repository map for a run: `--repo-map[=tokens]` enables it, `--no-repo-map`
+ * disables it, otherwise `context.repoMap.enabled` decides (default off).
+ */
+function repoMapOption(ctx: Ctx, config: PenguinConfig): { tokenBudget: number; exclude?: string[] } | undefined {
+  if (boolFlag(ctx.flags, "no-repo-map")) return undefined;
+  const flag = ctx.flags["repo-map"];
+  const configured = config.context?.repoMap;
+  if (flag === undefined && configured?.enabled !== true) return undefined;
+  let tokenBudget = configured?.tokenBudget ?? DEFAULT_REPO_MAP_TOKENS;
+  if (typeof flag === "string") {
+    tokenBudget = Number(flag);
+    if (!Number.isInteger(tokenBudget) || tokenBudget < 64 || tokenBudget > MAX_REPO_MAP_TOKENS) {
+      throw new Error(`--repo-map must be a token budget between 64 and ${MAX_REPO_MAP_TOKENS}`);
+    }
+  }
+  return { tokenBudget, ...(configured?.exclude ? { exclude: configured.exclude } : {}) };
+}
+
 interface SessionContext {
   session: Session | undefined;
   history: ChatMessage[];
+  /** An idle/manual compaction boundary applied to `history`. */
+  priorCompaction?: PriorCompaction;
 }
 
 async function latestSession(ctx: Ctx): Promise<string | undefined> {
@@ -698,14 +732,17 @@ async function resolveSession(
       id,
       penguinHome: ctx.penguinHome,
     });
-    if (runtimeLink(session.events)) throw new Error("Continue this external runtime chat from the desktop app.");
+    if ((runtimeLink(session.events)?.runtime ?? "penguin") !== "penguin") throw new Error("Continue this external runtime chat from the desktop app.");
     if (session.workspace !== ctx.workspace && !ctx.desktop) {
       throw new Error(
         `Session ${session.id} belongs to ${session.workspace}; use --cwd ${session.workspace} to resume it`,
       );
     }
-    return { session, history: sessionHistory(ctx.desktop?.regenerateAt === undefined
-      ? session.messages : messagesFromEvents(session.events, ctx.desktop.regenerateAt)) };
+    const compacted = compactedMessages(messagesFromEvents, session.events, runtimeLink(session.events)?.startEventIndex ?? 0,
+      ctx.desktop?.regenerateAt);
+    return compacted.prior
+      ? { session, history: sessionHistory(compacted.messages), priorCompaction: compacted.prior }
+      : { session, history: sessionHistory(runtimeMessages(session.events, ctx.desktop?.regenerateAt)) };
   }
 
   const session = await createSession({
@@ -716,6 +753,21 @@ async function resolveSession(
     projectId: ctx.desktop?.projectId,
   });
   return { session, history: [] };
+}
+
+/**
+ * Fit a change artifact into the session: patches are dropped (the file list
+ * kept) when the session file nears its size limit or the event would exceed
+ * the per-event limit.
+ */
+async function boundedChanges(file: string, event: Omit<SessionEvent, "timestamp">, changes: ChangeArtifact): Promise<ChangeArtifact> {
+  const sessionBytes = await fsPromises.stat(file).then((info) => info.size, () => 0);
+  if (sessionBytes + Buffer.byteLength(JSON.stringify(changes)) > CHANGE_LIMITS.sessionSoftLimitBytes) {
+    return withoutPatches(changes, "session_limit");
+  }
+  // Leave headroom under the 64 KiB session event limit for the timestamp and redaction markers.
+  if (Buffer.byteLength(JSON.stringify({ ...event, changes })) > 60 * 1024) return withoutPatches(changes, "call_limit");
+  return changes;
 }
 
 function sessionEventFor(message: ChatMessage): Omit<SessionEvent, "timestamp"> {
@@ -918,6 +970,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       ...discovered.filter(({ id }) => !ctx.desktop?.capabilityIds || ctx.desktop.capabilityIds.has(`skill:${id}`))];
     const enabledSkills = catalog.filter((skill) => skill.enabled !== false && skill.trusted !== false);
     const variantMessages: SessionEvent[] = [];
+    const { telemetry } = await resolveTelemetry({ enabled: telemetryRequested(ctx.env, config.telemetry?.otel?.enabled), version: VERSION });
     const runOnce = async (task: string): Promise<LoopResult> => {
       const desktop = ctx.desktop;
       let responseModel: Pick<ResponseMetadata, "providerId" | "providerName" | "providerProfileId" | "requestedModel" | "actualModel" | "modelSource"> | undefined;
@@ -926,14 +979,19 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         : undefined);
       const selectedSkill = enabledSkills.find((skill) => skill.id === explicitSkill)?.id;
       if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
-      const onMessage = async (message: ChatMessage, response?: { turn: number; reasoning?: string }) => {
+      const onMessage = async (message: ChatMessage,
+        response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string } }) => {
         if (!sessionCtx.session) return;
         const event = sessionEventFor(message);
+        if (message.role === "tool" && response?.changes) {
+          event.changes = await boundedChanges(sessionCtx.session.filePath, event, response.changes);
+        }
         if (message.role === "assistant") {
           if (responseModel) event.responseModel = responseModel;
           if (response?.reasoning) event.reasoning = response.reasoning;
         }
-        if (message.role === "user" && desktop?.command) event.command = desktop.command;
+        if (message.role === "user" && response?.guidance) event.guidance = { id: response.guidance.id };
+        else if (message.role === "user" && desktop?.command) event.command = desktop.command;
         if (desktop?.regenerateAt !== undefined) {
           const preview = { ...event, timestamp: new Date().toISOString() } as SessionEvent;
           variantMessages.push(preview);
@@ -942,12 +1000,14 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         }
         const saved = await appendSessionEvent(sessionCtx.session, event);
         desktop?.onMessage?.({
-          ...saved, turn: response?.turn,
+          ...saved, turn: response?.guidance ? undefined : response?.turn,
           hasPreviousUser: sessionCtx.session.messages.some((item) => item.role === "user"),
         });
+        return { eventIndex: saved.eventIndex };
       };
       return runAgentLoop({
         prompt: task,
+        captureChanges: Boolean(sessionCtx.session),
         attachments: messageAttachments,
         workspace: ctx.workspace,
         agentSettings: runtime.agent,
@@ -962,7 +1022,16 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         reasoning: desktop?.reasoning ?? savedChat.reasoning ?? config.model?.reasoning,
         requireReasoningEffort: desktop?.requireReasoningEffort,
         goal: savedChat.goal ?? undefined,
-        compactionThreshold: savedChat.compact ? 30 : undefined,
+        compactionThreshold: savedChat.compact ? 30 : config.compaction?.thresholdMessages,
+        compactionKeep: config.compaction?.keepMessages,
+        compactionTokenThreshold: config.compaction?.thresholdTokens,
+        compactionFocus: savedChat.compactFocus ?? config.compaction?.focus,
+        priorCompaction: sessionCtx.priorCompaction,
+        repoMap: repoMapOption(ctx, config),
+        rules: config.context?.rules?.enabled !== false,
+        telemetry,
+        prices: config.cost?.prices,
+        attributionOrigins: plugins.origins,
         initialTool: desktop?.initialTool,
         permissionMode: security.mode,
         permissionEngine: security.permissions,
@@ -973,6 +1042,9 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         approveTool: approver,
         ui,
         mcpManager: mcp,
+        browser: ctx.desktop?.browser,
+        // Regenerated responses are previews until committed; they take no guidance.
+        guidance: ctx.desktop?.regenerateAt === undefined ? ctx.desktop?.guidance : undefined,
         subagentManager: subagents,
         subagents: subagents ? defs : undefined,
         allowedTools,
@@ -1018,6 +1090,14 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           firstTokenMs: result.firstTokenMs,
           turns: result.turns,
           stopReason: result.stopReason,
+          runtime: "penguin",
+          runCache: result.cache,
+          runCost: result.cost,
+          runAttribution: result.attribution,
+          ...(result.turnUsage.length ? { turnUsage: result.turnUsage.slice(-100) } : {}),
+          ...(result.compaction.passes ? { runCompaction: result.compaction } : {}),
+          ...(result.activeRules.length ? { activeRules: result.activeRules } : {}),
+          ...(result.rateLimits ? { rateLimits: result.rateLimits } : {}),
         };
         if (ctx.desktop.regenerateAt === undefined) {
           await appendSessionEvent(sessionCtx.session, usage);

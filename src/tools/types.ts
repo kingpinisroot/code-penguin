@@ -13,6 +13,8 @@ export interface ToolContext {
   sources?: Array<import("../sources.js").AgentSource>;
   memoryDirectory?: string;
   skills?: import("../runtime/prompt.js").RuntimeSkill[];
+  /** Loaded instruction rules; loadRule only serves agent-requested ones. */
+  rules?: import("../context/rules.js").InstructionRule[];
   readOnly?: boolean;
   env?: NodeJS.ProcessEnv;
   /**

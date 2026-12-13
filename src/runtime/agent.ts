@@ -41,7 +41,8 @@ export interface RuntimeSession {
 }
 
 export interface RuntimeLink extends RuntimeSession {
-  runtime: ExternalRuntimeId;
+  startEventIndex: number;
+  label: string;
 }
 
 export interface RuntimeTerminal {
@@ -85,6 +86,8 @@ export interface RuntimeTurn {
   cwd: string;
   threadId?: string;
   previousTurnId?: string;
+  /** A handoff must be able to reopen this thread on the next turn. */
+  requireResume?: boolean;
   onTurnId?(id: string): Promise<void>;
   native?: MainOptions;
   skills?: Array<{ name: string; instructions: string }>;
@@ -115,7 +118,15 @@ export interface RuntimeDescriptor {
   modelSource: "provider" | "catalog" | "session";
   mcp: "local" | "vendor" | "shared-https";
   capabilities: CapabilityAdapter;
+  /** True when the runtime accepts guidance while a turn runs (see steeringMode). */
   steering: boolean;
+  /**
+   * How guidance reaches the model. "immediate": the vendor injects it into the
+   * running turn (Codex turn/steer). "queued": it waits for the next model-turn
+   * boundary and never alters an active provider call (native Penguin). null: no
+   * guidance during runs. Contract: src/desktop/RUN_TURNS_CONTRACT.md.
+   */
+  steeringMode: "immediate" | "queued" | null;
   features: {
     requiresWorkspace: boolean;
     localTools: boolean;
