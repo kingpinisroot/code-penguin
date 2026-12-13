@@ -1193,6 +1193,9 @@ function actionLabel(action: BrowserAction): string {
   }
 }
 
+/** Reason for a run started while another conversation's run holds the workbench browser. */
+export const BROWSER_BUSY_REASON = "Another conversation is using the workbench browser. It becomes available when that run ends.";
+
 /** Why a run cannot use the workbench browser, or null when it can. */
 export function browserUnavailableReason(runtime: { id: string; label: string }, hasHost: boolean): string | null {
   if (runtime.id !== "penguin") return `${runtime.label} uses its own tools and cannot control the workbench browser.`;

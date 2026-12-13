@@ -39,6 +39,7 @@ import {
   type ProviderSpec,
 } from "./llm/registry.js";
 import type { ChatMessage, ProviderStatus, ProviderToolCall } from "./llm/provider.js";
+import { isContextLimitError } from "./llm/errors.js";
 import type { ReasoningMode } from "./llm/reasoning.js";
 import type { ProviderTarget } from "./llm/routing.js";
 import { PermissionEngine } from "./permissions/engine.js";
@@ -351,6 +352,7 @@ export const HELP_TEXT = [
   "  --permission-mode <mode>    default | plan | accept-edits | bypass",
   "  --sandbox <mode>            off | read-only | workspace-write",
   "  --max-turns <n>             Maximum model requests per run (default 50)",
+  "  --auto-continue <n>         Continue automatically up to n times at the turn limit (0-10, default 0)",
   "  --allowed-tools <list>      Comma-separated tool allowlist",
   "  --file <path>               Read the prompt from a file",
   "  --profile <name>            Named configuration profile",
@@ -865,6 +867,7 @@ function printRunResult(
       durationMs: result.durationMs,
       firstTokenMs: result.firstTokenMs,
       stopReason: result.stopReason,
+      turnLimit: result.turnLimit,
     });
     return;
   }
@@ -926,6 +929,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     }
   }
   const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", config.maxTurns ?? 50, 1, 500);
+  const autoContinue = parseIntegerFlag(ctx.flags, "auto-continue", config.autoContinue ?? 0, 0, 10);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))
     : config.model?.temperature;
@@ -1018,6 +1022,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         model: prepared.model,
         sources: ctx.desktop?.sources,
         maxTurns,
+        autoContinue,
         temperature,
         reasoning: desktop?.reasoning ?? savedChat.reasoning ?? config.model?.reasoning,
         requireReasoningEffort: desktop?.requireReasoningEffort,
@@ -1090,6 +1095,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           firstTokenMs: result.firstTokenMs,
           turns: result.turns,
           stopReason: result.stopReason,
+          ...(result.turnLimit.autoContinued || result.turnLimit.reached ? { turnLimit: result.turnLimit } : {}),
           runtime: "penguin",
           runCache: result.cache,
           runCost: result.cost,
@@ -1749,7 +1755,7 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     return await dispatch(ctx);
   } catch (error) {
     if (boolFlag(parsed.flags, "json")) {
-      jsonLine(stderr, { type: "error", error: messageOf(error) });
+      jsonLine(stderr, { type: "error", error: messageOf(error), ...(isContextLimitError(error) ? { code: "context_limit" } : {}) });
     } else {
       line(stderr, `penguin: ${messageOf(error)}`);
     }

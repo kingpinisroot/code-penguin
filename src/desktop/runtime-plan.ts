@@ -16,7 +16,7 @@ import { derivePermissionPreset, isApprovalMode, isPermissionPreset, isShellMode
   type ApprovalMode, type PermissionPreset, type ShellMode } from "./permissions.js";
 import { RequestError, record } from "./request.js";
 
-const options = ["provider", "model", "base-url", "permission-mode", "sandbox", "max-turns"] as const;
+const options = ["provider", "model", "base-url", "permission-mode", "sandbox", "max-turns", "auto-continue"] as const;
 
 export function desktopFallbacks(prefs: DesktopPreferences, primary: ProviderTarget | undefined, key?: (id: string) => Promise<string | undefined>) {
   if (!prefs.defaults?.fallbacks) return undefined;
@@ -114,7 +114,7 @@ export async function planRuntimeTurn(context: {
   const argv = ["run", `--cwd=${runWorkspace}`, ...sharedFlags];
   const overrides = {
     sandbox: savedChat.permissionPreset ? undefined : runPrefs.defaults?.sandbox,
-    "max-turns": runPrefs.defaults?.maxTurns, ...record(input.options ?? {}),
+    "max-turns": runPrefs.defaults?.maxTurns, "auto-continue": runPrefs.defaults?.autoContinue, ...record(input.options ?? {}),
   } as Record<string, unknown>;
   let permissionPreset: PermissionPreset | undefined;
   let policy: RuntimePolicy = "workspace-write";

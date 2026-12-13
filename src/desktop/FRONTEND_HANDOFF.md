@@ -236,21 +236,23 @@ Markdown export endpoint with the ID returned by `/save`.
 
 ### Chat actions during a run
 
-A desktop window has one run slot. While a run is active, these actions stay
-available; everything else that changes history still returns 409 `busy`.
+Each conversation has its own run slot, and a window runs up to three
+conversations at once (see `CONCURRENT_RUNS_CONTRACT.md`). While a chat's run is
+active, these actions stay available for that chat. Other changes to that chat's
+history return 409 `session_busy`. Other chats are not affected.
 
 | Action | Route | During a run |
 | --- | --- | --- |
 | Rename any chat | `PATCH /api/sessions/:id` `{ title }` | Allowed. The title is written to the session header through the same serialized, locked writer as the transcript, so running appends are kept. |
 | Chat details | `GET /api/threads/:id/preview` | Allowed (read-only). Fork, Revert, Inject, Compact and Archive stay disabled with a visible reason; the running chat offers Stop and delete instead of Delete. |
-| Pin, tags, read state | `PATCH /api/threads/:id` without `archived`, `POST /api/threads/:id/read` | Allowed. Header-only changes under the session file lock. Archiving still returns 409 `busy`. |
+| Pin, tags, read state | `PATCH /api/threads/:id` without `archived`, `POST /api/threads/:id/read` | Allowed. Header-only changes under the session file lock. Archiving the running chat returns 409 `session_busy`. |
 | Export Markdown | `GET /api/sessions/:id/export` | Allowed. The export is read from one atomic version of the file. While the chat has a live run, it starts with `- **Status:** Exported during a run; the last turn may be incomplete.` |
 | Stop and delete | `DELETE /api/threads/:id?descendants=detach\|delete&stopRun=true` | See below. |
 
 **Stop and delete.** With `stopRun=true`, if a run in this window holds the lease of a chat being deleted (the chat, or a branch when `descendants=delete`), the server:
 1. stops that run, as `POST /api/stop` does;
-2. waits up to 30 s for it to finish: tools return, final transcript events are written, the lease is released and the run slot is freed;
-3. applies the normal delete and cascade semantics while holding the slot, so no new run can start in between.
+2. waits up to 30 s for it to finish: tools return, final transcript events are written, the lease is released and the run is removed from the window;
+3. applies the normal delete and cascade semantics exclusively. Runs in other chats keep running.
 
 The response is the normal delete response. The stopped run's stream still ends with `finished { stopped: true }`.
 
@@ -258,9 +260,9 @@ The response is the normal delete response. The stopped run's stream still ends 
 | --- | --- | --- |
 | 409 | `stop_timeout` | The run did not finish within 30 s. Nothing was deleted. |
 | 409 | `session_busy` | A run in another window or process holds a lease. That run cannot be stopped from here. |
-| 409 | `busy` | The window is busy with an operation other than a run in an affected chat. |
+| 409 | `busy` | Another exclusive operation (for example a deletion) is in progress. |
 
-Without `stopRun`, deleting while a run is active still returns 409 `busy`. A session is never deleted while one of its tool calls is running.
+Without `stopRun`, deleting a chat whose run is active returns 409 `session_busy`. Deleting any other chat is allowed. A session is never deleted while one of its tool calls is running.
 
 ## Screenshots, sidechat and compact tool rows (Astra)
 
@@ -295,3 +297,44 @@ Keep the sidechat visually separate from the main transcript. Never add its mess
 - keep `toolOutcome` as the fallback when `display` is missing;
 - match `runtime_activity` updates by `data.id`.
 
+
+## Concurrent conversations, global MCP and turn limits (Astra)
+
+Backend contracts: `CONCURRENT_RUNS_CONTRACT.md`, `MCP_GLOBAL_CONTRACT.md` and
+`TURN_LIMIT_CONTRACT.md`. All changes are additive; existing fields keep their
+meaning.
+
+### Concurrent conversations
+
+State model: replace the single "current run" with `runs: Map<runId, RunView>`,
+where `RunView = { runId, sessionId, projectId, kind, status, stream, pendingApprovals, guidance }`.
+Each chat looks up its run by `sessionId`.
+
+- **Starting.** Send `clientRequestId` (a UUID per submission) with `POST /api/run`. On a network retry, reuse it. On 409 `duplicate_request`, attach to `details.runId` instead of showing an error.
+- **Routing.** Route every event by the stream it arrived on. `started` now carries `id`, `sessionId` (null for a new chat), `projectId` and `kind`. The `session` event gives the chat ID for a new chat. Never apply stream events to whichever chat is visible.
+- **Ctrl+N** stays enabled during runs: `POST /api/sessions` succeeds unless an exclusive operation is in progress (409 `busy`, retry). The new chat's composer is idle; sending starts an independent run.
+- **Composer in a chat with a run.** Sending in the same chat is guidance or steering (`POST /api/steer { id: thatRunId }`) as today. A regular send to a running chat returns 409 `session_busy`; keep the existing steer UX for the owning chat. Other chats are unaffected.
+- **Limits.** 429 `run_limit` with `details: { limit, active }`: show "Up to {limit} conversations can run at once. Stop one or wait." next to the composer. Do not queue automatically.
+- **Stop.** The Stop button posts `{ id: runId }` for that chat's run only. The response now includes `id` and `sessionId`.
+- **Approvals.** `approval` events carry `runId`. Show them in the owning chat, and give other chats with pending approvals a badge (`GET /api/runs` → `pendingApprovals`). Include `runId` in `POST /api/approval`. 409 `approval_expired` means the card is stale; remove it.
+- **Sidebar.** Show a running indicator for every chat whose `sessionId` appears in `GET /api/runs`. Call it on load and reload to reattach. Streams themselves cannot be reattached; show "Running…" until the transcript refreshes after the run.
+- **Browser.** When `started.browser.available` is false with the "Another conversation is using the workbench browser" reason, show it inline. The run continues without browser tools.
+- **Disabled actions.** Fork, revert, inject, compact, archive, delete, model, permission and reasoning changes, variants and runtime switch are disabled only for the chat with a run. 409 `session_busy` carries the reason. Window-wide settings (skills, plugins, memory, hooks, capability toggles, project settings) stay disabled while any run is active (409 `busy`).
+- **Project switching** is allowed during runs. Runs keep going in their own project. Keep their indicators in the project list.
+
+### Global MCP servers
+
+- Each `bootstrap.mcp[]` entry has `scope`: `global` (label "All projects"), `project` (legacy, label "This project only") or `config` (label "penguin.json"). Allow edit and remove for `global` and `project`, as today with `custom`.
+- `enabledInProject` and `projectOptIn` drive a per-project switch: "Enabled in this project". It toggles through `PATCH /api/capabilities { runtime: "penguin", id: "mcp:<name>", enabled }` (also `runtime: "antigravity"` for shared servers). After it changes, refresh bootstrap.
+- A newly added server is enabled for the open project only. Explain this in the add dialog: "Available in all projects; enabled here. Enable it in other projects from their settings."
+- OAuth status is per server and profile. Connecting once applies to every project where the server is enabled.
+
+### Turn limits
+
+- Replace the fixed notice with one driven by `result.limit` (the last `result` event):
+  - `kind: "turns", source: "application"`: "Reached the turn limit ({maxTurns} turns). Continue?" with a Continue button that sends `/continue`. If `skippedToolCalls > 0`, add "{n} proposed actions were not run."
+  - `kind: "turns", source: "provider"`: "Antigravity reached its own turn limit." with Continue.
+  - `kind: "output"`: the existing truncation notice with Continue.
+  - `kind: "context"`: "This conversation is too long for the model's context window." Show `/compact`, Fork and New chat actions, and no Continue.
+- `turn_limit` events with `action: "continued"` can show a quiet status: "Continued automatically ({autoContinued}/{autoContinueLimit})".
+- Settings: add "Automatic continuations" (0–10, default 0) next to the turn limit. Save it as `autoContinue` (a string) in the `defaults` preference update and read it from `bootstrap.defaults.autoContinue`.

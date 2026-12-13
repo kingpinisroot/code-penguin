@@ -236,7 +236,11 @@ export async function runRuntimeChat(options: {
     },
   });
   if (result.error) result.error = redactSecretsInString(scrub(result.error));
-  if (local) return result;
+  if (local) {
+    // Native runs report their own result; a provider rejection ends them before one exists.
+    if (result.limit?.kind === "context") options.send("result", { stopReason: "failed", limit: result.limit });
+    return result;
+  }
   options.registerSteer?.(undefined);
   const completed = result.state === "completed";
   const durationMs = Date.now() - started;
@@ -274,6 +278,6 @@ export async function runRuntimeChat(options: {
     });
   }
   const stopReason = result.stopReason ?? (completed ? "complete" : result.state === "cancelled" ? "aborted" : "failed");
-  options.send("result", { durationMs, firstTokenMs, stopReason });
+  options.send("result", { durationMs, firstTokenMs, stopReason, ...(result.limit ? { limit: result.limit } : {}) });
   return result;
 }

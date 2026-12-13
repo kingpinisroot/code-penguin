@@ -75,6 +75,13 @@ export class TTYUI implements Ui {
         out(`${ts} ⓘ ${d?.message ?? d?.kind ?? "context updated"}\n`);
         break;
       }
+      case "turn_limit": {
+        const d = ev.data as { action?: string; turns?: number; maxTurns?: number } | undefined;
+        out(d?.action === "continued"
+          ? `${ts} ⓘ turn limit reached after ${d.turns} turns; continuing automatically (limit now ${d.maxTurns})\n`
+          : `${ts} ⓘ turn limit reached after ${d?.turns ?? "?"} turns\n`);
+        break;
+      }
       case "stop": {
         const d = ev.data as { reason?: string } | undefined;
         out(`${ts} 🛑 ${d?.reason ?? "stopped"}\n`);

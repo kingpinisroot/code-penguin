@@ -6,7 +6,7 @@ Implementation:
 - `src/browser/agent.ts`: tool specs, validation, action policy, page scripts and the controller. It has no Electron imports.
 - `electron.mjs` (`createWorkbenchBrowser`): the page driver.
 - `src/core/loop.ts`: the `browser` tool source.
-- `src/desktop/server.ts`: binds the browser to one run at a time and owns the preview server's lifecycle.
+- `src/desktop/server.ts`: binds the browser to one run at a time and owns the preview server's lifecycle. With concurrent conversations, the first native run that receives the browser keeps it until it ends. Runs started meanwhile get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools.
 - `src/desktop/preview-server.ts`: the managed, read-only workspace preview server.
 - `src/runtime/prompt.ts`: `BROWSER_PROMPT_GUIDANCE`, added to the system prompt only when the browser tools are available.
 - `src/desktop/workbench-ui.js`: the indicator.

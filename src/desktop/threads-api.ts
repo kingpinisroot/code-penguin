@@ -20,7 +20,8 @@ export interface ThreadRouteContext {
   penguinHome: string;
   projects: readonly { id: string; workspace: string | null }[];
   /** True while a run or another mutation is in progress in this process. */
-  busy(): boolean;
+  /** True while an exclusive operation runs, or while `sessionId` has an active run. */
+  busy(sessionId?: string): boolean;
   /** Run a mutation with the process-wide busy guard held. */
   exclusive<T>(action: () => Promise<T>): Promise<T>;
   /**
@@ -48,8 +49,9 @@ function translate(error: unknown): never {
   throw error;
 }
 
-function guard(ctx: ThreadRouteContext): void {
+function guard(ctx: ThreadRouteContext, sessionId?: string): void {
   if (ctx.busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+  if (sessionId && ctx.busy(sessionId)) throw new RequestError(409, "This conversation has an active run.", "session_busy");
 }
 
 function integer(value: unknown, parameter: string, optional = false): number | undefined {
@@ -122,7 +124,7 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
           ctx.json(response, { version: THREAD_API_VERSION, ...await ctx.stopRunThen(targets, remove) });
           return true;
         }
-        guard(ctx);
+        guard(ctx, id);
         ctx.json(response, { version: THREAD_API_VERSION, ...await ctx.exclusive(remove) });
         return true;
       }
@@ -134,7 +136,7 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
       // Title, pin, tag and read changes only rewrite the header under the
       // session file lock, which also serializes transcript appends, so they
       // stay available while a run is active. Archiving stays exclusive.
-      if (patch.archived !== undefined) guard(ctx);
+      if (patch.archived !== undefined) guard(ctx, id);
       const session = await ctx.sessionById(id);
       const updated = patch.archived === undefined ? (await updateThreadMetadata(session, patch), [id]) : await ctx.exclusive(async () => {
         const { archived, ...rest } = patch;
@@ -165,7 +167,7 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
     }
     if (request.method !== "POST") return false;
     // Read receipts only touch the header, like metadata patches.
-    if (verb !== "read") guard(ctx);
+    if (verb !== "read") guard(ctx, verb === "fork" ? undefined : id);
     const input = await ctx.body(request);
     const session = await ctx.sessionById(id);
     switch (verb) {

@@ -193,7 +193,10 @@ export const antigravityRuntime = defineRuntime({
       if (result.stopReason === "cancelled") return { state: "cancelled", code: 0 };
       if (result.stopReason === "refusal") throw new Error("Antigravity declined this request.");
       if (result.stopReason === "max_tokens" || result.stopReason === "max_turn_requests") {
-        return { state: "failed", code: 1, stopReason: result.stopReason === "max_tokens" ? "truncated" : "max-turns" };
+        // Vendor-side limits: Antigravity decides these, not Penguin.
+        return result.stopReason === "max_tokens"
+          ? { state: "failed", code: 1, stopReason: "truncated", limit: { kind: "output", source: "provider", continuable: true } }
+          : { state: "failed", code: 1, stopReason: "max-turns", limit: { kind: "turns", source: "provider", continuable: true } };
       }
       if (result.stopReason !== "end_turn") {
         throw new Error("Antigravity ended this turn with an unsupported status.");

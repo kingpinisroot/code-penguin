@@ -128,10 +128,10 @@ test("safe chat actions work during a run and keep the running transcript", { ti
   assert.match(exported, /read the page/);
   assert.match(exported, /- \*\*Title:\*\* Renamed live/);
 
-  // History changes and other runs still wait for this run.
+  // History changes and other runs of this chat still wait for this run.
   for (const [path, method, body] of [[`/api/threads/${id}?descendants=detach`, "DELETE"], [`/api/threads/${id}/revert`, "POST", { eventIndex: 0 }],
-    [`/api/threads/${id}`, "PATCH", { archived: true }], [`/api/sessions/${id}`, "DELETE"], ["/api/run", "POST", { prompt: "again" }]]) {
-    await expect(path, method, body, 409);
+    [`/api/threads/${id}`, "PATCH", { archived: true }], [`/api/sessions/${id}`, "DELETE"], ["/api/run", "POST", { prompt: "again", session: id }]]) {
+    assert.equal((await expect(path, method, body, 409)).code, "session_busy");
   }
 
   page.release();
@@ -164,9 +164,10 @@ test("Stop and delete stops the run, waits for its tool and lease, then deletes"
   const lease = join(home, "runs", `${id}.json`);
   assert.ok(existsSync(file) && existsSync(lease));
 
-  // Stop and delete only stops a run in an affected chat.
-  const bystander = await expect(`/api/threads/${other.id}?descendants=detach&stopRun=true`, "DELETE", undefined, 409);
-  assert.equal(bystander.code, "busy");
+  // Stop and delete only stops a run in an affected chat: deleting another chat
+  // leaves this run untouched.
+  const bystander = await expect(`/api/threads/${other.id}?descendants=detach&stopRun=true`, "DELETE", undefined, 200);
+  assert.deepEqual(bystander.deleted, [other.id]);
   assert.equal(agent.agentState().runId, started.id);
   await expect(`/api/threads/${id}?descendants=detach&stopRun=maybe`, "DELETE", undefined, 400);
 
@@ -188,7 +189,7 @@ test("Stop and delete stops the run, waits for its tool and lease, then deletes"
   assert.deepEqual(events.at(-1).data, { code: 0, stopped: true });
   assert.equal(agent.agentState(), null);
   await expect(`/api/sessions/${id}`, "GET", undefined, 404);
-  assert.equal((await expect(`/api/sessions/${other.id}`, "GET", undefined, 200)).title, "Bystander");
+  await expect(`/api/sessions/${other.id}`, "GET", undefined, 404);
 
   // The slot is free again.
   fake.script.push({ content: "Fresh run." });

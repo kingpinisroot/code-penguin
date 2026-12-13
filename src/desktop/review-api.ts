@@ -41,7 +41,8 @@ export interface ReviewRouteContext {
   /** Model provider for a chat, as used for conversation hand-offs. */
   providerFor(session: Session): Promise<{ provider: LlmProvider; model?: string }>;
   /** Take the window's single run slot (409 busy); `end` frees it. */
-  beginRun(): { id: string; abort: AbortController; end(): void };
+  /** Registers the review as a run of the window (429 run_limit when full). */
+  beginRun(projectId: string): { id: string; abort: AbortController; end(): void };
   /** Take the chat's run lease (409 session_busy). */
   claimSession(sessionId: string, runId: string): Promise<() => Promise<void>>;
 }
@@ -182,7 +183,7 @@ async function runReview(request: IncomingMessage, response: ServerResponse, ctx
   const session = await ctx.sessionById(input.session as string);
   if (ctx.projectOf(session) !== projectId) throw new RequestError(409, "This chat belongs to another project.", "project_mismatch");
 
-  const run = ctx.beginRun();
+  const run = ctx.beginRun(projectId);
   let release: (() => Promise<void>) | undefined;
   try {
     release = await ctx.claimSession(session.id, run.id);

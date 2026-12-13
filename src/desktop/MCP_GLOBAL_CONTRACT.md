@@ -1,0 +1,61 @@
+# Global MCP servers contract
+
+MCP servers configured in the desktop app are user-level integrations. They
+belong to the user profile, not to the workspace that was open when they were
+added. Access remains a per-project decision.
+
+Implementation: `src/desktop/mcp-preferences.ts` (migration, scope resolution,
+grants), `electron.mjs` (storage), `src/runtime/capabilities.ts` (per-project
+opt-in) and `src/desktop/server.ts`. Tests: `test/desktop/mcp-preferences.test.mjs`
+and `test/desktop/mcp-global.test.mjs`.
+
+## Sources and precedence
+
+| Scope | Where it is stored | Visible in | Active in a project |
+| --- | --- | --- | --- |
+| `global` | Desktop preference file (Electron userData) `mcpServers`. Credentials are `safeStorage`-encrypted in the same file: `authToken`, and OAuth in `mcpServerOAuth[name]`. | Every workspace | Only when the project enabled it (opt-in) |
+| `project` | Legacy desktop entries kept bound to one workspace: `mcp[workspace][name]`, credentials in `mcpOAuth[workspace][name]` | That workspace only; overrides a global entry of the same name | By default, as before |
+| `config` | `penguin.json`, from `~/.penguin` or the trusted project config | As configured | By default, as before. Unchanged. |
+
+Name clashes between desktop entries and `penguin.json` are still refused when
+saving (409 "already used by a harness MCP server").
+
+## Trust and permissions
+
+- A global server is **opt-in per project**. Its capability entry has `scope: "global"` and `projectOptIn: true`, and it resolves to `state: "disabled", reason: "opt-in"` until the project enables it with `PATCH /api/capabilities { runtime, id: "mcp:<name>", enabled: true }`. This applies to both `penguin` and `antigravity`. Adding or migrating a global server never grants access to other projects.
+- Adding a server with `PUT /api/preferences { kind: "mcp", … }` while a project is open enables it for that project only. An explicit "off" choice in that project is kept.
+- Sandbox rules (`allowExternalMcp`, network), permission rules, approvals and the Antigravity sharing rules (HTTPS and `shareWithAntigravity`) apply unchanged.
+- Global stdio servers have no fixed working directory. They start in the workspace of the run that uses them, inside that run's sandbox. A migrated server keeps a custom `cwd` it already had.
+
+## Credentials
+
+- Secrets are only stored encrypted in the desktop preference file. They are never copied into project files, `penguin.json`, logs or API responses. Project config still rejects plaintext `authToken`.
+- OAuth tokens belong to the server definition and the user profile. A global server has one credential that every workspace reads. A token is used only while its `resource` matches the server's URL, so editing the URL invalidates it.
+- A legacy project-scoped server keeps its credential bound to its own workspace. It is never used for another workspace's server of the same name.
+- The OAuth routes are unchanged (`/api/mcp/oauth/start`, `/status`, `DELETE /api/mcp/oauth`). The server resolves the right scope.
+
+## Migration (automatic, once)
+
+On first start, Electron moves `mcp[workspace]` entries to `mcpServers`:
+
+1. Servers are processed in sorted workspace and name order. A new name becomes global. An identical definition from another workspace merges into it (comparison ignores `disabled`, `cwd` and the encrypted token).
+2. The `cwd` the desktop filled in automatically (the workspace path) is dropped.
+3. Encrypted `authToken` and OAuth blobs move unchanged and are never decrypted. A duplicate's stale copy is dropped.
+4. A same-named server with a **different** definition stays project-scoped in its workspace, so tool names (`mcp__<name>__…`) and permission rules keep working there.
+5. Every workspace that had a migrated server enabled receives a capability grant for it, so nothing that worked before stops working. Workspaces that had it disabled, or never had it, must opt in.
+6. `mcpMigration: { version: 1 }` marks the store. Grants are written before the store is saved, so an interrupted migration simply runs again; it is idempotent.
+
+## API changes (additive)
+
+`GET /api/bootstrap` `mcp[]` entries gain:
+
+| Field | Meaning |
+| --- | --- |
+| `scope` | `"global"`, `"project"` (legacy, this workspace only) or `"config"` (`penguin.json`) |
+| `enabledInProject` | Active for the open project in the Penguin runtime |
+| `projectOptIn` | Present (`true`) when the server waits for this project's opt-in |
+
+Capability entries for MCP (`GET /api/capabilities`) gain `scope` and, for
+global servers, `projectOptIn`. Preference stores without `mcpScopes` (older
+builds, tests) keep the previous behaviour: every desktop entry is treated as
+`project`.

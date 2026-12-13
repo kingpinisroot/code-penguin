@@ -37,7 +37,7 @@ import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
-import { browserUnavailableReason, type BrowserBindOptions, type BrowserRunHost } from "../browser/agent.js";
+import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions, type BrowserRunHost } from "../browser/agent.js";
 import { GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
 import { PreviewError, WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
@@ -51,6 +51,7 @@ import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
 import { handleSidechatRoute } from "./sidechat-api.js";
 import { isPermissionPreset, resolvePermissionPreset } from "./permissions.js";
+export { desktopMcpServers, grantMcpServers, mcpServerScope, migrateMcpPreferences, storedMcpOAuth } from "./mcp-preferences.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
@@ -59,6 +60,8 @@ export { BrowserAgent } from "../browser/agent.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
 import { handleReviewRoute } from "./review-api.js";
+import { RUN_LIMITS, RunRegistry } from "./run-registry.js";
+import { grantMcpServers } from "./mcp-preferences.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -240,6 +243,8 @@ interface DesktopOptions {
    * has created it. See src/desktop/BROWSER_AGENT_CONTRACT.md.
    */
   browser?: () => { bind(runId: string, options?: BrowserBindOptions): BrowserRunHost } | undefined;
+  /** Concurrent runs per window (default RUN_LIMITS.perWindow; 1-8). */
+  runLimit?: number;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -253,9 +258,15 @@ interface DesktopOptions {
 
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
-  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; enterToSend?: boolean };
+  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
+  /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
+  /**
+   * Where each `mcp` entry lives. `global` servers are opt-in per project.
+   * Absent (older stores): every entry is treated as `project`, active by default as before.
+   */
+  mcpScopes?: Record<string, "global" | "project">;
   skills?: SkillConfig[];
   hooks?: HookDef[];
   activeProjectId?: string;
@@ -289,14 +300,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]> }>();
   const token = randomBytes(32).toString("hex");
   let host = "";
-  /** The window's single run slot. `sessionId` is the chat whose run lease the run holds. */
-  let active: {
-    id: string; abort: AbortController; steer?: (text: string) => Promise<boolean>; sessionId?: string;
-    /** Native runs: guidance queued for the next model-turn boundary. */
-    guidance?: GuidanceQueue;
-  } | undefined;
-  let approval: { id: string; decide: (reply: InteractionResponse) => void } | undefined;
+  /**
+   * The window's concurrent runs, one per conversation at most. See
+   * src/desktop/CONCURRENT_RUNS_CONTRACT.md.
+   */
+  const runs = new RunRegistry(Math.min(8, Math.max(1, Math.floor(settings.runLimit ?? RUN_LIMITS.perWindow))));
+  /** The run that holds the workbench browser, if any. */
+  let browserOwner: string | undefined;
+  /** Short exclusive operations (deletion, configuration writes) hold this flag. */
   let deleting = false;
+  /** Window-wide configuration writes wait until no run uses the configuration. */
+  const busy = () => runs.size > 0 || deleting;
+  /** Conversation-scoped writes only wait for that conversation's run. */
+  const sessionGuard = (sessionId: string) => {
+    if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+    const holder = runs.bySession(sessionId);
+    if (holder) throw new RequestError(409, "This conversation has an active run.", "session_busy", { runId: holder.id });
+  };
   const sessionById = async (id: string) => {
     if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(id)) throw new RequestError(400, "Invalid session ID.");
     const session = await loadSession({ id, penguinHome }).catch((error: NodeJS.ErrnoException) => {
@@ -306,30 +326,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     return session;
   };
   const claimSession = async (sessionId: string, runId: string) => {
+    // In-window conflicts first, then the cross-process lease.
+    runs.attachSession(runId, sessionId);
     const lease = await claimSessionRun(penguinHome, sessionId, runId);
-    if (!lease.acquired) throw new RequestError(409, "This session already has an active run.");
-    if (active?.id === runId) active.sessionId = sessionId;
+    if (!lease.acquired) throw new RequestError(409, "This session already has an active run.", "session_busy");
     return lease.release;
   };
   /**
-   * Stop this window's run if it holds the lease of one of `sessionIds`, and
-   * wait until it has fully finished: tools returned, final events written,
-   * lease released and the slot freed. Then run `action` while holding the
-   * slot, so no other run can start in between.
+   * Stop the runs that hold one of `sessionIds` and wait until each has fully
+   * finished: tools returned, final events written, lease released. Runs of
+   * other conversations continue. Then run `action` exclusively.
    */
   const stopRunThen = async <T>(sessionIds: readonly string[], action: () => Promise<T>, timeoutMs = 30_000): Promise<T> => {
-    const target = active;
-    if (target?.sessionId && sessionIds.includes(target.sessionId)) {
-      target.abort.abort();
-      const deadline = Date.now() + timeoutMs;
-      while (active === target) {
-        if (Date.now() >= deadline) {
-          throw new RequestError(409, "The run did not stop in time. Nothing was deleted.", "stop_timeout");
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
+    await runs.stopSessions(sessionIds, timeoutMs);
+    if (deleting || sessionIds.some((id) => runs.bySession(id))) {
+      throw new RequestError(409, "Wait for the current operation to finish.", "busy");
     }
-    if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
     deleting = true;
     try { return await action(); } finally { deleting = false; }
   };
@@ -690,7 +702,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {
       const discovered = await projectSkills(config, plugins, cwd);
       const assigned = sharedMcpNames(preferences.mcp);
-      const entries = capabilityInventory(config, discovered, plugins, assigned);
+      const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {});
       const store = (runtime: AgentRuntime) => new CapabilityStore(penguinHome, cwd, runtime.id);
       const resolve = async (runtime: AgentRuntime) => resolveCapabilities(entries, runtime.capabilities, await store(runtime).read());
       const activeIds = async (runtime: AgentRuntime) => new Set((await resolve(runtime))
@@ -792,7 +804,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           if (!isReasoningMode(reasoning) || !status().modes.some((mode) => mode === reasoning)) {
             throw new RequestError(400, "Choose a reasoning mode supported by the selected model.");
           }
-          if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+          sessionGuard(session.id);
           deleting = true;
           try { await appendSessionEvent(session, { type: "meta", chatSettings: { reasoning } }); }
           finally { deleting = false; }
@@ -825,7 +837,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const runPrefs = settings.preferences?.get(runWorkspace) ?? prefs;
       if (request.method === "PATCH") {
         const input = await bodyOf(request);
-        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
         const fields = ["agent", "projectContext", "sandbox"].filter((field) => Object.hasOwn(input, field));
         if (fields.length !== 1 || Object.keys(input).length !== 1) throw new RequestError(400, "Update one settings category at a time.");
         deleting = true;
@@ -1096,7 +1108,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         throw new RequestError(400, "Provide a filename, Markdown content and note revision.");
       }
       const brain = memoryForProject(requireProject(projectId));
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try {
         const exists = (await brain.manager.listBrainFiles(brain.workspace)).includes(name);
@@ -1124,7 +1136,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const source = await realpath(input.path);
       const name = `${slug(path.basename(source, path.extname(source)), "note")}.md`;
       const brain = memoryForProject(project);
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try {
         if ((await brain.manager.listBrainFiles(brain.workspace)).includes(name)) {
@@ -1151,7 +1163,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (input.revision !== undefined && input.revision !== revision) {
         throw new RequestError(409, "The skill changed on disk. Cancel and preview it again.");
       }
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try {
         const config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
@@ -1185,7 +1197,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       const sources = input.sources === undefined ? [] : await normalizeSources(input.sources);
       const project: DesktopProject = { id: randomUUID(), name: input.name.trim(), workspace: projectWorkspace, sources };
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      // Runs keep the project they started with, so a new project may open during them.
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try { await settings.preferences.save({ kind: "projectCreate", project }, workspace); }
       finally { deleting = false; }
@@ -1197,7 +1210,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const { id } = await bodyOf(request);
       if (typeof id !== "string") throw new RequestError(400, "Choose a project ID.");
       const project = requireProject(id);
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      // Switching projects never stops a run: each run keeps its own project.
+      // Runs of another project lose the workbench browser (see the contract).
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try { await settings.preferences.save({ kind: "projectActivate", id }, workspace); }
       finally { deleting = false; }
@@ -1226,7 +1241,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }
         }
         const updated = { ...project, name: input.name.trim(), workspace: projectWorkspace };
-        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
         deleting = true;
         try { await settings.preferences.save({ kind: "projectUpdate", project: updated }, workspace); }
         finally { deleting = false; }
@@ -1235,7 +1250,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       if (request.method === "DELETE" && !section) {
         if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to manage projects.");
-        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
         deleting = true;
         try { await settings.preferences.save({ kind: "projectDelete", id }, workspace); }
         finally { deleting = false; }
@@ -1249,7 +1264,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (section === "sources" && request.method === "PUT") {
         if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save project sources.");
         const sources = await normalizeSources((await bodyOf(request)).sources);
-        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
         deleting = true;
         try { await settings.preferences.save({ kind: "projectSources", id, sources }, workspace); }
         finally { deleting = false; }
@@ -1269,7 +1284,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save project sources.");
       const update = await bodyOf(request);
       const sources = await normalizeSources(update.sources);
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       const currentProject = projects.find((item) => item.workspace === workspace) ?? requireProject(selectedProjectId ?? "");
       try { await settings.preferences.save({ kind: "projectSources", id: currentProject.id, sources }, workspace); }
@@ -1297,6 +1312,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           config = await loadConfig({ ...configOptions, overrides: effectiveOverrides });
         }
         await settings.preferences.save(update, activeWorkspace, config);
+        // Adding a global server while a project is open enables it for that
+        // project only; other projects opt in from their capability settings.
+        const savedName = typeof update.name === "string" ? update.name.trim() : "";
+        if (update.kind === "mcp" && savedName && activeProject?.workspace &&
+            settings.preferences.get(activeWorkspace).mcpScopes?.[savedName] === "global") {
+          await grantMcpServers(penguinHome, [{ workspace: activeWorkspace, name: savedName }]);
+        }
       } finally { deleting = false; }
       json(response, { saved: true });
       return;
@@ -1309,7 +1331,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const { runWorkspace, runPrefs } = chatContext(patch?.projectId ?? searchParams.get("projectId") ?? undefined);
       const inventory = await inventoryFor(await chatConfig(runWorkspace, runPrefs), await pluginRegistry.list(), runWorkspace, runPrefs);
       if (patch && runtime) {
-        if (active) throw new RequestError(409, "Wait for the current run to finish.");
+        if (runs.size) throw new RequestError(409, "Wait for the current run to finish.", "busy");
         const { id, enabled } = patch;
         if (typeof id !== "string" || typeof enabled !== "boolean" || !inventory.entries.some((entry) => entry.id === id)) {
           throw new RequestError(400, "Choose an existing capability and a boolean enabled value.");
@@ -1355,6 +1377,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const discoveredSkills = inventory.discovered;
       const activeByRuntime = Object.fromEntries(await Promise.all(Object.values(runtimes).map(async (runtime) =>
         [runtime.id, (await inventory.activeIds(runtime)).size])));
+      const mcpStates = new Map((await inventory.resolve(defaultRuntime))
+        .filter(({ type }) => type === "mcp").map(({ name, state, reason }) => [name, { state, reason }]));
       const oauthInfo = new Map<string, string>();
       for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
         if (server.transport !== "http") continue;
@@ -1390,6 +1414,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           permission: resolvedPermission.approval,
           sandbox: resolvedPermission.shell,
           maxTurns: prefs.defaults?.maxTurns || String(config.maxTurns ?? 50),
+          autoContinue: prefs.defaults?.autoContinue || String(config.autoContinue ?? 0),
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
         },
         permissions: { default: config.permissions?.default, rules: config.permissions?.rules ?? [] },
@@ -1409,6 +1434,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           const custom = Object.hasOwn(activePrefs.mcp ?? {}, name) ? activePrefs.mcp?.[name] : undefined;
           return {
             name, transport: value.transport, disabled: Boolean(value.disabled), custom: Boolean(custom), catalogId: value.catalogId,
+            // `global`: user profile; `project`: legacy desktop entry bound to this workspace; `config`: penguin.json.
+            scope: custom ? activePrefs.mcpScopes?.[name] ?? "project" : "config",
+            enabledInProject: mcpStates.get(name)?.state === "active",
+            ...(mcpStates.get(name)?.reason === "opt-in" ? { projectOptIn: true } : {}),
             shareWithAntigravity: custom?.shareWithAntigravity === true,
             ...(oauthInfo.has(name) ? {
               oauth: true, oauthStatus: oauthInfo.get(name),
@@ -1432,7 +1461,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     if (pathname === "/api/plugins/install" && request.method === "POST") {
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       const input = await bodyOf(request);
       if (typeof input.path !== "string") throw new RequestError(400, "Choose a local plugin directory.");
       deleting = true;
@@ -1456,7 +1485,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         json(response, { plugin });
         return;
       }
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       deleting = true;
       try {
         if (request.method === "PATCH" && !section) {
@@ -1494,12 +1523,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               sandbox: createRuntimeSandbox(config.sandbox, scope.workspace, penguinHome, true) };
           },
           providerFor: providerRouteFor,
-          beginRun: () => {
-            if (active || deleting) throw new RequestError(409, "Another operation is active in this desktop window.", "busy");
-            const id = randomUUID();
-            const abort = new AbortController();
-            active = { id, abort };
-            return { id, abort, end: () => { if (active?.id === id) active = undefined; } };
+          beginRun: (projectId: string) => {
+            if (deleting) throw new RequestError(409, "Another operation is active in this desktop window.", "busy");
+            const slot = runs.begin({ id: randomUUID(), kind: "review", projectId });
+            return { id: slot.id, abort: slot.abort, end: () => runs.end(slot.id) };
           },
           claimSession: async (sessionId, runId) => {
             try { return await claimSession(sessionId, runId); }
@@ -1515,7 +1542,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         await handleSidechatRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           store: sidechatStore, manager: sidechats, sessionById, body: bodyOf, json,
           projectName: (session) => { try { return chatContext(undefined, session).project.name; } catch { return undefined; } },
-          mainRunActive: async (session) => active?.sessionId === session.id ||
+          mainRunActive: async (session) => Boolean(runs.bySession(session.id)) ||
             Boolean(await sessionRunOwner(penguinHome, session.id).catch(() => undefined)),
           describeModel: async (session, requested) => {
             const { runWorkspace, runPrefs } = chatContext(undefined, session);
@@ -1551,11 +1578,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if ((pathname.startsWith("/api/threads") || pathname === "/api/usage/rate-limits" || pathname.startsWith("/api/context/")) &&
         await handleThreadRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           penguinHome, projects,
-          busy: () => Boolean(active) || deleting,
+          // Thread operations are conversation-scoped and protected by run leases,
+          // so runs in other conversations do not block them.
+          busy: (sessionId) => deleting || Boolean(sessionId && runs.bySession(sessionId)),
           stopRunThen,
           beforeDelete: (sessionIds) => sidechats.closeSessions(sessionIds),
           exclusive: async (action) => {
-            if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+            if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
             deleting = true;
             try { return await action(); } finally { deleting = false; }
           },
@@ -1581,7 +1610,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "POST" && pathname === "/api/sessions") {
       const input = await bodyOf(request);
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      // A new conversation can open while other conversations run (Ctrl+N).
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
       const title = typeof input.title === "string" && input.title.trim() ? input.title.trim().slice(0, 100) : "New chat";
       const model = typeof input.model === "string" ? input.model.slice(0, 200) : "";
       const projectId = typeof input.projectId === "string" ? input.projectId : selectedProjectId ?? "";
@@ -1601,7 +1631,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         return;
       }
       if (request.method === "PUT") {
-        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        sessionGuard(session.id);
         const update = await bodyOf(request);
         const attachments = await normalizeSources(update.attachments, 16, 1024);
         deleting = true;
@@ -1650,7 +1680,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (variantRoute && request.method === "PATCH") {
       const { eventIndex, variant } = await bodyOf(request);
       if (!Number.isInteger(eventIndex) || !Number.isInteger(variant)) throw new RequestError(400, "Choose a response variant.");
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      sessionGuard(variantRoute[1]);
       deleting = true;
       try {
         const session = await sessionById(variantRoute[1]);
@@ -1666,7 +1696,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     const branchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/(fork|edit)$/i);
     if (branchRoute && request.method === "POST") {
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      sessionGuard(branchRoute[1]);
       const [, id, action] = branchRoute;
       const input = await bodyOf(request);
       const source = await sessionById(id);
@@ -1692,7 +1722,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       })) > 64 * 1024 - 128) {
         throw new RequestError(400, "The edited message exceeds the session event limit.");
       }
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      sessionGuard(id);
       deleting = true;
       try {
         if (action === "fork") {
@@ -1717,7 +1747,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const modelSelectionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/model-selection$/i);
     if ((request.method === "DELETE" || request.method === "PATCH") && modelSelectionRoute) {
       const selection = request.method === "PATCH" ? await bodyOf(request) : undefined;
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      sessionGuard(modelSelectionRoute[1]);
       deleting = true;
       try {
         const release = await claimSession(modelSelectionRoute[1], randomUUID());
@@ -1746,10 +1776,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const input = await bodyOf(request);
       const runtime = runtimeFor(input.runtime);
       if (!runtime) throw new RequestError(400, "Choose a supported runtime.");
-      if (active || deleting) throw new RequestError(409, "Stop the current turn before switching runtimes.");
-      const id = randomUUID();
-      const abort = new AbortController();
-      active = { id, abort };
+      if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+      if (runs.bySession(switchRoute[1])) throw new RequestError(409, "Stop the current turn before switching runtimes.", "session_busy");
+      const slot = runs.begin({ id: randomUUID(), kind: "switch", sessionId: switchRoute[1] });
+      const { id, abort } = slot;
       response.on("close", () => abort.abort());
       let release: (() => Promise<void>) | undefined;
       try {
@@ -1801,7 +1831,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         json(response, sessionPayload(session));
       } finally {
         try { await release?.(); }
-        finally { active = undefined; }
+        finally { runs.end(id); }
       }
       return;
     }
@@ -1809,7 +1839,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (request.method === "PATCH" && permissionRoute) {
       const { preset } = await bodyOf(request);
       if (!isPermissionPreset(preset)) throw new RequestError(400, "Choose a supported permission preset.");
-      if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+      sessionGuard(permissionRoute[1]);
       deleting = true;
       try {
         const session = await sessionById(permissionRoute[1]);
@@ -1848,7 +1878,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           json(response, { id, title: update.title.trim() });
           return;
         }
-        if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+        sessionGuard(id);
         deleting = true;
         try {
           await sessionById(id);
@@ -1866,8 +1896,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
 
     if (request.method === "POST" && pathname === "/api/approval") {
-      const { id, allow, answers, content, remember } = await bodyOf(request);
-      if (!approval || approval.id !== id) throw new RequestError(409, "This approval has expired.");
+      const { id, allow, answers, content, remember, runId } = await bodyOf(request);
+      // Approval IDs are unique across runs; `runId` is optional and, when sent, must match.
+      const approval = runs.byApproval(id);
+      if (!approval || (runId !== undefined && approval.slot.id !== runId)) throw new RequestError(409, "This approval has expired.", "approval_expired");
       if (typeof allow !== "boolean") throw new RequestError(400, "Choose Allow once or Deny.");
       if (answers !== undefined && Object.values(record(answers)).some((values) =>
         !Array.isArray(values) || values.some((value) => typeof value !== "string"))) {
@@ -1878,16 +1910,25 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { decided: true });
       return;
     }
+    if (request.method === "GET" && pathname === "/api/runs") {
+      // The window's active runs, so a reloaded renderer can reattach state.
+      json(response, { limit: runs.limit, runs: runs.list() });
+      return;
+    }
     if (request.method === "POST" && pathname === "/api/stop") {
       const { id } = await bodyOf(request);
-      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.");
-      active.abort.abort();
-      json(response, { stopping: true });
+      // Stops exactly this run; other conversations keep running.
+      const slot = runs.get(id);
+      if (!slot) throw new RequestError(409, "This run has already ended.", "run_ended");
+      slot.abort.abort();
+      json(response, { stopping: true, id: slot.id, sessionId: slot.sessionId ?? null });
       return;
     }
     if (request.method === "POST" && pathname === "/api/steer") {
       const { id, text } = await bodyOf(request);
-      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.", "run_ended");
+      // Guidance only reaches the run it names, never another conversation's run.
+      const active = runs.get(id);
+      if (!active || active.kind !== "chat") throw new RequestError(409, "This run has already ended.", "run_ended");
       if (!active.steer && !active.guidance) throw new RequestError(400, "The selected runtime does not accept steering.", "steering_unsupported");
       if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > GUIDANCE_LIMITS.textBytes) {
         throw new RequestError(400, "Enter guidance under 32 KiB.", "invalid_guidance");
@@ -1912,7 +1953,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "POST" && pathname === "/api/steer/cancel") {
       const { id, guidanceId } = await bodyOf(request);
-      if (!active || active.id !== id) throw new RequestError(409, "This run has already ended.", "run_ended");
+      const active = runs.get(id);
+      if (!active) throw new RequestError(409, "This run has already ended.", "run_ended");
       if (!active.guidance) throw new RequestError(400, "This run has no queued guidance.", "steering_unsupported");
       if (typeof guidanceId !== "string") throw new RequestError(400, "Choose queued guidance to cancel.", "invalid_guidance");
       const outcome = active.guidance.cancel(guidanceId);
@@ -1953,7 +1995,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       throw new RequestError(404, "Route not found.");
     }
     const input = await bodyOf(request);
-    if (active || deleting) throw new RequestError(409, "Another operation is active in this desktop window.");
+    if (deleting) throw new RequestError(409, "Another operation is active in this desktop window.", "busy");
     let continueSession = Boolean(regenerateRoute) || input.continueSession === true;
     const requestedId = regenerateRoute?.[1] ?? input.session;
     const requestedSession = isChatRun && typeof requestedId === "string" ? await sessionById(requestedId) : undefined;
@@ -2045,7 +2087,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               initialTool = { id: randomUUID(), name: "task", args: { agent, prompt: task } };
               prompt = `Delegate to ${agent} and summarize the result.\n\n${task}`;
             } else {
-              if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.");
+              // Commands are conversation-scoped or read-only.
+              if (requestedSession) sessionGuard(requestedSession.id);
+              else if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
               deleting = true;
               try {
                 const data = await nativeCommand(slash.name, slash.args, requestedSession, runWorkspace, runPrefs, record(input.options ?? {}));
@@ -2110,19 +2154,25 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       tool = { name: input.name, args: record(input.args), id: randomUUID() };
     }
-    if (active || deleting) throw new RequestError(409, "Another operation is active in this desktop window.");
-    const id = randomUUID();
-    const abort = new AbortController();
-    active = { id, abort };
+    if (deleting) throw new RequestError(409, "Another operation is active in this desktop window.", "busy");
+    // Registers the run: per-conversation (409 session_busy), per-window (429
+    // run_limit) and duplicate-submission (409 duplicate_request) checks.
+    const active = runs.begin({ id: randomUUID(), kind: isChatRun ? "chat" : "tool", projectId,
+      sessionId: requestedSession?.id, clientRequestId: input.clientRequestId });
+    const { id, abort } = active;
     const send = (type: string, data?: unknown) => {
       if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify({ type, data, at: Date.now() }) + "\n");
     };
     response.on("close", () => abort.abort());
     let release: (() => Promise<void>) | undefined;
     let terminal: RuntimeTerminal;
-    // Only native chat runs may drive the workbench browser, one run at a time.
+    // Only native chat runs may drive the workbench browser, one run at a time:
+    // the first run that receives it keeps it until it ends.
     const browserBinding = isChatRun && runtime.id === defaultRuntime.id ? settings.browser?.() : undefined;
-    const browserReason = isChatRun ? browserUnavailableReason(runtime, Boolean(browserBinding)) : "Tool requests do not use the workbench browser.";
+    const browserReason = !isChatRun ? "Tool requests do not use the workbench browser."
+      : browserUnavailableReason(runtime, Boolean(browserBinding))
+        ?? (browserOwner && runs.get(browserOwner) ? BROWSER_BUSY_REASON : null);
+    if (browserBinding && !browserReason) browserOwner = id;
     const browser = browserBinding && !browserReason ? browserBinding.bind(id, {
       preview: { urlFor: async (file) => {
         try { return await preview.urlFor(await previewScope(projectId), file); }
@@ -2139,7 +2189,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       onUpdate: (update) => send("guidance", guidanceEvent(update)),
     }) : undefined;
     const guidanceEvent = (update: GuidanceUpdate) => {
-      const sessionId = active?.id === id ? active.sessionId : undefined;
+      const sessionId = active.sessionId;
       if (update.status !== "delivered" || update.turn === undefined) return update;
       return { ...update, responseId: `${id}:${update.turn}`,
         ...(sessionId && update.eventIndex !== undefined ? { messageId: `${sessionId}:${update.eventIndex}`, turnId: `${sessionId}:${update.eventIndex}` } : {}) };
@@ -2155,7 +2205,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
-      send("started", { id, command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
+      send("started", { id, sessionId: active.sessionId ?? null, projectId: projectId ?? null, kind: active.kind,
+        command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
         browser: { available: Boolean(browser), reason: browser ? null : browserReason },
         guidance: { mode: guidance ? "queued" : runtime.steeringMode === "immediate" ? "immediate" : null,
           maxPending: guidance ? GUIDANCE_LIMITS.pending : undefined } });
@@ -2171,13 +2222,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           function decide(reply: InteractionResponse, reason?: "expired" | "aborted") {
             clearTimeout(timeout);
             abort.signal.removeEventListener("abort", deny);
-            approval = undefined;
+            active.approvals.delete(approvalId);
             send("approval_closed", { id: approvalId, allow: reply.allow, reason });
             resolve(reply);
           }
-          approval = { id: approvalId, decide };
+          active.approvals.set(approvalId, decide);
           abort.signal.addEventListener("abort", deny, { once: true });
-          send("approval", { id: approvalId, ...request });
+          send("approval", { id: approvalId, runId: id, ...request });
         }));
         queue = pending.then(() => undefined);
         return pending;
@@ -2198,7 +2249,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         mcpServers: mcp.shared, secrets: mcp.secrets, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
         claimSession: async (sessionId) => { release ??= await claimSession(sessionId, id); },
         registerSteer: (handler) => {
-          if (!active || active.steer === handler) return;
+          if (active.steer === handler) return;
           active.steer = handler;
           send(handler ? "steer_ready" : "steer_closed", { id });
         },
@@ -2224,10 +2275,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!response.headersSent) throw error;
       terminal = { state: "failed", code: 1, error: error instanceof Error ? error.message : String(error) };
     } finally {
-      approval?.decide({ allow: false });
+      for (const decide of [...active.approvals.values()]) decide({ allow: false });
       browser?.end();
+      if (browserOwner === id) browserOwner = undefined;
       try { await release?.(); }
-      finally { active = undefined; }
+      finally { runs.end(id); }
     }
     if (abort.signal.aborted) terminal = { state: "cancelled", code: 0 };
     if (guidance) {
@@ -2326,6 +2378,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const closeServer = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => {
     for (const stream of [...streams]) stream.end("shutdown");
+    // Every run of the window stops; each writes its final events, denies open
+    // approvals and releases its lease through its own cleanup.
+    runs.abortAll();
     void watchers.closeAll("shutdown");
     void stopPreview();
     void sidechats.shutdown();
@@ -2333,6 +2388,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   }) as typeof server.close;
   return {
     url: `http://${host}/#${token}`, server,
+    /** Main-process only: the window's active runs, for example to confirm quitting. */
+    runs: { list: () => runs.list() },
     /** Main-process only: validated real paths for reveal/open. Never exposed over HTTP. */
     workbench: { resolveFileAction },
   };

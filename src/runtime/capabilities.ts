@@ -26,10 +26,19 @@ export interface Capability {
   permissions: string[];
   authentication?: string;
   status: "available" | "disabled" | "untrusted" | "incompatible" | "missing-permission" | "conflict";
+  /**
+   * MCP only: where the definition lives. `global` desktop servers belong to
+   * the user profile and are opt-in per project; `project` are legacy desktop
+   * entries bound to this workspace; `config` comes from penguin.json.
+   */
+  scope?: "global" | "project" | "config";
+  /** The project must enable this entry explicitly, whatever the runtime's default. */
+  projectOptIn?: boolean;
 }
 
 /** Build an inventory over existing configuration owners without loading instructions or credentials. */
-export function capabilityInventory(config: PenguinConfig, discovered: readonly CodexSkill[], installed: readonly InstalledPlugin[], sharedMcp: ReadonlySet<string> = new Set()): Capability[] {
+export function capabilityInventory(config: PenguinConfig, discovered: readonly CodexSkill[], installed: readonly InstalledPlugin[], sharedMcp: ReadonlySet<string> = new Set(),
+  mcpScopes: Readonly<Record<string, "global" | "project">> = {}): Capability[] {
   const skill = (entry: SkillConfig, source: string, configured = false): Capability => ({
     id: `skill:${entry.id}`, type: "skill", name: entry.name, description: entry.description, source,
     origin: configured ? "configured" : "discovered",
@@ -60,6 +69,8 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
       permissions: ["external-mcp"],
       authentication: server.authType ?? (server.authEnv ? "environment" : "none"),
       status: server.disabled ? "disabled" : "available",
+      scope: Object.hasOwn(mcpScopes, name) ? mcpScopes[name] : "config",
+      ...(Object.hasOwn(mcpScopes, name) && mcpScopes[name] === "global" ? { projectOptIn: true, source: server.catalogId ?? "Desktop (all projects)" } : {}),
     })),
     ...(config.hooks ?? []).map((hook): Capability => ({
       id: hookId(hook),
@@ -110,7 +121,7 @@ export function resolveCapabilities(entries: readonly Capability[], adapter: Cap
       result.toggleable = true;
       if (choices[entry.id] === false) result.reason = "user";
       else if (dependencyMissing) result.reason = "dependency";
-      else if (mode === "opt-in" && choices[entry.id] !== (entry.revision ?? true)) result.reason = "opt-in";
+      else if ((mode === "opt-in" || entry.projectOptIn) && choices[entry.id] !== (entry.revision ?? true)) result.reason = "opt-in";
       else result.state = "active";
     }
     resolved.set(entry.id, result);
@@ -153,6 +164,22 @@ export class CapabilityStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
       throw error;
     }
+  }
+
+  /** Enable entries that this project has not decided on yet; explicit choices are kept. */
+  async grant(ids: readonly string[]) {
+    if (!ids.length) return;
+    await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+    await withFileLock(this.file + ".lock", async () => {
+      const choices = await this.read();
+      const missing = ids.filter((id) => choices[id] === undefined);
+      if (!missing.length) return;
+      for (const id of missing) choices[id] = true;
+      const temp = this.file + "." + randomUUID();
+      await writeFile(temp, JSON.stringify(choices), { mode: 0o600, flag: "wx" });
+      try { await rename(temp, this.file); }
+      finally { await rm(temp, { force: true }); }
+    });
   }
 
   async toggle(entries: Capability[], adapter: CapabilityAdapter, id: string, enabled: boolean) {

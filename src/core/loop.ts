@@ -73,7 +73,15 @@ export interface AgentLoopOptions {
   model?: string;
   sources?: AgentSource[];
   memoryDirectory?: string;
+  /** Model turns per segment, an application safety bound (default 50). */
   maxTurns?: number;
+  /**
+   * Automatic continuation when a segment reaches `maxTurns` (default 0: stop).
+   * Each continuation grants another `maxTurns` turns at a safe boundary, after
+   * the model proposed tool calls and before they run. See
+   * src/desktop/TURN_LIMIT_CONTRACT.md.
+   */
+  autoContinue?: number;
   systemPrompt?: string;
   agentSettings?: AgentSettings;
   projectContext?: ProjectContext;
@@ -230,7 +238,34 @@ export interface LoopResult {
   rateLimits?: RateLimitSnapshot;
   /** Rule IDs that were inline in the system prompt at the end of the run. */
   activeRules: string[];
+  /** Turn-limit accounting for this run. */
+  turnLimit: TurnLimitStats;
 }
+
+/** Hard ceiling for automatic continuations of one run. */
+export const MAX_AUTO_CONTINUE = 10;
+
+export interface TurnLimitStats {
+  /** Model turns per segment. */
+  segmentTurns: number;
+  /** Total turn budget after automatic continuations. */
+  maxTurns: number;
+  /** Automatic continuations that were used, and the configured allowance. */
+  autoContinued: number;
+  autoContinueLimit: number;
+  /** True when the run stopped at the limit. */
+  reached: boolean;
+  /** Proposed tool calls that were recorded as not run because of the limit. */
+  skippedToolCalls: number;
+}
+
+/** Tool result recorded for a call the turn limit prevented from starting. */
+export const TURN_LIMIT_SKIPPED_RESULT = JSON.stringify({
+  error: "not run: the run reached its model turn limit before this call started",
+  notRun: true,
+  reason: "turn_limit",
+  guidance: "This call had no effect. Issue it again if it is still needed.",
+});
 
 export interface TokenUsage {
   cachedInputTokens?: number;
@@ -275,6 +310,12 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const requestedTurns = opts.maxTurns ?? 50;
   if (!Number.isFinite(requestedTurns)) throw new Error("AgentLoop: maxTurns must be finite");
   const maxTurns = Math.max(1, Math.floor(requestedTurns));
+  const requestedContinue = opts.autoContinue ?? 0;
+  if (!Number.isFinite(requestedContinue)) throw new Error("AgentLoop: autoContinue must be finite");
+  const autoContinueLimit = Math.min(MAX_AUTO_CONTINUE, Math.max(0, Math.floor(requestedContinue)));
+  let turnLimit = maxTurns;
+  let autoContinued = 0;
+  let skippedToolCalls = 0;
   const permissionMode = opts.permissionMode ?? "default";
   const permissions = opts.permissionEngine ?? new PermissionEngine();
   const sandbox = opts.sandboxManager ?? new SandboxManager("workspace-write", [], workspace);
@@ -458,6 +499,19 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       queue.delivered(item.id, { turn: turns + 1, eventIndex });
     }
   };
+  const turnLimitState = () => ({ turns, maxTurns: turnLimit, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
+  /**
+   * Grant another segment at the turn limit when automatic continuation allows
+   * it. Runs at a safe boundary: the proposed calls have not started yet and
+   * run normally afterwards, so nothing is repeated or dropped.
+   */
+  const continueSegment = async (): Promise<boolean> => {
+    if (autoContinued >= autoContinueLimit || opts.signal?.aborted) return false;
+    autoContinued++;
+    turnLimit += maxTurns;
+    await emit(opts.ui, { type: "turn_limit", data: { action: "continued", ...turnLimitState() } });
+    return true;
+  };
   let loopFailed = false;
   const compactionOptions = {
     prompt: opts.prompt, compactionThreshold: opts.compactionThreshold, compactionKeep: opts.compactionKeep,
@@ -471,7 +525,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       await opts.onMessage?.(delegation, { turn: turns });
       await runCall(opts.initialTool);
     }
-    while (turns < maxTurns) {
+    while (turns < turnLimit) {
       if (opts.signal?.aborted) {
         stopReason = "aborted";
         break;
@@ -643,13 +697,23 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
       if (!calls.size) {
         // Guidance that arrived during the final answer gets its own model turn.
-        if (opts.guidance?.hasPending() && turns < maxTurns && !opts.signal?.aborted) continue;
+        if (opts.guidance?.hasPending() && !opts.signal?.aborted && (turns < turnLimit || await continueSegment())) continue;
         break;
       }
 
-      if (turns >= maxTurns) {
-        // Do not run tools whose results the model can no longer consume.
+      if (turns >= turnLimit && !await continueSegment()) {
+        // Do not run tools whose results the model can no longer consume. Each
+        // proposed call gets a definite "not run" result, so the saved history
+        // stays well-formed and a later /continue never mistakes it for an
+        // interrupted call that may have had side effects.
         stopReason = "max-turns";
+        for (const call of calls.values()) {
+          const message: ChatMessage = { role: "tool", content: TURN_LIMIT_SKIPPED_RESULT, toolCallId: call.id };
+          messages.push(message);
+          skippedToolCalls++;
+          await opts.onMessage?.(message, { turn: turns });
+        }
+        await emit(opts.ui, { type: "turn_limit", data: { action: "stopped", ...turnLimitState(), skippedToolCalls } });
         break;
       }
       for (const call of calls.values()) await runCall(call);
@@ -664,7 +728,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     throw error;
   } finally {
     opts.guidance?.close(opts.signal?.aborted ? "stopped" : loopFailed ? "failed"
-      : stopReason === "max-turns" || (opts.guidance.hasPending() && turns >= maxTurns) ? "max_turns"
+      : stopReason === "max-turns" || (opts.guidance.hasPending() && turns >= turnLimit) ? "max_turns"
         : stopReason === "truncated" ? "truncated" : "completed");
     await hooks.run("stop", { turns, workspace }, opts.signal).catch(() => undefined);
     runSpan.setAttributes({ "penguin.turns": turns, "penguin.stop_reason": opts.signal?.aborted ? "aborted" : stopReason, "penguin.truncated": truncated,
@@ -697,6 +761,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     compaction,
     ...(lastRateLimits ? { rateLimits: lastRateLimits } : {}),
     activeRules: selectedRules.inline.map((rule) => rule.id),
+    turnLimit: { segmentTurns: maxTurns, maxTurns: turnLimit, autoContinued, autoContinueLimit,
+      reached: stopReason === "max-turns", skippedToolCalls },
     durationMs: Date.now() - startedAt,
     ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };
 }
