@@ -490,7 +490,7 @@ function syncControls() {
   $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
   $("runtime").disabled = runLocked;
   for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
-  for (const control of document.querySelectorAll("[data-branch-action]:not([data-read-only]), #branch-origin button")) control.disabled = runLocked;
+  for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
   for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = runLocked || control.hasAttribute("data-variant-boundary");
   if ($("resume-branch")) $("resume-branch").hidden = runLocked;
   syncDraft();
@@ -748,7 +748,7 @@ function markdownCard() {
   card.setAttribute("aria-label", "Markdown document");
   const header = el("header", undefined, "markdown-header");
   const title = el("strong", "Markdown", "markdown-title");
-  title.prepend(icon("file"));
+  title.prepend(icon("markdown"));
   const body = el("div", undefined, "markdown");
   const raw = el("pre", undefined, "markdown-source");
   const group = el("div", undefined, "markdown-modes");
@@ -759,7 +759,7 @@ function markdownCard() {
     button("Raw Markdown", () => setDocumentMode(card, true), "quiet-button"),
   );
   // Read the latest source even when the response is still streaming.
-  header.append(title, group, actionButton("copy", null, { get content() { return raw.textContent; } }));
+  header.append(title, group, copyIcon(() => raw.textContent, "Copy message"));
   card.append(header, body, raw);
   setDocumentMode(card, false);
   return card;
@@ -776,9 +776,8 @@ function standaloneCode(tokens) {
   return blocks;
 }
 
-function chatContent(text, assistant = true, previousCard) {
-  const tokens = marked.lexer(text);
-  if (codeOnly(tokens)) return standaloneCode(tokens);
+function markdownKind(tokens) {
+  if (codeOnly(tokens)) return "code";
   // Structural blocks, mixed code and prose, or explicit links make a
   // document. Inline emphasis stays inline. Ignore GFM's implicit URL links.
   let inline = false;
@@ -790,14 +789,51 @@ function chatContent(text, assistant = true, previousCard) {
       return false;
     });
   });
-  if (!isDocument && !inline) return el("div", text, "chat-text");
-  const body = renderMarkdown(tokens);
-  if (!assistant || !isDocument) return body;
-  // Keep the selected mode and keyboard focus while deltas arrive.
-  const card = previousCard ?? markdownCard();
+  return isDocument ? "document" : inline ? "inline" : "plain";
+}
+
+// Treat a single Markdown fence with a conversational introduction or
+// afterword as the document. Leave examples inside structured prose alone.
+function fencedDocument(tokens) {
+  const index = tokens.findIndex(token => token.type === "code");
+  const fence = tokens[index];
+  if (!fence || !/^(md|markdown)$/i.test(fence.lang?.trim())) return;
+  if (!tokens.every((token, i) => i === index || token.type === "paragraph" || token.type === "space")) return;
+  const inner = marked.lexer(fence.text);
+  if (markdownKind(inner) !== "document") return;
+  return { tokens: inner, source: fence.text, before: tokens.slice(0, index), after: tokens.slice(index + 1) };
+}
+
+function renderChatContent(container, text, assistant, streaming = false) {
+  const tokens = marked.lexer(text);
+  const wrapped = assistant && fencedDocument(tokens);
+  const kind = wrapped ? "document" : markdownKind(tokens);
+  const previous = streaming && container.querySelector(":scope > .markdown-card");
+  if (kind !== "document" || !assistant) {
+    const body = kind === "code" ? standaloneCode(tokens)
+      : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens);
+    if (streaming) container.replaceChildren(body);
+    else container.append(body);
+    return;
+  }
+
+  // Keep the frame, focus and selected mode stable across streaming updates.
+  const card = previous || markdownCard();
+  if (streaming && !previous) container.replaceChildren();
+  if (!previous) container.append(card);
+  const body = renderMarkdown(wrapped?.tokens ?? tokens);
   card.querySelector(".markdown").replaceChildren(...body.childNodes);
-  card.querySelector(".markdown-source").textContent = text;
-  return card;
+  card.querySelector(".markdown-source").textContent = wrapped?.source ?? text;
+  if (previous) container.querySelectorAll(":scope > .document-prose").forEach(node => node.remove());
+  if (wrapped) {
+    for (const side of ["before", "after"]) {
+      const prose = wrapped[side];
+      if (!prose.some(token => token.type === "paragraph")) continue;
+      const node = renderMarkdown(prose);
+      node.classList.add("document-prose");
+      card[side](node);
+    }
+  }
 }
 
 function markdown(text) {
@@ -816,7 +852,7 @@ function renderMarkdown(tokens) {
       const codeText = codeSource.textContent;
       const block = el("div", undefined, "code-block");
       const heading = el("div", undefined, "code-head");
-      heading.append(codeLabel(language), copyButton(codeText));
+      heading.append(codeLabel(language), copyIcon(() => codeText, "Copy code"));
       const pre = el("pre");
       const code = el("code", codeText);
       if (language && hljs.getLanguage(language)) code.innerHTML = hljs.highlight(codeText, { language, ignoreIllegals: true }).value;
@@ -986,14 +1022,33 @@ function reasoningBlock(text, { interrupted = false, streaming = false } = {}) {
   return details;
 }
 
+function copyIcon(source, label) {
+  const control = button(undefined, async () => {
+    try {
+      if (window.penguinDesktop) await window.penguinDesktop.copyCode(source());
+      else await navigator.clipboard.writeText(source());
+      control.replaceChildren(icon("check"));
+      control.classList.add("done");
+      setTimeout(() => {
+        control.replaceChildren(icon("copy"));
+        control.classList.remove("done");
+      }, 1200);
+    } catch { notice("Select the text to copy it manually."); }
+  }, "msg-action");
+  control.title = label;
+  control.setAttribute("aria-label", label);
+  control.append(icon("copy"));
+  return control;
+}
+
 const actionDefs = {
-  copy: { icon: "copy", title: "Copy message" },
   edit: { icon: "edit", title: "Edit this message" },
   fork: { icon: "fork", title: "Start new session with this message" },
   regenerate: { icon: "regenerate", title: "Regenerate this response" },
 };
 
 function actionButton(action, sessionId, item) {
+  if (action === "copy") return copyIcon(() => item.content, "Copy message");
   const def = actionDefs[action];
   if (!def) return el("span");
   const control = el("button", undefined, "msg-action");
@@ -1001,24 +1056,9 @@ function actionButton(action, sessionId, item) {
   control.title = def.title;
   control.setAttribute("aria-label", def.title);
   control.dataset.branchAction = "";
-  // Copy is read-only and stays available during a run.
-  if (action === "copy") control.dataset.readOnly = "";
-  control.disabled = state.busy && action !== "copy";
+  control.disabled = state.busy;
   control.append(icon(def.icon));
-  if (action === "copy") {
-    control.onclick = async () => {
-      try {
-        if (window.penguinDesktop) await window.penguinDesktop.copyCode(item.content);
-        else await navigator.clipboard.writeText(item.content);
-        control.replaceChildren(icon("check"));
-        control.classList.add("done");
-        setTimeout(() => {
-          control.replaceChildren(icon("copy"));
-          control.classList.remove("done");
-        }, 1200);
-      } catch { notice("Select the text to copy it manually."); }
-    };
-  } else if (action === "edit") {
+  if (action === "edit") {
     control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
   } else if (action === "regenerate") {
     control.onclick = () => runChat("", true, item.eventIndex);
@@ -1148,7 +1188,7 @@ function messageNode(item, session = state.session, completed = false) {
       item0.append(list);
     }
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
-    if (hasBody) item0.append(chatContent(item.content, isAssistant));
+    if (hasBody) renderChatContent(item0, item.content, isAssistant);
   }
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
@@ -1162,10 +1202,15 @@ function messageNode(item, session = state.session, completed = false) {
     const header = item0.querySelector(":scope > .markdown-card > .markdown-header");
     for (const action of item.actions ?? []) {
       if (action === "regenerate" || action === "fork") continue;
-      if (action === "copy" && header) continue;
+      if (action === "copy" && (header || item0.querySelector(":scope > .standalone-code"))) continue;
       actions.append(actionButton(action, sessionId, item));
     }
-    if (isAssistant && hasBody && item.id && sessionId) (header ?? actions).append(workbench.docs.saveMessage(sessionId, item.id));
+    if (isAssistant && hasBody && item.id && sessionId) {
+      const source = header?.parentElement.querySelector(".markdown-source").textContent;
+      const save = workbench.docs.saveMessage(sessionId, item.id, source !== item.content ? source : undefined);
+      if (header) header.querySelector(".markdown-modes").before(save);
+      else actions.append(save);
+    }
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
     if (completed) {
       for (const action of ["regenerate", "fork"]) {
@@ -1245,6 +1290,24 @@ function chatView(messages, status, timing, approval) {
 let currentView = chatView($("messages"), $("run-status"), $("run-timing"), $("approval"));
 let { turns, guidance } = currentView;
 
+// Announce milestones only. Timers, token deltas and background conversations
+// must never turn the transcript into a stream of screen-reader announcements.
+let announcementTimer;
+let lastAnnouncement = -Infinity;
+function announceResponse(view, message, approval = false) {
+  if (view !== currentView || state.view !== "chat") return;
+  clearTimeout(announcementTimer);
+  const publish = () => {
+    if (view !== currentView || state.view !== "chat") return;
+    if (approval && !view.pendingApprovals) return;
+    $("response-announcement").textContent = message;
+    lastAnnouncement = performance.now();
+  };
+  const delay = lastAnnouncement + 1000 - performance.now();
+  if (delay > 0) announcementTimer = setTimeout(publish, delay);
+  else publish();
+}
+
 function runNotice(view, text) {
   view.error = text;
   if (view === currentView) notice(text);
@@ -1268,6 +1331,8 @@ function mountConversation(session) {
     live.guidance.start(live.id, live.steering);
   }
   if (old !== view) {
+    clearTimeout(announcementTimer);
+    $("response-announcement").textContent = "";
     if (!old.messages.contains(old.approval)) old.approval.remove();
     old.messages.replaceWith(view.messages);
     old.status.replaceWith(view.status);
@@ -1305,6 +1370,10 @@ function mountConversation(session) {
     }
   }
   if (live?.restored) restoredStatus(live);
+  if (old !== view && live) {
+    if (view.pendingApprovals) announceResponse(view, view.status.textContent, true);
+    else announceResponse(view, "Response in progress");
+  }
   if (view.error) notice(view.error);
   $("empty").hidden = Boolean(live || view.messages.children.length);
   renderRunNote();
@@ -3828,9 +3897,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       const follow = visible() && followingChat(scroll);
       for (const entry of pending.values()) {
         if (entry.text && entry.text !== entry.renderedText) {
-          const previousCard = entry.stage.querySelector(".markdown-card");
-          const content = chatContent(entry.text, true, previousCard);
-          if (content !== previousCard) entry.stage.replaceChildren(content);
+          renderChatContent(entry.stage, entry.text, true, true);
           entry.renderedText = entry.text;
         }
         if (entry.reasoning !== undefined && entry.renderedReasoning !== entry.reasoning) {
@@ -3896,6 +3963,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       options,
     }, ({ type, data, at }) => {
       if (type === "started") {
+        announceResponse(view, "Response started");
         view.steer = false;
         timing.textContent = "";
         timing.title = "";
@@ -4098,6 +4166,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         const panel = approve(data, view, clearApproval);
         view.approvals.set(data.id, { panel, tool });
         view.pendingApprovals = view.approvals.size;
+        announceResponse(view, status.textContent, true);
         append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
         renderSessions();
         syncControls();
@@ -4171,6 +4240,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           : view.limit?.kind === "turns" || lastStopReason === "max-turns" ? "Turn limit reached"
           : view.limit?.kind === "output" || lastStopReason === "truncated" ? "Response truncated"
           : runFailed || data.code !== 0 || lastStopReason === "failed" ? "Run failed" : "Completed";
+        announceResponse(view, status.textContent === "Completed" ? "Response complete" : status.textContent);
         // Prefer the loop's measurement; fall back to the client-observed span
         // (which includes request and retry time) when the run failed early.
         const metrics = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at - runStartedAt } : undefined);
@@ -4193,6 +4263,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       report(message);
       view.info = message;
       status.textContent = error.code === "run_limit" ? "Run limit reached" : "Run interrupted";
+      announceResponse(view, status.textContent);
     }
   } finally {
     view.steer = false;

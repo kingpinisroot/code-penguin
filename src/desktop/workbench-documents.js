@@ -147,13 +147,19 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
   $("artifact-refresh").onclick = () => list();
   $("artifact-new").onclick = () => edit();
 
-  function saveMessage(owner, messageId) {
+  function saveMessage(owner, messageId, documentSource) {
     const save = button("Save as artifact", async () => {
       if (owner !== sessionId) return;
       save.disabled = true;
       save.textContent = "Saving…";
       try {
-        const { artifact } = await request(base(), "POST", { messageId });
+        // A fenced document is only part of the message. Save exactly the
+        // source shown by its toolbar, without the introduction or wrapper.
+        const payload = documentSource ? {
+          title: (documentSource.match(/^#{1,6}\s+(.+)$/m)?.[1]?.trim() || "Markdown").slice(0, 120),
+          content: documentSource, format: "markdown",
+        } : { messageId };
+        const { artifact } = await request(base(), "POST", payload);
         if (owner !== sessionId) return;
         reveal("artifacts");
         generation++;

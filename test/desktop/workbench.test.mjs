@@ -335,7 +335,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       userWidth: document.querySelector(".message.user").offsetWidth,
       author: document.querySelector(".message.assistant .author").textContent,
       language: document.querySelector(".code-head span").textContent,
-      copy: document.querySelector(".code-head button").textContent,
+      copy: document.querySelector(".code-head button use").getAttribute("href"),
     })`);
     assert.equal(layout.rootHeight, layout.viewportHeight, "the app fills a single viewport");
     assert.ok(layout.assistantWidth > layout.userWidth, "assistant content is wider than the user bubble");
@@ -348,7 +348,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.ok(await evaluate('document.querySelector(".assistant-response > .markdown-card > .markdown").hidden'));
     await evaluate('document.querySelector(".markdown-modes button").click()');
     assert.ok(await evaluate('document.querySelector(".markdown-source").hidden'));
-    assert.equal(layout.copy, "Copy");
+    assert.equal(layout.copy, "#i-copy");
     assert.deepEqual(await evaluate(`(() => {
       const code = document.querySelector(".code-block pre");
       code.scrollLeft = 100;
@@ -1887,6 +1887,63 @@ test("Markdown document cards distinguish structure from prose and fenced tool r
   }
 });
 
+test("one Markdown surface owns both views, keyboard focus and icon-only copy actions", threadBrowser, async t => {
+  const source = "# Example\n\nRead this.\n\n```rust\nfn main() {}\n```";
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Document frame");
+    for (const content of ["Just prose.", "Klar, hier ein kleines Markdown-Beispiel:\n\n````markdown\n" + source + "\n````", "```js\nlet i = 0;\n```"]) {
+      await appendSessionEvent(session, { type: "user", role: "user", content: "Show me" });
+      await appendSessionEvent(session, { type: "assistant", role: "assistant", content });
+    }
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".markdown-card h1") && q(".standalone-code")');
+  await evaluate(`window.frameCard=q(".markdown-card"); window.toolbar=frameCard.querySelector(":scope > header");
+    window.penguinDesktop={copyCode:text=>window.copied=text}; void 0`);
+  assert.ok(await evaluate(`!q(".chat-turn:first-child :is(.markdown-card,.markdown-modes)") &&
+    !q(".standalone-code .markdown-card") && !q(".chat-turn:last-child .assistant [aria-label='Copy message']")`));
+  assert.deepEqual(await evaluate(`[".markdown-card",".markdown-modes",".code-block",".markdown-header",
+    '[aria-label="Copy message"]','[aria-label="Copy code"]',".save-artifact"].map(s=>frameCard.parentElement.querySelectorAll(s).length)`),
+    [1, 1, 1, 1, 1, 1, 1]);
+  assert.ok(await evaluate(`frameCard.parentElement.matches(".assistant-response") &&
+    frameCard.previousElementSibling.textContent.includes("Klar, hier ein kleines Markdown-Beispiel:") &&
+    !frameCard.textContent.includes("Klar,") && !frameCard.querySelector(".code-language[data-language=markdown]") &&
+    toolbar.querySelector(".markdown-modes + [aria-label='Copy message']") && toolbar.querySelector(".save-artifact") &&
+    frameCard.querySelector(".code-language[data-language=rust]") && frameCard.querySelector("code .hljs-keyword") &&
+    getComputedStyle(frameCard).boxShadow === "none" &&
+    getComputedStyle(frameCard).backgroundColor === getComputedStyle(q(".code-block")).backgroundColor`));
+  for (const width of [1100, 360]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
+    assert.ok(await evaluate(`toolbar.scrollWidth <= toolbar.clientWidth && [...toolbar.querySelectorAll("button")].every(b =>
+      b.getBoundingClientRect().right <= toolbar.getBoundingClientRect().right)`));
+    await evaluate('toolbar.querySelector(".markdown-modes button").focus()');
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    assert.ok(await evaluate(`(() => {
+      const focused=document.activeElement, style=getComputedStyle(focused);
+      return focused.matches(".markdown-modes button:last-child:focus-visible") && style.outlineWidth==="2px" &&
+        style.outlineColor==="rgb(255, 255, 255)" && style.boxShadow.includes("rgb(16, 17, 20)");
+    })()`));
+    await evaluate('document.activeElement.click()');
+    assert.equal(await evaluate('frameCard.querySelector(":scope > .markdown-source").innerText'), source);
+    assert.ok(await evaluate('frameCard === q(".markdown-card") && frameCard.querySelector(":scope > .markdown").hidden'));
+    await evaluate('toolbar.querySelector(".markdown-modes button").click()');
+    assert.ok(await evaluate('frameCard.querySelector(":scope > .markdown-source").hidden && !frameCard.querySelector(":scope > .markdown").hidden'));
+  }
+  for (const [label, expected] of [["Copy message", source], ["Copy code", "fn main() {}"]]) {
+    assert.ok(await evaluate(`(() => {
+      const control = frameCard.querySelector('[aria-label="${label}"]');
+      if (control.textContent || control.querySelector("use").getAttribute("href") !== "#i-copy") return false;
+      control.click();
+      return true;
+    })()`));
+    assert.equal(await evaluate("window.copied.trim()"), expected);
+  }
+  await evaluate('toolbar.querySelector(".save-artifact").click()');
+  await until('q("#artifact-body .markdown h1")?.textContent === "Example"');
+  assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,")'));
+});
+
 test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
   const gates = [Promise.withResolvers(), Promise.withResolvers()];
   let requests = 0;
@@ -1912,6 +1969,9 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   await until('q(".session-row[aria-current]") && !q("#runtime").disabled');
   await evaluate('window.submit = text => {q("#prompt").value=text; q("#composer").requestSubmit()}; submit("Look around")');
   await waitFor(() => requests > 0, "first provider request");
+  await until('q("#response-announcement[role=status]").textContent === "Response started"');
+  assert.ok(await evaluate(`!q("#messages").closest('[aria-live], [role="log"], [role="status"]') &&
+    !q("#run-timing[role=status], #run-status[role=status]")`));
   await until('q("#send-hint").textContent.includes("queue guidance")');
   await evaluate('submit("Cancel this")');
   await until('q("#guidance [data-guidance-id] button") && !q("#prompt").value');
@@ -1939,6 +1999,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   assert.deepEqual(await evaluate(structure), live);
   assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .markdown-card h1").textContent'), "Finished with guidance");
   assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
+  await until('q("#response-announcement").textContent === "Response complete"');
   assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
   await send("Page.reload");
   await until('!window.q && document.querySelector(".session")');
@@ -2201,7 +2262,11 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('document.querySelectorAll(".session-row.running").length===2 && q(".pending")');
   assert.match(await evaluate('q("#run-note").textContent'), /Another conversation/);
   assert.equal(await evaluate('new Set(runs.map(r=>r.clientRequestId)).size'), 2);
-  await evaluate(`emit(0,"message_delta",{responseId:"run0:1",delta:"Work on first"});
+  await until('q("#response-announcement").textContent === "Response started"');
+  await evaluate(`window.announcements=[];
+    new MutationObserver(()=>announcements.push(q("#response-announcement").textContent))
+      .observe(q("#response-announcement"),{childList:true,subtree:true,characterData:true});
+    emit(0,"message_delta",{responseId:"run0:1",delta:"Work on first"});
     emit(1,"message_delta",{responseId:"run1:1",delta:"Work on second"});
     emit(0,"approval",{id:"permission",runId:"run0",tool:"Read file",args:{}});submit("Guide second")`);
   await until('q(".session-row.awaiting") && q("#guidance [data-status=queued]") && q("#messages").textContent.includes("Work on second")');
@@ -2210,18 +2275,21 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:" **now**"})');
   await until('q(".pending-stage .markdown strong")?.textContent === "now"');
   assert.ok(await evaluate('!q(".pending-stage .markdown-card")'));
-  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:"\\n\\n## Plan"})');
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:"\\n\\n```markdown\\n## Plan"})');
   await until('q(".pending-stage .markdown-card h2")');
+  assert.ok(await evaluate('q(".pending-stage .document-prose").textContent.includes("Work on second") && !q(".pending-stage .code-block")'));
   await evaluate(`window.streamingCard=q(".pending-stage .markdown-card");
     streamingCard.querySelector(".markdown-header .markdown-modes button:last-child").click();
     emit(1,"message_delta",{responseId:"run1:1",delta:" in progress"})`);
   await until('q(".pending-stage .markdown-source")?.textContent.endsWith("in progress")');
   assert.ok(await evaluate('streamingCard === q(".markdown-card") && q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden'));
   await evaluate(`emit(1,"message",{responseId:"run1:1",role:"assistant",turnId:runs[1].session+":1",
-    content:streamingCard.querySelector(".markdown-source").textContent})`);
+    content:"Work on second **now**\\n\\n"+streamingCard.querySelector(".markdown-source").textContent})`);
   await until('!q(".pending-stage") && q(".markdown-card h2")');
   assert.ok(await evaluate('q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden && !q(".run-actions")'));
+  assert.deepEqual(await evaluate("announcements"), []);
   await evaluate('switchTo(0)');
+  await until('q("#response-announcement").textContent === "Waiting for approval"');
   await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
   assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
   assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));

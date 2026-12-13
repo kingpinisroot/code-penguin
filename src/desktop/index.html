@@ -120,8 +120,9 @@
         <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-panel"></use></svg></button>
         <div class="trail"><button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg> Chat</button><span id="area">Chat</span><span id="breadcrumb"></span></div>
         <div class="titlebar-actions">
-          <span id="run-timing" class="run-timing" role="status"></span>
-          <span id="run-status" role="status"></span>
+          <span id="run-timing" class="run-timing"></span>
+          <span id="run-status"></span>
+          <span id="response-announcement" class="sr-only" role="status" aria-atomic="true"></span>
           <details id="chat-actions" hidden>
             <summary class="icon" aria-label="Conversation actions" title="Conversation actions"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></summary>
             <div class="action-menu">
@@ -156,12 +157,12 @@
                 <button id="empty-add-project" type="button" data-edit hidden>New project…</button>
               </div>
             </div>
-            <div id="messages" role="log" aria-label="Conversation"></div>
+            <div id="messages" role="region" aria-label="Conversation"></div>
           </div>
         </div>
         <div class="composer-wrap">
           <div id="run-note" role="status" hidden></div>
-          <div id="approval" aria-live="polite"></div>
+          <div id="approval"></div>
           <div id="guidance" aria-live="polite" aria-label="Run guidance" hidden></div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
