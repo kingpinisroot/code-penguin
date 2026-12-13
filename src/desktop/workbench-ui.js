@@ -1,3 +1,5 @@
+import { screenshotReasons } from "./chat-turns.js";
+import { mountSidechat } from "./workbench-sidechat.js";
 import { quickOpen, watchWorkspace } from "./workbench-live.js";
 import { mountAIReview } from "./workbench-ai-review.js";
 import { reviewViews } from "./workbench-review.js";
@@ -39,6 +41,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const review = reviewViews({ el, button, patch, loadInto, openFile });
   const ai = mountAIReview({ $, el, button, request, chat, projectId: () => project?.id,
     visible: () => !panel.hidden && active === "review", close: () => setOpen(false) });
+  const sidechat = mountSidechat({ $, el, button, request, markdown, chat });
   const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
   let active = "files";
   let project, stopWatch;
@@ -74,6 +77,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       tab.tabIndex = selected ? 0 : -1;
       $(tab.getAttribute("aria-controls")).hidden = !selected;
     }
+    sidechat.visible(name === "sidechat");
     views[name]?.load();
     browser.layout();
   }
@@ -88,6 +92,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     toggle.ariaExpanded = String(open);
     if (open) activate(active);
     else {
+      sidechat.visible(false);
       views.files.release();
       browser.layout();
       toggle.focus();
@@ -421,7 +426,11 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       watch();
       if (!panel.hidden) activate(active);
     },
-    syncChat: ai.syncChat,
+    syncChat(id, locked) {
+      ai.syncChat(id, locked);
+      sidechat.sync(id);
+    },
+    syncSideModel: sidechat.controls,
     refreshReview: ai.refresh,
     artifact: review.artifact,
     withMenu: browser.withMenu,
@@ -473,7 +482,7 @@ function installSplitter(panel, handle, layout) {
   resize();
 }
 
-const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
+const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", screenshot: "Browser screenshot", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
 const BROWSER_OUTCOMES = { error: "failed", declined: "declined", cancelled: "stopped" };
 
 function mountBrowser($, menus, { request, reveal }) {
@@ -510,7 +519,8 @@ function mountBrowser($, menus, { request, reveal }) {
     $("browser-agent-activity").replaceChildren(...agent.activity.slice().reverse().map((entry) => {
       const item = document.createElement("li");
       item.dataset.outcome = entry.outcome;
-      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome], entry.code].filter(Boolean).join(" · ");
+      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome],
+        entry.action === "screenshot" ? screenshotReasons[entry.code] : entry.code].filter(Boolean).join(" · ");
       item.title = item.textContent;
       return item;
     }));
@@ -577,10 +587,17 @@ function mountBrowser($, menus, { request, reveal }) {
     }
   };
 
+  function paletteOverlapsBrowser() {
+    const palette = document.querySelector(".slash-palette:not([hidden])");
+    if (!palette) return false;
+    const a = palette.getBoundingClientRect();
+    const b = viewport.getBoundingClientRect();
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
   function covered() {
     return nativeMenu || document.hidden || $("workbench").hidden || $("panel-browser").hidden ||
       $("workbench").classList.contains("resizing") || $("dialog").open || $("quick-dialog").open || $("sidebar").classList.contains("open") ||
-      menus.some((menu) => menu.open) || document.querySelector("details.session-menu[open], .slash-palette:not([hidden]), #alert:not([hidden])");
+      menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], #alert:not([hidden])");
   }
   function hide() {
     if (!showing) return;

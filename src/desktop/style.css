@@ -1581,3 +1581,78 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .review-patch { margin: 3px 0; padding: 7px 0; background: var(--canvas); max-height: 190px; overflow: auto; font: 11px/1.65 "Geist Mono", monospace; tab-size: 2; }
 .review-patch :is(mark, span) { display: block; min-width: 100%; width: max-content; padding: 0 7px; color: var(--muted); }
 .review-patch mark { color: var(--text); background: var(--accent-surface); box-shadow: inset 2px 0 var(--accent); }
+
+/* Conversation activity */
+.assistant .tool-status { border-radius: 7px; background: transparent; border-color: transparent; }
+.assistant .tool-status + .tool-status { margin-top: -7px; }
+.tool-status > summary { min-height: 30px; padding: 4px 7px; border-radius: 6px; }
+.tool-status .tool-label:has(code) { flex-wrap: nowrap; gap: 7px; }
+.tool-label code { line-height: 1.5; }
+.tool-status:not([open]) .tool-label code { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.tool-label small { display: block; color: var(--muted); line-height: 1.5; font-size: 11.5px; }
+.tool-state { padding: 2px 6px; border-radius: 6px; background: var(--raised); font-variant-numeric: tabular-nums; }
+.tool-output:empty, .tool-status:not(:has(.tool-output > *, .wb-artifact, code)) > summary > svg:last-child { display: none; }
+.tool-status:not(:has(.tool-output > *, .wb-artifact, code)) > summary { cursor: default; }
+.tool-output pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-output small { display: block; margin: 4px 0; }
+.assistant-response:has(> .message-actions:only-child) { justify-self: end; margin-block: -4px; }
+
+/* Sidechat shares workbench width, with its own scrolling conversation. */
+#workbench [role="tablist"] { min-width: 0; overflow-x: auto; scrollbar-width: thin; }
+#workbench-close { flex: none; }
+@container (max-width: 518px) {
+  #workbench [role="tab"] svg { display: none; }
+  #workbench [role="tab"] { padding-inline: 5px; font-size: 12px; }
+}
+@container (max-width: 345px) {
+  .wb-top { padding-inline: 3px; }
+  #workbench [role="tab"] { padding-inline: 3px; font-size: 11px; }
+}
+#tab-sidechat.replying { color: var(--accent); }
+#panel-sidechat .wb-bar { border-bottom: 1px solid var(--stroke); }
+#sidechat-model { color: var(--text); }
+#sidechat-history { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px; overflow-wrap: anywhere; }
+#sidechat-history article + article { margin-top: 20px; }
+#sidechat-history small, #sidechat-context, #sidechat-usage { color: var(--muted); font-size: 11px; line-height: 1.5; }
+#sidechat-history small { display: block; margin-top: 5px; }
+.sc-user { margin-left: auto; width: fit-content; max-width: 92%; background: var(--raised); padding: 9px 13px; border-radius: 14px 14px 4px 14px; }
+.sc-user p, .sc-stream { white-space: pre-wrap; }
+.sc-assistant > strong, .sc-empty strong { font-size: 12px; color: var(--accent); }
+.sc-assistant .markdown, .sc-stream { font-size: 13px; line-height: 1.6; margin-top: 6px; }
+.sc-empty { max-width: 30ch; text-align: center; margin: 16% auto; line-height: 1.6; color: var(--muted); }
+.sc-empty strong { display: block; font-size: 15px; color: var(--text); margin-bottom: 4px; }
+#sidechat-status, #sidechat-error, #sidechat-confirm { margin: 6px 14px; font-size: 12px; overflow-wrap: anywhere; color: var(--accent); }
+#sidechat-status:empty { display: none; }
+#sidechat-confirm, #sidechat-error, #sidechat-history .sc-error { color: var(--warn); }
+#sidechat-form { margin: 8px 12px; background: var(--surface); padding: 8px; border-radius: 15px; border: 1px solid var(--stroke); }
+#sidechat-form:focus-within { border-color: var(--accent); }
+#sidechat-input { width: 100%; padding: 4px; resize: vertical; max-height: 24dvh; border: none; background: transparent; box-shadow: none; }
+#workbench #sidechat-input:focus-visible { outline: none; }
+#sidechat-form .row-actions { display: flex; align-items: center; justify-content: space-between; }
+#sidechat-form button { flex: none; min-height: 28px; min-width: 60px; font-size: 12px; }
+#sidechat-context { margin: 0 16px 13px; }
+
+/* Per-conversation activity and recovery */
+.session-row.awaiting .session small { color: var(--warn); }
+.project-running { color: var(--accent); }
+.project-running:empty, #run-note:empty { display: none; }
+#run-note { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; padding: 8px 11px; margin-bottom: 7px;
+  max-height: 22dvh; overflow: auto; font-size: 12px; line-height: 1.5; background: var(--surface);
+  color: var(--text); border-left: 2px solid var(--accent); border-radius: 6px; }
+#run-note button { min-height: 26px; padding: 3px 8px; color: var(--accent); }
+.auto-option { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; font-size: 11px; color: var(--muted); }
+.auto-option input { width: 108px; padding: 5px; font-size: 12px; }
+.mcp-scope { display: inline-block; margin-left: 8px; padding: 2px 6px; border: 1px solid var(--stroke); border-radius: 6px; font-size: 11px; font-weight: 500; color: var(--muted); }
+[data-scope="global"] .mcp-scope { color: var(--accent); }
+.mcp-access { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 8px 0; }
+.mcp-access button { flex: none; }
+.markdown-modes { display: inline-flex; gap: 1px; border-radius: 7px; padding: 2px; background: var(--surface); margin-inline: 5px; }
+.markdown-modes button { font-size: 11px; min-height: 22px; padding: 2px 6px; border-radius: 5px; }
+.markdown-modes button[aria-pressed=true] { color: var(--accent); background: var(--raised); }
+.markdown-source { padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
+.code-language { display: inline-flex; align-items: center; gap: 7px; }
+.code-language::before { content: attr(data-mark); padding: 3px 4px; background: var(--raised); color: var(--accent);
+  border-radius: 4px; font: bold 10px/1 monospace; }
+.code-language[data-language=javascript]::before { background: #f7df1e; color: #141414; }
+.code-language[data-language=typescript]::before { background: #2968ae; color: white; }
+.code-language[data-language=python]::before { background: #305d82; color: #ffe479; }

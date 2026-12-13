@@ -82,7 +82,7 @@ export function mountThreads(ui) {
 
   function picker() {
     const projectId = activeProject()?.id;
-    if (!projectId || state.busy) return;
+    if (!projectId || (state.busy && !state.run)) return;
     const root = el("div", undefined, "thread-picker");
     const filters = el("div", undefined, "thread-filters");
     const search = field("Search chats", "q", $("search").value, { type: "search", placeholder: "Title, message, tag or ID" });
@@ -271,12 +271,12 @@ export function mountThreads(ui) {
       // While a run is active, history-changing actions stay disabled. The
       // running chat can still be deleted, after its run has been stopped.
       const running = runningChat(id);
-      if (state.busy) for (const control of actions.children) control.disabled = true;
+      if (running || (state.busy && !state.run)) for (const control of actions.children) control.disabled = true;
       actions.append(running ? button("Stop and delete…", () => manage(id, "stop-delete"), "danger")
         : button("Delete…", () => manage(id, "delete"), "danger"));
-      if (state.busy && !running) actions.lastElementChild.disabled = true;
+      if (state.busy && !state.run && !running) actions.lastElementChild.disabled = true;
       target.append(actions);
-      if (state.busy) {
+      if (running || (state.busy && !state.run)) {
         target.append(hint(running ? "This chat is running. Stop the run to fork, revert, inject, compact or archive it."
           : "A run is active. Wait for it to finish to change this chat's history."));
       }
@@ -291,11 +291,11 @@ export function mountThreads(ui) {
       if (visible(loading)) failure(target, error, () => detail(target, id, refresh, action, point));
     }
   }
-  const runningChat = (id) => Boolean(state.run) && state.session?.id === id;
+  const runningChat = (id) => Boolean(state.runFor(id));
   function manage(id, action, point) {
     // Details stay readable during a run; history changes wait for it to end.
     if (action === "delete" && runningChat(id)) action = "stop-delete";
-    if (!id || (state.busy && action && action !== "stop-delete")) return;
+    if (!id || (runningChat(id) && action && action !== "stop-delete")) return;
     const root = el("div", undefined, "thread-preview");
     sheet("Chat details", root);
     void detail(root, id, () => manage(id), action, point);

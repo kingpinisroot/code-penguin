@@ -121,6 +121,9 @@ test("the workbench shows agent browser control and chat actions stay safe durin
   await evaluate(`snapshot.agent.activity.push({at:3,action:"navigate",detail:"localhost",outcome:"error",code:"connection_refused"});
     emitState(snapshot)`);
   await until('q("#browser-agent-activity li").innerText.includes("connection_refused")');
+  await evaluate(`snapshot.agent.activity.push({at:4,action:"screenshot",detail:"1280×800 JPEG, 210 KB",outcome:"ok"});
+    emitState(snapshot)`);
+  await until('q("#browser-agent-activity li").innerText.includes("Browser screenshot · 1280×800 JPEG, 210 KB")');
   await evaluate(`q("#browser-agent-stop").click()`);
   await until(`stops.length === 1`);
   assert.deepEqual(await evaluate(`stops[0]`), { id: "run-7" });
@@ -133,9 +136,9 @@ test("the workbench shows agent browser control and chat actions stay safe durin
   await until(`!q("#stop").hidden && q(".session-row.running")`);
   const id = await evaluate(`q(".session-row.running").dataset.sessionId`);
 
-  // Safe chat actions stay available; new chats and history changes do not.
+  // Safe actions and new chats stay available during this run.
   assert.deepEqual(await evaluate(`["rename", "export", "delete", "thread-manage", "new"].map((key) => q("#" + key).disabled)`),
-    [false, false, false, false, true]);
+    [false, false, false, false, false]);
   assert.equal(await evaluate(`q("#delete").textContent.trim()`), "Stop and delete chat…");
   assert.equal(await evaluate(`[...q(".session-row.running").querySelectorAll(".action-menu button")].find((item) => item.textContent.includes("Rename")).disabled`), false);
 

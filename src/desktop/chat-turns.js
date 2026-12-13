@@ -80,3 +80,27 @@ export function toolOutcome(value, bash) {
   }
   return { label: "Completed" };
 }
+
+export const screenshotReasons = {
+  hidden: "Open the Browser tab so Penguin can take a screenshot.",
+  no_page: "Open a page in the Browser tab first.",
+  loading: "Wait for the page to finish loading.",
+  capture_unavailable: "Screenshots are unavailable in this browser.",
+  capture_failed: "Couldn’t capture the page. Keep the window visible and try again.",
+  page_changed: "The page changed during capture. Try again on the current page.",
+  cancelled: "Screenshot stopped.",
+  connection_refused: "The page refused the connection. Check that the server is running.",
+  blocked: "Browser policy blocked the page.",
+  timeout: "The page took too long to load.",
+  load_failed: "The page didn’t load. Check the address and try again.",
+};
+
+export function screenshotInfo(content, outcome) {
+  let result = content;
+  if (typeof content === "string") {
+    try { result = JSON.parse(content); } catch { return screenshotReasons[outcome]; }
+  }
+  const info = result?.screenshot;
+  return info ? info.width + "×" + info.height + " JPEG · " + Math.ceil(info.bytes / 1024) + " KiB · For model only"
+    : screenshotReasons[outcome ?? result?.details?.outcome];
+}
