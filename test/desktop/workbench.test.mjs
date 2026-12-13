@@ -386,7 +386,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`!window.previousPage`), "page reload");
     await openChat();
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
-      document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
+      document.querySelector(".message.assistant .assistant-response > .chat-text").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#mcp-catalog-tab").click();`);
     await waitFor(() => evaluate(`document.querySelector("#mcp-catalog-list").textContent.includes("Brave Search")`), "catalog loaded");
     await waitFor(() => evaluate(`document.querySelector(".catalog-logo img")?.naturalWidth > 0`), "bundled provider logo");
@@ -454,7 +454,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Delete chat?"`), "branch count before delete");
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
-    assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
+    assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .chat-text").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="providers"]').click();
       document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
@@ -522,7 +522,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector("#dialog-form").requestSubmit();`);
     await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
-      document.querySelector(".message.assistant .assistant-response > .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
+      document.querySelector(".message.assistant .assistant-response > .chat-text")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
     assert.equal(chatRequests.at(-1).reasoning_effort, "low");
     assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "low");
@@ -1797,6 +1797,44 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.equal(await evaluate('q("#prompt").value'), "Keep this guidance");
 });
 
+test("chat detects Markdown, preserves plain prose and labels copyable fenced code", threadBrowser, async t => {
+  const prose = "Hello, user_name! 2 * 3 = 6.\n\nSee https://example.com or <b>literal</b>.";
+  const languages = ["js", "ts", "py", "bash", "json", "md", "custom-lang"];
+  const source = ["## Samples", ...languages.map(lang => "```" + lang + "\nconst value = '<tag>';\n```")].join("\n\n");
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Message formats");
+    const save = (role, content) => appendSessionEvent(session, { type: role, role, content });
+    await save("user", "Check my message");
+    await save("assistant", prose);
+    await save("user", "Show **samples**");
+    await save("assistant", source);
+    await save("user", "One more");
+    await save("assistant", "```py\nprint(123)\n```");
+    await save("user", "Incomplete");
+    await save("assistant", "Partial response");
+    await appendSessionEvent(session, { type: "meta", runtimeState: "failed" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".chat-turn .code-head")');
+  assert.equal(await evaluate('q(".assistant-response .chat-text").textContent'), prose);
+  assert.ok(await evaluate('!q(".chat-turn:first-child :is(.markdown, .markdown-modes, .markdown-source, b)")'));
+  assert.ok(await evaluate('q(".user .markdown strong").textContent === "samples"'));
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".code-language"), n => n.textContent)'),
+    ["JavaScript", "TypeScript", "Python", "Bash", "JSON", "Markdown", "custom-lang", "Python"]);
+  assert.equal(await evaluate('document.querySelectorAll(".code-language svg use").length'), 7);
+  assert.ok(await evaluate('q(".assistant-response h2").textContent === "Samples" && !q(".code-block tag")'));
+  await evaluate(`window.penguinDesktop = {copyCode: text => window.copied = text};
+    q(".code-language[data-language=custom-lang]").nextElementSibling.click()`);
+  assert.equal(await evaluate("window.copied.trim()"), "const value = '<tag>';");
+  await evaluate('q(".assistant .markdown-modes button:last-child").click()');
+  assert.equal(await evaluate('q(".assistant .markdown-source").textContent'), source);
+  assert.ok(await evaluate('q(".assistant-response .markdown").hidden'));
+  await evaluate('q(".assistant .markdown-modes button:first-child").click()');
+  assert.ok(await evaluate('!q(".assistant-response .markdown").hidden && q(".assistant .markdown-source").hidden'));
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".chat-turn"), n => n.querySelectorAll("[data-run-action]").length)'),
+    [2, 2, 2, 0]);
+});
+
 test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
   const gates = [Promise.withResolvers(), Promise.withResolvers()];
   let requests = 0;
@@ -1819,7 +1857,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
     await create("Guided");
   });
   await evaluate('q(".session").click()');
-  await until('q(".session-row[aria-current]")');
+  await until('q(".session-row[aria-current]") && !q("#runtime").disabled');
   await evaluate('window.submit = text => {q("#prompt").value=text; q("#composer").requestSubmit()}; submit("Look around")');
   await waitFor(() => requests > 0, "first provider request");
   await until('q("#send-hint").textContent.includes("queue guidance")');
@@ -1836,20 +1874,25 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   gates[0].resolve();
   await until('q(".chat-turn:last-child .pending") && document.querySelectorAll(".guidance-delivered").length === 2');
   const structure = `[...document.querySelectorAll(".chat-turn")].map(turn => [turn.dataset.turnId,
-    turn.querySelector(".user .markdown").textContent, turn.querySelectorAll(".assistant > header").length,
+    turn.querySelector(".user .chat-text").textContent, turn.querySelectorAll(".assistant > header").length,
     turn.querySelectorAll(".assistant .tool-status").length])`;
+  const footer = `Array.from(document.querySelectorAll("#messages [data-run-action]"), button =>
+    [button.getAttribute("aria-label"), !!button.closest(".chat-turn:last-child .assistant-response:last-child .run-actions")])`;
+  assert.deepEqual(await evaluate(footer), []);
   const live = await evaluate(structure);
   assert.deepEqual(live.map(turn => turn.slice(1)), [["Look around", 1, 1], ["First note", 0, 0], ["Second note", 1, 0]]);
   assert.equal(await evaluate('q("#guidance").childElementCount'), 1);
   gates[1].resolve();
   await until('!q("#runtime").disabled && q("#messages").textContent.includes("Finished with guidance")');
   assert.deepEqual(await evaluate(structure), live);
+  assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
   await send("Page.reload");
   await until('!window.q && document.querySelector(".session")');
   await evaluate('document.querySelector(".session").click()');
   await until('document.querySelector(".chat-turn:last-child .assistant-response")');
   assert.deepEqual(await evaluate(structure), live);
+  assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   assert.doesNotMatch(await evaluate('document.querySelector("#messages").textContent'), /Cancel this/);
 });
 
@@ -1886,6 +1929,9 @@ test("turn renderer replays saved Bash and browser outcomes with or without turn
     await until('q(".chat-turn:last-child .assistant-response")?.textContent.includes("Summary")');
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), t =>
       [t.querySelectorAll(".assistant header").length, t.querySelectorAll(".tool-status").length])`), [[1, 3], [1, 0]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), turn =>
+      [turn.querySelectorAll("[data-run-action]").length,
+        turn.querySelectorAll(".assistant-response:last-child .run-actions [data-run-action]").length])`), [[2, 2], [2, 2]]);
     assert.equal(await evaluate('q(".response-model").textContent'), "Last");
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-state"), s => s.textContent)'),
       ["Timed out · exit 124", "Failed · preview_unavailable", "Stopped · exit 130"]);
@@ -2106,9 +2152,13 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
     emit(0,"approval",{id:"permission",runId:"run0",tool:"Read file",args:{}});submit("Guide second")`);
   await until('q(".session-row.awaiting") && q("#guidance [data-status=queued]") && q("#messages").textContent.includes("Work on second")');
   assert.equal(await evaluate('q("#approval form") || q("#messages").textContent.includes("Work on first")'), false);
+  assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:" **now**"})');
+  await until('q(".pending-stage .markdown strong")?.textContent === "now"');
   await evaluate('switchTo(0)');
   await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
   assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
+  assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
   await evaluate('q("#approval .primary").click()');
   await until('!q("#approval form")');
   await evaluate('switchTo(1)');

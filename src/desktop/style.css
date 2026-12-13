@@ -377,8 +377,8 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   max-width: min(91%, 650px);
   padding: 4px 0;
 }
-.message.user .markdown {
-  white-space: pre-wrap;
+.chat-text { white-space: pre-wrap; }
+.message.user :is(.chat-text, .markdown) {
   background: var(--raised);
   padding: 11px 16px;
   border-radius: 18px 18px 5px 18px;
@@ -449,7 +449,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   font-size: inherit;
   font-weight: 400;
 }
-.markdown { max-width: 77ch; overflow-wrap: anywhere; font-size: 14px; line-height: 1.72; }
+.chat-text, .markdown { max-width: 77ch; overflow-wrap: anywhere; font-size: 14px; line-height: 1.72; }
 .markdown > * + * { margin-top: 10px; }
 .markdown :is(h1, h2, h3) { line-height: 1.35; }
 .markdown h1 { font-size: 24px; letter-spacing: -.03em; }
@@ -964,7 +964,7 @@ dialog::backdrop { background: #08090bb8; }
 
 /* Pending assistant responses */
 .pending-stage { min-height: 24px; display: flex; align-items: center; }
-.pending .pending-stage .markdown { min-width: 0; width: 100%; color: var(--muted); }
+.pending .pending-stage :is(.chat-text, .markdown) { min-width: 0; width: 100%; color: var(--muted); }
 .thinking { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
 .thinking i {
   width: 5px;
@@ -1655,11 +1655,11 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .markdown-modes button[aria-pressed=true] { color: var(--accent); background: var(--raised); }
 .markdown-source { padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; }
 .code-language { display: inline-flex; align-items: center; gap: 7px; }
-.code-language::before { content: attr(data-mark); padding: 3px 4px; background: var(--raised); color: var(--accent);
+.code-language .icon-svg { width: 20px; height: 20px; padding: 2px; border-radius: 4px; background: var(--raised); color: var(--accent); }
+.code-language:not(:has(svg))::before { content: attr(data-mark); padding: 3px 4px; background: var(--raised); color: var(--accent);
   border-radius: 4px; font: bold 10px/1 monospace; }
-.code-language[data-language=javascript]::before { background: #f7df1e; color: #141414; }
-.code-language[data-language=typescript]::before { background: #2968ae; color: white; }
-.code-language[data-language=python]::before { background: #305d82; color: #ffe479; }
+.code-language[data-language=javascript] .icon-svg { background: #f7df1e; color: #141414; }
+.code-language[data-language=typescript] .icon-svg { background: #2968ae; color: white; }
 
 /* Conversation documents and reviewable project proposals */
 #draft-count:not(:empty), .skill-source {

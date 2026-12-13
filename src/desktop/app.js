@@ -716,9 +716,9 @@ function copyButton(text, label = "Copy") {
 
 const allowedTags = new Set("P BR H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE HR PRE CODE EM STRONG DEL TABLE THEAD TBODY TR TH TD A".split(" "));
 const languageMarks = new Map([
-  ["javascript", ["JS", "JavaScript"]], ["typescript", ["TS", "TypeScript"]],
-  ["python", ["Py", "Python"]], ["bash", [">_", "Bash"]], ["shell", [">_", "Shell"]],
-  ["json", ["{}", "JSON"]], ["markdown", ["M↓", "Markdown"]],
+  ["javascript", ["JS", "JavaScript", "javascript"]], ["typescript", ["TS", "TypeScript", "typescript"]],
+  ["python", ["Py", "Python", "python"]], ["bash", [">_", "Bash", "terminal"]], ["shell", [">_", "Shell", "terminal"]],
+  ["json", ["{}", "JSON", "json"]], ["markdown", ["M↓", "Markdown", "markdown"]],
   ["css", ["#", "CSS"]], ["xml", ["<>", "XML"]], ["html", ["<>", "HTML"]],
   ["rust", ["Rs", "Rust"]], ["go", ["Go", "Go"]], ["sql", ["DB", "SQL"]],
 ]);
@@ -726,8 +726,9 @@ function codeLabel(language) {
   const name = language?.toLowerCase();
   const canonical = { __proto__: null, js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
     py: "python", sh: "bash", md: "markdown" }[name] ?? name;
-  const [mark, title] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
+  const [mark, title, symbol] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
   const label = el("span", title, "code-language");
+  if (symbol) label.prepend(icon(symbol));
   label.dataset.mark = mark;
   label.dataset.language = canonical || "plain";
   return label;
@@ -752,15 +753,32 @@ function markdownModes(body, source) {
   return group;
 }
 
+// Use the same grammar for detection and rendering. GFM also auto-links
+// ordinary URLs and email addresses, which alone don't imply Markdown.
+function chatContent(text) {
+  const tokens = marked.lexer(text);
+  const formatted = tokens.some(token => {
+    if (token.type === "paragraph") return token.tokens.some(inline =>
+      inline.type === "link" ? (inline.raw.startsWith("[") || inline.raw.startsWith("<")) :
+        ["strong", "em", "del", "codespan", "br", "image"].includes(inline.type));
+    return ["heading", "blockquote", "list", "table", "hr", "code"].includes(token.type);
+  });
+  return formatted ? renderMarkdown(tokens) : el("div", text, "chat-text");
+}
+
 function markdown(text) {
+  return renderMarkdown(marked.lexer(text));
+}
+
+function renderMarkdown(tokens) {
   const body = el("div", undefined, "markdown");
-  const documentFragment = new DOMParser().parseFromString(marked.parse(text, { renderer }), "text/html").body;
+  const documentFragment = new DOMParser().parseFromString(marked.parser(tokens, { renderer }), "text/html").body;
   function clean(source) {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.textContent);
     if (!allowedTags.has(source.tagName)) return document.createTextNode(source.getAttribute?.("alt") ?? source.textContent);
     if (source.tagName === "PRE" && source.firstElementChild?.tagName === "CODE") {
       const codeSource = source.firstElementChild;
-      const language = codeSource.className.match(/^language-([\w+-]{1,30})$/)?.[1];
+      const language = codeSource.className.match(/^language-([\w+#.-]{1,40})$/)?.[1];
       const codeText = codeSource.textContent;
       const block = el("div", undefined, "code-block");
       const heading = el("div", undefined, "code-head");
@@ -923,7 +941,7 @@ function reasoningBlock(text, { interrupted = false, streaming = false } = {}) {
 const actionDefs = {
   copy: { icon: "copy", title: "Copy message" },
   edit: { icon: "edit", title: "Edit this message" },
-  fork: { icon: "fork", title: "Start a new chat from this message" },
+  fork: { icon: "fork", title: "Start new session with this message" },
   regenerate: { icon: "regenerate", title: "Regenerate this response" },
 };
 
@@ -1056,11 +1074,11 @@ function runtimeActivity(item) {
   return tool.row;
 }
 
-function messageNode(item, session = state.session, info = runtimeInfo()) {
+function messageNode(item, session = state.session, completed = false) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.attachments?.length) return null;
-  if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
+  if (isAssistant && !hasBody && !item.reasoning && !item.variants) return null;
   const isHandoff = session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
     && item.content?.startsWith("Conversation hand-off from ");
   const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
@@ -1082,7 +1100,7 @@ function messageNode(item, session = state.session, info = runtimeInfo()) {
       item0.append(list);
     }
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
-    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
+    if (hasBody) item0.append(chatContent(item.content));
   }
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
@@ -1093,14 +1111,23 @@ function messageNode(item, session = state.session, info = runtimeInfo()) {
     item0.tabIndex = -1;
     const actions = el("footer", undefined, "message-actions");
     const sessionId = session?.id;
+    const body = item0.querySelector(":scope > .markdown");
     for (const action of item.actions ?? []) {
-      if (action !== "regenerate" || info.features.regenerate) actions.append(actionButton(action, sessionId, item));
-      if (action === "copy" && isAssistant && hasBody) {
-        actions.append(markdownModes(item0.querySelector(":scope > .markdown"), item.content));
-      }
+      if (action === "regenerate" || action === "fork") continue;
+      actions.append(actionButton(action, sessionId, item));
+      if (action === "copy" && body) actions.append(markdownModes(body, item.content));
     }
     if (isAssistant && hasBody && item.id && sessionId) actions.append(workbench.docs.saveMessage(sessionId, item.id));
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
+    if (completed) {
+      for (const action of ["regenerate", "fork"]) {
+        if (!item.actions?.includes(action) || (action === "regenerate" && !runtimeInfo().features.regenerate)) continue;
+        actions.classList.add("run-actions");
+        const control = actionButton(action, sessionId, item);
+        control.dataset.runAction = action;
+        actions.append(control);
+      }
+    }
     if (actions.children.length) item0.append(actions);
   }
   return item0;
@@ -1343,7 +1370,11 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   guidance.show();
   const openTools = new Map();
   let previousTimestamp;
-  for (const item of timeline) {
+  const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id);
+  let runStart = 0;
+  for (const [index, item] of timeline.entries()) {
+    // Guidance starts a new visual turn within the same run.
+    if (startsRun(item)) runStart = item.eventIndex;
     if (item.runtimeHandoff) {
       for (const tool of openTools.values()) tool.set("Interrupted");
       openTools.clear();
@@ -1384,7 +1415,14 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       finishTool(tool, item.content, item.changes, item.display);
       openTools.delete(item.toolCallId);
     } else {
-      const node = messageNode(item);
+      const next = timeline[index + 1];
+      const boundary = next ? startsRun(next)
+        : !stopped && !currentView.limit && (!currentView.running || currentView.completed);
+      const terminal = boundary && state.session.events?.slice(runStart, next?.eventIndex)
+        .findLast(event => event.runtimeState)?.runtimeState;
+      const completed = boundary && item.content && !item.toolCalls?.length && !item.runtimeInterrupted &&
+        (!terminal || terminal === "completed");
+      const node = messageNode(item, state.session, completed);
       if (node) block.append(node);
       if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
         const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
@@ -3631,8 +3669,14 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     if (!anchor) { state.busy = false; return; }
     anchor.after(preview);
   }
+  if (continueSession) {
+    const target = regenerating ? responseNode(regenerateAt) : view.messages.querySelector(".chat-turn:last-of-type");
+    const footer = target?.querySelector(".run-actions");
+    footer?.classList.remove("run-actions");
+    footer?.querySelectorAll("[data-run-action]").forEach(control => control.remove());
+  }
   Object.assign(view, { running: true, options, session: previous, sessionId: previous?.id, projectId, runtime,
-    id: null, finished: false, recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null });
+    id: null, finished: false, completed: false, recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null });
   runs.set(requestId, view);
   outcomes.delete(view.sessionId);
   autoDrafts.delete(view.sessionId);
@@ -3733,7 +3777,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       const follow = visible() && followingChat(scroll);
       for (const entry of pending.values()) {
         if (entry.text && entry.text !== entry.renderedText) {
-          entry.stage.replaceChildren(markdown(entry.text));
+          entry.stage.replaceChildren(chatContent(entry.text));
           entry.renderedText = entry.text;
         }
         if (entry.reasoning !== undefined && entry.renderedReasoning !== entry.reasoning) {
@@ -3942,7 +3986,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
           const follow = visible() && followingChat(scroll);
-          turns.user(data, messageNode(data, view.session, info));
+          turns.user(data, messageNode(data, view.session));
           if (follow) scroll.scrollTop = scroll.scrollHeight;
           status.textContent = "Waiting for the model…";
         } else if (data.role === "tool") {
@@ -3962,7 +4006,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           const entry = pending.get(data.responseId) ?? pending.get("delta");
           const turn = entry?.turn ?? turns.resolve(data.turnId);
           turns.model(turn, modelIdentity(data, view.liveModel));
-          const node = messageNode(data, view.session, info);
+          const node = messageNode(data, view.session);
           if (entry) {
             const open = reasoningState(entry.node);
             const scroll = $("scroll");
@@ -4062,6 +4106,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "finished") {
         view.finished = finished = true;
         stopped = data.stopped || lastStopReason === "aborted";
+        view.completed = !stopped && !runFailed && data.code === 0 && lastStopReason !== "failed";
         view.steer = false;
         clearInterval(runTick);
         clearPending();
