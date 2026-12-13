@@ -14,6 +14,8 @@ import {
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { GuidanceSource } from "./guidance.js";
+import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
+import { attachInlineImages, type InlineImage } from "../llm/images.js";
 import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { PermissionEngine } from "../permissions/engine.js";
@@ -71,7 +73,15 @@ export interface AgentLoopOptions {
   model?: string;
   sources?: AgentSource[];
   memoryDirectory?: string;
+  /** Model turns per segment, an application safety bound (default 50). */
   maxTurns?: number;
+  /**
+   * Automatic continuation when a segment reaches `maxTurns` (default 0: stop).
+   * Each continuation grants another `maxTurns` turns at a safe boundary, after
+   * the model proposed tool calls and before they run. See
+   * src/desktop/TURN_LIMIT_CONTRACT.md.
+   */
+  autoContinue?: number;
   systemPrompt?: string;
   agentSettings?: AgentSettings;
   projectContext?: ProjectContext;
@@ -94,6 +104,15 @@ export interface AgentLoopOptions {
    * Helper agents never receive it. See src/desktop/BROWSER_AGENT_CONTRACT.md.
    */
   browser?: BrowserToolHost;
+  /**
+   * Tools supplied by the desktop host for this run, such as artifacts and
+   * project-memory drafts. They write only application-managed records the
+   * user reviews, so they are allowed by default and in plan mode; permission
+   * rules can still deny them or require approval. Helper agents never
+   * receive them. See src/desktop/ARTIFACTS_CONTRACT.md and
+   * src/desktop/MEMORY_DRAFTS_CONTRACT.md.
+   */
+  hostTools?: HostToolProvider;
   /**
    * Queued user guidance for this run (desktop). Waiting items are delivered as
    * user messages before the next provider call, never during one or during a
@@ -228,7 +247,34 @@ export interface LoopResult {
   rateLimits?: RateLimitSnapshot;
   /** Rule IDs that were inline in the system prompt at the end of the run. */
   activeRules: string[];
+  /** Turn-limit accounting for this run. */
+  turnLimit: TurnLimitStats;
 }
+
+/** Hard ceiling for automatic continuations of one run. */
+export const MAX_AUTO_CONTINUE = 10;
+
+export interface TurnLimitStats {
+  /** Model turns per segment. */
+  segmentTurns: number;
+  /** Total turn budget after automatic continuations. */
+  maxTurns: number;
+  /** Automatic continuations that were used, and the configured allowance. */
+  autoContinued: number;
+  autoContinueLimit: number;
+  /** True when the run stopped at the limit. */
+  reached: boolean;
+  /** Proposed tool calls that were recorded as not run because of the limit. */
+  skippedToolCalls: number;
+}
+
+/** Tool result recorded for a call the turn limit prevented from starting. */
+export const TURN_LIMIT_SKIPPED_RESULT = JSON.stringify({
+  error: "not run: the run reached its model turn limit before this call started",
+  notRun: true,
+  reason: "turn_limit",
+  guidance: "This call had no effect. Issue it again if it is still needed.",
+});
 
 export interface TokenUsage {
   cachedInputTokens?: number;
@@ -257,9 +303,15 @@ export interface ResponseMetadata {
   rateLimits?: RateLimitSnapshot;
 }
 
+/** Desktop-supplied tools; see AgentLoopOptions.hostTools. */
+export interface HostToolProvider {
+  specs: readonly ToolSpec[];
+  execute(name: string, args: Record<string, unknown>, context: { signal?: AbortSignal; callId: string }): Promise<unknown>;
+}
+
 interface PreparedTool {
   spec: ToolSpec;
-  source: "builtin" | "mcp" | "subagent" | "browser";
+  source: "builtin" | "mcp" | "subagent" | "browser" | "host";
   server?: string;
 }
 
@@ -273,6 +325,12 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const requestedTurns = opts.maxTurns ?? 50;
   if (!Number.isFinite(requestedTurns)) throw new Error("AgentLoop: maxTurns must be finite");
   const maxTurns = Math.max(1, Math.floor(requestedTurns));
+  const requestedContinue = opts.autoContinue ?? 0;
+  if (!Number.isFinite(requestedContinue)) throw new Error("AgentLoop: autoContinue must be finite");
+  const autoContinueLimit = Math.min(MAX_AUTO_CONTINUE, Math.max(0, Math.floor(requestedContinue)));
+  let turnLimit = maxTurns;
+  let autoContinued = 0;
+  let skippedToolCalls = 0;
   const permissionMode = opts.permissionMode ?? "default";
   const permissions = opts.permissionEngine ?? new PermissionEngine();
   const sandbox = opts.sandboxManager ?? new SandboxManager("workspace-write", [], workspace);
@@ -318,7 +376,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       .filter(({ spec }) => spec.name !== "loadRule" || rules.some((rule) => rule.activation === "agent"));
     const tools =
       permissionMode === "plan"
-        ? allTools.filter(({ spec, source }) => source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan"))
+        ? allTools.filter(({ spec, source }) => source === "host" || (source === "browser" ? BROWSER_PLAN_TOOLS.has(spec.name) : plan.isAllowed(spec.name, "plan")))
         // A read-only sandbox can still run read-only shell commands, but there
         // is no reason to advertise mutation tools that are guaranteed to fail.
         : sandbox.getMode() === "read-only"
@@ -420,7 +478,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     toolSpan.setAttributes({ "penguin.tool.outcome": toolResult.error ? "error" : "ok", "penguin.duration_ms": durationMs });
     toolSpan.end();
     if (prepared) {
-      const capability = toolCapability(call.name, prepared.source === "browser" ? "builtin" : prepared.source, toolResult.args ?? call.args, prepared.server);
+      const capability = toolCapability(call.name, prepared.source === "browser" || prepared.source === "host" ? "builtin" : prepared.source, toolResult.args ?? call.args, prepared.server);
       attributor.recordToolCall(capability.kind, capability.id, { resultChars: toolResult.content.length, durationMs, error: Boolean(toolResult.error) });
     }
     if (!toolResult.error && prepared?.source === "builtin") {
@@ -439,6 +497,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
     }
     const message: ChatMessage = { role: "tool", content: toolResult.content, toolCallId: call.id };
+    // Screenshot bytes go to the model for this run only; the transcript keeps the text.
+    if (toolResult.images) attachInlineImages(message, toolResult.images);
     messages.push(message);
     await opts.onMessage?.(message, { turn: turns, ...(toolResult.changes ? { changes: toolResult.changes } : {}) });
   };
@@ -454,6 +514,19 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       queue.delivered(item.id, { turn: turns + 1, eventIndex });
     }
   };
+  const turnLimitState = () => ({ turns, maxTurns: turnLimit, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
+  /**
+   * Grant another segment at the turn limit when automatic continuation allows
+   * it. Runs at a safe boundary: the proposed calls have not started yet and
+   * run normally afterwards, so nothing is repeated or dropped.
+   */
+  const continueSegment = async (): Promise<boolean> => {
+    if (autoContinued >= autoContinueLimit || opts.signal?.aborted) return false;
+    autoContinued++;
+    turnLimit += maxTurns;
+    await emit(opts.ui, { type: "turn_limit", data: { action: "continued", ...turnLimitState() } });
+    return true;
+  };
   let loopFailed = false;
   const compactionOptions = {
     prompt: opts.prompt, compactionThreshold: opts.compactionThreshold, compactionKeep: opts.compactionKeep,
@@ -467,7 +540,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       await opts.onMessage?.(delegation, { turn: turns });
       await runCall(opts.initialTool);
     }
-    while (turns < maxTurns) {
+    while (turns < turnLimit) {
       if (opts.signal?.aborted) {
         stopReason = "aborted";
         break;
@@ -504,7 +577,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         ? { ...message, attachments: message.attachments.filter((source) => !sandbox.isToolPathDenied(source.path)) }
         : message);
       attributor.recordRequest(tools.map(({ spec, source, server }) => ({
-        ...toolCapability(spec.name, source === "browser" ? "builtin" : source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
+        ...toolCapability(spec.name, source === "browser" || source === "host" ? "builtin" : source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
       })), injectedInstructions());
       opts.onAssistantStart?.(turns);
       const requestSpan: TelemetrySpan = telemetry.startSpan("penguin.llm.request", {
@@ -639,13 +712,23 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
       if (!calls.size) {
         // Guidance that arrived during the final answer gets its own model turn.
-        if (opts.guidance?.hasPending() && turns < maxTurns && !opts.signal?.aborted) continue;
+        if (opts.guidance?.hasPending() && !opts.signal?.aborted && (turns < turnLimit || await continueSegment())) continue;
         break;
       }
 
-      if (turns >= maxTurns) {
-        // Do not run tools whose results the model can no longer consume.
+      if (turns >= turnLimit && !await continueSegment()) {
+        // Do not run tools whose results the model can no longer consume. Each
+        // proposed call gets a definite "not run" result, so the saved history
+        // stays well-formed and a later /continue never mistakes it for an
+        // interrupted call that may have had side effects.
         stopReason = "max-turns";
+        for (const call of calls.values()) {
+          const message: ChatMessage = { role: "tool", content: TURN_LIMIT_SKIPPED_RESULT, toolCallId: call.id };
+          messages.push(message);
+          skippedToolCalls++;
+          await opts.onMessage?.(message, { turn: turns });
+        }
+        await emit(opts.ui, { type: "turn_limit", data: { action: "stopped", ...turnLimitState(), skippedToolCalls } });
         break;
       }
       for (const call of calls.values()) await runCall(call);
@@ -660,7 +743,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     throw error;
   } finally {
     opts.guidance?.close(opts.signal?.aborted ? "stopped" : loopFailed ? "failed"
-      : stopReason === "max-turns" || (opts.guidance.hasPending() && turns >= maxTurns) ? "max_turns"
+      : stopReason === "max-turns" || (opts.guidance.hasPending() && turns >= turnLimit) ? "max_turns"
         : stopReason === "truncated" ? "truncated" : "completed");
     await hooks.run("stop", { turns, workspace }, opts.signal).catch(() => undefined);
     runSpan.setAttributes({ "penguin.turns": turns, "penguin.stop_reason": opts.signal?.aborted ? "aborted" : stopReason, "penguin.truncated": truncated,
@@ -693,6 +776,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     compaction,
     ...(lastRateLimits ? { rateLimits: lastRateLimits } : {}),
     activeRules: selectedRules.inline.map((rule) => rule.id),
+    turnLimit: { segmentTurns: maxTurns, maxTurns: turnLimit, autoContinued, autoContinueLimit,
+      reached: stopReason === "max-turns", skippedToolCalls },
     durationMs: Date.now() - startedAt,
     ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };
 }
@@ -844,6 +929,7 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
   }
   // Added last, so a same-named MCP tool can never stand in for them.
   if (opts.browser) for (const spec of BROWSER_TOOL_SPECS) byName.set(spec.name, { spec, source: "browser" });
+  if (opts.hostTools) for (const spec of opts.hostTools.specs) byName.set(spec.name, { spec, source: "host" });
   const allowed = opts.allowedTools ? new Set(opts.allowedTools) : undefined;
   return [...byName.values()].filter(({ spec }) => !allowed || allowed.has(spec.name));
 }
@@ -897,11 +983,12 @@ export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopO
 async function runOneTool(
   call: ProviderToolCall,
   ctx: ToolRunContext,
-): Promise<{ content: string; error?: string; changes?: ChangeArtifact; args?: Record<string, unknown> }> {
+): Promise<{ content: string; error?: string; changes?: ChangeArtifact; args?: Record<string, unknown>; images?: InlineImage[] }> {
   const { signal } = ctx.opts;
   if (signal?.aborted) return toolError(call, "Run stopped");
   const started = Date.now();
-  await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args } });
+  await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args,
+    display: toolStartDisplay(call.name, call.args) } });
   // Run tool_start hook
   await ctx.hooks.run("tool_start", { toolName: call.name, args: call.args, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
   if (signal?.aborted) return toolError(call, "Run stopped");
@@ -924,7 +1011,9 @@ async function runOneTool(
       await ctx.sandbox.validateWorkspace();
     }
     if (signal?.aborted) return toolError(call, "Run stopped");
-    const sandboxError = validateSandbox(call.name, effective, ctx.workspace, ctx.sandbox, ctx.opts.memoryDirectory);
+    // Host tools take no workspace paths; their records live in application storage.
+    const sandboxError = tool.source === "host" ? undefined
+      : validateSandbox(call.name, effective, ctx.workspace, ctx.sandbox, ctx.opts.memoryDirectory);
     if (sandboxError) return toolError(call, sandboxError);
     if (signal?.aborted) return toolError(call, "Run stopped");
 
@@ -947,16 +1036,25 @@ async function runOneTool(
 
     let result: unknown;
     let changes: ChangeArtifact | undefined;
+    let images: InlineImage[] | undefined;
     if (tool.source === "subagent") {
       result = await runSubagentTask(effective, ctx, call.id);
     } else if (tool.source === "browser" && ctx.opts.browser) {
       const approve = ctx.opts.approveTool;
       // Consequential actions always ask, whatever the permission mode.
-      result = await ctx.opts.browser.execute(call.name, effective, {
+      const browserResult = await ctx.opts.browser.execute(call.name, effective, {
         signal,
         confirm: async ({ reason, args }) => Boolean(approve && !signal?.aborted &&
           await approve({ tool: call.name, args, reason, turn: ctx.turns, callId: call.id })),
       });
+      // Image bytes never reach hooks, UI events or the transcript.
+      const { image, ...rest } = browserResult;
+      if (image && image.mimeType === "image/jpeg" && typeof image.data === "string" && image.data) {
+        images = [{ mimeType: image.mimeType, data: image.data }];
+      }
+      result = rest;
+    } else if (tool.source === "host" && ctx.opts.hostTools) {
+      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -987,17 +1085,19 @@ async function runOneTool(
     await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
     if (signal?.aborted) return toolError(call, "Run stopped");
     const encoded = typeof result === "string" ? result : JSON.stringify(result);
+    const durationMs = Date.now() - started;
     await emit(ctx.opts.ui, {
       type: "tool_end",
-      data: { id: call.id, tool: call.name, result, durationMs: Date.now() - started },
+      data: { id: call.id, tool: call.name, result, durationMs, display: toolEndDisplay(call.name, effective, result, durationMs) },
     });
-    return { content: encoded, args: effective, ...(changes ? { changes } : {}) };
+    return { content: encoded, args: effective, ...(changes ? { changes } : {}), ...(images ? { images } : {}) };
   } catch (error) {
     if (signal?.aborted) return toolError(call, "Run stopped");
     const message = error instanceof Error ? error.message : String(error);
     // Browser failures carry a typed outcome (connection_refused, timeout, …) and the page state.
     const details = browserErrorData(error);
-    await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message, ...(details ? { details } : {}) } });
+    await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message, ...(details ? { details } : {}),
+      display: toolErrorDisplay(call.name, call.args, message, details, Date.now() - started) } });
     return toolError(call, message, details);
   }
 }
@@ -1077,14 +1177,15 @@ async function checkPermission(
   callId?: string,
 ): Promise<string> {
   const browser = source === "browser";
-  if (ctx.permissionMode === "plan" && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
+  const host = source === "host";
+  if (ctx.permissionMode === "plan" && !host && !(browser ? BROWSER_PLAN_TOOLS.has(tool) : ctx.plan.isAllowed(tool, "plan"))) {
     return `Permission denied: ${tool} is not available in plan mode`;
   }
   if (ctx.sandbox.getMode() === "read-only" && EDIT_TOOLS.has(tool)) {
     return `Permission denied: ${tool} can modify the workspace but the sandbox is read-only`;
   }
 
-  const allowByDefault = (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
+  const allowByDefault = host || (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
     (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
   const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;

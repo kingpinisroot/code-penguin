@@ -1,0 +1,86 @@
+# Concurrent conversations contract
+
+A desktop window can run several normal conversations at the same time. Each
+conversation has its own transcript, run ID, cancellation, status, guidance
+queue, approvals and provider/model selection. Sidechat is a separate feature
+(`SIDECHAT_CONTRACT.md`) and does not count toward the limits below.
+
+Implementation: `src/desktop/run-registry.ts` (registry and limits) and
+`src/desktop/server.ts` (routes). Tests: `test/desktop/concurrent-runs.test.mjs`
+and `test/desktop/run-registry.test.mjs`.
+
+## Limits
+
+| Limit | Value | Error |
+| --- | --- | --- |
+| Runs per window (chat, tool, review and runtime-switch runs) | 3 (`RUN_LIMITS.perWindow`; `startDesktop({ runLimit })` accepts 1–8) | 429 `run_limit`, `details: { limit, active }` |
+| Runs per conversation | 1 | 409 `session_busy`, `details: { runId }` when this window holds it |
+| Same `clientRequestId` while the run is active, and for 10 minutes after | — | 409 `duplicate_request`, `details: { runId, active }` |
+| Invalid `clientRequestId` (1–128 of `A–Z a–z 0–9 . _ : -`) | — | 400 `invalid_request_id` |
+
+Another window or process that holds a conversation's run lease also produces
+409 `session_busy`, without `details`. A short exclusive operation, such as a
+deletion or a configuration write, returns 409 `busy`; retry after it finishes.
+
+The error body is `{ error, code, details? }`.
+
+## Starting a run
+
+`POST /api/run` (and `/api/sessions/:id/regenerate`, `/api/tool`, `/api/tools`) accepts
+an optional `clientRequestId`. Generate one per user submission, for example a
+UUID, and resend the same value when retrying a submission whose response was lost.
+A 409 `duplicate_request` names the run that already accepted it.
+
+`Ctrl+N` is `POST /api/sessions`. It is allowed while runs are active and only
+waits for an exclusive operation (409 `busy`). The new chat has no run until
+you send to it.
+
+## Identifying events
+
+Each run streams on its own HTTP response, so a stream belongs to exactly one
+run. Every NDJSON line is `{ type, data, at }`. Key events by run and conversation:
+
+| Event | Fields |
+| --- | --- |
+| `started` | `id` (run ID), `sessionId` (`null` for a new chat until `session`), `projectId`, `kind` (`chat`/`tool`), plus the existing `runtime`, `permissionPreset`, `policy`, `browser`, `guidance` |
+| `session` | The conversation ID (string). From here on the run belongs to that chat. |
+| `message_start`, `message`, `message_delta` | `responseId = <runId>:<turn>` and `turnId = <sessionId>:<userEventIndex>`, unchanged |
+| `approval` | `id` (approval ID), `runId`, plus the request |
+| `approval_closed`, `guidance`, `steer_ready`, `steer_closed`, `turn_limit`, `result`, `error`, `finished` | Scoped by the stream they arrive on |
+
+Keep a map `runId → { sessionId, stream state }` and route each event by its
+stream. Never apply an event to "the active chat" by position.
+
+## Controls are per run
+
+| Route | Behaviour |
+| --- | --- |
+| `POST /api/stop { id }` | Aborts exactly that run. Returns `{ stopping: true, id, sessionId }`. Ended or unknown: 409 `run_ended`. |
+| `POST /api/steer { id, text }` | Guidance or steering for that run only. Other runs never see it. Ended: 409 `run_ended`. |
+| `POST /api/steer/cancel { id, guidanceId }` | As before, scoped to that run. |
+| `POST /api/approval { id, allow, runId? }` | Approval IDs are unique across runs. If `runId` is sent and does not own the approval, the response is 409 `approval_expired`. |
+| `GET /api/runs` | `{ limit, runs: [{ id, kind, sessionId, projectId, startedAt, steering, pendingApprovals }] }`. Use it after a renderer reload to reattach state. |
+
+## What waits for what
+
+| Operation | Waits for |
+| --- | --- |
+| Runs, regenerate, model/permission/reasoning changes, variants, fork/edit, attachments, native `/commands`, runtime switch, thread revert/inject/compact/archive/delete, session delete | Only that conversation's run (409 `session_busy`) |
+| Rename, pin, tags, read state, export, previews | Nothing; these are safe during a run |
+| New chat, new project, project switch | Only an exclusive operation (409 `busy`) |
+| Window-wide configuration (memory, skills, plugins, hooks, project settings and sources, capability toggles, runtime settings) | Every run in the window (409 `busy`), because runs read that configuration |
+
+## Cleanup
+
+- **Stop**: only the named run ends. Its open approvals are denied, its browser binding and lease are released, and its stream ends with `finished { stopped: true }`.
+- **Failure**: only the failing run ends, with `error` and `finished { code ≠ 0 }`. The conversation is free again at once.
+- **Chat deletion**: `DELETE /api/threads/:id?stopRun=true` stops only the runs holding the deleted chats and waits for them; other runs continue. Without `stopRun`, a running chat returns 409 `session_busy`.
+- **Project switch**: runs continue with the project they started in. Their transcripts, leases and workspace do not change. The workbench browser refuses screenshots for a run whose project is no longer shown, and the preview server follows the shown project.
+- **Shutdown**: closing the desktop server aborts every run. Each run writes its final events and releases its lease.
+
+## Isolation guarantees
+
+- A run holds the cross-process lease of its conversation for its whole lifetime, and transcript writes go through that conversation's locked writer.
+- Approvals, guidance queues and steering handlers are stored per run.
+- The workbench browser serves one run at a time. The first native run that receives it keeps it until it ends. Runs started meanwhile get `started.browser = { available: false, reason: "Another conversation is using the workbench browser…" }` and no browser tools.
+- Each run keeps its own permission preset, sandbox and approval flow. Concurrency changes none of them.

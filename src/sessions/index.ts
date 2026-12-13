@@ -17,6 +17,10 @@ import type { ReasoningMode } from "../llm/reasoning.js";
 import type { SourceReference } from "../sources.js";
 
 export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
+/** Sidechat records (src/desktop/sidechat.ts), one `<sessionId>.json` per conversation, deleted with it. */
+export const SIDECHATS_DIR_NAME = "sidechats";
+/** Conversation artifacts (src/desktop/artifacts.ts), one `<sessionId>/` folder per conversation, deleted with it. */
+export const ARTIFACTS_DIR_NAME = "artifacts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -998,4 +1002,10 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
     }
     throw err;
   }
+  // The conversation's sidechat goes with it. Best effort: a leftover record
+  // is never shown without its conversation and is pruned by the record limit.
+  await fsPromises.rm(path.join(home, SIDECHATS_DIR_NAME, `${id}.json`), { force: true }).catch(() => undefined);
+  // So do its artifacts. Best effort for the same reason: they are only
+  // listed through their conversation.
+  await fsPromises.rm(path.join(home, ARTIFACTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
 }

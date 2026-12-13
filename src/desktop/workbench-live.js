@@ -50,6 +50,8 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
               }
               break;
             case "workspace_changed":
+            case "artifact_changed":
+            case "memory_draft_changed":
             case "git_changed":
               refresh(event);
               break;

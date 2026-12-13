@@ -83,8 +83,10 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
 
     const allow = await run("/api/run", { prompt, session: id }, async (event) => {
       if (event.type === "approval") {
-        const concurrent = await send("/api/tool", "POST", { name: "listFiles", args: {} });
+        // The conversation's own run slot is taken; other conversations may run.
+        const concurrent = await send("/api/run", "POST", { prompt: "again", session: id });
         assert.equal(concurrent.status, 409);
+        assert.equal((await concurrent.json()).code, "session_busy");
         assert.equal((await send("/api/approval", "POST", { id: event.data.id, allow: true })).status, 200);
         assert.equal((await send("/api/approval", "POST", { id: event.data.id, allow: true })).status, 409);
       }
@@ -407,6 +409,8 @@ test("desktop bootstrap exposes MCP credential metadata without the stored value
       name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
       oauth: true, oauthStatus: "disconnected", oauthScopes: [],
       hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, credentialSource: "keyring",
+      // A store without mcpScopes keeps the legacy, workspace-bound default.
+      scope: "project", enabledInProject: true,
     });
   } finally {
     const closed = once(server, "close");

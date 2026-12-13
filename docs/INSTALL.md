@@ -77,7 +77,7 @@ penguin doctor
 Expected version output:
 
 ```text
-penguin version 0.3.2
+penguin version 0.3.5
 ```
 
 `penguin doctor` prints the environment report. It exits with status 1 only when

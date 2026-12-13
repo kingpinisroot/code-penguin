@@ -78,17 +78,20 @@ test("desktop resolves persisted choices per runtime and workspace without retur
   assert.doesNotMatch(JSON.stringify(entries), /private-body|secret-hook-command|encrypted-private/);
   assert.equal((await toggle("penguin", "skill:guide", false)).status, 200);
   assert.equal((await toggle("penguin", hook.id, false)).status, 200);
-  assert.equal((await toggle("codex", "skill:guide", true)).status, 200);
+  // Skills have one global choice: turning one off in a runtime turns it off in all of them.
+  assert.equal((await list("penguin")).find(({ id }) => id === "skill:guide").reason, "user");
+  assert.equal((await list("codex")).find(({ id }) => id === "skill:guide").reason, "user");
   assert.equal((await toggle("antigravity", "mcp:safe", false)).status, 200);
   assert.equal((await toggle("antigravity", hook.id, true)).status, 409);
   assert.equal((await toggle("codex", "mcp:safe", true)).status, 409);
-  assert.equal((await list("penguin")).find(({ id }) => id === "skill:guide").reason, "user");
-  assert.equal((await list("codex")).find(({ id }) => id === "skill:guide").state, "active");
   assert.equal((await list("antigravity")).find(({ id }) => id === "mcp:safe").state, "disabled");
   assert.equal((await list("penguin")).find(({ id }) => id === "mcp:safe").state, "active");
   const commands = async () => (await (await api("/api/commands")).json()).commands.map(({ name }) => name);
   assert.ok(!(await commands()).includes("guide"));
-  assert.equal((await toggle("penguin", "skill:guide", true)).status, 200);
+  // Enabling records the definition's revision, which also opts it in for Codex.
+  assert.equal((await toggle("codex", "skill:guide", true)).status, 200);
+  assert.equal((await list("codex")).find(({ id }) => id === "skill:guide").state, "active");
+  assert.equal((await list("penguin")).find(({ id }) => id === "skill:guide").state, "active");
   assert.ok((await commands()).includes("guide"));
   const state = await new CapabilityStore(home, workspace, "penguin").read();
   assert.equal(state[hook.id], false);

@@ -75,3 +75,42 @@ test("Codex discovery respects trust, local precedence, aliases, and invocation 
   }
   assert.equal(loadSkill({ id: "audit-notes" }, trusted).instructions, local.instructions);
 });
+
+test("Codex discovery reads ~/.codex/skills and its bundled .system folder, tags locations and reports shadowed copies", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-codex-locations-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const home = join(root, "home");
+  const workspace = join(root, "work");
+  await mkdir(workspace, { recursive: true });
+  const create = async (location, id, name) => {
+    const folder = join(location, id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} skill.\n---\n\nInstructions for ${name}.\n`);
+  };
+  const codexSkills = join(home, ".codex", "skills");
+  await create(codexSkills, "analyze", "Analyze");
+  await create(join(codexSkills, ".system"), "skill-creator", "Skill Creator");
+  // The user's own copy wins over Codex's bundled one, and ~/.agents wins over both.
+  await create(join(codexSkills, ".system"), "analyze", "Bundled Analyze");
+  await create(join(home, ".agents", "skills"), "deploy", "Agents Deploy");
+  await create(codexSkills, "deploy", "Codex Deploy");
+  // A native (configured) ID hides a discovered one.
+  await create(codexSkills, "ponytail", "Codex Ponytail");
+
+  const shadowed = [];
+  const skills = await discoverCodexSkills({ workspace, env: { HOME: home }, shadowed }, ["ponytail"]);
+  const byId = Object.fromEntries(skills.map((skill) => [skill.id, skill]));
+  assert.deepEqual(Object.keys(byId).sort(), ["analyze", "deploy", "skill-creator"]);
+  assert.equal(byId.analyze.location, "codex");
+  assert.equal(byId.analyze.name, "Analyze");
+  assert.equal(byId["skill-creator"].location, "codex-system");
+  assert.equal(byId.deploy.location, "agents");
+  assert.deepEqual(shadowed.map(({ id, location, name }) => [id, location, name]).sort(),
+    [["analyze", "codex-system", "Bundled Analyze"], ["deploy", "codex", "Codex Deploy"], ["ponytail", "codex", "Codex Ponytail"]]);
+  // Without a collector, nothing changes for existing callers.
+  assert.deepEqual((await discoverCodexSkills({ workspace, env: { HOME: home } }, ["ponytail"])).map(({ id }) => id).sort(),
+    ["analyze", "deploy", "skill-creator"]);
+  // CODEX_HOME moves both folders.
+  const moved = await discoverCodexSkills({ workspace, env: { HOME: join(root, "elsewhere"), CODEX_HOME: join(home, ".codex") } });
+  assert.deepEqual(moved.map(({ id, location }) => [id, location]).sort(), [["analyze", "codex"], ["deploy", "codex"], ["ponytail", "codex"], ["skill-creator", "codex-system"]]);
+});

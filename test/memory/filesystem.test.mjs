@@ -234,3 +234,20 @@ test("Markdown Brain supports a distinct safe directory per project", async (t) 
   assert.deepEqual(await manager.listBrainFiles(workspace), ["one.md"]);
   assert.equal(manager.getBrainPath("one.md"), ".penguin/projects/project-one/memory/one.md");
 });
+
+test("createBrainFile adds a note but never replaces a file or follows a link at its name", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-memory-create-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const manager = new MemoryFileManager();
+  const created = await manager.createBrainFile(root, "first\n", "facts.md");
+  assert.equal(created, path.join(root, ".penguin", "memory", "facts.md"));
+  await assert.rejects(manager.createBrainFile(root, "second\n", "facts.md"), { code: "EEXIST" });
+  assert.equal(await fs.readFile(created, "utf8"), "first\n");
+  const outside = path.join(root, "outside.txt");
+  await fs.writeFile(outside, "keep\n");
+  await fs.symlink(outside, path.join(root, ".penguin", "memory", "linked.md"));
+  await assert.rejects(manager.createBrainFile(root, "evil\n", "linked.md"), { code: "EEXIST" });
+  assert.equal(await fs.readFile(outside, "utf8"), "keep\n");
+  await assert.rejects(manager.createBrainFile(root, "x", "../escape.md"), /Invalid memory note name/);
+  assert.deepEqual((await fs.readdir(path.join(root, ".penguin", "memory"))).sort(), ["facts.md", "linked.md"], "no temporary files are left");
+});

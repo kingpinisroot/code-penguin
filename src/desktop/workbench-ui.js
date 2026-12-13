@@ -1,3 +1,6 @@
+import { mountDocuments } from "./workbench-documents.js";
+import { screenshotReasons } from "./chat-turns.js";
+import { mountSidechat } from "./workbench-sidechat.js";
 import { quickOpen, watchWorkspace } from "./workbench-live.js";
 import { mountAIReview } from "./workbench-ai-review.js";
 import { reviewViews } from "./workbench-review.js";
@@ -20,7 +23,7 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat }) {
+export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -39,6 +42,14 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const review = reviewViews({ el, button, patch, loadInto, openFile });
   const ai = mountAIReview({ $, el, button, request, chat, projectId: () => project?.id,
     visible: () => !panel.hidden && active === "review", close: () => setOpen(false) });
+  const sidechat = mountSidechat({ $, el, button, request, markdown, chat });
+  const docs = mountDocuments({ $, el, button, request, markdown, notice, ...documents,
+    reveal(name) {
+      active = name;
+      setOpen(true);
+      $(`tab-${name}`).focus();
+    },
+  });
   const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
   let active = "files";
   let project, stopWatch;
@@ -56,6 +67,8 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       stopWatch = watchWorkspace({ projectId: project.id, request, status: $("wb-watch"),
         syncProject: () => syncProject().catch((error) => notice(error.message)),
         refresh(event) {
+          if (event?.type === "artifact_changed" || event?.type === "memory_draft_changed") return docs.event(event.type, event);
+          if (!event) docs.refresh();
           for (const [name, view] of Object.entries(views)) {
             if (active === name) view.refresh(event);
             else view.invalidate();
@@ -72,9 +85,12 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       const selected = tab.id === `tab-${name}`;
       tab.ariaSelected = String(selected);
       tab.tabIndex = selected ? 0 : -1;
+      if (selected) tab.scrollIntoView({ block: "nearest", inline: "nearest" });
       $(tab.getAttribute("aria-controls")).hidden = !selected;
     }
+    sidechat.visible(name === "sidechat");
     views[name]?.load();
+    docs.activate(name);
     browser.layout();
   }
 
@@ -82,12 +98,14 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     const changed = panel.hidden === open;
     panel.hidden = !open;
     if (changed) {
+      if (open && active !== "drafts") void docs.loadDrafts();
       watch();
       if (!open) for (const view of Object.values(views)) view.invalidate();
     }
     toggle.ariaExpanded = String(open);
     if (open) activate(active);
     else {
+      sidechat.visible(false);
       views.files.release();
       browser.layout();
       toggle.focus();
@@ -416,12 +434,19 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       project = next;
       if (!changed) return;
       closeQuickOpen();
+      docs.project(next);
       review.reset();
       for (const view of Object.values(views)) view.reset();
       watch();
       if (!panel.hidden) activate(active);
     },
-    syncChat: ai.syncChat,
+    syncChat(id, locked) {
+      docs.session(id);
+      ai.syncChat(id, locked);
+      sidechat.sync(id);
+    },
+    docs,
+    syncSideModel: sidechat.controls,
     refreshReview: ai.refresh,
     artifact: review.artifact,
     withMenu: browser.withMenu,
@@ -473,7 +498,7 @@ function installSplitter(panel, handle, layout) {
   resize();
 }
 
-const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
+const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", screenshot: "Browser screenshot", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
 const BROWSER_OUTCOMES = { error: "failed", declined: "declined", cancelled: "stopped" };
 
 function mountBrowser($, menus, { request, reveal }) {
@@ -510,7 +535,8 @@ function mountBrowser($, menus, { request, reveal }) {
     $("browser-agent-activity").replaceChildren(...agent.activity.slice().reverse().map((entry) => {
       const item = document.createElement("li");
       item.dataset.outcome = entry.outcome;
-      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome], entry.code].filter(Boolean).join(" · ");
+      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome],
+        entry.action === "screenshot" ? screenshotReasons[entry.code] : entry.code].filter(Boolean).join(" · ");
       item.title = item.textContent;
       return item;
     }));
@@ -577,10 +603,17 @@ function mountBrowser($, menus, { request, reveal }) {
     }
   };
 
+  function paletteOverlapsBrowser() {
+    const palette = document.querySelector(".slash-palette:not([hidden])");
+    if (!palette) return false;
+    const a = palette.getBoundingClientRect();
+    const b = viewport.getBoundingClientRect();
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
   function covered() {
     return nativeMenu || document.hidden || $("workbench").hidden || $("panel-browser").hidden ||
       $("workbench").classList.contains("resizing") || $("dialog").open || $("quick-dialog").open || $("sidebar").classList.contains("open") ||
-      menus.some((menu) => menu.open) || document.querySelector("details.session-menu[open], .slash-palette:not([hidden]), #alert:not([hidden])");
+      menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], #alert:not([hidden])");
   }
   function hide() {
     if (!showing) return;

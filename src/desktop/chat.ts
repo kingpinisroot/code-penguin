@@ -4,6 +4,7 @@ import { selectedSessionEvents } from "../sessions/variants.js";
 import type { RuntimeId } from "../runtime/agent.js";
 import type { SessionEvent } from "../sessions/index.js";
 import { isChangeArtifact } from "../core/changes.js";
+import { historyToolDisplay } from "../core/tool-display.js";
 
 const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?$/;
 
@@ -159,7 +160,9 @@ export function chatTimeline(sessionId: string, events: SessionEvent[]) {
       const index = legacy ? 0 : pending.findIndex((call) => call.id === message.toolCallId);
       if (index >= 0) {
         const [call] = pending.splice(index, 1);
-        return [{ ...item, toolCallId: call.id, assistantEventIndex }];
+        // Derived on load, so transcripts saved before tool displays existed get one too.
+        const display = historyToolDisplay(call.name, call.args, message.content);
+        return [{ ...item, toolCallId: call.id, assistantEventIndex, ...(display ? { display } : {}) }];
       }
     }
     return [item];

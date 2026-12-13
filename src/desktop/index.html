@@ -154,6 +154,7 @@
           </div>
         </div>
         <div class="composer-wrap">
+          <div id="run-note" role="status" hidden></div>
           <div id="approval" aria-live="polite"></div>
           <div id="guidance" aria-live="polite" aria-label="Run guidance" hidden></div>
           <form id="composer" class="composer">
@@ -192,6 +193,7 @@
                     <div class="picker-effort">
                       <h2 id="effort-title">Reasoning</h2>
                       <div id="effort-choices" class="picker-list" role="listbox" aria-label="Reasoning effort"></div>
+                      <label class="auto-option">Automatic continuations for next run<input id="run-auto" type="number" min="0" max="10" placeholder="Default"></label>
                       <p id="picker-note" class="runtime-note" role="status" hidden></p>
                     </div>
                   </div>
@@ -282,7 +284,7 @@
       </section>
       <section id="mcp" class="view sheet" aria-labelledby="mcp-title" hidden>
         <div class="sheet-inner">
-          <div class="section-title section-actions"><div><h1 id="mcp-title">MCP servers</h1><p>Connect external tools to this workspace.</p></div><button id="add-mcp" class="primary" disabled>Add server</button></div>
+          <div class="section-title section-actions"><div><h1 id="mcp-title">MCP servers</h1><p>All projects can see global servers. Each project chooses which servers it can use.</p></div><button id="add-mcp" class="primary" disabled>Add server</button></div>
           <nav class="row-actions mcp-views" aria-label="MCP views">
             <button type="button" id="mcp-configured-tab" aria-pressed="true" aria-controls="mcp-configured">Configured servers</button>
             <button type="button" id="mcp-catalog-tab" aria-pressed="false" aria-controls="mcp-catalog">Catalog</button>
@@ -300,7 +302,7 @@
       </section>
       <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
         <div class="sheet-inner">
-          <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Enabled skills guide the agent on each run.</p></div><div class="row-actions"><button id="import-skill" type="button" data-edit disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
+          <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Changes apply to the next run. Select a skill to inspect its instructions.</p></div><div class="row-actions"><button id="import-skill" type="button" disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
           <div>
             <div id="skills-list"></div>
             <p id="skills-empty" class="empty-row" hidden>No skills available. Add a skill to get started.</p>
@@ -401,6 +403,7 @@
                 <label>Default provider<select name="provider" id="default-provider"></select></label>
                 <label>Default model<select name="model" id="default-model"></select></label>
                 <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="50"></label>
+                <label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label>
               </div>
               <div class="row-actions">
                 <button type="submit" class="primary" disabled>Save defaults</button>
@@ -458,12 +461,47 @@
         <div role="tablist" aria-label="Workbench">
           <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Files</button>
           <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg>Diffs</button>
-          <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>AI Review</button>
           <button role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg>Browser</button>
+          <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>AI Review</button>
+          <button role="tab" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Sidechat</button>
+          <button role="tab" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-file"></use></svg>Artifacts</button>
+          <button role="tab" id="tab-drafts" aria-controls="panel-drafts" aria-selected="false" tabindex="-1">Memory Drafts <span id="draft-count" aria-live="polite"></span></button>
         </div>
         <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
       </div>
       <div id="wb-watch" role="status" hidden></div>
+      <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
+        <div class="wb-bar"><strong class="wb-heading">Conversation artifacts</strong><button id="artifact-refresh">Refresh</button><button id="artifact-new">New</button></div>
+        <div id="artifact-status" role="status"></div>
+        <div id="artifact-body" class="document-scroll"></div>
+      </section>
+      <section id="panel-drafts" role="tabpanel" aria-labelledby="tab-drafts" hidden>
+        <div class="wb-bar"><strong class="wb-heading">Project proposals</strong><button id="draft-refresh">Refresh</button></div>
+        <div id="draft-status" role="status"></div>
+        <div id="draft-body" class="document-scroll"></div>
+      </section>
+      <section id="panel-sidechat" role="tabpanel" aria-labelledby="tab-sidechat" hidden>
+        <div class="wb-bar">
+          <strong class="wb-heading" id="sidechat-model"></strong>
+          <button type="button" class="quiet-button" id="sidechat-clear">Clear history</button>
+        </div>
+        <div id="sidechat-confirm" hidden>Clear this sidechat? The main chat stays intact.
+          <button type="button" id="sidechat-keep">Cancel</button>
+          <button type="button" id="sidechat-delete">Clear</button>
+        </div>
+        <div id="sidechat-history" tabindex="0" aria-label="Sidechat messages"></div>
+        <div id="sidechat-status" role="status"></div>
+        <div id="sidechat-error" role="alert" hidden></div>
+        <form id="sidechat-form">
+          <textarea id="sidechat-input" rows="2" placeholder="Ask about this chat…" aria-label="Sidechat question" aria-describedby="sidechat-context"></textarea>
+          <div class="row-actions">
+            <small id="sidechat-usage"></small>
+            <button type="submit" class="primary" id="sidechat-send">Ask</button>
+            <button type="button" id="sidechat-stop" hidden>Stop reply</button>
+          </div>
+        </form>
+        <small id="sidechat-context">Each question uses saved steps up to send time. Live text and attachments are excluded. Sidechat has no tools.</small>
+      </section>
       <section id="panel-files" role="tabpanel" aria-labelledby="tab-files">
         <div class="wb-bar">
           <span class="wb-heading"></span>

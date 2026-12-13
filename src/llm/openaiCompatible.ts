@@ -4,7 +4,7 @@
 // global fetch and AbortSignal.timeout only.
 
 import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, withRateLimits } from "./usage.js";
-import { attachedImages } from "./images.js";
+import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning } from "./provider.js";
 import type {
   ChatMessage,
@@ -95,7 +95,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     const images = await attachedImages(req.messages);
     const body: Record<string, unknown> = {
       model,
-      messages: req.messages.map((message) => toWireMessage(message, images.get(message))),
+      messages: toWireMessages(req.messages, images, inlineImages(req.messages)),
     };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
@@ -214,6 +214,33 @@ export class OpenAICompatibleProvider implements LlmProvider {
       deadline.clear();
     }
   }
+}
+
+/**
+ * Chat Completions tool messages carry text only. Images returned by tools
+ * (browser screenshots) follow the block of tool results as one user message
+ * that names the calls they belong to, so tool results stay contiguous.
+ */
+function toWireMessages(messages: ChatMessage[], images: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>,
+  toolImages: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>): Array<Record<string, unknown>> {
+  const wire: Array<Record<string, unknown>> = [];
+  let pending: Array<{ callId: string; images: Array<{ mimeType: string; base64: string }> }> = [];
+  const flush = () => {
+    if (!pending.length) return;
+    wire.push({ role: "user", content: pending.flatMap(({ callId, images: list }) => [
+      { type: "text", text: `Image returned by tool call ${callId}:` },
+      ...list.map(({ mimeType, base64 }) => ({ type: "image_url", image_url: { url: `data:${mimeType};base64,${base64}` } })),
+    ]) });
+    pending = [];
+  };
+  for (const message of messages) {
+    if (message.role !== "tool") flush();
+    wire.push(toWireMessage(message, message.role === "tool" ? undefined : images.get(message)));
+    const attached = message.role === "tool" ? toolImages.get(message) : undefined;
+    if (attached?.length) pending.push({ callId: message.toolCallId ?? "", images: attached });
+  }
+  flush();
+  return wire;
 }
 
 function toWireMessage(m: ChatMessage, images?: Array<{ mimeType: string; base64: string }>): Record<string, unknown> {

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { discoverCodexSkills } from "./skills/codex.js";
+import { readSkillActivation } from "./skills/activation.js";
 import { spawn, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { constants as fsConstants } from "node:fs";
@@ -39,6 +40,7 @@ import {
   type ProviderSpec,
 } from "./llm/registry.js";
 import type { ChatMessage, ProviderStatus, ProviderToolCall } from "./llm/provider.js";
+import { isContextLimitError } from "./llm/errors.js";
 import type { ReasoningMode } from "./llm/reasoning.js";
 import type { ProviderTarget } from "./llm/routing.js";
 import { PermissionEngine } from "./permissions/engine.js";
@@ -237,6 +239,8 @@ export interface MainOptions {
     overrides?: Partial<PenguinConfig>;
     /** The workbench browser bound to this run (Electron desktop only). */
     browser?: import("./browser/agent.js").BrowserToolHost;
+    /** Desktop-supplied tools for this run (artifacts, memory drafts). */
+    hostTools?: import("./core/loop.js").HostToolProvider;
     /** Queued guidance for this run; delivered at model-turn boundaries. */
     guidance?: import("./core/guidance.js").GuidanceSource;
   };
@@ -351,6 +355,7 @@ export const HELP_TEXT = [
   "  --permission-mode <mode>    default | plan | accept-edits | bypass",
   "  --sandbox <mode>            off | read-only | workspace-write",
   "  --max-turns <n>             Maximum model requests per run (default 50)",
+  "  --auto-continue <n>         Continue automatically up to n times at the turn limit (0-10, default 0)",
   "  --allowed-tools <list>      Comma-separated tool allowlist",
   "  --file <path>               Read the prompt from a file",
   "  --profile <name>            Named configuration profile",
@@ -865,6 +870,7 @@ function printRunResult(
       durationMs: result.durationMs,
       firstTokenMs: result.firstTokenMs,
       stopReason: result.stopReason,
+      turnLimit: result.turnLimit,
     });
     return;
   }
@@ -926,6 +932,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     }
   }
   const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", config.maxTurns ?? 50, 1, 500);
+  const autoContinue = parseIntegerFlag(ctx.flags, "auto-continue", config.autoContinue ?? 0, 0, 10);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))
     : config.model?.temperature;
@@ -966,8 +973,20 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     const discovered = await discoverCodexSkills({
       workspace: ctx.workspace, trustProject: trustsProject(ctx), env: ctx.env,
     }, [...skills.keys()]);
-    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(),
-      ...discovered.filter(({ id }) => !ctx.desktop?.capabilityIds || ctx.desktop.capabilityIds.has(`skill:${id}`))];
+    // The desktop resolves activation (global skill choices included) into
+    // capabilityIds. The CLI applies the same global choices itself; plugin
+    // skills follow their plugin, and repository skills stay per project.
+    const configured = new Set((config.skills ?? []).map(({ id }) => id));
+    const activation = ctx.desktop?.capabilityIds ? undefined : await readSkillActivation(ctx.penguinHome).catch(() => undefined);
+    const choice = (skill: SkillConfig & { location?: string }) =>
+      skill.location === "project" || (!configured.has(skill.id) && !("location" in skill)) ? undefined : activation?.skills[`skill:${skill.id}`];
+    const allowed = (id: string) => !ctx.desktop?.capabilityIds || ctx.desktop.capabilityIds.has(`skill:${id}`) ||
+      (!configured.has(id) && !discovered.some((skill) => skill.id === id));
+    const catalog: Array<SkillConfig & { trusted?: boolean }> = [...skills.values(), ...discovered].filter(({ id }) => allowed(id))
+      .map((skill) => {
+        const saved = choice(skill);
+        return saved ? { ...skill, enabled: saved.enabled } : skill;
+      });
     const enabledSkills = catalog.filter((skill) => skill.enabled !== false && skill.trusted !== false);
     const variantMessages: SessionEvent[] = [];
     const { telemetry } = await resolveTelemetry({ enabled: telemetryRequested(ctx.env, config.telemetry?.otel?.enabled), version: VERSION });
@@ -1018,6 +1037,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         model: prepared.model,
         sources: ctx.desktop?.sources,
         maxTurns,
+        autoContinue,
         temperature,
         reasoning: desktop?.reasoning ?? savedChat.reasoning ?? config.model?.reasoning,
         requireReasoningEffort: desktop?.requireReasoningEffort,
@@ -1043,6 +1063,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         ui,
         mcpManager: mcp,
         browser: ctx.desktop?.browser,
+        hostTools: ctx.desktop?.hostTools,
         // Regenerated responses are previews until committed; they take no guidance.
         guidance: ctx.desktop?.regenerateAt === undefined ? ctx.desktop?.guidance : undefined,
         subagentManager: subagents,
@@ -1090,6 +1111,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           firstTokenMs: result.firstTokenMs,
           turns: result.turns,
           stopReason: result.stopReason,
+          ...(result.turnLimit.autoContinued || result.turnLimit.reached ? { turnLimit: result.turnLimit } : {}),
           runtime: "penguin",
           runCache: result.cache,
           runCost: result.cost,
@@ -1749,7 +1771,7 @@ export async function main(opts: MainOptions = {}): Promise<number> {
     return await dispatch(ctx);
   } catch (error) {
     if (boolFlag(parsed.flags, "json")) {
-      jsonLine(stderr, { type: "error", error: messageOf(error) });
+      jsonLine(stderr, { type: "error", error: messageOf(error), ...(isContextLimitError(error) ? { code: "context_limit" } : {}) });
     } else {
       line(stderr, `penguin: ${messageOf(error)}`);
     }

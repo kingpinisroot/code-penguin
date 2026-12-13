@@ -147,3 +147,17 @@ export function describeError(error: unknown, secret?: string): string {
   }
   return sanitizeSnippet(String(error), secret);
 }
+
+const CONTEXT_LIMIT_PATTERN = /context[ _-]?(?:length|window)|maximum context|prompt is too long|input is too long|too many (?:input )?tokens|request too large|exceeds? (?:the )?(?:model'?s? )?(?:maximum|max) (?:context|input|token)/i;
+
+/**
+ * True when a provider refused the request because the conversation no longer
+ * fits its context window. Continuing cannot help until the history shrinks.
+ */
+export function isContextLimitError(error: unknown): boolean {
+  if (error instanceof ProviderHttpError) {
+    return (error.status === 400 || error.status === 413 || error.status === 422) && CONTEXT_LIMIT_PATTERN.test(error.message);
+  }
+  if (error instanceof ProviderResponseError) return CONTEXT_LIMIT_PATTERN.test(error.message);
+  return false;
+}

@@ -319,11 +319,14 @@ test("stopping a streaming review keeps accepted findings and frees the run slot
   assert.equal(accepted.data.finding.path, "a.js");
   const { id } = run.events[0].data;
 
-  // The window's run slot is taken while the review runs.
-  assert.equal((await api.post("/api/review/run", { projectId: api.projectId, session, fingerprint }, 409)).code, "busy");
-  assert.equal((await api.call("/api/run", "POST", { prompt: "hello", projectId: api.projectId })).status, 409);
+  // The conversation's run slot is taken while the review runs.
+  assert.equal((await api.post("/api/review/run", { projectId: api.projectId, session, fingerprint }, 409)).code, "session_busy");
+  const blocked = await api.call("/api/run", "POST", { prompt: "hello", projectId: api.projectId, session });
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).code, "session_busy");
+  assert.deepEqual((await api.get("/api/runs")).runs.map(({ id: runId, kind, sessionId }) => [runId, kind, sessionId]), [[id, "review", session]]);
 
-  assert.deepEqual(await api.post("/api/stop", { id }), { stopping: true });
+  assert.deepEqual(await api.post("/api/stop", { id }), { stopping: true, id, sessionId: session });
   const events = await run.done;
   const final = events.find(({ type }) => type === "review").data;
   assert.deepEqual([final.review.status, final.review.reason, final.persisted], ["cancelled", "stopped", true]);

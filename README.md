@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Interfaces-CLI_&_Desktop-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="CLI and desktop" />
   <img src="https://img.shields.io/badge/Runtime-Node.js_&_Electron-47848F?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js and Electron" />
-  <img src="https://img.shields.io/badge/Version-0.3.2-blue?style=for-the-badge" alt="Version 0.3.2" />
+  <img src="https://img.shields.io/badge/Version-0.3.5-blue?style=for-the-badge" alt="Version 0.3.5" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
   <a href="https://github.com/kingpinisroot/code-penguin/stargazers"><img src="https://img.shields.io/github/stars/kingpinisroot/code-penguin?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/Status-Early_Access-orange?style=for-the-badge" alt="Early access" />
@@ -27,7 +27,7 @@ a headless JSON mode for CI.
 The runtime is a single bundled ESM file with no production npm dependencies.
 The installed command is `penguin`; `code-penguin` is an alias.
 
-> Status: early access (`0.3.2`). The permission layer is enforced by the
+> Status: early access (`0.3.5`). The permission layer is enforced by the
 > harness, not by an operating-system container. Read
 > [Security model](#security-model) before running it on an untrusted repository.
 
@@ -68,7 +68,7 @@ uninstallation, see [docs/INSTALL.md](docs/INSTALL.md).
 Install the Ubuntu amd64 package and open **Code Penguin** from Applications:
 
 ```sh
-sudo apt install ./code-penguin-desktop_0.3.2_amd64.deb
+sudo apt install ./code-penguin-desktop_0.3.5_amd64.deb
 ```
 
 The package bundles Electron, the harness, and the terminal UI. Run `code-penguin-tui`
@@ -152,10 +152,12 @@ read-only. Protected shell modes require Bubblewrap. The denylist remains a sepa
   sandboxed native hooks. Claude Code Markdown plugins can contribute
   namespaced skills, commands, and helpers.
 - **Codex skills:** Discover `SKILL.md` in `~/.agents/skills`,
-  `${CODEX_HOME:-~/.codex}/skills`, and `/etc/codex/skills`. Trusted projects
-  also discover skills in `.agents/skills` and `.codex/skills` up to the
-  repository root. Native skills retain precedence. Use `/skill-id` in
-  desktop chat to explicitly invoke a skill.
+  `${CODEX_HOME:-~/.codex}/skills` (including Codex's bundled `.system`
+  skills), and `/etc/codex/skills`. Trusted projects also discover skills in
+  `.agents/skills` and `.codex/skills` up to the repository root. Native skills
+  retain precedence. Enabling or disabling a skill applies to every project
+  (`~/.penguin/skills/activation.json`); repository skills stay per project.
+  Use `/skill-id` in desktop chat to explicitly invoke a skill.
 - **Automation:** one JSON result object on stdout in `--json` mode; progress and
   tool output go to stderr.
 - **No runtime dependency tree:** the release bundle is one JS file.

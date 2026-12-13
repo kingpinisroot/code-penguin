@@ -169,6 +169,8 @@ export interface PenguinConfig {
   telemetry?: TelemetryConfig;
   /** Default maximum model requests per run when --max-turns is absent. */
   maxTurns?: number;
+  /** Automatic continuations when a run reaches maxTurns (0-10, default 0). */
+  autoContinue?: number;
   ui?: UiConfig;
   profiles?: Record<string, Partial<PenguinConfig>>;
 }
@@ -459,6 +461,10 @@ function validateConfig(
   const maxTurns = (config as unknown as { maxTurns?: unknown }).maxTurns;
   if (maxTurns !== undefined && (typeof maxTurns !== "number" || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 500)) {
     throw new ConfigError(`${source}: "maxTurns" must be an integer between 1 and 500`, source);
+  }
+  const autoContinue = (config as unknown as { autoContinue?: unknown }).autoContinue;
+  if (autoContinue !== undefined && (typeof autoContinue !== "number" || !Number.isInteger(autoContinue) || autoContinue < 0 || autoContinue > 10)) {
+    throw new ConfigError(`${source}: "autoContinue" must be an integer between 0 and 10`, source);
   }
   const mcpServers = (config as unknown as PenguinConfig).mcpServers;
   if (mcpServers !== undefined) {

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { startDesktop } from "../../dist/desktop/server.mjs";
+import { MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
@@ -340,7 +340,14 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.equal(layout.rootHeight, layout.viewportHeight, "the app fills a single viewport");
     assert.ok(layout.assistantWidth > layout.userWidth, "assistant content is wider than the user bubble");
     assert.equal(layout.author, "Code Penguin");
-    assert.equal(layout.language, "js");
+    assert.equal(layout.language, "JavaScript");
+    assert.equal(await evaluate('document.querySelector(".code-language").dataset.mark'), "JS");
+    assert.ok(await evaluate('!!document.querySelector(".code-block code [class^=hljs-]")'));
+    await evaluate('document.querySelector(".markdown-modes button:last-child").click()');
+    assert.match(await evaluate('document.querySelector(".markdown-source").innerText'), /```js/);
+    assert.ok(await evaluate('document.querySelector(".assistant-response > .markdown").hidden'));
+    await evaluate('document.querySelector(".markdown-modes button").click()');
+    assert.ok(await evaluate('document.querySelector(".markdown-source").hidden'));
     assert.equal(layout.copy, "Copy");
     assert.deepEqual(await evaluate(`(() => {
       const code = document.querySelector(".code-block pre");
@@ -504,7 +511,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       goalPrompt.value += "Keep the workbench fixture";
       document.querySelector("#composer").requestSubmit();`);
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Conversation goal saved." &&
-      !document.querySelector("#new").disabled`), "native command result");
+      !document.querySelector("#runtime").disabled`), "native command result");
     const chatsBeforeEdit = await evaluate(`document.querySelectorAll(".session-row").length`);
     await waitFor(() => evaluate(`Array.from(document.querySelector("#reasoning-mode").options).some(({ value }) => value === "low")`), "per-run reasoning mode");
     await evaluate(`(() => { const mode = document.querySelector("#reasoning-mode");
@@ -513,7 +520,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector('[aria-label="Edit this message"]').click();
       document.querySelector('#dialog-form textarea[name="content"]').value = "Edited in this chat.";
       document.querySelector("#dialog-form").requestSubmit();`);
-    await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
+    await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
       document.querySelector(".message.assistant .assistant-response > .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
@@ -521,7 +528,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "low");
     assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench fixture/);
     await evaluate(`document.querySelector("#prompt").value = "/fork Workbench handoff"; document.querySelector("#composer").requestSubmit();`);
-    await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
+    await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled &&
       document.querySelector(".message.handoff")?.textContent.includes("A handoff for this fork.")`), "forked chat with handoff");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit + 1);
     assert.match(await evaluate(`document.querySelector('.session-row[aria-current="true"]').textContent`), /Workbench handoff/);
@@ -533,14 +540,14 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     })()`);
     for (const prompt of ["Reasoning follow-up one", "Reasoning follow-up two"]) {
       await submit(prompt);
-      await waitFor(() => evaluate(`!document.querySelector("#new").disabled && document.querySelector("#messages").textContent.includes(${JSON.stringify(prompt)})`), prompt);
+      await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled && document.querySelector("#messages").textContent.includes(${JSON.stringify(prompt)})`), prompt);
       assert.equal(chatRequests.at(-1).reasoning_effort, "low");
       assert.equal(await selectedEffort(), "low");
     }
     await selectEffort("default");
     await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "default" && !document.querySelector("#reasoning-mode").disabled`), "explicit Auto");
     await submit("Send with explicit Auto");
-    await waitFor(() => evaluate(`!document.querySelector("#new").disabled && document.querySelector("#messages").textContent.includes("Send with explicit Auto")`), "Auto follow-up");
+    await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled && document.querySelector("#messages").textContent.includes("Send with explicit Auto")`), "Auto follow-up");
     assert.ok(!Object.hasOwn(chatRequests.at(-1), "reasoning_effort"));
     assert.equal(await selectedEffort(), "default");
   });
@@ -613,7 +620,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
       await waitFor(() => evaluate(`document.querySelector("#breadcrumb").textContent === ${JSON.stringify(title)}`), title);
     };
     const pending = () => evaluate(`[...document.querySelectorAll("#pending-attachments .attachment-name")].map((item) => item.textContent)`);
-    const idle = () => evaluate(`${get("#new")}?.disabled === false`);
+    const idle = () => evaluate(`${get("#runtime")}?.disabled === false`);
     const ready = () => evaluate(`${get("#attach")}?.disabled === false`);
 
     await send("Page.navigate", { url });
@@ -821,22 +828,18 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await send("Page.navigate", { url });
     await waitFor(() => evaluate('document.querySelector("#new")?.disabled === false'), "bootstrap");
     await click('[data-view="skills"]');
-    const skill = '#skills [data-capability="skill:fixture-guide"]';
-    await visible(skill + ' [data-status="active"]');
-    await click('#skills [data-runtime="codex"]');
-    await visible(skill + ' [data-reason="opt-in"]');
-    const count = () => evaluate('document.querySelector("#skills [data-runtime=codex] small").textContent');
-    const initial = parseInt(await count());
-    await click(skill + ' [role="switch"]');
+    const skill = '#skills [data-skill="fixture-guide"]';
     await visible(skill + ' [aria-checked="true"]');
-    assert.equal(parseInt(await count()), initial + 1);
-    await click('#skills [data-runtime="antigravity"]');
-    await visible(skill + ' [data-status="unsupported"]');
-    assert.equal(await evaluate(`${get(skill + " button")} === null`), true);
-    await click('#skills [data-runtime="codex"]');
-    await visible(skill + ' [data-status="active"]');
-    await click(skill + ' [role="switch"]');
-    await visible(skill + ' [data-reason="user"]');
+    assert.equal(await evaluate('document.querySelectorAll("#skills .capability-panel, #skills [data-skill=fixture-guide]").length'), 1);
+    assert.match(await evaluate(`${get(skill)}.innerText`), /penguin.json[\s\S]*Applies to all projects/);
+    await click(skill + ' .skill-main');
+    await visible(".skill-instructions");
+    assert.equal(await evaluate('document.querySelector(".skill-instructions").textContent'), "Review changes.");
+    await click("#confirm");
+    for (const enabled of [false, true]) {
+      await click(skill + ' [role="switch"]');
+      await visible(skill + ` [aria-checked="${enabled}"]`);
+    }
     for (const view of ["mcp", "hooks", "plugins"]) {
       await click(`[data-view="${view}"]`);
       await visible(`#${view} .capability-panel [data-runtime="penguin"]`);
@@ -953,7 +956,7 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     t.after(() => { server.closeAllConnections(); server.close(); });
     const { send, evaluate } = await browserPage(t, join(root, "browser"));
     const click = (selector) => evaluate(`document.querySelector('${selector}').click()`);
-    const ready = () => evaluate('document.querySelector("#new")?.disabled === false');
+    const ready = () => evaluate('document.querySelector("#runtime")?.disabled === false');
     const switchTo = async (id) => {
       await waitFor(ready, "idle");
       await click("#model-picker > summary");
@@ -1094,6 +1097,12 @@ test("right workbench previews files and both Git columns and keeps native brows
         ["x", "y", "width", "height"].every(key => box[key] === rect[key]);
     })()`;
     await until(exactBounds("show"));
+    await evaluate(`q("#prompt").focus(); q("#prompt").value="/"; q("#prompt").dispatchEvent(new Event("input"))`);
+    await until('!q("#slash-palette").hidden');
+    assert.equal(await evaluate("snapshot.visible"), true);
+    await evaluate(`q("#prompt").value=""; q("#prompt").dispatchEvent(new Event("input"))`);
+    await until('q("#slash-palette").hidden');
+    assert.equal(await evaluate("snapshot.visible"), true);
     await evaluate(`q('#workbench-splitter').dispatchEvent(new KeyboardEvent('keydown', {key:"ArrowLeft"}))`);
     await until(exactBounds("bounds"));
     const left = await evaluate(`q("#workbench").getBoundingClientRect().left`);
@@ -1402,7 +1411,7 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed) {
+async function threadPage(t, seed, preferences) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
@@ -1414,7 +1423,7 @@ async function threadPage(t, seed) {
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
   await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
-  const { url, server } = await startDesktop({ cwd: workspace });
+  const { url, server } = await startDesktop({ cwd: workspace, preferences });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
   const until = expression => waitFor(() => evaluate(expression), expression);
@@ -1781,7 +1790,7 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
     emit("message",{turnId:"s:0",responseId:"r2",role:"assistant",content:"All done"});
     emit("tool_start",{turnId:"s:0",id:"unfinished",name:"bash",args:{command:"sleep 1"}});
     emit("finished",{code:0,stopped:true}); finish()`);
-  await until('!q("#new").disabled && q("#guidance [data-status=not_delivered]")');
+  await until('!q("#runtime").disabled && q("#guidance [data-status=not_delivered]")');
   assert.match(await evaluate('q("#guidance").innerText'), /Keep this guidance[\s\S]*Not delivered · Turn limit reached/);
   assert.equal(await evaluate('tool("unfinished").dataset.state'), "stopped");
   await evaluate('q("#guidance button").click()');
@@ -1833,7 +1842,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   assert.deepEqual(live.map(turn => turn.slice(1)), [["Look around", 1, 1], ["First note", 0, 0], ["Second note", 1, 0]]);
   assert.equal(await evaluate('q("#guidance").childElementCount'), 1);
   gates[1].resolve();
-  await until('!q("#new").disabled && q("#messages").textContent.includes("Finished with guidance")');
+  await until('!q("#runtime").disabled && q("#messages").textContent.includes("Finished with guidance")');
   assert.deepEqual(await evaluate(structure), live);
   assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
   await send("Page.reload");
@@ -1869,7 +1878,7 @@ test("turn renderer replays saved Bash and browser outcomes with or without turn
           const response = await original(path, opts);
           if (!path.startsWith("/api/sessions/")) return response;
           const session = await response.json();
-          for (const item of session.timeline) delete item.turnId;
+          for (const item of session.timeline) { delete item.turnId; delete item.display; }
           return Response.json(session);
         }; void 0`);
     }
@@ -1882,4 +1891,590 @@ test("turn renderer replays saved Bash and browser outcomes with or without turn
       ["Timed out · exit 124", "Failed · preview_unavailable", "Stopped · exit 130"]);
     assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label code").innerText === "npm test"'));
   }
+});
+
+test("Sidechat streams, stops and clears independently of a running chat across panel sizes", threadBrowser, async t => {
+  const main = Promise.withResolvers();
+  const provider = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const prompt = JSON.parse(body).messages.at(-1).content;
+    if (prompt === "Main task") await main.promise;
+    if (prompt === "Explain") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (const content of ["First part. ", "Second part. "]) {
+        res.write("data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n");
+      }
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      choices: [{ message: { content: prompt === "Main task" ? "Main answer" : "Separate answer" }, finish_reason: "stop" }],
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { main.resolve(); provider.closeAllConnections(); provider.close(); });
+  const { send, evaluate, until } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, model: { name: "fixture",
+      provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await create("Parallel chat");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate(`window.paths=[]; const original = window.fetch;
+    window.fetch=(url,init)=>{paths.push(url);return original(url,init)};
+    q("#prompt").value="Main task"; q("#composer").requestSubmit();
+    window.ask = text => {
+      q("#sidechat-input").value=text; q("#sidechat-input").dispatchEvent(new Event("input"));
+      q("#sidechat-input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}));
+    }`);
+  await until('q(".pending") && q("#send-hint").innerText.includes("queue guidance")');
+  await evaluate('q("#workbench-toggle").click();q("#tab-sidechat").click()');
+  await until('!q("#sidechat-input").disabled && q(".sc-empty")');
+  assert.match(await evaluate('q("#sidechat-model").innerText'), /fixture/i);
+  await evaluate('q("#prompt").value="Main draft"; ask("Explain")');
+  await until('q(".sc-stream")?.innerText.includes("Second part") || !q("#sidechat-error").hidden');
+  assert.equal(await evaluate('q("#sidechat-error").innerText'), "");
+  assert.equal(await evaluate('q(".sc-stream").textContent.trim()'), "First part. Second part.");
+  assert.match(await evaluate('q(".sc-user small").innerText'), /Saved through event .*run in progress/);
+  assert.ok(await evaluate('q("#sidechat-clear").disabled && q("#prompt").value==="Main draft"'));
+  await evaluate('q("#workbench-close").click(); q("#workbench-toggle").click()');
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 560, deviceScaleFactor: 1, mobile: false });
+  await until('q("#sidechat-stop").getBoundingClientRect().right <= innerWidth && !q("#sidechat-stop").disabled');
+  assert.ok(await evaluate('q("#sidechat-history").clientHeight>80 && q("#panel-sidechat").scrollWidth<=q("#workbench").clientWidth'));
+  await evaluate('q("#sidechat-stop").click()');
+  await until('q(".sc-assistant")?.innerText.includes("Reply stopped") && !q("#sidechat-input").disabled');
+  await evaluate('ask("Separate question")');
+  await until('q("#sidechat-history").innerText.includes("Separate answer") && !q("#sidechat-clear").disabled');
+  assert.ok(await evaluate('q(".pending") && !q("#messages").textContent.includes("Separate") && paths.some(p=>p.endsWith("/sidechat/stop")) && !paths.includes("/api/stop") && !paths.includes("/api/steer")'));
+  main.resolve();
+  await until('q("#messages").textContent.includes("Main answer") && !q("#runtime").disabled');
+  await evaluate('q("#new").click()');
+  await until('!q(".sc-user") && q("#sidechat-input").disabled');
+  await evaluate('q(".session").click()');
+  await until('q("#sidechat-history").textContent.includes("Separate answer") && !q("#sidechat-clear").disabled');
+  await evaluate('q("#sidechat-clear").click();q("#sidechat-delete").click()');
+  await until('q(".sc-empty") && !q(".sc-user")');
+  assert.match(await evaluate('q("#messages").textContent'), /Main answer/);
+});
+
+test("global Enter submits one ready draft and respects menus, IME, editors and Shift", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Keyboard"); });
+  await evaluate(`window.count=0; q("#composer").addEventListener("submit", e=>{
+      e.stopImmediatePropagation(); e.preventDefault(); count++;
+    },true);
+    window.enter=(node, options={})=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true,...options}));
+    enter(document.body);
+    q("#prompt").value="Valid draft"; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate(`enter(q("#search")); enter(q("#new")); enter(q("#sidechat-input"));
+    const edit = document.createElement("div");edit.contentEditable="true";document.body.append(edit);enter(edit);edit.remove();
+    enter(document.body,{isComposing:true}); enter(document.body,{repeat:true});
+    document.body.dispatchEvent(new CompositionEvent("compositionstart",{bubbles:true}));enter(document.body);
+    document.body.dispatchEvent(new CompositionEvent("compositionend",{bubbles:true}));
+    q("#model-picker").open=true; enter(document.body); q("#model-picker").open=false;
+    q("#dialog").showModal(); enter(document.body); q("#dialog").close(); q("#prompt").focus();`);
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", text: "\r", code: "Enter", modifiers: 8, windowsVirtualKeyCode: 13 });
+  assert.equal(await evaluate('count'), 0);
+  assert.match(await evaluate('q("#prompt").value'), /\n/);
+  assert.equal(await evaluate('q("#prompt").blur();enter(document.body)'), false);
+  assert.equal(await evaluate('count'), 1);
+});
+
+test("compact display rows pair Codex commands by ID and explain browser screenshots", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Compact"); });
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>path!=="/api/run"?original(path,opts):new Response(new ReadableStream({start(c){
+      window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+      window.finish=()=>c.close();
+      emit("started",{id:"run"});emit("turn_start",{turnId:"s:1",cause:"prompt"});
+      emit("message",{turnId:"s:1",role:"user",content:"Check"});
+      const display={version:1,kind:"command",title:"Bash",command:"echo <safe>",status:"running"};
+      const start={turnId:"s:1",id:"cmd",name:"bash",args:{command:"RAW",timeoutMs:100},display};
+      emit("tool_start",start);
+      emit("tool_end",{...start,tool:"bash",result:{enforcement:"RAW"},display:{...display,status:"completed",exitCode:0,
+        stdout:{text:"line one",truncated:true,bytes:99999},stderr:{text:"warning",truncated:false,bytes:7}}});
+      for (const id of ["a","b"]) emit("runtime_activity",{turnId:"s:1",id,name:"commandExecution",status:"started",
+        display:{...display,title:"Command",command:"test "+id}});
+      for (const id of ["b","a"]) emit("runtime_activity",{turnId:"s:1",id,name:"commandExecution",status:"completed",output:"RAW",
+        display:{...display,title:"Command",command:"test "+id,status:"completed",exitCode:0,output:{text:"result "+id}}});
+      for (const outcome of ["hidden","capture_failed","page_changed","capture_unavailable","loading","no_page","cancelled","ok"]) {
+        const tool={turnId:"s:1",id:outcome,tool:"browserScreenshot"};
+        const shot={version:1,kind:"tool",status:"running",title:tool.tool};
+        emit("tool_start",{...tool,name:tool.tool,display:shot});
+        if(outcome==="ok") emit("tool_end",{...tool,display:{...shot,status:"completed"},result:{screenshot:{width:800,height:640,bytes:2048}}});
+        else emit("tool_error",{...tool,error:"RAW",details:{outcome},display:{...shot,status:"failed",outcome,error:"RAW"}});
+      }
+    }}));
+    window.row=id=>q('[data-call-id="'+id+'"]');
+    q("#prompt").value="Check";q("#composer").requestSubmit()`);
+  await until('row("ok")?.innerText.includes("800×640")');
+  assert.equal(await evaluate('document.querySelectorAll(".assistant header").length'), 1);
+  assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 11);
+  assert.doesNotMatch(await evaluate('q("#messages").textContent'), /RAW|enforcement|timeoutMs|Arguments/);
+  assert.equal(await evaluate('row("cmd").textContent.split("echo <safe>").length'), 2);
+  assert.ok(await evaluate('!row("cmd").open && !row("cmd").innerText.includes("line one")'));
+  await evaluate('row("cmd").open=true');
+  assert.match(await evaluate('row("cmd").innerText'), /stdout[\s\S]*line one[\s\S]*shortened[\s\S]*stderr[\s\S]*warning/);
+  for (const id of ["a", "b"]) assert.equal(await evaluate(`row("${id}").querySelector(".tool-result").textContent`), "result " + id);
+  for (const [id, label] of Object.entries({ hidden: "Open the Browser tab", loading: "finish loading", page_changed: "page changed",
+    capture_failed: "Keep the window visible", capture_unavailable: "unavailable", cancelled: "stopped", no_page: "Open a page", ok: "2 KiB · For model only" })) {
+    assert.ok(await evaluate(`row("${id}").innerText.includes("${label}")`), id);
+  }
+  await evaluate('emit("finished",{code:0});finish()');
+});
+
+test("Sidechat keeps rejected drafts and isolates late replies after changing chats", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First");
+    await create("Second");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate(`const original=window.fetch;
+    window.nextCode="sidechat_limit";
+    window.fetch=(path,opts)=>{
+      if (!path.endsWith("/sidechat/messages")) return original(path,opts);
+      if (nextCode) return Response.json({code:nextCode,error:"Rejected"},{status:nextCode==="sidechat_limit"?429:409});
+      return new Response(new ReadableStream({start(c){
+        const emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data:{runId:"sc",...data}})+"\\n"));
+        emit("sidechat_started",{model:{displayName:"Selected"},userMessage:{role:"user",content:"Local draft"}});
+        window.finish=()=>{
+          emit("sidechat_completed",{message:{role:"assistant",content:"Old answer"},persisted:false});
+          emit("sidechat_finished",{status:"completed"});c.close();
+        };
+      }}));
+    };
+    q("#workbench-toggle").click();q("#tab-sidechat").click()`);
+  await until('q(".sc-empty")');
+  await evaluate(`q("#sidechat-input").value="Local draft";q("#sidechat-input").dispatchEvent(new Event("input"));q("#sidechat-send").click()`);
+  await until('q("#sidechat-error").innerText.includes("Three sidechats")');
+  assert.equal(await evaluate('q("#sidechat-input").value'), "Local draft");
+  await evaluate('nextCode="conversation_closing";q("#sidechat-send").click()');
+  await until('q("#sidechat-error").innerText.includes("being deleted")');
+  await evaluate('nextCode=null;q("#sidechat-send").click()');
+  await until('q(".sc-stream") && q("#sidechat-model").textContent==="Selected"');
+  await evaluate('q(".session-row:not([aria-current]) .session").click()');
+  await until('q(".sc-empty") && !q("#sidechat-input").disabled');
+  await evaluate('finish()');
+  await until('q("#sidechat-stop").hidden && !q("#sidechat-input").value');
+  assert.doesNotMatch(await evaluate('q("#panel-sidechat").innerText'), /Local draft|Old answer|could not be saved/);
+});
+
+test("concurrent normal chats keep approvals, guidance, streaming and Stop with their owners", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("First"); });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate(`const original=window.fetch;
+    window.runs=[];window.requests=[];window.emit=(i,type,data)=>runs[i].emit(type,data);
+    window.switchTo=i=>q('[data-session-id="'+runs[i].session+'"] .session').click();
+    window.submit=text=>{q("#prompt").value=text;q("#composer").requestSubmit()};
+    window.fetch=(path,opts)=>{
+      if(path==="/api/run"){
+        const body=JSON.parse(opts.body);
+        const id="run"+runs.length;
+        return new Response(new ReadableStream({start(c){
+          const write=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+          runs.push({...body,id,emit:write,close:()=>c.close()});
+          write("started",{id,kind:"chat",sessionId:body.session,projectId:body.projectId,guidance:{mode:"queued"},
+            browser:{available:false,reason:"Another conversation is using the workbench browser."}});
+          write("session",body.session);
+          write("steer_ready",{id});
+          write("message",{role:"user",turnId:body.session+":1",content:body.prompt});
+          write("message_start",{responseId:id+":1",turnId:body.session+":1"});
+        }}));
+      }
+      if(["/api/approval","/api/steer","/api/stop"].includes(path)){
+        const body=JSON.parse(opts.body); requests.push([path,body]);
+        if(path==="/api/approval")emit(0,"approval_closed",body);
+        return Response.json({steered:true,delivery:"queued",guidanceId:"g"+body.id});
+      }
+      return original(path,opts);
+    };
+    submit("First question")`);
+  await until('q(".session-row.running") && q(".pending")');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "n", modifiers: 2 });
+  await until('q("#breadcrumb").textContent==="New chat" && !q("#runtime").disabled && q(".session-row.running")');
+  assert.equal(await evaluate('requests.length'), 0);
+  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
+  await evaluate('submit("Second question")');
+  await until('document.querySelectorAll(".session-row.running").length===2 && q(".pending")');
+  assert.match(await evaluate('q("#run-note").textContent'), /Another conversation/);
+  assert.equal(await evaluate('new Set(runs.map(r=>r.clientRequestId)).size'), 2);
+  await evaluate(`emit(0,"message_delta",{responseId:"run0:1",delta:"Work on first"});
+    emit(1,"message_delta",{responseId:"run1:1",delta:"Work on second"});
+    emit(0,"approval",{id:"permission",runId:"run0",tool:"Read file",args:{}});submit("Guide second")`);
+  await until('q(".session-row.awaiting") && q("#guidance [data-status=queued]") && q("#messages").textContent.includes("Work on second")');
+  assert.equal(await evaluate('q("#approval form") || q("#messages").textContent.includes("Work on first")'), false);
+  await evaluate('switchTo(0)');
+  await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
+  assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
+  await evaluate('q("#approval .primary").click()');
+  await until('!q("#approval form")');
+  await evaluate('switchTo(1)');
+  await until('!q("#guidance").hidden && q("#messages").textContent.includes("Work on second")');
+  await evaluate('q("#stop").click()');
+  await until('requests.length===3');
+  assert.deepEqual(await evaluate('requests.map(([path,b])=>[path,b.runId??b.id])'),
+    [["/api/steer","run1"],["/api/approval","run0"],["/api/stop","run1"]]);
+  await evaluate('emit(1,"finished",{code:1,stopped:true});runs[1].close()');
+  await until('q("#run-status").innerText==="Cancelled" && document.querySelectorAll(".session-row.running").length===1');
+  await evaluate('switchTo(0)');
+  await until('!q("#stop").hidden && q("#messages").textContent.includes("Work on first")');
+  await evaluate('emit(0,"finished",{code:0});runs[0].close()');
+  await until('!q(".session-row.running") && !q("#runtime").disabled');
+});
+
+test("global MCP access is project-specific and automatic continuations are saved as strings", threadBrowser, async t => {
+  const updates = [];
+  const { evaluate, until } = await threadPage(t, async create => { await create("Opt in"); }, {
+    get: () => ({ mcp: { docs: { transport: "http", url: "https://docs.example/mcp" },
+      local: { transport: "stdio", command: "local-tool" } }, mcpScopes: { docs: "global", local: "project" } }),
+    keyStorage: () => false, key: async () => undefined, save: async update => { updates.push(update); },
+  });
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('q("#servers [data-scope=global] [role=switch]")');
+  assert.match(await evaluate('q("#servers [data-scope=project]").innerText'), /This project only/);
+  assert.match(await evaluate('q("#servers [data-scope=global]").innerText'), /All projects[\s\S]*Opt-in required/);
+  for (const enabled of [true, false]) {
+    await evaluate('q("#servers [role=switch]").click()');
+    await until(`q("#servers [role=switch]").getAttribute("aria-checked")==="${enabled}"`);
+  }
+  await evaluate('q("#add-mcp").click()');
+  assert.match(await evaluate('q("#dialog-body").innerText'), /Enable it in other projects/);
+  await evaluate('q("#dialog").close();q("#defaults").elements.autoContinue.value="3";q("#defaults").requestSubmit()');
+  await waitFor(() => updates.some(update => update.kind === "defaults" && update.autoContinue === "3"), "saved continuation setting");
+});
+
+test("typed limits, automatic continuation, failure recovery and capacity errors stay truthful", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Failure");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Original question" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Partial work" });
+    await appendSessionEvent(session, { type: "meta", runtimeState: "failed" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q("#messages").textContent.includes("Turn failed.")');
+  await evaluate(`const original=window.fetch;window.bodies=[];
+    window.fetch=(path,opts)=>{
+      if(path!=="/api/run")return original(path,opts);
+      const body=JSON.parse(opts.body);
+      bodies.push(body);
+      if(body.prompt==="Too many")return Response.json({code:"run_limit",details:{limit:3,active:3}},{status:429});
+      return new Response(new ReadableStream({start(c){
+        window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+        window.endLimit=limit=>{
+          emit("result",{limit,stopReason:limit.kind==="context"?"failed":limit.kind==="output"?"truncated":"max-turns"});
+          if(limit.kind==="context")emit("error","context error");
+          emit("finished",{code:1});c.close();
+        };
+        emit("started",{id:"r"+bodies.length,sessionId:body.session});
+      }}));
+    };
+    window.submit=text=>{q("#prompt").value=text;q("#composer").requestSubmit()};
+    q("#run-auto").value="2";submit("/continue")`);
+  await until('!q("#stop").hidden');
+  assert.equal(await evaluate('bodies[0].options["auto-continue"]'), "2");
+  assert.doesNotMatch(await evaluate('q("#chat").innerText + q("#run-status").innerText'), /Turn failed\.|Completed/);
+  assert.match(await evaluate('q("#messages").innerText'), /Partial work/);
+  await evaluate('emit("turn_limit",{action:"continued",autoContinued:1,autoContinueLimit:2})');
+  await until('q("#run-note").innerText.includes("1/2")');
+  await evaluate('endLimit({kind:"turns",source:"application",maxTurns:100,skippedToolCalls:2,continuable:true})');
+  await until('q("#run-note button") && !q("#runtime").disabled');
+  assert.match(await evaluate('q("#run-note").innerText'), /100 turns[\s\S]*2 proposed actions were not run/);
+  for (const [kind, label] of [["turns","Antigravity"],["output","truncated"],["context","context window"]]) {
+    await evaluate('q("#run-note button").click()');
+    await until('!q("#stop").hidden');
+    assert.equal(await evaluate('bodies.at(-1).prompt'), "/continue");
+    assert.ok(await evaluate('!Object.hasOwn(bodies.at(-1).options,"auto-continue")'));
+    await evaluate(`endLimit({kind:"${kind}",source:"provider",continuable:${kind!=="context"}})`);
+    await until(`!q("#runtime").disabled && q("#run-note").innerText.includes("${label}")`);
+    assert.notEqual(await evaluate('q("#run-status").innerText'), "Completed");
+  }
+  assert.deepEqual(await evaluate('Array.from(q("#run-note").querySelectorAll("button"),b=>b.textContent)'), ["/compact","Fork","New chat"]);
+  await evaluate('submit("Too many")');
+  await until('q("#run-note").textContent.includes("Up to 3 conversations") && !q("#runtime").disabled');
+  assert.equal(await evaluate('q("#prompt").value'), "Too many");
+});
+
+test("renderer reload recovers run identity, approval count and refreshed transcript", threadBrowser, async t => {
+  let saved;
+  const { send, evaluate, until } = await threadPage(t, async create => { saved = await create("Restored"); });
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.q = selector => document.querySelector(selector);
+    window.active=true;window.controls=[];
+    const original=window.fetch;
+    window.fetch=(path,opts)=>{
+      if(path==="/api/runs") return Response.json({limit:3,runs:active?[{
+        id:"restored",kind:"chat",sessionId:${JSON.stringify(saved.id)},steering:"queued",pendingApprovals:1
+      }]:[]});
+      if(path==="/api/steer"||path==="/api/stop"){
+        controls.push(JSON.parse(opts.body));
+        if(path==="/api/stop")window.active=false;
+        return Response.json({steered:true,delivery:"queued",guidanceId:"recovered-guidance"});
+      }
+      return original(path,opts);
+    };` });
+  await send("Page.reload");
+  await until('window.active && q(".session-row.running.awaiting")');
+  await evaluate('q(".session").click()');
+  await until('!q("#stop").hidden && q("#run-note").innerText.includes("Approval details")');
+  await evaluate('q("#prompt").value="New instruction";q("#composer").requestSubmit()');
+  await until('q("#guidance [data-status=queued]")');
+  await appendSessionEvent(saved, { type: "user", role: "user", content: "Saved while running" });
+  await appendSessionEvent(saved, { type: "meta", runtimeState: "cancelled" });
+  await evaluate('q("#stop").click()');
+  await until('q("#stop").hidden && q("#messages").innerText.includes("Saved while running") && !q(".session-row.running")');
+  assert.deepEqual(await evaluate("controls"), [{ id: "restored", text: "New instruction" }, { id: "restored" }]);
+  assert.equal(await evaluate('q("#run-status").textContent'), "Cancelled");
+});
+
+test("project switches leave the original run live and show its project indicator", threadBrowser, async t => {
+  const projects = [];
+  let activeProjectId = "alpha";
+  const { evaluate, until } = await threadPage(t, async (create, { workspace, home }) => {
+    const other = join(home, "other");
+    await mkdir(other);
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] },
+      { id: "beta", name: "Beta", workspace: other, sources: [] });
+    await create("Alpha chat");
+  }, {
+    get: () => ({ projects, activeProjectId }), keyStorage: () => false, key: async () => undefined,
+    save: async update => { if (update.kind === "projectActivate") activeProjectId = update.id; },
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>{
+      if(path!=="/api/run")return original(path,opts);
+      const body=JSON.parse(opts.body);
+      return new Response(new ReadableStream({start(c){
+        window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+        window.finish=()=>c.close();
+        emit("started",{id:"alpha-run",sessionId:body.session,projectId:body.projectId});
+        emit("message",{role:"user",turnId:body.session+":1",content:body.prompt});
+      }}));
+    };
+    q("#prompt").value="In alpha";q("#composer").requestSubmit()`);
+  await until('q(".session-row.running") && q("[data-project=alpha] .project-running")?.textContent==="1 running"');
+  await evaluate('q("#projects [data-project=beta]").click()');
+  await until('q("#workspace-name").textContent==="Beta" && !q("#runtime").disabled');
+  await evaluate('emit("message",{role:"assistant",content:"Background text"})');
+  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
+  await evaluate('q("#projects [data-project=alpha]").click()');
+  await until('q(".session-row.running .session")?.disabled===false');
+  await evaluate('q(".session-row.running .session").click()');
+  await until('q("#messages").innerText.includes("Background text") && !q("#stop").hidden');
+  await evaluate('emit("finished",{code:0});finish()');
+  await until('!q(".session-row.running") && !q("#add-hook").disabled');
+});
+
+test("lost submission retries with the same ID and attaches to the accepted run", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Lost response"); });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate(`const original=window.fetch;window.attempts=[];
+    window.fetch=(path,opts)=>{
+      if(path==="/api/run"){
+        attempts.push(JSON.parse(opts.body));
+        if(attempts.length===1)return Promise.reject(new TypeError("Failed to fetch"));
+        return Response.json({code:"duplicate_request",details:{runId:"accepted",active:true}},{status:409});
+      }
+      if(path==="/api/runs") return Response.json({limit:3,runs:[{kind:"chat",sessionId:attempts[0].session,
+        id:"accepted",steering:null,pendingApprovals:0}]});
+      if(path==="/api/stop"){window.stopped=JSON.parse(opts.body);return Response.json({stopping:true});}
+      return original(path,opts);
+    };
+    q("#prompt").value="Once";q("#composer").requestSubmit()`);
+  await until('!q("#stop").hidden && q(".session-row.running")');
+  const ids = await evaluate("attempts.map(item=>item.clientRequestId)");
+  assert.equal(ids.length, 2);
+  assert.match(ids[0], /^[a-f0-9-]{36}$/);
+  assert.equal(ids[0], ids[1]);
+  await evaluate('q("#stop").click()');
+  await until('window.stopped?.id==="accepted"');
+  assert.equal(await evaluate('q("#prompt").value'), "");
+});
+
+test("Artifacts save assistant Markdown safely, retain edits on conflict and follow streamed revisions", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Artifact notes");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Plan?" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant",
+      content: "# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".save-artifact")');
+  await evaluate(`window.action=(scope,label)=>[...q(scope).querySelectorAll("button")].find(b=>b.textContent===label).click();
+    q(".save-artifact").click()`);
+  await until('q("#artifact-body .markdown strong")');
+  assert.equal(await evaluate('q("#artifact-body h2").textContent'), "Roadmap");
+  assert.ok(await evaluate('!q("#artifact-body :is(img,iframe,script,a[href])") && q("#artifact-body").innerText.includes("<img")'));
+  await evaluate('action("#artifact-body","Raw Markdown")');
+  assert.match(await evaluate('q("#artifact-body pre").textContent'), /\*\*First\*\*/);
+  await evaluate('action("#artifact-body","All artifacts")');
+  await until('q(".document-row")');
+  await evaluate('q(".document-row").click()');
+  await until('q("#artifact-body .markdown")');
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>{
+      if(opts.method==="PATCH" && path.includes("/artifacts/")){
+        window.patch=JSON.parse(opts.body);
+        return Response.json({code:"revision_conflict",details:{revision:2}},{status:409});
+      }
+      if(path!=="/api/run")return original(path,opts);
+      return new Response(new ReadableStream({start(c){
+        const sessionId=JSON.parse(opts.body).session;
+        const emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data})+"\\n"));
+        emit("started",{id:"live",sessionId});
+        emit("turn_start",{turnId:"t",cause:"prompt"});
+        emit("tool_start",{id:"write",name:"artifactWrite",turnId:"t"});
+        window.change=(revision,owner=sessionId)=>emit("artifact",{sessionId:owner,runId:"live",toolCallId:"write",
+          action:revision===1?"created":"updated",artifact:{id:"live-art",sessionId:owner,title:"Sample",revision,format:"code",language:"typescript"},
+          content:"<script>unsafe</script> "+revision});
+        change(1);
+        window.finish=()=>{emit("finished",{code:0});c.close()};
+      }}));
+    };
+    action("#artifact-body","Edit");q("#dialog textarea").value="My changes";q("#confirm").click()`);
+  await until('!q("#dialog-error").hidden');
+  assert.equal(await evaluate('patch.baseRevision'), 1);
+  assert.equal(await evaluate('q("#dialog textarea").value'), "My changes");
+  assert.match(await evaluate('q("#dialog-body").innerText'), /Copy my edits[\s\S]*Reload latest/);
+  await evaluate('q("#cancel").click();action("#artifact-body","All artifacts")');
+  await until('q(".document-row")');
+  await evaluate('q("#prompt").value="Make code";q("#composer").requestSubmit()');
+  await until('q(".artifact-code") && q(".tool-label button")');
+  await evaluate('change(2);change(3,"other")');
+  await until('q("#artifact-body").innerText.includes("Revision 2")');
+  assert.equal(await evaluate('q(".artifact-code").textContent'), "<script>unsafe</script> 2");
+  assert.equal(await evaluate('q("#artifact-body .code-language").textContent'), "TypeScript");
+  assert.match(await evaluate('q(".tool-label").innerText'), /Updated artifact Sample.*Open/);
+  await evaluate('finish()');
+});
+
+test("Memory Drafts preserve conflicts, create only confirmed notes and separate dismissed and stale proposals", threadBrowser, async t => {
+  const projects = [];
+  let folder;
+  const { evaluate, until } = await threadPage(t, async (create, { home, workspace }) => {
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] });
+    const chat = await create("Memory");
+    const store = new MemoryDraftStore(home);
+    for (const title of ["Tests", "Standards", "Old"]) {
+      await store.propose("alpha", title === "Old" ? join(home, "previous") : workspace,
+        { title, reason: "Useful convention", content: "**Remember** this" }, { sessionId: chat.id });
+    }
+    folder = join(workspace, ".penguin", "memory");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "tests.md"), "untouched");
+  }, { get: () => ({ projects, activeProjectId: "alpha" }), save: async () => {}, key: async () => undefined, keyStorage: () => false });
+  await evaluate(`q("#workbench-toggle").click();q("#tab-drafts").click();
+    window.card=title=>[...document.querySelectorAll("#draft-body > article")].find(a=>a.querySelector("h3").textContent===title)`);
+  await until('q("#draft-count").textContent==="3" && card("Old")');
+  assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
+    ["tab-files", "tab-diffs", "tab-browser", "tab-review", "tab-sidechat", "tab-artifacts", "tab-drafts"]);
+  assert.ok(await evaluate('new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===1'), "tabs share one row");
+  assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
+  assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
+  await evaluate('card("Tests").querySelector(".primary").click();q("#dialog textarea").value="Edited";q("#confirm").click()');
+  await until('q("#dialog-error").innerText.includes("already exists")');
+  const suggestion = await evaluate('q("#dialog input").value');
+  assert.notEqual(suggestion, "tests.md");
+  assert.equal(await evaluate('q("#dialog textarea").value'), "Edited");
+  await evaluate('q("#confirm").click()');
+  await until('q("#draft-count").textContent==="2" && !card("Tests") && !q("#dialog").open');
+  assert.equal(await readFile(join(folder, "tests.md"), "utf8"), "untouched");
+  assert.equal((await readFile(join(folder, suggestion), "utf8")).trim(), "Edited");
+  assert.ok(await evaluate(`q("#draft-status").textContent.includes(${JSON.stringify(suggestion)})`));
+  await evaluate('card("Standards").querySelector(".document-actions button:last-child").click()');
+  await until('q("#draft-count").textContent==="1" && !card("Standards")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#draft-body summary")].map(s=>s.textContent)'), ["Accepted (1)", "Dismissed (1)"]);
+  await evaluate('q("#draft-body [data-status=dismissed] summary").click();q("#draft-body [data-status=accepted] summary").click()');
+  await until('q("#draft-body [data-status=dismissed] h3")?.textContent==="Standards" && q("#draft-body [data-status=accepted] h3")?.textContent==="Tests"');
+});
+
+test("Skills catalog distinguishes project activation, shadowed sources and protected rows", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Skills"); });
+  await evaluate(`const original=window.fetch;
+    window.updates=[];
+    const skills=["project","builtin","plugin"].map(kind=>({id:kind,name:"Guide",sameName:["other"],description:"Details",
+      tags:[],scope:kind==="project"?"project":"global",enabled:true,state:"active",source:{kind,label:kind},
+      toggleable:kind!=="plugin",shadows:kind==="project"?[{label:"Other source"}]:[]}));
+    window.fetch=(path,opts)=>{
+      if(path.startsWith("/api/skills?"))return Response.json({skills});
+      if(path.startsWith("/api/skills/")&&opts.method==="PATCH"){
+        const body=JSON.parse(opts.body); updates.push([path,body]); skills[0].enabled=body.enabled;
+        return Response.json({skill:skills[0]});
+      }
+      return original(path,opts);
+    };q("[data-view=skills]").click()`);
+  await until('q("[data-skill=project]")');
+  assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 2);
+  assert.match(await evaluate('q("[data-skill=project]").innerText'), /This project only[\s\S]*Also defined in: Other source/);
+  assert.doesNotMatch(await evaluate('q("#skills-list").innerText'), /Edit|Remove/);
+  await evaluate('q("[data-skill=project] [role=switch]").click()');
+  await until('q("[data-skill=project] [aria-checked=false]")');
+  assert.ok(await evaluate('updates.length===1 && updates[0][0]==="/api/skills/project" && updates[0][1].projectId && updates[0][1].enabled===false'));
+});
+
+test("Artifacts refresh and close on workbench events and clear on chat switch", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    await create("First document");
+    await create("Other document");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 760, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>{
+      if(path.includes("/artifacts"))window.auth=opts.headers;
+      return original(path,opts);
+    };
+    q("#workbench-toggle").click();q("#tab-artifacts").click()`);
+  await until('q("#artifact-body").textContent.includes("No artifacts")');
+  assert.ok(await evaluate('q("#workbench").scrollWidth<=q("#workbench").clientWidth'));
+  await evaluate(`q("#artifact-new").click();q("#dialog input").value="Notes";q("#dialog textarea").value="Before";
+    q("#confirm").click()`);
+  await until('q("#artifact-body .markdown")?.innerText.includes("Before")');
+  await evaluate(`window.externalChange=async method=>{
+    const url="/api/sessions/"+q(".session-row[aria-current]").dataset.sessionId+"/artifacts";
+    const {artifacts}=await (await original(url,{headers:auth})).json();
+    await original(url+"/"+artifacts[0].id,{method,headers:{...auth,"Content-Type":"application/json"},
+      body:method==="PATCH"?JSON.stringify({content:"After",baseRevision:1}):undefined});
+  };void externalChange("PATCH")`);
+  await until('q("#artifact-body .markdown")?.innerText.includes("After")');
+  await evaluate('void externalChange("DELETE")');
+  await until('!q("#artifact-body article") && q("#artifact-status").textContent.includes("removed")');
+  await evaluate(`q("#artifact-new").click();q("#dialog input").value="Private";q("#dialog textarea").value="Local";q("#confirm").click()`);
+  await until('q("#artifact-body .markdown")');
+  await evaluate('q("#workbench-close").click();q(".session-row:not([aria-current]) .session").click()');
+  await until('q("#artifact-body").textContent.includes("No artifacts")');
+});
+
+test("Skills edit and remove use the global user definition and current revision", threadBrowser, async t => {
+  let skills = [];
+  const { evaluate, until, submit } = await threadPage(t, async create => { await create("My skill"); }, {
+    get: () => ({ skills }), key: async () => undefined, keyStorage: () => false,
+    save: async ({ kind, enabled, ...entry }) => {
+      if (kind === "skill") skills = [{ ...entry, enabled: enabled === "true" }];
+      if (kind === "removeSkill") skills = [];
+    },
+  });
+  await evaluate('q("[data-view=skills]").click();q("#add-skill").click()');
+  await evaluate(`q("#dialog [name=name]").value="My workflow";q("#dialog textarea").value="Step one";
+    q("#dialog [name=tags]").value="a, b"`);
+  await submit("Add skill");
+  await until('q("[data-skill=my-workflow]")');
+  assert.deepEqual(skills[0].tags, ["a", "b"]);
+  await evaluate('q("[data-skill=my-workflow] .row-actions button").click()');
+  await until('q("#dialog textarea")?.value==="Step one" && q("#dialog").open');
+  await evaluate('q("#dialog textarea").value="Step two"');
+  await submit("Edit skill");
+  assert.equal(skills[0].instructions, "Step two");
+  await evaluate('q("[data-skill=my-workflow] .danger").click()');
+  await submit("Remove skill?");
+  assert.deepEqual(skills, []);
+  assert.ok(await evaluate('!q("[data-skill=my-workflow]")'));
 });

@@ -1,4 +1,5 @@
-import { conversationTurns, toolOutcome } from "./chat-turns.js";
+import { mountSkills } from "./skills-ui.js";
+import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
@@ -149,7 +150,7 @@ async function saveRuntimeSettings(field, values) {
   notice("Settings saved.");
 }
 
-const integrationTypes = new Map([["skills", "skill"], ["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
+const integrationTypes = new Map([["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
 const reasonLabels = {
   user: "Off for this runtime", "opt-in": "Requires your consent", vendor: "Managed by the vendor",
   runtime: "Unavailable for this runtime", disabled: "Disabled in configuration", untrusted: "Source is untrusted",
@@ -210,6 +211,10 @@ async function loadCapabilities(runtime = activeRuntime()) {
           for (const control of panel.querySelectorAll("button")) control.disabled = true;
           try {
             await request("/api/capabilities", "PATCH", { runtime, projectId, id: entry.id, enabled: !enabled });
+            if (entry.type === "mcp") {
+              await reloadBoot();
+              await loadCapabilities(runtime);
+            }
           } catch (error) {
             notice(error.message);
           } finally {
@@ -222,7 +227,7 @@ async function loadCapabilities(runtime = activeRuntime()) {
         toggle.setAttribute("role", "switch");
         toggle.setAttribute("aria-checked", String(enabled));
         toggle.setAttribute("aria-label", entry.name + " for " + runtimeNames[runtime]);
-        toggle.disabled = state.busy;
+        toggle.disabled = settingsBusy();
         row.append(toggle);
       }
       return row;
@@ -259,6 +264,7 @@ function show(name, { push = true } = {}) {
     renderAgents();
     if (!state.busy) void refreshAgents().catch((error) => notice(error.message));
   }
+  if (name === "skills") void skills.load();
   if (name === "memory") void refreshMemory();
   if (name === "files") renderSources();
   if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
@@ -461,19 +467,23 @@ function syncControls() {
   const booted = Boolean(state.boot);
   const operating = Boolean(state.operation);
   const runActive = Boolean(state.run);
-  // Session and branch controls are locked while anything runs.
+  // Branch and composer controls belong to the selected conversation.
   const runLocked = state.busy || operating || !booted;
   workbench.syncChat(state.session?.id, runLocked);
   guidance.show();
-  // Settings only feed the next run, so they stay usable during a run while
-  // remaining locked during other operations.
-  const settingsLocked = operating || (state.busy && !runActive) || !booted;
+  // Shared configuration must wait for all conversations to finish.
+  const settingsLocked = settingsBusy() || !booted;
+  $("reset-prompt").disabled = settingsLocked;
   // Rename, details, export and Stop and delete stay usable during a run.
   const runSafeLocked = operating || (state.busy && !runActive) || !booted;
   const chatActionsLocked = runSafeLocked || !state.session?.id;
   $("plugin-controls").disabled = settingsLocked;
-  for (const toggle of document.querySelectorAll(".capability-toggle")) toggle.disabled = runLocked;
-  $("new").disabled = runLocked;
+  for (const id of ["agent-settings", "prompt-settings", "project-behavior"]) {
+    $(id).querySelector("button[type=submit]").disabled = settingsLocked;
+  }
+  for (const toggle of document.querySelectorAll(".capability-toggle:not(#skills *)")) toggle.disabled = settingsLocked;
+  $("run-auto").disabled = runLocked || !providerRuntime();
+  $("run-auto").parentElement.hidden = !providerRuntime();
   for (const id of ["rename", "delete", "export"]) $(id).disabled = chatActionsLocked;
   $("delete").lastChild.textContent = runActive ? "Stop and delete chat…" : "Delete chat";
   $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
@@ -488,44 +498,56 @@ function syncControls() {
   $("send").hidden = Boolean(state.run) && !steering;
   $("stop").hidden = !state.run;
   const project = activeProject();
-  for (const option of $("projects").children) option.disabled = runLocked || !state.boot?.native;
-  for (const id of ["rename-project", "delete-project", "edit-project-sources", "add-note", "import-note"]) {
-    $(id).disabled = runLocked || !state.boot?.native || !project;
+  for (const option of $("projects").children) {
+    option.disabled = navigationLocked() || !state.boot?.native;
+    const count = [...runs.values()].filter(view => view.projectId === option.dataset.project).length;
+    option.querySelector(".project-running").textContent = count ? count + " running" : "";
   }
-  $("new").disabled = runLocked || !project;
+  for (const id of ["rename-project", "delete-project", "edit-project-sources", "add-note", "import-note"]) {
+    $(id).disabled = settingsLocked || !state.boot?.native || !project;
+  }
+  $("new").disabled = navigationLocked() || !project;
   $("edit-attachments").disabled = runLocked || !state.session?.id;
   const picker = window.penguinDesktop?.chooseSources;
   $("attach").disabled = $("attach-folder").disabled = runLocked || !project || !picker || state.picking;
   $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
   for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = runLocked || state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
-  $("discover").disabled = runLocked || !project || !state.boot?.mcp.some((item) => !item.disabled);
-  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
-    node.disabled = settingsLocked || !state.boot?.native ||
+  $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
+  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
+    const local = node.matches("#add-project,#empty-add-project,#add-provider,#providers [data-edit]");
+    node.disabled = (local ? navigationLocked() : settingsLocked) || !state.boot?.native ||
       (runActive && node.matches("#add-note,#import-note")) ||
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
+  $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
+  syncSessionControls(runLocked, runSafeLocked);
+  syncAppearance();
+  syncReasoningControls();
+}
+
+function syncSessionControls(runLocked, runSafeLocked) {
+  const project = activeProject();
   for (const node of document.querySelectorAll("[data-session-control]")) {
-    node.disabled = node.hasAttribute("data-run-safe") ? runSafeLocked : runLocked;
+    const owner = node.closest(".session-row")?.dataset.sessionId;
+    node.disabled = node.hasAttribute("data-run-safe") ? runSafeLocked : owner ? navigationLocked() || Boolean(runFor(owner)) : runLocked;
   }
   for (const node of document.querySelectorAll("[data-delete-chat]")) {
-    const running = runActive && state.session?.id === node.dataset.deleteChat;
-    node.disabled = running ? runSafeLocked : runLocked;
+    const running = runFor(node.dataset.deleteChat);
+    node.disabled = navigationLocked();
     node.lastChild.textContent = running ? "Stop and delete…" : "Delete chat";
     node.title = running ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   }
-  $("thread-picker-open").disabled = runLocked || !project;
+  $("thread-picker-open").disabled = navigationLocked() || !project;
   // The running chat stays clickable while its stream is active.
   for (const row of document.querySelectorAll(".session-row")) {
     const open = row.querySelector(".session");
     if (!open) continue;
-    const running = Boolean(state.run && state.session?.id === row.dataset.sessionId);
-    row.classList.toggle("running", running);
-    open.disabled = runLocked && !running;
+    const run = runFor(row.dataset.sessionId);
+    row.classList.toggle("running", Boolean(run));
+    open.disabled = navigationLocked();
   }
-  syncAppearance();
-  syncReasoningControls();
 }
 
 function syncDraft() {
@@ -540,7 +562,7 @@ function syncDraft() {
   $("send-hint").textContent = guidance.sending ? "Sending guidance…" : steering
     ? queued ? `${shortcut} to queue guidance for the next step` : `${shortcut} to guide this turn`
     : `${shortcut} to send` + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "");
-  const ready = project && (steering || (!state.busy && runtimeReady)) && !state.picking;
+  const ready = project && !state.operation && (steering || (!state.busy && runtimeReady)) && !state.picking;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
   $("send").disabled = !ready || !drafted || guidance.sending;
   $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
@@ -567,8 +589,12 @@ function renderSessions() {
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) open.prepend(icon("fork"));
     if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
-    const running = Boolean(state.run && state.session?.id === item.id);
-    open.disabled = state.busy && !running;
+    const running = runFor(item.id);
+    open.disabled = navigationLocked();
+    if (running?.pendingApprovals) {
+      open.lastElementChild.textContent = "Approval needed";
+      row.classList.add("awaiting");
+    }
     if (running) {
       row.classList.add("running");
       open.title = "Return to the running chat";
@@ -578,6 +604,7 @@ function renderSessions() {
   }));
   if (state.moreThreads) $("sessions").append(button("Browse all chats…", threads.picker, "quiet-button"));
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
+  syncSessionControls(state.busy || state.operation, navigationLocked());
 }
 
 function sessionMenuItem(label, action, title, symbol, runSafe = false) {
@@ -674,19 +701,57 @@ async function refreshSessions() {
   renderBranchOrigin();
 }
 
-function copyButton(text) {
-  const copy = button("Copy", async () => {
+function copyButton(text, label = "Copy") {
+  const copy = button(label, async () => {
+    const value = typeof text === "function" ? text() : text;
     try {
-      if (window.penguinDesktop) await window.penguinDesktop.copyCode(text);
-      else await navigator.clipboard.writeText(text);
+      if (window.penguinDesktop) await window.penguinDesktop.copyCode(value);
+      else await navigator.clipboard.writeText(value);
       copy.textContent = "Copied";
-      setTimeout(() => { copy.textContent = "Copy"; }, 1200);
+      setTimeout(() => { copy.textContent = label; }, 1200);
     } catch { notice("Select the text to copy it manually."); }
   });
   return copy;
 }
 
 const allowedTags = new Set("P BR H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE HR PRE CODE EM STRONG DEL TABLE THEAD TBODY TR TH TD A".split(" "));
+const languageMarks = new Map([
+  ["javascript", ["JS", "JavaScript"]], ["typescript", ["TS", "TypeScript"]],
+  ["python", ["Py", "Python"]], ["bash", [">_", "Bash"]], ["shell", [">_", "Shell"]],
+  ["json", ["{}", "JSON"]], ["markdown", ["M↓", "Markdown"]],
+  ["css", ["#", "CSS"]], ["xml", ["<>", "XML"]], ["html", ["<>", "HTML"]],
+  ["rust", ["Rs", "Rust"]], ["go", ["Go", "Go"]], ["sql", ["DB", "SQL"]],
+]);
+function codeLabel(language) {
+  const name = language?.toLowerCase();
+  const canonical = { __proto__: null, js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
+    py: "python", sh: "bash", md: "markdown" }[name] ?? name;
+  const [mark, title] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
+  const label = el("span", title, "code-language");
+  label.dataset.mark = mark;
+  label.dataset.language = canonical || "plain";
+  return label;
+}
+
+function markdownModes(body, source) {
+  const group = el("div", undefined, "markdown-modes");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Message format");
+  const raw = el("pre", source, "markdown-source");
+  raw.hidden = true;
+  body.after(raw);
+  for (const mode of ["Formatted", "Raw Markdown"]) {
+    const control = button(mode, () => {
+      body.hidden = mode !== "Formatted";
+      raw.hidden = !body.hidden;
+      for (const child of group.children) child.setAttribute("aria-pressed", String(control === child));
+    }, "quiet-button");
+    control.setAttribute("aria-pressed", String(mode === "Formatted"));
+    group.append(control);
+  }
+  return group;
+}
+
 function markdown(text) {
   const body = el("div", undefined, "markdown");
   const documentFragment = new DOMParser().parseFromString(marked.parse(text, { renderer }), "text/html").body;
@@ -699,7 +764,7 @@ function markdown(text) {
       const codeText = codeSource.textContent;
       const block = el("div", undefined, "code-block");
       const heading = el("div", undefined, "code-head");
-      heading.append(el("span", language ?? "Code"), copyButton(codeText));
+      heading.append(codeLabel(language), copyButton(codeText));
       const pre = el("pre");
       const code = el("code", codeText);
       if (language && hljs.getLanguage(language)) code.innerHTML = hljs.highlight(codeText, { language, ignoreIllegals: true }).value;
@@ -736,41 +801,90 @@ function toolActivity(call = {}) {
   if (call.id) row.dataset.callId = call.id;
   const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
   const bash = name === "bash";
+  const documentTool = name === "artifactWrite" || name === "proposeMemory";
+  let documentTitle = call.args?.title;
+  const screenshot = name === "browserScreenshot" || call.display?.title === "browserScreenshot";
   const status = el("span", "Queued", "tool-state");
   const output = el("div", undefined, "tool-output");
-  const label = el("span", bash ? "Bash" : name, "tool-label");
-  const symbol = /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
+  const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
+  const symbol = documentTool ? "file" : /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
   row.append(el("summary"), output);
   row.firstElementChild.append(icon(symbol), label, status, icon("right"));
-  function describe(args) {
-    if (!args) return;
-    if (bash && args.command) {
-      label.replaceChildren(el("span", "Bash"), el("code", displayText(args.command)));
+  function describe(args, display) {
+    if (documentTool) {
+      documentTitle ??= args?.title;
+      return;
     }
-    const safe = name === "browserFill" ? { ...args, value: "[hidden]" }
-      : bash && args.command ? { ...args, command: displayText(args.command) } : args;
-    output.replaceChildren(el("h3", "Arguments"), el("pre", pretty(safe)));
+    const command = display ? display.command : bash && args?.command;
+    if (command) {
+      const code = el("code", displayText(command) + (display?.commandTruncated ? " … [shortened]" : ""));
+      label.replaceChildren(el("span", display?.title || "Bash"), code);
+    } else if (display && !screenshot && !label.querySelector("code")) label.textContent = display.title;
+    output.replaceChildren();
+    if (display?.cwd) output.append(el("small", displayText(display.cwd)));
+    if (!display && args && !bash && !screenshot) {
+      const safe = name === "browserFill" ? { ...args, value: "[hidden]" } : args;
+      output.append(el("h3", "Arguments"), el("pre", pretty(safe)));
+    }
   }
-  describe(call.args);
-  return {
-    row, describe, bash,
-    set(label, content, failed = false, detail) {
-      status.textContent = [label, detail].filter(Boolean).join(" · ");
-      row.dataset.state = failed ? "failed" : label.toLowerCase();
-      if (content !== undefined) {
-        const result = output.querySelector(".tool-result");
-        if (result) result.textContent = pretty(content);
-        else output.append(el("h3", failed ? "Error" : "Result"), el("pre", pretty(content), "tool-result"));
-      }
-    },
-  };
+  function set(text, content, failed = false, detail) {
+    status.textContent = [text, detail].filter(Boolean).join(" · ");
+    row.dataset.state = failed ? "failed" : text.toLowerCase();
+    if (content !== undefined && !screenshot) {
+      const result = output.querySelector(".tool-result");
+      if (result) result.textContent = pretty(content);
+      else output.append(el("h3", failed ? "Error" : "Result"), el("pre", pretty(content), "tool-result"));
+    }
+  }
+  function update(display, content) {
+    describe(undefined, display);
+    const text = display.timedOut ? "Timed out" : display.status[0].toUpperCase() + display.status.slice(1);
+    set(text, undefined, display.status === "failed" && !display.timedOut,
+      Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome);
+    for (const key of ["stdout", "stderr", "output"]) {
+      const stream = display[key];
+      if (!stream) continue;
+      output.append(el("h3", key), el("pre", stream.text, "tool-result"));
+      if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
+    }
+    if (!screenshot && display.error) output.append(el("pre", display.error, "tool-result"));
+    if (screenshot) showCapture(content, display.outcome);
+  }
+  function showCapture(content, outcome) {
+    const note = screenshotInfo(content, outcome);
+    if (note) label.replaceChildren("Browser screenshot", el("small", note));
+  }
+  if (!call.display) describe(call.args);
+  function documentResult(content) {
+    if (!documentTool) return;
+    let result = content;
+    if (typeof result === "string") {
+      try { result = JSON.parse(result); } catch { return; }
+    }
+    if (!result?.artifactId && !result?.draftId) return;
+    documentTitle = result.title || documentTitle;
+    const title = result.draftId ? "Suggested a memory note: " : result.action === "updated" ? "Updated artifact " : "Created artifact ";
+    const go = button(result.draftId ? "Review" : "Open", event => {
+      event.preventDefault();
+      workbench.docs.navigate(result.artifactId);
+    }, "quiet-button");
+    label.replaceChildren(title + (documentTitle || result.draftId || result.artifactId), " ", go);
+    output.replaceChildren();
+  }
+  return { row, describe, bash, set, update, documentResult, showCapture: screenshot && showCapture };
 }
 
-function finishTool(tool, content, changes) {
-  const { label, detail, output } = toolOutcome(content, tool.bash);
-  tool.set(label, output || content, label === "Failed", detail);
+function finishTool(tool, content, changes, display) {
+  if (display) tool.update(display, content);
+  else {
+    const { label, detail, output } = toolOutcome(content, tool.bash);
+    const result = tool.bash && output !== undefined ? output || undefined : content;
+    tool.set(label, result, label === "Failed", tool.showCapture ? undefined : detail);
+    if (tool.showCapture) tool.showCapture(content, detail);
+  }
+  tool.documentResult(content);
   tool.finished = true;
-  if (label === "Completed") workbench.artifact(tool.row, changes);
+  if (tool.row.dataset.state === "completed" && !tool.row.querySelector(".wb-artifact")) workbench.artifact(tool.row, changes);
 }
 
 function assistantHeading(model, runtime = activeRuntime()) {
@@ -927,20 +1041,27 @@ function storageNotice(item) {
   return limited ? turnNotice("truncated", "The saved copy is incomplete because it reached the session size limit.") : null;
 }
 
+// Vendor transcripts store one text summary per run. Keep the richer rows
+// already on screen when that same saved event is rendered after a run.
+function activityKey(item) {
+  return JSON.stringify([item.id, item.timestamp]);
+}
+
 function runtimeActivity(item) {
   const tool = toolActivity({ name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" });
-  tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
+  if (item.display) tool.update(item.display, item.content);
+  else tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
   const warning = storageNotice(item);
   if (warning) tool.row.firstElementChild.append(warning);
   return tool.row;
 }
 
-function messageNode(item) {
+function messageNode(item, session = state.session, info = runtimeInfo()) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.attachments?.length) return null;
   if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
-  const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
+  const isHandoff = session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
     && item.content?.startsWith("Conversation hand-off from ");
   const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
   if (isHandoff) {
@@ -952,12 +1073,12 @@ function messageNode(item) {
       item0.dataset.guidanceId = item.guidance.id;
       item0.append(el("small", "Guidance delivered", "guidance-delivered"));
     }
-    if (state.session?.events?.[item.eventIndex]?.injected) item0.append(el("small", "Manually added", "muted"));
+    if (session?.events?.[item.eventIndex]?.injected) item0.append(el("small", "Manually added", "muted"));
     if (item.command) item0.append(commandChip(item.command));
     if (item.attachments?.length) {
       const list = el("ul", undefined, "attachment-list");
       list.setAttribute("aria-label", "Message attachments");
-      list.append(...item.attachments.map((file) => attachmentItem(file, { session: item.sessionId ?? state.session?.id })));
+      list.append(...item.attachments.map((file) => attachmentItem(file, { session: item.sessionId ?? session?.id })));
       item0.append(list);
     }
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
@@ -971,10 +1092,14 @@ function messageNode(item) {
     item0.dataset.reasoningKey = `${item.id ?? item.eventIndex}:${item.variants?.selected ?? 1}`;
     item0.tabIndex = -1;
     const actions = el("footer", undefined, "message-actions");
-    const sessionId = state.session.id;
+    const sessionId = session?.id;
     for (const action of item.actions ?? []) {
-      if (action !== "regenerate" || runtimeInfo().features.regenerate) actions.append(actionButton(action, sessionId, item));
+      if (action !== "regenerate" || info.features.regenerate) actions.append(actionButton(action, sessionId, item));
+      if (action === "copy" && isAssistant && hasBody) {
+        actions.append(markdownModes(item0.querySelector(":scope > .markdown"), item.content));
+      }
     }
+    if (isAssistant && hasBody && item.id && sessionId) actions.append(workbench.docs.saveMessage(sessionId, item.id));
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
     if (actions.children.length) item0.append(actions);
   }
@@ -1024,9 +1149,180 @@ function savedModels(events = []) {
   return models;
 }
 
-const turns = conversationTurns($("messages"), el, assistantHeading);
-const guidance = guidanceQueue({ $, el, button, state, request, notice, syncDraft });
+// Streams own their DOM, timers and interaction queues. Switching conversations
+// mounts an existing live view, or builds a fresh view from saved history.
+const runs = new Map();
+const outcomes = new Map();
+const autoDrafts = new Map();
+const guidanceCards = new Map();
+const runFor = id => id && [...runs.values()].find(run => run.sessionId === id);
+state.runFor = runFor;
+const navigationLocked = () => state.operation || state.picking || (state.busy && !currentView.running);
+const settingsBusy = () => runs.size > 0 || state.busy || state.operation;
 
+function chatView(messages, status, timing, approval) {
+  const view = { messages, status, timing, approval, approvals: new Map(), steer: false };
+  view.turns = conversationTurns(messages, el, assistantHeading);
+  view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
+    notice: text => runNotice(view, text) });
+  return view;
+}
+let currentView = chatView($("messages"), $("run-status"), $("run-timing"), $("approval"));
+let { turns, guidance } = currentView;
+
+function runNotice(view, text) {
+  view.error = text;
+  if (view === currentView) notice(text);
+}
+
+function mountConversation(session) {
+  let live = runFor(session?.id);
+  const old = currentView;
+  if (old.sessionId) {
+    const auto = $("run-auto").value;
+    if (auto) autoDrafts.set(old.sessionId, auto);
+    else autoDrafts.delete(old.sessionId);
+  }
+  $("run-auto").value = autoDrafts.get(session?.id) ?? "";
+  const view = live?.messages ? live : chatView(old.messages.cloneNode(false), old.status.cloneNode(false),
+    old.timing.cloneNode(false), old.approval.cloneNode(false));
+  if (live?.restored && !live.messages) {
+    Object.assign(view, live);
+    runs.set(live.id, view);
+    live = view;
+    live.guidance.start(live.id, live.steering);
+  }
+  if (old !== view) {
+    if (!old.messages.contains(old.approval)) old.approval.remove();
+    old.messages.replaceWith(view.messages);
+    old.status.replaceWith(view.status);
+    old.timing.replaceWith(view.timing);
+    if (!view.messages.contains(view.approval)) $("guidance").before(view.approval);
+    $("alert").hidden = true;
+    currentView = view;
+    ({ turns, guidance } = view);
+  }
+  view.sessionId = session?.id;
+  if (live?.options?.provider) {
+    $("provider").value = live.options.provider;
+    choices($("model"), modelOptions(live.options.provider), live.options.model);
+  }
+  if (old.running || live) state.busy = Boolean(live);
+  state.run = live?.id;
+  state.steer = Boolean(live?.steer);
+  state.liveModel = live?.liveModel ?? null;
+  $("stop").disabled = Boolean(live?.stopping);
+  if (!live || live.restored) {
+    delete view.status.dataset.state;
+    view.timing.title = "";
+    const outcome = !live && outcomes.get(session?.id);
+    if (!live && !outcome) {
+      const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
+      if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
+    }
+    if (outcome) view.limit = outcome.limit;
+    renderMessages();
+    if (outcome) {
+      view.status.textContent = outcome.status;
+      view.error = outcome.error;
+      view.info = outcome.info;
+      view.timing.textContent = outcome.timing;
+    }
+  }
+  if (live?.restored) restoredStatus(live);
+  if (view.error) notice(view.error);
+  $("empty").hidden = Boolean(live || view.messages.children.length);
+  renderRunNote();
+}
+
+function restoredStatus(view) {
+  if (view !== currentView) return;
+  view.status.textContent = view.pendingApprovals ? "Waiting for approval" : "Running…";
+  view.info = view.pendingApprovals ? "Approval details can’t be recovered after reload. Stop this run to retry."
+    : "Running in the background. Saved messages will refresh when it ends.";
+  renderRunNote();
+}
+
+let registryTimer;
+async function restoreRuns(recoverId) {
+  clearTimeout(registryTimer);
+  try {
+    const { runs: active, limit } = await request("/api/runs");
+    state.runLimit = limit;
+    let refreshList = false;
+    for (const info of active) {
+      const known = runs.get(info.id);
+      if (known && !known.restored) continue;
+      if (known?.sessionId !== info.sessionId && info.sessionId) refreshList = true;
+      const view = Object.assign(known ?? {}, info, { restored: true, running: true, steer: Boolean(info.steering) });
+      runs.set(info.id, view);
+      if (recoverId === info.id && view.sessionId && !state.session && !state.run) {
+        state.busy = false;
+        await openSession(view.sessionId);
+      }
+      if (view.sessionId && view.sessionId === state.session?.id) {
+        if (runFor(view.sessionId) !== currentView) mountConversation(state.session);
+        state.steer = view.steer;
+        restoredStatus(currentView);
+      }
+    }
+    for (const [id, view] of runs) {
+      if (!view.restored || active.some(run => run.id === id)) continue;
+      runs.delete(id);
+      refreshList = true;
+      view.guidance?.end(false);
+      if (view === currentView) {
+        state.busy = state.steer = false;
+        state.run = null;
+        view.running = false;
+        view.status.textContent = "";
+        view.info = "";
+        renderRunNote();
+        await openSession(view.sessionId);
+      }
+    }
+    if (refreshList) await refreshSessions();
+    else renderSessions();
+    syncControls();
+  } catch (error) { notice("Could not check running conversations. " + error.message); }
+  if ([...runs.values()].some(view => view.restored)) registryTimer = setTimeout(restoreRuns, 1500);
+}
+
+function resultLimit(result, runtime) {
+  if (result.limit) return result.limit;
+  if (result.stopReason === "truncated") return { kind: "output", source: "provider", continuable: true };
+  if (result.stopReason === "max-turns") return { kind: "turns", source: runtime === "penguin" ? "application" : "provider",
+    continuable: true, ...result.turnLimit };
+  return null;
+}
+
+function renderRunNote() {
+  const box = $("run-note");
+  const { limit, info, running } = currentView;
+  box.replaceChildren();
+  if (info) box.append(el("span", info));
+  if (limit) {
+    const text = limit.kind === "context" ? "This conversation is too long for the model’s context window. Reduce the context before retrying."
+      : limit.kind === "output" ? "The provider truncated the response at its output limit."
+      : limit.source === "provider" ? "Antigravity reached its own turn limit."
+      : "Reached the Penguin turn limit" + (limit.maxTurns ? " (" + limit.maxTurns + " turns)" : "") + ". Adjust it in Settings.";
+    box.append(el("span", text));
+    if (limit.skippedToolCalls) box.append(el("span", limit.skippedToolCalls === 1 ? "1 proposed action was not run."
+      : limit.skippedToolCalls + " proposed actions were not run."));
+    if (!running) {
+      const command = text => {
+        if ($("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.");
+        void runChat(text);
+      };
+      if (limit.kind === "context") {
+        if (runtimeInfo().features.commands) box.append(button("/compact", () => command("/compact")));
+        if (activeRuntime() === "penguin") box.append(button("Fork", () => threads.manage(state.session.id, "fork")));
+        box.append(button("New chat", () => newChat()));
+      } else if (limit.continuable) box.append(button("Continue", () => command("/continue")));
+    }
+  }
+  box.hidden = !box.childElementCount;
+}
 function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const scroll = $("scroll");
   const scrollTop = scroll.scrollTop;
@@ -1036,6 +1332,12 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     [node.dataset.reasoningKey, reasoningState(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
+  const activities = new Map();
+  for (const row of $("messages").querySelectorAll("[data-activity-key]")) {
+    const key = row.dataset.activityKey;
+    if (!activities.has(key)) activities.set(key, []);
+    activities.get(key).push(row);
+  }
   turns.reset();
   guidance.reconcile(timeline);
   guidance.show();
@@ -1066,15 +1368,20 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
     if (item.role === "tool") {
       if ((item.runtime ?? activeRuntime()) !== "penguin") {
-        block.append(runtimeActivity(item));
+        const rows = activities.get(activityKey(item));
+        if (rows && !item.display) {
+          block.append(...rows);
+          const warning = storageNotice(item);
+          if (warning) block.append(warning);
+        } else block.append(runtimeActivity(item));
         continue;
       }
       let tool = openTools.get(item.toolCallId);
       if (!tool) {
-        tool = toolActivity({ id: item.toolCallId, name: item.name });
+        tool = toolActivity({ id: item.toolCallId, name: item.name ?? item.display?.title });
         block.append(tool.row);
       }
-      finishTool(tool, item.content, item.changes);
+      finishTool(tool, item.content, item.changes, item.display);
       openTools.delete(item.toolCallId);
     } else {
       const node = messageNode(item);
@@ -1097,11 +1404,12 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   }
   for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
-  if (terminal === "running" || terminal === "failed") {
+  if ((!currentView.running || currentView.finished) && !currentView.limit && (terminal === "running" || terminal === "failed")) {
     $("messages").append(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
       : "Connection interrupted. The runtime may have performed work before the disconnect."));
   } else if (terminal === "cancelled") $("messages").append(turnNotice(terminal, "Turn cancelled."));
-  if (terminal && !state.busy) $("run-status").textContent = terminal === "running" ? "Interrupted" : formatModelName(terminal);
+  if (terminal && !state.busy) $("run-status").textContent = currentView.limit ? "Limit reached"
+    : terminal === "running" ? "Interrupted" : formatModelName(terminal);
   $("empty").hidden = $("messages").childElementCount > 0;
   for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
     restoreReasoning(node, open.get(node.dataset.reasoningKey));
@@ -1399,8 +1707,8 @@ function renderBranchOrigin() {
 }
 
 function renderChat() {
-  workbench.syncChat(state.session?.id, state.busy || Boolean(state.operation));
-  renderMessages();
+  mountConversation(state.session);
+  syncControls();
   renderBranchOrigin();
   renderSessions();
   renderSources();
@@ -1422,8 +1730,6 @@ function selectSession(session) {
   }
   closeMentions();
   state.session = session;
-  state.liveModel = null;
-  $("run-status").textContent = "";
   renderChat();
   void loadCommands();
   updateCommandHint();
@@ -1431,15 +1737,14 @@ function selectSession(session) {
 }
 
 async function openSession(id, eventIndex) {
-  if (state.busy) {
-    // The running chat stays reachable while other views are open.
+  if (navigationLocked() || (currentView.running && id === state.session?.id)) {
     if (id === state.session?.id) show("chat");
     return;
   }
   const generation = ++state.tracking;
   const alreadyVisible = state.view === "chat";
   try {
-    const session = await request(`/api/sessions/${id}`);
+    const session = runFor(id)?.session ?? await request(`/api/sessions/${id}`);
     if (generation !== state.tracking) return;
     selectSession(session);
     if (alreadyVisible) await threads.shown();
@@ -1482,9 +1787,19 @@ async function saveEditedMessage(sessionId, eventIndex, content) {
   }
 }
 
-function newChat() {
-  if (state.busy || !activeProject()) return;
-  resetChat();
+async function newChat(create = false) {
+  const projectId = activeProject()?.id;
+  if (navigationLocked() || !projectId) return;
+  if (create || currentView.running) {
+    const generation = ++state.tracking;
+    try {
+      const session = await request("/api/sessions", "POST", { projectId, title: "New chat" });
+      if (generation !== state.tracking) return;
+      selectSession({ ...session, title: "New chat", events: [], settings: {} });
+      await refreshSessions();
+      if (state.session?.id !== session.id) return;
+    } catch (error) { notice(error.message); return; }
+  } else resetChat();
   $("prompt").focus();
 }
 
@@ -1583,9 +1898,9 @@ function browsePath(input, choices) {
 }
 
 async function changeProject(path, method, data) {
-  if (state.busy || !state.boot?.native) return;
+  if (navigationLocked() || !state.boot?.native) return;
   state.tracking++;
-  state.busy = true;
+  state.operation = true;
   syncControls();
   try {
     if (path) await request(path, method, data);
@@ -1605,7 +1920,7 @@ async function changeProject(path, method, data) {
     }
   } finally {
     $("project-picker").open = false;
-    state.busy = false;
+    state.operation = false;
     syncControls();
   }
 }
@@ -1637,6 +1952,8 @@ function renderProjects(projects) {
       item.title = project.workspace;
       item.append(el("small", project.workspace));
     }
+    item.dataset.project = project.id;
+    item.append(el("small", "", "project-running"));
     if (project.active) item.setAttribute("aria-current", "true");
     return item;
   }));
@@ -1874,7 +2191,7 @@ async function readNote(id, name) {
     const preview = markdown(note.content);
     if (!note.content.trim()) preview.append(el("p", "This note is empty.", "muted"));
     const fields = [el("code", $("memory-directory").textContent + name, "note-path"), preview];
-    if (state.boot.native && !state.busy) {
+    if (state.boot.native && !settingsBusy()) {
       fields.push(button("Edit Markdown", () => noteEditor(name, note)));
     }
     modal(name, "Done", () => {}, fields);
@@ -2072,6 +2389,7 @@ function formatDuration(ms) {
 }
 
 const toolPhases = {
+  browserScreenshot: "Requesting a browser screenshot…",
   readFile: "Reading a file…", listFiles: "Listing files…", glob: "Finding files…", grep: "Searching files…",
   bash: "Running a command…", writeFile: "Writing a file…", editFile: "Editing a file…", applyPatch: "Applying changes…",
   memorySearch: "Checking project memory…", memoryRead: "Reading project memory…", memoryWrite: "Saving to project memory…",
@@ -2123,6 +2441,7 @@ function tokenUsageTable(totals) {
 function renderModel() {
   if (!state.boot) return;
   renderRuntime();
+  workbench.syncSideModel();
   const runtime = activeRuntime();
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
@@ -2186,6 +2505,8 @@ function renderBoot() {
   $("default-provider").options[0].disabled = true;
   defaultModelChoices(data.preferences.defaults?.model);
   $("defaults").elements.maxTurns.value = data.preferences.defaults?.maxTurns ?? "";
+  $("defaults").elements.autoContinue.value = data.defaults.autoContinue ?? "0";
+  $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
   $("composer-settings").elements.enterToSend.value = String(data.defaults.enterToSend);
   for (const key of appearanceFields) {
     $("appearance").elements[key].value = data.appearance[key];
@@ -2199,7 +2520,7 @@ function renderBoot() {
   renderProviders();
   renderPlugins();
   renderServers();
-  renderSkills();
+  void skills.load();
   renderHooks();
   const tools = data.plugins.find(({ kind }) => kind === "builtin")?.capabilities ?? [];
   const descriptions = new Map(data.tools.map(({ name, description }) => [name, description]));
@@ -2324,6 +2645,7 @@ function renderPlugins() {
       changePlugin(path, "DELETE"), [], "Remove the installed copy and its saved permissions from Penguin."), "danger"));
     const status = plugin.error ? "Unavailable" : !plugin.compatible ? "Incompatible" : plugin.enabled ? "Enabled" : "Disabled";
     const row = record(plugin.name, plugin.description, actions, status);
+    row.dataset.plugin = plugin.id;
     const details = row.firstElementChild;
     if (!plugin.error) {
       details.firstElementChild.append(" ", el("span", `v${plugin.version}`, "plugin-version"));
@@ -2566,18 +2888,44 @@ function renderMcpCatalog() {
   }));
 }
 
+function projectMcpSwitch(server) {
+  const enabled = Boolean(server.enabledInProject);
+  const line = el("div", undefined, "mcp-access");
+  const label = "Enabled in this project";
+  const toggle = button("", async () => {
+    toggle.disabled = true;
+    try {
+      await request("/api/capabilities", "PATCH", { runtime: "penguin", id: "mcp:" + server.name,
+        projectId: activeProject().id, enabled: !enabled });
+      await reloadBoot();
+    } catch (error) {
+      toggle.disabled = settingsBusy();
+      notice(error.message);
+    }
+  }, "capability-toggle");
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-label", label + " · " + server.name + " · Penguin");
+  toggle.setAttribute("aria-checked", String(enabled));
+  toggle.disabled = settingsBusy();
+  line.append(toggle, el("span", label + " · Penguin"));
+  return line;
+}
+
 function renderServers() {
   const container = $("servers");
   container.replaceChildren(...state.boot.mcp.map((server) => {
     const remote = server.transport === "http";
     const endpoint = remote && URL.canParse(server.url) ? new URL(server.url) : null;
     const transport = endpoint ? endpoint.protocol.slice(0, -1).toUpperCase() : remote ? "HTTP(S)" : "Local process";
-    const actions = server.custom ? [
+    const scope = server.scope ?? (server.custom ? "project" : "config");
+    const global = scope === "global";
+    const actions = scope !== "config" ? [
       editorButton("Edit", () => mcpDialog(server)),
-      editorButton(server.disabled ? "Enable" : "Disable", () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice(error.message))),
-      editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], server.name), "danger"),
+      ...(!global || server.disabled ? [editorButton(server.disabled ? "Enable server" : "Disable server",
+        () => save({ kind: "toggleMcp", name: server.name }).catch((error) => notice(error.message)))] : []),
+      editorButton("Remove", () => modal("Remove MCP server?", "Remove server", () => save({ kind: "removeMcp", name: server.name }), [], global ? "Remove " + server.name + " from all projects?" : server.name), "danger"),
     ] : [];
-    if (!server.disabled) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
+    if (!server.disabled && server.enabledInProject !== false) actions.unshift(editorButton("Check connection", () => void discover(server.name)));
     if (remote && !server.disabled && server.oauthStatus !== "connected") {
       const waiting = oauthPolls.has(server.name);
       actions.unshift(editorButton(waiting ? "Restart browser sign-in…" : "Sign in with browser…", () => {
@@ -2589,7 +2937,14 @@ function renderServers() {
       actions.push(editorButton("Disconnect OAuth", () => void oauthDisconnect(server)));
     }
     const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
-      server.disabled ? "Disabled" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
+      server.disabled ? "Disabled" : server.projectOptIn ? "Opt-in required" : server.enabledInProject === false ? "Off here" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
+    row.dataset.scope = scope;
+    const copy = row.firstElementChild;
+    copy.querySelector("h3").append(el("span", global ? "All projects" : scope === "project" ? "This project only" : "penguin.json", "mcp-scope"));
+    if (global) {
+      if (!server.disabled) copy.append(projectMcpSwitch(server));
+      copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
+    } else if (scope === "project") copy.append(el("small", "Legacy workspace entry. A local definition takes precedence over a global one with the same name."));
     row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
     if (remote) {
       const status = server.oauthStatus ?? "disconnected";
@@ -2599,7 +2954,7 @@ function renderServers() {
       if (oauthPolls.has(server.name)) row.firstElementChild.append(el("small", "Waiting for browser authorization…"));
       if (server.disabled) row.firstElementChild.append(el("small", "Enable the server to try browser sign-in."));
     }
-    if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Also assigned to Antigravity"));
+    if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Shared with Antigravity · Manage project access in Runtime access above"));
     return row;
   }));
   if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
@@ -2671,35 +3026,6 @@ async function oauthDisconnect({ name }) {
     notice(`${name} was disconnected.`);
     await reloadBoot();
   } catch (error) { notice(error.message); }
-}
-
-function renderSkills() {
-  const container = $("skills-list");
-  const empty = $("skills-empty");
-  const skills = state.boot.skills ?? [];
-  container.replaceChildren(...skills.map((skill) => record(skill.name,
-    skill.description,
-    skill.trusted === false || skill.sourcePath ? [] : [
-      editorButton(skill.enabled === false ? "Enable" : "Disable", () => save({ kind: "toggleSkill", id: skill.id }).catch((error) => notice(error.message))),
-      editorButton("Edit", () => skillDialog(skill)),
-      editorButton("Remove", () => modal("Remove skill?", "Remove skill", () => save({ kind: "removeSkill", id: skill.id }), [], skill.name), "danger"),
-    ], skill.trusted === false ? "Project skill · not trusted"
-      : skill.sourcePath ? (skill.allowImplicit ? "Codex skill" : "Codex skill · slash command")
-      : skill.enabled === false ? "Disabled" : "Enabled")));
-  empty.hidden = skills.length > 0;
-}
-
-function skillDialog(item) {
-  const id = item?.id ?? "skill-" + crypto.randomUUID();
-  const fields = [
-    field("Name", "name", item?.name, { required: true, placeholder: "Code Review" }),
-    field("Description", "description", item?.description, { placeholder: "What this skill does" }),
-    field("Instructions", "instructions", item?.instructions, { multiline: true, rows: 7, required: true }),
-    field("Tags", "tags", item?.tags?.join(", "), { placeholder: "review, quality" }),
-    field("Enabled", "enabled", item?.enabled ?? true, { type: "checkbox" }),
-  ];
-  modal(item ? "Edit skill" : "Add skill", "Save skill", (form) =>
-    save({ ...Object.fromEntries(form), kind: "skill", id }), fields);
 }
 
 function importSkill() {
@@ -2844,7 +3170,9 @@ function mcpDialog(item, entry) {
       ...(entry ? { catalogId: entry.id } : {}) }),
   [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
     oauthClientId, oauthScopes, oauthHelp, share, help],
-  entry ? "Use the installation guide first. Enter the installed executable or server URL, then enable the saved server when you are ready." : undefined);
+  entry ? "Available in all projects. Enable this server and grant access per project when ready."
+    : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
+    : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);
   (item ? transport : name).lastElementChild.focus();
 }
 
@@ -2963,9 +3291,11 @@ function schemaField(panel, key, field, required) {
   return () => control.value === "" ? undefined : control.type === "number" ? control.valueAsNumber : control.value;
 }
 
-function approve(data) {
-  if (state.view !== "chat") show("chat");
-  for (const menu of transientMenus) menu.open = false;
+function approve(data, view, expired) {
+  if (view === currentView) {
+    if (state.view !== "chat") show("chat");
+    for (const menu of transientMenus) menu.open = false;
+  }
   const panel = el("form", undefined, "approval");
   panel.dataset.requestId = data.id;
   panel.autocomplete = "off";
@@ -3002,7 +3332,7 @@ function approve(data) {
   const controls = el("div", undefined, "row-actions");
   async function decide(allow) {
     if (allow && (!valid || !panel.reportValidity())) return;
-    const payload = { id: data.id, allow, remember: allow && remember };
+    const payload = { id: data.id, runId: view.id, allow, remember: allow && remember };
     if (allow && (input || elicitation && !urlMode)) {
       payload[input ? "answers" : "content"] = Object.fromEntries(Array.from(fields, ([key, read]) => [key, read()]));
     }
@@ -3012,7 +3342,8 @@ function approve(data) {
       panel.reset();
       panel.hidden = true;
     } catch (error) {
-      notice(error.message);
+      if (error.code === "approval_expired") expired(data.id);
+      runNotice(view, error.message);
       for (const child of controls.children) child.disabled = false;
     }
   }
@@ -3021,10 +3352,18 @@ function approve(data) {
     elicitation ? "Submit" : "Allow once", () => decide(true), "primary"));
   panel.onsubmit = (event) => { event.preventDefault(); };
   panel.append(controls);
-  $("approval").replaceChildren(panel);
+  view.approval.append(panel);
+  return panel;
 }
 async function stream(path, input, event) {
-  const response = await request(path, "POST", input, true);
+  let response;
+  try { response = await request(path, "POST", input, true); }
+  catch (error) {
+    // Retry a lost response only before consuming any stream, with the same
+    // idempotency key. A duplicate attaches through the registry instead.
+    if (!(error instanceof TypeError) || !input.clientRequestId) throw error;
+    response = await request(path, "POST", input, true);
+  }
   let buffer = "";
   for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
     buffer += chunk;
@@ -3129,6 +3468,7 @@ function renderPermission() {
 
   const controls = permissionPresets.filter(([id]) => id === "custom" || runtimeInfo()?.policies.includes(id)).map(([id, label, symbol]) => {
     const control = button("", () => choose(id), "quiet-button");
+    control.disabled = state.busy || state.operation;
     control.dataset.permission = id;
     control.setAttribute("aria-pressed", String(id === active));
     control.title = permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "";
@@ -3202,6 +3542,15 @@ $("runtime").onchange = () => {
 };
 
 $("model-search").oninput = renderModelPicker;
+$("run-auto").onkeydown = event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    if ($("run-auto").reportValidity()) {
+      $("model-picker").open = false;
+      $("prompt").focus();
+    }
+  }
+};
 $("picker-permission").onclick = () => {
   $("model-picker").open = false;
   $("permission-picker").open = true;
@@ -3229,10 +3578,22 @@ for (const select of document.querySelectorAll('.picker-state select[id$="-model
 async function runChat(prompt, continueSession = false, regenerateAt) {
   // A pending permission change holds the session lease briefly; wait for it
   // instead of racing the run and receiving a 409.
+  const owner = currentView;
   if (permissionSave) await permissionSave;
+  if (owner !== currentView) return;
   const projectId = state.session?.projectId ?? activeProject()?.id;
-  if (state.busy || state.picking || effort.saving || !projectId) return;
+  if (state.busy || state.operation || state.picking || effort.saving || !projectId) return;
   const runtime = activeRuntime();
+  const info = runtimeInfo();
+  const view = currentView;
+  const { turns, guidance, timing, status } = view;
+  const visible = () => currentView === view;
+  const report = text => runNotice(view, text);
+  const automatic = $("run-auto").value;
+  if (providerRuntime() && !$("run-auto").checkValidity()) return notice("Choose 0–10 automatic continuations.");
+  const options = providerRuntime() ? { provider: $("provider").value, model: $("model").value,
+    ...(automatic ? { "auto-continue": automatic } : {}) } : {};
+  const requestId = crypto.randomUUID();
   const selection = !providerRuntime() && vendorSelection();
   const runtimeSelection = selection ? {
     ...selection, effort: vendorModels().length ? $(runtime + "-effort").value : selection.effort,
@@ -3247,11 +3608,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   const acceptAttachments = () => {
     if (!attachments.length) return;
     state.attachmentDrafts.delete(draftKey);
-    renderAttachmentDraft();
+    if (visible()) renderAttachmentDraft();
   };
   const inheritDraft = () => {
-    const key = composerKey();
-    if (key === draftKey) return;
+    const key = view.sessionId;
+    if (!key || key === draftKey) return;
     const draft = state.attachmentDrafts.get(draftKey);
     if (draft) state.attachmentDrafts.set(key, draft);
     state.attachmentDrafts.delete(draftKey);
@@ -3267,28 +3628,58 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     if (!anchor) { state.busy = false; return; }
     anchor.after(preview);
   }
+  Object.assign(view, { running: true, options, session: previous, sessionId: previous?.id, projectId, runtime,
+    id: null, finished: false, recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null });
+  runs.set(requestId, view);
+  outcomes.delete(view.sessionId);
+  autoDrafts.delete(view.sessionId);
+  $("run-auto").value = "";
+  $("alert").hidden = true;
+  view.messages.querySelectorAll(":scope > .turn-notice").forEach(node => node.remove());
+  renderRunNote();
+  function projectControls() {
+    if (visible()) {
+      state.run = view.id;
+      state.steer = view.steer;
+      state.liveModel = view.liveModel;
+    }
+    syncControls();
+  }
   const toolCalls = new Map();
   const liveActivities = new Map();
+  const runtimeRows = [];
   const pending = new Map();
-  let approvalTool;
   let stopped = false;
-  function clearApproval() {
-    const approval = $("approval");
-    approval.replaceChildren();
-    $("guidance").before(approval);
-    approvalTool = undefined;
+  function clearApproval(id, allow) {
+    const entry = view.approvals.get(id);
+    if (!entry) return;
+    if (entry.tool && !entry.tool.finished) entry.tool.set(allow ? "Running" : "Denied");
+    entry.panel.remove();
+    view.approvals.delete(id);
+    view.pendingApprovals = view.approvals.size;
+    if (!view.pendingApprovals) {
+      if (!finished && status.dataset.state === "approval") {
+        status.dataset.state = "active";
+        status.textContent = allow ? "Running tool…" : "Continuing…";
+      }
+      if (visible()) $("guidance").before(view.approval);
+      else view.approval.remove();
+    }
+    renderSessions();
+    syncControls();
   }
   let sent = false;
   let finished = false;
   let variantCommitted = false;
   let lastStopReason;
+  let runFailed = false;
   let lastRunTiming;
   let runStartedAt;
   let runTick;
   state.liveModel = null;
   renderModel();
-  $("run-status").textContent = regenerating ? "Regenerating…" : "Starting…";
-  $("run-status").dataset.state = "active";
+  status.textContent = regenerating ? "Regenerating…" : "Starting…";
+  status.dataset.state = "active";
   if (!continueSession) {
     $("prompt").value = "";
     closeSlash();
@@ -3298,7 +3689,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   syncControls();
   function append(item, turn = turns.resolve()) {
     const scroll = $("scroll");
-    const follow = followingChat(scroll);
+    const follow = visible() && followingChat(scroll);
     if (item) (preview ?? turns.assistant(turn, runtime)).append(item);
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
@@ -3336,7 +3727,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       renderTimer = 0;
       lastPaint = performance.now();
       const scroll = $("scroll");
-      const follow = followingChat(scroll);
+      const follow = visible() && followingChat(scroll);
       for (const entry of pending.values()) {
         if (entry.text && entry.text !== entry.renderedText) {
           entry.stage.replaceChildren(markdown(entry.text));
@@ -3385,47 +3776,59 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     return tool;
   }
   try {
-    if (prompt && !regenerating && state.session?.title === "New chat" && !transcript(state.session.events).length && !state.session.renamed) {
+    if (prompt && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
       const title = prompt.replace(/\s+/g, " ").slice(0, 80);
-      await request(`/api/sessions/${state.session.id}`, "PATCH", { title });
-      state.session.title = title;
-      const current = state.sessions.find(({ id }) => id === state.session.id);
+      await request(`/api/sessions/${previous.id}`, "PATCH", { title });
+      previous.title = title;
+      const current = state.sessions.find(({ id }) => id === previous.id);
       if (current) current.title = title;
       renderSessions();
-      $("breadcrumb").textContent = displayText(title);
+      if (visible()) $("breadcrumb").textContent = displayText(title);
     }
     const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
     await stream(runPath, {
-      prompt, session: state.session?.id, projectId, continueSession, runtime, runtimeSelection,
+      clientRequestId: requestId, prompt, session: previous?.id, projectId, continueSession, runtime, runtimeSelection,
       ...(attachments.length ? { attachments } : {}),
       ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       permissionPreset: permission,
-      options: providerRuntime() ? { provider: $("provider").value, model: $("model").value } : {},
+      options,
     }, ({ type, data, at }) => {
       if (type === "started") {
-        state.steer = false;
-        $("run-timing").textContent = "";
-        $("run-timing").title = "";
+        view.steer = false;
+        timing.textContent = "";
+        timing.title = "";
         runStartedAt = at;
         lastRunTiming = undefined;
         clearInterval(runTick);
         if (Number.isFinite(at)) {
           runTick = setInterval(() => {
-            $("run-timing").textContent = formatDuration(Date.now() - at);
+            timing.textContent = formatDuration(Date.now() - at);
           }, 1000);
         }
-        state.run = data.id;
-        guidance.start(data.id, data.guidance ? data.guidance.mode : runtimeInfo().steeringMode);
-        workbench.browserRun?.(data.browser);
-        $("run-status").textContent = data.command ? `Running /${data.command.name}…`
-          : runtimeInfo().session === "vendor" ? `Opening ${runtimeInfo().label}…`
+        runs.delete(requestId);
+        view.id = data.id;
+        view.sessionId = data.sessionId ?? view.sessionId;
+        view.projectId = data.projectId ?? projectId;
+        view.kind = data.kind ?? "chat";
+        runs.set(data.id, view);
+        guidance.start(data.id, data.guidance ? data.guidance.mode : info.steeringMode);
+        if (data.browser?.available === false && data.browser.reason?.includes("Another conversation")) view.info = data.browser.reason;
+        if (visible()) {
+          renderRunNote();
+          workbench.browserRun?.(data.browser);
+        }
+        status.textContent = data.command ? `Running /${data.command.name}…`
+          : info.session === "vendor" ? `Opening ${info.label}…`
           : regenerating ? "Regenerating…" : "Starting…";
-        syncControls();
         renderSessions();
+        projectControls();
       } else if (type === "command_result") {
         sent = true;
+        if (!visible()) return;
         if (data.session) {
+          view.session = data.session;
+          view.sessionId = data.session.id;
           state.session = data.session;
           inheritDraft();
           $("breadcrumb").textContent = displayText(data.session.title);
@@ -3447,69 +3850,77 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         }
         notice(data.message);
       } else if (type === "session") {
+        view.sessionId = data;
         guidance.bind(data);
-        if (state.session?.id === data) return;
+        if (view.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
-        if (runtimeSelection) vendorDrafts.set(vendorKey(data), runtimeSelection);
-        state.session = { id: data, projectId, runtime, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
+        if (runtimeSelection) vendorDrafts.set(runtime + ":" + data + ":0", runtimeSelection);
+        view.session = { id: data, projectId, runtime, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
           settings: permission ? { permissionPreset: permission } : {} };
         inheritDraft();
-        state.sessions.unshift({ id: data, title: state.session.title, updatedAt: Date.now() });
+        if (projectId === activeProject()?.id && !state.sessions.some(item => item.id === data))
+          state.sessions.unshift({ id: data, title: view.session.title, updatedAt: Date.now() });
+        if (!visible()) { renderSessions(); syncControls(); return; }
+        state.session = view.session;
         renderSessions();
         $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
         syncControls(); // the new chat's run-safe actions become available
       } else if (type === "turn_start") {
         if (data.turnId) turns.begin(data.turnId, data.cause);
-        state.liveModel = null;
+        view.liveModel = null;
+        if (visible()) state.liveModel = null;
       } else if (type === "guidance") {
         guidance.event(data);
       } else if (type === "model_usage") {
-        state.liveModel = data;
+        view.liveModel = data;
         turns.model(turns.resolve(data.turnId), modelIdentity(null, data));
-        renderModel();
+        if (visible()) { state.liveModel = data; renderModel(); }
       } else if (type === "run_status") {
         if (data.phase === "retry") {
-          $("run-status").textContent = `Retrying in ${formatDuration(data.delayMs ?? 0)} · attempt ${Math.min(data.attempt + 1, data.maxAttempts)}/${data.maxAttempts}`;
-          $("run-status").dataset.state = "retry";
+          status.textContent = `Retrying in ${formatDuration(data.delayMs ?? 0)} · attempt ${Math.min(data.attempt + 1, data.maxAttempts)}/${data.maxAttempts}`;
+          status.dataset.state = "retry";
         } else if (data.phase === "request") {
-          $("run-status").textContent = data.attempt > 1
+          status.textContent = data.attempt > 1
             ? `Requesting again · attempt ${data.attempt}/${data.maxAttempts}`
             : "Waiting for the model…";
-          $("run-status").dataset.state = "active";
+          status.dataset.state = "active";
         }
       } else if (type === "steer_ready") {
-        state.steer = runtimeInfo().steering && guidance.mode !== null;
-        syncControls();
+        view.steer = info.steering && guidance.mode !== null;
+        projectControls();
       } else if (type === "steer_closed") {
-        state.steer = false;
-        syncControls();
+        view.steer = false;
+        projectControls();
       } else if (type === "runtime_activity") {
-        // The stream supplies names and snapshots. Keep concurrent starts separate.
-        const key = JSON.stringify([data.turnId, data.name]);
+        // Modern runtimes identify individual calls, including concurrent commands.
+        // Older producers only supply a name, so pair their events in order.
+        const key = data.id ? "id:" + data.id : JSON.stringify([data.turnId, data.name]);
         const queue = liveActivities.get(key) ?? [];
-        const done = /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
-        let tool = done ? queue.shift() : undefined;
+        const done = data.display ? data.display.status !== "running" : /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
+        let tool = done ? queue.shift() : data.id ? queue[0] : undefined;
         if (!tool) {
           tool = toolActivity(data);
+          runtimeRows.push(tool.row);
           append(tool.row, turns.resolve(data.turnId));
           if (!done) queue.push(tool);
         }
         liveActivities.set(key, queue);
-        tool.set(data.status, data.output, /failed|error/i.test(data.status));
-        $("run-status").textContent = `${data.name} · ${data.status}`;
+        if (data.display) tool.update(data.display);
+        else tool.set(data.status, data.output, /failed|error/i.test(data.status));
+        status.textContent = `${data.name} · ${data.status}`;
       } else if (type === "message_start") {
-        $("run-status").textContent = "Waiting for the model…";
+        status.textContent = "Waiting for the model…";
         pendingEntry(data.responseId, data.turnId);
       } else if (type === "message_reasoning") {
-        $("run-status").textContent = "Thinking about the answer…";
+        status.textContent = "Thinking about the answer…";
         const entry = pendingEntry(data.responseId);
         if (typeof data.text === "string" || typeof data.delta === "string") {
           entry.reasoning = data.text ?? ((entry.reasoning ?? "") + data.delta);
           scheduleRender();
         }
       } else if (type === "message_delta") {
-        $("run-status").textContent = "Writing the answer…";
+        status.textContent = "Writing the answer…";
         const entry = pendingEntry(data.responseId);
         entry.text = data.text ?? entry.text + data.delta;
         scheduleRender();
@@ -3526,29 +3937,32 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           acceptAttachments();
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
-          const follow = followingChat(scroll);
-          turns.user(data, messageNode(data));
+          const follow = visible() && followingChat(scroll);
+          turns.user(data, messageNode(data, view.session, info));
           if (follow) scroll.scrollTop = scroll.scrollHeight;
-          $("run-status").textContent = "Waiting for the model…";
+          status.textContent = "Waiting for the model…";
         } else if (data.role === "tool") {
           const turn = turns.resolve(data.turnId);
-          if (runtimeInfo().session === "vendor") {
-            if (!liveActivities.size) append(runtimeActivity(data), turn);
+          if (info.session === "vendor") {
+            if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
+            else if (data.id) {
+              for (const row of runtimeRows.splice(0)) row.dataset.activityKey = activityKey(data);
+            }
           } else {
-            const tool = getTool({ id: data.toolCallId, name: data.name }, turn);
-            if (!tool.finished || !tool.row.querySelector(".tool-result")) finishTool(tool, data.content, data.changes);
+            const tool = getTool({ id: data.toolCallId, name: data.name ?? data.display?.title }, turn);
+            if (!tool.finished || data.display) finishTool(tool, data.content, data.changes, data.display);
             else workbench.artifact(tool.row, data.changes);
           }
-          $("run-status").textContent = "Waiting for the model…";
+          status.textContent = "Waiting for the model…";
         } else {
           const entry = pending.get(data.responseId) ?? pending.get("delta");
           const turn = entry?.turn ?? turns.resolve(data.turnId);
-          turns.model(turn, modelIdentity(data, state.liveModel));
-          const node = messageNode(data);
+          turns.model(turn, modelIdentity(data, view.liveModel));
+          const node = messageNode(data, view.session, info);
           if (entry) {
             const open = reasoningState(entry.node);
             const scroll = $("scroll");
-            const follow = followingChat(scroll);
+            const follow = visible() && followingChat(scroll);
             pending.delete(data.responseId);
             pending.delete("delta");
             if (node) {
@@ -3561,31 +3975,37 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         }
       } else if (type === "tool_start") {
         const tool = getTool(data, turns.resolve(data.turnId), true);
-        tool.describe(data.args);
-        tool.set("Running");
-        $("run-status").textContent = toolPhase(data.name);
+        if (data.display) tool.update(data.display);
+        else {
+          tool.describe(data.args);
+          tool.set("Running");
+        }
+        status.textContent = toolPhase(data.name);
       } else if (type === "tool_end" || type === "tool_error") {
         const tool = getTool({ id: data.id, name: data.tool }, turns.resolve(data.turnId));
-        finishTool(tool, type === "tool_end" ? data.result : { error: data.error || "Tool failed", details: data.details });
-        $("run-status").textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
+        finishTool(tool, type === "tool_end" ? data.result : { error: data.error || "Tool failed", details: data.details }, undefined, data.display);
+        status.textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
       } else if (type === "approval") {
-        $("run-status").textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
-        $("run-status").dataset.state = "approval";
-        approvalTool = data.callId ? toolCalls.get(data.callId) : undefined;
-        approvalTool?.set("Waiting for approval");
-        approve(data);
-        append($("approval"), approvalTool?.turn ?? turns.resolve(data.turnId));
-        if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
-        $("approval").scrollIntoView({ block: "nearest" });
+        if (data.runId && data.runId !== view.id) return;
+        status.textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
+        status.dataset.state = "approval";
+        const tool = data.callId ? toolCalls.get(data.callId) : undefined;
+        tool?.set("Waiting for approval");
+        const panel = approve(data, view, clearApproval);
+        view.approvals.set(data.id, { panel, tool });
+        view.pendingApprovals = view.approvals.size;
+        append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
+        renderSessions();
+        syncControls();
+        if (visible()) {
+          if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
+          panel.scrollIntoView({ block: "nearest" });
+        }
       } else if (type === "approval_closed") {
-        if ($("approval").firstElementChild?.dataset.requestId !== String(data.id)) return;
-        if (approvalTool && !approvalTool.finished) approvalTool.set(data.allow ? "Running" : "Denied");
-        clearApproval();
-        if (data.reason === "expired") notice("The approval request expired after five minutes and was denied.");
-        $("run-status").dataset.state = "active";
-        $("run-status").textContent = data.allow ? "Running tool…" : "Continuing…";
+        clearApproval(data.id, data.allow);
+        if (data.reason === "expired") report("The approval request expired after five minutes and was denied.");
       } else if (type === "agent_started") {
-        state.agents.set(data.id, { ...data, at, session: state.session?.id, events: [] });
+        state.agents.set(data.id, { ...data, at, session: view.sessionId, events: [] });
         renderAgents();
       } else if (type === "agent_event") {
         const agent = state.agents.get(data.id);
@@ -3609,48 +4029,68 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         const agent = state.agents.get(data.id);
         state.agents.set(data.id, { ...agent, ...data, done: true });
         renderAgents();
+      } else if (type === "artifact" || type === "memory_draft") {
+        workbench.docs.event(type, data);
+        toolCalls.get(data.toolCallId)?.documentResult(type === "artifact"
+          ? { artifactId: data.artifact.id, title: data.artifact.title, action: data.action }
+          : { draftId: data.draft.id, title: data.draft.title });
+      } else if (type === "turn_limit") {
+        if (data.action === "continued") {
+          view.info = "Continued automatically (" + data.autoContinued + "/" + data.autoContinueLimit + ")";
+          if (visible()) renderRunNote();
+        }
       } else if (type === "result") {
         lastStopReason = data.stopReason;
         lastRunTiming = { durationMs: data.durationMs, firstTokenMs: data.firstTokenMs };
-        if (data.stopReason === "max-turns") notice("The run reached its model turn limit. Send /continue to keep going.");
-        if (data.stopReason === "truncated") notice("The response was truncated by the model output limit. Send /continue to ask for the rest.");
+        view.limit = resultLimit(data, runtime);
+        if (visible()) renderRunNote();
       } else if (type === "error") {
-        notice(typeof data === "string" ? data : pretty(data));
+        runFailed = true;
+        if (!view.limit) report(typeof data === "string" ? data : pretty(data));
       } else if (type === "variant_committed") {
         variantCommitted = true;
       } else if (type === "context") {
         if (data.kind === "rules_activated" && Array.isArray(data.rules)) {
-          $("run-status").textContent = `${data.rules.length} context rules activated`;
+          status.textContent = `${data.rules.length} context rules activated`;
         } else if (data.kind === "compaction" && Number.isInteger(data.dropped)) {
-          $("run-status").textContent = `Context compacted · ${data.dropped} messages excluded`;
+          status.textContent = `Context compacted · ${data.dropped} messages excluded`;
         }
       } else if (type === "finished") {
-        finished = true;
+        view.finished = finished = true;
         stopped = data.stopped || lastStopReason === "aborted";
-        state.steer = false;
+        view.steer = false;
         clearInterval(runTick);
         clearPending();
-        $("run-status").textContent = data.stopped || lastStopReason === "aborted" ? "Cancelled"
-          : lastStopReason === "max-turns" ? "Turn limit reached"
-          : lastStopReason === "truncated" ? "Response truncated"
-          : data.code || lastStopReason === "failed" ? "Run failed" : "Completed";
+        status.textContent = data.stopped || lastStopReason === "aborted" ? "Cancelled"
+          : view.limit?.kind === "context" ? "Context limit reached"
+          : view.limit?.kind === "turns" || lastStopReason === "max-turns" ? "Turn limit reached"
+          : view.limit?.kind === "output" || lastStopReason === "truncated" ? "Response truncated"
+          : runFailed || data.code !== 0 || lastStopReason === "failed" ? "Run failed" : "Completed";
         // Prefer the loop's measurement; fall back to the client-observed span
         // (which includes request and retry time) when the run failed early.
-        const timing = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at - runStartedAt } : undefined);
-        if (timing?.durationMs !== undefined) {
-          $("run-timing").textContent = formatDuration(timing.durationMs);
-          $("run-timing").title = timing.firstTokenMs !== undefined
-            ? `First token after ${formatDuration(timing.firstTokenMs)}`
+        const metrics = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at - runStartedAt } : undefined);
+        if (metrics?.durationMs !== undefined) {
+          timing.textContent = formatDuration(metrics.durationMs);
+          timing.title = metrics.firstTokenMs !== undefined
+            ? `First token after ${formatDuration(metrics.firstTokenMs)}`
             : "Total run time";
         }
       }
     });
     if (!finished) throw new Error("The connection closed before the run ended.");
   } catch (error) {
-    notice(error.message);
-    $("run-status").textContent = "Run interrupted";
+    if (["duplicate_request", "session_busy"].includes(error.code) && error.details?.runId) {
+      view.recover = error.details.runId;
+      status.textContent = "Checking run…";
+    } else {
+      const message = error.code === "run_limit" ? "Up to " + (error.details?.limit ?? state.runLimit ?? 3) +
+        " conversations can run at once. Stop one or wait." : error.message;
+      report(message);
+      view.info = message;
+      status.textContent = error.code === "run_limit" ? "Run limit reached" : "Run interrupted";
+    }
   } finally {
-    state.steer = false;
+    view.steer = false;
     clearInterval(runTick);
     let partial = "";
     let partialReasoning = "";
@@ -3659,50 +4099,73 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       if (entry.reasoning && !partialReasoning) partialReasoning = entry.reasoning;
     }
     clearPending();
-    clearApproval();
-    delete $("run-status").dataset.state;
+    for (const id of view.approvals.keys()) clearApproval(id);
+    delete status.dataset.state;
+    for (const queue of liveActivities.values()) {
+      for (const tool of queue) tool.set(stopped ? "Stopped" : "Interrupted");
+    }
     for (const tool of toolCalls.values()) {
       if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
-    state.run = null;
+    if (visible()) { state.run = null; state.steer = false; }
     const previewReply = preview?.querySelector(".assistant-response:last-of-type");
     const previewReasoning = reasoningState(previewReply);
     // Stop and delete: the chat is deleted once this run has ended.
-    const deletingRun = Boolean(state.session?.id) && state.session.id === state.stopDeleting;
+    const deletingRun = Boolean(view.sessionId) && view.sessionId === state.stopDeleting;
     try {
       if (deletingRun) {
         // The delete flow resets the chat when it completes.
-      } else if (state.session?.id) {
-        state.session = await request(`/api/sessions/${state.session.id}`);
-        if (sessionRuntime() && sent) {
+      } else if (view.sessionId) {
+        view.session = await request(`/api/sessions/${view.sessionId}`);
+        if (visible()) state.session = view.session;
+        if (visible() && sessionRuntime() && sent) {
           vendorDrafts.delete(vendorKey());
           state.catalog = null;
         }
-        if (chosenReasoning && state.session.settings?.reasoning === chosenReasoning) {
+        if (chosenReasoning && view.session.settings?.reasoning === chosenReasoning) {
           effort.drafts.delete(reasoningKey);
-          effort.drafts.delete(state.session.id);
+          effort.drafts.delete(view.sessionId);
         }
-        if (!sent && attachments.length && state.session.timeline?.some((item) =>
+        if (!sent && attachments.length && view.session.timeline?.some((item) =>
           item.role === "user" && item.attachments?.some(({ id }) => id === attachments[0].id))) {
           sent = true;
           acceptAttachments();
         }
-        const scroll = $("scroll");
-        const follow = !regenerating && followingChat(scroll);
-        const top = scroll.scrollTop;
-        renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined, stopped);
-        if (follow) scroll.scrollTop = scroll.scrollHeight;
-        else if (!regenerating) scroll.scrollTop = top;
-      } else state.session = previous;
-      state.liveModel = null;
-      if (finished && !deletingRun) await threads.shown();
-      if (!deletingRun) await refreshSessions();
-      if (state.view === "agents") {
-        await refreshAgents();
+        if (visible()) {
+          const scroll = $("scroll");
+          const follow = !regenerating && followingChat(scroll);
+          const top = scroll.scrollTop;
+          renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined, stopped);
+          if (follow) scroll.scrollTop = scroll.scrollHeight;
+          else if (!regenerating) scroll.scrollTop = top;
+        }
       }
-    } catch (error) { notice(error.message); }
+      if (visible() && finished && !deletingRun) await threads.shown();
+      if (!deletingRun) await refreshSessions();
+      if (state.view === "agents") await refreshAgents();
+    } catch (error) { report(error.message); }
+    runs.delete(view.id ?? requestId);
+    view.running = false;
+    view.stopping = false;
+    if (visible()) state.run = null;
+    if (finished) view.info = "";
+    if (view.sessionId && !deletingRun && !view.recover) outcomes.set(view.sessionId, {
+      status: status.textContent, limit: view.limit, error: view.error, info: view.info, timing: timing.textContent,
+    });
     guidance.end(stopped);
-    if (!sent && !continueSession && !$("prompt").value) $("prompt").value = prompt;
+    if (!sent && !continueSession && !view.recover && !(finished && prompt === "/continue")) {
+      if (visible() && !$("prompt").value) $("prompt").value = prompt;
+      else if (!visible() && !state.drafts.has(draftKey)) state.drafts.set(draftKey, prompt);
+    }
+    if (view.recover) {
+      if (visible()) state.busy = false;
+      await restoreRuns(visible() ? view.recover : undefined);
+      if (visible()) status.textContent = "Already submitted";
+    }
+    renderSessions();
+    if (!visible()) { syncControls(); return; }
+    state.liveModel = null;
+    renderRunNote();
     preview?.remove();
     if (partial && !regenerating) append(activity("Partial reply / Interrupted", partial));
     if (partialReasoning && !regenerating) append(reasoningBlock(partialReasoning, { interrupted: true }));
@@ -3757,7 +4220,7 @@ for (const nav of document.querySelectorAll("[data-view]")) nav.onclick = () => 
 $("back-to-chat").onclick = () => show("chat");
 addEventListener("popstate", () => show(location.hash.slice(1) || "chat", { push: false }));
 $("menu").onclick = () => $("menu").setAttribute("aria-expanded", $("sidebar").classList.toggle("open"));
-$("new").onclick = newChat;
+$("new").onclick = () => newChat();
 $("search").oninput = renderSessions;
 $("reasoning-mode").onchange = async () => {
   const chosen = $("reasoning-mode").value;
@@ -3989,7 +4452,9 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-$("add-skill").onclick = () => skillDialog();
+const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state,
+  changed() { state.commandsKey = ""; void loadCommands(); },
+});
 $("import-skill").onclick = importSkill;
 $("add-hook").onclick = () => hookDialog();
 $("discover").onclick = () => void discover();
@@ -4007,8 +4472,14 @@ $("composer").onsubmit = (event) => {
 };
 $("stop").onclick = async () => {
   $("stop").disabled = true;
-  try { await request("/api/stop", "POST", { id: state.run }); }
-  catch (error) { notice(error.message); $("stop").disabled = false; }
+  const view = currentView;
+  view.stopping = true;
+  try { await request("/api/stop", "POST", { id: view.id }); }
+  catch (error) {
+    view.stopping = false;
+    runNotice(view, error.message);
+    if (currentView === view) $("stop").disabled = false;
+  }
 };
 $("rename").onclick = () => {
   const { title, id } = state.session;
@@ -4149,7 +4620,7 @@ document.addEventListener("keydown", (event) => {
     $("menu").focus();
   }
   if (!(event.ctrlKey || event.metaKey)) return;
-  if (event.key.toLowerCase() === "n") { event.preventDefault(); newChat(); }
+  if (event.key.toLowerCase() === "n") { event.preventDefault(); if (!event.repeat) void newChat(true); }
   if (event.key.toLowerCase() === "k") {
     event.preventDefault();
     if (getComputedStyle($("menu")).display !== "none" && !$("sidebar").classList.contains("open")) $("menu").click();
@@ -4157,7 +4628,11 @@ document.addEventListener("keydown", (event) => {
     $("search").select();
   }
 });
+let composing = false;
+document.addEventListener("compositionstart", () => { composing = true; });
+document.addEventListener("compositionend", () => { composing = false; });
 $("prompt").addEventListener("keydown", (event) => {
+  if (composing || event.isComposing || event.keyCode === 229 || (event.shiftKey && event.key === "Enter")) return;
   if (mentions.range) {
     if (event.key === "Escape") { event.preventDefault(); closeMentions(); return; }
     if (event.key === "Enter" || event.key === "Tab") {
@@ -4194,12 +4669,24 @@ $("prompt").addEventListener("keydown", (event) => {
     }
     if (event.key === "Escape") { event.preventDefault(); closeSlash(); return; }
   }
-  if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || (state.busy && !state.steer)) return;
-  const modified = event.ctrlKey || event.metaKey;
-  if (modified !== Boolean(state.boot?.defaults.enterToSend)) {
-    event.preventDefault();
-    $("composer").requestSubmit();
-  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || composing || event.keyCode === 229 ||
+      event.shiftKey || event.altKey || state.view !== "chat" || (state.busy && !state.steer)) return;
+  if ((event.ctrlKey || event.metaKey) === Boolean(state.boot?.defaults.enterToSend)) return;
+  const target = event.target instanceof Element ? event.target : document.activeElement;
+  const inPrompt = target === $("prompt");
+  if (document.querySelector("dialog[open], details.session-menu[open], [role=dialog]:not([hidden])") ||
+      transientMenus.some(menu => menu.open) || $("sidebar").classList.contains("open")) return;
+  if (!inPrompt && (target.isContentEditable || target.closest(
+    "input, textarea, select, button, a, summary, form, menu, [role=button], [role=menu], [role=menuitem], [role=textbox], #workbench, #approval"
+  ) || slash.open || mentions.range || $("approval").childElementCount ||
+    (innerWidth <= 1024 && !$("workbench").hidden))) return;
+  if (event.repeat) { event.preventDefault(); return; }
+  syncDraft();
+  if ($("send").disabled || (!$("prompt").value.trim() && (state.steer || !pendingAttachments().length))) return;
+  event.preventDefault();
+  $("composer").requestSubmit();
 });
 document.addEventListener("click", (event) => {
   for (const menu of transientMenus) {
@@ -4224,9 +4711,23 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
+  documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
+    openNote(id, name) {
+      if (innerWidth <= 1024) $("workbench-close").click();
+      show("memory");
+      void readNote(id, name);
+    },
+  },
   syncProject: () => changeProject(),
   chat: {
     stream,
+    selection() {
+      if (!providerRuntime() || state.session?.settings?.model) return;
+      const provider = $("provider").value;
+      const model = $("model").value;
+      if (provider && model) return { provider, model };
+    },
+    enterToSend: () => state.boot?.defaults.enterToSend,
     lock(active) {
       if (active) state.tracking++;
       state.busy = active;
@@ -4272,7 +4773,7 @@ document.addEventListener("contextmenu", (event) => {
 });
 
 void reloadBoot().then(async () => {
-  await Promise.all([refreshSessions(), refreshMemory()]);
+  await Promise.all([refreshSessions(), refreshMemory(), restoreRuns()]);
   const initial = location.hash.slice(1);
   if (initial && initial !== "chat") show(initial, { push: false });
 }).catch((error) => notice(error.message));

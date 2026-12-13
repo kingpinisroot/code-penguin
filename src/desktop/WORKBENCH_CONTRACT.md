@@ -436,6 +436,10 @@ type WorkbenchEvent = { projectId: string; seq: number } & (
   | { type: "git_changed" }
   | { type: "watch_status"; watchedDirectories: number; limited: boolean; degraded: boolean }
   | { type: "active_project_changed"; activeProjectId: string | null }
+  | { type: "artifact_changed"; action: "created" | "updated" | "removed"; sessionId: string; artifactId: string;
+      revision?: number; title?: string; updatedBy?: "agent" | "user" }
+  | { type: "memory_draft_changed"; action: "proposed" | "accepted" | "dismissed"; draftId: string;
+      status: "pending" | "accepted" | "dismissed"; title: string }
   | { type: "ping" }
   | { type: "closed"; reason: "workspace_removed" | "project_removed" | "workspace_changed" | "shutdown" }
 );
@@ -448,6 +452,8 @@ type WorkbenchEvent = { projectId: string; seq: number } & (
 | `git_changed` | The index, `HEAD` or a local branch changed, for example after `git add`, a commit or a checkout outside the app. Refresh Git status, open diffs, the changeset and history. |
 | `watch_status` | `limited` became true (the 2000-folder cap or the OS watch limit was reached; some folders are not watched) or `degraded` became true (a watcher failed). Keep the stream, but show manual refresh, and refresh on focus. |
 | `active_project_changed` | The active project changed. This stream keeps watching its own project; switch streams if the workbench follows the active project. Reveal/open only work for the active project. |
+| `artifact_changed` | An artifact of a conversation in this project changed, by the agent or through the API. Refetch it if it is open (`GET /api/sessions/:sessionId/artifacts/:artifactId`); `removed` has no revision. See `ARTIFACTS_CONTRACT.md`. |
+| `memory_draft_changed` | A memory draft of this project was proposed, accepted or dismissed. Refresh the drafts list or badge. See `MEMORY_DRAFTS_CONTRACT.md`. |
 | `ping` | Keep-alive every 25 s. Treat 60 s without any line as a dead connection. |
 | `closed` | Last event before the server ends the stream. `workspace_removed`: the folder was deleted. `project_removed`: the project was deleted. `workspace_changed`: the project now points to another folder; reconnect. `shutdown`: the app is closing. |
 
@@ -466,6 +472,8 @@ Streams for the same workspace share one set of watchers. Watchers are released 
 A 429 means other streams are still open; close unused ones and retry with backoff. A 503 `watch_unavailable` means live refresh is not possible for this workspace; fall back to manual refresh.
 
 ## Inline change artifacts in chat
+
+"Change artifacts" are the per-tool-call diffs described here. They are unrelated to conversation artifacts (`ARTIFACTS_CONTRACT.md`): a changed file never becomes a conversation artifact.
 
 When the agent changes files with the built-in `writeFile`, `editFile` or `applyPatch` tools, the tool result message carries a structured, bounded diff of what actually changed on disk. It is computed from before and after snapshots of each target file, not from the tool's arguments, so it shows the real result: a failed or refused call has no artifact.
 
@@ -612,7 +620,7 @@ interface BrowserState {
 interface BrowserBounds { x: number; y: number; width: number; height: number }
 ```
 
-`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`.
+`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`. Screenshots of this view (`browserScreenshot`) are described in `BROWSER_AGENT_CONTRACT.md` under "Screenshots". The sidechat is in `SIDECHAT_CONTRACT.md`, and the compact tool-call `display` in `TOOL_EVENTS_CONTRACT.md`.
 
 **URL rules for `navigate`.** Input is trimmed and may not contain whitespace or be longer than 8192 characters. The scheme is added when missing:
 

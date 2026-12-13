@@ -132,6 +132,8 @@ export const codexRuntime = defineRuntime({
           }
           turn.onEvent({ type: "activity", id, name: string(item.tool) || kind,
             status: string(item.status) || (method === "item/started" ? "in progress" : "completed"),
+            ...(kind === "commandExecution" && string(item.command) ? { command: string(item.command) } : {}),
+            ...(kind === "commandExecution" && Number.isInteger(item.exitCode) ? { exitCode: item.exitCode as number } : {}),
             output: string(item.aggregatedOutput) || array(object(item.result).content).map(object)
               .filter(({ type }) => type === "text").map(({ text }) => string(text)).join("\n") || undefined });
         }
@@ -176,7 +178,11 @@ export const codexRuntime = defineRuntime({
       turn.signal.throwIfAborted();
       // Keep approvals off during thread setup. Enable interactive requests only
       // for an identified turn after validating the returned sandbox.
-      const sessionOptions = { cwd: turn.cwd, sandbox, ...(model ? { model } : {}),
+      const sessionOptions = { cwd: turn.cwd, sandbox,
+        ...(turn.policy === "workspace-write"
+          ? { config: { sandbox_workspace_write: { writable_roots: [turn.cwd] } } }
+          : {}),
+        ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };
       const opened = turn.threadId
         ? await rpc.request("thread/resume", { ...sessionOptions, threadId: turn.threadId, excludeTurns: !turn.previousTurnId })

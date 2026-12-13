@@ -3,16 +3,18 @@ const reasons = {
   run_completed: "Run ended before delivery", run_failed: "Run failed",
 };
 
-export function guidanceQueue({ $, el, button, state, request, notice, syncDraft }) {
+export function guidanceQueue({ $, el, button, state, request, notice, syncDraft, cards }) {
   // Unsent text stays local to the chat. Only the server's committed user
   // message belongs in the transcript.
-  const cards = new Map();
   const tray = $("guidance");
   let active;
   function show() {
     for (const card of cards.values()) {
       card.node.hidden = card.session !== state.session?.id;
       if (card.retry) card.retry.disabled = state.busy;
+    }
+    for (const node of tray.querySelectorAll("[data-status=sending]")) {
+      node.hidden = node.dataset.session !== (state.session?.id ?? "");
     }
     tray.hidden = !tray.querySelector(":scope > :not([hidden])");
   }
@@ -91,6 +93,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, syncDraft
       // The cancellation ID arrives in either the stream or the POST reply.
       run.sendingNode = el("article", undefined, "guidance-message");
       run.sendingNode.dataset.status = "sending";
+      run.sendingNode.dataset.session = run.session ?? "";
       run.sendingNode.append(el("p", text), el("small", "Submitting guidance…"));
       tray.append(run.sendingNode);
       show();
@@ -104,6 +107,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, syncDraft
           reason: run.closed ? "run_completed" : undefined });
       } else notice("Sent to the running turn");
       if (state.session?.id === run.session && $("prompt").value.trim() === text) $("prompt").value = "";
+      else if (state.drafts.get(run.session)?.trim() === text) state.drafts.delete(run.session);
     } catch (error) {
       notice(error.code === "guidance_queue_full" ? "Guidance queue full. Wait or cancel a queued message." : error.message);
     } finally {
@@ -122,6 +126,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, syncDraft
     bind(session) {
       if (!active) return;
       active.session = session;
+      if (active.sendingNode) active.sendingNode.dataset.session = session;
       for (const card of cards.values()) if (card.run === active) card.session = session;
       show();
     },

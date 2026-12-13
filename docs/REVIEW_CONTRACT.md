@@ -390,7 +390,7 @@ interface ReviewLimits {
 
 ## Cancellation and concurrency
 
-A review uses the same single run slot as chat runs in a desktop window. While it runs, `/api/run` and other mutations return 409, and a review cannot start while a chat run is active. The review also holds the chat's run lease, so another window cannot run in the same chat.
+A review is a run of its chat (`kind: "review"` in `GET /api/runs`). It counts toward the window's concurrent-run limit (429 `run_limit`), and while it runs, other runs and history changes in the same chat return 409 `session_busy`. Other chats can run at the same time. The review also holds the chat's run lease, so another window cannot run in the same chat. See `src/desktop/CONCURRENT_RUNS_CONTRACT.md`.
 
 To stop a review, call `POST /api/stop` with `{ id: started.data.id }`. Closing the stream also stops it. Either way the reviewer is aborted, accepted findings are saved with `status: "cancelled"`, and the stream ends with `review` and `finished { stopped: true }` if it is still open.
 

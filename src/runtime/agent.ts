@@ -50,7 +50,21 @@ export interface RuntimeTerminal {
   code: number;
   error?: string;
   stopReason?: "max-turns" | "truncated";
+  /** The limit that ended the run, when one did. See src/desktop/TURN_LIMIT_CONTRACT.md. */
+  limit?: RunLimit;
 }
+
+/**
+ * A limit that ended a run. `application` limits are Penguin safety bounds and
+ * can be continued; `provider` limits come from the model service or vendor
+ * runtime. A context limit cannot be continued until the history shrinks.
+ */
+export type RunLimit =
+  | { kind: "turns"; source: "application"; continuable: true; turns: number; maxTurns: number; segmentTurns: number;
+    autoContinued: number; autoContinueLimit: number; skippedToolCalls: number }
+  | { kind: "turns"; source: "provider"; continuable: true }
+  | { kind: "output"; source: "provider"; continuable: true }
+  | { kind: "context"; source: "provider"; continuable: false };
 export type RuntimeInteraction = ToolApprovalRequest & {
   kind: "input" | "elicitation" | "permission";
 };
@@ -71,6 +85,8 @@ export type RuntimeEvent =
   | { type: "notice"; name: string; data: unknown }
   | { type: "text" | "reasoning"; delta: string; turn?: number; snapshot?: boolean }
   | { type: "activity"; id: string; name: string; status: string; output?: string;
+      /** Shell command text and exit code, for command activities. */
+      command?: string; exitCode?: number | null;
       nativeEvent?: { type: string; data: unknown } }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };

@@ -6,7 +6,7 @@
 // conversation into that shape.
 
 import { anthropicCacheUsage, parseRateLimitHeaders, withRateLimits } from "./usage.js";
-import { attachedImages } from "./images.js";
+import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning } from "./provider.js";
 import type {
   ChatMessage,
@@ -105,7 +105,7 @@ export class AnthropicProvider implements LlmProvider {
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
     const model = req.model ?? this.defaultModel;
-    const { system, messages } = buildWireConversation(req.messages, await attachedImages(req.messages));
+    const { system, messages } = buildWireConversation(req.messages, await attachedImages(req.messages), inlineImages(req.messages));
     if (messages.length === 0) {
       throw new ProviderResponseError(
         "Anthropic: at least one non-system message is required",
@@ -263,7 +263,8 @@ export class AnthropicProvider implements LlmProvider {
  * - assistant tool calls become `tool_use` blocks,
  * - tool messages become `tool_result` blocks inside a user turn.
  */
-function buildWireConversation(messages: ChatMessage[], images: Awaited<ReturnType<typeof attachedImages>>): {
+function buildWireConversation(messages: ChatMessage[], images: Awaited<ReturnType<typeof attachedImages>>,
+  toolImages: ReturnType<typeof inlineImages> = new Map()): {
   system: string | undefined;
   messages: WireMessage[];
 } {
@@ -277,7 +278,7 @@ function buildWireConversation(messages: ChatMessage[], images: Awaited<ReturnTy
     }
 
     const role: "user" | "assistant" = message.role === "assistant" ? "assistant" : "user";
-    const blocks = toContentBlocks(message, images.get(message));
+    const blocks = toContentBlocks(message, images.get(message) ?? toolImages.get(message));
     if (blocks.length === 0) continue;
 
     const last = wire[wire.length - 1];
@@ -308,11 +309,15 @@ function toContentBlocks(message: ChatMessage, images: Array<{ mimeType: string;
   }
 
   if (message.role === "tool") {
+    // Tool results may carry images (browser screenshots) as content blocks.
     return [
       {
         type: "tool_result",
         tool_use_id: message.toolCallId ?? "",
-        content: message.content,
+        content: images.length ? [
+          { type: "text", text: message.content },
+          ...images.map(({ mimeType, base64 }) => ({ type: "image", source: { type: "base64", media_type: mimeType, data: base64 } })),
+        ] : message.content,
       },
     ];
   }

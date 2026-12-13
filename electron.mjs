@@ -6,7 +6,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BROWSER_PARTITION, BrowserAgent, cleanProviderSelections, isAllowedBrowserRequest, isAllowedBrowserUrl, migrateProviderPreferences,
+  BROWSER_PARTITION, BrowserAgent, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
+  mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, storedMcpOAuth,
   normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
   updateProviderProfile,
 } from "./dist/desktop/server.mjs";
@@ -217,6 +218,19 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
       contents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
     },
     blockedOrigins: () => blockedOrigins(),
+    // Pixels of the view the user sees; never a second browser or an offscreen copy.
+    async capture() {
+      const contents = web();
+      if (!contents || !contents.getURL()) throw new Error("The browser has no page yet.");
+      const image = await contents.capturePage();
+      if (image.isEmpty()) throw new Error("The browser returned an empty capture.");
+      const { width, height } = image.getSize();
+      return {
+        width, height,
+        encode: (w, h, quality) => (w === width && h === height ? image : image.resize({ width: w, height: h, quality: "good" }))
+          .toJPEG(quality),
+      };
+    },
   };
   agent = new BrowserAgent({ page, onChange: emit });
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
@@ -296,6 +310,27 @@ else {
       prefs = value;
     }
     if (migrateProviderPreferences(prefs)) await persist(prefs);
+    {
+      // MCP servers are user-level: move workspace-bound entries to the profile.
+      // Grants first, so a failed write only repeats an idempotent migration.
+      const migrated = structuredClone(prefs);
+      const result = migrateMcpPreferences(migrated);
+      if (result.changed) {
+        await grantMcpServers(penguinHome, result.grants);
+        await persist(migrated);
+      }
+    }
+    {
+      // Desktop skills no longer replace the configured list, and activation
+      // is global. Record disabled and removed skills first, so a failed write
+      // only repeats an idempotent migration.
+      const migrated = structuredClone(prefs);
+      const result = migrateSkillPreferences(migrated);
+      if (result.changed) {
+        await migrateSkillActivation(penguinHome, result.disabled);
+        await persist(migrated);
+      }
+    }
     const keyStorage = () => safeStorage.isEncryptionAvailable() &&
       !["basic_text", "unknown"].includes(safeStorage.getSelectedStorageBackend());
     const identifier = /^[a-z0-9][a-z0-9_-]{0,62}$/i;
@@ -345,7 +380,10 @@ else {
             systemColor: prefs.appearance?.systemColor ?? "penguin",
             palette: normalizePalette(prefs.appearance?.palette),
           },
-          mcp: prefs.mcp?.[workspace],
+          ...(() => {
+            const { servers, scopes } = desktopMcpServers(prefs, workspace);
+            return Object.keys(servers).length ? { mcp: servers, mcpScopes: scopes } : {};
+          })(),
           skills: prefs.skills,
           hooks: prefs.hooks,
           activeProjectId: prefs.activeProjectId,
@@ -360,13 +398,15 @@ else {
         return safeStorage.decryptString(Buffer.from(encrypted, "base64"));
       },
       async mcpAuthToken(serverName, workspace = prefs.workspace) {
-        const server = prefs.mcp?.[workspace]?.[serverName];
+        const scope = mcpServerScope(prefs, serverName, workspace);
+        const server = scope === "project" ? prefs.mcp[workspace][serverName] : scope ? prefs.mcpServers[serverName] : undefined;
         if (!server?.authToken) return undefined;
         if (!keyStorage()) throw new Error("Unlock the desktop keyring to use the saved MCP auth token.");
         return safeStorage.decryptString(Buffer.from(server.authToken, "base64"));
       },
       async mcpOAuth(serverName, workspace = prefs.workspace) {
-        const saved = prefs.mcpOAuth?.[workspace]?.[serverName];
+        // Credentials follow the server's definition: the user profile for global servers.
+        const saved = storedMcpOAuth(prefs, serverName, workspace);
         if (!saved?.encrypted) return undefined;
         if (!keyStorage()) throw new Error("Unlock the desktop keyring to use the saved OAuth token.");
         let secrets;
@@ -377,14 +417,21 @@ else {
       async saveMcpOAuth(serverName, tokens, workspace = prefs.workspace) {
         const name = field(serverName, 63);
         const next = structuredClone(prefs);
-        const servers = next.mcpOAuth?.[workspace] ?? {};
-        if (tokens === null) {
-          delete servers[name];
-          if (next.mcpOAuth) {
+        // Legacy workspace-bound servers keep their credential there; all others are user-level.
+        const projectScoped = mcpServerScope(next, name, workspace) === "project";
+        const servers = projectScoped ? next.mcpOAuth?.[workspace] ?? {} : next.mcpServerOAuth ?? {};
+        const store = () => {
+          if (projectScoped) {
+            next.mcpOAuth ??= {};
             if (Object.keys(servers).length) next.mcpOAuth[workspace] = servers;
             else delete next.mcpOAuth[workspace];
             if (!Object.keys(next.mcpOAuth).length) delete next.mcpOAuth;
-          }
+          } else if (Object.keys(servers).length) next.mcpServerOAuth = servers;
+          else delete next.mcpServerOAuth;
+        };
+        if (tokens === null) {
+          delete servers[name];
+          store();
           await persist(next);
           return;
         }
@@ -405,8 +452,7 @@ else {
           ...(tokens.resource ? { resource: field(tokens.resource, 2_000) } : {}),
           ...(tokens.authorizationServer ? { authorizationServer: field(tokens.authorizationServer, 2_000) } : {}),
         };
-        next.mcpOAuth ??= {};
-        next.mcpOAuth[workspace] = servers;
+        store();
         await persist(next);
       },
       async save(update, workspace, config) {
@@ -463,16 +509,19 @@ else {
           // legacy value untouched when the form does not send one.
           const permission = update.permission === undefined ? next.defaults?.permission ?? "" : field(update.permission);
           const maxTurns = field(update.maxTurns);
+          // Automatic continuations at the turn limit; absent keeps the saved value.
+          const autoContinue = update.autoContinue === undefined ? next.defaults?.autoContinue ?? "" : field(update.autoContinue);
           const provider = field(update.provider);
           const model = field(update.model);
           if (!["", "default", "plan", "accept-edits", "bypass"].includes(permission) ||
-              (maxTurns && (!/^\d+$/.test(maxTurns) || +maxTurns < 1 || +maxTurns > 500))) {
+              (maxTurns && (!/^\d+$/.test(maxTurns) || +maxTurns < 1 || +maxTurns > 500)) ||
+              (autoContinue && (!/^\d+$/.test(autoContinue) || +autoContinue > 10))) {
             throw new Error("Choose a supported permission mode and turn limit.");
           }
           if (provider && !prefs.providers?.some((item) => item.id === provider && item.models.includes(model))) {
             throw new Error("Choose a saved provider and model.");
           }
-          next.defaults = { ...next.defaults, provider, model: provider ? model : "", maxTurns,
+          next.defaults = { ...next.defaults, provider, model: provider ? model : "", maxTurns, autoContinue,
             ...(update.permission === undefined ? {} : { permission }) };
         } else if (update.kind === "permissionPreset") {
           const preset = field(update.preset);
@@ -537,9 +586,14 @@ else {
         } else if (["mcp", "removeMcp", "toggleMcp"].includes(update.kind)) {
           const name = field(update.name, 63);
           if (!identifier.test(name) || ["constructor", "prototype"].includes(name)) throw new Error("Use letters, numbers, underscores or hyphens for the server name.");
-          next.mcp ??= {};
-          const servers = next.mcp[workspace] ??= {};
-          if (update.kind === "removeMcp") delete servers[name];
+          // New servers are user-level; a legacy workspace-bound entry is edited in place.
+          const projectScoped = mcpServerScope(next, name, workspace) === "project";
+          const servers = projectScoped ? next.mcp[workspace] : (next.mcpServers ??= {});
+          if (update.kind === "removeMcp") {
+            delete servers[name];
+            if (projectScoped && !Object.keys(servers).length) delete next.mcp[workspace];
+            if (next.mcp && !Object.keys(next.mcp).length) delete next.mcp;
+          }
           else if (update.kind === "toggleMcp") {
             if (!Object.hasOwn(servers, name)) throw new Error("This server is managed by the harness configuration.");
             servers[name].disabled = !servers[name].disabled;
@@ -552,7 +606,9 @@ else {
             const url = transport === "http" ? endpoint(update.url, true) : undefined;
             const serverConfig = transport === "http"
               ? { transport, url, disabled: update.disabled === true }
-              : { transport, command, args, cwd: workspace, disabled: update.disabled === true };
+              // A global stdio server starts in the workspace of the run that uses it.
+              : { transport, command, args, ...(projectScoped ? { cwd: workspace } : servers[name]?.cwd ? { cwd: servers[name].cwd } : {}),
+                disabled: update.disabled === true };
             if (transport === "http") {
               const oauthProvided = Object.hasOwn(update, "oauthClientId") || Object.hasOwn(update, "oauthScopes");
               const clientId = field(update.oauthClientId ?? "", 200);
@@ -608,11 +664,13 @@ else {
         } else if (["skill", "removeSkill", "toggleSkill"].includes(update.kind)) {
           const id = field(update.id, 63);
           if (!/^[a-z0-9-]+$/.test(id)) throw new Error("Skill ID must be lowercase letters, numbers, and hyphens only.");
-          next.skills ??= structuredClone(config?.skills ?? []);
+          // The profile holds only the user's own skills; configured and built-in ones stay where they are.
+          next.skills ??= [];
           const skills = next.skills;
           const index = skills.findIndex((item) => item.id === id);
           if (update.kind === "removeSkill") {
             if (index >= 0) skills.splice(index, 1);
+            if (!skills.length) delete next.skills;
           } else if (update.kind === "toggleSkill") {
             if (index >= 0) skills[index].enabled = skills[index].enabled === false;
           } else {

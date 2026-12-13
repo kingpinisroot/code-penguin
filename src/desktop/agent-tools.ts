@@ -1,0 +1,111 @@
+// Desktop tools for native chat runs: artifactWrite and proposeMemory.
+// Both write only application-managed records that the user reviews. See
+// src/desktop/ARTIFACTS_CONTRACT.md and src/desktop/MEMORY_DRAFTS_CONTRACT.md.
+import type { HostToolProvider } from "../core/loop.js";
+import type { ToolSpec } from "../tools/types.js";
+import { ARTIFACT_LIMITS, type Artifact, type ArtifactStore } from "./artifacts.js";
+import { MEMORY_DRAFT_LIMITS, type MemoryDraft, type MemoryDraftStore } from "./memory-drafts.js";
+import { RequestError } from "./request.js";
+
+export const ARTIFACT_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "artifactWrite",
+  description: "Create or update an artifact: a standalone document shown to the user beside this conversation, such as a report, " +
+    "plan, specification or longer write-up. Use it only when the user asks for a document or when the answer is a substantial " +
+    "deliverable they will want to keep or reuse. Do not use it for short answers or to mirror workspace files; change files with " +
+    "the file tools instead. Omit artifactId to create one; pass the artifactId from an earlier result to replace that artifact's " +
+    `title and content. Content is Markdown (format "markdown") or source text (format "code"), at most ${ARTIFACT_LIMITS.contentBytes / 1024} KiB.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      artifactId: { type: "string", description: "Artifact to update, from an earlier artifactWrite result. Omit to create a new artifact." },
+      title: { type: "string", description: `Short title, up to ${ARTIFACT_LIMITS.titleChars} characters.` },
+      content: { type: "string", description: "The complete content. An update replaces the previous content." },
+      format: { type: "string", enum: ["markdown", "code"], description: "Defaults to markdown when creating." },
+      language: { type: "string", description: "Code artifacts only: language name such as typescript." },
+    },
+    required: ["title", "content"],
+    additionalProperties: false,
+  },
+});
+
+export const MEMORY_DRAFT_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "proposeMemory",
+  description: "Propose a project memory note for the user to review. This does not save anything: the note is written to project " +
+    "memory only if the user accepts it. Propose durable facts about this project, such as conventions, architecture decisions or " +
+    "recurring commands, that would help in future conversations. Never include secrets, credentials or personal data, and do not " +
+    "propose conversation summaries. Do not propose a note again after the user dismissed it. " +
+    `At most ${MEMORY_DRAFT_LIMITS.perRun} proposals per run.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: `Short title, up to ${MEMORY_DRAFT_LIMITS.titleChars} characters.` },
+      content: { type: "string", description: `The note in Markdown, at most ${MEMORY_DRAFT_LIMITS.contentBytes / 1024} KiB.` },
+      reason: { type: "string", description: `Why this is worth remembering, in one sentence (up to ${MEMORY_DRAFT_LIMITS.reasonChars} characters).` },
+    },
+    required: ["title", "content", "reason"],
+    additionalProperties: false,
+  },
+});
+
+export interface DesktopToolBinding {
+  runId: string;
+  projectId: string;
+  /** The project's workspace for memory, or null when it has none. */
+  memoryWorkspace: string | null;
+  /** The conversation, once it has been saved. */
+  sessionId(): string | undefined;
+  artifacts: ArtifactStore;
+  drafts: MemoryDraftStore;
+  onArtifact(action: "created" | "updated", artifact: Artifact, toolCallId: string): void;
+  onDraft(draft: MemoryDraft, duplicate: boolean, toolCallId: string): void;
+}
+
+/** Turn API errors into tool errors that keep their stable code. */
+function toolFailure(error: unknown): never {
+  if (error instanceof RequestError) throw new Error(error.code ? `${error.code}: ${error.message}` : error.message);
+  throw error;
+}
+
+/** Tools for one native chat run. Counters are per run. */
+export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
+  let created = 0;
+  let proposed = 0;
+  return {
+    specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC],
+    async execute(name, args, { signal, callId }) {
+      if (signal?.aborted) throw new Error("Run stopped");
+      try {
+        if (name === "artifactWrite") {
+          const sessionId = binding.sessionId();
+          if (!sessionId) throw new Error("This conversation has not been saved yet, so it cannot hold artifacts.");
+          if (args.artifactId !== undefined) {
+            if (typeof args.artifactId !== "string") throw new RequestError(400, "artifactId must be text.", "invalid_parameter");
+            const artifact = await binding.artifacts.update(sessionId, args.artifactId,
+              { title: args.title, content: args.content, language: args.language, format: undefined }, "agent");
+            binding.onArtifact("updated", artifact, callId);
+            return { artifactId: artifact.id, action: "updated", revision: artifact.revision, title: artifact.title, bytes: artifact.bytes };
+          }
+          if (created >= ARTIFACT_LIMITS.createsPerRun) {
+            throw new RequestError(409, `A run can create ${ARTIFACT_LIMITS.createsPerRun} artifacts. Update an existing one instead.`, "run_artifact_limit");
+          }
+          const artifact = await binding.artifacts.create(sessionId, args, { kind: "agent", runId: binding.runId, toolCallId: callId });
+          created += 1;
+          binding.onArtifact("created", artifact, callId);
+          return { artifactId: artifact.id, action: "created", revision: artifact.revision, title: artifact.title, bytes: artifact.bytes };
+        }
+        if (name === "proposeMemory") {
+          if (proposed >= MEMORY_DRAFT_LIMITS.perRun) {
+            throw new RequestError(409, `A run can propose ${MEMORY_DRAFT_LIMITS.perRun} memory drafts.`, "run_draft_limit");
+          }
+          const { draft, duplicate } = await binding.drafts.propose(binding.projectId, binding.memoryWorkspace, args,
+            { sessionId: binding.sessionId(), runId: binding.runId });
+          if (!duplicate) proposed += 1;
+          binding.onDraft(draft, duplicate, callId);
+          return { draftId: draft.id, status: draft.status, duplicate,
+            note: "Saved as a draft for the user to review. Project memory is unchanged until the user accepts it." };
+        }
+      } catch (error) { toolFailure(error); }
+      throw new Error(`Unknown tool: ${name}`);
+    },
+  };
+}

@@ -1,6 +1,6 @@
 import { Writable } from "node:stream";
 import { main } from "../cli.js";
-import { defineRuntime } from "./agent.js";
+import { defineRuntime, type RuntimeTerminal } from "./agent.js";
 import { object, string } from "./rpc.js";
 import { nativeCapabilities } from "./capabilities.js";
 
@@ -15,6 +15,8 @@ export const penguinRuntime = defineRuntime({
     const native = turn.native;
     const notice = (name: string, data: unknown) => turn.onEvent({ type: "notice", name, data });
     let error: string | undefined;
+    let errorCode: string | undefined;
+    let finalResult: { stopReason?: unknown; turns?: unknown; turnLimit?: Record<string, unknown> } | undefined;
     function output(stderr = false) {
       return new Writable({
         write(chunk, _encoding, done) {
@@ -22,8 +24,18 @@ export const penguinRuntime = defineRuntime({
             if (!line) continue;
             let message;
             try { message = JSON.parse(line); } catch { message = { type: "log", data: line }; }
-            if (message.type === "error") error = String(message.error ?? line);
-            else notice(message.type ?? (stderr ? "log" : "tools"), stderr ? message.data ?? line : message);
+            if (message.type === "error") {
+              error = String(message.error ?? line);
+              if (typeof message.code === "string") errorCode = message.code;
+              continue;
+            }
+            if (!stderr && message.type === "result") {
+              finalResult = message;
+              // The stream's result carries the typed limit, like other runtimes.
+              const { limit } = nativeLimit(message);
+              if (limit) message = { ...message, limit };
+            }
+            notice(message.type ?? (stderr ? "log" : "tools"), stderr ? message.data ?? line : message);
           }
           done();
         },
@@ -59,6 +71,19 @@ export const penguinRuntime = defineRuntime({
         onMcpResources: (name, result) => notice("mcp_resources", { name, ...result }),
       },
     });
-    return { state: code === 130 ? "cancelled" : code ? "failed" : "completed", code, error };
+    return { state: code === 130 ? "cancelled" : code ? "failed" : "completed", code, error, ...nativeLimit(finalResult, errorCode) };
   },
 });
+
+/** Map the CLI's JSON result and error code to the runtime stop reason and limit. */
+export function nativeLimit(result: { stopReason?: unknown; turns?: unknown; turnLimit?: Record<string, unknown> } | undefined, errorCode?: string):
+  Pick<RuntimeTerminal, "stopReason" | "limit"> {
+  if (errorCode === "context_limit") return { limit: { kind: "context", source: "provider", continuable: false } };
+  if (result?.stopReason === "truncated") return { stopReason: "truncated", limit: { kind: "output", source: "provider", continuable: true } };
+  if (result?.stopReason !== "max-turns") return {};
+  const stats = result.turnLimit ?? {};
+  const count = (key: string) => typeof stats[key] === "number" ? stats[key] as number : 0;
+  return { stopReason: "max-turns", limit: { kind: "turns", source: "application", continuable: true,
+    turns: typeof result.turns === "number" ? result.turns : count("maxTurns"), maxTurns: count("maxTurns"), segmentTurns: count("segmentTurns"),
+    autoContinued: count("autoContinued"), autoContinueLimit: count("autoContinueLimit"), skippedToolCalls: count("skippedToolCalls") } };
+}

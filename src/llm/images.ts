@@ -52,3 +52,50 @@ export async function attachedImages(messages: ChatMessage[]) {
   }
   return result;
 }
+
+/** An image produced during a run, such as a browser screenshot attached to a tool result. */
+export interface InlineImage {
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+  /** Base64 encoded. */
+  data: string;
+}
+
+// Kept beside the message, not on it: JSON copies of the conversation (token
+// estimates, hooks, transcripts) never see the bytes, and nothing persists them.
+const inline = new WeakMap<ChatMessage, readonly InlineImage[]>();
+const maxInlineBytes = 8 * 1024 * 1024;
+/** Newest inline images sent with each request; older ones stay represented by their tool result text. */
+export const INLINE_IMAGES_IN_CONTEXT = 3;
+
+/** Attach images to a tool message for the rest of this run. */
+export function attachInlineImages(message: ChatMessage, images: readonly InlineImage[]): void {
+  if (images.length) inline.set(message, Object.freeze([...images]));
+}
+
+export function inlineImagesOf(message: ChatMessage): readonly InlineImage[] {
+  return inline.get(message) ?? [];
+}
+
+/**
+ * Inline images to send with a request: only the newest `keep` images within
+ * the byte budget. Older images stay represented by their tool result text.
+ */
+export function inlineImages(messages: readonly ChatMessage[], keep = INLINE_IMAGES_IN_CONTEXT) {
+  const result = new Map<ChatMessage, Array<{ mimeType: string; base64: string }>>();
+  let left = keep;
+  let bytes = maxInlineBytes;
+  for (const message of [...messages].reverse()) {
+    if (left <= 0) break;
+    const images = inline.get(message);
+    if (!images?.length) continue;
+    const kept: Array<{ mimeType: string; base64: string }> = [];
+    for (const image of [...images].reverse()) {
+      if (left <= 0 || image.data.length > bytes) continue;
+      left--;
+      bytes -= image.data.length;
+      kept.unshift({ mimeType: image.mimeType, base64: image.data });
+    }
+    if (kept.length) result.set(message, kept);
+  }
+  return result;
+}
