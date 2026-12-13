@@ -178,7 +178,11 @@ export const codexRuntime = defineRuntime({
       turn.signal.throwIfAborted();
       // Keep approvals off during thread setup. Enable interactive requests only
       // for an identified turn after validating the returned sandbox.
-      const sessionOptions = { cwd: turn.cwd, sandbox, ...(model ? { model } : {}),
+      const sessionOptions = { cwd: turn.cwd, sandbox,
+        ...(turn.policy === "workspace-write"
+          ? { config: { sandbox_workspace_write: { writable_roots: [turn.cwd] } } }
+          : {}),
+        ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };
       const opened = turn.threadId
         ? await rpc.request("thread/resume", { ...sessionOptions, threadId: turn.threadId, excludeTurns: !turn.previousTurnId })
