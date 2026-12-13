@@ -55,6 +55,7 @@ test("proposing never writes memory; accepting writes one new note inside the pr
 
   const listed = await call("/api/memory/drafts");
   assert.deepEqual([listed.body.version, listed.body.projectId, listed.body.pending], [1, "alpha", 1]);
+  assert.deepEqual(listed.body.counts, { pending: 1, accepted: 0, dismissed: 0 });
   assert.deepEqual(listed.body.drafts.map(({ id, status, stale, reason }) => [id, status, stale, reason]),
     [[draft.id, "pending", false, "Used in every change."]]);
   assert.equal((await call(`/api/memory/drafts/${draft.id}`)).body.draft.content, "Run `npm test` before committing.\n");
@@ -112,6 +113,8 @@ test("dismissing is safe, remembered and idempotent; drafts stay within their pr
   // The same suggestion, even reformatted, is not proposed again.
   await assert.rejects(drafts.propose("alpha", one, { ...note, title: "  test COMMAND " }, {}), { code: "recently_dismissed" });
   assert.deepEqual((await call("/api/memory/drafts?status=dismissed")).body.drafts.map(({ id }) => id), [alpha.id]);
+  // Counts cover every status, whatever the filter, so empty history sections can stay hidden.
+  assert.deepEqual((await call("/api/memory/drafts?status=pending")).body.counts, { pending: 0, accepted: 0, dismissed: 1 });
   assert.equal((await call("/api/memory/drafts?status=gone")).body.code, "invalid_parameter");
 
   // Repeats return the pending draft; bounds are enforced.

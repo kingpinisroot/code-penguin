@@ -85,6 +85,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       const selected = tab.id === `tab-${name}`;
       tab.ariaSelected = String(selected);
       tab.tabIndex = selected ? 0 : -1;
+      if (selected) tab.scrollIntoView({ block: "nearest", inline: "nearest" });
       $(tab.getAttribute("aria-controls")).hidden = !selected;
     }
     sidechat.visible(name === "sidechat");

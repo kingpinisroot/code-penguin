@@ -2372,6 +2372,10 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   await evaluate(`q("#workbench-toggle").click();q("#tab-drafts").click();
     window.card=title=>[...document.querySelectorAll("#draft-body > article")].find(a=>a.querySelector("h3").textContent===title)`);
   await until('q("#draft-count").textContent==="3" && card("Old")');
+  assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
+    ["tab-files", "tab-diffs", "tab-browser", "tab-review", "tab-sidechat", "tab-artifacts", "tab-drafts"]);
+  assert.ok(await evaluate('new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===1'), "tabs share one row");
   assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
   assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
   await evaluate('card("Tests").querySelector(".primary").click();q("#dialog textarea").value="Edited";q("#confirm").click()');
@@ -2386,6 +2390,7 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   assert.ok(await evaluate(`q("#draft-status").textContent.includes(${JSON.stringify(suggestion)})`));
   await evaluate('card("Standards").querySelector(".document-actions button:last-child").click()');
   await until('q("#draft-count").textContent==="1" && !card("Standards")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#draft-body summary")].map(s=>s.textContent)'), ["Accepted (1)", "Dismissed (1)"]);
   await evaluate('q("#draft-body [data-status=dismissed] summary").click();q("#draft-body [data-status=accepted] summary").click()');
   await until('q("#draft-body [data-status=dismissed] h3")?.textContent==="Standards" && q("#draft-body [data-status=accepted] h3")?.textContent==="Tests"');
 });

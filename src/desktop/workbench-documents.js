@@ -242,10 +242,10 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
     return doc;
   }
 
-  function historySection(status, expanded) {
+  function historySection(status, expanded, count) {
     const section = el("details");
     const entries = el("div");
-    section.append(el("summary", status === "accepted" ? "Accepted" : "Dismissed"), entries);
+    section.append(el("summary", `${status === "accepted" ? "Accepted" : "Dismissed"} (${count})`), entries);
     section.dataset.status = status;
     section.ontoggle = async () => {
       if (!section.open || !section.isConnected) return;
@@ -272,9 +272,10 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
     try {
       const data = await request(query("pending"));
       if (key !== epoch || data.projectId !== project.id) return;
-      badge.textContent = data.pending;
-      const history = ["accepted", "dismissed"].map(status =>
-        historySection(status, Boolean(drafts.querySelector(`[data-status="${status}"][open]`))));
+      badge.textContent = data.pending || "";
+      // Accepted and Dismissed appear only once they hold a draft.
+      const history = ["accepted", "dismissed"].filter(status => data.counts?.[status] > 0).map(status =>
+        historySection(status, Boolean(drafts.querySelector(`[data-status="${status}"][open]`)), data.counts[status]));
       drafts.replaceChildren(el("p", data.pending ? "Only notes you add become project memory." : "No pending proposals.", "wb-note"),
         ...data.drafts.map(card), ...history);
     } catch (error) {

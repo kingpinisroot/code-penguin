@@ -69,11 +69,13 @@ export async function handleMemoryDraftRoute(request: IncomingMessage, response:
       if (status !== null && !STATUSES.has(status)) {
         throw new RequestError(400, "status must be pending, accepted or dismissed.", "invalid_parameter", { parameter: "status" });
       }
-      const drafts = await ctx.store.list(project.id, (status ?? undefined) as MemoryDraftStatus | undefined);
+      const all = await ctx.store.list(project.id);
+      const drafts = status ? all.filter((draft) => draft.status === status) : all;
+      const counts = { pending: 0, accepted: 0, dismissed: 0 };
+      for (const draft of all) counts[draft.status] += 1;
       ctx.json(response, { version: MEMORY_DRAFTS_API_VERSION, projectId: project.id,
         drafts: drafts.map((draft) => draftView(draft, project.workspace)),
-        pending: (status === "pending" ? drafts : drafts.filter((draft) => draft.status === "pending")).length,
-        limits: { ...MEMORY_DRAFT_LIMITS } });
+        pending: counts.pending, counts, limits: { ...MEMORY_DRAFT_LIMITS } });
     } else {
       ctx.json(response, { version: MEMORY_DRAFTS_API_VERSION, draft: draftView(await ctx.store.get(project.id, draftId), project.workspace) });
     }
