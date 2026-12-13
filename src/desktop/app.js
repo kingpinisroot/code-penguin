@@ -1,3 +1,4 @@
+import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
@@ -149,7 +150,7 @@ async function saveRuntimeSettings(field, values) {
   notice("Settings saved.");
 }
 
-const integrationTypes = new Map([["skills", "skill"], ["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
+const integrationTypes = new Map([["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
 const reasonLabels = {
   user: "Off for this runtime", "opt-in": "Requires your consent", vendor: "Managed by the vendor",
   runtime: "Unavailable for this runtime", disabled: "Disabled in configuration", untrusted: "Source is untrusted",
@@ -263,6 +264,7 @@ function show(name, { push = true } = {}) {
     renderAgents();
     if (!state.busy) void refreshAgents().catch((error) => notice(error.message));
   }
+  if (name === "skills") void skills.load();
   if (name === "memory") void refreshMemory();
   if (name === "files") renderSources();
   if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
@@ -479,7 +481,7 @@ function syncControls() {
   for (const id of ["agent-settings", "prompt-settings", "project-behavior"]) {
     $(id).querySelector("button[type=submit]").disabled = settingsLocked;
   }
-  for (const toggle of document.querySelectorAll(".capability-toggle")) toggle.disabled = settingsLocked;
+  for (const toggle of document.querySelectorAll(".capability-toggle:not(#skills *)")) toggle.disabled = settingsLocked;
   $("run-auto").disabled = runLocked || !providerRuntime();
   $("run-auto").parentElement.hidden = !providerRuntime();
   for (const id of ["rename", "delete", "export"]) $(id).disabled = chatActionsLocked;
@@ -512,13 +514,14 @@ function syncControls() {
   for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = runLocked || state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
   $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
-  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-skill,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
+  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
     const local = node.matches("#add-project,#empty-add-project,#add-provider,#providers [data-edit]");
     node.disabled = (local ? navigationLocked() : settingsLocked) || !state.boot?.native ||
       (runActive && node.matches("#add-note,#import-note")) ||
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
+  $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
   syncSessionControls(runLocked, runSafeLocked);
   syncAppearance();
   syncReasoningControls();
@@ -698,13 +701,14 @@ async function refreshSessions() {
   renderBranchOrigin();
 }
 
-function copyButton(text) {
-  const copy = button("Copy", async () => {
+function copyButton(text, label = "Copy") {
+  const copy = button(label, async () => {
+    const value = typeof text === "function" ? text() : text;
     try {
-      if (window.penguinDesktop) await window.penguinDesktop.copyCode(text);
-      else await navigator.clipboard.writeText(text);
+      if (window.penguinDesktop) await window.penguinDesktop.copyCode(value);
+      else await navigator.clipboard.writeText(value);
       copy.textContent = "Copied";
-      setTimeout(() => { copy.textContent = "Copy"; }, 1200);
+      setTimeout(() => { copy.textContent = label; }, 1200);
     } catch { notice("Select the text to copy it manually."); }
   });
   return copy;
@@ -720,7 +724,7 @@ const languageMarks = new Map([
 ]);
 function codeLabel(language) {
   const name = language?.toLowerCase();
-  const canonical = { js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
+  const canonical = { __proto__: null, js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
     py: "python", sh: "bash", md: "markdown" }[name] ?? name;
   const [mark, title] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
   const label = el("span", title, "code-language");
@@ -797,14 +801,20 @@ function toolActivity(call = {}) {
   if (call.id) row.dataset.callId = call.id;
   const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
   const bash = name === "bash";
+  const documentTool = name === "artifactWrite" || name === "proposeMemory";
+  let documentTitle = call.args?.title;
   const screenshot = name === "browserScreenshot" || call.display?.title === "browserScreenshot";
   const status = el("span", "Queued", "tool-state");
   const output = el("div", undefined, "tool-output");
   const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
-  const symbol = /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
+  const symbol = documentTool ? "file" : /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
   row.append(el("summary"), output);
   row.firstElementChild.append(icon(symbol), label, status, icon("right"));
   function describe(args, display) {
+    if (documentTool) {
+      documentTitle ??= args?.title;
+      return;
+    }
     const command = display ? display.command : bash && args?.command;
     if (command) {
       const code = el("code", displayText(command) + (display?.commandTruncated ? " … [shortened]" : ""));
@@ -845,7 +855,23 @@ function toolActivity(call = {}) {
     if (note) label.replaceChildren("Browser screenshot", el("small", note));
   }
   if (!call.display) describe(call.args);
-  return { row, describe, bash, set, update, showCapture: screenshot && showCapture };
+  function documentResult(content) {
+    if (!documentTool) return;
+    let result = content;
+    if (typeof result === "string") {
+      try { result = JSON.parse(result); } catch { return; }
+    }
+    if (!result?.artifactId && !result?.draftId) return;
+    documentTitle = result.title || documentTitle;
+    const title = result.draftId ? "Suggested a memory note: " : result.action === "updated" ? "Updated artifact " : "Created artifact ";
+    const go = button(result.draftId ? "Review" : "Open", event => {
+      event.preventDefault();
+      workbench.docs.navigate(result.artifactId);
+    }, "quiet-button");
+    label.replaceChildren(title + (documentTitle || result.draftId || result.artifactId), " ", go);
+    output.replaceChildren();
+  }
+  return { row, describe, bash, set, update, documentResult, showCapture: screenshot && showCapture };
 }
 
 function finishTool(tool, content, changes, display) {
@@ -856,6 +882,7 @@ function finishTool(tool, content, changes, display) {
     tool.set(label, result, label === "Failed", tool.showCapture ? undefined : detail);
     if (tool.showCapture) tool.showCapture(content, detail);
   }
+  tool.documentResult(content);
   tool.finished = true;
   if (tool.row.dataset.state === "completed" && !tool.row.querySelector(".wb-artifact")) workbench.artifact(tool.row, changes);
 }
@@ -1072,6 +1099,7 @@ function messageNode(item, session = state.session, info = runtimeInfo()) {
         actions.append(markdownModes(item0.querySelector(":scope > .markdown"), item.content));
       }
     }
+    if (isAssistant && hasBody && item.id && sessionId) actions.append(workbench.docs.saveMessage(sessionId, item.id));
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
     if (actions.children.length) item0.append(actions);
   }
@@ -2492,7 +2520,7 @@ function renderBoot() {
   renderProviders();
   renderPlugins();
   renderServers();
-  renderSkills();
+  void skills.load();
   renderHooks();
   const tools = data.plugins.find(({ kind }) => kind === "builtin")?.capabilities ?? [];
   const descriptions = new Map(data.tools.map(({ name, description }) => [name, description]));
@@ -2617,6 +2645,7 @@ function renderPlugins() {
       changePlugin(path, "DELETE"), [], "Remove the installed copy and its saved permissions from Penguin."), "danger"));
     const status = plugin.error ? "Unavailable" : !plugin.compatible ? "Incompatible" : plugin.enabled ? "Enabled" : "Disabled";
     const row = record(plugin.name, plugin.description, actions, status);
+    row.dataset.plugin = plugin.id;
     const details = row.firstElementChild;
     if (!plugin.error) {
       details.firstElementChild.append(" ", el("span", `v${plugin.version}`, "plugin-version"));
@@ -2997,35 +3026,6 @@ async function oauthDisconnect({ name }) {
     notice(`${name} was disconnected.`);
     await reloadBoot();
   } catch (error) { notice(error.message); }
-}
-
-function renderSkills() {
-  const container = $("skills-list");
-  const empty = $("skills-empty");
-  const skills = state.boot.skills ?? [];
-  container.replaceChildren(...skills.map((skill) => record(skill.name,
-    skill.description,
-    skill.trusted === false || skill.sourcePath ? [] : [
-      editorButton(skill.enabled === false ? "Enable" : "Disable", () => save({ kind: "toggleSkill", id: skill.id }).catch((error) => notice(error.message))),
-      editorButton("Edit", () => skillDialog(skill)),
-      editorButton("Remove", () => modal("Remove skill?", "Remove skill", () => save({ kind: "removeSkill", id: skill.id }), [], skill.name), "danger"),
-    ], skill.trusted === false ? "Project skill · not trusted"
-      : skill.sourcePath ? (skill.allowImplicit ? "Codex skill" : "Codex skill · slash command")
-      : skill.enabled === false ? "Disabled" : "Enabled")));
-  empty.hidden = skills.length > 0;
-}
-
-function skillDialog(item) {
-  const id = item?.id ?? "skill-" + crypto.randomUUID();
-  const fields = [
-    field("Name", "name", item?.name, { required: true, placeholder: "Code Review" }),
-    field("Description", "description", item?.description, { placeholder: "What this skill does" }),
-    field("Instructions", "instructions", item?.instructions, { multiline: true, rows: 7, required: true }),
-    field("Tags", "tags", item?.tags?.join(", "), { placeholder: "review, quality" }),
-    field("Enabled", "enabled", item?.enabled ?? true, { type: "checkbox" }),
-  ];
-  modal(item ? "Edit skill" : "Add skill", "Save skill", (form) =>
-    save({ ...Object.fromEntries(form), kind: "skill", id }), fields);
 }
 
 function importSkill() {
@@ -4029,6 +4029,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         const agent = state.agents.get(data.id);
         state.agents.set(data.id, { ...agent, ...data, done: true });
         renderAgents();
+      } else if (type === "artifact" || type === "memory_draft") {
+        workbench.docs.event(type, data);
+        toolCalls.get(data.toolCallId)?.documentResult(type === "artifact"
+          ? { artifactId: data.artifact.id, title: data.artifact.title, action: data.action }
+          : { draftId: data.draft.id, title: data.draft.title });
       } else if (type === "turn_limit") {
         if (data.action === "continued") {
           view.info = "Continued automatically (" + data.autoContinued + "/" + data.autoContinueLimit + ")";
@@ -4447,7 +4452,9 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-$("add-skill").onclick = () => skillDialog();
+const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state,
+  changed() { state.commandsKey = ""; void loadCommands(); },
+});
 $("import-skill").onclick = importSkill;
 $("add-hook").onclick = () => hookDialog();
 $("discover").onclick = () => void discover();
@@ -4704,6 +4711,13 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
+  documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
+    openNote(id, name) {
+      if (innerWidth <= 1024) $("workbench-close").click();
+      show("memory");
+      void readNote(id, name);
+    },
+  },
   syncProject: () => changeProject(),
   chat: {
     stream,

@@ -302,7 +302,7 @@
       </section>
       <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
         <div class="sheet-inner">
-          <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Enabled skills guide the agent on each run.</p></div><div class="row-actions"><button id="import-skill" type="button" data-edit disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
+          <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Changes apply to the next run. Select a skill to inspect its instructions.</p></div><div class="row-actions"><button id="import-skill" type="button" disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
           <div>
             <div id="skills-list"></div>
             <p id="skills-empty" class="empty-row" hidden>No skills available. Add a skill to get started.</p>
@@ -463,11 +463,23 @@
           <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg>Diffs</button>
           <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>AI Review</button>
           <button role="tab" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Sidechat</button>
+          <button role="tab" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-file"></use></svg>Artifacts</button>
+          <button role="tab" id="tab-drafts" aria-controls="panel-drafts" aria-selected="false" tabindex="-1">Memory Drafts <span id="draft-count" aria-live="polite"></span></button>
           <button role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg>Browser</button>
         </div>
         <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
       </div>
       <div id="wb-watch" role="status" hidden></div>
+      <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
+        <div class="wb-bar"><strong class="wb-heading">Conversation artifacts</strong><button id="artifact-refresh">Refresh</button><button id="artifact-new">New</button></div>
+        <div id="artifact-status" role="status"></div>
+        <div id="artifact-body" class="document-scroll"></div>
+      </section>
+      <section id="panel-drafts" role="tabpanel" aria-labelledby="tab-drafts" hidden>
+        <div class="wb-bar"><strong class="wb-heading">Project proposals</strong><button id="draft-refresh">Refresh</button></div>
+        <div id="draft-status" role="status"></div>
+        <div id="draft-body" class="document-scroll"></div>
+      </section>
       <section id="panel-sidechat" role="tabpanel" aria-labelledby="tab-sidechat" hidden>
         <div class="wb-bar">
           <strong class="wb-heading" id="sidechat-model"></strong>

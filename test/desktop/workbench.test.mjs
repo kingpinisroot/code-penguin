@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { startDesktop } from "../../dist/desktop/server.mjs";
+import { MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
@@ -828,22 +828,18 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await send("Page.navigate", { url });
     await waitFor(() => evaluate('document.querySelector("#new")?.disabled === false'), "bootstrap");
     await click('[data-view="skills"]');
-    const skill = '#skills [data-capability="skill:fixture-guide"]';
-    await visible(skill + ' [data-status="active"]');
-    await click('#skills [data-runtime="codex"]');
-    await visible(skill + ' [data-reason="opt-in"]');
-    const count = () => evaluate('document.querySelector("#skills [data-runtime=codex] small").textContent');
-    const initial = parseInt(await count());
-    await click(skill + ' [role="switch"]');
+    const skill = '#skills [data-skill="fixture-guide"]';
     await visible(skill + ' [aria-checked="true"]');
-    assert.equal(parseInt(await count()), initial + 1);
-    await click('#skills [data-runtime="antigravity"]');
-    await visible(skill + ' [data-status="unsupported"]');
-    assert.equal(await evaluate(`${get(skill + " button")} === null`), true);
-    await click('#skills [data-runtime="codex"]');
-    await visible(skill + ' [data-status="active"]');
-    await click(skill + ' [role="switch"]');
-    await visible(skill + ' [data-reason="user"]');
+    assert.equal(await evaluate('document.querySelectorAll("#skills .capability-panel, #skills [data-skill=fixture-guide]").length'), 1);
+    assert.match(await evaluate(`${get(skill)}.innerText`), /penguin.json[\s\S]*Applies to all projects/);
+    await click(skill + ' .skill-main');
+    await visible(".skill-instructions");
+    assert.equal(await evaluate('document.querySelector(".skill-instructions").textContent'), "Review changes.");
+    await click("#confirm");
+    for (const enabled of [false, true]) {
+      await click(skill + ' [role="switch"]');
+      await visible(skill + ` [aria-checked="${enabled}"]`);
+    }
     for (const view of ["mcp", "hooks", "plugins"]) {
       await click(`[data-view="${view}"]`);
       await visible(`#${view} .capability-panel [data-runtime="penguin"]`);
@@ -2299,4 +2295,181 @@ test("lost submission retries with the same ID and attaches to the accepted run"
   await evaluate('q("#stop").click()');
   await until('window.stopped?.id==="accepted"');
   assert.equal(await evaluate('q("#prompt").value'), "");
+});
+
+test("Artifacts save assistant Markdown safely, retain edits on conflict and follow streamed revisions", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Artifact notes");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Plan?" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant",
+      content: "# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".save-artifact")');
+  await evaluate(`window.action=(scope,label)=>[...q(scope).querySelectorAll("button")].find(b=>b.textContent===label).click();
+    q(".save-artifact").click()`);
+  await until('q("#artifact-body .markdown strong")');
+  assert.equal(await evaluate('q("#artifact-body h2").textContent'), "Roadmap");
+  assert.ok(await evaluate('!q("#artifact-body :is(img,iframe,script,a[href])") && q("#artifact-body").innerText.includes("<img")'));
+  await evaluate('action("#artifact-body","Raw Markdown")');
+  assert.match(await evaluate('q("#artifact-body pre").textContent'), /\*\*First\*\*/);
+  await evaluate('action("#artifact-body","All artifacts")');
+  await until('q(".document-row")');
+  await evaluate('q(".document-row").click()');
+  await until('q("#artifact-body .markdown")');
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>{
+      if(opts.method==="PATCH" && path.includes("/artifacts/")){
+        window.patch=JSON.parse(opts.body);
+        return Response.json({code:"revision_conflict",details:{revision:2}},{status:409});
+      }
+      if(path!=="/api/run")return original(path,opts);
+      return new Response(new ReadableStream({start(c){
+        const sessionId=JSON.parse(opts.body).session;
+        const emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data})+"\\n"));
+        emit("started",{id:"live",sessionId});
+        emit("turn_start",{turnId:"t",cause:"prompt"});
+        emit("tool_start",{id:"write",name:"artifactWrite",turnId:"t"});
+        window.change=(revision,owner=sessionId)=>emit("artifact",{sessionId:owner,runId:"live",toolCallId:"write",
+          action:revision===1?"created":"updated",artifact:{id:"live-art",sessionId:owner,title:"Sample",revision,format:"code",language:"typescript"},
+          content:"<script>unsafe</script> "+revision});
+        change(1);
+        window.finish=()=>{emit("finished",{code:0});c.close()};
+      }}));
+    };
+    action("#artifact-body","Edit");q("#dialog textarea").value="My changes";q("#confirm").click()`);
+  await until('!q("#dialog-error").hidden');
+  assert.equal(await evaluate('patch.baseRevision'), 1);
+  assert.equal(await evaluate('q("#dialog textarea").value'), "My changes");
+  assert.match(await evaluate('q("#dialog-body").innerText'), /Copy my edits[\s\S]*Reload latest/);
+  await evaluate('q("#cancel").click();action("#artifact-body","All artifacts")');
+  await until('q(".document-row")');
+  await evaluate('q("#prompt").value="Make code";q("#composer").requestSubmit()');
+  await until('q(".artifact-code") && q(".tool-label button")');
+  await evaluate('change(2);change(3,"other")');
+  await until('q("#artifact-body").innerText.includes("Revision 2")');
+  assert.equal(await evaluate('q(".artifact-code").textContent'), "<script>unsafe</script> 2");
+  assert.equal(await evaluate('q("#artifact-body .code-language").textContent'), "TypeScript");
+  assert.match(await evaluate('q(".tool-label").innerText'), /Updated artifact Sample.*Open/);
+  await evaluate('finish()');
+});
+
+test("Memory Drafts preserve conflicts, create only confirmed notes and separate dismissed and stale proposals", threadBrowser, async t => {
+  const projects = [];
+  let folder;
+  const { evaluate, until } = await threadPage(t, async (create, { home, workspace }) => {
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] });
+    const chat = await create("Memory");
+    const store = new MemoryDraftStore(home);
+    for (const title of ["Tests", "Standards", "Old"]) {
+      await store.propose("alpha", title === "Old" ? join(home, "previous") : workspace,
+        { title, reason: "Useful convention", content: "**Remember** this" }, { sessionId: chat.id });
+    }
+    folder = join(workspace, ".penguin", "memory");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "tests.md"), "untouched");
+  }, { get: () => ({ projects, activeProjectId: "alpha" }), save: async () => {}, key: async () => undefined, keyStorage: () => false });
+  await evaluate(`q("#workbench-toggle").click();q("#tab-drafts").click();
+    window.card=title=>[...document.querySelectorAll("#draft-body > article")].find(a=>a.querySelector("h3").textContent===title)`);
+  await until('q("#draft-count").textContent==="3" && card("Old")');
+  assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
+  assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
+  await evaluate('card("Tests").querySelector(".primary").click();q("#dialog textarea").value="Edited";q("#confirm").click()');
+  await until('q("#dialog-error").innerText.includes("already exists")');
+  const suggestion = await evaluate('q("#dialog input").value');
+  assert.notEqual(suggestion, "tests.md");
+  assert.equal(await evaluate('q("#dialog textarea").value'), "Edited");
+  await evaluate('q("#confirm").click()');
+  await until('q("#draft-count").textContent==="2" && !card("Tests") && !q("#dialog").open');
+  assert.equal(await readFile(join(folder, "tests.md"), "utf8"), "untouched");
+  assert.equal((await readFile(join(folder, suggestion), "utf8")).trim(), "Edited");
+  assert.ok(await evaluate(`q("#draft-status").textContent.includes(${JSON.stringify(suggestion)})`));
+  await evaluate('card("Standards").querySelector(".document-actions button:last-child").click()');
+  await until('q("#draft-count").textContent==="1" && !card("Standards")');
+  await evaluate('q("#draft-body [data-status=dismissed] summary").click();q("#draft-body [data-status=accepted] summary").click()');
+  await until('q("#draft-body [data-status=dismissed] h3")?.textContent==="Standards" && q("#draft-body [data-status=accepted] h3")?.textContent==="Tests"');
+});
+
+test("Skills catalog distinguishes project activation, shadowed sources and protected rows", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Skills"); });
+  await evaluate(`const original=window.fetch;
+    window.updates=[];
+    const skills=["project","builtin","plugin"].map(kind=>({id:kind,name:"Guide",sameName:["other"],description:"Details",
+      tags:[],scope:kind==="project"?"project":"global",enabled:true,state:"active",source:{kind,label:kind},
+      toggleable:kind!=="plugin",shadows:kind==="project"?[{label:"Other source"}]:[]}));
+    window.fetch=(path,opts)=>{
+      if(path.startsWith("/api/skills?"))return Response.json({skills});
+      if(path.startsWith("/api/skills/")&&opts.method==="PATCH"){
+        const body=JSON.parse(opts.body); updates.push([path,body]); skills[0].enabled=body.enabled;
+        return Response.json({skill:skills[0]});
+      }
+      return original(path,opts);
+    };q("[data-view=skills]").click()`);
+  await until('q("[data-skill=project]")');
+  assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 2);
+  assert.match(await evaluate('q("[data-skill=project]").innerText'), /This project only[\s\S]*Also defined in: Other source/);
+  assert.doesNotMatch(await evaluate('q("#skills-list").innerText'), /Edit|Remove/);
+  await evaluate('q("[data-skill=project] [role=switch]").click()');
+  await until('q("[data-skill=project] [aria-checked=false]")');
+  assert.ok(await evaluate('updates.length===1 && updates[0][0]==="/api/skills/project" && updates[0][1].projectId && updates[0][1].enabled===false'));
+});
+
+test("Artifacts refresh and close on workbench events and clear on chat switch", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    await create("First document");
+    await create("Other document");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 760, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>{
+      if(path.includes("/artifacts"))window.auth=opts.headers;
+      return original(path,opts);
+    };
+    q("#workbench-toggle").click();q("#tab-artifacts").click()`);
+  await until('q("#artifact-body").textContent.includes("No artifacts")');
+  assert.ok(await evaluate('q("#workbench").scrollWidth<=q("#workbench").clientWidth'));
+  await evaluate(`q("#artifact-new").click();q("#dialog input").value="Notes";q("#dialog textarea").value="Before";
+    q("#confirm").click()`);
+  await until('q("#artifact-body .markdown")?.innerText.includes("Before")');
+  await evaluate(`window.externalChange=async method=>{
+    const url="/api/sessions/"+q(".session-row[aria-current]").dataset.sessionId+"/artifacts";
+    const {artifacts}=await (await original(url,{headers:auth})).json();
+    await original(url+"/"+artifacts[0].id,{method,headers:{...auth,"Content-Type":"application/json"},
+      body:method==="PATCH"?JSON.stringify({content:"After",baseRevision:1}):undefined});
+  };void externalChange("PATCH")`);
+  await until('q("#artifact-body .markdown")?.innerText.includes("After")');
+  await evaluate('void externalChange("DELETE")');
+  await until('!q("#artifact-body article") && q("#artifact-status").textContent.includes("removed")');
+  await evaluate(`q("#artifact-new").click();q("#dialog input").value="Private";q("#dialog textarea").value="Local";q("#confirm").click()`);
+  await until('q("#artifact-body .markdown")');
+  await evaluate('q("#workbench-close").click();q(".session-row:not([aria-current]) .session").click()');
+  await until('q("#artifact-body").textContent.includes("No artifacts")');
+});
+
+test("Skills edit and remove use the global user definition and current revision", threadBrowser, async t => {
+  let skills = [];
+  const { evaluate, until, submit } = await threadPage(t, async create => { await create("My skill"); }, {
+    get: () => ({ skills }), key: async () => undefined, keyStorage: () => false,
+    save: async ({ kind, enabled, ...entry }) => {
+      if (kind === "skill") skills = [{ ...entry, enabled: enabled === "true" }];
+      if (kind === "removeSkill") skills = [];
+    },
+  });
+  await evaluate('q("[data-view=skills]").click();q("#add-skill").click()');
+  await evaluate(`q("#dialog [name=name]").value="My workflow";q("#dialog textarea").value="Step one";
+    q("#dialog [name=tags]").value="a, b"`);
+  await submit("Add skill");
+  await until('q("[data-skill=my-workflow]")');
+  assert.deepEqual(skills[0].tags, ["a", "b"]);
+  await evaluate('q("[data-skill=my-workflow] .row-actions button").click()');
+  await until('q("#dialog textarea")?.value==="Step one" && q("#dialog").open');
+  await evaluate('q("#dialog textarea").value="Step two"');
+  await submit("Edit skill");
+  assert.equal(skills[0].instructions, "Step two");
+  await evaluate('q("[data-skill=my-workflow] .danger").click()');
+  await submit("Remove skill?");
+  assert.deepEqual(skills, []);
+  assert.ok(await evaluate('!q("[data-skill=my-workflow]")'));
 });

@@ -1,0 +1,141 @@
+const sources = {
+  builtin: "Built-in", penguin: "Yours", config: "penguin.json", codex: "Codex",
+  "codex-system": "Codex built-in", agents: "~/.agents", system: "System", project: "This project",
+};
+const reasons = {
+  user: "Turned off", default_disabled: "Off by default", conflict: "Conflicts with another capability",
+  untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
+};
+
+export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, changed }) {
+  const list = $("skills-list");
+  const path = id => "/api/skills/" + encodeURIComponent(id);
+  const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
+  let version = 0;
+
+  async function write(url, method, data) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await request(url, method, data);
+        changed();
+        await load();
+        return;
+      } catch (error) {
+        if (error.code === "busy" && attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
+          continue;
+        }
+        if (["skill_protected", "skill_not_found", "revision_conflict", "skill_not_toggleable"].includes(error.code)) void load();
+        throw error;
+      }
+    }
+  }
+
+  function edit(skill) {
+    const id = field("Unique skill ID", "id");
+    id.hidden = true;
+    const inputs = [
+      field("Name", "name", skill?.name, { required: true }),
+      field("Description", "description", skill?.description),
+      field("Instructions", "instructions", skill?.instructions, { multiline: true, rows: 9, required: true }),
+      field("Tags (comma separated)", "tags", skill?.tags.join(", ")),
+    ];
+    [80, 500, 10000].forEach((limit, index) => { inputs[index].lastChild.maxLength = limit; });
+    modal(skill ? "Edit skill" : "Add skill", "Save skill", async form => {
+      const data = Object.fromEntries(form);
+      data.tags = data.tags.split(",").map(tag => tag.trim()).filter(Boolean);
+      if (id.hidden) delete data.id;
+      if (skill) data.revision = skill.revision;
+      try {
+        await write(skill ? path(skill.id) : "/api/skills", skill ? "PUT" : "POST", data);
+      } catch (error) {
+        if (error.code === "skill_exists") {
+          id.hidden = false;
+          id.lastChild.required = true;
+          id.lastChild.focus();
+        }
+        throw error;
+      }
+    }, [...inputs, id], "This skill applies to all projects.");
+  }
+
+  async function inspect(entry, editing, control) {
+    const key = version;
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+    try {
+      const { skill } = await request(path(entry.id) + scope());
+      if (key !== version || state.view !== "skills" || $("dialog").open) return;
+      if (editing && skill.editable) return edit(skill);
+      if (editing) void load();
+      const fields = [el("p", skill.description), el("pre", skill.instructions, "skill-instructions")];
+      if (skill.tags.length) fields.push(el("small", skill.tags.join(" · ")));
+      modal(skill.name, "Done", () => {}, fields, skill.editable ? "Your global skill" : "Managed by " + skill.source.label);
+      $("cancel").hidden = true;
+    } catch (error) {
+      if (key === version) {
+        notice(error.message);
+        if (error.code === "skill_protected" || error.code === "skill_not_found") void load();
+      }
+    } finally { control.disabled = false; control.removeAttribute("aria-busy"); }
+  }
+
+  function row(skill) {
+    const { source, id } = skill;
+    const projectId = activeProject()?.id;
+    const item = el("div", undefined, "skill-row");
+    item.dataset.skill = id;
+    const main = button("", () => inspect(skill, false, main), "skill-main");
+    const badge = el("span", sources[source.kind] ?? source.label, "skill-source");
+    badge.title = source.path || source.label;
+    main.append(el("strong", skill.name + (skill.sameName?.length ? " · " + id : "")), badge);
+    if (skill.description) main.append(el("span", skill.description, "skill-description"));
+    const scopeLabel = skill.scope === "project" ? "This project only" : "Applies to all projects";
+    const detail = reasons[skill.reason] || reasons[skill.state] || (skill.invocation === "explicit" ? "Slash command" : "");
+    main.append(el("small", [scopeLabel, detail].filter(Boolean).join(" · ")));
+    if (skill.shadows.length) main.append(el("small", "Also defined in: " + skill.shadows.map(s => s.path || s.label).join(", "), "skill-shadow"));
+    const actions = el("div", undefined, "row-actions");
+    if (skill.editable && state.boot.native) actions.append(button("Edit", event => inspect(skill, true, event.currentTarget)));
+    if (skill.removable && state.boot.native) actions.append(button("Remove", () =>
+      modal("Remove skill?", "Remove skill", () => write(path(id) + "?" + new URLSearchParams({ revision: skill.revision }), "DELETE"),
+        [], `Remove “${skill.name}” from all projects?`), "danger"));
+    if (skill.toggleable) {
+      const toggle = button("", async () => {
+        toggle.disabled = true;
+        try {
+          await write(path(id), "PATCH", { enabled: !skill.enabled, projectId });
+          list.querySelector(`[data-skill="${CSS.escape(id)}"] [role=switch]`)?.focus({ preventScroll: true });
+        } catch (error) { toggle.disabled = false; notice(error.message); }
+      }, "capability-toggle");
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", skill.name + " · " + scopeLabel);
+      toggle.setAttribute("aria-checked", String(skill.enabled));
+      actions.append(toggle);
+    } else if (source.kind === "plugin") {
+      const plugin = state.boot.plugins.find(p => p.id === source.pluginId);
+      actions.append(button("Managed by plugin " + (plugin?.name ?? source.label.replace(/^Plugin: /, "")), () => {
+        show("plugins");
+        $("plugin-list").querySelector(`[data-plugin="${CSS.escape(source.pluginId || "")}"]`)?.scrollIntoView({ block: "center" });
+      }, "quiet-button"));
+    }
+    item.append(main, actions);
+    return item;
+  }
+
+  async function load() {
+    const key = ++version;
+    if (state.view !== "skills" || !state.boot) return;
+    $("skills-empty").hidden = true;
+    list.replaceChildren(el("p", "Loading skills…", "empty-row"));
+    try {
+      const { skills } = await request("/api/skills" + scope());
+      if (version !== key) return;
+      list.replaceChildren(...skills.map(row));
+      $("skills-empty").hidden = skills.length !== 0;
+    } catch (error) {
+      if (version === key) list.replaceChildren(el("p", error.message, "wb-error"), button("Retry", load));
+    }
+  }
+  $("add-skill").onclick = () => edit();
+  return { load };
+}
