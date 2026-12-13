@@ -261,3 +261,37 @@ The response is the normal delete response. The stopped run's stream still ends 
 | 409 | `busy` | The window is busy with an operation other than a run in an affected chat. |
 
 Without `stopRun`, deleting while a run is active still returns 409 `busy`. A session is never deleted while one of its tool calls is running.
+
+## Screenshots, sidechat and compact tool rows (Astra)
+
+The backend for these is done; the renderer work is not. Contracts:
+- `BROWSER_AGENT_CONTRACT.md`, "Screenshots"
+- `SIDECHAT_CONTRACT.md`
+- `TOOL_EVENTS_CONTRACT.md`
+
+**Browser screenshots.** No new events: `browserScreenshot` appears as a normal tool call. Renderer work:
+- add `screenshot` to the activity list's action labels; its `detail` is like `1280×800 JPEG, 210 KB`;
+- show the `tool_end` result's `screenshot` metadata (size) in the tool row. No image bytes reach the renderer;
+- on `tool_error`, show `details.outcome`:
+  - `hidden`: "Open the Browser tab so Penguin can take a screenshot";
+  - `loading`, `page_changed`, `capture_failed`: short status text.
+
+**Sidechat.** Renderer work:
+1. Open: `POST /api/sessions/:id/sidechat` when the panel opens, then render `sidechat.messages` (oldest first, `hasMore` for older ones), `model`, `active` and `usage`.
+2. Send: `POST /api/sessions/:id/sidechat/messages { text, provider?, model?, throughEventIndex? }`, then read the NDJSON:
+   - on `sidechat_started`, add `userMessage` and show `model.displayName`, plus a "snapshot through message N / omitted M" hint from `snapshot`;
+   - replace the answer text with each `sidechat_delta.text`;
+   - end on `sidechat_completed`, `sidechat_cancelled` or `sidechat_error`, then `sidechat_finished`.
+3. Stop: `POST /api/sessions/:id/sidechat/stop { runId }`. It is a separate Stop control from the main run's Stop.
+4. Clear: `DELETE /api/sessions/:id/sidechat`.
+5. Handle the 409/429 codes: `sidechat_busy`, `sidechat_limit`, `conversation_closing`.
+
+Keep the sidechat visually separate from the main transcript. Never add its messages to the main timeline, and never call `/api/steer` or `/api/stop` from it. The sidechat is available while a main run is active.
+
+**Compact tool rows.** Renderer work:
+- build Bash and Codex command rows from `display`: title, `command` once, a status chip with the exit code, and collapsible `stdout`/`stderr`/`output`;
+- read `display` on `tool_start`, `tool_end`, `tool_error`, `runtime_activity` and on history tool items;
+- stop printing `args` and the raw `result` JSON for those rows;
+- keep `toolOutcome` as the fallback when `display` is missing;
+- match `runtime_activity` updates by `data.id`.
+

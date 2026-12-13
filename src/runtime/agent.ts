@@ -71,6 +71,8 @@ export type RuntimeEvent =
   | { type: "notice"; name: string; data: unknown }
   | { type: "text" | "reasoning"; delta: string; turn?: number; snapshot?: boolean }
   | { type: "activity"; id: string; name: string; status: string; output?: string;
+      /** Shell command text and exit code, for command activities. */
+      command?: string; exitCode?: number | null;
       nativeEvent?: { type: string; data: unknown } }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };

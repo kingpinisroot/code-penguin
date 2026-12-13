@@ -51,7 +51,7 @@ const allow = { confirm: async () => true };
 
 test("browser tool calls are validated before anything reaches the page", () => {
   assert.deepEqual(BROWSER_TOOL_SPECS.map((spec) => spec.name),
-    ["browserNavigate", "browserPreview", "browserSnapshot", "browserClick", "browserFill", "browserWait", "browserState"]);
+    ["browserNavigate", "browserPreview", "browserSnapshot", "browserScreenshot", "browserClick", "browserFill", "browserWait", "browserState"]);
   assert.deepEqual(parseBrowserCall("browserNavigate", { url: "example.com/a b".replace(" ", "") }),
     { kind: "navigate", url: "https://example.com/ab" });
   assert.deepEqual(parseBrowserCall("browserNavigate", { url: "localhost:3000" }), { kind: "navigate", url: "http://localhost:3000/" });

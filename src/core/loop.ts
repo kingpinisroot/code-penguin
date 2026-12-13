@@ -14,6 +14,8 @@ import {
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { GuidanceSource } from "./guidance.js";
+import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
+import { attachInlineImages, type InlineImage } from "../llm/images.js";
 import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { PermissionEngine } from "../permissions/engine.js";
@@ -439,6 +441,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
     }
     const message: ChatMessage = { role: "tool", content: toolResult.content, toolCallId: call.id };
+    // Screenshot bytes go to the model for this run only; the transcript keeps the text.
+    if (toolResult.images) attachInlineImages(message, toolResult.images);
     messages.push(message);
     await opts.onMessage?.(message, { turn: turns, ...(toolResult.changes ? { changes: toolResult.changes } : {}) });
   };
@@ -897,11 +901,12 @@ export async function runStandaloneTool(call: ProviderToolCall, opts: AgentLoopO
 async function runOneTool(
   call: ProviderToolCall,
   ctx: ToolRunContext,
-): Promise<{ content: string; error?: string; changes?: ChangeArtifact; args?: Record<string, unknown> }> {
+): Promise<{ content: string; error?: string; changes?: ChangeArtifact; args?: Record<string, unknown>; images?: InlineImage[] }> {
   const { signal } = ctx.opts;
   if (signal?.aborted) return toolError(call, "Run stopped");
   const started = Date.now();
-  await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args } });
+  await emit(ctx.opts.ui, { type: "tool_start", data: { id: call.id, name: call.name, args: call.args,
+    display: toolStartDisplay(call.name, call.args) } });
   // Run tool_start hook
   await ctx.hooks.run("tool_start", { toolName: call.name, args: call.args, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
   if (signal?.aborted) return toolError(call, "Run stopped");
@@ -947,16 +952,23 @@ async function runOneTool(
 
     let result: unknown;
     let changes: ChangeArtifact | undefined;
+    let images: InlineImage[] | undefined;
     if (tool.source === "subagent") {
       result = await runSubagentTask(effective, ctx, call.id);
     } else if (tool.source === "browser" && ctx.opts.browser) {
       const approve = ctx.opts.approveTool;
       // Consequential actions always ask, whatever the permission mode.
-      result = await ctx.opts.browser.execute(call.name, effective, {
+      const browserResult = await ctx.opts.browser.execute(call.name, effective, {
         signal,
         confirm: async ({ reason, args }) => Boolean(approve && !signal?.aborted &&
           await approve({ tool: call.name, args, reason, turn: ctx.turns, callId: call.id })),
       });
+      // Image bytes never reach hooks, UI events or the transcript.
+      const { image, ...rest } = browserResult;
+      if (image && image.mimeType === "image/jpeg" && typeof image.data === "string" && image.data) {
+        images = [{ mimeType: image.mimeType, data: image.data }];
+      }
+      result = rest;
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -987,17 +999,19 @@ async function runOneTool(
     await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
     if (signal?.aborted) return toolError(call, "Run stopped");
     const encoded = typeof result === "string" ? result : JSON.stringify(result);
+    const durationMs = Date.now() - started;
     await emit(ctx.opts.ui, {
       type: "tool_end",
-      data: { id: call.id, tool: call.name, result, durationMs: Date.now() - started },
+      data: { id: call.id, tool: call.name, result, durationMs, display: toolEndDisplay(call.name, effective, result, durationMs) },
     });
-    return { content: encoded, args: effective, ...(changes ? { changes } : {}) };
+    return { content: encoded, args: effective, ...(changes ? { changes } : {}), ...(images ? { images } : {}) };
   } catch (error) {
     if (signal?.aborted) return toolError(call, "Run stopped");
     const message = error instanceof Error ? error.message : String(error);
     // Browser failures carry a typed outcome (connection_refused, timeout, …) and the page state.
     const details = browserErrorData(error);
-    await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message, ...(details ? { details } : {}) } });
+    await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message, ...(details ? { details } : {}),
+      display: toolErrorDisplay(call.name, call.args, message, details, Date.now() - started) } });
     return toolError(call, message, details);
   }
 }

@@ -38,8 +38,8 @@ New and extended events:
 | `turn_start` | `{ turnId, sessionId, userEventIndex: number \| null, cause: "prompt" \| "guidance" \| "continue" \| "regenerate" }` | Sent immediately before the user `message` that begins the turn. For continue and regenerate runs, which have no new user message, it is sent before the first `message_start` with the turn of the last user message. |
 | `message` | `+ turnId`; user messages from guidance also have `guidance: { id }` | All roles. |
 | `message_start` | `+ turnId` | `responseId` keeps its meaning. |
-| `tool_start`, `tool_end`, `tool_error` | `+ turnId` | Native runs. `tool_error.details` is a typed browser failure (`BROWSER_AGENT_CONTRACT.md`). |
-| `runtime_activity` | `+ turnId` | External runtimes. |
+| `tool_start`, `tool_end`, `tool_error` | `+ turnId`, `+ display` | Native runs. `tool_error.details` is a typed browser failure (`BROWSER_AGENT_CONTRACT.md`). `display` is the compact row description (`TOOL_EVENTS_CONTRACT.md`). |
+| `runtime_activity` | `+ turnId`, `+ id`, `+ display` | External runtimes. `id` matches an activity's start and completion. |
 | `approval` | `+ callId` when the decision belongs to a tool call | Use it to mark that call as waiting for approval. |
 | `guidance` | `GuidanceEvent`, see below | Native runs only. |
 | `steer_ready` | `{ id, mode? }` | Native runs send `mode: "queued"` right after `started`. Codex sends `{ id }` once its turn can be steered. |
@@ -173,6 +173,7 @@ The backend contract above is final for this slice. The renderer was not changed
    - stopped if the run finishes with `stopped: true` before `tool_end`.
 
    Keep the row visible and compact while running. Put `result.stdout` / `result.stderr` in a collapsed-by-default section. Other tools follow the same row pattern. Browser failures can show `tool_error.details.outcome`, for example `connection_refused`.
+   Prefer each event's `display` (`TOOL_EVENTS_CONTRACT.md`): it carries the command once, the status, the exit code and the separate streams, without the raw argument and enforcement JSON.
 5. **Guidance.**
    - Show submitted guidance immediately as a pending user message in the current turn's composer area. Key it by `guidanceId` from the `/api/steer` response or the `queued` event, with a Cancel action calling `/api/steer/cancel`.
    - On `delivered`, replace the pending item with the committed user `message` (`message.guidance.id` matches); a new turn begins there (rule 3).

@@ -47,6 +47,9 @@ import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-wat
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   providerModels, planRuntimeTurn } from "./runtime-plan.js";
 import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+import { ApplicationProviders } from "../application/providers.js";
+import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
+import { handleSidechatRoute } from "./sidechat-api.js";
 import { isPermissionPreset, resolvePermissionPreset } from "./permissions.js";
 export { cleanProviderSelections, migrateProviderPreferences, updateModelPreferences, updateProviderProfile } from "./providers.js";
 import type { ThemePalette } from "./theme.js";
@@ -396,6 +399,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // Managed read-only preview of the active project's files for the workbench
   // browser. Stopped when its project stops being active and on shutdown.
   const preview = new WorkspacePreview();
+  // Sidechats run beside the main run slot; see SIDECHAT_CONTRACT.md.
+  const sidechatStore = new SidechatStore(penguinHome);
+  const sidechats = new SidechatManager();
   let previewOwner: { projectId: string; workspace: string } | undefined;
   const previewScope = async (projectId: string) => {
     const { scope, selectedProjectId: activeProjectId } = await workbenchContext(projectId, true);
@@ -1505,11 +1511,49 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         })) {
       return;
     }
+    if (pathname.startsWith("/api/sessions/") && /\/sidechat(?:\/(?:messages|stop))?$/i.test(pathname) &&
+        await handleSidechatRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          store: sidechatStore, manager: sidechats, sessionById, body: bodyOf, json,
+          projectName: (session) => { try { return chatContext(undefined, session).project.name; } catch { return undefined; } },
+          mainRunActive: async (session) => active?.sessionId === session.id ||
+            Boolean(await sessionRunOwner(penguinHome, session.id).catch(() => undefined)),
+          describeModel: async (session, requested) => {
+            const { runWorkspace, runPrefs } = chatContext(undefined, session);
+            const config = await chatConfig(runWorkspace, runPrefs);
+            if (requested) {
+              try { assertModelSelection(runPrefs, requested.provider, requested.model); }
+              catch (error) {
+                throw new RequestError(400, error instanceof Error ? error.message : "Choose a configured model.", "invalid_model");
+              }
+            }
+            const selection = modelSelection(config, runPrefs, requested ?? chatSettings(session.events).model ?? undefined);
+            const profile = runPrefs.providers?.find((item) => item.id === selection.provider);
+            return { provider: selection.provider, providerLabel: profile?.label ?? selection.kind, model: selection.model,
+              displayName: selection.displayName };
+          },
+          // Exactly the described model: no fallback route, so another provider never answers silently.
+          resolveModel: async (session, model: SidechatModel) => {
+            const { runWorkspace, runPrefs } = chatContext(undefined, session);
+            const config = await chatConfig(runWorkspace, runPrefs);
+            const saved = chatSettings(session.events).model;
+            if (saved?.connection && saved.provider === model.provider && saved.model === model.model) {
+              return new ApplicationProviders(penguinHome, process.env).target(config, saved).resolve();
+            }
+            const profile = runPrefs.providers?.find((item) => item.id === model.provider);
+            if (profile) return desktopTarget(profile, model.model, settings.preferences?.key).resolve();
+            const spec = config.model?.provider === model.provider ? { ...config.model, name: model.model, model: model.model }
+              : { provider: model.provider, name: model.model, model: model.model };
+            return configuredTarget(spec).resolve();
+          },
+        })) {
+      return;
+    }
     if ((pathname.startsWith("/api/threads") || pathname === "/api/usage/rate-limits" || pathname.startsWith("/api/context/")) &&
         await handleThreadRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           penguinHome, projects,
           busy: () => Boolean(active) || deleting,
           stopRunThen,
+          beforeDelete: (sessionIds) => sidechats.closeSessions(sessionIds),
           exclusive: async (action) => {
             if (active || deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
             deleting = true;
@@ -1809,8 +1853,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         try {
           await sessionById(id);
           const release = await claimSession(id, randomUUID());
+          // Sidechat responses stop and their record is removed with the transcript.
+          const reopen = await sidechats.closeSessions([id]);
           try { await deleteSession({ id, penguinHome }); }
-          finally { await release(); }
+          finally { reopen(); await release(); }
         } finally {
           deleting = false;
         }
@@ -2085,6 +2131,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           throw error;
         }
       } },
+      // Screenshots are refused once the window shows another project.
+      isCurrent: () => projectState().selectedProjectId === projectId,
     }) : undefined;
     // Native chat runs accept queued guidance; regenerated responses do not.
     const guidance = pathname === "/api/run" && runtime.steeringMode === "queued" ? new GuidanceQueue({
@@ -2280,6 +2328,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     for (const stream of [...streams]) stream.end("shutdown");
     void watchers.closeAll("shutdown");
     void stopPreview();
+    void sidechats.shutdown();
     return closeServer(callback);
   }) as typeof server.close;
   return {

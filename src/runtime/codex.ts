@@ -132,6 +132,8 @@ export const codexRuntime = defineRuntime({
           }
           turn.onEvent({ type: "activity", id, name: string(item.tool) || kind,
             status: string(item.status) || (method === "item/started" ? "in progress" : "completed"),
+            ...(kind === "commandExecution" && string(item.command) ? { command: string(item.command) } : {}),
+            ...(kind === "commandExecution" && Number.isInteger(item.exitCode) ? { exitCode: item.exitCode as number } : {}),
             output: string(item.aggregatedOutput) || array(object(item.result).content).map(object)
               .filter(({ type }) => type === "text").map(({ text }) => string(text)).join("\n") || undefined });
         }

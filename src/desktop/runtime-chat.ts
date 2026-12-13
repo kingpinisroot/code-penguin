@@ -6,6 +6,7 @@ import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
 import { chatMessage, segmentMessage, turnIdFor } from "./chat.js";
+import { historyToolDisplay, runtimeActivityDisplay } from "../core/tool-display.js";
 import type { PermissionPreset } from "./permissions.js";
 
 export async function runRuntimeChat(options: {
@@ -59,6 +60,7 @@ export async function runRuntimeChat(options: {
   const local = options.runtime.session === "local";
   let sessionId: string | undefined;
   let assistantEventIndex: number | undefined;
+  let assistantCalls = new Map<string, { name: string; args: Record<string, unknown> }>();
   let lastReasoning = "";
   let opened = false;
   let vendorTurnId: string | undefined;
@@ -169,14 +171,22 @@ export async function runRuntimeChat(options: {
       } else if (event.type === "message" && sessionId) {
         const view = chatMessage(sessionId, event.event, event.eventIndex, event.hasPreviousUser);
         if (!view) return;
-        if (view.role === "assistant") assistantEventIndex = event.eventIndex;
+        if (view.role === "assistant") {
+          assistantEventIndex = event.eventIndex;
+          assistantCalls = new Map((event.event.tool_calls ?? []).flatMap((call) => call.id ? [[call.id, call] as const] : []));
+        }
         if (view.role === "user") {
           assistantEventIndex = undefined;
+          assistantCalls = new Map();
           beginTurn(view.id, event.eventIndex, "guidance" in view && view.guidance ? "guidance" : "prompt");
         } else ensureTurn();
         const committed = segmentMessage(view, event.event, options.runtime.id, (session?.runtimeSegments.length ?? 0) > 1);
+        // Same display as the saved timeline (chatTimeline) for this tool result.
+        const call = view.role === "tool" && assistantEventIndex !== undefined && event.event.tool_call_id
+          ? assistantCalls.get(event.event.tool_call_id) : undefined;
+        const display = call ? historyToolDisplay(call.name, call.args, event.event.content) : undefined;
         options.send("message", { ...committed, responseId: event.turn !== undefined ? options.responseId(event.turn) : undefined,
-          assistantEventIndex: view.role === "tool" ? assistantEventIndex : undefined, turnId });
+          assistantEventIndex: view.role === "tool" ? assistantEventIndex : undefined, turnId, ...(display ? { display } : {}) });
       } else if (event.type === "text" || event.type === "reasoning") {
         const responseId = options.responseId(event.turn ?? 1);
         if (local) {
@@ -219,7 +229,9 @@ export async function runRuntimeChat(options: {
         const output = event.output ? redactSecretsInString(scrub(event.output)) : tools.get(event.id)?.output;
         const status = redactSecretsInString(scrub(event.status));
         tools.set(event.id, { name, status, output });
-        options.send("runtime_activity", { name, status, output, turnId });
+        const command = event.command ? redactSecretsInString(scrub(event.command)) : undefined;
+        options.send("runtime_activity", { id: event.id, name, status, output, turnId,
+          display: runtimeActivityDisplay({ name, status, output, command, exitCode: event.exitCode }) });
       }
     },
   });

@@ -217,6 +217,19 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
       contents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
     },
     blockedOrigins: () => blockedOrigins(),
+    // Pixels of the view the user sees; never a second browser or an offscreen copy.
+    async capture() {
+      const contents = web();
+      if (!contents || !contents.getURL()) throw new Error("The browser has no page yet.");
+      const image = await contents.capturePage();
+      if (image.isEmpty()) throw new Error("The browser returned an empty capture.");
+      const { width, height } = image.getSize();
+      return {
+        width, height,
+        encode: (w, h, quality) => (w === width && h === height ? image : image.resize({ width: w, height: h, quality: "good" }))
+          .toJPEG(quality),
+      };
+    },
   };
   agent = new BrowserAgent({ page, onChange: emit });
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);

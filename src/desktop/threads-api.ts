@@ -28,6 +28,8 @@ export interface ThreadRouteContext {
    * until it has finished, then run `action` with the busy guard held.
    */
   stopRunThen?<T>(sessionIds: readonly string[], action: () => Promise<T>): Promise<T>;
+  /** Called before threads are deleted (sidechats stop); the returned function runs afterwards. */
+  beforeDelete?(sessionIds: readonly string[]): Promise<() => void>;
   sessionById(id: string): Promise<Session>;
   body(request: IncomingMessage): Promise<Record<string, unknown>>;
   json(response: ServerResponse, value: unknown, status?: number): void;
@@ -109,10 +111,14 @@ export async function handleThreadRoute(request: IncomingMessage, response: Serv
         if (stopRun !== null && stopRun !== "true" && stopRun !== "false") {
           throw new RequestError(400, "stopRun must be true or false.", "invalid_parameter", { parameter: "stopRun" });
         }
-        const remove = () => deleteThread({ id, descendants, penguinHome: ctx.penguinHome });
+        const targets = descendants === "delete" ? await deleteTargets(ctx.penguinHome, id) : [id];
+        const remove = async () => {
+          const after = await ctx.beforeDelete?.(targets);
+          try { return await deleteThread({ id, descendants, penguinHome: ctx.penguinHome }); }
+          finally { after?.(); }
+        };
         if (stopRun === "true" && ctx.stopRunThen) {
           // Stop and delete: the run in an affected chat ends before anything is removed.
-          const targets = descendants === "delete" ? await deleteTargets(ctx.penguinHome, id) : [id];
           ctx.json(response, { version: THREAD_API_VERSION, ...await ctx.stopRunThen(targets, remove) });
           return true;
         }
