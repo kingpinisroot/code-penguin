@@ -345,7 +345,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.ok(await evaluate('!!document.querySelector(".code-block code [class^=hljs-]")'));
     await evaluate('document.querySelector(".markdown-modes button:last-child").click()');
     assert.match(await evaluate('document.querySelector(".markdown-source").innerText'), /```js/);
-    assert.ok(await evaluate('document.querySelector(".assistant-response > .markdown").hidden'));
+    assert.ok(await evaluate('document.querySelector(".assistant-response > .markdown-card > .markdown").hidden'));
     await evaluate('document.querySelector(".markdown-modes button").click()');
     assert.ok(await evaluate('document.querySelector(".markdown-source").hidden'));
     assert.equal(layout.copy, "Copy");
@@ -1817,7 +1817,7 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
   await evaluate('q(".session").click()');
   await until('q(".chat-turn .code-head")');
   assert.equal(await evaluate('q(".assistant-response .chat-text").textContent'), prose);
-  assert.ok(await evaluate('!q(".chat-turn:first-child :is(.markdown, .markdown-modes, .markdown-source, b)")'));
+  assert.ok(await evaluate('!q(".chat-turn:first-child :is(.markdown-card, .markdown, .markdown-modes, .markdown-source, b)")'));
   assert.ok(await evaluate('q(".user .markdown strong").textContent === "samples"'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".code-language"), n => n.textContent)'),
     ["JavaScript", "TypeScript", "Python", "Bash", "JSON", "Markdown", "custom-lang", "Python"]);
@@ -1826,13 +1826,65 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
   await evaluate(`window.penguinDesktop = {copyCode: text => window.copied = text};
     q(".code-language[data-language=custom-lang]").nextElementSibling.click()`);
   assert.equal(await evaluate("window.copied.trim()"), "const value = '<tag>';");
-  await evaluate('q(".assistant .markdown-modes button:last-child").click()');
+  assert.ok(await evaluate('document.querySelectorAll(".markdown-card").length === 1 && !q(".message-actions .markdown-modes")'));
+  assert.ok(await evaluate('q(".standalone-code .code-language").textContent === "Python" && !q(".standalone-code").closest(".markdown-card")'));
+  await evaluate(`window.card = q(".markdown-card");
+    card.querySelector('[aria-label="Copy message"]').click();
+    card.querySelector(".markdown-header .markdown-modes button:last-child").click()`);
+  assert.equal(await evaluate("window.copied"), source);
+  assert.ok(await evaluate('card === q(".markdown-card") && !card.querySelector(":scope > .markdown-source").hidden'));
   assert.equal(await evaluate('q(".assistant .markdown-source").textContent'), source);
   assert.ok(await evaluate('q(".assistant-response .markdown").hidden'));
   await evaluate('q(".assistant .markdown-modes button:first-child").click()');
   assert.ok(await evaluate('!q(".assistant-response .markdown").hidden && q(".assistant .markdown-source").hidden'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".chat-turn"), n => n.querySelectorAll("[data-run-action]").length)'),
     [2, 2, 2, 0]);
+});
+
+test("Markdown document cards distinguish structure from prose and fenced tool results after reopening", threadBrowser, async t => {
+  const rust = "```rust\nfn main() {}\n```";
+  const documents = ["# Heading", "- One\n- Two", "| A | B |\n|---|---|\n| 1 | 2 |", "> Quote",
+    "[Reference](https://example.com)", "First\n\n---\n\nLast", "Example:\n\n" + rust];
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Document detection");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    for (const text of documents) {
+      await save("user", "Show document");
+      await save("assistant", text);
+    }
+    await save("user", "Run tool");
+    await save("assistant", "Checking **now**.", { tool_calls: [{ id: "rust", name: "bash", args: { command: "example" } }] });
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: rust }), { tool_call_id: "rust" });
+    await save("assistant", "Done.");
+  });
+  for (const width of [1100, 360]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
+    await evaluate('document.querySelector(".session").click()');
+    await until('document.querySelector(".tool-status")');
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".markdown-card > .markdown-source"), n => n.textContent)'), documents);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".markdown-card > .markdown"), n => n.firstElementChild.tagName)'),
+      ["H1", "UL", "TABLE", "BLOCKQUOTE", "P", "P", "P"]);
+    assert.ok(await evaluate(`[...document.querySelectorAll(".markdown-card")].every(card => {
+      const header = card.querySelector(":scope > .markdown-header");
+      return header.querySelector(".markdown-title svg") && header.querySelector(".save-artifact") &&
+        header.querySelector('[aria-label="Copy message"]') && header.querySelectorAll(".markdown-modes button").length === 2 &&
+        header.scrollWidth <= header.clientWidth && !card.querySelector("[data-run-action]");
+    })`));
+    assert.ok(await evaluate(`document.querySelector(".markdown-card hr") && document.querySelector(".markdown-card a[href]") &&
+      !document.querySelector(".chat-turn:last-child :is(.markdown-card,.markdown-modes)")`));
+    for (const container of [".markdown-card", ".tool-output .standalone-code"]) {
+      assert.ok(await evaluate(`(() => {
+        const block = document.querySelector("${container} .code-block");
+        return block?.querySelector(".code-language")?.textContent === "Rust" &&
+          block.querySelector("use").getAttribute("href") === "#i-rust" &&
+          block.querySelector("code").textContent.trim() === "fn main() {}" && !!block.querySelector("button");
+      })()`));
+    }
+    if (width === 1100) {
+      await send("Page.reload");
+      await until('!window.q && document.querySelector(".session")');
+    }
+  }
 });
 
 test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
@@ -1843,7 +1895,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
     const index = requests++;
     await gates[index]?.promise;
     const message = index === 0 ? { content: "Checking files", tool_calls: [{ id: "list", type: "function",
-      function: { name: "listFiles", arguments: '{"path":"."}' } }] } : { content: "Finished with guidance" };
+      function: { name: "listFiles", arguments: '{"path":"."}' } }] } : { content: "# Finished with guidance" };
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [
       { message, finish_reason: index === 0 ? "tool_calls" : "stop" },
     ] }));
@@ -1885,6 +1937,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   gates[1].resolve();
   await until('!q("#runtime").disabled && q("#messages").textContent.includes("Finished with guidance")');
   assert.deepEqual(await evaluate(structure), live);
+  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .markdown-card h1").textContent'), "Finished with guidance");
   assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
   await send("Page.reload");
@@ -1892,6 +1945,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   await evaluate('document.querySelector(".session").click()');
   await until('document.querySelector(".chat-turn:last-child .assistant-response")');
   assert.deepEqual(await evaluate(structure), live);
+  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .markdown-card h1").textContent'), "Finished with guidance");
   assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   assert.doesNotMatch(await evaluate('document.querySelector("#messages").textContent'), /Cancel this/);
 });
@@ -2155,6 +2209,18 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
   await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:" **now**"})');
   await until('q(".pending-stage .markdown strong")?.textContent === "now"');
+  assert.ok(await evaluate('!q(".pending-stage .markdown-card")'));
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:"\\n\\n## Plan"})');
+  await until('q(".pending-stage .markdown-card h2")');
+  await evaluate(`window.streamingCard=q(".pending-stage .markdown-card");
+    streamingCard.querySelector(".markdown-header .markdown-modes button:last-child").click();
+    emit(1,"message_delta",{responseId:"run1:1",delta:" in progress"})`);
+  await until('q(".pending-stage .markdown-source")?.textContent.endsWith("in progress")');
+  assert.ok(await evaluate('streamingCard === q(".markdown-card") && q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden'));
+  await evaluate(`emit(1,"message",{responseId:"run1:1",role:"assistant",turnId:runs[1].session+":1",
+    content:streamingCard.querySelector(".markdown-source").textContent})`);
+  await until('!q(".pending-stage") && q(".markdown-card h2")');
+  assert.ok(await evaluate('q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden && !q(".run-actions")'));
   await evaluate('switchTo(0)');
   await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
   assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
@@ -2355,7 +2421,7 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
       content: "# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)" });
   });
   await evaluate('q(".session").click()');
-  await until('q(".save-artifact")');
+  await until('q(".markdown-card > .markdown-header .save-artifact")');
   await evaluate(`window.action=(scope,label)=>[...q(scope).querySelectorAll("button")].find(b=>b.textContent===label).click();
     q(".save-artifact").click()`);
   await until('q("#artifact-body .markdown strong")');

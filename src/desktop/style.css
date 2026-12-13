@@ -964,7 +964,7 @@ dialog::backdrop { background: #08090bb8; }
 
 /* Pending assistant responses */
 .pending-stage { min-height: 24px; display: flex; align-items: center; }
-.pending .pending-stage :is(.chat-text, .markdown) { min-width: 0; width: 100%; color: var(--muted); }
+.pending .pending-stage > :is(.chat-text, .markdown) { min-width: 0; width: 100%; color: var(--muted); }
 .thinking { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
 .thinking i {
   width: 5px;
@@ -1650,6 +1650,59 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 [data-scope="global"] .mcp-scope { color: var(--accent); }
 .mcp-access { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 8px 0; }
 .mcp-access button { flex: none; }
+/* A document stays in the conversation, with its own view and copy controls. */
+.markdown-card {
+  min-width: 0;
+  width: 100%;
+  container-type: inline-size;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--stroke);
+  border-radius: 14px;
+  overflow: clip;
+  box-shadow: 0 4px 16px #0000000c, inset 0 1px #ffffff05;
+}
+.markdown-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 9px 12px;
+  background: color-mix(in srgb, var(--raised) 56%, var(--surface));
+  border-bottom: 1px solid var(--stroke);
+}
+.markdown-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  font-size: 13px;
+  font-weight: 580;
+  letter-spacing: -.01em;
+}
+.markdown-title .icon-svg { color: var(--accent); width: 17px; height: 17px; }
+.markdown-header .save-artifact { font-size: 11px; }
+.markdown-card > :is(.markdown, .markdown-source) {
+  max-width: none;
+  padding: clamp(16px, 4.5cqw, 32px);
+  margin: 0;
+}
+.markdown-card > .markdown { line-height: 1.78; }
+.markdown-card .markdown > * + * { margin-top: 14px; }
+.markdown-card .markdown > * + :is(h1, h2, h3) { margin-top: 1.4em; }
+.markdown-card .markdown h1 { font-size: 1.55em; }
+.markdown-card .markdown h2 { font-size: 1.26em; }
+.markdown-card .markdown h3 { font-size: 1.08em; }
+.markdown-card .markdown-source { background: var(--sidebar); }
+.standalone-code { min-width: 0; width: 100%; }
+.standalone-code .code-block + .code-block { margin-top: 10px; }
+.standalone-code pre { white-space: pre; max-height: 520px; padding: 12px; }
+.tool-output .standalone-code pre { max-height: 180px; }
+@container (max-width: 440px) {
+  .markdown-header .markdown-modes { order: 1; width: 100%; margin: 3px 0 0; }
+  .markdown-modes button { flex: 1; }
+  .markdown-header { padding: 8px; }
+}
 .markdown-modes { display: inline-flex; gap: 1px; border-radius: 7px; padding: 2px; background: var(--surface); margin-inline: 5px; }
 .markdown-modes button { font-size: 11px; min-height: 22px; padding: 2px 6px; border-radius: 5px; }
 .markdown-modes button[aria-pressed=true] { color: var(--accent); background: var(--raised); }
