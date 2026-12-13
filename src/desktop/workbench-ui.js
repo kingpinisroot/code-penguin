@@ -499,8 +499,9 @@ function mountBrowser($, menus, { request, reveal }) {
     }
     if (agent.runId !== agentRun) {
       agentRun = agent.runId;
+      $("browser-agent-log").open = true;
       $("browser-run-note").hidden = true;
-      reveal();
+      if (innerWidth > 1024 || !$("approval").childElementCount) reveal();
     }
     box.hidden = false;
     box.dataset.status = agent.status;
@@ -509,7 +510,7 @@ function mountBrowser($, menus, { request, reveal }) {
     $("browser-agent-activity").replaceChildren(...agent.activity.slice().reverse().map((entry) => {
       const item = document.createElement("li");
       item.dataset.outcome = entry.outcome;
-      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome]].filter(Boolean).join(" · ");
+      item.textContent = [BROWSER_ACTIONS[entry.action] ?? entry.action, entry.detail, BROWSER_OUTCOMES[entry.outcome], entry.code].filter(Boolean).join(" · ");
       item.title = item.textContent;
       return item;
     }));
@@ -518,7 +519,7 @@ function mountBrowser($, menus, { request, reveal }) {
     stop.onclick = async () => {
       stop.disabled = true;
       try { await request("/api/stop", "POST", { id: agent.runId }); }
-      catch { stop.disabled = false; }
+      catch (error) { stop.disabled = false; report(error.message); }
     };
   }
 

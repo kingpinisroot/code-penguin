@@ -357,6 +357,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
         reasoning: document.querySelector(".pending .reasoning-body")?.innerHTML })`);
       throw new Error(`${error.message}: ${JSON.stringify(observed)}, ${chatRequests.length} provider requests`);
     }
+    assert.equal(await evaluate('document.querySelectorAll(".chat-turn .message.assistant > header").length'), 1);
     await evaluate(`document.querySelector(".pending .reasoning summary").click()`);
     continueReasoning.resolve();
     await waitFor(() => evaluate(`document.querySelector(".pending .reasoning").open &&
@@ -378,7 +379,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`!window.previousPage`), "page reload");
     await openChat();
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
-      document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+      document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#mcp-catalog-tab").click();`);
     await waitFor(() => evaluate(`document.querySelector("#mcp-catalog-list").textContent.includes("Brave Search")`), "catalog loaded");
     await waitFor(() => evaluate(`document.querySelector(".catalog-logo img")?.naturalWidth > 0`), "bundled provider logo");
@@ -446,7 +447,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Delete chat?"`), "branch count before delete");
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
-    assert.ok(await evaluate(`document.querySelector(".message.assistant .markdown").textContent.includes("Alternative answer.")`));
+    assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="providers"]').click();
       document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
@@ -514,7 +515,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector("#dialog-form").requestSubmit();`);
     await waitFor(() => evaluate(`!document.querySelector("#new").disabled &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
-      document.querySelector(".message.assistant .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
+      document.querySelector(".message.assistant .assistant-response > .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
     assert.equal(chatRequests.at(-1).reasoning_effort, "low");
     assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "low");
@@ -804,6 +805,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
             emit("steer_ready", {});
           } }));
         }
+        if (path === "/api/steer") return Response.json({ steered: true, delivery: "immediate" });
         if (path === "/api/approval") {
           const decision = JSON.parse(options.body);
           decisions.push(decision);
@@ -855,6 +857,9 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await evaluate('document.querySelector("#prompt").value = "Work"; document.querySelector("#composer").requestSubmit()');
     await waitFor(() => evaluate('document.querySelector("#send-hint").textContent.includes("guide this turn")'), "steering");
     assert.equal(await evaluate("submission.runtimeSelection.effort"), "high");
+    await evaluate('document.querySelector("#prompt").value = "Adjust"; document.querySelector("#composer").requestSubmit()');
+    await waitFor(() => evaluate('document.querySelector("#alert").textContent.includes("Sent to the running turn")'), "Codex guidance");
+    assert.ok(await evaluate('document.querySelector("#guidance").hidden'));
     await evaluate(`emit("runtime_activity", { name: "commandExecution", status: "completed", output: "fixture output" })`);
     await visible(".tool-status");
     await click(".tool-status summary");
@@ -1710,4 +1715,171 @@ test("AI Review handles stale pages, busy and skipped runs, partial output and s
   }
   assert.equal(await evaluate('q(".review-outcome").dataset.status'), "failed");
   assert.ok(await evaluate('runs.every(r => r.session && r.projectId && r.fingerprint === "c".repeat(64))'));
+});
+
+test("turn renderer keeps Bash, approvals, browser failures and streamed responses under one header", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Turns"); });
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (path, opts) => {
+      if (path === "/api/run") return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type, data, at:Date.now()})+"\\n"));
+        window.finish = () => c.close();
+        emit("started", {id:"run", guidance:{mode:"queued"}});
+        emit("steer_ready", {mode:"queued"});
+        emit("turn_start", {turnId:"s:0",cause:"prompt"});
+        emit("message", {turnId:"s:0",role:"user",content:"Run it"});
+        emit("message_start", {turnId:"s:0",responseId:"r1"});
+        emit("message_reasoning", {responseId:"r1",delta:"Considering"});
+      }}));
+      if (path === "/api/steer") return new Promise(resolve => {
+        window.ack = () => resolve(Response.json({steered:true,delivery:"queued",guidanceId:"missed",position:1}));
+      });
+      return originalFetch(path,opts);
+    };
+    window.submit = text => { q("#prompt").value=text; q("#composer").requestSubmit() };
+    window.tool = id => q('[data-call-id="'+id+'"]');
+    submit("Run it")`);
+  await until('q(".pending .reasoning-body")?.textContent.includes("Considering")');
+  await evaluate(`window.firstHeader=q(".assistant > header");
+    const bash={id:"shell",name:"bash",args:{command:"npm test && echo <ok>"}};
+    emit("message",{turnId:"s:0",role:"assistant",responseId:"r1",content:"Checking",reasoning:"Considering",toolCalls:[bash]});
+    emit("tool_start",{...bash,turnId:"s:0"});
+    emit("tool_start",{turnId:"s:0",id:"browser",name:"browserNavigate",args:{url:"http://localhost:9000"}})`);
+  await until('tool("shell")?.dataset.state === "running" && tool("browser")');
+  assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
+  await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
+  await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
+  assert.equal(await evaluate('tool("browser").dataset.state'), "running");
+  await evaluate('emit("approval_closed",{id:"ask",allow:true})');
+  await until('tool("shell").dataset.state==="running" && !q("#approval form")');
+  await evaluate(`const result={exitCode:0, stdout:"verbose text",stderr:""};
+    emit("tool_end",{turnId:"s:0",id:"shell",tool:"bash",result});
+    emit("message",{turnId:"s:0",role:"tool",toolCallId:"shell",content:JSON.stringify(result)});
+    emit("tool_error",{id:"browser",turnId:"s:0",tool:"browserNavigate",error:"Failed",details:{outcome:"connection_refused"}});
+    for (const exitCode of [1,124,130]) {
+      const id = "call"+exitCode;
+      emit("tool_start",{turnId:"s:0",id,name:"bash",args:{command:"exit "+exitCode}});
+      emit("tool_end",{turnId:"s:0",id,tool:"bash",result:{exitCode}});
+    }
+    emit("turn_start",{turnId:"s:0",cause:"continue"});
+    emit("message_start",{responseId:"r2",turnId:"s:0"});
+    emit("model_usage",{providerName:"Fixture",actualModel:"second"});
+    emit("message_delta",{responseId:"r2",delta:"All done"})`);
+  await until('q(".pending-stage")?.textContent.includes("All done")');
+  assert.ok(await evaluate('firstHeader === q(".assistant header") && firstHeader.textContent.includes("Fixture / Second")'));
+  assert.equal(await evaluate('document.querySelectorAll(".message.assistant header").length'), 1);
+  assert.equal(await evaluate('document.querySelectorAll(".assistant .tool-status").length'), 5);
+  assert.deepEqual(await evaluate('["shell","browser","call1","call124","call130"].map(id=>tool(id).querySelector(".tool-state").textContent)'),
+    ["Completed · exit 0", "Failed · connection_refused", "Failed · exit 1", "Timed out · exit 124", "Stopped · exit 130"]);
+  assert.ok(await evaluate('!tool("shell").open && !tool("shell").innerText.includes("verbose text") && tool("shell").textContent.includes("verbose text")'));
+  await evaluate('submit("Keep this guidance")');
+  await until('q("#guidance [data-status=sending]")?.textContent.includes("Keep this guidance")');
+  await evaluate('emit("guidance",{id:"missed",status:"queued",text:"Keep this guidance",position:1})');
+  await until('q("#guidance [data-status=queued]")');
+  await evaluate(`emit("guidance",{id:"missed",status:"not_delivered",reason:"max_turns"});
+    ack();
+    emit("message",{turnId:"s:0",responseId:"r2",role:"assistant",content:"All done"});
+    emit("tool_start",{turnId:"s:0",id:"unfinished",name:"bash",args:{command:"sleep 1"}});
+    emit("finished",{code:0,stopped:true}); finish()`);
+  await until('!q("#new").disabled && q("#guidance [data-status=not_delivered]")');
+  assert.match(await evaluate('q("#guidance").innerText'), /Keep this guidance[\s\S]*Not delivered · Turn limit reached/);
+  assert.equal(await evaluate('tool("unfinished").dataset.state'), "stopped");
+  await evaluate('q("#guidance button").click()');
+  assert.equal(await evaluate('q("#prompt").value'), "Keep this guidance");
+});
+
+test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let requests = 0;
+  const provider = createServer(async (req, res) => {
+    for await (const chunk of req) { /* drain */ }
+    const index = requests++;
+    await gates[index]?.promise;
+    const message = index === 0 ? { content: "Checking files", tool_calls: [{ id: "list", type: "function",
+      function: { name: "listFiles", arguments: '{"path":"."}' } }] } : { content: "Finished with guidance" };
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [
+      { message, finish_reason: index === 0 ? "tool_calls" : "stop" },
+    ] }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { for (const gate of gates) gate.resolve(); provider.closeAllConnections(); provider.close(); });
+  const { send, evaluate, until } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, model: { name: "fixture",
+      provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await create("Guided");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate('window.submit = text => {q("#prompt").value=text; q("#composer").requestSubmit()}; submit("Look around")');
+  await waitFor(() => requests > 0, "first provider request");
+  await until('q("#send-hint").textContent.includes("queue guidance")');
+  await evaluate('submit("Cancel this")');
+  await until('q("#guidance [data-guidance-id] button") && !q("#prompt").value');
+  assert.match(await evaluate('q("#guidance").innerText'), /Queued for the next step/);
+  await evaluate('q("#guidance button").click()');
+  await until('q("#guidance [data-status=cancelled]")');
+  for (const text of ["First note", "Second note"]) {
+    await evaluate(`submit("${text}")`);
+    await until(`q("#guidance").textContent.includes("${text}") && !q("#prompt").value`);
+  }
+  assert.equal(await evaluate('q("#guidance").childElementCount'), 3);
+  gates[0].resolve();
+  await until('q(".chat-turn:last-child .pending") && document.querySelectorAll(".guidance-delivered").length === 2');
+  const structure = `[...document.querySelectorAll(".chat-turn")].map(turn => [turn.dataset.turnId,
+    turn.querySelector(".user .markdown").textContent, turn.querySelectorAll(".assistant > header").length,
+    turn.querySelectorAll(".assistant .tool-status").length])`;
+  const live = await evaluate(structure);
+  assert.deepEqual(live.map(turn => turn.slice(1)), [["Look around", 1, 1], ["First note", 0, 0], ["Second note", 1, 0]]);
+  assert.equal(await evaluate('q("#guidance").childElementCount'), 1);
+  gates[1].resolve();
+  await until('!q("#new").disabled && q("#messages").textContent.includes("Finished with guidance")');
+  assert.deepEqual(await evaluate(structure), live);
+  assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
+  await send("Page.reload");
+  await until('!window.q && document.querySelector(".session")');
+  await evaluate('document.querySelector(".session").click()');
+  await until('document.querySelector(".chat-turn:last-child .assistant-response")');
+  assert.deepEqual(await evaluate(structure), live);
+  assert.doesNotMatch(await evaluate('document.querySelector("#messages").textContent'), /Cancel this/);
+});
+
+test("turn renderer replays saved Bash and browser outcomes with or without turn IDs", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Stored turns");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    await save("user", "Check build");
+    await save("assistant", "Testing", { responseModel: "First", tool_calls: [
+      { id: "cmd", name: "bash", args: { command: "npm test" } },
+      { id: "page", name: "browserPreview", args: { path: "index.html" } },
+    ] });
+    await save("tool", JSON.stringify({ exitCode: 124, stderr: "long output" }), { tool_call_id: "cmd" });
+    await save("tool", JSON.stringify({ error: "Unavailable", details: { outcome: "preview_unavailable" } }), { tool_call_id: "page" });
+    await save("assistant", "", { reasoning: "Trying again", tool_calls: [{ id: "retry", name: "bash", args: { command: "npm run check" } }] });
+    await save("tool", JSON.stringify({ exitCode: 130 }), { tool_call_id: "retry" });
+    await save("assistant", "Stopped testing", { responseModel: "Last" });
+    await save("user", "Summarize");
+    await save("assistant", "Summary");
+  });
+  for (const legacy of [false, true]) {
+    if (legacy) {
+      await evaluate(`q("#new").click();
+        const original = window.fetch;
+        window.fetch = async (path, opts) => {
+          const response = await original(path, opts);
+          if (!path.startsWith("/api/sessions/")) return response;
+          const session = await response.json();
+          for (const item of session.timeline) delete item.turnId;
+          return Response.json(session);
+        }; void 0`);
+    }
+    await evaluate('q(".session").click()');
+    await until('q(".chat-turn:last-child .assistant-response")?.textContent.includes("Summary")');
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), t =>
+      [t.querySelectorAll(".assistant header").length, t.querySelectorAll(".tool-status").length])`), [[1, 3], [1, 0]]);
+    assert.equal(await evaluate('q(".response-model").textContent'), "Last");
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-state"), s => s.textContent)'),
+      ["Timed out · exit 124", "Failed · preview_unavailable", "Stopped · exit 130"]);
+    assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label code").innerText === "npm test"'));
+  }
 });

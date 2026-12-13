@@ -117,6 +117,10 @@ test("the workbench shows agent browser control and chat actions stay safe durin
   assert.deepEqual(await evaluate(`[...document.querySelectorAll("#browser-agent-activity li")].map((item) => [item.textContent, item.dataset.outcome])`),
     [["Clicked · <img src=x onerror=alert(1)> · declined", "declined"], ["Opened · https://example.com/", "ok"]]);
   assert.equal(await evaluate(`q("#browser-agent img")`), null);
+  assert.ok(await evaluate('q("#browser-agent-log").open'));
+  await evaluate(`snapshot.agent.activity.push({at:3,action:"navigate",detail:"localhost",outcome:"error",code:"connection_refused"});
+    emitState(snapshot)`);
+  await until('q("#browser-agent-activity li").innerText.includes("connection_refused")');
   await evaluate(`q("#browser-agent-stop").click()`);
   await until(`stops.length === 1`);
   assert.deepEqual(await evaluate(`stops[0]`), { id: "run-7" });

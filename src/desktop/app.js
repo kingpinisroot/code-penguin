@@ -1,3 +1,5 @@
+import { conversationTurns, toolOutcome } from "./chat-turns.js";
+import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
 import { mountThreads, displayText } from "./threads-ui.js";
@@ -462,6 +464,7 @@ function syncControls() {
   // Session and branch controls are locked while anything runs.
   const runLocked = state.busy || operating || !booted;
   workbench.syncChat(state.session?.id, runLocked);
+  guidance.show();
   // Settings only feed the next run, so they stay usable during a run while
   // remaining locked during other operations.
   const settingsLocked = operating || (state.busy && !runActive) || !booted;
@@ -533,13 +536,16 @@ function syncDraft() {
   const runtimeReady = !missingModel && info?.installed && (!info.features.requiresWorkspace || project?.workspace)
     && (!providerRuntime() || (!effort.saving && Boolean(effort.data || effort.error)));
   const shortcut = state.boot?.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
-  $("send-hint").textContent = steering ? `${shortcut} to guide this turn`
+  const queued = guidance.mode === "queued";
+  $("send-hint").textContent = guidance.sending ? "Sending guidance…" : steering
+    ? queued ? `${shortcut} to queue guidance for the next step` : `${shortcut} to guide this turn`
     : `${shortcut} to send` + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "");
   const ready = project && (steering || (!state.busy && runtimeReady)) && !state.picking;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
-  $("send").disabled = !ready || !drafted;
-  $("send").title = steering ? "Send guidance to the running turn"
+  $("send").disabled = !ready || !drafted || guidance.sending;
+  $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
     : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
+  $("send").ariaLabel = $("send").title;
 }
 
 function renderSessions() {
@@ -727,17 +733,29 @@ function activity(label, value, error = false) {
 
 function toolActivity(call = {}) {
   const row = el("details", undefined, "tool-status");
+  if (call.id) row.dataset.callId = call.id;
   const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
+  const bash = name === "bash";
   const status = el("span", "Queued", "tool-state");
   const output = el("div", undefined, "tool-output");
+  const label = el("span", bash ? "Bash" : name, "tool-label");
+  const symbol = /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
   row.append(el("summary"), output);
-  const symbol = /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
-  row.firstElementChild.append(icon(symbol), el("span", name, "tool-label"), status, icon("right"));
-  if (call.args !== undefined) output.append(el("h3", "Arguments"), el("pre", pretty(call.args)));
+  row.firstElementChild.append(icon(symbol), label, status, icon("right"));
+  function describe(args) {
+    if (!args) return;
+    if (bash && args.command) {
+      label.replaceChildren(el("span", "Bash"), el("code", displayText(args.command)));
+    }
+    const safe = name === "browserFill" ? { ...args, value: "[hidden]" }
+      : bash && args.command ? { ...args, command: displayText(args.command) } : args;
+    output.replaceChildren(el("h3", "Arguments"), el("pre", pretty(safe)));
+  }
+  describe(call.args);
   return {
-    row,
-    set(label, content, failed = false) {
-      status.textContent = label;
+    row, describe, bash,
+    set(label, content, failed = false, detail) {
+      status.textContent = [label, detail].filter(Boolean).join(" · ");
       row.dataset.state = failed ? "failed" : label.toLowerCase();
       if (content !== undefined) {
         const result = output.querySelector(".tool-result");
@@ -749,10 +767,10 @@ function toolActivity(call = {}) {
 }
 
 function finishTool(tool, content, changes) {
-  let error;
-  try { error = JSON.parse(content)?.error; } catch { /* Older sessions may have plain-text tool results. */ }
-  tool.set(error ? "Failed" : "Completed", error || content, Boolean(error));
-  if (!error) workbench.artifact(tool.row, changes);
+  const { label, detail, output } = toolOutcome(content, tool.bash);
+  tool.set(label, output || content, label === "Failed", detail);
+  tool.finished = true;
+  if (label === "Completed") workbench.artifact(tool.row, changes);
 }
 
 function assistantHeading(model, runtime = activeRuntime()) {
@@ -917,20 +935,23 @@ function runtimeActivity(item) {
   return tool.row;
 }
 
-function messageNode(item, model) {
+function messageNode(item) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.attachments?.length) return null;
   if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
   const isHandoff = state.session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
     && item.content?.startsWith("Conversation hand-off from ");
-  const item0 = el("article", undefined, isHandoff ? "message handoff" : `message ${item.role}`);
+  const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
   if (isHandoff) {
     const details = el("details");
     details.append(el("summary", "Conversation hand-off"), markdown(item.content));
     item0.append(details);
   } else {
-    if (isAssistant) item0.append(assistantHeading(modelIdentity(item, model), item.runtime));
+    if (item.guidance?.id) {
+      item0.dataset.guidanceId = item.guidance.id;
+      item0.append(el("small", "Guidance delivered", "guidance-delivered"));
+    }
     if (state.session?.events?.[item.eventIndex]?.injected) item0.append(el("small", "Manually added", "muted"));
     if (item.command) item0.append(commandChip(item.command));
     if (item.attachments?.length) {
@@ -939,8 +960,8 @@ function messageNode(item, model) {
       list.append(...item.attachments.map((file) => attachmentItem(file, { session: item.sessionId ?? state.session?.id })));
       item0.append(list);
     }
-    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
+    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
   }
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
@@ -968,13 +989,14 @@ function timelineFallback(events = []) {
   const items = [];
   let hasUser = false;
   for (const [eventIndex, event] of events.entries()) {
-    if (!["user", "assistant", "tool"].includes(event.role)) continue;
+    if (event.reverted || !["user", "assistant", "tool"].includes(event.role)) continue;
     const actions = [];
     if (event.content) actions.push("copy");
     if (event.role === "user") { actions.push("edit"); hasUser = true; }
     actions.push("fork");
     if (event.role === "assistant" && hasUser) actions.push("regenerate");
-    items.push({ ...event, eventIndex, actions });
+    items.push({ ...event, eventIndex, actions, toolCalls: event.toolCalls ?? event.tool_calls,
+      toolCallId: event.toolCallId ?? event.tool_call_id });
   }
   return items;
 }
@@ -1002,7 +1024,10 @@ function savedModels(events = []) {
   return models;
 }
 
-function renderMessages(anchorIndex, activeReasoning) {
+const turns = conversationTurns($("messages"), el, assistantHeading);
+const guidance = guidanceQueue({ $, el, button, state, request, notice, syncDraft });
+
+function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const scroll = $("scroll");
   const scrollTop = scroll.scrollTop;
   const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
@@ -1011,7 +1036,9 @@ function renderMessages(anchorIndex, activeReasoning) {
     [node.dataset.reasoningKey, reasoningState(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
-  const items = [];
+  turns.reset();
+  guidance.reconcile(timeline);
+  guidance.show();
   const openTools = new Map();
   let previousTimestamp;
   for (const item of timeline) {
@@ -1027,56 +1054,57 @@ function renderMessages(anchorIndex, activeReasoning) {
       summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + segment.label),
         el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
       divider.append(summary, el("pre", item.content));
-      items.push(divider);
+      turns.divider(divider);
       continue;
     }
+    if (item.role === "user") {
+      turns.user(item, messageNode(item));
+      previousTimestamp = item.timestamp;
+      continue;
+    }
+    const turn = turns.resolve(item.turnId);
+    const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
     if (item.role === "tool") {
       if ((item.runtime ?? activeRuntime()) !== "penguin") {
-        items.push(runtimeActivity(item));
+        block.append(runtimeActivity(item));
         continue;
       }
-      let tool = item.toolCallId !== undefined ? openTools.get(item.toolCallId) : undefined;
+      let tool = openTools.get(item.toolCallId);
       if (!tool) {
-        const call = timeline.find((owner) => owner.role === "assistant" && owner.eventIndex === item.assistantEventIndex)
-          ?.toolCalls?.find((entry) => entry.id === item.toolCallId);
-        tool = toolActivity(call ?? (item.toolCallId !== undefined ? { id: item.toolCallId } : {}));
-        items.push(tool.row);
+        tool = toolActivity({ id: item.toolCallId, name: item.name });
+        block.append(tool.row);
       }
       finishTool(tool, item.content, item.changes);
-      if (item.toolCallId !== undefined) openTools.delete(item.toolCallId);
-      if (item.timestamp) previousTimestamp = item.timestamp;
-      continue;
-    }
-    const node = messageNode(item, models.get(item.eventIndex));
-    if (node) {
-      if (item.role === "assistant" && item.timestamp && previousTimestamp) {
+      openTools.delete(item.toolCallId);
+    } else {
+      const node = messageNode(item);
+      if (node) block.append(node);
+      if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
         const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
         if (Number.isFinite(elapsed) && elapsed >= 0) {
           const label = el("small", formatDuration(elapsed), "response-duration");
           label.title = "Time since the previous message in this chat";
-          node.querySelector("header")?.append(label);
+          turn.header.append(label);
         }
       }
-      items.push(node);
+      for (const call of item.toolCalls ?? []) {
+        const tool = toolActivity(call);
+        openTools.set(call.id, tool);
+        block.append(tool.row);
+      }
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
-    for (const call of item.toolCalls ?? []) {
-      const tool = toolActivity(call);
-      if (call.id) openTools.set(call.id, tool);
-      items.push(tool.row);
-    }
   }
-  for (const tool of openTools.values()) tool.set("Interrupted");
+  for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if (terminal === "running" || terminal === "failed") {
-    items.push(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
+    $("messages").append(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
       : "Connection interrupted. The runtime may have performed work before the disconnect."));
-  } else if (terminal === "cancelled") items.push(turnNotice(terminal, "Turn cancelled."));
+  } else if (terminal === "cancelled") $("messages").append(turnNotice(terminal, "Turn cancelled."));
   if (terminal && !state.busy) $("run-status").textContent = terminal === "running" ? "Interrupted" : formatModelName(terminal);
-  $("messages").replaceChildren(...items);
-  $("empty").hidden = items.length > 0;
-  for (const node of items) {
-    if (node.dataset.reasoningKey) restoreReasoning(node, open.get(node.dataset.reasoningKey));
+  $("empty").hidden = $("messages").childElementCount > 0;
+  for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
+    restoreReasoning(node, open.get(node.dataset.reasoningKey));
   }
   if (anchorIndex !== undefined) {
     const current = responseNode(anchorIndex);
@@ -3198,17 +3226,6 @@ for (const select of document.querySelectorAll('.picker-state select[id$="-model
   };
 }
 
-async function steer(text) {
-  const id = state.run;
-  if (!id || !state.steer) return;
-  try {
-    await request("/api/steer", "POST", { id, text });
-    $("prompt").value = "";
-    syncDraft();
-    notice("Guidance sent to the running turn.");
-  } catch (error) { notice(error.message); }
-}
-
 async function runChat(prompt, continueSession = false, regenerateAt) {
   // A pending permission change holds the session lease briefly; wait for it
   // instead of racing the run and receiving a 409.
@@ -3253,7 +3270,14 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   const toolCalls = new Map();
   const liveActivities = new Map();
   const pending = new Map();
-  let runningTool;
+  let approvalTool;
+  let stopped = false;
+  function clearApproval() {
+    const approval = $("approval");
+    approval.replaceChildren();
+    $("guidance").before(approval);
+    approvalTool = undefined;
+  }
   let sent = false;
   let finished = false;
   let variantCommitted = false;
@@ -3272,10 +3296,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   }
   $("empty").hidden = true;
   syncControls();
-  function append(item) {
+  function append(item, turn = turns.resolve()) {
     const scroll = $("scroll");
     const follow = followingChat(scroll);
-    if (item) (preview ?? $("messages")).append(item);
+    if (item) (preview ?? turns.assistant(turn, runtime)).append(item);
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   function thinkingLabel(label = "Thinking…") {
@@ -3284,16 +3308,16 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     item.append(el("span", label));
     return item;
   }
-  function pendingEntry(id) {
+  function pendingEntry(id, turnId) {
     let entry = pending.get(id);
     if (!entry) {
-      const article = el("article", undefined, "message assistant pending");
-      article.append(assistantHeading(modelIdentity(null, state.liveModel)));
+      const turn = turns.resolve(turnId);
+      const article = el("article", undefined, "assistant-response pending");
       const stage = el("div", undefined, "pending-stage");
       stage.append(thinkingLabel());
       article.append(stage);
-      pending.set(id, entry = { node: article, stage, text: "", reasoning: undefined, details: null });
-      append(article);
+      pending.set(id, entry = { turn, node: article, stage, text: "", reasoning: undefined, details: null });
+      append(article, turn);
     }
     return entry;
   }
@@ -3321,7 +3345,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (entry.reasoning !== undefined && entry.renderedReasoning !== entry.reasoning) {
           if (!entry.details) {
             entry.details = reasoningBlock(entry.reasoning, { streaming: true });
-            entry.stage.after(entry.details);
+            entry.stage.before(entry.details);
           } else {
             const body = entry.details.lastElementChild;
             // The reasoning pane is its own scroll container. Follow new text
@@ -3350,12 +3374,13 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       renderTimer = 0;
     }
   }
-  function getTool(call) {
+  function getTool(call, turn, start = false) {
     let tool = toolCalls.get(call.id);
-    if (!tool) {
+    if (!tool || tool.turn !== turn || (start && tool.finished)) {
       tool = toolActivity(call);
+      tool.turn = turn;
       toolCalls.set(call.id, tool);
-      append(tool.row);
+      append(tool.row, turn);
     }
     return tool;
   }
@@ -3391,6 +3416,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           }, 1000);
         }
         state.run = data.id;
+        guidance.start(data.id, data.guidance ? data.guidance.mode : runtimeInfo().steeringMode);
         workbench.browserRun?.(data.browser);
         $("run-status").textContent = data.command ? `Running /${data.command.name}…`
           : runtimeInfo().session === "vendor" ? `Opening ${runtimeInfo().label}…`
@@ -3421,6 +3447,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         }
         notice(data.message);
       } else if (type === "session") {
+        guidance.bind(data);
         if (state.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
         if (runtimeSelection) vendorDrafts.set(vendorKey(data), runtimeSelection);
@@ -3432,8 +3459,14 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
         syncControls(); // the new chat's run-safe actions become available
+      } else if (type === "turn_start") {
+        if (data.turnId) turns.begin(data.turnId, data.cause);
+        state.liveModel = null;
+      } else if (type === "guidance") {
+        guidance.event(data);
       } else if (type === "model_usage") {
         state.liveModel = data;
+        turns.model(turns.resolve(data.turnId), modelIdentity(null, data));
         renderModel();
       } else if (type === "run_status") {
         if (data.phase === "retry") {
@@ -3446,27 +3479,28 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           $("run-status").dataset.state = "active";
         }
       } else if (type === "steer_ready") {
-        state.steer = runtimeInfo().steering;
+        state.steer = runtimeInfo().steering && guidance.mode !== null;
         syncControls();
       } else if (type === "steer_closed") {
         state.steer = false;
         syncControls();
       } else if (type === "runtime_activity") {
         // The stream supplies names and snapshots. Keep concurrent starts separate.
-        const queue = liveActivities.get(data.name) ?? [];
+        const key = JSON.stringify([data.turnId, data.name]);
+        const queue = liveActivities.get(key) ?? [];
         const done = /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
         let tool = done ? queue.shift() : undefined;
         if (!tool) {
           tool = toolActivity(data);
-          append(tool.row);
+          append(tool.row, turns.resolve(data.turnId));
           if (!done) queue.push(tool);
         }
-        liveActivities.set(data.name, queue);
+        liveActivities.set(key, queue);
         tool.set(data.status, data.output, /failed|error/i.test(data.status));
         $("run-status").textContent = `${data.name} · ${data.status}`;
       } else if (type === "message_start") {
         $("run-status").textContent = "Waiting for the model…";
-        pendingEntry(data.responseId);
+        pendingEntry(data.responseId, data.turnId);
       } else if (type === "message_reasoning") {
         $("run-status").textContent = "Thinking about the answer…";
         const entry = pendingEntry(data.responseId);
@@ -3487,22 +3521,30 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           scheduleRender();
         }
       } else if (type === "message") {
-        if (data.role === "assistant") toolCalls.clear();
         if (data.role === "user") {
           sent = true;
           acceptAttachments();
+          if (data.guidance?.id) guidance.delivered(data.guidance.id);
+          const scroll = $("scroll");
+          const follow = followingChat(scroll);
+          turns.user(data, messageNode(data));
+          if (follow) scroll.scrollTop = scroll.scrollHeight;
           $("run-status").textContent = "Waiting for the model…";
-        }
-        if (data.role === "tool") {
+        } else if (data.role === "tool") {
+          const turn = turns.resolve(data.turnId);
           if (runtimeInfo().session === "vendor") {
-            if (!liveActivities.size) append(runtimeActivity(data));
+            if (!liveActivities.size) append(runtimeActivity(data), turn);
+          } else {
+            const tool = getTool({ id: data.toolCallId, name: data.name }, turn);
+            if (!tool.finished || !tool.row.querySelector(".tool-result")) finishTool(tool, data.content, data.changes);
+            else workbench.artifact(tool.row, data.changes);
           }
-          else finishTool(getTool({ id: data.toolCallId }), data.content, data.changes);
-          runningTool = undefined;
           $("run-status").textContent = "Waiting for the model…";
         } else {
-          const node = messageNode(data, state.liveModel);
-          const entry = data.role === "assistant" ? pending.get(data.responseId) ?? pending.get("delta") : undefined;
+          const entry = pending.get(data.responseId) ?? pending.get("delta");
+          const turn = entry?.turn ?? turns.resolve(data.turnId);
+          turns.model(turn, modelIdentity(data, state.liveModel));
+          const node = messageNode(data);
           if (entry) {
             const open = reasoningState(entry.node);
             const scroll = $("scroll");
@@ -3514,31 +3556,34 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
               restoreReasoning(node, open);
             } else entry.node.remove();
             if (follow) scroll.scrollTop = scroll.scrollHeight;
-          } else append(node);
-          for (const call of data.toolCalls ?? []) getTool(call);
+          } else append(node, turn);
+          for (const call of data.toolCalls ?? []) getTool(call, turn, true);
         }
       } else if (type === "tool_start") {
-        runningTool = getTool(data);
-        runningTool.set("Running");
+        const tool = getTool(data, turns.resolve(data.turnId), true);
+        tool.describe(data.args);
+        tool.set("Running");
         $("run-status").textContent = toolPhase(data.name);
-      } else if (type === "tool_end") {
-        toolCalls.get(data.id)?.set("Completed");
-        $("run-status").textContent = "Reading the tool result…";
-      } else if (type === "tool_error") {
-        toolCalls.get(data.id)?.set("Failed", data.error, true);
-        $("run-status").textContent = "Tool failed · continuing…";
+      } else if (type === "tool_end" || type === "tool_error") {
+        const tool = getTool({ id: data.id, name: data.tool }, turns.resolve(data.turnId));
+        finishTool(tool, type === "tool_end" ? data.result : { error: data.error || "Tool failed", details: data.details });
+        $("run-status").textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
       } else if (type === "approval") {
         $("run-status").textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
         $("run-status").dataset.state = "approval";
-        runningTool?.set("Needs approval");
+        approvalTool = data.callId ? toolCalls.get(data.callId) : undefined;
+        approvalTool?.set("Waiting for approval");
         approve(data);
+        append($("approval"), approvalTool?.turn ?? turns.resolve(data.turnId));
+        if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
+        $("approval").scrollIntoView({ block: "nearest" });
       } else if (type === "approval_closed") {
         if ($("approval").firstElementChild?.dataset.requestId !== String(data.id)) return;
-        $("approval").replaceChildren();
+        if (approvalTool && !approvalTool.finished) approvalTool.set(data.allow ? "Running" : "Denied");
+        clearApproval();
         if (data.reason === "expired") notice("The approval request expired after five minutes and was denied.");
         $("run-status").dataset.state = "active";
         $("run-status").textContent = data.allow ? "Running tool…" : "Continuing…";
-        runningTool?.set(data.allow ? "Running" : "Denied");
       } else if (type === "agent_started") {
         state.agents.set(data.id, { ...data, at, session: state.session?.id, events: [] });
         renderAgents();
@@ -3581,6 +3626,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         }
       } else if (type === "finished") {
         finished = true;
+        stopped = data.stopped || lastStopReason === "aborted";
         state.steer = false;
         clearInterval(runTick);
         clearPending();
@@ -3613,13 +3659,13 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       if (entry.reasoning && !partialReasoning) partialReasoning = entry.reasoning;
     }
     clearPending();
-    $("approval").replaceChildren();
+    clearApproval();
     delete $("run-status").dataset.state;
     for (const tool of toolCalls.values()) {
-      if (!["completed", "failed"].includes(tool.row.dataset.state)) tool.set("Interrupted");
+      if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
     state.run = null;
-    const previewReply = preview?.querySelector(".message.assistant:last-of-type");
+    const previewReply = preview?.querySelector(".assistant-response:last-of-type");
     const previewReasoning = reasoningState(previewReply);
     // Stop and delete: the chat is deleted once this run has ended.
     const deletingRun = Boolean(state.session?.id) && state.session.id === state.stopDeleting;
@@ -3644,7 +3690,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         const scroll = $("scroll");
         const follow = !regenerating && followingChat(scroll);
         const top = scroll.scrollTop;
-        renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined);
+        renderMessages(regenerating ? regenerateAt : undefined, variantCommitted ? previewReasoning : undefined, stopped);
         if (follow) scroll.scrollTop = scroll.scrollHeight;
         else if (!regenerating) scroll.scrollTop = top;
       } else state.session = previous;
@@ -3655,6 +3701,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         await refreshAgents();
       }
     } catch (error) { notice(error.message); }
+    guidance.end(stopped);
     if (!sent && !continueSession && !$("prompt").value) $("prompt").value = prompt;
     preview?.remove();
     if (partial && !regenerating) append(activity("Partial reply / Interrupted", partial));
@@ -3953,7 +4000,7 @@ $("composer").onsubmit = (event) => {
   const prompt = $("prompt").value.trim();
   syncDraft();
   if (state.run && state.steer) {
-    if (prompt) void steer(prompt);
+    if (prompt) void guidance.send(prompt);
     return;
   }
   if (!$("send").disabled && (prompt || pendingAttachments().length)) void runChat(prompt);
