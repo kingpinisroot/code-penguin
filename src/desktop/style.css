@@ -1651,7 +1651,8 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .mcp-access button { flex: none; }
 /* Documents share the code panel frame. Both modes use the same canvas. */
 .pending-stage:has(> .markdown-card) { display: block; }
-.document-prose + .markdown-card, .markdown-card + .document-prose { margin-top: 12px; }
+/* Only an explicit Markdown fence is framed; prose around it stays in the chat flow. */
+:is(.document-prose, .markdown-card) + :is(.document-prose, .markdown-card) { margin-top: 12px; }
 .markdown-card { width: 100%; min-width: 0; container-type: inline-size; color: var(--text); }
 .markdown-header { flex-wrap: wrap; gap: 6px; justify-content: flex-start; padding-block: 6px; }
 .markdown-title {

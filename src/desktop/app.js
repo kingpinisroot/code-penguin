@@ -736,11 +736,22 @@ function codeLabel(language) {
 
 function setDocumentMode(card, showRaw) {
   if (!card) return;
-  card.querySelector(".markdown").hidden = showRaw;
-  card.querySelector(".markdown-source").hidden = !showRaw;
-  const [formatted, raw] = card.querySelectorAll(".markdown-modes button");
+  card.querySelector(":scope > .markdown").hidden = showRaw;
+  card.querySelector(":scope > .markdown-source").hidden = !showRaw;
+  const [formatted, raw] = card.querySelectorAll(":scope > .markdown-header .markdown-modes button");
   formatted.setAttribute("aria-pressed", String(!showRaw));
   raw.setAttribute("aria-pressed", String(showRaw));
+}
+
+/** Positions of the Markdown surfaces in `root` that currently show their source. */
+function rawCardIndexes(root) {
+  return [...root.querySelectorAll(".markdown-card")]
+    .flatMap((card, index) => card.querySelector(":scope > .markdown").hidden ? [index] : []);
+}
+
+function restoreRawCards(root, indexes) {
+  const cards = root.querySelectorAll(".markdown-card");
+  for (const index of indexes ?? []) setDocumentMode(cards[index], true);
 }
 
 function markdownCard() {
@@ -753,16 +764,34 @@ function markdownCard() {
   const raw = el("pre", undefined, "markdown-source");
   const group = el("div", undefined, "markdown-modes");
   group.setAttribute("role", "group");
-  group.setAttribute("aria-label", "Message format");
+  group.setAttribute("aria-label", "Document view");
   group.append(
     button("Formatted", () => setDocumentMode(card, false), "quiet-button"),
-    button("Raw Markdown", () => setDocumentMode(card, true), "quiet-button"),
+    button("Raw", () => setDocumentMode(card, true), "quiet-button"),
   );
   // Read the latest source even when the response is still streaming.
-  header.append(title, group, copyIcon(() => raw.textContent, "Copy message"));
+  header.append(title, group, copyIcon(() => raw.textContent, "Copy Markdown"));
   card.append(header, body, raw);
   setDocumentMode(card, false);
   return card;
+}
+
+// Show leading YAML front matter (as in SKILL.md) as a YAML panel instead of
+// letting its closing `---` turn the last field into a setext heading.
+function frontMatterAsCode(source) {
+  const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  if (!match) return source;
+  const longest = Math.max(0, ...Array.from(match[1].matchAll(/`+/g), run => run[0].length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}yaml\n${match[1]}\n${fence}\n\n${source.slice(match[0].length)}`;
+}
+
+/** Fill a Markdown surface with one fenced document; unchanged sources keep their DOM. */
+function fillMarkdownCard(card, source) {
+  const raw = card.querySelector(":scope > .markdown-source");
+  if (raw.textContent === source && card.querySelector(":scope > .markdown").hasChildNodes()) return;
+  card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source))).childNodes);
+  raw.textContent = source;
 }
 
 function codeOnly(tokens) {
@@ -776,63 +805,84 @@ function standaloneCode(tokens) {
   return blocks;
 }
 
+// Plain prose stays literal text. Any block structure, inline formatting or
+// explicit link renders as Markdown in the ordinary chat layout. GFM's
+// implicit URL links do not count.
 function markdownKind(tokens) {
   if (codeOnly(tokens)) return "code";
-  // Structural blocks, mixed code and prose, or explicit links make a
-  // document. Inline emphasis stays inline. Ignore GFM's implicit URL links.
-  let inline = false;
-  const isDocument = tokens.some(token => {
-    if (token.type !== "paragraph") return ["heading", "blockquote", "list", "table", "hr", "code"].includes(token.type);
-    return token.tokens.some(part => {
-      if (part.type === "link") return part.raw.startsWith("[") || part.raw.startsWith("<");
-      if (["strong", "em", "del", "codespan", "br", "image"].includes(part.type)) inline = true;
-      return false;
-    });
+  const formatted = tokens.some(token => {
+    if (token.type === "space") return false;
+    if (token.type !== "paragraph") return true;
+    return token.tokens.some(part => part.type === "link"
+      ? part.raw.startsWith("[") || part.raw.startsWith("<")
+      : ["strong", "em", "del", "codespan", "br", "image"].includes(part.type));
   });
-  return isDocument ? "document" : inline ? "inline" : "plain";
+  return formatted ? "markdown" : "plain";
 }
 
-// Treat a single Markdown fence with a conversational introduction or
-// afterword as the document. Leave examples inside structured prose alone.
-function fencedDocument(tokens) {
-  const index = tokens.findIndex(token => token.type === "code");
-  const fence = tokens[index];
-  if (!fence || !/^(md|markdown)$/i.test(fence.lang?.trim())) return;
-  if (!tokens.every((token, i) => i === index || token.type === "paragraph" || token.type === "space")) return;
-  const inner = marked.lexer(fence.text);
-  if (markdownKind(inner) !== "document") return;
-  return { tokens: inner, source: fence.text, before: tokens.slice(0, index), after: tokens.slice(index + 1) };
+function proseBody(tokens, text) {
+  const kind = markdownKind(tokens);
+  return kind === "code" ? standaloneCode(tokens) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens);
+}
+
+/** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
+function isMarkdownFence(token) {
+  return token.type === "code" && /^(md|markdown)$/i.test(token.lang?.trim().split(/\s+/)[0] ?? "");
+}
+
+/** Split assistant tokens into prose runs and Markdown fences, in order. */
+function chatSegments(tokens) {
+  const segments = [];
+  let prose = [];
+  const flush = () => {
+    if (prose.some(token => token.type !== "space")) segments.push({ prose });
+    prose = [];
+  };
+  for (const token of tokens) {
+    if (isMarkdownFence(token)) {
+      flush();
+      segments.push({ fence: token });
+    } else prose.push(token);
+  }
+  flush();
+  return segments;
 }
 
 function renderChatContent(container, text, assistant, streaming = false) {
   const tokens = marked.lexer(text);
-  const wrapped = assistant && fencedDocument(tokens);
-  const kind = wrapped ? "document" : markdownKind(tokens);
-  const previous = streaming && container.querySelector(":scope > .markdown-card");
-  if (kind !== "document" || !assistant) {
-    const body = kind === "code" ? standaloneCode(tokens)
-      : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens);
+  const segments = assistant ? chatSegments(tokens) : [];
+  if (!segments.some(segment => segment.fence)) {
+    const body = proseBody(tokens, text);
     if (streaming) container.replaceChildren(body);
     else container.append(body);
     return;
   }
 
-  // Keep the frame, focus and selected mode stable across streaming updates.
-  const card = previous || markdownCard();
-  if (streaming && !previous) container.replaceChildren();
-  if (!previous) container.append(card);
-  const body = renderMarkdown(wrapped?.tokens ?? tokens);
-  card.querySelector(".markdown").replaceChildren(...body.childNodes);
-  card.querySelector(".markdown-source").textContent = wrapped?.source ?? text;
-  if (previous) container.querySelectorAll(":scope > .document-prose").forEach(node => node.remove());
-  if (wrapped) {
-    for (const side of ["before", "after"]) {
-      const prose = wrapped[side];
-      if (!prose.some(token => token.type === "paragraph")) continue;
-      const node = renderMarkdown(prose);
-      node.classList.add("document-prose");
-      card[side](node);
+  // Each fenced document gets its own surface. Prose before, between and
+  // after them stays in the ordinary chat layout.
+  const reuse = streaming ? [...container.querySelectorAll(":scope > .markdown-card")] : [];
+  const nodes = segments.map(segment => {
+    if (segment.fence) {
+      const card = reuse.shift() ?? markdownCard();
+      fillMarkdownCard(card, segment.fence.text);
+      return card;
     }
+    const node = proseBody(segment.prose, segment.prose.map(token => token.raw).join("").trim());
+    node.classList.add("document-prose");
+    return node;
+  });
+  if (!streaming) {
+    container.append(...nodes);
+    return;
+  }
+  // Keep existing surfaces in place so their mode, focus and selection
+  // survive streaming updates; replace only the prose around them.
+  const keep = new Set(nodes);
+  for (const child of [...container.childNodes]) if (!keep.has(child)) child.remove();
+  let cursor = container.firstChild;
+  for (const node of nodes) {
+    if (node === cursor) cursor = cursor.nextSibling;
+    else container.insertBefore(node, cursor);
   }
 }
 
@@ -1199,17 +1249,23 @@ function messageNode(item, session = state.session, completed = false) {
     item0.tabIndex = -1;
     const actions = el("footer", undefined, "message-actions");
     const sessionId = session?.id;
-    const header = item0.querySelector(":scope > .markdown-card > .markdown-header");
+    const cards = [...item0.querySelectorAll(":scope > .markdown-card")];
+    // A response that is exactly one code panel or one document already has
+    // its own copy control.
+    const ownCopy = cards.length ? cards.length === 1 && !item0.querySelector(":scope > .document-prose")
+      : !!item0.querySelector(":scope > .standalone-code");
     for (const action of item.actions ?? []) {
       if (action === "regenerate" || action === "fork") continue;
-      if (action === "copy" && (header || item0.querySelector(":scope > .standalone-code"))) continue;
+      if (action === "copy" && ownCopy) continue;
       actions.append(actionButton(action, sessionId, item));
     }
     if (isAssistant && hasBody && item.id && sessionId) {
-      const source = header?.parentElement.querySelector(".markdown-source").textContent;
-      const save = workbench.docs.saveMessage(sessionId, item.id, source !== item.content ? source : undefined);
-      if (header) header.querySelector(".markdown-modes").before(save);
-      else actions.append(save);
+      // A fenced document saves exactly its own source, without the prose.
+      for (const card of cards) {
+        const source = card.querySelector(":scope > .markdown-source").textContent;
+        card.querySelector(":scope > .markdown-header .markdown-modes").before(workbench.docs.saveMessage(sessionId, item.id, source));
+      }
+      if (!cards.length) actions.append(workbench.docs.saveMessage(sessionId, item.id));
     }
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
     if (completed) {
@@ -1474,8 +1530,8 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const position = anchor?.getBoundingClientRect().top;
   const open = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"), (node) =>
     [node.dataset.reasoningKey, reasoningState(node)]));
-  const rawMessages = new Set(Array.from($("messages").querySelectorAll(".markdown-card > .markdown[hidden]"),
-    body => body.closest("[data-reasoning-key]")?.dataset.reasoningKey));
+  const rawMessages = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"),
+    node => [node.dataset.reasoningKey, rawCardIndexes(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
   const activities = new Map();
@@ -1570,7 +1626,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   $("empty").hidden = $("messages").childElementCount > 0;
   for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
     restoreReasoning(node, open.get(node.dataset.reasoningKey));
-    if (rawMessages.has(node.dataset.reasoningKey)) setDocumentMode(node.querySelector(".markdown-card"), true);
+    restoreRawCards(node, rawMessages.get(node.dataset.reasoningKey));
   }
   if (anchorIndex !== undefined) {
     const current = responseNode(anchorIndex);
@@ -4135,9 +4191,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
             pending.delete(data.responseId);
             pending.delete("delta");
             if (node) {
-              if (entry.stage.querySelector(".markdown-card > .markdown[hidden]")) {
-                setDocumentMode(node.querySelector(".markdown-card"), true);
-              }
+              restoreRawCards(node, rawCardIndexes(entry.stage));
               entry.node.replaceWith(node);
               restoreReasoning(node, open);
             } else entry.node.remove();

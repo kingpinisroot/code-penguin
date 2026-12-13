@@ -343,11 +343,9 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.equal(layout.language, "JavaScript");
     assert.equal(await evaluate('document.querySelector(".code-language").dataset.mark'), "JS");
     assert.ok(await evaluate('!!document.querySelector(".code-block code [class^=hljs-]")'));
-    await evaluate('document.querySelector(".markdown-modes button:last-child").click()');
-    assert.match(await evaluate('document.querySelector(".markdown-source").innerText'), /```js/);
-    assert.ok(await evaluate('document.querySelector(".assistant-response > .markdown-card > .markdown").hidden'));
-    await evaluate('document.querySelector(".markdown-modes button").click()');
-    assert.ok(await evaluate('document.querySelector(".markdown-source").hidden'));
+    // Prose with a JavaScript fence is an ordinary message: no document surface.
+    assert.ok(await evaluate(`!document.querySelector(".markdown-card, .markdown-modes, .markdown-source") &&
+      document.querySelector(".assistant-response > .markdown .code-block .code-language").dataset.language === "javascript"`));
     assert.equal(layout.copy, "#i-copy");
     assert.deepEqual(await evaluate(`(() => {
       const code = document.querySelector(".code-block pre");
@@ -1820,28 +1818,30 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
   assert.ok(await evaluate('!q(".chat-turn:first-child :is(.markdown-card, .markdown, .markdown-modes, .markdown-source, b)")'));
   assert.ok(await evaluate('q(".user .markdown strong").textContent === "samples"'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".code-language"), n => n.textContent)'),
-    ["JavaScript", "TypeScript", "Python", "Bash", "JSON", "Markdown", "custom-lang", "Python"]);
-  assert.equal(await evaluate('document.querySelectorAll(".code-language svg use").length'), 7);
+    ["JavaScript", "TypeScript", "Python", "Bash", "JSON", "custom-lang", "Python"]);
+  assert.equal(await evaluate('document.querySelectorAll(".code-language svg use").length'), 6);
   assert.ok(await evaluate('q(".assistant-response h2").textContent === "Samples" && !q(".code-block tag")'));
   await evaluate(`window.penguinDesktop = {copyCode: text => window.copied = text};
     q(".code-language[data-language=custom-lang]").nextElementSibling.click()`);
   assert.equal(await evaluate("window.copied.trim()"), "const value = '<tag>';");
   assert.ok(await evaluate('document.querySelectorAll(".markdown-card").length === 1 && !q(".message-actions .markdown-modes")'));
-  assert.ok(await evaluate('q(".standalone-code .code-language").textContent === "Python" && !q(".standalone-code").closest(".markdown-card")'));
+  assert.ok(await evaluate(`[...document.querySelectorAll(".standalone-code")].at(-1).querySelector(".code-language").textContent === "Python" &&
+    ![...document.querySelectorAll(".standalone-code")].some(node => node.closest(".markdown-card"))`));
+  const fence = "const value = '<tag>';";
   await evaluate(`window.card = q(".markdown-card");
-    card.querySelector('[aria-label="Copy message"]').click();
+    card.querySelector('[aria-label="Copy Markdown"]').click();
     card.querySelector(".markdown-header .markdown-modes button:last-child").click()`);
-  assert.equal(await evaluate("window.copied"), source);
+  assert.equal(await evaluate("window.copied"), fence);
   assert.ok(await evaluate('card === q(".markdown-card") && !card.querySelector(":scope > .markdown-source").hidden'));
-  assert.equal(await evaluate('q(".assistant .markdown-source").textContent'), source);
-  assert.ok(await evaluate('q(".assistant-response .markdown").hidden'));
-  await evaluate('q(".assistant .markdown-modes button:first-child").click()');
-  assert.ok(await evaluate('!q(".assistant-response .markdown").hidden && q(".assistant .markdown-source").hidden'));
+  assert.equal(await evaluate('card.querySelector(":scope > .markdown-source").textContent'), fence);
+  assert.ok(await evaluate('card.querySelector(":scope > .markdown").hidden && !card.querySelector("h2")'));
+  await evaluate('card.querySelector(".markdown-modes button:first-child").click()');
+  assert.ok(await evaluate('!card.querySelector(":scope > .markdown").hidden && card.querySelector(":scope > .markdown-source").hidden'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".chat-turn"), n => n.querySelectorAll("[data-run-action]").length)'),
     [2, 2, 2, 0]);
 });
 
-test("Markdown document cards distinguish structure from prose and fenced tool results after reopening", threadBrowser, async t => {
+test("structured Markdown without a Markdown fence stays an ordinary message after reopening", threadBrowser, async t => {
   const rust = "```rust\nfn main() {}\n```";
   const documents = ["# Heading", "- One\n- Two", "| A | B |\n|---|---|\n| 1 | 2 |", "> Quote",
     "[Reference](https://example.com)", "First\n\n---\n\nLast", "Example:\n\n" + rust];
@@ -1861,18 +1861,15 @@ test("Markdown document cards distinguish structure from prose and fenced tool r
     await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
     await evaluate('document.querySelector(".session").click()');
     await until('document.querySelector(".tool-status")');
-    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".markdown-card > .markdown-source"), n => n.textContent)'), documents);
-    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".markdown-card > .markdown"), n => n.firstElementChild.tagName)'),
+    assert.ok(await evaluate('!document.querySelector(".markdown-card, .markdown-modes, .markdown-source, .document-prose")'));
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), turn =>
+      turn.querySelector(".assistant-response > .markdown")?.firstElementChild.tagName).slice(0, ${documents.length})`),
       ["H1", "UL", "TABLE", "BLOCKQUOTE", "P", "P", "P"]);
-    assert.ok(await evaluate(`[...document.querySelectorAll(".markdown-card")].every(card => {
-      const header = card.querySelector(":scope > .markdown-header");
-      return header.querySelector(".markdown-title svg") && header.querySelector(".save-artifact") &&
-        header.querySelector('[aria-label="Copy message"]') && header.querySelectorAll(".markdown-modes button").length === 2 &&
-        header.scrollWidth <= header.clientWidth && !card.querySelector("[data-run-action]");
-    })`));
-    assert.ok(await evaluate(`document.querySelector(".markdown-card hr") && document.querySelector(".markdown-card a[href]") &&
-      !document.querySelector(".chat-turn:last-child :is(.markdown-card,.markdown-modes)")`));
-    for (const container of [".markdown-card", ".tool-output .standalone-code"]) {
+    assert.ok(await evaluate(`[...document.querySelectorAll(".chat-turn")].slice(0, ${documents.length}).every(turn =>
+      turn.querySelector(".message-actions .save-artifact") && turn.querySelector('.message-actions [aria-label="Copy message"]'))`));
+    assert.ok(await evaluate(`document.querySelector(".assistant-response > .markdown hr") &&
+      document.querySelector(".assistant-response > .markdown a[href]")`));
+    for (const container of [".assistant-response > .markdown", ".tool-output .standalone-code"]) {
       assert.ok(await evaluate(`(() => {
         const block = document.querySelector("${container} .code-block");
         return block?.querySelector(".code-language")?.textContent === "Rust" &&
@@ -1903,12 +1900,12 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
   assert.ok(await evaluate(`!q(".chat-turn:first-child :is(.markdown-card,.markdown-modes)") &&
     !q(".standalone-code .markdown-card") && !q(".chat-turn:last-child .assistant [aria-label='Copy message']")`));
   assert.deepEqual(await evaluate(`[".markdown-card",".markdown-modes",".code-block",".markdown-header",
-    '[aria-label="Copy message"]','[aria-label="Copy code"]',".save-artifact"].map(s=>frameCard.parentElement.querySelectorAll(s).length)`),
+    '[aria-label="Copy Markdown"]','[aria-label="Copy code"]',".save-artifact"].map(s=>frameCard.parentElement.querySelectorAll(s).length)`),
     [1, 1, 1, 1, 1, 1, 1]);
   assert.ok(await evaluate(`frameCard.parentElement.matches(".assistant-response") &&
     frameCard.previousElementSibling.textContent.includes("Klar, hier ein kleines Markdown-Beispiel:") &&
     !frameCard.textContent.includes("Klar,") && !frameCard.querySelector(".code-language[data-language=markdown]") &&
-    toolbar.querySelector(".markdown-modes + [aria-label='Copy message']") && toolbar.querySelector(".save-artifact") &&
+    toolbar.querySelector(".markdown-modes + [aria-label='Copy Markdown']") && toolbar.querySelector(".save-artifact") &&
     frameCard.querySelector(".code-language[data-language=rust]") && frameCard.querySelector("code .hljs-keyword") &&
     getComputedStyle(frameCard).boxShadow === "none" &&
     getComputedStyle(frameCard).backgroundColor === getComputedStyle(q(".code-block")).backgroundColor`));
@@ -1930,7 +1927,7 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     await evaluate('toolbar.querySelector(".markdown-modes button").click()');
     assert.ok(await evaluate('frameCard.querySelector(":scope > .markdown-source").hidden && !frameCard.querySelector(":scope > .markdown").hidden'));
   }
-  for (const [label, expected] of [["Copy message", source], ["Copy code", "fn main() {}"]]) {
+  for (const [label, expected] of [["Copy Markdown", source], ["Copy code", "fn main() {}"]]) {
     assert.ok(await evaluate(`(() => {
       const control = frameCard.querySelector('[aria-label="${label}"]');
       if (control.textContent || control.querySelector("use").getAttribute("href") !== "#i-copy") return false;
@@ -1942,6 +1939,97 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
   await evaluate('toolbar.querySelector(".save-artifact").click()');
   await until('q("#artifact-body .markdown h1")?.textContent === "Example"');
   assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,")'));
+});
+
+test("only explicit Markdown fences become document surfaces; surrounding prose stays in the chat", threadBrowser, async t => {
+  const skill = "---\nname: example-skill\ndescription: Use when asked for an example.\n---\n\n# Example Skill\n\n## When to use\n- The user asks for X\n- Code in area Y changes";
+  const short = "# Short note\n\n1. First step\n2. Second step";
+  const responses = [
+    "Sure. Here is a `SKILL.md` template:\n\n```markdown\n" + skill + "\n```\n\nA few rules that matter:\n\n- `description` is what the agent sees first.\n- Keep it short.",
+    "As a smaller file:\n\n```md\n" + short + "\n```",
+    "Run `npm test` before you commit, then check the **summary**.",
+    "Example:\n\n```js\nconst answer = 42;\n```\n\nThat prints nothing.",
+  ];
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Fenced documents");
+    for (const content of responses) {
+      await appendSessionEvent(session, { type: "user", role: "user", content: "Show me" });
+      await appendSessionEvent(session, { type: "assistant", role: "assistant", content });
+    }
+  });
+  const turn = index => `document.querySelectorAll(".chat-turn")[${index}]`;
+  for (const pass of ["opened", "reopened"]) {
+    await evaluate('document.querySelector(".session").click()');
+    await until('document.querySelectorAll(".chat-turn").length === 4 && document.querySelector(".markdown-card h2")');
+    await evaluate("window.penguinDesktop = {copyCode: text => window.copied = text}; void 0");
+    // Only the two explicit Markdown fences are framed, one per response.
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), turn => turn.querySelectorAll(".markdown-card").length)`),
+      [1, 1, 0, 0], pass);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".markdown-card > .markdown-source"), n => n.textContent)'), [skill, short]);
+    // Introductory and explanatory prose are ordinary chat siblings of the surface.
+    assert.ok(await evaluate(`(() => {
+      const card = ${turn(0)}.querySelector(".markdown-card");
+      const before = card.previousElementSibling, after = card.nextElementSibling;
+      return card.parentElement.matches(".assistant-response") &&
+        before.matches(".document-prose.markdown") && before.textContent.trim() === "Sure. Here is a SKILL.md template:" &&
+        before.querySelector("code").textContent === "SKILL.md" &&
+        after.matches(".document-prose.markdown") && after.querySelector("ul li code").textContent === "description" &&
+        !card.textContent.includes("Sure. Here is") && !card.textContent.includes("A few rules") &&
+        card.querySelector(":scope > .markdown h1").textContent === "Example Skill" &&
+        card.querySelector(":scope > .markdown h2").textContent === "When to use" &&
+        card.querySelectorAll(":scope > .markdown ul li").length === 2 && card.querySelectorAll(":scope > .markdown h2").length === 1 &&
+        card.querySelector(":scope > .markdown > .code-block:first-child code").textContent.trim() ===
+          "name: example-skill\\ndescription: Use when asked for an example.";
+    })()`), pass);
+    // The surface header owns Formatted / Raw, an icon-only copy and Save as artifact.
+    assert.ok(await evaluate(`[...document.querySelectorAll(".markdown-card")].every(card => {
+      const header = card.querySelector(":scope > .markdown-header");
+      const copy = header.querySelector('[aria-label="Copy Markdown"]');
+      return header === card.firstElementChild && header.querySelector(".markdown-title svg") &&
+        Array.from(header.querySelectorAll(".markdown-modes button"), b => b.textContent).join("/") === "Formatted/Raw" &&
+        copy && !copy.textContent && copy.querySelector("use").getAttribute("href") === "#i-copy" &&
+        header.querySelector(".save-artifact")?.textContent === "Save as artifact" &&
+        !card.parentElement.querySelector(":scope > .message-actions .save-artifact") &&
+        header.scrollWidth <= header.clientWidth;
+    })`), pass);
+    // The md fence keeps its own prose outside; it is the only content after it.
+    assert.ok(await evaluate(`(() => {
+      const card = ${turn(1)}.querySelector(".markdown-card");
+      return card.previousElementSibling.textContent.trim() === "As a smaller file:" && !card.nextElementSibling?.matches(".document-prose") &&
+        card.querySelector(":scope > .markdown h1").textContent === "Short note" && card.querySelectorAll(":scope > .markdown ol li").length === 2;
+    })()`), pass);
+    // Prose with inline code and a JavaScript fence stay ordinary messages.
+    assert.ok(await evaluate(`(() => {
+      const prose = ${turn(2)}.querySelector(".assistant-response");
+      const code = ${turn(3)}.querySelector(".assistant-response");
+      return !prose.querySelector(".markdown-card, .markdown-modes, .document-prose") &&
+        prose.querySelector(":scope > .markdown code").textContent === "npm test" &&
+        prose.querySelector(".message-actions .save-artifact") && prose.querySelector('.message-actions [aria-label="Copy message"]') &&
+        !code.querySelector(".markdown-card, .markdown-modes, .document-prose") &&
+        code.querySelector(":scope > .markdown .code-block .code-language").dataset.language === "javascript" &&
+        code.querySelector(":scope > .markdown").textContent.includes("That prints nothing.");
+    })()`), pass);
+    // Raw shows exactly the fence source inside the same surface; prose is untouched.
+    await evaluate(`window.skillCard = ${turn(0)}.querySelector(".markdown-card");
+      skillCard.querySelector(".markdown-modes button:last-child").click()`);
+    assert.ok(await evaluate(`skillCard.querySelector(":scope > .markdown").hidden &&
+      !skillCard.querySelector(":scope > .markdown-source").hidden &&
+      skillCard.querySelector(":scope > .markdown-source").textContent === ${JSON.stringify(skill)} &&
+      skillCard.querySelector(".markdown-modes button:last-child").getAttribute("aria-pressed") === "true" &&
+      !skillCard.previousElementSibling.hidden && !skillCard.nextElementSibling.hidden &&
+      !${turn(1)}.querySelector(".markdown-card > .markdown").hidden`));
+    await evaluate('skillCard.querySelector(".markdown-modes button").click(); skillCard.querySelector("[aria-label=\'Copy Markdown\']").click()');
+    assert.equal(await evaluate("window.copied"), skill);
+    assert.ok(await evaluate('!skillCard.querySelector(":scope > .markdown").hidden && skillCard.querySelector(":scope > .markdown-source").hidden'));
+    if (pass === "opened") {
+      await send("Page.reload");
+      await until('!window.q && document.querySelector(".session")');
+    }
+  }
+  await evaluate('skillCard.querySelector(".save-artifact").click()');
+  await until('document.querySelector("#artifact-body .markdown")?.textContent.includes("Example Skill")');
+  assert.ok(await evaluate(`!document.querySelector("#artifact-body").textContent.includes("Sure. Here is") &&
+    !document.querySelector("#artifact-body").textContent.includes("A few rules")`));
 });
 
 test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
@@ -1997,7 +2085,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   gates[1].resolve();
   await until('!q("#runtime").disabled && q("#messages").textContent.includes("Finished with guidance")');
   assert.deepEqual(await evaluate(structure), live);
-  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .markdown-card h1").textContent'), "Finished with guidance");
+  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .assistant-response > .markdown h1").textContent'), "Finished with guidance");
   assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   await until('q("#response-announcement").textContent === "Response complete"');
   assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
@@ -2006,7 +2094,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   await evaluate('document.querySelector(".session").click()');
   await until('document.querySelector(".chat-turn:last-child .assistant-response")');
   assert.deepEqual(await evaluate(structure), live);
-  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .markdown-card h1").textContent'), "Finished with guidance");
+  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .assistant-response > .markdown h1").textContent'), "Finished with guidance");
   assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   assert.doesNotMatch(await evaluate('document.querySelector("#messages").textContent'), /Cancel this/);
 });
@@ -2283,10 +2371,19 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
     emit(1,"message_delta",{responseId:"run1:1",delta:" in progress"})`);
   await until('q(".pending-stage .markdown-source")?.textContent.endsWith("in progress")');
   assert.ok(await evaluate('streamingCard === q(".markdown-card") && q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden'));
+  // Prose after the closing fence streams outside the surface, which keeps its identity and mode.
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:"\\n```\\n\\nThat is the `plan`."})');
+  await until('q(".pending-stage > .document-prose:last-child")?.textContent.trim() === "That is the plan."');
+  assert.ok(await evaluate(`streamingCard === q(".pending-stage > .markdown-card") && q(".pending-stage > .document-prose:first-child strong") &&
+    streamingCard.querySelector(":scope > .markdown-source").textContent === "## Plan in progress" &&
+    !streamingCard.textContent.includes("That is the") && streamingCard.querySelector(":scope > .markdown").hidden &&
+    document.querySelectorAll(".pending-stage > .markdown-card").length === 1`));
   await evaluate(`emit(1,"message",{responseId:"run1:1",role:"assistant",turnId:runs[1].session+":1",
-    content:"Work on second **now**\\n\\n"+streamingCard.querySelector(".markdown-source").textContent})`);
+    content:"Work on second **now**\\n\\n\\u0060\\u0060\\u0060markdown\\n## Plan in progress\\n\\u0060\\u0060\\u0060\\n\\nThat is the \\u0060plan\\u0060."})`);
   await until('!q(".pending-stage") && q(".markdown-card h2")');
   assert.ok(await evaluate('q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden && !q(".run-actions")'));
+  assert.ok(await evaluate(`q(".markdown-card").nextElementSibling.matches(".document-prose") &&
+    q(".markdown-card").nextElementSibling.querySelector("code").textContent === "plan"`));
   assert.deepEqual(await evaluate("announcements"), []);
   await evaluate('switchTo(0)');
   await until('q("#response-announcement").textContent === "Waiting for approval"');
@@ -2489,7 +2586,7 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
       content: "# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)" });
   });
   await evaluate('q(".session").click()');
-  await until('q(".markdown-card > .markdown-header .save-artifact")');
+  await until('q(".message-actions .save-artifact") && !q(".markdown-card")');
   await evaluate(`window.action=(scope,label)=>[...q(scope).querySelectorAll("button")].find(b=>b.textContent===label).click();
     q(".save-artifact").click()`);
   await until('q("#artifact-body .markdown strong")');
