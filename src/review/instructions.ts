@@ -10,7 +10,7 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseFrontmatter } from "../context/rules.js";
-import { globToRegExp, matchesAnyGlob } from "../util/glob.js";
+import { compileGlob, matchesAnyGlob } from "../util/glob.js";
 import { REVIEW_LIMITS } from "./findings.js";
 
 export const REVIEW_TOOLS = ["readFile", "glob", "grep", "listFiles"] as const;
@@ -115,7 +115,7 @@ export function parseReviewerDefinition(content: string, stem: string, scope: "p
   const paths = listOf(data.paths ?? data.globs) ?? [];
   if (paths.length > 32) return invalid("paths may list at most 32 globs.");
   for (const pattern of paths) {
-    try { globToRegExp(pattern); } catch { return invalid(`Invalid glob in paths: ${pattern.slice(0, 80)}`); }
+    try { compileGlob(pattern); } catch { return invalid(`Invalid glob in paths: ${pattern.slice(0, 80)}`); }
   }
   const tools = listOf(data.tools) ?? [...REVIEW_TOOLS];
   if (!tools.length) return invalid("tools must list at least one tool.");
@@ -231,7 +231,7 @@ export async function loadReviewInstructions(options: ReviewSourceOptions & {
     const { data, body } = parseFrontmatter(read.text);
     if (!body) continue;
     const scoped = listOf(data.paths ?? data.globs)?.filter((pattern) => {
-      try { globToRegExp(pattern); return true; } catch { return false; }
+      try { compileGlob(pattern); return true; } catch { return false; }
     }) ?? [];
     const prefix = candidate.directory ? `${candidate.directory}/` : "";
     const applies = options.files.filter((file) => (candidate.user || file.startsWith(prefix)) &&

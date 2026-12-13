@@ -28,6 +28,7 @@ import {
 import { readProviderEvents, requestDeadline } from "./stream.js";
 import { retryProviderRequest } from "./routing.js";
 import { listModelMetadata } from "./models.js";
+import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
@@ -67,6 +68,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
 
   constructor(opts: OpenAICompatibleOptions) {
     if (!opts.baseUrl) throw new Error("OpenAICompatibleProvider: baseUrl is required");
+    // Checked before the key is stored: requests send it to this endpoint.
+    assertProviderEndpoint(opts.baseUrl);
     this.id = opts.id ?? "openai-compatible";
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
     this.apiKey = opts.apiKey;

@@ -242,8 +242,9 @@ The user can still use the toolbar. A user navigation invalidates the agent's re
 - accepts only `GET` and `HEAD` (others get 405 with `Allow: GET, HEAD`) and only the exact `Host: 127.0.0.1:<port>` (others get 421, against DNS rebinding);
 - serves regular files of at most 32 MiB through the workbench's file reader: `..` segments, symlinks that resolve outside the workspace, the sandbox deny list, hard-linked files, hidden segments (`.git`, `.env`, …) and non-regular files are all refused, with a 404 that does not reveal why;
 - never lists folders: a folder serves its `index.html` (and redirects to add the trailing slash), otherwise 404;
-- sends `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin` and no CORS headers;
-- never proxies, executes or writes anything, and has no route into the desktop API. The browser's request filter still blocks the API origin for every page, preview pages included.
+- sends `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY` and no CORS headers;
+- sends a Content Security Policy (`PREVIEW_CSP`) on every response: scripts, styles and other resources may come from the preview itself, `data:`/`blob:` and HTTPS origins; fetches and WebSockets may reach the preview and HTTPS/WSS origins; plain-HTTP origins other than the preview (the desktop API, local dev servers, link-local metadata services) are refused; plugins are disabled and no page may frame a preview;
+- never proxies, executes or writes anything, and has no route into the desktop API. The browser's request filter still blocks the API origin for every page, preview pages included, under every loopback name (`localhost`, `127.x.y.z`, `[::1]`, `0.0.0.0`, IPv4-mapped forms) on its port.
 
 **Lifecycle.**
 - Started on demand by the first `browserPreview` call or `POST /api/preview/start`.
@@ -297,6 +298,6 @@ Queued actions of the stopped run are refused and never reach the page.
 - Elements inside iframes and shadow roots are not included in snapshots.
 - File uploads, drag and drop, keyboard shortcuts and hover menus that need pointer movement are not supported.
 - The browser session is shared with the user's browsing in the Browser tab, so the agent sees the user's sign-ins in this in-memory partition.
-- The preview serves static files only. Pages that need a build step or a server-side API do not work there, and scripts on a preview page run with network access like any other page in the browser.
+- The preview serves static files only. Pages that need a build step or a server-side API do not work there. Scripts on a preview page have HTTPS network access like any other page in the browser (so a page can still send what it can read to an HTTPS server), but cannot load from or connect to plain-HTTP origins other than the preview.
 - A server that accepts the connection but never responds is reported as `timeout` after 15 s, not as `connection_refused`.
 - Screenshots show the visible viewport only; there is no full-page capture. They need the Browser tab visible, because a hidden view is not drawn.

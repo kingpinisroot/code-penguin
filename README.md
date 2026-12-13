@@ -301,6 +301,9 @@ Example settings. Put this in `~/.penguin/penguin.json`, or in a project's
 | `anthropic` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | `ollama` | `http://127.0.0.1:11434/v1` | none |
 
+A custom `baseUrl` must use HTTPS, except loopback hosts such as `127.0.0.1`,
+which may use HTTP; URLs with embedded credentials are rejected.
+
 The provider layer supports tool calls, retry on transient HTTP statuses, request
 timeouts, and redacted error messages.
 
@@ -401,6 +404,9 @@ approval path as built-in tools. Configure servers under `mcpServers` in layered
 settings. Enable `sandbox.allowExternalMcp` to connect them in workspace-write
 mode. Plan and read-only modes exclude them. For HTTP authentication, set `authType` to `bearer`, `api-key`, or
 `header` (with `authHeaderName`) and store the credential in `authTokenEnv`.
+Remote HTTP servers must use HTTPS; plain HTTP is accepted for loopback hosts,
+or for a remote host only when that server sets `"allowCleartextHttp": true`
+(credentials still require HTTPS).
 CLI credentials use named environment variables; `authEnv` passes a stdio
 credential to only that server. The desktop stores credentials encrypted and
 supports custom HTTP headers and stdio environment credentials.

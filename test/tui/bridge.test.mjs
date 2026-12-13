@@ -48,3 +48,43 @@ test("switching sessions during a run leaves cancellation bound to the returned 
   await bridge.abortRun();
   assert.equal(requests.filter(({ type }) => type === "abortRun").length, 1);
 });
+
+test("backend messages are stripped of terminal control sequences before rendering", async (t) => {
+  const saved = process.env.PENGUIN_BACKEND_ENTRY;
+  const originalBun = globalThis.Bun;
+  let output;
+  let exited;
+  process.env.PENGUIN_BACKEND_ENTRY = "/fake/penguin.js";
+  globalThis.Bun = {
+    spawn: () => ({
+      exited: new Promise((resolve) => { exited = resolve; }),
+      stdout: new ReadableStream({ start(controller) { output = controller; } }),
+      stdin: {
+        write(line) {
+          const request = JSON.parse(line);
+          output.enqueue(new TextEncoder().encode(JSON.stringify({
+            type: "result", id: request.id, data: { title: "Session\x1b]52;c;cm0=\x07 one", events: [{ content: "hi\u009b2J" }] },
+          }) + "\n"));
+        },
+        flush() {},
+        end() { output.close(); exited(0); },
+      },
+    }),
+  };
+  const bridge = new BackendBridge();
+  t.after(async () => {
+    await bridge.close();
+    globalThis.Bun = originalBun;
+    if (saved === undefined) delete process.env.PENGUIN_BACKEND_ENTRY;
+    else process.env.PENGUIN_BACKEND_ENTRY = saved;
+  });
+  const events = [];
+  bridge.onMessage((message) => events.push(message));
+  const loaded = await bridge.request("loadSession", { sessionId: "s" });
+  assert.deepEqual(loaded, { title: "Session one", events: [{ content: "hi" }] });
+  output.enqueue(new TextEncoder().encode(JSON.stringify({
+    type: "event", event: "runEvent", data: { value: { content: "\x1b]8;;https://evil\x1b\\label\x1b]8;;\x1b\\\r\nnext" } },
+  }) + "\n"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(events.at(-1).data.value.content, "label\nnext");
+});

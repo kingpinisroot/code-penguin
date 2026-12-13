@@ -45,6 +45,23 @@ test("page and request policy allows web content but never the desktop server", 
   assert.equal(isAllowedBrowserRequest("chrome-extension://abc/x.js", blocked), false);
 });
 
+test("loopback aliases of the desktop origin are blocked, other ports are not", () => {
+  const blocked = ["http://127.0.0.1:4100"];
+  for (const url of [
+    "http://localhost:4100/api/bootstrap", "http://localhost.:4100/", "http://LOCALHOST:4100/", "http://app.localhost:4100/",
+    "http://127.1:4100/", "http://127.0.0.2:4100/", "http://0.0.0.0:4100/", "http://[::1]:4100/", "http://[::]:4100/",
+    "http://[::ffff:127.0.0.1]:4100/", "http://[::ffff:7f00:1]:4100/", "http://2130706433:4100/", "http://0x7f.1:4100/",
+  ]) {
+    assert.equal(isAllowedBrowserUrl(url, blocked), false, url);
+    assert.equal(isAllowedBrowserRequest(url, blocked), false, url);
+  }
+  assert.equal(isAllowedBrowserRequest("ws://localhost:4100/socket", blocked), false);
+  assert.equal(isAllowedBrowserRequest("ws://[::1]:4100/socket", blocked), false);
+  for (const url of ["http://localhost:4101/", "http://127.0.0.1:3000/", "https://localhost.example.com:4100/", "https://example.com:4100/"]) {
+    assert.equal(isAllowedBrowserUrl(url, blocked), true, url);
+  }
+});
+
 test("bounds are validated, scaled by zoom and clamped to the window content area", () => {
   const content = { width: 1200, height: 800 };
   assert.deepEqual(normalizeBrowserBounds({ x: 600.4, y: 40.6, width: 500, height: 400 }, 1, content),

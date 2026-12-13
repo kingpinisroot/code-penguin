@@ -3,6 +3,7 @@ import path from "path";
 import fs from "fs/promises";
 import { randomUUID } from "node:crypto";
 import { MEMORY_DIRECTORY, MEMORY_FILES } from "./index.js";
+import { readBoundedFile } from "../util/fsx.js";
 
 const MEMORY_NAMES = new Set<string>(MEMORY_FILES);
 const MAX_MEMORY_BYTES = 128 * 1024;
@@ -50,9 +51,15 @@ export class MemoryFileManager {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const temporary = path.join(root, `.${name}.${process.pid}.${Date.now()}.tmp`);
-    await fs.writeFile(temporary, content, { encoding: "utf8", mode: 0o644 });
-    await fs.rename(temporary, filePath);
+    // An unpredictable name created exclusively cannot be pre-planted as a
+    // symlink that redirects the write.
+    const temporary = path.join(root, `.${name}.${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(temporary, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+      await fs.rename(temporary, filePath);
+    } finally {
+      await fs.unlink(temporary).catch(() => undefined);
+    }
   }
 
   async listBrainFiles(projectPath: string): Promise<string[]> {
@@ -200,22 +207,17 @@ export class MemoryFileManager {
   }
 
   private async tryReadFile(filePath: string): Promise<string | null> {
-    let handle: fs.FileHandle | undefined;
     try {
       const info = await fs.lstat(filePath);
       // Avoid reading instruction files linked to a different host path.
       if (!info.isFile() || info.nlink > 1) return null;
-      if (info.size > MAX_MEMORY_BYTES) {
-        handle = await fs.open(filePath, "r");
-        const buffer = Buffer.alloc(MAX_MEMORY_BYTES);
-        const { bytesRead } = await handle.read(buffer, 0, MAX_MEMORY_BYTES, 0);
-        return buffer.subarray(0, bytesRead).toString("utf8") + "\n\n[memory truncated]\n";
-      }
-      return await fs.readFile(filePath, "utf8");
+      // The bounded read re-checks the type on the open descriptor and never
+      // follows a symlink, so a swap after lstat cannot redirect it.
+      const { data, truncated } = await readBoundedFile(filePath, { maxBytes: MAX_MEMORY_BYTES, truncate: true });
+      return data.toString("utf8") + (truncated ? "\n\n[memory truncated]\n" : "");
     } catch {
       return null;
-    } finally {
-      await handle?.close().catch(() => undefined);
     }
   }
+
 }

@@ -1,7 +1,7 @@
 // PENGUIN: Sandbox manager - path validation and env sanitization (M3).
 import path from "path";
 import { homedir } from "node:os";
-import { lstatSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
@@ -73,6 +73,10 @@ export class SandboxManager {
         ? path.join(homedir(), pattern.slice(1))
         : path.resolve(this.workspaceRoot, pattern);
       this.denyPaths.push(path.resolve(expanded));
+      // Deny the real location as well, so a symlinked home or project
+      // directory cannot reach a protected path under another name.
+      const real = realPathOrUndefined(path.resolve(expanded));
+      if (real && real !== path.resolve(expanded)) this.denyPaths.push(real);
     }
     this.readPaths = [...new Set(readPaths.map((pattern) => path.resolve(
       pattern.startsWith("~") ? path.join(homedir(), pattern.slice(1)) : pattern,
@@ -112,12 +116,24 @@ export class SandboxManager {
     return false;
   }
 
+  /**
+   * Deny check for a path a tool will open. Symlinks are resolved so an alias
+   * is judged by its real target; in protected modes the target must also be
+   * a directory or a singly linked regular file.
+   */
   isToolPathDenied(absolutePath: string): boolean {
     if (this.isPathDenied(absolutePath)) return true;
+    let real: string;
+    try {
+      real = resolveRealPath(path.resolve(this.workspaceRoot, absolutePath));
+    } catch {
+      return true;
+    }
+    if (this.isPathDenied(real)) return true;
     if (this.mode === "off") return false;
     try {
-      const info = lstatSync(absolutePath);
-      return info.isFile() ? info.nlink > 1 : !info.isDirectory() && !info.isSymbolicLink();
+      const info = lstatSync(real);
+      return info.isFile() ? info.nlink > 1 : !info.isDirectory();
     } catch (error) {
       return (error as NodeJS.ErrnoException).code !== "ENOENT";
     }
@@ -141,8 +157,9 @@ export class SandboxManager {
   validateReadPath(targetPath: string): void {
     const resolved = path.resolve(targetPath);
     this.assertPathAllowed(resolved);
+    const real = this.realTarget(resolved);
     if (this.mode === "off") return;
-    if (this.isToolPathDenied(resolved)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+    if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
   }
 
   /**
@@ -153,12 +170,33 @@ export class SandboxManager {
     const resolved = path.resolve(targetPath);
     this.assertPathAllowed(resolved);
 
+    const real = this.realTarget(resolved);
     if (this.mode === "off") return;
-    if (this.isToolPathDenied(resolved)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
+    if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
-    if (!resolved.startsWith(this.workspaceRoot + path.sep) && resolved !== this.workspaceRoot) {
+    if (!isWithin(this.workspaceRoot, resolved)) {
       throw new Error(`Sandbox: path outside workspace (${this.mode}): ${resolved}`);
     }
+    // A symlink inside the workspace may point anywhere; the write lands on
+    // its real target, which must stay inside the real workspace.
+    const workspace = realPathOrUndefined(this.workspaceRoot) ?? this.workspaceRoot;
+    if (!isWithin(workspace, real)) {
+      throw new Error(`Sandbox: path resolves outside workspace (${this.mode}): ${resolved} -> ${real}`);
+    }
+  }
+
+  /** Real path of `resolved` with symlinks followed, checked against the deny list. */
+  private realTarget(resolved: string): string {
+    let real: string;
+    try {
+      real = resolveRealPath(resolved);
+    } catch (error) {
+      throw new Error(`Sandbox: cannot resolve path ${resolved}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (real !== resolved) {
+      if (this.isPathDenied(real)) throw new Error(`Sandbox: access denied to protected path: ${resolved} -> ${real}`);
+    }
+    return real;
   }
 
   /** Backwards-compatible write validation. */
@@ -287,6 +325,47 @@ export class SandboxManager {
   getMode(): SandboxMode {
     return this.mode;
   }
+}
+
+function isWithin(root: string, target: string): boolean {
+  return target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+}
+
+function realPathOrUndefined(target: string): string | undefined {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    return undefined;
+  }
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Resolve every symlink in `target`, including dangling ones and links in
+ * missing paths, the way open(O_CREAT) would follow them. Components that do
+ * not exist yet are kept as written. Throws on symlink loops.
+ */
+export function resolveRealPath(target: string, hops = 0): string {
+  if (hops > MAX_SYMLINK_HOPS) throw new Error("too many levels of symbolic links");
+  try {
+    return realpathSync.native(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+  let info;
+  try {
+    info = lstatSync(target);
+  } catch {
+    info = undefined;
+  }
+  if (info?.isSymbolicLink()) {
+    return resolveRealPath(path.resolve(path.dirname(target), readlinkSync(target)), hops + 1);
+  }
+  const parent = path.dirname(target);
+  if (parent === target) return target;
+  return path.join(resolveRealPath(parent, hops), path.basename(target));
 }
 
 class HostExecutionProvider implements SandboxProvider {

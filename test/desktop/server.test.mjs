@@ -274,7 +274,14 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
   const contributed = (await commands()).find(({ name }) => name === "small-change");
   assert.equal(contributed.skillId, "ponytail");
   assert.equal(contributed.pluginId, "local-sample");
-  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible", "base-url": await testProvider(t) } });
+  // The provider endpoint receives credentials, so a run cannot redirect it.
+  const redirected = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible", "base-url": "http://127.0.0.1:9/v1" } });
+  assert.equal(redirected.status, 400);
+  assert.equal((await redirected.json()).code, "forbidden_option");
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
+  }));
+  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible" } });
   assert.equal(run.status, 200);
   const messages = (await run.text()).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(messages.find(({ type, data }) => type === "message" && data.role === "user").data.command,
@@ -370,13 +377,27 @@ test("permission presets persist per chat and are projected into bootstrap", asy
   const boot = await (await send("/api/bootstrap")).json();
   assert.equal(boot.preferences.defaults.permissionPreset, "custom");
   const created = await (await send("/api/sessions", "POST", { title: "Permissions", model: "fixture", projectId: boot.projectId })).json();
-  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" })).status, 200);
+  // Full Access needs an explicit confirmation on every route that enables it.
+  const unconfirmed = await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" });
+  assert.equal(unconfirmed.status, 400);
+  assert.equal((await unconfirmed.json()).code, "full_access_unconfirmed");
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, undefined);
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access", confirmFullAccess: true })).status, 200);
   assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "full-access");
+  // Re-saving a chat that already uses Full Access needs no new confirmation.
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" })).status, 200);
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "workspace-write" })).status, 200);
   assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "nope" })).status, 400);
 
-  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
+  const unconfirmedDefault = await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" });
+  assert.equal(unconfirmedDefault.status, 400);
+  assert.equal((await unconfirmedDefault.json()).code, "full_access_unconfirmed");
+  assert.equal((await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "off" })).status, 400);
+  assert.ok(!saved.some((update) => update.preset === "full-access" || update.sandbox === "off"));
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access", confirmFullAccess: true })).status, 200);
   assert.ok(saved.some((update) => update.kind === "permissionPreset" && update.preset === "full-access"));
   assert.equal((await (await send("/api/bootstrap")).json()).preferences.defaults.permissionPreset, "full-access");
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
 });
 
 test("desktop bootstrap exposes MCP credential metadata without the stored value", async (t) => {

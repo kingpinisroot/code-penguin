@@ -1392,6 +1392,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }
         }
         if (["hook", "removeHook"].includes(String(update.kind))) config = await chatConfig(activeWorkspace, activePrefs);
+        // Saved defaults that remove the shell sandbox apply to every later
+        // chat, so turning them on takes the same confirmation as a chat.
+        const savedDefaults = settings.preferences.get(activeWorkspace).defaults;
+        const enablesFullAccess = (update.kind === "permissionPreset" && update.preset === "full-access" &&
+            savedDefaults?.permissionPreset !== "full-access") ||
+          (update.kind === "desktopSandbox" && update.sandbox === "off" && savedDefaults?.sandbox !== "off");
+        if (enablesFullAccess && update.confirmFullAccess !== true) {
+          throw new RequestError(400, "Confirm Full Access before saving it as the default.", "full_access_unconfirmed");
+        }
         let skillChoice: { id: string; enabled: boolean; revision?: string } | undefined;
         if (["skill", "toggleSkill", "removeSkill"].includes(String(update.kind))) {
           // Same rules as /api/skills: one global activation, and only the
@@ -1986,7 +1995,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           segmentSettings.model = { provider: owner, model };
           if (isReasoningMode(effort)) segmentSettings.reasoning = effort;
         }
-        const plan = await planRuntimeTurn({ runtime, input: { permissionPreset: preset,
+        const plan = await planRuntimeTurn({ runtime, input: { permissionPreset: preset, confirmFullAccess: input.confirmFullAccess,
           runtimeSelection: input.runtimeSelection, reasoning: segmentSettings.reasoning },
           config, runPrefs, savedChat: segmentSettings, requestedSession: session, runWorkspace,
           workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments: session.attachments,
@@ -2018,12 +2027,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     const permissionRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/permission$/i);
     if (request.method === "PATCH" && permissionRoute) {
-      const { preset } = await bodyOf(request);
+      const { preset, confirmFullAccess } = await bodyOf(request);
       if (!isPermissionPreset(preset)) throw new RequestError(400, "Choose a supported permission preset.");
       sessionGuard(permissionRoute[1]);
       deleting = true;
       try {
         const session = await sessionById(permissionRoute[1]);
+        if (preset === "full-access" && confirmFullAccess !== true &&
+            chatSettings(session.events).permissionPreset !== "full-access") {
+          throw new RequestError(400, "Confirm Full Access before enabling it for this chat.", "full_access_unconfirmed");
+        }
         const release = await claimSession(session.id, randomUUID());
         try { await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: preset } }); }
         finally { await release(); }

@@ -82,6 +82,11 @@ export interface McpServerConfig {
   oauth?: { clientId?: string; scopes?: string[] };
   /** Stdio credential variable name; CLI reads it from the environment, desktop stores its value encrypted. */
   authEnv?: string;
+  /**
+   * Explicit trust decision for this one server: allow unauthenticated plain
+   * HTTP to a non-loopback host. Credentials still require HTTPS.
+   */
+  allowCleartextHttp?: boolean;
   disabled?: boolean;
 }
 
@@ -497,6 +502,9 @@ function validateConfig(
       }
       if (server.authHeaderName !== undefined && (typeof server.authHeaderName !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(server.authHeaderName))) {
         throw new ConfigError(`${source}: MCP server "${name}" authHeaderName is invalid`, source);
+      }
+      if (server.allowCleartextHttp !== undefined && (typeof server.allowCleartextHttp !== "boolean" || server.transport !== "http")) {
+        throw new ConfigError(`${source}: MCP server "${name}" allowCleartextHttp must be a boolean on an HTTP server`, source);
       }
       if (server.oauth !== undefined) {
         if (!isPlainObject(server.oauth)) throw new ConfigError(`${source}: MCP server "${name}" oauth must be an object`, source);

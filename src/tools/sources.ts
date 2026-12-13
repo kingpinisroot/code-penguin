@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
 import { TOOL_REGISTRY } from "./types.js";
 import type { AgentSource } from "../sources.js";
+import { readBoundedFile } from "../util/fsx.js";
 
 const IGNORED = new Set([".git", "node_modules", "dist", ".penguin", ".aws"]);
 const MAX_SOURCE_OUTPUT = 200_000;
@@ -103,9 +104,14 @@ export async function sourceRead(args: SourceReadArgs, sources: AgentSource[] = 
   if (isPathDenied?.(source.path)) throw new Error("This source is blocked by the project deny rules.");
   const target = await sourcePath(source, args.path ?? ".");
   if (isPathDenied?.(target)) throw new Error("This source path is blocked by the project deny rules.");
-  const stat = await fs.lstat(target);
-  if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error("Source file must be a regular file smaller than 2 MiB.");
-  const content = await fs.readFile(target, "utf8");
+  // Opened without following a final symlink and checked on the descriptor,
+  // so swapping the file after validation cannot redirect or stall the read.
+  const content = await readBoundedFile(target, { maxBytes: 2 * 1024 * 1024 })
+    .then((result) => result.data.toString("utf8"))
+    .catch((error: NodeJS.ErrnoException & { code?: string }) => {
+      if (error.code === "ENOENT") throw error;
+      throw new Error("Source file must be a regular file smaller than 2 MiB.");
+    });
   if (content.includes("\0")) throw new Error("Binary source files cannot be read as text.");
   return {
     sourceId: source.id,

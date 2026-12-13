@@ -29,6 +29,7 @@ import {
 } from "./errors.js";
 import { readProviderEvents, requestDeadline } from "./stream.js";
 import { listModelMetadata } from "./models.js";
+import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
 import { retryProviderRequest } from "./routing.js";
 
@@ -76,6 +77,8 @@ export class AnthropicProvider implements LlmProvider {
 
   constructor(opts: AnthropicOptions) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    // Checked before the key is stored: requests send it to this endpoint.
+    assertProviderEndpoint(this.baseUrl);
     this.apiKey = opts.apiKey;
     this.defaultModel = opts.defaultModel ?? "claude-sonnet-4-5";
     this.maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;

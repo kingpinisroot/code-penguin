@@ -17,6 +17,38 @@ import { derivePermissionPreset, isApprovalMode, isPermissionPreset, isShellMode
 import { RequestError, record } from "./request.js";
 
 const options = ["provider", "model", "base-url", "permission-mode", "sandbox", "max-turns", "auto-continue"] as const;
+// Options an API client may pass per run. The provider endpoint is not one of
+// them: it receives the provider credentials, so it comes from saved settings.
+const CLIENT_OPTIONS = new Set(["provider", "model", "permission-mode", "sandbox", "max-turns", "auto-continue"]);
+const APPROVAL_ORDER: readonly ApprovalMode[] = ["plan", "default", "accept-edits", "bypass"];
+const SHELL_ORDER: readonly ShellMode[] = ["read-only", "workspace-write", "off"];
+
+/**
+ * Per-run client options. They may narrow the effective approval and shell
+ * modes (for example ask for plan mode) but never widen them, and they cannot
+ * redirect the provider endpoint.
+ */
+function clientRunOptions(value: unknown, effective: { approval?: ApprovalMode; shell: ShellMode }): Record<string, unknown> {
+  const client = record(value ?? {});
+  if (Object.hasOwn(client, "base-url")) {
+    throw new RequestError(400, "Run options cannot change the provider base URL. Save it with the provider instead.", "forbidden_option");
+  }
+  const approval = client["permission-mode"];
+  if (approval !== undefined) {
+    if (!isApprovalMode(approval)) throw new RequestError(400, "Invalid permission-mode.");
+    if (APPROVAL_ORDER.indexOf(approval) > APPROVAL_ORDER.indexOf(effective.approval ?? "default")) {
+      throw new RequestError(400, `Run options cannot raise the permission mode above ${effective.approval ?? "default"}. Change the chat's permission preset instead.`, "forbidden_option");
+    }
+  }
+  const shell = client.sandbox;
+  if (shell !== undefined) {
+    if (!isShellMode(shell)) throw new RequestError(400, "Invalid sandbox.");
+    if (SHELL_ORDER.indexOf(shell) > SHELL_ORDER.indexOf(effective.shell)) {
+      throw new RequestError(400, `Run options cannot widen the sandbox beyond ${effective.shell}. Change the chat's permission preset instead.`, "forbidden_option");
+    }
+  }
+  return Object.fromEntries(Object.entries(client).filter(([key]) => CLIENT_OPTIONS.has(key)));
+}
 
 export function desktopFallbacks(prefs: DesktopPreferences, primary: ProviderTarget | undefined, key?: (id: string) => Promise<string | undefined>) {
   if (!prefs.defaults?.fallbacks) return undefined;
@@ -112,18 +144,27 @@ export async function planRuntimeTurn(context: {
     }
   }
   const argv = ["run", `--cwd=${runWorkspace}`, ...sharedFlags];
+  if (isChatRun && input.permissionPreset !== undefined && !isPermissionPreset(input.permissionPreset)) {
+    throw new RequestError(400, "Choose a supported permission preset.");
+  }
+  const requested = isChatRun && isPermissionPreset(input.permissionPreset) ? input.permissionPreset : undefined;
+  const savedPreset = savedChat.permissionPreset ?? activePermissionPreset(runPrefs, config);
+  // Full Access removes the sandbox, so a request can only turn it on with an
+  // explicit confirmation; a chat that already uses it keeps it.
+  if (requested === "full-access" && savedPreset !== "full-access" && input.confirmFullAccess !== true) {
+    throw new RequestError(400, "Confirm Full Access before enabling it for this chat.", "full_access_unconfirmed");
+  }
+  const baseline = resolvePermissionPreset(isChatRun ? savedPreset : activePermissionPreset(runPrefs, config),
+    permissionFallback(runPrefs, config));
   const overrides = {
     sandbox: savedChat.permissionPreset ? undefined : runPrefs.defaults?.sandbox,
-    "max-turns": runPrefs.defaults?.maxTurns, "auto-continue": runPrefs.defaults?.autoContinue, ...record(input.options ?? {}),
+    "max-turns": runPrefs.defaults?.maxTurns, "auto-continue": runPrefs.defaults?.autoContinue,
+    ...clientRunOptions(input.options, baseline),
   } as Record<string, unknown>;
   let permissionPreset: PermissionPreset | undefined;
   let policy: RuntimePolicy = "workspace-write";
   if (isChatRun) {
-    if (input.permissionPreset !== undefined && !isPermissionPreset(input.permissionPreset)) {
-      throw new RequestError(400, "Choose a supported permission preset.");
-    }
-    const requested = isPermissionPreset(input.permissionPreset) ? input.permissionPreset : undefined;
-    permissionPreset = requested ?? savedChat.permissionPreset ?? activePermissionPreset(runPrefs, config);
+    permissionPreset = requested ?? savedPreset;
     const resolved = resolvePermissionPreset(permissionPreset, permissionFallback(runPrefs, config));
     policy = resolved.shell === "off" ? "full-access" : resolved.shell;
     if (requested) {
@@ -131,7 +172,7 @@ export async function planRuntimeTurn(context: {
       overrides["permission-mode"] = resolved.approval;
       overrides.sandbox = resolved.shell;
     } else {
-      // API clients that pass explicit options keep them.
+      // API clients may narrow the saved preset with explicit options.
       if (overrides["permission-mode"] === undefined) overrides["permission-mode"] = resolved.approval;
       if (overrides.sandbox === undefined) overrides.sandbox = resolved.shell;
     }

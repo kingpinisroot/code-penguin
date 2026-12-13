@@ -212,6 +212,19 @@ test("MCP credentials use environment references in config, never plaintext valu
   await assert.rejects(loadConfig({ penguinHome: home }), /use authTokenEnv or the encrypted desktop credential store/);
 });
 
+test("the remote cleartext MCP opt-in is a boolean on HTTP servers only", async () => {
+  const config = await loadConfig({ overrides: { mcpServers: {
+    lan: { transport: "http", url: "http://192.168.1.5:8080/mcp", allowCleartextHttp: true },
+  } } });
+  assert.equal(config.mcpServers.lan.allowCleartextHttp, true);
+  for (const server of [
+    { transport: "http", url: "http://192.168.1.5/mcp", allowCleartextHttp: "yes" },
+    { transport: "stdio", command: "node", allowCleartextHttp: true },
+  ]) {
+    await assert.rejects(loadConfig({ overrides: { mcpServers: { bad: server } } }), /allowCleartextHttp/);
+  }
+});
+
 test("loadConfig validates negative maxTurns", async () => {
   await assert.rejects(
     loadConfig({ overrides: { maxTurns: -5 } }),

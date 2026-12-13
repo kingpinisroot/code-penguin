@@ -508,3 +508,25 @@ test("qualifyMcpTool replaces characters that are not tool-name safe", () => {
   assert.equal(qualifyMcpTool("my server!", "do:thing"), "mcp__my_server___do_thing");
   assert.equal(qualifyMcpTool("server/one", "a.b"), "mcp__server_one__a_b");
 });
+
+test("HTTP MCP needs an explicit per-server opt-in for unauthenticated remote cleartext", async () => {
+  // Accepted definitions get as far as connecting, which fails here because
+  // nothing listens; refused ones fail the transport policy first.
+  const policyError = async (definition) => {
+    const outcome = await createHostClient(definition).then(async (client) => { await client.disconnect?.(); }, (error) => error);
+    return /plain HTTP to a remote host|requires HTTPS/.test(String(outcome?.message ?? "")) ? outcome.message : undefined;
+  };
+  assert.match(await policyError({ name: "remote-cleartext", transport: "http", url: "http://example.test/mcp" }),
+    /plain HTTP to a remote host.*allowCleartextHttp/);
+  assert.match(await policyError({ name: "lan-cleartext", transport: "http", url: "http://192.168.1.5:8080/mcp" }),
+    /plain HTTP to a remote host/);
+  // The opt-in is scoped to one server and never extends to credentials.
+  assert.equal(await policyError({ name: "trusted", transport: "http", url: "http://127.0.0.1.invalid/mcp", allowCleartextHttp: true }), undefined);
+  assert.match(await policyError({
+    name: "trusted-with-token", transport: "http", url: "http://example.test/mcp", allowCleartextHttp: true, authType: "bearer", authToken: "x",
+  }), /requires HTTPS for authentication/);
+  // Loopback servers and HTTPS keep working without the opt-in.
+  for (const url of ["http://127.0.0.1:9/mcp", "http://localhost:9/mcp", "http://[::1]:9/mcp", "http://127.0.0.2:9/mcp", "https://example.invalid/mcp"]) {
+    assert.equal(await policyError({ name: "local", transport: "http", url }), undefined, url);
+  }
+});

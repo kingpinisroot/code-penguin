@@ -47,8 +47,9 @@ export async function readFile(args: ReadFileArgs, ctx?: WorkspaceArg): Promise<
   if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1)) {
     throw new Error("readFile: limit must be a positive integer");
   }
-  const target = await resolveReadableToolPath(ws, args.path, getPathDenyPredicate(ctx));
-  const { content, truncated: capped } = await readCapped(target);
+  const isPathDenied = getPathDenyPredicate(ctx);
+  const target = await resolveReadableToolPath(ws, args.path, isPathDenied);
+  const { content, truncated: capped } = await readCapped(target, undefined, undefined, { isPathDenied });
 
   const allLines = content.split("\n");
   // A trailing newline produces an empty final element that is not a line.

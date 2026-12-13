@@ -10,7 +10,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { globToRegExp, normalizeRelativePath } from "../util/glob.js";
+import { compileGlob, normalizeRelativePath, type GlobMatcher } from "../util/glob.js";
+import { readBoundedFile } from "../util/fsx.js";
 import { redactSecretsInString } from "../sessions/index.js";
 
 export const REPO_MAP_VERSION = 1;
@@ -160,14 +161,17 @@ function isSecretFile(name: string): boolean {
   return SECRET_FILE_PATTERNS.some((pattern) => pattern.test(name));
 }
 
-async function gitignorePatterns(workspace: string): Promise<RegExp[]> {
-  const content = await fs.readFile(path.join(workspace, ".gitignore"), "utf8").catch(() => "");
-  const patterns: RegExp[] = [];
+async function gitignorePatterns(workspace: string): Promise<GlobMatcher[]> {
+  // .gitignore is repository content: never follow it elsewhere or read an
+  // unbounded amount (only the first 500 lines are used).
+  const content = await readBoundedFile(path.join(workspace, ".gitignore"), { maxBytes: 256 * 1024, truncate: true })
+    .then((result) => result.data.toString("utf8"), () => "");
+  const patterns: GlobMatcher[] = [];
   for (const raw of content.split(/\r?\n/).slice(0, 500)) {
     const line = raw.trim();
     // Negations cannot re-include anything here: exclusion is the safe default.
     if (!line || line.startsWith("#") || line.startsWith("!")) continue;
-    try { patterns.push(globToRegExp(line)); } catch { /* Ignore patterns this matcher cannot express. */ }
+    try { patterns.push(compileGlob(line)); } catch { /* Ignore patterns this matcher cannot express. */ }
   }
   return patterns;
 }
@@ -175,7 +179,7 @@ async function gitignorePatterns(workspace: string): Promise<RegExp[]> {
 interface Discovered { relative: string; absolute: string; mtimeMs: number; size: number; language: Language }
 
 async function discover(options: Required<Pick<RepoMapOptions, "maxFiles" | "maxFileBytes">> & RepoMapOptions, root: string) {
-  const ignore = [...await gitignorePatterns(root), ...(options.exclude ?? []).map((pattern) => globToRegExp(pattern))];
+  const ignore = [...await gitignorePatterns(root), ...(options.exclude ?? []).map((pattern) => compileGlob(pattern))];
   const ignored = (relative: string) => ignore.some((pattern) => pattern.test(relative));
   const found: Discovered[] = [];
   let truncated = false;

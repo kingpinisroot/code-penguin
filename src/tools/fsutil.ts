@@ -1,5 +1,7 @@
 import path from "node:path";
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
+import { descriptorPath } from "../util/fsx.js";
 
 /**
  * Shared safe-path + I/O helpers for the built-in file tools.
@@ -127,10 +129,43 @@ export function displayToolPath(workspace: string, absolute: string): string {
     : absolute;
 }
 
-/** `mkdir -p` on the parent directory of `filePath`. */
+/**
+ * `mkdir -p` on the parent directory of `filePath`, which must already be a
+ * real path (as resolveToolPath returns). Directories are created one at a
+ * time and a component that became a symlink since validation is refused, so
+ * the creation cannot be redirected outside the workspace.
+ */
 export async function ensureParentDir(filePath: string): Promise<string> {
   const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true });
+  const missing: string[] = [];
+  let existing = dir;
+  for (;;) {
+    const info = await fs.lstat(existing).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (info) {
+      if (info.isSymbolicLink()) throw new PathSafetyError(`Symlink component rejected: ${existing}`);
+      if (!info.isDirectory()) throw new PathSafetyError(`Parent is not a directory: ${existing}`);
+      break;
+    }
+    missing.push(existing);
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  if (await fs.realpath(existing) !== existing) {
+    throw new PathSafetyError(`Symlink component rejected: ${existing}`);
+  }
+  for (const directory of missing.reverse()) {
+    await fs.mkdir(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    const info = await fs.lstat(directory);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new PathSafetyError(`Symlink component rejected: ${directory}`);
+    }
+  }
   return dir;
 }
 
@@ -141,19 +176,40 @@ export interface ReadCappedResult {
   mode: number;
 }
 
+export interface ReadCappedOptions {
+  /** Refuse a symlink in the final component (for files that will be rewritten). */
+  noFollow?: boolean;
+  /** Deny check applied to the real path of the opened file. */
+  isPathDenied?: PathDenyPredicate;
+}
+
 /**
  * Read a file, capping the returned text at `maxChars` characters.
  * Returns how much of the file was left unread via `truncated`.
+ *
+ * The file is opened without blocking, so a FIFO or device cannot stall the
+ * tool, and only regular files are read. The deny predicate is applied again
+ * to the descriptor's real path, which closes the window between validating a
+ * path and opening it.
  */
 export async function readCapped(
   filePath: string,
   maxChars: number = MAX_READ_CHARS,
   maxBytes: number = Number.POSITIVE_INFINITY,
+  options: ReadCappedOptions = {},
 ): Promise<ReadCappedResult> {
-  const handle = await fs.open(filePath, "r");
+  const flags = constants.O_RDONLY | constants.O_NONBLOCK | (options.noFollow ? constants.O_NOFOLLOW : 0);
+  const handle = await fs.open(filePath, flags).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ELOOP" && options.noFollow) throw new PathSafetyError(`Symlink component rejected: ${filePath}`);
+    throw error;
+  });
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+    if (options.isPathDenied) {
+      const real = await descriptorPath(handle.fd);
+      if (real) assertPathAllowed(real, options.isPathDenied);
+    }
     // Do not fs.readFile() an arbitrarily large file only to slice it. Cap the
     // allocation, leaving four bytes per requested character for UTF-8.
     const allocation = Math.max(
@@ -219,6 +275,13 @@ export async function writeAtomic(
   const handle = await fs.open(tmp, "wx", mode === undefined ? 0o666 : 0o600);
   try {
     try {
+      // The temporary file must sit in the directory that was validated. If a
+      // parent was swapped for a symlink, the rename below would also fail:
+      // its source is looked up through the same, now different, parent.
+      const real = await descriptorPath(handle.fd);
+      if (real && path.dirname(real) !== dir) {
+        throw new PathSafetyError(`Write target moved outside its validated directory: ${filePath}`);
+      }
       await handle.writeFile(data);
       if (mode !== undefined) await handle.chmod(mode & 0o777);
     } finally {

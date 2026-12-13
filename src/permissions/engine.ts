@@ -3,13 +3,114 @@ import { homedir, userInfo } from "node:os";
 import { posix } from "node:path";
 import type { PermissionDecision, PermissionRule } from "./index.js";
 
-const SAFE_BASH_PATTERNS: RegExp[] = [
-  /^(?:ls|head|tail|wc|echo|pwd|date|whoami|id|uname|which|type|file|stat|du|df)(?=\s|$)/,
-  /^git\s+(?:status|log|diff|show|branch|rev-parse|ls-files)(?=\s|$)/,
-  /^(?:node|npm|pnpm|npx|tsc|eslint|prettier)\s+--?version(?=\s|$)/,
-  /^rg(?=\s|$)/,
-  /^grep(?=\s|$)/,
-];
+// Commands that only inspect state run without a prompt when no explicit rule
+// matches. Each entry vets the parsed words, so options that run programs
+// (`rg --pre`, `git diff --ext-diff`) or change state (`git branch -D`) ask.
+const SAFE_COMMANDS: Record<string, (args: string[]) => boolean> = {
+  ls: () => true,
+  head: () => true,
+  tail: () => true,
+  wc: () => true,
+  echo: () => true,
+  pwd: () => true,
+  whoami: () => true,
+  id: () => true,
+  uname: () => true,
+  which: () => true,
+  type: () => true,
+  du: () => true,
+  df: () => true,
+  stat: () => true,
+  grep: () => true,
+  // `date -s` sets the clock; `file -C` compiles a magic database to disk.
+  date: (args) => !optionsInclude(args, "s", ["--set"]),
+  file: (args) => !optionsInclude(args, "C", ["--compile"]),
+  rg: isSafeRipgrep,
+  git: isSafeGit,
+  node: isVersionQuery,
+  npm: isVersionQuery,
+  pnpm: isVersionQuery,
+  npx: isVersionQuery,
+  tsc: isVersionQuery,
+  eslint: isVersionQuery,
+  prettier: isVersionQuery,
+};
+
+function isVersionQuery(args: string[]): boolean {
+  return args.length === 1 && args[0] === "--version";
+}
+
+/** Whether any option before `--` is one of the short letters or long names. Long names also match unambiguous abbreviations. */
+function optionsInclude(args: string[], short: string, long: string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") return false;
+    if (arg.startsWith("--")) {
+      const name = arg.split("=", 1)[0]!;
+      if (name.length > 2 && long.some((option) => option.startsWith(name))) return true;
+    } else if (arg.length > 1 && arg.startsWith("-") && [...short].some((letter) => arg.includes(letter))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `--pre` runs a preprocessor for every file, `-z` runs decompression helpers
+// and `--hostname-bin` runs a program to name the host.
+function isSafeRipgrep(args: string[]): boolean {
+  return !optionsInclude(args, "z", ["--pre", "--pre-glob", "--search-zip", "--hostname-bin"]);
+}
+
+const GIT_READ_SUBCOMMANDS = new Set(["status", "log", "diff", "show", "branch", "rev-parse", "ls-files"]);
+// Options that run external diff/textconv helpers or write files.
+// Repository configuration can still name helpers (`core.fsmonitor`,
+// `diff.external`, textconv drivers); that residual risk is bounded by the
+// shell sandbox, which runs every command including these.
+const GIT_UNSAFE_OPTIONS = ["--ext-diff", "--output", "--output-directory"];
+const GIT_BRANCH_LIST_OPTIONS = new Set([
+  "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current",
+  "--no-color", "--color", "--no-column", "--column", "-i", "--ignore-case", "--omit-empty",
+]);
+const GIT_BRANCH_FILTER_OPTIONS = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"]);
+
+function isSafeGit(args: string[]): boolean {
+  // Global options such as `-c` or `--git-dir` come before the subcommand and
+  // can point Git at helpers, so only a bare subcommand qualifies.
+  const [subcommand, ...rest] = args;
+  if (!subcommand || !GIT_READ_SUBCOMMANDS.has(subcommand)) return false;
+  if (optionsInclude(rest, "o", GIT_UNSAFE_OPTIONS)) return false;
+  return subcommand !== "branch" || isGitBranchListing(rest);
+}
+
+/** `git branch` lists branches only with listing flags; names alone create, `-d`/`-m` change refs. */
+function isGitBranchListing(args: string[]): boolean {
+  let listing = false;
+  let positional = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    const name = arg.split("=", 1)[0]!;
+    if (GIT_BRANCH_LIST_OPTIONS.has(name) || /^--(?:no-)?abbrev(?:=\d+)?$/.test(arg)) {
+      if (name === "-l" || name === "--list") listing = true;
+      continue;
+    }
+    if (GIT_BRANCH_FILTER_OPTIONS.has(name)) {
+      listing = true;
+      if (!arg.includes("=") && name !== "--merged" && name !== "--no-merged" && name !== "--contains" &&
+        name !== "--no-contains" && name !== "--points-at") index++;
+      continue;
+    }
+    if (arg.startsWith("-")) return false;
+    positional = true;
+  }
+  return !positional || listing;
+}
+
+function isSafeSegment(segment: string): boolean {
+  const { tokens, redirects } = tokenizeShellSegment(segment);
+  if (redirects.length > 0 || tokens.length === 0) return false;
+  const [command, ...args] = tokens;
+  const check = Object.hasOwn(SAFE_COMMANDS, command!) ? SAFE_COMMANDS[command!] : undefined;
+  return check !== undefined && check(args);
+}
 
 // Lexical analysis is best-effort: it reasons about shell text, not a real
 // sandbox. Home expansion is only used for matching and never executed.
@@ -48,17 +149,93 @@ const SHELL_KEYWORDS = new Set([
   "while",
 ]);
 
-const COMMAND_WRAPPERS = new Set([
-  "builtin",
-  "busybox",
-  "command",
-  "env",
-  "exec",
-  "ionice",
-  "nice",
-  "nohup",
-  "stdbuf",
+// Wrappers run the command that follows their own options. Each entry lists
+// the options a wrapper accepts so their values are not mistaken for the
+// wrapped command (`nice -n 10 rm`). Unknown options make the parse ambiguous.
+type WrapperSpec = {
+  /** Short options without a value. */
+  flags?: string;
+  /** Short options that take a value, attached or as the next word. */
+  valued?: string;
+  /** Short options after which no command follows (`command -v`). */
+  noCommand?: string;
+  long?: string[];
+  longValued?: string[];
+  /** Long options whose value must be attached with `=`. */
+  longOptional?: string[];
+  longNoCommand?: string[];
+  /** Positional words before the command, such as the timeout duration. */
+  operands?: number;
+  /** `NAME=value` words and a lone `-` before the command (env). */
+  assignments?: boolean;
+  /** Accepts `-N` as a numeric option (nice). */
+  numeric?: boolean;
+  /** Option whose value is split into words that start the command (env -S). */
+  split?: { short: string; long: string };
+};
+
+const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
+  ["builtin", {}],
+  ["busybox", {}],
+  ["command", { flags: "p", noCommand: "vV" }],
+  ["env", {
+    flags: "i0v",
+    valued: "uCS",
+    long: ["--ignore-environment", "--null", "--debug"],
+    longValued: ["--unset", "--chdir", "--split-string"],
+    longOptional: ["--ignore-signal", "--default-signal", "--block-signal"],
+    longNoCommand: ["--help", "--version", "--list-signal-handling"],
+    assignments: true,
+    split: { short: "S", long: "--split-string" },
+  }],
+  ["exec", { flags: "cl", valued: "a" }],
+  ["ionice", {
+    flags: "t",
+    valued: "cn",
+    noCommand: "pPu",
+    long: ["--ignore"],
+    longValued: ["--class", "--classdata"],
+    longNoCommand: ["--pid", "--pgid", "--uid", "--help", "--version"],
+  }],
+  ["nice", { valued: "n", longValued: ["--adjustment"], longNoCommand: ["--help", "--version"], numeric: true }],
+  ["nohup", { longNoCommand: ["--help", "--version"] }],
+  ["setsid", { flags: "cfw", long: ["--ctty", "--fork", "--wait"], longNoCommand: ["--help", "--version"] }],
+  ["stdbuf", { valued: "ioe", longValued: ["--input", "--output", "--error"], longNoCommand: ["--help", "--version"] }],
+  ["taskset", {
+    flags: "ac",
+    noCommand: "p",
+    long: ["--all-tasks", "--cpu-list"],
+    longNoCommand: ["--pid", "--help", "--version"],
+    operands: 1,
+  }],
+  ["time", {
+    flags: "apqv",
+    valued: "fo",
+    long: ["--append", "--portability", "--quiet", "--verbose"],
+    longValued: ["--format", "--output"],
+    longNoCommand: ["--help", "--version"],
+  }],
+  ["timeout", {
+    flags: "v",
+    valued: "sk",
+    long: ["--preserve-status", "--foreground", "--verbose"],
+    longValued: ["--signal", "--kill-after"],
+    longNoCommand: ["--help", "--version"],
+    operands: 1,
+  }],
+  ["watch", {
+    flags: "bcCdegrtwx",
+    valued: "nq",
+    long: ["--beep", "--color", "--no-color", "--errexit", "--chgexit", "--no-title", "--no-wrap", "--exec", "--precise", "--no-rerun"],
+    longValued: ["--interval", "--equexit"],
+    longOptional: ["--differences"],
+    longNoCommand: ["--help", "--version"],
+  }],
 ]);
+
+// Ambiguous wrapper options are analyzed by trying every later word as the
+// command start; past this many candidates the command counts as dangerous.
+const MAX_COMMAND_CANDIDATES = 64;
 
 export class PermissionEngine {
   private readonly rules: PermissionRule[];
@@ -96,9 +273,7 @@ export class PermissionEngine {
   classifyBashCommand(command: string): "safe" | "ask" | "deny" {
     if (isDangerousBash(command, 0, this.env)) return "deny";
     const segments = simpleBashSegments(command);
-    return segments?.every((segment) => SAFE_BASH_PATTERNS.some((pattern) => pattern.test(segment)))
-      ? "safe"
-      : "ask";
+    return segments?.every(isSafeSegment) ? "safe" : "ask";
   }
 
   defaultDecision(rules: PermissionRule[], tool: string): PermissionDecision {
@@ -130,8 +305,10 @@ export class PermissionEngine {
     if (!simple) {
       // Redirects, substitutions, grouping and other complex syntax can write
       // or execute outside the visible words, so they always need approval.
+      // A deny fallback still applies to segments that no rule covers.
       const decisions = splitShellSegments(command).map((segment) => this.ruleDecision("bash", segment.trim()));
-      return decisions.includes("deny") ? "deny" : "ask";
+      if (decisions.includes("deny")) return "deny";
+      return this.fallback === "deny" && decisions.includes(undefined) ? "deny" : "ask";
     }
 
     let ask = false;
@@ -140,9 +317,11 @@ export class PermissionEngine {
       if (decision === "deny") return "deny";
       if (decision === "ask") { ask = true; continue; }
       if (decision === "allow") continue;
-      // No explicit rule: harmless inspection commands run without a prompt.
-      if (SAFE_BASH_PATTERNS.some((pattern) => pattern.test(segment))) continue;
-      if (fallback === "allow") continue;
+      // No explicit rule: the configured fallback decides. A deny fallback
+      // is never relaxed by the classifier; otherwise harmless inspection
+      // commands run without a prompt.
+      if (fallback === "deny") return "deny";
+      if (fallback === "allow" || isSafeSegment(segment)) continue;
       ask = true;
     }
     return ask ? "ask" : "allow";
@@ -237,11 +416,14 @@ function isDangerousSegment(segment: string, depth: number, env: NodeJS.ProcessE
 
 function isDangerousInvocation(tokens: string[], depth: number, env: NodeJS.ProcessEnv): boolean {
   if (depth > MAX_NESTING_DEPTH) return true;
-  const commandIndex = findCommandIndex(tokens);
-  if (commandIndex < 0) return false;
+  const candidates = resolveCommands(tokens);
+  if (!candidates) return true;
+  return candidates.some((candidate) => isDangerousCommand(candidate, depth, env));
+}
 
-  const command = commandBasename(tokens[commandIndex]!);
-  const args = tokens.slice(commandIndex + 1);
+function isDangerousCommand({ tokens, index }: CommandCandidate, depth: number, env: NodeJS.ProcessEnv): boolean {
+  const command = commandBasename(tokens[index]!);
+  const args = tokens.slice(index + 1);
 
   if (command === "chmod" || command === "chown") {
     const operands = args.filter((arg) => !arg.startsWith("-") || arg === "-");
@@ -365,10 +547,10 @@ function isDangerousFind(args: string[], depth: number, env: NodeJS.ProcessEnv):
       execArgs.push(token);
     }
     i += execArgs.length + 1;
-    const commandIndex = findCommandIndex(execArgs);
-    if (commandIndex < 0) continue;
-    const execCommand = commandBasename(execArgs[commandIndex]!);
-    if (protectedSearch && ["rm", "unlink", "shred"].includes(execCommand)) return true;
+    const candidates = resolveCommands(execArgs);
+    if (!candidates) return true;
+    if (protectedSearch && candidates.some(({ tokens, index: start }) =>
+      ["rm", "unlink", "shred"].includes(commandBasename(tokens[start]!)))) return true;
     if (isDangerousInvocation(execArgs, depth + 1, env)) return true;
   }
   return false;
@@ -388,13 +570,12 @@ function isDangerousXargs(args: string[], depth: number, env: NodeJS.ProcessEnv)
     }
   }
   const invocation = args.slice(index);
-  const commandIndex = findCommandIndex(invocation);
-  if (commandIndex < 0) return false;
-  const command = commandBasename(invocation[commandIndex]!);
-  if (command === "rm") {
-    const operands = invocation.slice(commandIndex + 1);
+  const candidates = resolveCommands(invocation);
+  if (!candidates) return true;
+  for (const { tokens, index: start } of candidates) {
+    if (commandBasename(tokens[start]!) !== "rm") continue;
     // xargs supplies targets at runtime, so recursive removal itself is risky.
-    if (operands.some((arg) => arg.startsWith("--rec") && "--recursive".startsWith(arg) ||
+    if (tokens.slice(start + 1).some((arg) => arg.startsWith("--rec") && "--recursive".startsWith(arg) ||
         /^-[^-]*[rR]/.test(arg))) return true;
   }
   return isDangerousInvocation(invocation, depth + 1, env);
@@ -445,32 +626,128 @@ function expandHomeReferences(value: string, env: NodeJS.ProcessEnv = process.en
   return result;
 }
 
-function findCommandIndex(tokens: string[]): number {
+type CommandCandidate = { tokens: string[]; index: number };
+type WrapperParse =
+  | { kind: "command"; next: number }
+  | { kind: "none" }
+  | { kind: "ambiguous"; next: number }
+  | { kind: "split"; words: string[]; next: number };
+
+/**
+ * Commands a token list can execute after assignments, keywords and wrappers.
+ * Usually one candidate; ambiguous wrapper options yield every later start.
+ * Returns undefined when the possibilities exceed the analysis budget.
+ */
+function resolveCommands(tokens: string[], budget = { left: MAX_COMMAND_CANDIDATES }): CommandCandidate[] | undefined {
+  let words = tokens;
   let index = 0;
-  while (index < tokens.length) {
-    const token = tokens[index]!;
+  while (index < words.length) {
+    const token = words[index]!;
+    const spec = COMMAND_WRAPPERS.get(commandBasename(token));
+    if (spec) {
+      const parsed = parseWrapper(words, index + 1, spec);
+      if (parsed.kind === "none") return [];
+      if (parsed.kind === "command") {
+        index = parsed.next;
+        continue;
+      }
+      if (--budget.left < 0) return undefined;
+      if (parsed.kind === "split") {
+        words = [...parsed.words, ...words.slice(parsed.next)];
+        index = 0;
+        continue;
+      }
+      const candidates: CommandCandidate[] = [];
+      for (let start = parsed.next; start < words.length; start++) {
+        if (--budget.left < 0) return undefined;
+        const nested = resolveCommands(words.slice(start), budget);
+        if (!nested) return undefined;
+        candidates.push(...nested);
+      }
+      return candidates;
+    }
     if (token === "" || isAssignment(token) || SHELL_KEYWORDS.has(token)) {
       index++;
       continue;
     }
-    const name = commandBasename(token);
-    if (COMMAND_WRAPPERS.has(name)) {
+    return [{ tokens: words, index }];
+  }
+  return [];
+}
+
+function parseWrapper(tokens: string[], start: number, spec: WrapperSpec): WrapperParse {
+  let index = start;
+  let operands = spec.operands ?? 0;
+  let options = true;
+  while (index < tokens.length) {
+    const arg = tokens[index]!;
+    if (options && arg === "--") {
+      options = false;
       index++;
-      if ((name === "command" && /^-[p]*[vV]/.test(tokens[index] ?? "")) ||
-          (name === "env" && tokens[index] === "--help")) return -1;
-      while (index < tokens.length) {
-        const next = tokens[index]!;
-        if (isAssignment(next) || (next.length > 1 && next.startsWith("-"))) {
-          index++;
-          continue;
-        }
-        break;
-      }
       continue;
     }
-    return index;
+    if (options && arg.startsWith("--")) {
+      const equals = arg.indexOf("=");
+      const name = longOption(equals < 0 ? arg : arg.slice(0, equals), spec);
+      if (!name) return { kind: "ambiguous", next: index + 1 };
+      if (spec.longNoCommand?.includes(name)) return { kind: "none" };
+      const valued = spec.longValued?.includes(name) ?? false;
+      if (spec.split?.long === name) {
+        const value = equals < 0 ? tokens[index + 1] : arg.slice(equals + 1);
+        if (value === undefined) return { kind: "none" };
+        return { kind: "split", words: tokenizeShellSegment(value).tokens, next: index + (equals < 0 ? 2 : 1) };
+      }
+      index += valued && equals < 0 ? 2 : 1;
+      continue;
+    }
+    if (options && arg.length > 1 && arg.startsWith("-")) {
+      if (spec.numeric && /^-\d+$/.test(arg)) {
+        index++;
+        continue;
+      }
+      let consumed = 1;
+      for (let position = 1; position < arg.length; position++) {
+        const letter = arg[position]!;
+        if (spec.noCommand?.includes(letter)) return { kind: "none" };
+        if (spec.flags?.includes(letter)) continue;
+        if (!spec.valued?.includes(letter)) return { kind: "ambiguous", next: index + 1 };
+        const attached = arg.slice(position + 1);
+        if (spec.split?.short === letter) {
+          const value = attached || tokens[index + 1];
+          if (value === undefined) return { kind: "none" };
+          return { kind: "split", words: tokenizeShellSegment(value).tokens, next: index + (attached ? 1 : 2) };
+        }
+        if (!attached) consumed = 2;
+        break;
+      }
+      index += consumed;
+      continue;
+    }
+    if (spec.assignments && (arg === "-" || isAssignment(arg))) {
+      index++;
+      continue;
+    }
+    if (operands > 0) {
+      operands--;
+      index++;
+      continue;
+    }
+    return { kind: "command", next: index };
   }
-  return -1;
+  return { kind: "none" };
+}
+
+/** Resolves a long option, including unambiguous abbreviations as getopt does. */
+function longOption(name: string, spec: WrapperSpec): string | undefined {
+  const known = [
+    ...(spec.long ?? []),
+    ...(spec.longValued ?? []),
+    ...(spec.longOptional ?? []),
+    ...(spec.longNoCommand ?? []),
+  ];
+  if (known.includes(name)) return name;
+  const matches = known.filter((option) => option.startsWith(name));
+  return name.length > 2 && matches.length === 1 ? matches[0] : undefined;
 }
 
 function isAssignment(token: string): boolean {

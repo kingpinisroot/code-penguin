@@ -10,15 +10,17 @@ import {
   ensureParentDir,
   MAX_WRITE_BYTES,
   type WorkspaceArg,
+  type PathDenyPredicate,
   resolveWorkspace,
   isReadOnly,
 } from "./fsutil.js";
 
-async function readForPatch(target: string, label: string): Promise<PatchSnapshot> {
+async function readForPatch(target: string, label: string, isPathDenied?: PathDenyPredicate): Promise<PatchSnapshot> {
   const { content, truncated, mode } = await readCapped(
     target,
     MAX_WRITE_BYTES,
     MAX_WRITE_BYTES,
+    { noFollow: true, isPathDenied },
   );
   if (truncated) {
     throw new Error(
@@ -311,7 +313,7 @@ export async function applyPatch(
       const target = await resolve(op.path);
       let before: PatchSnapshot;
       try {
-        before = await readForPatch(target, op.path);
+        before = await readForPatch(target, op.path, isPathDenied);
       } catch {
         throw new Error(`applyPatch: Delete File failed for ${op.path}: file not found`);
       }
@@ -321,7 +323,7 @@ export async function applyPatch(
       const source = await resolve(op.path);
       let before: PatchSnapshot;
       try {
-        before = await readForPatch(source, op.path);
+        before = await readForPatch(source, op.path, isPathDenied);
       } catch {
         throw new Error(`applyPatch: Update File failed for ${op.path}: file not found`);
       }
@@ -381,7 +383,7 @@ export async function applyPatch(
       if (c.finalPath !== source && !touched.has(c.finalPath)) {
         let existed: PatchSnapshot | null = null;
         try {
-          existed = await readForPatch(c.finalPath, c.op.path);
+          existed = await readForPatch(c.finalPath, c.op.path, isPathDenied);
         } catch {
           existed = null;
         }

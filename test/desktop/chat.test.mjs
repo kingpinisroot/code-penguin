@@ -275,7 +275,17 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.deepEqual(forkedEmpty.timeline, []);
   assert.equal(forkedEmpty.workspaceFolder, otherWorkspace);
 
-  const planning = await run({ prompt: "/plan add a regression test", options: { "permission-mode": "bypass", sandbox: "off" } });
+  // Run options may narrow the chat's preset but never widen it.
+  for (const options of [{ "permission-mode": "bypass" }, { sandbox: "off" }, { "base-url": "http://127.0.0.1:9/v1" }]) {
+    const widened = await send("/api/run", "POST", { prompt: "widen", options });
+    assert.equal(widened.status, 400, JSON.stringify(options));
+    assert.equal((await widened.json()).code, "forbidden_option");
+  }
+  const fullAccess = await send("/api/run", "POST", { prompt: "widen", permissionPreset: "full-access" });
+  assert.equal(fullAccess.status, 400);
+  assert.equal((await fullAccess.json()).code, "full_access_unconfirmed");
+  // Plan mode still wins over a permissive preset chosen for the run.
+  const planning = await run({ prompt: "/plan add a regression test", permissionPreset: "workspace-write", options: { sandbox: "read-only" } });
   const planned = planning.find(({ type, data }) => type === "message" && data.role === "user").data;
   assert.equal(planned.command.name, "plan");
   assert.match(requests.at(-1).messages[0].content, /Permission mode: plan.*read-only/);
@@ -323,7 +333,7 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   await run({ prompt: "Override effort for one run.", session: id, reasoning: "low" });
   assert.equal(requests.at(-1).reasoning_effort, "low");
   assert.equal((await sessionDetails(id)).settings.reasoning, "high");
-  await run({ prompt: "/subagent explore Inspect the fixture.", session: id, options: { "permission-mode": "bypass" } });
+  await run({ prompt: "/subagent explore Inspect the fixture.", session: id, permissionPreset: "workspace-write" });
   const delegated = (await sessionDetails(id)).timeline;
   const call = delegated.findLast(({ toolCalls }) => toolCalls?.some(({ name }) => name === "task"));
   const result = delegated.find(({ toolCallId }) => toolCallId === call.toolCalls[0].id);

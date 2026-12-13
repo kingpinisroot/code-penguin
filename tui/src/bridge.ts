@@ -1,5 +1,6 @@
 import type { Subprocess } from "bun";
 import { runStartOutcome, type RunStartResult, type TuiResponse } from "./protocol";
+import { sanitizeTerminalValue } from "./terminalText";
 
 type Listener = (message: TuiResponse) => void;
 type Pending = { type: string; resolve: (value: any) => void; reject: (error: Error) => void };
@@ -75,7 +76,9 @@ export class BackendBridge {
           const line = buffer.slice(0, end);
           buffer = buffer.slice(end + 1);
           if (!line) continue;
-          this.receive(JSON.parse(line) as TuiResponse);
+          // Backend messages carry model, tool and workspace text that the
+          // renderer draws into the terminal; strip control sequences once here.
+          this.receive(sanitizeTerminalValue(JSON.parse(line)) as TuiResponse);
         }
       }
     } catch (error) {

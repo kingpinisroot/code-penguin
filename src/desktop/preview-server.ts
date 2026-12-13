@@ -33,7 +33,32 @@ const TYPES: Record<string, string> = {
   ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".mp4": "video/mp4", ".webm": "video/webm",
 };
 
+/**
+ * Preview pages are workspace content and may run scripts. They keep the
+ * documented network access of any page, but only over HTTPS: plain-HTTP
+ * origins other than the preview itself, which include the desktop API, local
+ * dev servers and link-local metadata services, are refused, and no other
+ * page may frame a preview.
+ */
+export const PREVIEW_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https:",
+  "style-src 'self' 'unsafe-inline' https:",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https:",
+  "media-src 'self' data: blob: https:",
+  "connect-src 'self' https: wss:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self' https:",
+  "frame-ancestors 'none'",
+].join("; ");
+
 const BASE_HEADERS = Object.freeze({
+  "Content-Security-Policy": PREVIEW_CSP,
+  "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
   "Cache-Control": "no-store",
   "Referrer-Policy": "no-referrer",

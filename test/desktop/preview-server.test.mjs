@@ -61,6 +61,25 @@ test("the preview serves workspace files read-only on loopback with safe headers
   assert.equal(page.headers["cache-control"], "no-store");
   assert.equal(page.headers["cross-origin-resource-policy"], "same-origin");
   assert.equal(page.headers["access-control-allow-origin"], undefined);
+  // Preview scripts keep HTTPS network access but cannot reach plain-HTTP
+  // origins such as the desktop API or other loopback services, and no other
+  // page may frame them.
+  const csp = Object.fromEntries(page.headers["content-security-policy"].split("; ").map((directive) => {
+    const [name, ...sources] = directive.split(" ");
+    return [name, sources];
+  }));
+  for (const name of ["default-src", "script-src", "style-src", "img-src", "font-src", "media-src", "connect-src", "frame-src", "worker-src", "form-action"]) {
+    assert.ok(csp[name], name);
+    assert.ok(!csp[name].some((source) => source === "http:" || source === "ws:" || source === "*" || source.startsWith("http://")), name);
+  }
+  assert.deepEqual(csp["frame-ancestors"], ["'none'"]);
+  assert.deepEqual(csp["object-src"], ["'none'"]);
+  assert.ok(csp["script-src"].includes("'self'") && csp["connect-src"].includes("'self'"));
+  assert.equal(page.headers["x-frame-options"], "DENY");
+  // Error responses carry the same policy.
+  const missing = await raw(url.replace("index.html", "missing.html"));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers["content-security-policy"], page.headers["content-security-policy"]);
   const head = await raw(url, { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal(head.body, "");

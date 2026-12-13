@@ -16,6 +16,7 @@ import {
 } from "./provider.js";
 import { OpenAICompatibleProvider } from "./openaiCompatible.js";
 import { AnthropicProvider } from "./anthropic.js";
+import { assertProviderEndpoint } from "./endpoint.js";
 import { routeProviders, type ProviderTarget } from "./routing.js";
 
 export { ConfigError };
@@ -182,6 +183,7 @@ export function normalizeProviderEndpoint(value: string): string {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
     throw new ConfigError("Use an HTTP or HTTPS provider URL without credentials, query, or fragment.");
   }
+  assertProviderEndpoint(url.href);
   return url.href.replace(/\/+$/, "");
 }
 

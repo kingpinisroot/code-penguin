@@ -72,6 +72,7 @@ import { McpManager, type McpResource } from "./mcp/client.js";
 import type { McpServerDef } from "./mcp/index.js";
 import { NullUI, type Ui } from "./ui/index.js";
 import { TTYUI } from "./ui/tty.js";
+import { sanitizeTerminalText } from "./ui/terminalText.js";
 import type { ToolApprover, PermissionMode } from "./core/loop.js";
 import { SubagentManager } from "./subagents/manager.js";
 import { DEFAULT_SUBAGENTS } from "./subagents/index.js";
@@ -271,7 +272,9 @@ function boolFlag(flags: Record<string, string | boolean>, ...names: string[]): 
 }
 
 function write(stream: CliOutput, text: string): void {
-  stream.write(text);
+  // Text written to a terminal may include model, tool or workspace content;
+  // pipes and files receive it unchanged.
+  stream.write(stream.isTTY ? sanitizeTerminalText(text) : text);
 }
 
 function line(stream: CliOutput, text = ""): void {

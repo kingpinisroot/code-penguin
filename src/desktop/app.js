@@ -3401,15 +3401,18 @@ let permissionSave;
 
 async function persistPermissionPreset(preset) {
   if (state.boot?.preferences?.defaults) state.boot.preferences.defaults.permissionPreset = preset;
+  // Full Access is only chosen through its confirmation dialog; the server
+  // refuses to enable it without this flag.
+  const confirmation = preset === "full-access" ? { confirmFullAccess: true } : {};
   const session = state.session;
   const task = (async () => {
     if (state.boot?.native) {
-      try { await request("/api/preferences", "PUT", { kind: "permissionPreset", preset }); }
+      try { await request("/api/preferences", "PUT", { kind: "permissionPreset", preset, ...confirmation }); }
       catch (error) { notice(error.message); }
     }
     if (!session?.id) return;
     try {
-      await request(`/api/sessions/${session.id}/permission`, "PATCH", { preset });
+      await request(`/api/sessions/${session.id}/permission`, "PATCH", { preset, ...confirmation });
       session.settings = { ...session.settings, permissionPreset: preset };
     } catch (error) { notice(error.message); }
   })();
@@ -3792,6 +3795,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       permissionPreset: permission,
+      ...(permission === "full-access" ? { confirmFullAccess: true } : {}),
       options,
     }, ({ type, data, at }) => {
       if (type === "started") {

@@ -1,6 +1,7 @@
 import { redactSecretsInString } from "../sessions/index.js";
 import { eligibleResource, resourceHandle, resourceResult, resourceSpec, RESOURCE_TOOL } from "./resources.js";
 import { mcpCredentialHeader } from "./index.js";
+import { isLoopbackHostname } from "../util/loopback.js";
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
 // Protocol: JSON-RPC 2.0, MCP 2025-06-18. Stdio uses one JSON object per line.
 import { StringDecoder } from "node:string_decoder";
@@ -508,9 +509,16 @@ export class HttpMcpClient extends BaseMcpClient {
       throw new McpProtocolError(`MCP HTTP server "${server.name}" requires a valid auth header name`);
     }
     const token = server.authToken ?? (server.authTokenEnv ? options.env?.[server.authTokenEnv] ?? process.env[server.authTokenEnv] : undefined);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    const loopback = isLoopbackHostname(url.hostname);
     if ((server.authType || server.authTokenEnv || server.authToken || Object.keys(server.headers ?? {}).length) && url.protocol !== "https:" && !loopback) {
       throw new McpProtocolError(`MCP HTTP server "${server.name}" requires HTTPS for authentication`);
+    }
+    // Tool calls and their results would cross the network unprotected, and
+    // the results go straight into the model context. Local servers on this
+    // computer keep plain HTTP; a remote one needs an explicit trust decision.
+    if (url.protocol === "http:" && !loopback && server.allowCleartextHttp !== true) {
+      throw new McpProtocolError(`MCP HTTP server "${server.name}" uses plain HTTP to a remote host. ` +
+        "Use HTTPS, or set allowCleartextHttp: true for this server if you trust the network path.");
     }
     this.addSecrets([
       token,
