@@ -22,7 +22,7 @@ function snapshotLabel(info) {
   return parts.join(" · ");
 }
 
-export function mountSidechat({ $, el, button, request, markdown, chat }) {
+export function mountSidechat({ $, el, button, request, markdown, chat, presence }) {
   const input = $("sidechat-input");
   const history = $("sidechat-history");
   const error = $("sidechat-error");
@@ -36,6 +36,7 @@ export function mountSidechat({ $, el, button, request, markdown, chat }) {
     const record = current;
     const busy = Boolean(record?.sending || record?.runId);
     $("tab-sidechat").classList.toggle("replying", busy);
+    presence(Boolean(record?.data ? record.data.sidechat || record.runId : record?.exists), busy || Boolean(record?.externalRun));
     if (!shown) return;
     const selection = chat.selection();
     const model = record?.runningModel ?? record?.data?.model;
@@ -110,6 +111,7 @@ export function mountSidechat({ $, el, button, request, markdown, chat }) {
     if (!record || !selected(record) || record.sending || record.loading || record.clearing) return;
     clearTimeout(poll);
     record.loading = true;
+    record.exists = record.externalRun = false;
     record.error = "";
     record.phase = record.runId ? "A reply is in progress…" : "Loading sidechat…";
     controls();
@@ -127,6 +129,7 @@ export function mountSidechat({ $, el, button, request, markdown, chat }) {
       record.loading = false;
       record.phase = record.runId ? "A reply is in progress…" : "";
       render(record);
+      if (current === record && !shown) controls();
       if (selected(record) && record.runId) poll = setTimeout(() => load(record), 1500);
     }
   }
@@ -250,8 +253,20 @@ export function mountSidechat({ $, el, button, request, markdown, chat }) {
       record.clearing = false;
       record.phase = "";
       render(record);
+      if (current === record && !shown) controls();
     }
   };
+  // Checking presence must neither create a sidechat nor mark its composer
+  // ready before the explicit open request completes.
+  async function checkPresence(record) {
+    try {
+      const data = await request(record.path);
+      if (record !== current || record.loading || record.data) return;
+      record.exists = Boolean(data.sidechat || data.active);
+      record.externalRun = Boolean(data.active);
+      controls();
+    } catch { /* An unavailable sidechat stays out of chat details. */ }
+  }
   function open() {
     clearTimeout(poll);
     confirm.hidden = true;
@@ -273,6 +288,7 @@ export function mountSidechat({ $, el, button, request, markdown, chat }) {
       if (current && !current.sending && !current.draft) sessions.delete(current.id);
       if (id && !sessions.has(id)) sessions.set(id, { id, path: "/api/sessions/" + encodeURIComponent(id) + "/sidechat", draft: "", messages: [] });
       current = sessions.get(id);
+      if (current && !shown && !current.data) void checkPresence(current);
       open();
       controls();
     },

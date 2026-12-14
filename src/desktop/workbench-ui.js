@@ -1,3 +1,4 @@
+import { mountActivityPanel } from "./activity-panel.js";
 import { mountDocuments } from "./workbench-documents.js";
 import { screenshotReasons } from "./chat-turns.js";
 import { mountSidechat } from "./workbench-sidechat.js";
@@ -23,7 +24,7 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents }) {
+export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -42,14 +43,14 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const review = reviewViews({ el, button, patch, loadInto, openFile });
   const ai = mountAIReview({ $, el, button, request, chat, projectId: () => project?.id,
     visible: () => !panel.hidden && active === "review", close: () => setOpen(false) });
-  const sidechat = mountSidechat({ $, el, button, request, markdown, chat });
-  const docs = mountDocuments({ $, el, button, request, markdown, notice, ...documents,
-    reveal(name) {
-      active = name;
-      setOpen(true);
-      $(`tab-${name}`).focus();
-    },
-  });
+  function reveal(name) {
+    active = name;
+    setOpen(true);
+    $(`tab-${name}`).focus();
+  }
+  const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, reveal, closeWorkbench: () => setOpen(false) });
+  const sidechat = mountSidechat({ $, el, button, request, markdown, chat, presence: activity.sidechat });
+  const docs = mountDocuments({ $, el, button, icon, request, markdown, notice, reveal, ...documents });
   const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
   let active = "files";
   let project, stopWatch;
@@ -63,14 +64,16 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   function watch() {
     stopWatch?.();
     stopWatch = undefined;
-    if (!panel.hidden && project) {
+    void activity.git(project?.id);
+    if (project) {
       stopWatch = watchWorkspace({ projectId: project.id, request, status: $("wb-watch"),
         syncProject: () => syncProject().catch((error) => notice(error.message)),
         refresh(event) {
           if (event?.type === "artifact_changed" || event?.type === "memory_draft_changed") return docs.event(event.type, event);
+          void activity.git(project.id);
           if (!event) docs.refresh();
           for (const [name, view] of Object.entries(views)) {
-            if (active === name) view.refresh(event);
+            if (!panel.hidden && active === name) view.refresh(event);
             else view.invalidate();
           }
         },
@@ -99,7 +102,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     panel.hidden = !open;
     if (changed) {
       if (open && active !== "drafts") void docs.loadDrafts();
-      watch();
+      activity.dismissOverlay();
       if (!open) for (const view of Object.values(views)) view.invalidate();
     }
     toggle.ariaExpanded = String(open);
@@ -440,7 +443,9 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       watch();
       if (!panel.hidden) activate(active);
     },
-    syncChat(id, locked) {
+    activity,
+    syncChat(id, locked, conversation) {
+      activity.sync(id, conversation);
       docs.session(id);
       ai.syncChat(id, locked);
       sidechat.sync(id);

@@ -69,6 +69,8 @@
       <symbol id="i-python" viewBox="0 0 16 16" stroke="none"><path fill="#4385ba" fill-rule="evenodd" d="M4.5 4V3Q4.5 1 8 1t3.5 2v2.5q0 2-2 2H6q-2.5 0-2.5 3V12Q1 12 1 8.5T3 5h5V4ZM6 3a.7.7 0 1 0 1.4 0A.7.7 0 1 0 6 3"/><path fill="#ffd343" fill-rule="evenodd" transform="rotate(180 8 8)" d="M4.5 4V3Q4.5 1 8 1t3.5 2v2.5q0 2-2 2H6q-2.5 0-2.5 3V12Q1 12 1 8.5T3 5h5V4ZM6 3a.7.7 0 1 0 1.4 0A.7.7 0 1 0 6 3"/></symbol>
       <symbol id="i-rust" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.1" stroke-width="1.2"/><circle cx="8" cy="8" r="7" stroke-dasharray="1 1.75" stroke-linecap="butt"/><path d="M5 11h2m-1 0V5H5m1 0h3a1.6 1.6 0 0 1 0 3.2H6m2.5 0 2 2.8h1"/></symbol>
       <symbol id="i-json" viewBox="0 0 16 16"><path d="M6 2C2 2 6 8 2 8c4 0 0 6 4 6m4-12c4 0 0 6 4 6-4 0 0 6-4 6"/></symbol>
+      <symbol id="i-details" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></symbol>
+      <symbol id="i-raw" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
       <symbol id="i-markdown" viewBox="0 0 16 16"><path d="M1 12V4l3.5 5L8 4v8m4-8v8m-2.5-3 2.5 3 2.5-3"/></symbol>
       <symbol id="i-penguin" viewBox="0 0 24 24">
         <path stroke-width="1.7" d="M7 8 8 4l4-2 4 2 1 4-5 4ZM7 8l-3 5-1 6 3-3 2 5 4 1 4-1 2-5 3 3-1-6-3-5M6 16l2-6m10 6-2-6"/>
@@ -149,6 +151,7 @@
               <button id="delete" class="quiet-button danger"><svg class="icon-svg" aria-hidden="true"><use href="#i-trash"></use></svg>Delete chat</button>
             </div>
           </details>
+          <button type="button" class="icon" id="activity-toggle" title="Toggle chat details" aria-label="Toggle chat details" aria-controls="activity-panel" aria-expanded="false" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg></button>
           <button type="button" class="icon" id="workbench-toggle" title="Toggle workbench" aria-label="Toggle workbench" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg></button>
         </div>
       </header>
@@ -541,6 +544,9 @@ SOFTWARE.</pre>
         </div>
       </section>
     </main>
+    <aside id="activity-panel" aria-label="Chat details" hidden>
+      <header><h2>Chat details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
+    </aside>
     <aside id="workbench" aria-label="Workbench" hidden>
       <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" tabindex="0"></div>
       <div class="wb-top">

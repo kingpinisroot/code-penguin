@@ -1,5 +1,6 @@
 import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
+import { activityDisclosures, activityIcons, appendActivity, conversationActivity, helperDetail, refreshActivity, sourceLink } from "./chat-activity.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
@@ -486,7 +487,7 @@ function syncControls() {
   const runActive = Boolean(state.run);
   // Branch and composer controls belong to the selected conversation.
   const runLocked = state.busy || operating || !booted;
-  workbench.syncChat(state.session?.id, runLocked);
+  workbench.syncChat(state.session?.id, runLocked, currentView.activity);
   guidance.show();
   // Shared configuration must wait for all conversations to finish.
   const settingsLocked = settingsBusy() || !booted;
@@ -681,7 +682,7 @@ function sessionMenu(item) {
     }
   };
   summary.addEventListener("click", () => {
-    for (const other of document.querySelectorAll("details.session-menu[open]")) {
+    for (const other of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
       if (other !== menu) other.open = false;
     }
     requestAnimationFrame(place);
@@ -805,10 +806,13 @@ function markdownCard() {
   const group = el("div", undefined, "markdown-modes");
   group.setAttribute("role", "group");
   group.setAttribute("aria-label", "Document view");
-  group.append(
-    button("Formatted", () => setDocumentMode(card, false), "quiet-button"),
-    button("Raw", () => setDocumentMode(card, true), "quiet-button"),
-  );
+  for (const [label, symbol, showRaw] of [["Formatted", "file", false], ["Raw", "raw", true]]) {
+    const control = button(undefined, () => setDocumentMode(card, showRaw), "msg-action");
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.append(icon(symbol));
+    group.append(control);
+  }
   // Read the latest source even when the response is still streaming.
   header.append(title, group, copyIcon(() => raw.textContent, "Copy Markdown"));
   card.append(header, body, raw);
@@ -991,31 +995,39 @@ function toolResult(text) {
 function toolActivity(call = {}) {
   const row = el("details", undefined, "tool-status");
   if (call.id) row.dataset.callId = call.id;
-  const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
+  const name = call.name ?? call.display?.title ?? "Tool";
   const bash = name === "bash";
   const documentTool = name === "artifactWrite" || name === "proposeMemory";
-  let documentTitle = call.args?.title;
   const screenshot = name === "browserScreenshot" || call.display?.title === "browserScreenshot";
   const status = el("span", "Queued", "tool-state");
   const output = el("div", undefined, "tool-output");
   const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
-  const symbol = documentTool ? "file" : /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
+  const badge = el("small", undefined, "tool-server");
+  let documentTitle;
+  let args = call.args;
+  const fallback = bash ? "command" : /^browser/.test(name) ? "browser" : /mcp/i.test(name) ? "mcp"
+    : /grep|glob/.test(name) ? "search" : /read|list/i.test(name) ? "read" : /file|edit|patch|artifact/i.test(name) ? "edit"
+      : name === "task" ? "agent" : "other";
+  row.dataset.state = "queued";
+  row.dataset.category = row.dataset.repeat = fallback;
   row.append(el("summary"), output);
-  row.firstElementChild.append(icon(symbol), label, status, icon("right"));
-  function describe(args, display) {
+  row.firstElementChild.append(icon(activityIcons[fallback]), label, badge, status, icon("right"));
+
+  // The assistant proposes calls before tool_start. Wait for the safe display
+  // before showing arguments. Legacy events without one still have a fallback.
+  function describe(input = args) {
+    args = input;
     if (documentTool) {
-      documentTitle ??= args?.title;
+      documentTitle ??= input?.title;
       return;
     }
-    const command = display ? display.command : bash && args?.command;
-    if (command) {
-      const code = el("code", displayText(command) + (display?.commandTruncated ? " … [shortened]" : ""));
-      label.replaceChildren(el("span", display?.title || "Bash"), code);
-    } else if (display && !screenshot && !label.querySelector("code")) label.textContent = display.title;
     output.replaceChildren();
-    if (display?.cwd) output.append(el("small", displayText(display.cwd)));
-    if (!display && args && !bash && !screenshot) {
-      const safe = name === "browserFill" ? { ...args, value: "[hidden]" } : args;
+    if (!input || screenshot) return;
+    if (bash && input.command) {
+      label.replaceChildren(el("code", displayText(input.command)));
+    } else {
+      const safe = name === "browserFill" ? { ...input, value: "[hidden]" } : input;
+      if (name === "grep") label.textContent = ["grep", input.pattern, input.path].filter(Boolean).join(" ");
       output.append(el("h3", "Arguments"), el("pre", pretty(safe)));
     }
   }
@@ -1027,9 +1039,29 @@ function toolActivity(call = {}) {
       if (result) result.replaceWith(toolResult(pretty(content)));
       else output.append(el("h3", failed ? "Error" : "Result"), toolResult(pretty(content)));
     }
+    refreshActivity(row, el, icon);
   }
   function update(display, content) {
-    describe(undefined, display);
+    args = undefined;
+    row.dataset.category = display.category ?? fallback;
+    row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
+    row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
+    if (display.command && !display.summary) label.replaceChildren(el("code", display.command));
+    else label.textContent = display.summary || display.title;
+    label.title = label.textContent;
+    badge.textContent = display.mcp?.server ?? "";
+    badge.title = display.mcp ? display.mcp.server + " / " + display.mcp.tool : "";
+    output.replaceChildren();
+    function field(title, text, shortened) {
+      output.append(el("h3", title), el("pre", text));
+      if (shortened) output.append(el("small", title + " shortened"));
+    }
+    if (display.command && display.summary) field("Command", display.command, display.commandTruncated);
+    if (display.cwd) field("Working directory", display.cwd);
+    if (display.mcp) field("Tool", display.mcp.server + " / " + display.mcp.tool);
+    for (const input of display.input ?? []) field(input.label || input.name, input.value, input.truncated);
+    if (display.inputOmitted) output.append(el("small", display.inputOmitted +
+      (display.inputOmitted === 1 ? " more argument hidden" : " more arguments hidden")));
     const text = display.timedOut ? "Timed out" : display.status[0].toUpperCase() + display.status.slice(1);
     set(text, undefined, display.status === "failed" && !display.timedOut,
       Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome);
@@ -1039,14 +1071,17 @@ function toolActivity(call = {}) {
       output.append(el("h3", key), toolResult(stream.text));
       if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
     }
-    if (!screenshot && display.error) output.append(el("pre", display.error, "tool-result"));
+    if (display.subagent) output.append(helperDetail(el, display.subagent, formatDuration));
+    for (const source of display.sources ?? []) output.append(sourceLink(el, source));
+    if (!screenshot && display.error && display.error !== display.subagent?.error) field("Error", display.error);
+    if (display.durationMs != null) output.append(el("small", formatDuration(display.durationMs)));
     if (screenshot) showCapture(content, display.outcome);
+    if (!output.childElementCount) output.append(el("small", display.title + " · " + text));
   }
   function showCapture(content, outcome) {
     const note = screenshotInfo(content, outcome);
     if (note) label.replaceChildren("Browser screenshot", el("small", note));
   }
-  if (!call.display) describe(call.args);
   function documentResult(content) {
     if (!documentTool) return;
     let result = content;
@@ -1060,8 +1095,7 @@ function toolActivity(call = {}) {
       event.preventDefault();
       workbench.docs.navigate(result.artifactId);
     }, "quiet-button");
-    label.replaceChildren(title + (documentTitle || result.draftId || result.artifactId), " ", go);
-    output.replaceChildren();
+    label.replaceChildren(label.title || title + (documentTitle || result.draftId || result.artifactId), " ", go);
   }
   return { row, describe, bash, set, update, documentResult, showCapture: screenshot && showCapture };
 }
@@ -1069,6 +1103,7 @@ function toolActivity(call = {}) {
 function finishTool(tool, content, changes, display) {
   if (display) tool.update(display, content);
   else {
+    tool.describe();
     const { label, detail, output } = toolOutcome(content, tool.bash);
     const result = tool.bash && output !== undefined ? output || undefined : content;
     tool.set(label, result, label === "Failed", tool.showCapture ? undefined : detail);
@@ -1254,6 +1289,31 @@ function runtimeActivity(item) {
   return tool.row;
 }
 
+function appendSavedActivities(item, block) {
+  // Saved runtime output has no per-output IDs or unambiguous delimiters.
+  // Share one log across the rows, without guessing which lines belong to whom.
+  const log = el("details", undefined, "tool-log");
+  log.append(el("summary", "Saved run output"), el("pre", item.content));
+  let group;
+  for (const { id, display } of item.activities) {
+    const tool = toolActivity({ id, display });
+    tool.update(display);
+    if (display.status === "running") tool.set("Interrupted");
+    if (item.content) {
+      const output = tool.row.querySelector(".tool-output");
+      if (item.activities.length === 1) output.append(log.lastElementChild);
+      else output.append(button("View saved run output", () => {
+        log.open = true;
+        log.firstElementChild.focus();
+      }, "quiet-button"));
+    }
+    group = appendActivity(block, tool.row, el, icon);
+  }
+  if (item.content && item.activities.length > 1) group.append(log);
+  const warning = storageNotice(item);
+  if (warning) block.append(warning);
+}
+
 function messageNode(item, session = state.session, completed = false) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
@@ -1301,14 +1361,6 @@ function messageNode(item, session = state.session, completed = false) {
       if (action === "copy" && ownCopy) continue;
       actions.append(actionButton(action, sessionId, item));
     }
-    if (isAssistant && hasBody && item.id && sessionId) {
-      // A fenced document saves exactly its own source, without the prose.
-      for (const card of cards) {
-        const source = card.querySelector(":scope > .markdown-source").textContent;
-        card.querySelector(":scope > .markdown-header .markdown-modes").before(workbench.docs.saveMessage(sessionId, item.id, source));
-      }
-      if (!cards.length) actions.append(workbench.docs.saveMessage(sessionId, item.id));
-    }
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
     if (completed) {
       for (const action of ["regenerate", "fork"]) {
@@ -1318,6 +1370,9 @@ function messageNode(item, session = state.session, completed = false) {
         control.dataset.runAction = action;
         actions.append(control);
       }
+    }
+    if (isAssistant && cards.length && item.id && sessionId && !item.runtimeInterrupted) {
+      actions.append(workbench.docs.saveMenu(sessionId, item.id));
     }
     if (actions.children.length) item0.append(actions);
   }
@@ -1379,7 +1434,7 @@ const navigationLocked = () => state.operation || state.picking || (state.busy &
 const settingsBusy = () => runs.size > 0 || state.busy || state.operation;
 
 function chatView(messages, status, timing, approval) {
-  const view = { messages, status, timing, approval, approvals: new Map(), steer: false };
+  const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false };
   view.turns = conversationTurns(messages, el, assistantHeading);
   view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
     notice: text => runNotice(view, text),
@@ -1580,6 +1635,9 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     node => [node.dataset.reasoningKey, rawCardIndexes(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
+  currentView.activity = conversationActivity(state.session?.activity);
+  workbench.activity.sync(state.session?.id, currentView.activity);
+  const restoreActivity = activityDisclosures($("messages"));
   const activities = new Map();
   for (const row of $("messages").querySelectorAll("[data-activity-key]")) {
     const key = row.dataset.activityKey;
@@ -1619,19 +1677,21 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     const turn = turns.resolve(item.turnId);
     const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
     if (item.role === "tool") {
-      if ((item.runtime ?? activeRuntime()) !== "penguin") {
+      if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
         const rows = activities.get(activityKey(item));
         if (rows && !item.display) {
-          block.append(...rows);
+          for (const row of rows) appendActivity(block, row, el, icon);
           const warning = storageNotice(item);
           if (warning) block.append(warning);
-        } else block.append(runtimeActivity(item));
+        } else if (item.activities?.length) {
+          appendSavedActivities(item, block);
+        } else appendActivity(block, runtimeActivity(item), el, icon);
         continue;
       }
       let tool = openTools.get(item.toolCallId);
       if (!tool) {
         tool = toolActivity({ id: item.toolCallId, name: item.name ?? item.display?.title });
-        block.append(tool.row);
+        appendActivity(block, tool.row, el, icon);
       }
       finishTool(tool, item.content, item.changes, item.display);
       openTools.delete(item.toolCallId);
@@ -1656,11 +1716,12 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       for (const call of item.toolCalls ?? []) {
         const tool = toolActivity(call);
         openTools.set(call.id, tool);
-        block.append(tool.row);
+        appendActivity(block, tool.row, el, icon);
       }
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
   }
+  restoreActivity();
   for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if ((!currentView.running || currentView.finished) && !currentView.limit && (terminal === "running" || terminal === "failed")) {
@@ -3924,7 +3985,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   function append(item, turn = turns.resolve()) {
     const scroll = $("scroll");
     const follow = visible() && followingChat(scroll);
-    if (item) (preview ?? turns.assistant(turn, runtime)).append(item);
+    if (item) {
+      const block = preview ?? turns.assistant(turn, runtime);
+      if (item.classList.contains("tool-status")) appendActivity(block, item, el, icon, true);
+      else block.append(item);
+    }
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   function thinkingLabel(label = "Thinking…") {
@@ -4029,6 +4094,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       ...(permission === "full-access" ? { confirmFullAccess: true } : {}),
       options,
     }, ({ type, data, at }) => {
+      if (["agent_started", "agent_finished", "tool_end", "runtime_activity", "message"].includes(type)
+          && view.activity.receive(type, data) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
       if (type === "started") {
         announceResponse(view, "Response started");
         view.steer = false;
@@ -4131,16 +4198,17 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "runtime_activity") {
         // Modern runtimes identify individual calls, including concurrent commands.
         // Older producers only supply a name, so pair their events in order.
-        const key = data.id ? "id:" + data.id : JSON.stringify([data.turnId, data.name]);
+        const key = JSON.stringify([data.turnId, data.id, data.id ? null : data.name]);
         const queue = liveActivities.get(key) ?? [];
         const done = data.display ? data.display.status !== "running" : /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
-        let tool = done ? queue.shift() : data.id ? queue[0] : undefined;
+        let tool = data.id ? queue[0] : done ? queue.shift() : undefined;
         if (!tool) {
           tool = toolActivity(data);
           runtimeRows.push(tool.row);
           append(tool.row, turns.resolve(data.turnId));
-          if (!done) queue.push(tool);
+          if (data.id || !done) queue.push(tool);
         }
+        tool.finished = done;
         liveActivities.set(key, queue);
         if (data.display) tool.update(data.display);
         else tool.set(data.status, data.output, /failed|error/i.test(data.status));
@@ -4180,7 +4248,8 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         } else if (data.role === "tool") {
           const turn = turns.resolve(data.turnId);
           if (info.session === "vendor") {
-            if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
+            if (!runtimeRows.length && data.activities?.length) appendSavedActivities(data, preview ?? turns.assistant(turn, runtime));
+            else if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
             else if (data.id) {
               for (const row of runtimeRows.splice(0)) row.dataset.activityKey = activityKey(data);
             }
@@ -4236,6 +4305,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         renderSessions();
         syncControls();
         if (visible()) {
+          workbench.activity.dismissOverlay();
           if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
           panel.scrollIntoView({ block: "nearest" });
         }
@@ -4343,7 +4413,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     for (const id of view.approvals.keys()) clearApproval(id);
     delete status.dataset.state;
     for (const queue of liveActivities.values()) {
-      for (const tool of queue) tool.set(stopped ? "Stopped" : "Interrupted");
+      for (const tool of queue) if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
     for (const tool of toolCalls.values()) {
       if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
@@ -4785,7 +4855,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "Escape") {
-    for (const menu of document.querySelectorAll("details.session-menu[open]")) {
+    for (const menu of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
       menu.open = false;
       menu.querySelector("summary")?.focus();
     }
@@ -4855,12 +4925,12 @@ document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) === Boolean(state.boot?.defaults.enterToSend)) return;
   const target = event.target instanceof Element ? event.target : document.activeElement;
   const inPrompt = target === $("prompt");
-  if (document.querySelector("dialog[open], details.session-menu[open], [role=dialog]:not([hidden])") ||
+  if (document.querySelector("dialog[open], details.session-menu[open], details.artifact-menu[open], [role=dialog]:not([hidden])") ||
       transientMenus.some(menu => menu.open) || $("sidebar").classList.contains("open")) return;
   if (!inPrompt && (target.isContentEditable || target.closest(
-    "input, textarea, select, button, a, summary, form, menu, [role=button], [role=menu], [role=menuitem], [role=textbox], #workbench, #approval"
+    "input, textarea, select, button, a, summary, form, menu, [role=button], [role=menu], [role=menuitem], [role=textbox], #workbench, #activity-panel, #approval"
   ) || slash.open || mentions.range || $("approval").childElementCount ||
-    (innerWidth <= 1024 && !$("workbench").hidden))) return;
+    (innerWidth <= 1024 && (!$("workbench").hidden || !$("activity-panel").hidden)))) return;
   if (event.repeat) { event.preventDefault(); return; }
   syncDraft();
   if ($("send").disabled || (!$("prompt").value.trim() && (state.steer || !pendingAttachments().length))) return;
@@ -4871,7 +4941,7 @@ document.addEventListener("click", (event) => {
   for (const menu of transientMenus) {
     if (!event.composedPath().includes(menu)) menu.open = false;
   }
-  for (const menu of document.querySelectorAll("details.session-menu[open]")) {
+  for (const menu of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
     if (!event.composedPath().includes(menu)) menu.open = false;
   }
   if (!$("composer").contains(event.target)) {
@@ -4889,7 +4959,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
+const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
     openNote(id, name) {
       if (innerWidth <= 1024) $("workbench-close").click();

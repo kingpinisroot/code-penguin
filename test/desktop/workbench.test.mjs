@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
+import { ArtifactStore, MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { contrastRatio } from "../../src/desktop/theme.ts";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
@@ -1869,7 +1869,7 @@ test("structured Markdown without a Markdown fence stays an ordinary message aft
       turn.querySelector(".assistant-response > .markdown")?.firstElementChild.tagName).slice(0, ${documents.length})`),
       ["H1", "UL", "TABLE", "BLOCKQUOTE", "P", "P", "P"]);
     assert.ok(await evaluate(`[...document.querySelectorAll(".chat-turn")].slice(0, ${documents.length}).every(turn =>
-      turn.querySelector(".message-actions .save-artifact") && turn.querySelector('.message-actions [aria-label="Copy message"]'))`));
+      !turn.querySelector(".message-actions .save-artifact") && turn.querySelector('.message-actions [aria-label="Copy message"]'))`));
     assert.ok(await evaluate(`document.querySelector(".assistant-response > .markdown hr") &&
       document.querySelector(".assistant-response > .markdown a[href]")`));
     for (const container of [".assistant-response > .markdown", ".tool-output .standalone-code"]) {
@@ -1897,7 +1897,7 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     }
   });
   await evaluate('q(".session").click()');
-  await until('q(".markdown-card h1") && q(".standalone-code")');
+  await until('q(".markdown-card h1") && q(".standalone-code") && q(".save-artifact")');
   await evaluate(`window.frameCard=q(".markdown-card"); window.toolbar=frameCard.querySelector(":scope > header");
     window.penguinDesktop={copyCode:text=>window.copied=text}; void 0`);
   assert.ok(await evaluate(`!q(".chat-turn:first-child :is(.markdown-card,.markdown-modes)") &&
@@ -1908,7 +1908,7 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
   assert.ok(await evaluate(`frameCard.parentElement.matches(".assistant-response") &&
     frameCard.previousElementSibling.textContent.includes("Klar, hier ein kleines Markdown-Beispiel:") &&
     !frameCard.textContent.includes("Klar,") && !frameCard.querySelector(".code-language[data-language=markdown]") &&
-    toolbar.querySelector(".markdown-modes + [aria-label='Copy Markdown']") && toolbar.querySelector(".save-artifact") &&
+    toolbar.querySelector(".markdown-modes + [aria-label='Copy Markdown']") && !toolbar.querySelector(".save-artifact") &&
     frameCard.querySelector(".code-language[data-language=rust]") && frameCard.querySelector("code .hljs-keyword") &&
     getComputedStyle(frameCard).boxShadow === "none" &&
     getComputedStyle(frameCard).backgroundColor === getComputedStyle(q(".code-block")).backgroundColor`));
@@ -1939,9 +1939,16 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     })()`));
     assert.equal(await evaluate("window.copied.trim()"), expected);
   }
-  await evaluate('toolbar.querySelector(".save-artifact").click()');
+  await evaluate('q(".artifact-menu summary").click()');
+  assert.ok(await evaluate('q(".artifact-menu[open] .save-artifact").getBoundingClientRect().width > 0'));
+  await evaluate('q(".artifact-menu .save-artifact").click()');
   await until('q("#artifact-body .markdown h1")?.textContent === "Example"');
-  assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,")'));
+  assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,") && !q(".save-artifact")'));
+  await send("Page.reload");
+  await until('document.querySelector(".session")');
+  await evaluate('document.querySelector(".session").click()');
+  await until('document.querySelector(".markdown-card") && document.querySelector(".document-row")');
+  assert.ok(await evaluate('!document.querySelector(".save-artifact, .artifact-menu:not([hidden])")'));
 });
 
 test("only explicit Markdown fences become document surfaces; surrounding prose stays in the chat", threadBrowser, async t => {
@@ -1984,15 +1991,17 @@ test("only explicit Markdown fences become document surfaces; surrounding prose 
         card.querySelector(":scope > .markdown > .code-block:first-child code").textContent.trim() ===
           "name: example-skill\\ndescription: Use when asked for an example.";
     })()`), pass);
-    // The surface header owns Formatted / Raw, an icon-only copy and Save as artifact.
+    // Icon-only views stay in the header. Saving belongs to response actions.
+    await until('document.querySelectorAll(".artifact-menu:not([hidden])").length === 2');
     assert.ok(await evaluate(`[...document.querySelectorAll(".markdown-card")].every(card => {
       const header = card.querySelector(":scope > .markdown-header");
       const copy = header.querySelector('[aria-label="Copy Markdown"]');
       return header === card.firstElementChild && header.querySelector(".markdown-title svg") &&
-        Array.from(header.querySelectorAll(".markdown-modes button"), b => b.textContent).join("/") === "Formatted/Raw" &&
+        Array.from(header.querySelectorAll(".markdown-modes button"), b =>
+          !b.textContent && b.querySelector("svg") && b.title === b.ariaLabel && b.title).join("/") === "Formatted/Raw" &&
         copy && !copy.textContent && copy.querySelector("use").getAttribute("href") === "#i-copy" &&
-        header.querySelector(".save-artifact")?.textContent === "Save as artifact" &&
-        !card.parentElement.querySelector(":scope > .message-actions .save-artifact") &&
+        !header.querySelector(".save-artifact") &&
+        card.parentElement.querySelector(":scope > .message-actions .artifact-menu .save-artifact")?.textContent === "Save as artifact" &&
         header.scrollWidth <= header.clientWidth;
     })`), pass);
     // The md fence keeps its own prose outside; it is the only content after it.
@@ -2007,7 +2016,7 @@ test("only explicit Markdown fences become document surfaces; surrounding prose 
       const code = ${turn(3)}.querySelector(".assistant-response");
       return !prose.querySelector(".markdown-card, .markdown-modes, .document-prose") &&
         prose.querySelector(":scope > .markdown code").textContent === "npm test" &&
-        prose.querySelector(".message-actions .save-artifact") && prose.querySelector('.message-actions [aria-label="Copy message"]') &&
+        !prose.querySelector(".message-actions .save-artifact") && prose.querySelector('.message-actions [aria-label="Copy message"]') &&
         !code.querySelector(".markdown-card, .markdown-modes, .document-prose") &&
         code.querySelector(":scope > .markdown .code-block .code-language").dataset.language === "javascript" &&
         code.querySelector(":scope > .markdown").textContent.includes("That prints nothing.");
@@ -2029,7 +2038,7 @@ test("only explicit Markdown fences become document surfaces; surrounding prose 
       await until('!window.q && document.querySelector(".session")');
     }
   }
-  await evaluate('skillCard.querySelector(".save-artifact").click()');
+  await evaluate('skillCard.parentElement.querySelector(".save-artifact").click()');
   await until('document.querySelector("#artifact-body .markdown")?.textContent.includes("Example Skill")');
   assert.ok(await evaluate(`!document.querySelector("#artifact-body").textContent.includes("Sure. Here is") &&
     !document.querySelector("#artifact-body").textContent.includes("A few rules")`));
@@ -2086,8 +2095,10 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   const live = await evaluate(structure);
   assert.deepEqual(live.map(turn => turn.slice(1)), [["Look around", 1, 1], ["First note", 0, 0], ["Second note", 1, 0]]);
   assert.equal(await evaluate('q("#guidance").childElementCount'), 1);
+  await evaluate('q(".tool-group").open=true; q(".tool-status").open=true');
   gates[1].resolve();
   await until('!q("#runtime").disabled && q("#messages").textContent.includes("Finished with guidance")');
+  assert.ok(await evaluate('q(".tool-group[open] .tool-status[open]")'));
   assert.deepEqual(await evaluate(structure), live);
   assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .assistant-response > .markdown h1").textContent'), "Finished with guidance");
   assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
@@ -2142,7 +2153,7 @@ test("turn renderer replays saved Bash and browser outcomes with or without turn
     assert.equal(await evaluate('q(".response-model").textContent'), "Last");
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-state"), s => s.textContent)'),
       ["Timed out · exit 124", "Failed · preview_unavailable", "Stopped · exit 130"]);
-    assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label code").innerText === "npm test"'));
+    assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label").textContent.includes("npm test")'));
   }
 });
 
@@ -2457,7 +2468,10 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
       }}));
     };
     window.submit=text=>{q("#prompt").value=text;q("#composer").requestSubmit()};
-    q("#run-auto").value="2";submit("/continue")`);
+    q("#run-auto").value="2";q("#prompt").value="/continue";q("#prompt").dispatchEvent(new Event("input"))`);
+  // The transcript can arrive before provider settings enable the composer.
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('!q("#stop").hidden');
   assert.equal(await evaluate('bodies[0].options["auto-continue"]'), "2");
   assert.doesNotMatch(await evaluate('q("#chat").innerText + q("#run-status").innerText'), /Turn failed\.|Completed/);
@@ -2587,10 +2601,10 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
     const session = await create("Artifact notes");
     await appendSessionEvent(session, { type: "user", role: "user", content: "Plan?" });
     await appendSessionEvent(session, { type: "assistant", role: "assistant",
-      content: "# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)" });
+      content: "```markdown\n# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)\n```" });
   });
   await evaluate('q(".session").click()');
-  await until('q(".message-actions .save-artifact") && !q(".markdown-card")');
+  await until('q(".message-actions .save-artifact") && q(".markdown-card")');
   await evaluate(`window.action=(scope,label)=>[...q(scope).querySelectorAll("button")].find(b=>b.textContent===label).click();
     q(".save-artifact").click()`);
   await until('q("#artifact-body .markdown strong")');
@@ -2916,4 +2930,112 @@ test("compact workbench keeps all seven named tabs, keyboard resizing and reduce
         q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;
     })()`), "all tabs at " + width);
   }
+});
+
+test("chat details opens project diffs and existing Sidechat, with grouped tools and real sources in history", threadBrowser, async t => {
+  let project;
+  const { evaluate, until, send } = await threadPage(t, async (create, { workspace }) => {
+    project = workspace;
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    const session = await create("Activity");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    const calls = Array.from({ length: 6 }, (_, index) => ({ id: "c" + index, name: "bash", args: { command: "echo " + index } }));
+    await save("user", "Check");
+    await save("assistant", "See https://made-up.example.com", { tool_calls: [
+      ...calls, { name: "grep", id: "g", args: { pattern: "findMe", path: "src" } },
+      { name: "mcp__brave-search__web_search", id: "s", args: { query: "Penguins", token: "hidden-input" } },
+      { name: "task", id: "h", args: { agent: "explore", prompt: "Map the code" } },
+    ] });
+    for (const call of calls) await save("tool", JSON.stringify({ exitCode: 0, stdout: call.id }), { tool_call_id: call.id });
+    await save("tool", "src/index.js:2", { tool_call_id: "g" });
+    await save("tool", JSON.stringify({ content: [{ type: "resource_link", name: "<img src=x>", uri: "https://example.org/page" }] }), { tool_call_id: "s" });
+    await save("tool", JSON.stringify({ agent: "explore", success: true, output: "Found the entry point.", toolsUsed: ["grep"], turns: 2, durationMs: 1200 }), { tool_call_id: "h" });
+    await save("user", "More");
+    await save("tool", "commandExecution (completed)\nSaved text", { name: "Codex", activities: [
+      { id: "c0", display: { version: 1, title: "Command", kind: "command", status: "completed", category: "command", summary: "Ran pwd", command: "pwd" } },
+    ] });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".panel-links a") && q(".tool-batch")');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-group > summary span"), n=>n.textContent)'),
+    ["Ran commands, searched files, searched the web, ran helpers", "Ran commands"]);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-status"), n=>n.dataset.callId)'),
+    ["c0", "c1", "c2", "c3", "c4", "c5", "g", "s", "h", "c0"]);
+  assert.equal(await evaluate('q(".tool-batch summary").textContent'), "6 commands");
+  assert.ok(await evaluate('!q(".tool-batch").open && q(".chat-turn:last-child .tool-output").textContent.includes("Saved text")'));
+  await evaluate('q(".tool-group summary").click(); q(\'[data-call-id="g"] summary\').click()');
+  assert.match(await evaluate('q(\'[data-call-id="g"]\').innerText'), /findMe.*src[\s\S]*findMe[\s\S]*src\/index.js:2/);
+  assert.match(await evaluate('q(\'[data-call-id="s"]\').textContent'), /Penguins[\s\S]*1 more argument hidden/);
+  assert.doesNotMatch(await evaluate('q("#messages").textContent'), /hidden-input/);
+  await evaluate('window.sections=()=>Array.from(document.querySelectorAll(".panel-section:not([hidden]) > :first-child strong"), n=>n.firstChild.textContent)');
+  assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
+  await evaluate('document.querySelectorAll(".panel-section > summary").forEach(n=>n.click()); q(".panel-helpers summary").click()');
+  assert.match(await evaluate('q(".panel-helpers").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".panel-links a"), a=>[a.href,a.target,a.firstChild.textContent,!!a.querySelector("img")])'),
+    [["https://example.org/page", "_blank", "<img src=x>", false]]);
+  await writeFile(join(project, "unrelated.txt"), "Project edit");
+  await until('sections().includes("Changes")');
+  await evaluate('q("#activity-panel button.quiet-button").click()');
+  await until('!q("#panel-diffs").hidden && q("#panel-diffs .wb-row")?.title === "unrelated.txt"');
+  await evaluate('q("#tab-sidechat").click()');
+  await until('sections().includes("Sidechat")');
+  await evaluate('q("#workbench-close").click(); q(".panel-section:nth-of-type(2) button").click()');
+  await until('!q("#workbench").hidden && !q("#panel-sidechat").hidden');
+  await evaluate('q("#workbench-close").click()');
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 700, deviceScaleFactor: 1, mobile: false });
+  await until('q("#activity-panel").hidden');
+  await evaluate('q("#workbench-toggle").click(); q("#activity-toggle").click()');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && q("#activity-panel").scrollWidth <= q("#activity-panel").clientWidth'));
+  await evaluate('q("#activity-close").click()');
+  assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement === q("#activity-toggle")'));
+});
+
+test("live activity preserves disclosures, safe inputs, source identity and running helper order", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Live activity"); });
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>path!=="/api/run"?original(path,opts):new Response(new ReadableStream({start(c){
+      window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+      window.finish=()=>c.close();
+      emit("started",{id:"live"});emit("turn_start",{turnId:"t",cause:"prompt"});
+      emit("message",{turnId:"t",role:"user",content:"Check"});
+      window.call={turnId:"t",id:"a",name:"grep",args:{pattern:"RAW"},
+        display:{category:"search",title:"grep",status:"running",summary:"Searched for needle",input:[{label:"Pattern",value:"needle"}]}};
+      emit("tool_start",call);
+      emit("agent_started",{id:"1",name:"first",task:"Read",prompt:"RAW"});
+      emit("agent_finished",{id:"1",name:"first",status:"completed",summary:"Done",output:"RAW"});
+      emit("agent_started",{id:"2",name:"second",task:"Check",prompt:"RAW"});
+    }}));
+    q("#prompt").value="Check";q("#composer").requestSubmit()`);
+  await until('q(".tool-group[open] .tool-status") && q(".panel-helpers summary strong")?.textContent==="second"');
+  await evaluate(`q(".tool-status summary").click(); q(".tool-group > summary").click();
+    window.finalDisplay={...call.display,status:"completed",output:{text:"line 12"},
+      sources:[{id:"s",host:"example.org",url:"https://example.org/"}]};
+    emit("tool_end",{...call,display:finalDisplay});
+    emit("message",{turnId:"t",role:"tool",toolCallId:"a",display:finalDisplay,content:"RAW"});
+    emit("agent_finished",{id:"2",name:"second",status:"completed",summary:"All good"})`);
+  await until('q(".tool-result") && q(".panel-helpers").textContent.includes("All good")');
+  assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12"'));
+  assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
+  assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
+  assert.doesNotMatch(await evaluate('q("#messages").textContent+q("#activity-panel").textContent'), /RAW/);
+  await evaluate('emit("finished",{code:0});finish()');
+});
+
+test("the response menu skips agent artifacts and saves only the chosen Markdown block", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async (create, { home }) => {
+    const session = await create("Two documents");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Show both" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant",
+      content: "First\n\n```md\n# One\n```\n\nSecond\n\n```markdown\n# Two\n```" });
+    await new ArtifactStore(home).create(session.id, { format: "markdown", title: "Plan", content: "# One" },
+      { kind: "agent", runId: "run", toolCallId: "art" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".artifact-menu .save-artifact")');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".save-artifact"), b => b.textContent)'), ["Save as artifact · 2. Two"]);
+  await evaluate('q(".artifact-menu summary").click(); q(".save-artifact").click()');
+  await until('q("#artifact-body .markdown h1")?.textContent === "Two"');
+  assert.ok(await evaluate('!q(".save-artifact") && !q("#artifact-body").textContent.includes("First")'));
+  await evaluate('q("#artifact-body .document-actions button").click()');
+  await until('document.querySelectorAll(".document-row").length === 2');
 });
