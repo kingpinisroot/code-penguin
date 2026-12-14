@@ -6,7 +6,8 @@ import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
 import { chatMessage, segmentMessage, turnIdFor } from "./chat.js";
-import { historyToolDisplay, runtimeActivityDisplay } from "../core/tool-display.js";
+import { historyToolDisplay, runtimeActivityDisplay, storedActivities, type RuntimeActivityDetails,
+  type ToolDisplay } from "../core/tool-display.js";
 import type { PermissionPreset } from "./permissions.js";
 
 export async function runRuntimeChat(options: {
@@ -74,7 +75,7 @@ export async function runRuntimeChat(options: {
       return { state: "cancelled" as const, code: 0 };
     }
   }
-  const tools = new Map<string, { name: string; status: string; output?: string }>();
+  const tools = new Map<string, { name: string; status: string; output?: string; display?: ToolDisplay }>();
   const prompt = !local && options.attachments.length
     ? `${options.prompt}\n\nAttached workspace paths:\n${options.attachments.map(({ path: file, kind }) =>
       `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}`
@@ -228,10 +229,11 @@ export async function runRuntimeChat(options: {
         const name = redactSecretsInString(scrub(event.name));
         const output = event.output ? redactSecretsInString(scrub(event.output)) : tools.get(event.id)?.output;
         const status = redactSecretsInString(scrub(event.status));
-        tools.set(event.id, { name, status, output });
         const command = event.command ? redactSecretsInString(scrub(event.command)) : undefined;
-        options.send("runtime_activity", { id: event.id, name, status, output, turnId,
-          display: runtimeActivityDisplay({ name, status, output, command, exitCode: event.exitCode }) });
+        const details = event.details ? scrubValue(event.details) as RuntimeActivityDetails : undefined;
+        const display = runtimeActivityDisplay({ name, status, output, command, exitCode: event.exitCode, details });
+        tools.set(event.id, { name, status, output, display });
+        options.send("runtime_activity", { id: event.id, name, status, output, turnId, display });
       }
     },
   });
@@ -260,8 +262,11 @@ export async function runRuntimeChat(options: {
       message({ ...saved, event: { ...saved.event, content, reasoning: summary || undefined } }, options.responseId(1));
     }
     if (details) {
+      // Structured displays let reloaded history show the same rows and sources; the text stays for older readers.
+      const activities = storedActivities([...tools.entries()].flatMap(([id, { display }]) => display ? [{ id, display }] : []));
       const saved = await appendSessionEvent(session, {
         type: "tool", role: "tool", content: details, name: options.runtime.label, runtimeInterrupted: !completed,
+        ...(activities.length ? { activities } : {}),
       });
       message({ ...saved, event: { ...saved.event, content: details } });
     }

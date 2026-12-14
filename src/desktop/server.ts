@@ -35,6 +35,7 @@ import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
+import { conversationActivity } from "./activity.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
 import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions, type BrowserRunHost } from "../browser/agent.js";
@@ -993,7 +994,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         runtimeSegments: segments.map(({ threadId: _private, ...segment }, index) => ({
           ...segment, settings: desktopChatSettings(source.slice(segment.startEventIndex, segments[index + 1]?.startEventIndex), runPrefs),
         })),
-        timeline, tokenUsage: summarizeTokenUsage(events),
+        timeline, activity: conversationActivity(timeline, events), tokenUsage: summarizeTokenUsage(events),
         workspaceFolder: runWorkspace,
       };
     };

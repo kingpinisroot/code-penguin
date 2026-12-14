@@ -1,18 +1,40 @@
 // Compact, renderer-ready description of a tool call: one canonical command
-// string, a status, an exit code and separate output streams. It is added to
-// tool events and history items next to the existing raw `args`/`result`,
-// which stay unchanged for compatibility. Contract: src/desktop/TOOL_EVENTS_CONTRACT.md.
+// string, a status, an exit code and separate output streams, plus a category,
+// a one-line summary, safe input fields, bounded output, validated web sources
+// and helper-agent details. It is added to tool events and history items next
+// to the existing raw `args`/`result`, which stay unchanged for compatibility.
+// Contracts: src/desktop/TOOL_EVENTS_CONTRACT.md, src/desktop/ACTIVITY_CONTRACT.md.
+import { redactSecretsInString } from "../sessions/index.js";
+import { browserResultSources, makeSource, mcpResultSources, redactUrlForDisplay, revalidateSources, uniqueSources,
+  type ToolSource } from "./tool-sources.js";
 
 export const TOOL_DISPLAY_VERSION = 1;
 
 export const TOOL_DISPLAY_LIMITS = Object.freeze({
   command: 8 * 1024,
   output: 16 * 1024,
+  /** Result text of non-command tools: a preview; the raw result keeps the rest. */
+  resultOutput: 4 * 1024,
   error: 1000,
   cwd: 1024,
+  summary: 200,
+  fields: 8,
+  fieldValue: 2000,
+  /** Objects and arrays in MCP arguments, serialized. */
+  fieldJson: 500,
+  subagentTask: 2000,
+  subagentSummary: 4000,
+  subagentTools: 20,
 });
 
 export type ToolDisplayStatus = "running" | "completed" | "failed" | "stopped";
+
+/**
+ * Presentation group of a call, for headers such as "Ran commands, searched
+ * the web". A hint derived from the tool name, never from results.
+ */
+export type ToolActivityCategory =
+  | "command" | "read" | "search" | "edit" | "web" | "browser" | "mcp" | "agent" | "memory" | "other";
 
 export interface ToolDisplayOutput {
   text: string;
@@ -22,23 +44,62 @@ export interface ToolDisplayOutput {
   truncated: boolean;
 }
 
+/** One input value worth showing: a query, path, URL or safe MCP argument. */
+export interface ToolDisplayField {
+  /** Argument name, e.g. "query" or "path". */
+  name: string;
+  /** Human label, e.g. "Query". */
+  label: string;
+  value: string;
+  truncated?: boolean;
+}
+
+export interface SubagentDisplay {
+  /** Helper name, e.g. "explore". */
+  name: string;
+  /** The delegated task, bounded. */
+  task?: string;
+  taskTruncated?: boolean;
+  status: ToolDisplayStatus;
+  /** The helper's final answer, bounded. */
+  summary?: string;
+  summaryTruncated?: boolean;
+  turns?: number;
+  toolsUsed?: string[];
+  durationMs?: number;
+  error?: string;
+}
+
 export interface ToolDisplay {
   version: typeof TOOL_DISPLAY_VERSION;
   /** "command" for shell commands (Penguin bash, Codex commandExecution); "tool" for everything else. */
   kind: "command" | "tool";
-  /** Short label such as "Bash" or the tool name. */
+  /** Short label such as "Bash" or the tool name. Unchanged for compatibility; use `summary` for a sentence. */
   title: string;
   status: ToolDisplayStatus;
+  category: ToolActivityCategory;
+  /** One line, e.g. "Read src/app.ts" or "Searched brave-search for “rust async”". */
+  summary: string;
+  /** MCP server and tool, for calls to MCP tools. */
+  mcp?: { server: string; tool: string };
   /** The command exactly as run. Only for kind "command". */
   command?: string;
   commandTruncated?: boolean;
   cwd?: string;
+  /** Safe input values; secrets, file contents and typed form values are never included. */
+  input?: ToolDisplayField[];
+  /** Arguments left out because they look secret or exceed the field limit. */
+  inputOmitted?: number;
   exitCode?: number | null;
   timedOut?: boolean;
   stdout?: ToolDisplayOutput;
   stderr?: ToolDisplayOutput;
-  /** Combined output when the runtime does not separate stdout and stderr. */
+  /** Combined output: runtimes that do not separate streams (Codex), and result text of non-command tools. */
   output?: ToolDisplayOutput;
+  /** Web sources this call returned (validated public http(s) URLs). Absent when there are none. */
+  sources?: ToolSource[];
+  /** Helper-agent details for the `task` tool. */
+  subagent?: SubagentDisplay;
   /** Error message for failed or stopped calls. */
   error?: string;
   /** Typed failure outcome when the tool reports one, e.g. connection_refused. */
@@ -47,6 +108,19 @@ export interface ToolDisplay {
 }
 
 const COMMAND_TOOLS = new Set(["bash"]);
+const MCP_NAME = /^mcp__([A-Za-z0-9_-]+?)__([A-Za-z0-9_-]+)$/;
+const SECRET_ARG = /token|secret|passw|pwd|auth|credential|cookie|session|private|api[-_]?key|^key$|signature/i;
+const QUERY_ARGS = ["query", "q", "search", "searchTerm", "search_term", "term", "keywords"];
+const URL_ARGS = ["url", "uri", "href", "link"];
+const WEB_SERVER = /web|brave|tavily|exa\b|serp|bing|duckduckgo|kagi|perplexity|search/i;
+const FETCH_TOOL = /(^|[_-])(fetch|scrape|crawl|browse|read[_-]?url|open[_-]?url)([_-]|$)/i;
+
+const LABELS: Record<string, string> = {
+  path: "Path", pattern: "Pattern", offset: "From line", limit: "Lines", include: "Include", glob: "Files",
+  query: "Query", name: "Note", title: "Title", reason: "Reason", format: "Format", id: "ID", url: "URL",
+  history: "Action", ref: "Element", submit: "Submit", for: "Wait for", text: "Text", agent: "Helper",
+  prompt: "Task", files: "Files",
+};
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -56,24 +130,242 @@ function clip(text: string, max: number) {
   return text.length > max ? { text: text.slice(0, max), truncated: true } : { text, truncated: false };
 }
 
-function stream(value: unknown): ToolDisplayOutput | undefined {
+function oneLine(text: string, max = 120) {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > max ? line.slice(0, max - 1) + "…" : line;
+}
+
+function stream(value: unknown, max: number = TOOL_DISPLAY_LIMITS.output): ToolDisplayOutput | undefined {
   if (typeof value !== "string" || !value) return undefined;
   const marked = value.endsWith("[output truncated]");
-  const { text, truncated } = clip(value, TOOL_DISPLAY_LIMITS.output);
-  return { text, bytes: Buffer.byteLength(value), truncated: truncated || marked };
+  // Redact a slightly longer prefix, so a secret crossing the cut is still recognized.
+  const { text, truncated } = clip(redactSecretsInString(value.slice(0, max + 256)), max);
+  return { text, bytes: Buffer.byteLength(value), truncated: truncated || value.length > max + 256 || marked };
+}
+
+function str(input: Record<string, unknown>, key: string): string | undefined {
+  const value = input[key];
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/** Parses `mcp__<server>__<tool>`. Server names containing "__" split at the first separator. */
+export function mcpToolName(name: string): { server: string; tool: string } | undefined {
+  const match = MCP_NAME.exec(name);
+  return match ? { server: match[1], tool: match[2] } : undefined;
+}
+
+function mcpCategory(server: string, tool: string): ToolActivityCategory {
+  if (FETCH_TOOL.test(tool)) return "web";
+  if (/search/i.test(tool) && WEB_SERVER.test(`${server} ${tool.replace(/search/gi, " ")}`)) return "web";
+  return "mcp";
+}
+
+function field(name: string, raw: string, max: number = TOOL_DISPLAY_LIMITS.fieldValue, label = LABELS[name]): ToolDisplayField {
+  const value = /^(url|uri|href|link)$/i.test(name) ? redactUrlForDisplay(raw) : redactSecretsInString(raw);
+  const { text, truncated } = clip(value, max);
+  return { name, label: label ?? name, value: text, ...(truncated ? { truncated: true } : {}) };
+}
+
+/** Named string or number arguments, in order, when present. */
+function pick(input: Record<string, unknown>, names: string[]): ToolDisplayField[] {
+  return names.flatMap((name) => {
+    const value = input[name];
+    if (typeof value === "string" && value) return [field(name, value)];
+    if (typeof value === "number" || typeof value === "boolean") return [field(name, String(value))];
+    return [];
+  });
+}
+
+function redactDeep(value: unknown, depth = 0): unknown {
+  if (depth > 6) return "[…]";
+  if (typeof value === "string") return redactSecretsInString(value);
+  if (Array.isArray(value)) return value.slice(0, 50).map((item) => redactDeep(item, depth + 1));
+  const item = object(value);
+  if (!item) return value;
+  return Object.fromEntries(Object.entries(item).slice(0, 50).map(([key, child]) =>
+    [key, SECRET_ARG.test(key) ? "[redacted]" : redactDeep(child, depth + 1)]));
+}
+
+/** MCP arguments: secret-looking names are omitted, values are redacted and bounded. */
+function genericFields(input: Record<string, unknown>): { fields: ToolDisplayField[]; omitted: number } {
+  const fields: ToolDisplayField[] = [];
+  let omitted = 0;
+  for (const [name, value] of Object.entries(input)) {
+    if (value === undefined || value === null) continue;
+    if (SECRET_ARG.test(name) || fields.length >= TOOL_DISPLAY_LIMITS.fields) { omitted++; continue; }
+    const label = name.slice(0, 60);
+    if (typeof value === "string") fields.push(field(name.slice(0, 60), value, TOOL_DISPLAY_LIMITS.fieldValue, LABELS[name] ?? label));
+    else if (typeof value === "number" || typeof value === "boolean") fields.push(field(label, String(value), 100, LABELS[name] ?? label));
+    else {
+      let json = "";
+      try { json = JSON.stringify(redactDeep(value)) ?? ""; } catch { json = ""; }
+      if (json) fields.push(field(label, json, TOOL_DISPLAY_LIMITS.fieldJson, LABELS[name] ?? label));
+      else omitted++;
+    }
+  }
+  return { fields, omitted };
+}
+
+function patchFiles(patch: unknown): string[] {
+  if (typeof patch !== "string") return [];
+  const files = new Set<string>();
+  for (const line of patch.split("\n")) {
+    const match = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/.exec(line) ?? /^\*\*\* Move to: (.+)$/.exec(line);
+    if (match) files.add(match[1].trim());
+    if (files.size >= 50) break;
+  }
+  return [...files];
+}
+
+interface Description {
+  category: ToolActivityCategory;
+  summary: string;
+  input?: ToolDisplayField[];
+  inputOmitted?: number;
+  mcp?: { server: string; tool: string };
+}
+
+/** Category, summary and safe input of a call, from its name and arguments only. */
+function describeCall(name: string, args: unknown): Description {
+  const input = object(args) ?? {};
+  const path = str(input, "path");
+  const quoted = (text: string) => `“${oneLine(redactSecretsInString(text), 80)}”`;
+  const shown = (text: string) => oneLine(redactSecretsInString(text), 100);
+  switch (name) {
+    case "bash": return { category: "command", summary: str(input, "command") ? `Ran ${shown(str(input, "command")!)}` : "Ran a command" };
+    case "readFile": return { category: "read", summary: path ? `Read ${shown(path)}` : "Read a file", input: pick(input, ["path", "offset", "limit"]) };
+    case "listFiles": return { category: "read", summary: `Listed ${shown(path ?? ".")}`, input: pick(input, ["path"]) };
+    case "sourceList": return { category: "read", summary: "Listed an attached source", input: pick(input, ["path"]) };
+    case "sourceRead": return { category: "read", summary: path ? `Read ${shown(path)} from an attached source` : "Read an attached source", input: pick(input, ["path"]) };
+    case "glob": return { category: "search", summary: str(input, "pattern") ? `Found files matching ${shown(str(input, "pattern")!)}` : "Found files",
+      input: pick(input, ["pattern", "path"]) };
+    case "grep": return { category: "search",
+      summary: (str(input, "pattern") ? `Searched for ${quoted(str(input, "pattern")!)}` : "Searched files") + (path ? ` in ${shown(path)}` : ""),
+      input: pick(input, ["pattern", "path", "include", "glob"]) };
+    case "writeFile": return { category: "edit", summary: path ? `Wrote ${shown(path)}` : "Wrote a file", input: pick(input, ["path"]) };
+    case "editFile": return { category: "edit", summary: path ? `Edited ${shown(path)}` : "Edited a file", input: pick(input, ["path"]) };
+    case "applyPatch": {
+      const files = patchFiles(input.patch);
+      return { category: "edit", summary: files.length === 1 ? `Edited ${shown(files[0])}` : files.length ? `Edited ${files.length} files` : "Applied a patch",
+        input: files.length ? [field("files", files.join("\n"))] : [] };
+    }
+    case "memorySearch": return { category: "memory", summary: str(input, "query") ? `Searched memory for ${quoted(str(input, "query")!)}` : "Listed memory notes",
+      input: pick(input, ["query"]) };
+    case "memoryRead": return { category: "memory", summary: str(input, "name") ? `Read memory note ${shown(str(input, "name")!)}` : "Read a memory note", input: pick(input, ["name"]) };
+    case "memoryWrite": return { category: "memory", summary: str(input, "name") ? `Saved memory note ${shown(str(input, "name")!)}` : "Saved a memory note", input: pick(input, ["name"]) };
+    case "proposeMemory": return { category: "memory", summary: str(input, "title") ? `Proposed memory ${quoted(str(input, "title")!)}` : "Proposed a memory",
+      input: pick(input, ["title", "reason"]) };
+    case "artifactWrite": return { category: "edit",
+      summary: `${str(input, "artifactId") ? "Updated" : "Created"} artifact${str(input, "title") ? " " + quoted(str(input, "title")!) : ""}`,
+      input: pick(input, ["title", "format"]) };
+    case "loadSkill": return { category: "other", summary: str(input, "id") ? `Loaded skill ${shown(str(input, "id")!)}` : "Loaded a skill", input: pick(input, ["id"]) };
+    case "loadRule": return { category: "other", summary: str(input, "id") ? `Loaded rule ${shown(str(input, "id")!)}` : "Loaded a rule", input: pick(input, ["id"]) };
+    case "browserNavigate": {
+      const url = str(input, "url");
+      const history = str(input, "history");
+      const summary = url ? `Opened ${oneLine(redactUrlForDisplay(url), 100)}`
+        : history === "back" ? "Went back" : history === "forward" ? "Went forward" : history === "reload" ? "Reloaded the page" : "Navigated";
+      return { category: "browser", summary, input: pick(input, ["url", "history"]) };
+    }
+    case "browserPreview": return { category: "browser", summary: path ? `Previewed ${shown(path)}` : "Opened a preview", input: pick(input, ["path"]) };
+    case "browserSnapshot": return { category: "browser", summary: "Read the page" };
+    case "browserScreenshot": return { category: "browser", summary: "Took a screenshot" };
+    case "browserState": return { category: "browser", summary: "Checked the browser" };
+    case "browserClick": return { category: "browser", summary: "Clicked an element", input: pick(input, ["ref"]) };
+    // Typed values can be credentials the user provided for a form: never shown.
+    case "browserFill": return { category: "browser", summary: "Filled a field", input: pick(input, ["ref", "submit"]) };
+    case "browserWait": return { category: "browser", summary: str(input, "for") === "text" && str(input, "text") ? `Waited for ${quoted(str(input, "text")!)}` : "Waited",
+      input: pick(input, ["for", "text"]) };
+    case "task": {
+      const agent = str(input, "agent");
+      const prompt = str(input, "prompt");
+      return { category: "agent", summary: agent ? `Delegated to ${shown(agent)}` : "Delegated a task",
+        input: [...pick(input, ["agent"]), ...(prompt ? [field("prompt", prompt, TOOL_DISPLAY_LIMITS.subagentTask)] : [])] };
+    }
+  }
+  const mcp = mcpToolName(name);
+  if (mcp) {
+    const { fields, omitted } = genericFields(input);
+    const query = QUERY_ARGS.map((key) => str(input, key)).find(Boolean);
+    const url = URL_ARGS.map((key) => str(input, key)).find(Boolean);
+    const category = mcpCategory(mcp.server, mcp.tool);
+    const summary = query ? `Searched ${mcp.server} for ${quoted(query)}`
+      : url && category === "web" ? `Fetched ${oneLine(redactUrlForDisplay(url), 100)}`
+        : `Called ${mcp.tool} on ${mcp.server}`;
+    return { category, summary, mcp, input: fields, ...(omitted ? { inputOmitted: omitted } : {}) };
+  }
+  return { category: "other", summary: `Used ${oneLine(name, 80)}` };
 }
 
 function base(name: string, args: unknown, status: ToolDisplayStatus): ToolDisplay {
   const input = object(args) ?? {};
+  const { category, summary, input: fields, inputOmitted, mcp } = describeCall(name, args);
+  const common = { category, summary: oneLine(summary, TOOL_DISPLAY_LIMITS.summary), ...(mcp ? { mcp } : {}),
+    ...(fields?.length ? { input: fields } : {}), ...(inputOmitted ? { inputOmitted } : {}) };
   if (COMMAND_TOOLS.has(name) && typeof input.command === "string") {
-    const { text, truncated } = clip(input.command, TOOL_DISPLAY_LIMITS.command);
+    const { text, truncated } = clip(redactSecretsInString(input.command), TOOL_DISPLAY_LIMITS.command);
     return {
-      version: TOOL_DISPLAY_VERSION, kind: "command", title: "Bash", status, command: text,
+      version: TOOL_DISPLAY_VERSION, kind: "command", title: "Bash", status, ...common, command: text,
       ...(truncated ? { commandTruncated: true } : {}),
       ...(typeof input.cwd === "string" && input.cwd ? { cwd: input.cwd.slice(0, TOOL_DISPLAY_LIMITS.cwd) } : {}),
     };
   }
-  return { version: TOOL_DISPLAY_VERSION, kind: "tool", title: name, status };
+  const display: ToolDisplay = { version: TOOL_DISPLAY_VERSION, kind: "tool", title: name, status, ...common };
+  if (name === "task") {
+    const prompt = str(input, "prompt");
+    const task = prompt ? clip(redactSecretsInString(prompt), TOOL_DISPLAY_LIMITS.subagentTask) : undefined;
+    display.subagent = { name: str(input, "agent") ?? "helper", status,
+      ...(task ? { task: task.text, ...(task.truncated ? { taskTruncated: true } : {}) } : {}) };
+  }
+  return display;
+}
+
+/** Display text of a non-command result: MCP text blocks, a plain string, or JSON. */
+function resultText(value: unknown): string {
+  if (typeof value === "string") return value;
+  const data = object(value);
+  if (data && Array.isArray(data.content)) {
+    return data.content.map(object).flatMap((block) => {
+      if (!block) return [];
+      if (block.type === "text" && typeof block.text === "string") return [block.text];
+      if (block.type === "resource_link" || block.type === "resource") {
+        const uri = block.uri ?? object(block.resource)?.uri;
+        return typeof uri === "string" ? [`[resource] ${redactUrlForDisplay(uri)}`] : ["[resource]"];
+      }
+      return [`[${String(block.type ?? "content")}]`];
+    }).join("\n\n");
+  }
+  try { return JSON.stringify(value, null, 2) ?? ""; } catch { return ""; }
+}
+
+function subagentResult(display: ToolDisplay, data: Record<string, unknown> | undefined, raw: unknown) {
+  const agent = display.subagent ?? { name: "helper", status: display.status };
+  if (!data) {
+    // Older transcripts can hold a plain-text helper answer.
+    const text = typeof raw === "string" ? raw : "";
+    const summary = text ? clip(redactSecretsInString(text), TOOL_DISPLAY_LIMITS.subagentSummary) : undefined;
+    display.subagent = { ...agent, status: display.status,
+      ...(summary ? { summary: summary.text, ...(summary.truncated ? { summaryTruncated: true } : {}) } : {}) };
+    return;
+  }
+  const error = typeof data.error === "string" ? data.error : undefined;
+  const status: ToolDisplayStatus = data.success === false
+    ? error === "Run stopped" ? "stopped" : "failed" : "completed";
+  const output = typeof data.output === "string" && data.output.trim()
+    ? clip(redactSecretsInString(data.output), TOOL_DISPLAY_LIMITS.subagentSummary) : undefined;
+  const tools = Array.isArray(data.toolsUsed)
+    ? data.toolsUsed.filter((item): item is string => typeof item === "string").slice(0, TOOL_DISPLAY_LIMITS.subagentTools).map((item) => item.slice(0, 80))
+    : undefined;
+  display.status = status;
+  display.subagent = {
+    ...agent, name: typeof data.agent === "string" && data.agent ? data.agent.slice(0, 80) : agent.name, status,
+    ...(output ? { summary: output.text, ...(output.truncated ? { summaryTruncated: true } : {}) } : {}),
+    ...(Number.isInteger(data.turns) ? { turns: data.turns as number } : {}),
+    ...(tools ? { toolsUsed: tools } : {}),
+    ...(typeof data.durationMs === "number" && data.durationMs >= 0 ? { durationMs: Math.round(data.durationMs) } : {}),
+    ...(error ? { error: redactSecretsInString(error).slice(0, TOOL_DISPLAY_LIMITS.error) } : {}),
+  };
+  if (error && status !== "completed") display.error = display.subagent.error;
 }
 
 /** Display for tool_start. */
@@ -88,21 +380,35 @@ export function toolEndDisplay(name: string, args: unknown, result: unknown, dur
     try { value = JSON.parse(value); } catch { /* plain text result */ }
   }
   const data = object(value);
-  if (data && typeof data.error === "string" && !("exitCode" in data)) {
+  if (data && typeof data.error === "string" && !("exitCode" in data) && !(name === "task" && "success" in data)) {
     return toolErrorDisplay(name, args, data.error, data.details, durationMs);
   }
   const display = base(name, args, "completed");
   if (durationMs !== undefined) display.durationMs = durationMs;
-  if (display.kind !== "command" || !data) return display;
-  const exitCode = Number.isInteger(data.exitCode) ? data.exitCode as number : null;
-  const timedOut = data.timedOut === true || exitCode === 124;
-  display.exitCode = exitCode;
-  if (timedOut) display.timedOut = true;
-  display.status = exitCode === 0 ? "completed" : exitCode === 130 && !timedOut ? "stopped" : "failed";
-  const stdout = stream(data.stdout);
-  const stderr = stream(data.stderr);
-  if (stdout) display.stdout = stdout;
-  if (stderr) display.stderr = stderr;
+  if (display.kind === "command") {
+    if (!data) return display;
+    const exitCode = Number.isInteger(data.exitCode) ? data.exitCode as number : null;
+    const timedOut = data.timedOut === true || exitCode === 124;
+    display.exitCode = exitCode;
+    if (timedOut) display.timedOut = true;
+    display.status = exitCode === 0 ? "completed" : exitCode === 130 && !timedOut ? "stopped" : "failed";
+    const stdout = stream(data.stdout);
+    const stderr = stream(data.stderr);
+    if (stdout) display.stdout = stdout;
+    if (stderr) display.stderr = stderr;
+    return display;
+  }
+  if (name === "task") {
+    subagentResult(display, data, value);
+    return display;
+  }
+  if (display.mcp && data?.isError === true) display.status = "failed";
+  if (name !== "browserScreenshot") {
+    const output = stream(resultText(value), TOOL_DISPLAY_LIMITS.resultOutput);
+    if (output) display.output = output;
+  }
+  const sources = display.mcp ? mcpResultSources(value, display.mcp.server) : browserResultSources(name, value);
+  if (sources.length) display.sources = sources;
   return display;
 }
 
@@ -111,12 +417,14 @@ export function toolErrorDisplay(name: string, args: unknown, error: unknown, de
   const message = typeof error === "string" ? error : "Tool failed";
   const outcome = object(details)?.outcome;
   const stopped = message === "Run stopped" || outcome === "cancelled";
-  return {
+  const display: ToolDisplay = {
     ...base(name, args, stopped ? "stopped" : "failed"),
-    error: message.slice(0, TOOL_DISPLAY_LIMITS.error),
+    error: redactSecretsInString(message).slice(0, TOOL_DISPLAY_LIMITS.error),
     ...(typeof outcome === "string" ? { outcome: outcome.slice(0, 40) } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
   };
+  if (display.subagent) display.subagent = { ...display.subagent, status: display.status, error: display.error };
+  return display;
 }
 
 /** Display for a saved tool result paired with its call. Works for transcripts written before displays existed. */
@@ -125,21 +433,115 @@ export function historyToolDisplay(name: string | undefined, args: unknown, cont
   return toolEndDisplay(name, args, content ?? "");
 }
 
+/** Structured fields an external runtime reports for one activity item (Codex). */
+export interface RuntimeActivityDetails {
+  /** Item type, e.g. "webSearch", "mcpToolCall", "fileChange". */
+  kind?: string;
+  /** Web search query. */
+  query?: string;
+  /** Page a web search action opened. */
+  url?: string;
+  server?: string;
+  tool?: string;
+  arguments?: unknown;
+  /** MCP tools/call result as the runtime reported it. */
+  result?: unknown;
+}
+
 /** Display for an external runtime's activity (Codex items). */
 export function runtimeActivityDisplay(activity: { name: string; status: string; output?: string; command?: string;
-  exitCode?: number | null }): ToolDisplay {
+  exitCode?: number | null; details?: RuntimeActivityDetails }): ToolDisplay {
   const raw = activity.status.toLowerCase();
   let status: ToolDisplayStatus = /progress|running|started|pending/.test(raw) ? "running"
     : /declin|cancel|interrupt|stop/.test(raw) ? "stopped"
       : /fail|error/.test(raw) ? "failed" : "completed";
   const exitCode = Number.isInteger(activity.exitCode) ? activity.exitCode as number : undefined;
   if (status === "completed" && exitCode !== undefined && exitCode !== 0) status = "failed";
-  const command = typeof activity.command === "string" && activity.command ? clip(activity.command, TOOL_DISPLAY_LIMITS.command) : undefined;
+  const command = typeof activity.command === "string" && activity.command
+    ? clip(redactSecretsInString(activity.command), TOOL_DISPLAY_LIMITS.command) : undefined;
   const output = stream(activity.output);
+  const details = activity.details ?? {};
+  let description: Description = command
+    ? { category: "command", summary: `Ran ${oneLine(command.text, 100)}` }
+    : { category: "other", summary: `Used ${oneLine(activity.name, 80)}` };
+  let sources: ToolSource[] = [];
+  if (!command && details.kind === "webSearch") {
+    const query = typeof details.query === "string" && details.query.trim() ? details.query : undefined;
+    const url = typeof details.url === "string" && details.url ? details.url : undefined;
+    description = { category: "web",
+      summary: query ? `Searched the web for “${oneLine(redactSecretsInString(query), 80)}”`
+        : url ? `Opened ${oneLine(redactUrlForDisplay(url), 100)}` : "Searched the web",
+      input: [...(query ? [field("query", query)] : []), ...(url ? [field("url", url)] : [])] };
+    // Codex reports the pages it opened, not its search results.
+    if (url && status === "completed") sources = uniqueSources([makeSource({ url, kind: "page", origin: "codex" })]);
+  } else if (!command && details.kind === "mcpToolCall" && details.server && details.tool) {
+    const server = oneLine(details.server, 80);
+    const tool = oneLine(details.tool, 80);
+    const { fields, omitted } = genericFields(object(details.arguments) ?? {});
+    const query = QUERY_ARGS.map((key) => str(object(details.arguments) ?? {}, key)).find(Boolean);
+    description = { category: mcpCategory(server, tool), mcp: { server, tool }, input: fields, ...(omitted ? { inputOmitted: omitted } : {}),
+      summary: query ? `Searched ${server} for “${oneLine(redactSecretsInString(query), 80)}”` : `Called ${tool} on ${server}` };
+    if (status === "completed") sources = mcpResultSources(details.result, server);
+  } else if (!command && details.kind === "fileChange") {
+    description = { category: "edit", summary: "Edited files" };
+  }
   return {
     version: TOOL_DISPLAY_VERSION, kind: command ? "command" : "tool", title: command ? "Command" : activity.name, status,
+    category: description.category, summary: oneLine(description.summary, TOOL_DISPLAY_LIMITS.summary),
+    ...(description.mcp ? { mcp: description.mcp } : {}),
     ...(command ? { command: command.text, ...(command.truncated ? { commandTruncated: true } : {}) } : {}),
+    ...(description.input?.length ? { input: description.input } : {}),
+    ...(description.inputOmitted ? { inputOmitted: description.inputOmitted } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(output ? { output } : {}),
+    ...(sources.length ? { sources } : {}),
   };
+}
+
+export const STORED_ACTIVITY_LIMITS = Object.freeze({ items: 100, id: 200 });
+
+const STATUSES = new Set<ToolDisplayStatus>(["running", "completed", "failed", "stopped"]);
+const CATEGORIES = new Set<ToolActivityCategory>(["command", "read", "search", "edit", "web", "browser", "mcp", "agent", "memory", "other"]);
+
+function storedText(value: unknown, max: number): string | undefined {
+  return typeof value === "string" && value ? redactSecretsInString(value).slice(0, max) : undefined;
+}
+
+/**
+ * External-runtime activity displays as saved with a transcript, and as read
+ * back from it: a fixed set of fields, bounded, outputs left out (the event's
+ * text keeps them) and sources revalidated. Invalid entries are dropped.
+ */
+export function storedActivities(value: unknown): Array<{ id: string; display: ToolDisplay }> {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, STORED_ACTIVITY_LIMITS.items).flatMap((entry) => {
+    const item = object(entry);
+    const display = object(item?.display);
+    const id = storedText(item?.id, STORED_ACTIVITY_LIMITS.id);
+    const title = storedText(display?.title, 200);
+    if (!id || !display || !title || display.version !== TOOL_DISPLAY_VERSION || !STATUSES.has(display.status as ToolDisplayStatus)) return [];
+    const kind = display.kind === "command" ? "command" : "tool";
+    const mcp = object(display.mcp);
+    const command = kind === "command" ? storedText(display.command, TOOL_DISPLAY_LIMITS.command) : undefined;
+    const input = Array.isArray(display.input) ? display.input.slice(0, TOOL_DISPLAY_LIMITS.fields).flatMap((raw) => {
+      const fieldValue = object(raw);
+      const name = storedText(fieldValue?.name, 60);
+      const text = storedText(fieldValue?.value, TOOL_DISPLAY_LIMITS.fieldValue);
+      return name && text ? [{ name, label: storedText(fieldValue?.label, 60) ?? name, value: text,
+        ...(fieldValue?.truncated === true ? { truncated: true } : {}) }] : [];
+    }) : [];
+    const sources = revalidateSources(display.sources);
+    const result: ToolDisplay = {
+      version: TOOL_DISPLAY_VERSION, kind, title, status: display.status as ToolDisplayStatus,
+      category: CATEGORIES.has(display.category as ToolActivityCategory) ? display.category as ToolActivityCategory : "other",
+      summary: storedText(display.summary, TOOL_DISPLAY_LIMITS.summary) ?? title,
+      ...(mcp && storedText(mcp.server, 80) && storedText(mcp.tool, 80)
+        ? { mcp: { server: storedText(mcp.server, 80)!, tool: storedText(mcp.tool, 80)! } } : {}),
+      ...(command ? { command } : {}),
+      ...(input.length ? { input } : {}),
+      ...(Number.isInteger(display.exitCode) ? { exitCode: display.exitCode as number } : {}),
+      ...(sources.length ? { sources } : {}),
+    };
+    return [{ id, display: result }];
+  });
 }

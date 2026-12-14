@@ -3,6 +3,7 @@ import type { MainOptions } from "../cli.js";
 import type { SessionEvent } from "../sessions/index.js";
 import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
+import type { RuntimeActivityDetails } from "../core/tool-display.js";
 
 export type RuntimeId = "penguin" | "codex" | "antigravity";
 export type ExternalRuntimeId = Exclude<RuntimeId, "penguin">;
@@ -87,6 +88,8 @@ export type RuntimeEvent =
   | { type: "activity"; id: string; name: string; status: string; output?: string;
       /** Shell command text and exit code, for command activities. */
       command?: string; exitCode?: number | null;
+      /** Structured item fields (web search query or opened page, MCP server/tool/arguments/result). */
+      details?: RuntimeActivityDetails;
       nativeEvent?: { type: string; data: unknown } }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };

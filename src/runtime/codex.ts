@@ -5,6 +5,7 @@ import { codexRequest } from "./codex-interactions.js";
 import { codexCapabilities } from "./capabilities.js";
 import { defineRuntime, type RuntimeModel } from "./agent.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, runtimeRpc, string } from "./rpc.js";
+import type { RuntimeActivityDetails } from "../core/tool-display.js";
 
 async function codexConnection(cwd: string) {
   const command = await runtimeExecutable("codex");
@@ -133,6 +134,7 @@ export const codexRuntime = defineRuntime({
           turn.onEvent({ type: "activity", id, name: string(item.tool) || kind,
             status: string(item.status) || (method === "item/started" ? "in progress" : "completed"),
             ...(kind === "commandExecution" && string(item.command) ? { command: string(item.command) } : {}),
+            ...(kind === "webSearch" || kind === "mcpToolCall" || kind === "fileChange" ? { details: activityDetails(kind, item) } : {}),
             ...(kind === "commandExecution" && Number.isInteger(item.exitCode) ? { exitCode: item.exitCode as number } : {}),
             output: string(item.aggregatedOutput) || array(object(item.result).content).map(object)
               .filter(({ type }) => type === "text").map(({ text }) => string(text)).join("\n") || undefined });
@@ -264,3 +266,22 @@ export const codexRuntime = defineRuntime({
     }
   },
 });
+
+/**
+ * Structured fields of a Codex item for the activity display. Codex reports a
+ * web search's query and the page an action opened, never the search results.
+ */
+export function activityDetails(kind: string, item: Record<string, unknown>): RuntimeActivityDetails {
+  if (kind === "webSearch") {
+    const action = object(item.action);
+    const type = string(action.type);
+    const url = /^(openPage|open_page|findInPage|find_in_page)$/.test(type) ? string(action.url) : "";
+    return { kind, ...(string(item.query) || string(action.query) ? { query: string(item.query) || string(action.query) } : {}),
+      ...(url ? { url } : {}) };
+  }
+  if (kind === "mcpToolCall") {
+    return { kind, ...(string(item.server) ? { server: string(item.server) } : {}), ...(string(item.tool) ? { tool: string(item.tool) } : {}),
+      ...(item.arguments !== undefined ? { arguments: item.arguments } : {}), ...(item.result !== undefined ? { result: item.result } : {}) };
+  }
+  return { kind };
+}

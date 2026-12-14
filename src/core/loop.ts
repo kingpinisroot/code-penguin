@@ -15,6 +15,7 @@ import {
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { GuidanceSource } from "./guidance.js";
 import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
+import { redactSecretsInString } from "../sessions/index.js";
 import { attachInlineImages, type InlineImage } from "../llm/images.js";
 import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
@@ -1125,49 +1126,80 @@ async function runSubagentTask(
   // Run agent_start hook
   await ctx.hooks.run("agent_start", { agent: def.name, prompt: args.prompt, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
   ctx.opts.signal?.throwIfAborted();
-  if (ctx.opts.trackAgents) await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: args.prompt } });
-  const result = await manager.spawn(def, args.prompt, {
-    workspace: ctx.workspace,
-    provider: ctx.provider,
-    sources: ctx.opts.sources,
-    memoryDirectory: ctx.opts.memoryDirectory,
-    agentSettings: ctx.opts.agentSettings,
-    projectContext: ctx.opts.projectContext,
-    penguinHome: ctx.opts.penguinHome,
-    model: ctx.opts.model,
-    maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
-    temperature: ctx.opts.temperature,
-    reasoning: ctx.opts.reasoning,
-    ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
-    permissionEngine: ctx.permissions,
-    sandboxManager: ctx.sandbox,
-    hookManager: ctx.hooks,
-    memoryManager: ctx.memory,
-    approveTool: ctx.opts.approveTool,
-    ui: ctx.opts.trackAgents ? {
-      onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event } }),
-    } : ctx.opts.ui,
-    onDelta: ctx.opts.trackAgents ? (text) => {
-      void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
-    } : undefined,
-    mcpManager: ctx.opts.mcpManager,
-    env: ctx.opts.env,
-    signal: ctx.opts.signal,
-  });
-  const detail = {
-    agent: result.name,
-    success: result.success,
-    output: result.output.slice(0, 50_000),
-    toolsUsed: result.toolsUsed,
-    turns: result.turns,
-    ...(result.error ? { error: result.error } : {}),
+  const started = Date.now();
+  const startedAt = new Date(started).toISOString();
+  // Exactly one agent_finished follows agent_started, including when the run stops or the helper throws.
+  let finished = false;
+  const finish = async (data: Record<string, unknown>) => {
+    if (!ctx.opts.trackAgents || finished) return;
+    finished = true;
+    const finishedAt = Date.now();
+    await emit(ctx.opts.ui, { type: "agent_finished", data: { id, name: def.name, startedAt,
+      finishedAt: new Date(finishedAt).toISOString(), durationMs: finishedAt - started, ...data } });
   };
-  // Run agent_end hook
-  await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
-  ctx.opts.signal?.throwIfAborted();
-  if (ctx.opts.trackAgents) await emit(ctx.opts.ui, { type: "agent_finished", data: { id, ...detail } });
-  return detail;
+  if (ctx.opts.trackAgents) {
+    const prompt = redactSecretsInString(args.prompt);
+    const task = prompt.slice(0, SUBAGENT_EVENT_LIMITS.task);
+    await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: args.prompt, task,
+      ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt } });
+  }
+  try {
+    const result = await manager.spawn(def, args.prompt, {
+      workspace: ctx.workspace,
+      provider: ctx.provider,
+      sources: ctx.opts.sources,
+      memoryDirectory: ctx.opts.memoryDirectory,
+      agentSettings: ctx.opts.agentSettings,
+      projectContext: ctx.opts.projectContext,
+      penguinHome: ctx.opts.penguinHome,
+      model: ctx.opts.model,
+      maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
+      temperature: ctx.opts.temperature,
+      reasoning: ctx.opts.reasoning,
+      ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
+      permissionEngine: ctx.permissions,
+      sandboxManager: ctx.sandbox,
+      hookManager: ctx.hooks,
+      memoryManager: ctx.memory,
+      approveTool: ctx.opts.approveTool,
+      ui: ctx.opts.trackAgents ? {
+        onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event } }),
+      } : ctx.opts.ui,
+      onDelta: ctx.opts.trackAgents ? (text) => {
+        void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
+      } : undefined,
+      mcpManager: ctx.opts.mcpManager,
+      env: ctx.opts.env,
+      signal: ctx.opts.signal,
+    });
+    const detail = {
+      agent: result.name,
+      success: result.success,
+      output: result.output.slice(0, 50_000),
+      toolsUsed: result.toolsUsed,
+      turns: result.turns,
+      durationMs: Date.now() - started,
+      ...(result.error ? { error: result.error } : {}),
+    };
+    const status = result.success ? "completed" : result.error === "Run stopped" ? "stopped" : "failed";
+    const summary = redactSecretsInString(result.output.trim() || result.summary);
+    await finish({ ...detail, status,
+      summary: summary.slice(0, SUBAGENT_EVENT_LIMITS.summary), ...(summary.length > SUBAGENT_EVENT_LIMITS.summary ? { summaryTruncated: true } : {}) });
+    // Run agent_end hook
+    await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
+    ctx.opts.signal?.throwIfAborted();
+    return detail;
+  } catch (error) {
+    const stopped = ctx.opts.signal?.aborted === true;
+    const message = stopped ? "Run stopped" : error instanceof Error ? error.message : String(error);
+    await finish({ agent: def.name, success: false, status: stopped ? "stopped" : "failed",
+      error: redactSecretsInString(message).slice(0, 1000) });
+    throw error;
+  }
 }
+
+/** Bounds for helper-agent lifecycle events; the tool result keeps its own limits. */
+export const SUBAGENT_EVENT_LIMITS = Object.freeze({ task: 2000, summary: 4000 });
 
 async function checkPermission(
   tool: string,

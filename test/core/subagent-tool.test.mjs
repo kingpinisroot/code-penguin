@@ -166,3 +166,54 @@ test("invalid task arguments fail as a tool result, not a crash", async () => {
   );
   assert.match(toolResult.error, /Unknown subagent "missing"/);
 });
+
+async function trackedRun(spawn, { signal } = {}) {
+  const events = [];
+  const provider = scriptedProvider([
+    { toolCalls: [{ id: "call-9", name: "task", args: { agent: "explore", prompt: "Map it. token=abcdefgh1234" } }] },
+    { content: "Parent finished." },
+  ]);
+  const result = await runAgentLoop({
+    prompt: "delegate", workspace, provider, subagentManager: { spawn }, subagents: helpers,
+    approveTool: async () => true, trackAgents: true, maxTurns: 3, signal,
+    ui: { onEvent: (event) => { events.push(event); } },
+  });
+  const agents = events.filter(({ type }) => type === "agent_started" || type === "agent_finished");
+  return { result, events, agents };
+}
+
+test("tracked helpers report start and finish with timing, status and a bounded summary", async () => {
+  const { agents, events } = await trackedRun(async (def) => ({
+    name: def.name, output: "Done. " + "x".repeat(5000), toolsUsed: ["grep"], summary: "s", success: true, turns: 2,
+  }));
+  assert.deepEqual(agents.map(({ type }) => type), ["agent_started", "agent_finished"]);
+  const [started, finished] = agents.map(({ data }) => data);
+  assert.deepEqual([started.id, started.name, started.status, started.task], ["call-9", "explore", "running", "Map it. token=[redacted]"]);
+  assert.ok(!Number.isNaN(Date.parse(started.startedAt)));
+  assert.deepEqual([finished.id, finished.name, finished.status, finished.success, finished.turns], ["call-9", "explore", "completed", true, 2]);
+  assert.equal(finished.startedAt, started.startedAt);
+  assert.ok(Date.parse(finished.finishedAt) >= Date.parse(started.startedAt));
+  assert.equal(typeof finished.durationMs, "number");
+  assert.equal(finished.summary.length, 4000);
+  assert.equal(finished.summaryTruncated, true);
+  // The saved tool result carries the duration, so reloaded history can show it.
+  const end = events.find(({ type, data }) => type === "tool_end" && data.id === "call-9").data;
+  assert.equal(typeof end.result.durationMs, "number");
+  assert.deepEqual([end.display.subagent.status, end.display.subagent.durationMs], ["completed", end.result.durationMs]);
+});
+
+test("a helper that throws still finishes exactly once, as failed", async () => {
+  const { agents } = await trackedRun(async () => { throw new Error("provider exploded"); });
+  assert.deepEqual(agents.map(({ type }) => type), ["agent_started", "agent_finished"]);
+  assert.deepEqual([agents[1].data.status, agents[1].data.error, agents[1].data.success], ["failed", "provider exploded", false]);
+});
+
+test("stopping the run while a helper works finishes it as stopped", async () => {
+  const controller = new AbortController();
+  const { agents, result } = await trackedRun(async (def) => {
+    controller.abort();
+    return { name: def.name, output: "", toolsUsed: [], summary: "", success: false, turns: 1, error: "Run stopped" };
+  }, { signal: controller.signal });
+  assert.equal(result.stopReason, "aborted");
+  assert.deepEqual(agents.map(({ type, data }) => [type, data.status]), [["agent_started", "running"], ["agent_finished", "stopped"]]);
+});
