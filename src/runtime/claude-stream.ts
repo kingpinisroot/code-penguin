@@ -95,7 +95,7 @@ export function claudeTerminal(result: RpcObject): RuntimeTerminal {
   return { state: "failed", code: 1, error: detail ? `Claude Code could not complete the turn: ${detail}` : "Claude Code could not complete the turn." };
 }
 
-interface StreamedBlock { type: string; text: string; matched: boolean }
+interface StreamedBlock { index?: number; type: string; text: string }
 
 /**
  * Stateful frame mapper for one turn. Returns the `system/init` frame for the
@@ -147,21 +147,38 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
       if (kind === "tool_use" && string(block.id)) tool(string(block.id), string(block.name), {}, "in progress");
       if ((kind === "text" || kind === "thinking") && message) {
         const list = streamed.get(message) ?? [];
-        list.push({ type: kind, text: "", matched: false });
+        list.push({ index, type: kind, text: "" });
         streamed.set(message, list);
       }
     } else if (type === "content_block_delta") {
       const delta = object(event.delta);
-      const block = blocks.get(count(event.index) ?? 0);
+      const index = count(event.index) ?? 0;
+      const block = blocks.get(index);
       const deltaType = string(delta.type);
-      const current = streamed.get(message)?.at(-1);
+      const list = message ? streamed.get(message) : undefined;
+      let current: StreamedBlock | undefined;
+      for (let i = (list?.length ?? 0) - 1; i >= 0; i--) {
+        if (list![i].index === index) { current = list![i]; break; }
+      }
       if (deltaType === "text_delta") {
         const text = string(delta.text);
+        if (message && !current) {
+          const nextList = list ?? [];
+          current = { index, type: "text", text: "" };
+          nextList.push(current);
+          streamed.set(message, nextList);
+        }
         if (current?.type === "text") current.text += text;
         answered ||= Boolean(text);
         onEvent({ type: "text", delta: text });
       } else if (deltaType === "thinking_delta") {
         const text = string(delta.thinking);
+        if (message && !current) {
+          const nextList = list ?? [];
+          current = { index, type: "thinking", text: "" };
+          nextList.push(current);
+          streamed.set(message, nextList);
+        }
         if (current?.type === "thinking") current.text += text;
         onEvent({ type: "reasoning", delta: text });
       } else if (deltaType === "input_json_delta" && block) {
@@ -182,7 +199,9 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
   function assistant(frame: RpcObject, parent: string | undefined) {
     const body = object(frame.message);
     const id = string(body.id);
-    const list = streamed.get(id) ?? [];
+    const list = id ? (streamed.get(id) ?? []) : [];
+    if (id && !streamed.has(id)) streamed.set(id, list);
+    const used = new Set<StreamedBlock>();
     for (const block of array(body.content).map(object)) {
       const kind = string(block.type);
       if (kind === "tool_use" && string(block.id)) {
@@ -190,10 +209,19 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
       } else if (!parent && (kind === "text" || kind === "thinking")) {
         const text = kind === "text" ? string(block.text) : string(block.thinking);
         if (!text) continue;
-        // Message and block identity: skip what this message already streamed.
-        const match = list.find((item) => !item.matched && item.type === kind && item.text && text.startsWith(item.text));
-        if (match) match.matched = true;
-        const rest = match ? text.slice(match.text.length) : text;
+        // Message and per-block history: skip what this message already emitted across snapshots.
+        const match = list.find((item) => !used.has(item) && item.type === kind
+          && (text.startsWith(item.text) || item.text.startsWith(text)));
+        let rest = text;
+        if (match) {
+          used.add(match);
+          rest = text.startsWith(match.text) ? text.slice(match.text.length) : "";
+          if (text.length > match.text.length) match.text = text;
+        } else if (id) {
+          const entry: StreamedBlock = { type: kind, text };
+          list.push(entry);
+          used.add(entry);
+        }
         if (!rest) continue;
         if (kind === "text") answered = true;
         onEvent({ type: kind === "text" ? "text" : "reasoning", delta: rest });

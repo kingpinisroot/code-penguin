@@ -1,7 +1,7 @@
 // Shared ACP v1 client (src/runtime/acp.ts): permission bridge, elicitation,
 // activity mapping, catalog probe and the turn lifecycle against a scripted peer.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +33,7 @@ const chosen = (reply) => reply.outcome.outcome === "selected" ? reply.outcome.o
 test("containment rejects relative, escaping and denied paths", () => {
   assert.equal(inside("/work", "/work/a/b"), true);
   assert.equal(inside("/work", "/work"), true);
+  assert.equal(inside("/work", "/work/..notes"), true);
   assert.equal(inside("/work", "/work/../etc"), false);
   assert.equal(inside("/work", "/workshop/a"), false);
   assert.equal(inside("/work", "a/b"), false);
@@ -225,4 +226,35 @@ test("the catalog probe is single-flight, never prompts and never caches failure
   assert.deepEqual((await catalog.models(join(root, "unsigned"), session)).map(({ id, defaultModel }) => [id, defaultModel]), [["m2", true]]);
   assert.equal(acpAuthError(new RuntimeRpcError("initialize", -32000)), true);
   assert.equal(acpAuthError(new RuntimeRpcError("initialize", -32603)), false);
+});
+
+test("acpPermission validates rawInput paths, avoids auto-allowing unlocated/MCP calls, handles symlinks and does not double-wrap cancelled", async (t) => {
+  const auto = profile({ autoAllow: (_policy, kind) => ["read", "search", "edit", "move"].includes(kind) });
+  const { asked, turn } = permissionTurn("workspace-write");
+  const active = () => true;
+
+  // Missing reject option returns single-wrapped cancelled, not double-wrapped.
+  const noReject = { sessionId: "s", toolCall: { kind: "edit", locations: [{ path: "/etc/passwd" }] },
+    options: [{ optionId: "once", kind: "allow_once" }] };
+  assert.deepEqual(await acpPermission(auto, turn, noReject, active), { outcome: { outcome: "cancelled" } });
+
+  // rawInput escape & tilde rejection even when locations is empty or omitted.
+  assert.equal(chosen(await acpPermission(auto, turn, request({ kind: "read", locations: [], rawInput: { filePath: "/etc/passwd" } }), active)), "reject");
+  assert.equal(chosen(await acpPermission(auto, turn, request({ kind: "read", rawInput: { path: "~/.ssh/id_rsa" } }), active)), "reject");
+  assert.equal(chosen(await acpPermission(auto, turn, request({ kind: "move", locations: [{ path: "/work/a" }], rawInput: { newPath: "/outside/b" } }), active)), "reject");
+
+  // Unlocated read/search and MCP-named calls fall back to explicit approval rather than auto-allowing.
+  assert.equal(chosen(await acpPermission(auto, turn, request({ kind: "read", locations: [] }), active)), "once");
+  assert.equal(asked.length, 1);
+  assert.equal(chosen(await acpPermission(auto, turn, request({ kind: "search", title: "mcp__github__search", locations: [{ path: "/work/a" }] }), active)), "once");
+  assert.equal(asked.length, 2);
+
+  // Symlinked workspace root matches realpath targets.
+  const root = await mkdtemp(join(tmpdir(), "penguin-acp-sym-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  await mkdir(join(root, "real"));
+  await symlink(join(root, "real"), join(root, "link"));
+  const symTurn = { ...turn, cwd: join(root, "link") };
+  assert.equal(chosen(await acpPermission(auto, symTurn, request({ kind: "read", locations: [{ path: join(root, "real", "f.ts") }] }), active)), "once");
+  assert.equal(asked.length, 2, "in-scope symlink realpath read is auto-allowed");
 });

@@ -1,7 +1,7 @@
 // Claude Code adapter: flags, permission callback, model catalog, stream
 // mapping and a full turn against a stream-json fixture.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,7 @@ test("turn flags use an explicit session UUID, the selected model and effort, an
   assert.deepEqual(resumed.slice(7, 9), ["--resume", ID]);
   assert.ok(!resumed.includes("--model") && !resumed.includes("--effort") && !resumed.includes("--continue"));
   assert.deepEqual(claudePermissionArgs("read-only"),
-    ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]);
+    ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]);
   assert.deepEqual(claudePermissionArgs("full-access"), ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
   assert.throws(() => claudeArgs({ policy: "read-only" }, { id: "not-a-uuid", resume: true }), /Invalid saved/);
   assert.throws(() => claudeArgs({ policy: "read-only", selection: { model: "bad model; rm" } }, { id: ID, resume: false }), /valid Claude Code model/);
@@ -60,6 +60,15 @@ test("the permission callback fails closed under each policy", async () => {
   assert.equal(await decide("workspace-write", "Write", { file_path: "/work/.env" }), "deny");
   assert.equal(await decide("workspace-write", "Write", {}), "deny");
   assert.equal(await decide("workspace-write", "Read", {}, { blocked_path: "/etc/hosts" }), "deny");
+  assert.equal(await decide("read-only", "Read", { file_path: "~/.bashrc" }), "deny");
+  assert.equal(await decide("workspace-write", "Write", { file_path: "~/.config/gh/hosts.yml" }), "deny");
+  assert.equal(await decide("workspace-write", "Read", {}, { blocked_path: 123 }), "deny");
+  assert.equal(await decide("read-only", "Glob", { pattern: "../../etc/*" }), "deny");
+  assert.equal(await decide("read-only", "Glob", { pattern: "/etc/*" }), "deny");
+  assert.equal(await decide("read-only", "Agent", { mode: "bypassPermissions" }), "deny");
+  assert.equal(await decide("read-only", "Agent", { isolation: "worktree" }), "deny");
+  assert.equal(await decide("workspace-write", "Task", { mode: "acceptEdits" }), "deny");
+  assert.equal(await decide("workspace-write", "Agent", { isolation: "worktree" }, {}, false), "deny");
   asked.length = 0;
   assert.equal(await decide("workspace-write", "Bash", { command: "ls" }), "allow");
   assert.equal(await decide("workspace-write", "Bash", { command: "ls" }, {}, false), "deny");
@@ -235,4 +244,23 @@ test("stop interrupts the turn; failures and disconnects are reported", async (t
   assert.doesNotMatch(disconnected.result.error, /private-diagnostic/);
   const invalid = await run(cwd, "start", { threadId: "not-a-uuid" });
   assert.equal(invalid.result.state, "failed");
+});
+
+test("cumulative assistant snapshots on one message ID do not duplicate thinking or text, and symlinked cwd allows realpath targets", async (t) => {
+  const events = [];
+  const stream = claudeStream((event) => events.push(event));
+  const frame = (value) => stream.frame({ parent_tool_use_id: null, ...value });
+  frame({ type: "assistant", message: { id: "snap", content: [{ type: "thinking", thinking: "Step 1" }] } });
+  frame({ type: "assistant", message: { id: "snap", content: [{ type: "thinking", thinking: "Step 1" }, { type: "text", text: "Answer" }] } });
+  frame({ type: "assistant", message: { id: "snap", content: [{ type: "thinking", thinking: "Step 1" }, { type: "text", text: "Answer" }] } });
+  assert.equal(events.filter(({ type }) => type === "reasoning").map(({ delta }) => delta).join(""), "Step 1");
+  assert.equal(events.filter(({ type }) => type === "text").map(({ delta }) => delta).join(""), "Answer");
+
+  const root = await mkdtemp(join(tmpdir(), "penguin-claude-sym-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  await mkdir(join(root, "real"));
+  await symlink(join(root, "real"), join(root, "link"));
+  const res = await claudePermission({ cwd: join(root, "link"), policy: "workspace-write", signal: new AbortController().signal,
+    canEdit: async () => true, approve: async () => false }, { tool_name: "Edit", input: { file_path: join(root, "real", "a.ts") } });
+  assert.equal(res.behavior, "allow");
 });

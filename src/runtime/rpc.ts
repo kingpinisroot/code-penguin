@@ -1,6 +1,6 @@
 import { redactStreamingReasoning } from "../sessions/index.js";
 import { constants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -39,13 +39,17 @@ export const RUNTIME_ENVIRONMENT = Object.freeze({
 export type RuntimeEnvironment = keyof typeof RUNTIME_ENVIRONMENT;
 
 /** The child environment: base variables, the runtime's own allowlist, then explicit overrides. */
-export function runtimeEnvironment(runtime?: RuntimeEnvironment, overrides: Record<string, string> = {}): Record<string, string> {
+export function runtimeEnvironment(runtime?: RuntimeEnvironment, overrides: Record<string, string | undefined> = {}): Record<string, string> {
   const extra = runtime ? RUNTIME_ENVIRONMENT[runtime] : undefined;
   const environment: Record<string, string> = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (value !== undefined && (BASE_ENVIRONMENT.test(name) || extra?.test(name))) environment[name] = value;
   }
-  return { ...environment, ...overrides };
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value === undefined) delete environment[name];
+    else environment[name] = value;
+  }
+  return environment;
 }
 
 /** A bounded, redacted stderr prefix for error messages. */
@@ -66,8 +70,8 @@ export function runtimeDiagnostics(stream: NodeJS.ReadableStream) {
 export function runtimeRpc(options: { command: string; args: string[]; cwd: string; acp?: boolean;
   /** Vendor variables this runtime may receive in addition to the base environment. */
   environment?: RuntimeEnvironment;
-  /** Explicit variables set by the adapter (never copied from the parent). */
-  env?: Record<string, string> }) {
+  /** Explicit variables set by the adapter (undefined removes an inherited key). */
+  env?: Record<string, string | undefined> }) {
   // The installed runtime owns authentication. Keep only a bounded diagnostic prefix.
   const environment = runtimeEnvironment(options.environment, options.env);
   const child = spawn(options.command, options.args, { cwd: options.cwd, env: environment, stdio: ["pipe", "pipe", "pipe"] });
@@ -197,7 +201,9 @@ export async function runtimeExecutable(command: string, extraDirectories: reado
   for (const directory of extraDirectories) roots.push(path.isAbsolute(directory) ? directory : path.join(os.homedir(), directory));
   for (const root of new Set(roots)) {
     const executable = path.join(root, command);
-    try { await access(executable, constants.X_OK); return executable; }
-    catch { /* Continue with the next system path. */ }
+    try {
+      await access(executable, constants.X_OK);
+      if ((await stat(executable)).isFile()) return executable;
+    } catch { /* Continue with the next system path. */ }
   }
 }

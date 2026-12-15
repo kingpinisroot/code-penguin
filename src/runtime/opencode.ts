@@ -14,10 +14,12 @@ export const OPENCODE_MODEL_PROBE = Object.freeze({ timeoutMs: 20_000, cacheMs: 
 export const OPENCODE_SIGN_IN = "Sign in with opencode auth login.";
 
 /** Permission keys OpenCode checks; `*` covers tools added later. */
-const PERMISSION_KEYS = ["*", "read", "edit", "write", "patch", "glob", "grep", "list", "bash", "shell", "task", "subagent",
-  "webfetch", "websearch", "codesearch", "external_directory", "todowrite", "todoread", "skill", "lsp", "doom_loop", "question"];
+const PERMISSION_KEYS = ["*", "read", "edit", "write", "patch", "apply_patch", "multiedit", "glob", "grep", "list",
+  "bash", "shell", "task", "subagent", "webfetch", "websearch", "codesearch", "external_directory", "todowrite",
+  "todoread", "skill", "lsp", "doom_loop", "question"];
+const OPENCODE_ASK_PERMISSION = Object.freeze(Object.fromEntries(PERMISSION_KEYS.map((key) => [key, "ask"])));
 /** Built-in agents whose own permission blocks could otherwise relax the global setting. */
-const AGENTS = ["build", "plan", "general"];
+const AGENTS = ["build", "plan", "general", "explore"];
 
 /**
  * The OPENCODE_CONFIG_CONTENT a restricted session runs with: the user's own
@@ -30,18 +32,17 @@ export function opencodeConfigContent(policy: RuntimePolicy, existing = process.
     const parsed: unknown = existing ? JSON.parse(existing) : {};
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) base = parsed as Record<string, unknown>;
   } catch { /* An unreadable inline configuration is replaced. */ }
-  const ask = Object.fromEntries(PERMISSION_KEYS.map((key) => [key, "ask"]));
   const agents = base.agent && typeof base.agent === "object" && !Array.isArray(base.agent) ? base.agent as Record<string, unknown> : {};
   const agent = { ...agents };
   for (const name of AGENTS) {
     const current = agents[name] && typeof agents[name] === "object" && !Array.isArray(agents[name]) ? agents[name] as Record<string, unknown> : {};
-    agent[name] = { ...current, permission: ask };
+    agent[name] = { ...current, permission: OPENCODE_ASK_PERMISSION };
   }
   for (const [name, value] of Object.entries(agents)) {
     if (AGENTS.includes(name) || !value || typeof value !== "object" || Array.isArray(value)) continue;
-    if (Object.hasOwn(value, "permission")) agent[name] = { ...value, permission: ask };
+    agent[name] = { ...value, permission: OPENCODE_ASK_PERMISSION };
   }
-  return JSON.stringify({ ...base, permission: ask, agent });
+  return JSON.stringify({ ...base, permission: OPENCODE_ASK_PERMISSION, agent });
 }
 
 const AUTO_ALLOW: Record<RuntimePolicy, ReadonlySet<string>> = {
@@ -62,7 +63,13 @@ export const opencodeProfile: AcpProfile = {
   probeArgs: ["acp"],
   env(policy) {
     const content = opencodeConfigContent(policy);
-    return content ? { OPENCODE_CONFIG_CONTENT: content } : undefined;
+    return content ? {
+      OPENCODE_CONFIG_CONTENT: content,
+      OPENCODE_PERMISSION: JSON.stringify(OPENCODE_ASK_PERMISSION),
+      OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+      OPENCODE_CONFIG: undefined,
+      OPENCODE_CONFIG_DIR: undefined,
+    } : undefined;
   },
   clientMeta: { "opencode/child-session-updates": true },
   mode: (policy) => policy === "read-only" ? "plan" : "build",

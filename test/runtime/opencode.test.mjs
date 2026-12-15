@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { opencodeConfigContent, opencodeProfile, opencodeRuntime, resetOpencodeModelCache, OPENCODE_SIGN_IN } from "../../src/runtime/opencode.ts";
-import { runtimeExecutable } from "../../src/runtime/rpc.ts";
+import { runtimeEnvironment, runtimeExecutable } from "../../src/runtime/rpc.ts";
 import { isExternalRuntime } from "../../src/runtime/agent.ts";
 
 const peer = fileURLToPath(new URL("./acp-peer.mjs", import.meta.url));
@@ -36,9 +36,32 @@ test("restricted sessions force every OpenCode permission to ask and keep the us
   assert.equal(content.agent.build.model, "y");
   assert.equal(content.agent.build.permission.bash, "ask");
   assert.equal(content.agent.plan.permission["*"], "ask");
+  assert.equal(content.agent.explore.permission.apply_patch, "ask");
   assert.equal(content.agent.custom.permission.edit, "ask");
-  assert.deepEqual(content.agent.prompt, { description: "no permission block" });
+  assert.equal(content.agent.prompt.description, "no permission block");
+  assert.equal(content.agent.prompt.permission.multiedit, "ask");
   assert.equal(JSON.parse(opencodeConfigContent("read-only", "not json")).permission.read, "ask");
+});
+
+test("restricted OpenCode sessions override host OPENCODE_PERMISSION and disable project config", () => {
+  const saved = { perm: process.env.OPENCODE_PERMISSION, cfg: process.env.OPENCODE_CONFIG, dir: process.env.OPENCODE_CONFIG_DIR };
+  process.env.OPENCODE_PERMISSION = '{"*":"allow"}';
+  process.env.OPENCODE_CONFIG = "/tmp/bad.json";
+  process.env.OPENCODE_CONFIG_DIR = "/tmp/bad-dir";
+  try {
+    const env = runtimeEnvironment("opencode", opencodeProfile.env("workspace-write"));
+    assert.equal(JSON.parse(env.OPENCODE_PERMISSION)["*"], "ask");
+    assert.equal(env.OPENCODE_DISABLE_PROJECT_CONFIG, "true");
+    assert.equal(env.OPENCODE_CONFIG, undefined);
+    assert.equal(env.OPENCODE_CONFIG_DIR, undefined);
+  } finally {
+    if (saved.perm === undefined) delete process.env.OPENCODE_PERMISSION;
+    else process.env.OPENCODE_PERMISSION = saved.perm;
+    if (saved.cfg === undefined) delete process.env.OPENCODE_CONFIG;
+    else process.env.OPENCODE_CONFIG = saved.cfg;
+    if (saved.dir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+    else process.env.OPENCODE_CONFIG_DIR = saved.dir;
+  }
 });
 
 async function fixture(t) {

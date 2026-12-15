@@ -4,6 +4,7 @@
 // Penguin never advertises the `fs` or `terminal` client capabilities: the
 // agent keeps its own file and process access, and Penguin's boundary is the
 // `session/request_permission` callback below.
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { VERSION } from "../version.js";
@@ -15,7 +16,7 @@ import { array, count, object, runtimeAbort, runtimeExecutable, RuntimeRpcError,
 export function inside(root: string, file: string) {
   if (!path.isAbsolute(file)) return false;
   const relative = path.relative(path.resolve(root), path.resolve(file));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
 
 /** The select option of one category in an ACP `configOptions` list. */
@@ -82,8 +83,8 @@ export interface AcpProfile {
   signIn: string;
   args(policy: RuntimePolicy): string[];
   probeArgs: string[];
-  /** Explicit variables for the spawned process (for example a permission configuration). */
-  env?(policy: RuntimePolicy): Record<string, string> | undefined;
+  /** Explicit variables for the spawned process (undefined removes an inherited key). */
+  env?(policy: RuntimePolicy): Record<string, string | undefined> | undefined;
   /** Vendor `_meta` sent in `clientCapabilities` (never `fs` or `terminal`). */
   clientMeta?: Record<string, unknown>;
   /** The session mode to select for a policy, when the session advertises it. */
@@ -194,6 +195,9 @@ export function acpCatalog(profile: AcpProfile) {
   };
 }
 
+const RAW_PATH_KEYS = ["filePath", "file_path", "filepath", "path", "directory", "cwd",
+  "destination", "dest", "newPath", "new_path", "oldPath", "old_path"] as const;
+
 /**
  * Decide an ACP `session/request_permission` request under the turn's policy.
  * Returns the ACP response. Every path that cannot decide answers
@@ -211,11 +215,28 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
   const tool = object(params.toolCall);
   const kind = string(tool.kind) || "other";
   const locations = array(tool.locations).map(object).map((entry) => string(entry.path)).filter(Boolean);
+  const rawInput = object(tool.rawInput);
+  const rawPaths: string[] = [];
+  for (const key of RAW_PATH_KEYS) {
+    const value = rawInput[key];
+    if (typeof value === "string" && value.trim()) rawPaths.push(value.trim());
+  }
+  const hasTilde = [...locations, ...rawPaths].some((value) => value.startsWith("~"));
+  const checkedPaths = [...locations, ...rawPaths.map((value) => path.resolve(turn.cwd, value))];
+  const realCwd = await realpath(turn.cwd).catch(() => path.resolve(turn.cwd));
   const unrestricted = turn.policy === "full-access";
-  const wellFormed = (tool.locations == null || Array.isArray(tool.locations)) && locations.length === array(tool.locations).length;
-  const inScope = unrestricted || (wellFormed && (!LOCATED_KINDS.has(kind) || locations.length > 0) &&
-    (await Promise.all(locations.map(async (location) => inside(turn.cwd, location) && await turn.canEdit(location)))).every(Boolean));
+  const wellFormed = !hasTilde && (tool.locations == null || Array.isArray(tool.locations)) &&
+    locations.length === array(tool.locations).length;
+  const inScope = unrestricted || (wellFormed && (!LOCATED_KINDS.has(kind) || checkedPaths.length > 0) &&
+    (await Promise.all(checkedPaths.map(async (location) =>
+      (inside(turn.cwd, location) || inside(realCwd, location)) && await turn.canEdit(location)))).every(Boolean));
   const permitted = inScope && (turn.policy !== "read-only" || ACP_READ_KINDS.has(kind));
+  const meta = object(tool._meta);
+  const isMcp = /^mcp__/i.test(string(tool.title)) || /^mcp__/i.test(string(tool.name))
+    || Boolean(string(meta.mcpServer) || object(meta.mcp).server);
+  const needsLocatedPath = kind === "read" || kind === "search" || LOCATED_KINDS.has(kind);
+  const autoAllowed = !isMcp && (!needsLocatedPath || checkedPaths.length > 0)
+    && Boolean(profile.autoAllow?.(turn.policy, kind));
   const request = { turn: 1, tool: string(tool.title) || `${profile.label} tool`,
     args: { kind, locations, input: tool.rawInput, content: tool.content } };
   let selected = deny;
@@ -225,14 +246,15 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
       const reply = unrestricted && await turn.interact?.({ ...request, kind: "permission",
         reason: `${profile.label} can only remember this permission. Always allow this operation?` });
       if (reply && reply.allow && reply.remember) selected = allow;
-    } else if (unrestricted || profile.autoAllow?.(turn.policy, kind)
+    } else if (unrestricted || autoAllowed
       || await turn.approve({ ...request, reason: "Allow this operation once?" })) {
       selected = allow;
     }
   }
   if (turn.signal.aborted || !active()) return cancelled;
-  return { outcome: selected && typeof selected.optionId === "string"
-    ? { outcome: "selected", optionId: selected.optionId } : cancelled };
+  return selected && typeof selected.optionId === "string"
+    ? { outcome: { outcome: "selected", optionId: selected.optionId } }
+    : cancelled;
 }
 
 /** Answer an MCP `elicitation/create` request through the interaction queue. */

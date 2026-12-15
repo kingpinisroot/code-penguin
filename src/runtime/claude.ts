@@ -33,7 +33,7 @@ export function claudePermissionArgs(policy: RuntimePolicy): string[] {
   // Reads inside the working directory need no prompt in either mode. Everything
   // else asks Penguin, which checks paths and the policy (claudePermission).
   return policy === "read-only"
-    ? ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]
+    ? ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]
     : ["--permission-mode", "default", "--permission-prompt-tool", "stdio"];
 }
 
@@ -64,13 +64,38 @@ export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" 
   if (turn.signal.aborted) return { ...deny("The turn was stopped."), interrupt: true };
   if (turn.policy === "full-access") return allow;
   if (input.dangerouslyDisableSandbox === true) return deny("Penguin does not allow sandbox escapes in this session.");
-  const paths = [...PATH_FIELDS.map((field) => input[field]), request.blocked_path]
-    .filter((value): value is string => typeof value === "string" && value.length > 0)
-    .map((value) => path.resolve(turn.cwd, value));
-  const scoped = (await Promise.all(paths.map(async (file) => inside(turn.cwd, file) && await turn.canEdit(file)))).every(Boolean);
+  if (request.blocked_path !== undefined && request.blocked_path !== null && typeof request.blocked_path !== "string") {
+    return deny("Penguin only allows access inside the workspace in this session.");
+  }
+  const rawPaths = [...PATH_FIELDS.map((field) => input[field]), request.blocked_path]
+    .filter((value): value is string => typeof value === "string" && value.length > 0);
+  if (rawPaths.some((value) => value.startsWith("~"))) {
+    return deny("Penguin only allows access inside the workspace in this session.");
+  }
+  const paths = rawPaths.map((value) => path.resolve(turn.cwd, value));
+  const realCwd = await realpath(turn.cwd).catch(() => path.resolve(turn.cwd));
+  const scoped = (await Promise.all(paths.map(async (file) =>
+    (inside(turn.cwd, file) || inside(realCwd, file)) && await turn.canEdit(file)))).every(Boolean);
   if (!scoped) return deny("Penguin only allows access inside the workspace in this session.");
+  if (name === "Glob" && typeof input.pattern === "string" &&
+      (input.pattern.startsWith("/") || input.pattern.startsWith("~") || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(input.pattern))) {
+    return deny("Penguin only allows access inside the workspace in this session.");
+  }
   const ask = async (reason: string) => await turn.approve({ turn: 1, tool: name || "Claude Code tool", reason,
     args: { input, ...(paths.length ? { paths } : {}) } }) && !turn.signal.aborted ? allow : deny("The user declined this operation.");
+  if (name === "Task" || name === "Agent") {
+    const hasMode = input.mode !== undefined;
+    const mode = typeof input.mode === "string" ? input.mode : undefined;
+    const isolated = input.isolation !== undefined && input.isolation !== false;
+    if (hasMode && !mode) return deny("Penguin does not allow a helper agent to relax this session's permissions.");
+    if (turn.policy === "read-only") {
+      if ((mode !== undefined && mode !== "plan") || isolated) return deny("This session is read-only.");
+    } else if (mode !== undefined && mode !== "default" && mode !== "plan") {
+      return deny("Penguin does not allow a helper agent to relax this session's permissions.");
+    } else if (isolated) {
+      return ask("Allow this helper agent to run in an isolated worktree?");
+    }
+  }
   if (turn.policy === "read-only") {
     if (READ_TOOLS.has(name)) return allow;
     if (name === "WebFetch" || name === "WebSearch") return ask("Allow this network request once?");

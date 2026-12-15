@@ -40,6 +40,14 @@ export interface Capability {
 export const SHARED_MCP_RUNTIMES = ["antigravity", "opencode"] as const;
 export type SharedMcpRuntimeId = typeof SHARED_MCP_RUNTIMES[number];
 
+function isShareableHttpsUrl(url: unknown): boolean {
+  if (typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password;
+  } catch { return false; }
+}
+
 /**
  * Build an inventory over existing configuration owners without loading instructions or credentials.
  * `sharedMcp` maps a server name to the runtimes it is shared with; a plain set of names
@@ -74,7 +82,7 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
     ...Object.entries(config.mcpServers ?? {}).map(([name, server]): Capability => ({
       id: `mcp:${name}`, type: "mcp", name, description: server.transport === "http" ? "Remote MCP server" : "Local MCP process",
       source: server.catalogId ?? "Penguin configuration",
-      supportedRuntimes: server.transport === "http" && server.url?.startsWith("https:")
+      supportedRuntimes: server.transport === "http" && isShareableHttpsUrl(server.url)
         ? ["penguin", ...sharedWith(sharedMcp, name)] : ["penguin"],
       permissions: ["external-mcp"],
       authentication: server.authType ?? (server.authEnv ? "environment" : "none"),
