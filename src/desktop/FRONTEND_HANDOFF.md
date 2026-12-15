@@ -178,8 +178,8 @@ payload from `data`.
 | `started` | `{ id, command? }`. The ID addresses Stop and the optional command confirms the resolved submission. |
 | `session` | The chat ID as a string. |
 | `message_start` | `{ responseId, sessionId, role: "assistant" }`. Create a pending assistant item keyed by `responseId`. |
-| `message_reasoning` | `{ responseId, text }` replaces the pending reasoning text. `{ responseId, delta }` appends text to that same panel. The committed message carries its final reasoning. |
-| `message_delta` | `{ responseId, delta }`. Append the text to that pending item. |
+| `message_reasoning` | `{ responseId, text }` replaces the pending reasoning text. `{ responseId, delta, trim? }` optionally trims `trim` trailing characters before appending `delta`. The committed message carries its final reasoning. |
+| `message_delta` | `{ responseId, delta, trim? }` (or `{ responseId, text }`). Append `delta` (after trimming `trim` trailing characters when present) to that pending item, or replace it with `text`. |
 | `message` | A committed timeline item, with `responseId` when associated with a provider response. Replace the pending assistant using that ID. A saved index is available immediately for the message actions. |
 | `finished` | `{ code, stopped }`. Clear any pending uncommitted item on stop or error. |
 

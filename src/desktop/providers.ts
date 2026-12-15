@@ -1,4 +1,4 @@
-import { defaultModelFor, type EnvLike } from "../llm/provider.js";
+import { defaultModelFor, MAX_OUTPUT_TOKENS_LIMIT, type EnvLike } from "../llm/provider.js";
 import { ConfigError, PROVIDER_ALIASES, createConfiguredProvider, endpointAdapter, endpointProvider, legacyProviderBaseUrl, normalizeProviderEndpoint } from "../llm/registry.js";
 import { modelPreference, type ModelCatalog } from "../llm/model-names.js";
 import type { ProviderTarget } from "../llm/routing.js";
@@ -183,11 +183,27 @@ export function updateModelPreferences(profile: ProviderProfile, update: Record<
       contextWindow = value;
     }
   }
+  let maxTokens = preference?.maxTokens;
+  if (update.maxTokens !== undefined && update.maxTokens !== null) {
+    if (typeof update.maxTokens !== "string" && typeof update.maxTokens !== "number") {
+      throw new Error(`Max output tokens must be a whole number between 1 and ${MAX_OUTPUT_TOKENS_LIMIT.toLocaleString("en-US")}.`);
+    }
+    const text = String(update.maxTokens).trim();
+    if (text === "") maxTokens = undefined;
+    else {
+      const value = /^\d+$/.test(text) ? Number(text) : NaN;
+      if (!Number.isSafeInteger(value) || value < 1 || value > MAX_OUTPUT_TOKENS_LIMIT) {
+        throw new Error(`Max output tokens must be a whole number between 1 and ${MAX_OUTPUT_TOKENS_LIMIT.toLocaleString("en-US")}.`);
+      }
+      maxTokens = value;
+    }
+  }
   const modelPreferences = new Map(Object.entries(profile.modelPreferences ?? {}));
-  if (name || reasoning || contextWindow || preference?.discovered) {
+  if (name || reasoning || contextWindow || maxTokens || preference?.discovered) {
     modelPreferences.set(model, {
       ...(name ? { name } : {}), ...(reasoning ? { reasoning } : {}),
       ...(contextWindow ? { contextWindow } : {}),
+      ...(maxTokens ? { maxTokens } : {}),
       ...(preference?.discovered ? { discovered: preference.discovered } : {}),
     });
   } else modelPreferences.delete(model);
@@ -208,9 +224,13 @@ export function desktopTarget(profile: ProviderProfile, model = profile.models[0
         ? (await createConfiguredProvider({ provider: profile.legacyProvider, baseUrl, model, timeoutMs: profile.timeoutMs })).provider
         : endpointProvider(baseUrl, model, apiKey, adapter, profile.timeoutMs);
       const chat = provider.chat.bind(provider);
-      provider.chat = (request) => chat({
-        ...request, reasoningOptions: desktopReasoningOptions(profile, request.model ?? model),
-      });
+      provider.chat = (request) => {
+        const maxTokens = request.maxTokens ?? modelPreference(profile, request.model ?? model)?.maxTokens;
+        return chat({
+          ...request, reasoningOptions: desktopReasoningOptions(profile, request.model ?? model),
+          ...(maxTokens === undefined ? {} : { maxTokens }),
+        });
+      };
       return { provider, model };
     },
   };
@@ -225,9 +245,11 @@ export async function refreshProviderModelList(profile: ProviderProfile, key?: (
   const modelPreferences = Object.fromEntries(models.flatMap((id) => {
     const saved = modelPreference(profile, id);
     const metadata = catalog.get(id);
-    if (!saved?.name && !saved?.reasoning && !saved?.contextWindow && !metadata?.name && !metadata?.reasoning && !metadata?.contextWindow) return [];
+    if (!saved?.name && !saved?.reasoning && !saved?.contextWindow && !saved?.maxTokens &&
+      !metadata?.name && !metadata?.reasoning && !metadata?.contextWindow) return [];
     return [[id, { name: saved?.name, reasoning: saved?.reasoning,
       ...(saved?.contextWindow ? { contextWindow: saved.contextWindow } : {}),
+      ...(saved?.maxTokens ? { maxTokens: saved.maxTokens } : {}),
       ...(metadata?.name || metadata?.reasoning || metadata?.contextWindow ? { discovered: metadata } : {}) }]];
   }));
   return { models, modelPreferences };

@@ -1930,6 +1930,99 @@ test("AI Review handles stale pages, busy and skipped runs, partial output and s
   assert.ok(await evaluate('runs.every(r => r.session && r.projectId && r.fingerprint === "c".repeat(64))'));
 });
 
+async function streamingPage(t) {
+  const page = await threadPage(t, create => create("Streaming"));
+  await page.evaluate(`const originalFetch = window.fetch;
+    window.fetch = (path, opts) => {
+      if (path !== "/api/run") return originalFetch(path, opts);
+      return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type, data, at:Date.now()})+"\\n"));
+        window.finish = () => { emit("finished", {code:0}); c.close(); };
+        emit("started", {id:"run"});
+        emit("turn_start", {turnId:"s:0",cause:"prompt"});
+        emit("message", {turnId:"s:0",role:"user",content:"Stream"});
+        emit("message_start", {turnId:"s:0",responseId:"r1"});
+      }}));
+    };
+    q("#prompt").value = "Stream";
+    q("#composer").requestSubmit()`);
+  await page.until('q(".pending-stage .thinking-label")');
+  return page;
+}
+
+test("tool argument progress is literal text in the run status and pending response", threadBrowser, async t => {
+  const { evaluate, until } = await streamingPage(t);
+  const target = "<img src=x onerror=window.injected=true>";
+  for (const [data, expected] of [
+    [{ toolName: "writeFile", target, bytes: 34 * 1024, elapsedMs: 12500 }, `Writing ${target}… 34 KB`],
+    [{ toolName: "applyPatch", bytes: 1536 }, "Editing file… 1.5 KB"],
+    [{ toolName: "bash", bytes: 42 }, "Preparing command… 42 B"],
+    [{ toolName: "delegate_task", bytes: 1572864 }, "Preparing helper… 1.5 MB"],
+    [{ toolName: target, bytes: 0 }, `Preparing ${target}`],
+  ]) {
+    await evaluate(`emit("run_status", {phase:"tool_args",attempt:1,maxAttempts:2,...${JSON.stringify(data)}})`);
+    await until(`q("#run-status[data-state=active]")?.textContent === ${JSON.stringify(expected)}`);
+    assert.equal(await evaluate('q(".pending-stage .thinking-label").textContent'), expected + (data.elapsedMs ? " · 12s" : ""));
+    assert.equal(await evaluate('document.querySelectorAll("#run-status img, .pending-stage img").length'), 0);
+  }
+  await evaluate('emit("message_reasoning", {responseId:"r1",delta:"Considering"})');
+  await until('q(".thinking-label")?.textContent === "Thinking…"');
+  await evaluate(`emit("run_status", {phase:"tool_args",toolName:"readFile",bytes:100});
+    emit("message_delta", {responseId:"r1",delta:"Answer"})`);
+  await until('q(".pending-stage")?.textContent === "Answer"');
+  await evaluate('emit("run_status", {phase:"tool_args",toolName:"editFile",target:"app.js"})');
+  await until('q("#run-status").textContent === "Editing app.js"');
+  assert.equal(await evaluate('q(".pending-stage").textContent'), "Answer");
+  await evaluate(`emit("message", {role:"assistant",responseId:"r1",content:"Answer"});
+    emit("message_start", {turnId:"s:0",responseId:"r2"});
+    emit("run_status", {phase:"tool_args",toolName:"readFile"});
+    emit("tool_start", {turnId:"s:0",id:"read",name:"readFile",args:{path:"app.js"}})`);
+  await until('q("[data-call-id=read]") && !q(".thinking-label")');
+  await evaluate('emit("message", {role:"tool",toolCallId:"read",content:"…[tool output truncated to fit the session event limit]"})');
+  await until('q(".turn-notice[data-state=truncated]")');
+  await evaluate('emit("message", {role:"assistant",responseId:"r2",content:"…[tool arguments truncated to fit the session event limit]"})');
+  await until('!q(".pending-stage")');
+  assert.equal(await evaluate('document.querySelectorAll(".turn-notice[data-state=truncated]").length'), 1);
+  await evaluate("finish()");
+});
+
+test("long streamed reasoning and answers reuse text nodes until a replacement or commit", threadBrowser, async t => {
+  const { evaluate, until } = await streamingPage(t);
+  await evaluate(`const sendBoth = (key, reasoning, answer) => {
+      emit("message_reasoning", {responseId:"r1",[key]:reasoning});
+      emit("message_delta", {responseId:"r1",[key]:answer});
+    };
+    const reason = "**Why** " + "r".repeat(12000);
+    const answer = "**How** " + "a".repeat(40000);
+    sendBoth("delta", reason.slice(0, 100), answer.slice(0, 100))`);
+  await until('q(".pending .reasoning-body strong") && q(".pending-stage strong")');
+  await evaluate('sendBoth("delta", reason.slice(100), answer.slice(100))');
+  await until('q(".reasoning-body").textContent === reason && q(".pending-stage").textContent === answer');
+  assert.ok(await evaluate(`const r = q(".reasoning-body").firstChild, a = q(".pending-stage").firstChild;
+    [r,a].every(n => n.nodeType === Node.TEXT_NODE && !n.nextSibling)`));
+  await evaluate('sendBoth("delta", " plus", " more")');
+  await until('q(".reasoning-body").textContent === reason + " plus" && q(".pending-stage").textContent === answer + " more"');
+  assert.ok(await evaluate('r === q(".reasoning-body").firstChild && a === q(".pending-stage").firstChild'));
+  // Tail-trim patches update the persistent Text node in place via replaceData.
+  await evaluate('emit("message_reasoning", {responseId:"r1",trim:4,delta:"more"})');
+  await until('q(".reasoning-body").textContent === reason + " more"');
+  assert.ok(await evaluate('r === q(".reasoning-body").firstChild'));
+  // A snapshot followed by a delta within one paint still invalidates the old prefix.
+  await evaluate(`sendBoth("text", "new " + reason, "new " + answer);
+    sendBoth("delta", "!", "!")`);
+  await until('q(".reasoning-body").textContent === "new " + reason + "!" && q(".pending-stage").textContent === "new " + answer + "!"');
+  assert.ok(await evaluate('!r.isConnected && !a.isConnected'));
+  await evaluate('sendBoth("text", "**Short**", "**Again**")');
+  await until('q(".reasoning-body strong")?.textContent === "Short" && q(".pending-stage strong")?.textContent === "Again"');
+  await evaluate('sendBoth("text", "", "")');
+  await until('!q(".reasoning") && q(".pending-stage .thinking-label")?.textContent === "Thinking…"');
+  await evaluate('sendBoth("delta", reason, answer)');
+  await until('q(".reasoning-body")?.textContent === reason && q(".pending-stage").textContent === answer');
+  await evaluate('emit("message", {role:"assistant",responseId:"r1",reasoning:reason,content:answer})');
+  await until('!q(".pending") && q(".reasoning-body strong")?.textContent === "Why" && q(".assistant-response > .markdown strong")?.textContent === "How"');
+  await evaluate("finish()");
+});
+
 test("turn renderer keeps Bash, approvals, browser failures and streamed responses under one header", threadBrowser, async t => {
   const { evaluate, until } = await threadPage(t, async create => { await create("Turns"); });
   await evaluate(`const originalFetch = window.fetch;
@@ -2624,6 +2717,42 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('!q("#stop").hidden && q("#messages").textContent.includes("Work on first")');
   await evaluate('emit(0,"finished",{code:0});runs[0].close()');
   await until('!q(".session-row.running") && !q("#runtime").disabled');
+});
+
+test("per-model output token limits can be saved, switched and cleared", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "anthropic",
+    baseUrl: "https://example.com/v1", models: ["first", "second"] };
+  const updates = [];
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({ providers: [profile] }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      updates.push(update);
+      profile.modelPreferences = updateModelPreferences(profile, update);
+    },
+  });
+  await evaluate(`q('[data-view="settings"]').click();
+    q('[data-settings="models"]').click();
+    const openModels = () => [...document.querySelectorAll("#providers button")].find(b => b.textContent === "Model settings").click();
+    const limit = () => q('#dialog-form input[name="maxTokens"]');
+    const selectModel = value => {
+      const field = q('#dialog-form select[name="model"]');
+      field.value = value;
+      field.dispatchEvent(new Event("change"));
+    };
+    openModels()`);
+  assert.deepEqual(await evaluate(`[limit().type, limit().min, limit().max, limit().required, limit().value, limit().placeholder]`),
+    ["number", "1", "1000000", false, "", "Default (16,384)"]);
+  await evaluate('limit().value = "8192"; q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(updates[0].kind, "providerModelSettings");
+  assert.equal(updates[0].maxTokens, "8192");
+  assert.equal(profile.modelPreferences.first.maxTokens, 8192);
+  assert.equal(await evaluate('openModels(); selectModel("second"); limit().value'), "");
+  assert.equal(await evaluate('selectModel("first"); limit().value'), "8192");
+  await evaluate('limit().value = ""; q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(updates[1].maxTokens, "");
+  assert.equal(profile.modelPreferences.first?.maxTokens, undefined);
 });
 
 test("Penguin groups models by provider and identifies families across hosts", threadBrowser, async t => {

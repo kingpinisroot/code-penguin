@@ -726,6 +726,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
       ...(reasoning ? { reasoning } : sameAsParent && parent?.reasoning ? { reasoning: parent.reasoning } : {}),
       sources: parent?.sources, memoryDirectory: parent?.memoryDirectory, agentSettings: parent?.agentSettings,
       projectContext: parent?.projectContext, penguinHome: parent?.penguinHome, temperature: parent?.temperature,
+      ...(sameAsParent && parent?.maxTokens !== undefined ? { maxTokens: parent.maxTokens } : {}),
       permissionMode: security.permissionMode, permissionEngine: security.permissionEngine, sandboxManager: security.sandboxManager,
       hookManager: security.hookManager, memoryManager: security.memoryManager, allowedTools: parent?.allowedTools,
       approveTool: requests.approve, mcpManager: parent?.mcpManager ?? security.mcpManager, env: parent?.env,

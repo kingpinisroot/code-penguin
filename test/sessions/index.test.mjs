@@ -13,6 +13,9 @@ import {
   exportSessionMarkdown,
   updateSessionAttachments,
   summarizeTokenUsage,
+  boundedToolCalls,
+  redactStreamingReasoning,
+  StreamingRedactor,
 } from "../../src/sessions/index.ts";
 
 const tmpDirs = [];
@@ -278,4 +281,277 @@ test("committed event positions match disk across handles and optional reasoning
   assert.match(second.event.reasoning, /reasoning truncated to fit the session event limit/);
   assert.ok(Buffer.byteLength(JSON.stringify(second.event)) <= 64 * 1024);
   assert.deepEqual(saved.events[second.eventIndex], second.event);
+});
+
+const EVENT_LIMIT = 64 * 1024;
+const TOOL_ARGS_MARKER = "\n…[tool arguments truncated to fit the session event limit]";
+
+test("an oversized writeFile call is bounded without dropping reasoning or mutating the live call", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  const payload = "x".repeat(100 * 1024);
+  const call = { id: "call-big", name: "writeFile", args: { path: "src/big.txt", content: payload } };
+  const reasoning = "Plan the file. ".repeat(1300);
+  const { event: saved } = await appendSessionEvent(session, {
+    type: "assistant", role: "assistant", content: "Writing the file.", reasoning, tool_calls: [call],
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(saved)) <= EVENT_LIMIT);
+  assert.equal(saved.reasoning, reasoning);
+  assert.equal(saved.content, "Writing the file.");
+  assert.equal(saved.tool_calls[0].id, "call-big");
+  assert.equal(saved.tool_calls[0].name, "writeFile");
+  assert.equal(saved.tool_calls[0].args.path, "src/big.txt");
+  assert.ok(saved.tool_calls[0].args.content.endsWith(TOOL_ARGS_MARKER));
+  assert.deepEqual(Object.keys(saved.tool_calls[0].args), ["path", "content"]);
+  // The caller's call keeps the full payload.
+  assert.equal(call.args.content, payload);
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  assert.deepEqual(loaded.events.at(-1), saved);
+});
+
+test("without reasoning an oversized call keeps as many argument bytes as fit", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  const { event: saved } = await appendSessionEvent(session, {
+    type: "assistant", role: "assistant", content: "",
+    tool_calls: [{ id: "call-1", name: "writeFile", args: { path: "a.txt", content: "y".repeat(90 * 1024) } }],
+  });
+  const size = Buffer.byteLength(JSON.stringify(saved));
+  assert.ok(size <= EVENT_LIMIT);
+  assert.ok(size > EVENT_LIMIT - 1024, `expected the call to use the free room, got ${size} bytes`);
+  assert.equal(saved.tool_calls[0].args.path, "a.txt");
+});
+
+test("large nested tool arguments collapse to a visible placeholder and keep identifying fields", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  const { event: saved } = await appendSessionEvent(session, {
+    type: "assistant", role: "assistant", content: "",
+    tool_calls: [{ id: "call-n", name: "mcp__store__put", args: { path: "data.json", values: Array(40000).fill(7) } }],
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(saved)) <= EVENT_LIMIT);
+  assert.equal(saved.tool_calls[0].args.path, "data.json");
+  assert.equal(saved.tool_calls[0].args.values, "[tool arguments truncated to fit the session event limit]");
+});
+
+test("boundedToolCalls reduces arguments that cannot fit to a path and a marker as a last resort", () => {
+  const args = { path: "dir/file.txt", ...Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`k${index}`, index])) };
+  const calls = [{ id: "c1", name: "editFile", args }];
+  const bounded = boundedToolCalls(calls, (candidate) => JSON.stringify(candidate).length <= 300);
+  assert.deepEqual(bounded, [{ id: "c1", name: "editFile", args: { path: "dir/file.txt", _truncated: TOOL_ARGS_MARKER.trim() } }]);
+  assert.equal(Object.keys(args).length, 201);
+  // Calls that already fit are returned untouched.
+  assert.equal(boundedToolCalls(calls, () => true), calls);
+});
+
+test("completed oversized answers and tool outputs are truncated with visible markers", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  const answer = await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "a".repeat(80 * 1024) });
+  assert.ok(Buffer.byteLength(JSON.stringify(answer.event)) <= EVENT_LIMIT);
+  assert.match(answer.event.content, /response truncated to fit the session event limit\]$/);
+  const output = await appendSessionEvent(session, {
+    type: "tool", role: "tool", tool_call_id: "call-1", name: "bash", content: "o".repeat(80 * 1024),
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(output.event)) <= EVENT_LIMIT);
+  assert.match(output.event.content, /tool output truncated to fit the session event limit\]$/);
+  const interrupted = await appendSessionEvent(session, {
+    type: "tool", role: "tool", name: "Codex", content: "o".repeat(80 * 1024), runtimeInterrupted: false,
+  });
+  assert.match(interrupted.event.content, /response truncated to fit the session event limit\]$/);
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  assert.equal(loaded.events.length, 3);
+});
+
+test("oversized user and metadata events are still rejected", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  await assert.rejects(appendSessionEvent(session, { type: "user", role: "user", content: "u".repeat(70 * 1024) }), /exceeds 65536 bytes/);
+  await assert.rejects(appendSessionEvent(session, { type: "meta", note: "m".repeat(70 * 1024) }), /exceeds 65536 bytes/);
+});
+
+/** Apply streamed updates: `text` replaces what is shown, `delta` trims optional tail and appends. */
+function shown(updates) {
+  return updates.reduce((text, update) => {
+    if (update === null) return text;
+    if (typeof update.text === "string") return update.text;
+    const base = update.trim ? text.slice(0, Math.max(0, text.length - update.trim)) : text;
+    return base + update.delta;
+  }, "");
+}
+
+/** The desktop's streaming redaction: known secrets plus pattern redaction, withholding a partial secret at the end. */
+function streamingRedact(secrets) {
+  return (text) => {
+    let redacted = secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
+    let withheld = 0;
+    for (const secret of secrets) {
+      for (let length = Math.min(redacted.length, secret.length - 1); length > withheld; length--) {
+        if (redacted.endsWith(secret.slice(0, length))) { withheld = length; break; }
+      }
+    }
+    redacted = redacted.slice(0, redacted.length - withheld);
+    return redactStreamingReasoning(redacted);
+  };
+}
+
+test("StreamingRedactor redacts long streams in linear work and starts with a text update", () => {
+  let work = 0;
+  const redact = streamingRedact(["SECRET-VALUE-0123456789"]);
+  const redactor = new StreamingRedactor({ redact: (text) => { work += text.length; return redact(text); } });
+  const chunks = [];
+  for (let index = 0; index < 20000; index++) chunks.push(`word${index % 97} `.padEnd(50, "."));
+  const updates = chunks.map((chunk) => redactor.push(chunk));
+  const full = chunks.join("");
+  assert.equal(typeof updates[0].text, "string");
+  assert.ok(updates.slice(1).every((update) => update === null || typeof update.delta === "string"));
+  assert.equal(shown(updates), redact(full));
+  assert.ok(work < full.length * 100, `redaction work ${work} is not linear in ${full.length}`);
+});
+
+test("StreamingRedactor never shows a secret split across chunks or window cuts", () => {
+  const secret = "SECRET-VALUE-0123456789";
+  const redact = streamingRedact([secret]);
+  const text = `${"filler text ".repeat(60)}key ${secret} and Bearer abcdefghijklmnop then ${"more words ".repeat(60)}`;
+  for (const size of [1, 3, 7, 50, 333]) {
+    const redactor = new StreamingRedactor({ redact });
+    const updates = [];
+    for (let index = 0; index < text.length; index += size) {
+      updates.push(redactor.push(text.slice(index, index + size)));
+      const visible = shown(updates);
+      assert.ok(!visible.includes("SECRET-VALUE"), `chunk size ${size} leaked the secret`);
+      assert.ok(!/abcdefgh/.test(visible), `chunk size ${size} leaked the bearer token`);
+    }
+    assert.equal(shown(updates), redact(text));
+  }
+});
+
+test("StreamingRedactor waits for visible text, replaces retroactively and handles snapshots", () => {
+  const redactor = new StreamingRedactor({ redact: streamingRedact(["SECRET-VALUE"]) });
+  assert.equal(redactor.push(""), null);
+  assert.equal(redactor.push("SECRET"), null);
+  assert.deepEqual(redactor.push("-VALUE is hidden"), { text: "[redacted] is hidden" });
+  const retro = new StreamingRedactor({ redact: redactStreamingReasoning });
+  assert.deepEqual(retro.push("Use Bearer ab"), { text: "Use Bearer [redacted]" });
+  // A short value turns out not to be a credential once the word ends.
+  assert.deepEqual(retro.push("c next"), { text: "Use Bearer abc next" });
+  const snapshots = new StreamingRedactor({ redact: redactStreamingReasoning });
+  assert.deepEqual(snapshots.pushSnapshot("First"), { text: "First" });
+  assert.equal(snapshots.pushSnapshot("First"), null);
+  assert.deepEqual(snapshots.pushSnapshot("First step"), { delta: " step" });
+  assert.deepEqual(snapshots.pushSnapshot("Other"), { text: "Other" });
+  snapshots.reset();
+  assert.deepEqual(snapshots.push("Fresh"), { text: "Fresh" });
+});
+
+test("StreamingRedactor keeps an unbroken credential hidden without unbounded re-redaction", () => {
+  let work = 0;
+  const redactor = new StreamingRedactor({ redact: (text) => { work += text.length; return redactStreamingReasoning(text); } });
+  const text = `Header Bearer ${"A".repeat(200_000)} after`;
+  const updates = [];
+  for (let index = 0; index < text.length; index += 100) updates.push(redactor.push(text.slice(index, index + 100)));
+  assert.equal(shown(updates), "Header Bearer [redacted] after");
+  assert.ok(work < text.length * 100, `redaction work ${work} is not linear in ${text.length}`);
+});
+
+test("StreamingRedactor handles punctuation-delimited tokens, tail-trim patches, long sk- tails, bounded spaces and surrogates", async () => {
+  // 1. Punctuation-delimited long runs stay linear in work.
+  let punctWork = 0;
+  const punct = new StreamingRedactor({ redact: (text) => { punctWork += text.length; return redactStreamingReasoning(text); } });
+  const punctText = Array.from({ length: 40 }, (_, i) => i % 2 === 0 ? `sk-${"a".repeat(1900)}!` : `token=${"b".repeat(1900)};`).join("");
+  const punctUpdates = [];
+  for (let i = 0; i < punctText.length; i += 1904) punctUpdates.push(punct.push(punctText.slice(i, i + 1904)));
+  assert.equal(shown(punctUpdates), redactStreamingReasoning(punctText));
+  assert.ok(punctWork < punctText.length * 100, `punctuation redaction work ${punctWork} exceeded linear bound`);
+
+  // 2. Repeated benign "token=x " after a committed prefix emits bounded tail patches, not full resends.
+  const redactor = new StreamingRedactor({ redact: redactStreamingReasoning });
+  const prefix = `${"word ".repeat(12_000)}`;
+  const updates = [redactor.push(prefix)];
+  for (let i = 0; i < 100; i++) {
+    for (const part of ["token", "=", "x", " "]) updates.push(redactor.push(part));
+  }
+  const full = prefix + "token=x ".repeat(100);
+  assert.equal(shown(updates), redactStreamingReasoning(full));
+  assert.ok(updates.slice(1).every((u) => u === null || u.text === undefined), "expected no full-text resends after prefix commit");
+  const wireBytes = updates.slice(1).reduce((sum, u) => sum + (u ? JSON.stringify(u).length : 0), 0);
+  assert.ok(wireBytes < 20_000, `expected bounded tail patches, got ${wireBytes} bytes`);
+
+  // 3. Long unbroken sk- suppression resumes immediately at non-token punctuation.
+  const skRedactor = new StreamingRedactor({ redact: redactStreamingReasoning });
+  const skText = `prefix sk-${"Z".repeat(3000)}).important_json_without_spaces\nend`;
+  const skUpdates = [];
+  for (let i = 0; i < skText.length; i += 97) skUpdates.push(skRedactor.push(skText.slice(i, i + 97)));
+  assert.equal(shown(skUpdates), "prefix [redacted]).important_json_without_spaces\nend");
+
+  // 4. Bounded whitespace keeps short multi-space assignments redacted without cross-window ambiguity.
+  const shortSpace = new StreamingRedactor({ redact: redactStreamingReasoning });
+  const shortSpaceText = `${"a ".repeat(200)}password${" ".repeat(20)}=SUPERSECRET999 done`;
+  const shortUpdates = [];
+  for (let i = 0; i < shortSpaceText.length; i += 17) {
+    shortUpdates.push(shortSpace.push(shortSpaceText.slice(i, i + 17)));
+    assert.ok(!shown(shortUpdates).includes("SUPERSECRET"));
+  }
+  assert.equal(shown(shortUpdates), `${"a ".repeat(200)}password${" ".repeat(20)}=[redacted] done`);
+  const wideSpace = new StreamingRedactor({ redact: redactStreamingReasoning });
+  const wideSpaceText = `password${" ".repeat(260)}=SUPERSECRET999 `;
+  for (let i = 0; i < wideSpaceText.length; i += 250) wideSpace.push(wideSpaceText.slice(i, i + 250));
+  assert.ok(wideSpace.text().length > 0);
+
+  // 5. UTF-16 surrogate pairs straddling slide cuts never produce lone surrogates.
+  const emoji = new StreamingRedactor({ redact: redactStreamingReasoning });
+  const emojiText = "😀".repeat(600);
+  const emojiUpdates = [];
+  for (let i = 0; i < emojiText.length; i += 3) emojiUpdates.push(emoji.push(emojiText.slice(i, i + 3)));
+  const emojiShown = shown(emojiUpdates);
+  assert.equal(emojiShown, emojiText);
+  assert.ok(!/[\uD800-\uDFFF]/.test(emojiShown.replace(/\p{Emoji_Presentation}|\p{Extended_Pictographic}|[\u{1F000}-\u{1FFFF}]/gu, "")));
+});
+
+test("boundedToolCalls preserves short fields, scales to 250+ parallel calls, handles toJSON=>undefined, __proto__, and redacts before slicing", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+
+  // 1,200 short fields + 1 oversized string should keep all short fields intact.
+  const manyFields = {
+    path: "dir/file.txt",
+    ...Object.fromEntries(Array.from({ length: 1200 }, (_, i) => [`k${i}`, `v${i}`])),
+    payload: "x".repeat(70_000),
+  };
+  const { event: savedMany } = await appendSessionEvent(session, {
+    type: "assistant", role: "assistant", content: "", tool_calls: [{ id: "m1", name: "editFile", args: manyFields }],
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(savedMany)) <= EVENT_LIMIT);
+  assert.equal(savedMany.tool_calls[0].args.k0, "v0");
+  assert.equal(savedMany.tool_calls[0].args.k1199, "v1199");
+  assert.ok(savedMany.tool_calls[0].args.payload.endsWith(TOOL_ARGS_MARKER));
+
+  // 250 parallel tool calls with 240-char path values still fit inside MAX_EVENT_BYTES.
+  const parallel = Array.from({ length: 250 }, (_, i) => ({
+    id: `c${i}`, name: "readFile", args: { path: `${"d/".repeat(115)}f${i}.ts` },
+  }));
+  const { event: savedParallel } = await appendSessionEvent(session, {
+    type: "assistant", role: "assistant", content: "", tool_calls: parallel,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(savedParallel)) <= EVENT_LIMIT);
+  assert.equal(savedParallel.tool_calls.length, 250);
+
+  // toJSON => undefined and __proto__ keys are safe.
+  const protoArgs = JSON.parse('{"__proto__":{"polluted":"nope"},"payload":"' + "z".repeat(70_000) + '"}');
+  const weirdCalls = [{ id: "w1", name: "custom", args: { ...protoArgs, special: { toJSON: () => undefined } } }];
+  const boundedWeird = boundedToolCalls(weirdCalls, (candidate) => Buffer.byteLength(JSON.stringify(candidate)) <= 4096);
+  assert.ok(Buffer.byteLength(JSON.stringify(boundedWeird)) <= 4096);
+  assert.equal(({}).polluted, undefined);
+
+  // Redaction happens BEFORE truncation across content, reasoning, and tool_calls cut points.
+  const cutSecret = "sk-cutsecret1234567890abcdef";
+  const secretEvent = await appendSessionEvent(session, {
+    type: "assistant", role: "assistant",
+    content: `${"a ".repeat(12_500)}${cutSecret} ${"a".repeat(50_000)}`,
+    reasoning: `${"b ".repeat(5_000)}${cutSecret} ${"b".repeat(30_000)}`,
+    tool_calls: [{ id: "s1", name: "writeFile", args: { path: "s.txt", content: `${"c ".repeat(5_000)}${cutSecret} ${"c".repeat(70_000)}` } }],
+  });
+  const serialized = JSON.stringify(secretEvent.event);
+  assert.ok(Buffer.byteLength(serialized) <= EVENT_LIMIT);
+  assert.doesNotMatch(serialized, /sk-cutsecret/);
 });

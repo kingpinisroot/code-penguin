@@ -214,3 +214,22 @@ test("large text and reasoning are complete live and explicitly bounded in the s
   assert.match(saved.reasoning, /reasoning truncated/);
   assert.ok(Buffer.byteLength(JSON.stringify(saved)) <= 65536);
 });
+
+test("run_status withholds dynamic secret prefixes truncated at target length", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-status-scrub-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const events = [];
+  const secret = "SECRET-DYNAMIC-TOKEN-9999";
+  const prefix = `${"d/".repeat(55)}SECRET-DYN`; // 120-char target ending mid-secret
+  const runtime = { ...runtimes.codex, async run(turn) {
+    await turn.onThread("fixture");
+    turn.onEvent({ type: "status", status: { phase: "tool_args", attempt: 1, maxAttempts: 1, toolName: "writeFile", target: prefix, bytes: 1024 } });
+    return { state: "completed", code: 0 };
+  } };
+  await runRuntimeChat({ runtime, prompt: "status", workspace: root, penguinHome: root, projectId: "project",
+    secrets: [secret], attachments: [], messageAttachments: [], signal: new AbortController().signal, claimSession: async () => {},
+    responseId: () => "id", send: (type, data) => events.push({ type, data }) });
+  const status = events.find(({ type }) => type === "run_status").data;
+  assert.equal(status.target, "d/".repeat(55));
+  assert.doesNotMatch(JSON.stringify(status), /SECRET-DYN/);
+});

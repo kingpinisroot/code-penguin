@@ -1,4 +1,6 @@
 import { isAbortError, ProviderNetworkError, ProviderResponseError } from "./errors.js";
+import type { ProviderStatus } from "./provider.js";
+import { redactSecretsInString } from "../sessions/index.js";
 
 export function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(timeoutMs);
@@ -105,5 +107,131 @@ export async function* readProviderEvents(response: Response, onActivity?: () =>
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
+  }
+}
+
+const TOOL_ARGS_STATUS_INTERVAL_MS = 250;
+const TOOL_ARGS_STATUS_BURST_BYTES = 8192;
+const TOOL_ARGS_STATUS_BURST_MS = 100;
+const TOOL_ARGS_PREFIX_CHARS = 512;
+const TOOL_NAME_LIMIT = 80;
+const TOOL_TARGET_LIMIT = 120;
+const MAX_TRACKED_TOOL_CALLS = 64;
+const MAX_SWITCH_BURST = 4;
+/** Only file tools expose a target; commands, bodies, headers and MCP arguments never do. */
+const TARGET_TOOLS = new Set(["writeFile", "editFile", "readFile", "listFiles"]);
+const PATH_FIELD = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+interface ToolCallProgress {
+  name: string;
+  startedAt: number;
+  bytes: number;
+  argPrefix: string;
+  /** undefined: not looked up yet; "": none available. */
+  target?: string;
+  lastEmitAt: number;
+  lastEmitBytes: number;
+  emitted: boolean;
+}
+
+function boundChars(value: string, limit: number): string {
+  if (value.length <= limit) return value;
+  const code = value.charCodeAt(limit - 1);
+  return value.slice(0, code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit);
+}
+
+export function sanitizeToolName(name: string): string {
+  return boundChars(redactSecretsInString(name.replace(CONTROL_CHARS, "").trim()), TOOL_NAME_LIMIT);
+}
+
+/** A redacted, bounded path preview from the start of a file tool's streamed JSON arguments. */
+export function toolTargetPreview(toolName: string, argPrefix: string): string | undefined {
+  if (!TARGET_TOOLS.has(toolName)) return undefined;
+  const match = PATH_FIELD.exec(argPrefix.slice(0, TOOL_ARGS_PREFIX_CHARS));
+  if (!match) return undefined;
+  let value = match[1];
+  try {
+    const parsed: unknown = JSON.parse(`"${value}"`);
+    if (typeof parsed === "string") value = parsed;
+  } catch {
+    // A partial or invalid escape keeps the raw text; it is still sanitized below.
+  }
+  const target = boundChars(redactSecretsInString(value.replace(CONTROL_CHARS, "")).trim(), TOOL_TARGET_LIMIT);
+  return target || undefined;
+}
+
+/**
+ * Throttled `tool_args` progress while a tool call's arguments stream, so a
+ * large writeFile is not silent. Bytes are counted per chunk; accumulated
+ * arguments are never re-measured. Progress never marks output visible, so a
+ * stream that drops mid-arguments can still be retried.
+ */
+export class ToolCallProgressTracker {
+  private readonly calls = new Map<number, ToolCallProgress>();
+  private lastKey: number | undefined;
+  private emittedAny = false;
+  private lastAnyEmitAt = 0;
+  private switchWindowStart = 0;
+  private switchCount = 0;
+
+  constructor(private readonly options: {
+    onStatus?: (status: ProviderStatus) => void;
+    attempt: number;
+    maxAttempts: number;
+    now?: () => number;
+  }) {}
+
+  /** Record the call's name as known so far and a streamed argument chunk. */
+  track(key: number, name: string | undefined, chunk: string | undefined): void {
+    const onStatus = this.options.onStatus;
+    if (!onStatus) return;
+    const now = this.options.now?.() ?? Date.now();
+    let entry = this.calls.get(key);
+    if (!entry) {
+      if (this.calls.size >= MAX_TRACKED_TOOL_CALLS) return;
+      entry = { name: "", startedAt: now, bytes: 0, argPrefix: "", lastEmitAt: 0, lastEmitBytes: 0, emitted: false };
+      this.calls.set(key, entry);
+    }
+    if (name && name !== entry.name) {
+      entry.name = name;
+      entry.target = undefined;
+    }
+    if (chunk) {
+      entry.bytes += Buffer.byteLength(chunk, "utf8");
+      if (entry.argPrefix.length < TOOL_ARGS_PREFIX_CHARS) {
+        entry.argPrefix += chunk.slice(0, TOOL_ARGS_PREFIX_CHARS - entry.argPrefix.length);
+      }
+    }
+    if (!entry.name || entry.bytes === 0) return;
+    if (now - this.switchWindowStart >= TOOL_ARGS_STATUS_INTERVAL_MS) {
+      this.switchWindowStart = now;
+      this.switchCount = 0;
+    }
+    const since = now - entry.lastEmitAt;
+    const switching = !entry.emitted || this.lastKey !== key;
+    const switchDue = !this.emittedAny ||
+      (switching && (this.switchCount < MAX_SWITCH_BURST || now - this.lastAnyEmitAt >= TOOL_ARGS_STATUS_INTERVAL_MS));
+    const due = switchDue || (entry.emitted && (since >= TOOL_ARGS_STATUS_INTERVAL_MS ||
+      (entry.bytes - entry.lastEmitBytes >= TOOL_ARGS_STATUS_BURST_BYTES && since >= TOOL_ARGS_STATUS_BURST_MS)));
+    if (!due) return;
+    const toolName = sanitizeToolName(entry.name);
+    if (!toolName) return;
+    if (entry.target === undefined) {
+      const target = toolTargetPreview(entry.name, entry.argPrefix);
+      if (target) entry.target = target;
+      else if (entry.argPrefix.length >= TOOL_ARGS_PREFIX_CHARS || !TARGET_TOOLS.has(entry.name)) entry.target = "";
+    }
+    if (this.emittedAny && switching && this.switchCount < MAX_SWITCH_BURST) this.switchCount++;
+    this.emittedAny = true;
+    this.lastAnyEmitAt = now;
+    entry.emitted = true;
+    entry.lastEmitAt = now;
+    entry.lastEmitBytes = entry.bytes;
+    this.lastKey = key;
+    onStatus({
+      phase: "tool_args", attempt: this.options.attempt, maxAttempts: this.options.maxAttempts, toolName,
+      ...(entry.target ? { target: entry.target } : {}), bytes: entry.bytes, elapsedMs: now - entry.startedAt,
+    });
   }
 }

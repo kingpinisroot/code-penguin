@@ -41,6 +41,7 @@ export function routeProviders(primary: ProviderTarget, fallbacks: ProviderTarge
             ...request, model,
             onDelta: request.onDelta && ((text) => { if (text) visible = true; request.onDelta!(text); }),
             onReasoning: request.onReasoning && ((text) => { if (text) visible = true; request.onReasoning!(text); }),
+            onReasoningDelta: request.onReasoningDelta && ((delta) => { if (delta) visible = true; request.onReasoningDelta!(delta); }),
           });
           request.signal?.throwIfAborted();
           active = target;
@@ -80,7 +81,7 @@ function retryDelay(attempt: number, backoffMs: number, error: unknown): number 
  * Tool calls run after a complete response, so retrying the HTTP request itself
  * cannot duplicate tool effects.
  */
-export async function retryProviderRequest<T>(run: (markVisible: () => void) => Promise<T>,
+export async function retryProviderRequest<T>(run: (markVisible: () => void, attempt: number, maxAttempts: number) => Promise<T>,
   retries: number, backoffMs: number, signal?: AbortSignal,
   sleep: (ms: number) => Promise<void> = (ms) => delay(ms, undefined, { signal }).then(() => undefined),
   onStatus?: (status: ProviderStatus) => void,
@@ -90,7 +91,7 @@ export async function retryProviderRequest<T>(run: (markVisible: () => void) => 
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     onStatus?.({ phase: "request", attempt: attempt + 1, maxAttempts });
-    try { return await run(() => { visible = true; }); }
+    try { return await run(() => { visible = true; }, attempt + 1, maxAttempts); }
     catch (error) {
       if (visible || signal?.aborted || !isRetryable(error)) throw error;
       if (attempt >= retries) {

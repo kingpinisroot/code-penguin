@@ -94,13 +94,37 @@ export interface LlmProviderTool {
 
 /** Coarse progress for the renderer while a provider request is in flight. */
 export interface ProviderStatus {
-  phase: "request" | "retry";
+  phase: "request" | "retry" | "tool_args";
   attempt: number;
   maxAttempts: number;
   /** Backoff before the next attempt (retry phase only). */
   delayMs?: number;
   /** Redacted failure reason (retry phase only). */
   message?: string;
+  /** Sanitized name of the tool whose arguments are streaming (tool_args phase only). */
+  toolName?: string;
+  /** Redacted path preview for file tools (tool_args phase only). */
+  target?: string;
+  /** Argument bytes received so far for this call (tool_args phase only). */
+  bytes?: number;
+  /** Time since this call's arguments started streaming (tool_args phase only). */
+  elapsedMs?: number;
+}
+
+/** Largest completion budget accepted from configuration or a request. */
+export const MAX_OUTPUT_TOKENS_LIMIT = 1_000_000;
+
+export function isValidMaxTokens(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_OUTPUT_TOKENS_LIMIT;
+}
+
+/** Throw unless `value` is undefined or a whole number of tokens in 1..MAX_OUTPUT_TOKENS_LIMIT. */
+export function validateMaxTokens(value: unknown, label = "maxTokens"): number | undefined {
+  if (value === undefined) return undefined;
+  if (!isValidMaxTokens(value)) {
+    throw new ConfigError(`${label} must be a whole number between 1 and ${MAX_OUTPUT_TOKENS_LIMIT}`);
+  }
+  return value;
 }
 
 export interface ChatRequest {
@@ -112,9 +136,13 @@ export interface ChatRequest {
   reasoningOptions?: ReasoningOptions;
   requireReasoningEffort?: boolean;
   signal?: AbortSignal;
+  /** Completion budget for this request; overrides the provider's configured value. */
+  maxTokens?: number;
   onDelta?: (content: string) => void;
   /** Bounded cumulative readable reasoning for the current response. */
   onReasoning?: (text: string) => void;
+  /** Readable reasoning as appended deltas; O(1) per chunk, unlike onReasoning snapshots. */
+  onReasoningDelta?: (delta: string) => void;
   /** Attempt/retry progress, so a slow or recovering request is not silent. */
   onStatus?: (status: ProviderStatus) => void;
 }
@@ -164,6 +192,8 @@ export interface ProviderSpec {
   apiKey?: string;
   /** Idle timeout for a provider stream, in milliseconds. */
   timeoutMs?: number;
+  /** Completion budget; providers omit it (or use their own default) when unset. */
+  maxTokens?: number;
 }
 
 export type EnvLike = Record<string, string | undefined>;

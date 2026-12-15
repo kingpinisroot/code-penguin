@@ -93,6 +93,8 @@ export interface AgentLoopOptions {
   projectContext?: ProjectContext;
   penguinHome?: string;
   temperature?: number;
+  /** Completion budget per provider request; unset leaves the provider's own setting. */
+  maxTokens?: number;
   reasoning?: ChatRequest["reasoning"];
   requireReasoningEffort?: boolean;
   goal?: string;
@@ -147,6 +149,8 @@ export interface AgentLoopOptions {
   onAssistantStart?: (turn: number) => void;
   onDelta?: (content: string, turn: number) => void;
   onReasoning?: (turn: number, text: string) => void;
+  /** Readable reasoning as appended deltas (O(1) per chunk). */
+  onReasoningDelta?: (turn: number, delta: string) => void;
   /** Provider attempt/retry progress. */
   onStatus?: (status: ProviderStatus) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
@@ -334,7 +338,7 @@ export interface HostToolContext {
 }
 
 export type HostToolParent = Pick<AgentLoopOptions, "provider" | "model" | "sources" | "memoryDirectory" | "agentSettings" |
-  "projectContext" | "penguinHome" | "temperature" | "reasoning" | "approveTool" | "mcpManager" | "env" | "allowedTools" |
+  "projectContext" | "penguinHome" | "temperature" | "maxTokens" | "reasoning" | "approveTool" | "mcpManager" | "env" | "allowedTools" |
   "onSubagentTranscript" | "signal"> & {
   workspace: string;
   permissionMode: PermissionMode;
@@ -624,11 +628,13 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         tools: toolSpecs.length > 0 ? toolSpecs : undefined,
         model: opts.model,
         temperature: opts.temperature,
+        ...(opts.maxTokens === undefined ? {} : { maxTokens: opts.maxTokens }),
         reasoning: opts.reasoning,
         requireReasoningEffort: opts.requireReasoningEffort,
         signal: opts.signal,
         onDelta: opts.onDelta ? (text) => { noteToken(); opts.onDelta?.(text, turns); } : undefined,
         onReasoning: opts.onReasoning ? (text) => { noteToken(); opts.onReasoning?.(turns, text); } : undefined,
+        onReasoningDelta: opts.onReasoningDelta ? (delta) => { noteToken(); opts.onReasoningDelta?.(turns, delta); } : undefined,
         onStatus: opts.onStatus,
       }).catch((error: unknown) => {
         if (!opts.signal?.aborted) {
@@ -1144,7 +1150,7 @@ function hostToolParent(ctx: ToolRunContext): HostToolParent {
   return {
     workspace: ctx.workspace, provider: ctx.provider, model: opts.model, sources: opts.sources,
     memoryDirectory: opts.memoryDirectory, agentSettings: opts.agentSettings, projectContext: opts.projectContext,
-    penguinHome: opts.penguinHome, temperature: opts.temperature, reasoning: opts.reasoning,
+    penguinHome: opts.penguinHome, temperature: opts.temperature, maxTokens: opts.maxTokens, reasoning: opts.reasoning,
     permissionMode: ctx.permissionMode, permissionEngine: ctx.permissions, sandboxManager: ctx.sandbox, hookManager: ctx.hooks,
     memoryManager: ctx.memory, approveTool: opts.approveTool, mcpManager: opts.mcpManager, env: opts.env,
     allowedTools: opts.allowedTools, onSubagentTranscript: opts.onSubagentTranscript, signal: opts.signal,
@@ -1204,6 +1210,7 @@ async function runSubagentTask(
       model: ctx.opts.model,
       maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
       temperature: ctx.opts.temperature,
+      maxTokens: ctx.opts.maxTokens,
       reasoning: ctx.opts.reasoning,
       ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
       permissionEngine: ctx.permissions,

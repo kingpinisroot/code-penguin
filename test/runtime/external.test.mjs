@@ -268,7 +268,12 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       });
       assert.equal(redacted.at(-1).data.code, 0);
       assert.doesNotMatch(JSON.stringify(redacted), /fixture-mcp-/);
-      assert.match(redacted.findLast(({ type }) => type === "message_reasoning").data.text, /\[redacted\]/);
+      // Streamed reasoning: `text` replaces what is shown, `delta` trims optional tail and appends.
+      const streamedReasoning = redacted.filter(({ type }) => type === "message_reasoning")
+        .reduce((shown, { data }) => typeof data.text === "string" ? data.text
+          : (data.trim ? shown.slice(0, Math.max(0, shown.length - data.trim)) : shown) + (data.delta ?? ""), "");
+      assert.match(streamedReasoning, /\[redacted\]/);
+      assert.doesNotMatch(streamedReasoning, /fixture-mcp-secret/);
     }
     const stopped = await run({ prompt: "Stop", session }, async ({ type }, events) => {
       if (type === "message_delta") {

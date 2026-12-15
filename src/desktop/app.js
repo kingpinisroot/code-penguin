@@ -1345,7 +1345,7 @@ function turnNotice(state, message) {
 
 function storageNotice(item) {
   const limited = [item.content, item.reasoning].some((value) =>
-    /\[(?:(?:response|reasoning) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value));
+    /\[(?:(?:response|reasoning|tool output) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value));
   return limited ? turnNotice("truncated", "The saved copy is incomplete because it reached the session size limit.") : null;
 }
 
@@ -1773,6 +1773,8 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
         appendActivity(block, tool.row, el, icon);
       }
       finishTool(tool, item.content, item.changes, item.display);
+      const warning = storageNotice(item);
+      if (warning) block.append(warning);
       openTools.delete(item.toolCallId);
     } else {
       const next = timeline[index + 1];
@@ -2753,6 +2755,26 @@ const toolPhases = {
   task: "Delegating to a helper…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
 };
 const toolPhase = (name) => toolPhases[name] ?? (name ? `Running ${name}…` : "Running a tool…");
+
+function toolArgsLabel({ toolName, target, bytes }) {
+  let label;
+  switch (toolName) {
+    case "writeFile": label = `Writing ${target || "file"}`; break;
+    case "editFile":
+    case "applyPatch": label = `Editing ${target || "file"}`; break;
+    case "readFile": label = `Reading ${target || "file"}`; break;
+    case "bash": label = "Preparing command"; break;
+    case "task":
+    case "delegate_task": label = "Preparing helper"; break;
+    default: label = `Preparing ${toolName || "tool"}`;
+  }
+  if (!Number.isFinite(bytes) || bytes <= 0) return label;
+  const size = bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024
+    ? `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${label}… ${size}`;
+}
+
 const tokenLabels = [["promptTokens", "Input"], ["completionTokens", "Output"], ["totalTokens", "Total"]];
 
 function usageTable(rows) {
@@ -3084,6 +3106,10 @@ function modelSettingsDialog(profile) {
   const contextWindow = field("Context window (tokens)", "contextWindow", "", {
     type: "number", min: 1, placeholder: "Not detected",
   });
+  const maxTokens = field("Max output tokens", "maxTokens", "", {
+    type: "number", min: 1, max: 1_000_000,
+    placeholder: profile.protocol === "anthropic" ? "Default (16,384)" : "Provider default",
+  });
   const mapping = profile.protocol === "anthropic" ? "output_config.effort" : "reasoning_effort";
   const control = field("Reasoning support", "mode", "automatic",
     { choices: [["automatic", "Automatic"], ["manual", "Manual"]] });
@@ -3113,6 +3139,7 @@ function modelSettingsDialog(profile) {
     nameInput.value = saved?.name ?? "";
     nameInput.placeholder = saved?.discovered?.name || formatModelName(modelInput.value);
     contextInput.value = saved?.contextWindow ?? "";
+    maxTokens.lastElementChild.value = saved?.maxTokens ?? "";
     contextInput.placeholder = advertised?.contextWindow
       ? `Detected: ${formatTokens.format(advertised.contextWindow)}`
       : "Not detected; enter a limit";
@@ -3130,7 +3157,7 @@ function modelSettingsDialog(profile) {
   showModel();
   modal(`Models for ${profile.label}`, "Save model settings", (form) =>
     save({ ...Object.fromEntries(form), mode: controlInput.value, kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
-    [model, id, name, contextWindow, control, detected, levels]);
+    [model, id, name, contextWindow, maxTokens, control, detected, levels]);
 }
 
 function editFallbacks() {
@@ -4171,9 +4198,17 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   function thinkingLabel(label = "Thinking…") {
     const item = el("span", undefined, "thinking");
     for (const _ of [0, 1, 2]) item.append(el("i"));
-    item.append(el("span", label));
+    item.append(el("span", label, "thinking-label"));
     return item;
   }
+  function showThinking(entry, label = "Thinking…") {
+    if (!entry || entry.text) return;
+    const current = entry.stage.querySelector(".thinking-label");
+    if (!current) entry.stage.replaceChildren(thinkingLabel(label));
+    else if (current.textContent !== label) current.textContent = label;
+  }
+  // Tool argument progress belongs to the latest response in this run.
+  const activePending = () => [...pending.values()].at(-1);
   function pendingEntry(id, turnId) {
     let entry = pending.get(id);
     if (!entry) {
@@ -4182,7 +4217,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       const stage = el("div", undefined, "pending-stage");
       stage.append(thinkingLabel());
       article.append(stage);
-      pending.set(id, entry = { turn, node: article, stage, text: "", reasoning: undefined, details: null });
+      pending.set(id, entry = {
+        turn, node: article, stage, details: null,
+        text: "", textReplaced: false, textDirtyFrom: undefined, renderedTextLen: 0, textPlainNode: null,
+        reasoning: "", reasoningReplaced: false, reasoningDirtyFrom: undefined, renderedReasoningLen: 0, reasoningPlainNode: null,
+      });
       append(article, turn);
     }
     return entry;
@@ -4190,7 +4229,58 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   // Streaming Markdown is re-parsed from the accumulated text, so coalesce
   // updates instead of doing that work on every provider delta.
   const RENDER_INTERVAL_MS = 80;
-  const PLAIN_REASONING_LIMIT = 40_000;
+  const PLAIN_REASONING_LIMIT = 12_000;
+  const PLAIN_ANSWER_LIMIT = 40_000;
+  // Keep the text node across paints. A snapshot invalidates the entire
+  // prefix even when more deltas arrive before the next paint, while a
+  // bounded tail trim only replaces from `dirtyFrom` to the end.
+  function applyStreamUpdate(current, data) {
+    if (typeof data.text === "string") return { value: data.text, replaced: true, dirtyFrom: undefined };
+    const delta = typeof data.delta === "string" ? data.delta : "";
+    const trim = Number.isInteger(data.trim) && data.trim > 0 ? data.trim : 0;
+    if (!trim) return { value: current + delta, replaced: false, dirtyFrom: undefined };
+    const cut = Math.max(0, current.length - trim);
+    return { value: current.slice(0, cut) + delta, replaced: false, dirtyFrom: cut };
+  }
+  function renderPlainStream(container, text, node, renderedLen, replaced, dirtyFrom) {
+    if (!replaced && node && dirtyFrom !== undefined && dirtyFrom <= renderedLen) {
+      const cut = Math.max(0, Math.min(dirtyFrom, node.length));
+      node.replaceData(cut, node.length - cut, text.slice(cut));
+      return node;
+    }
+    if (!replaced && node && text.length >= renderedLen) {
+      node.appendData(text.slice(renderedLen));
+      return node;
+    }
+    node = document.createTextNode(text);
+    container.replaceChildren(node);
+    return node;
+  }
+  function renderReasoning(entry) {
+    if (!entry.reasoning) {
+      entry.details?.remove();
+      entry.details = entry.reasoningPlainNode = null;
+      return;
+    }
+    const plain = entry.reasoning.length > PLAIN_REASONING_LIMIT;
+    if (!entry.details) {
+      entry.details = reasoningBlock(plain ? "" : entry.reasoning, { streaming: true });
+      entry.stage.before(entry.details);
+      if (!plain) return;
+    }
+    const body = entry.details.lastElementChild;
+    // Follow new text only while the reader is already at the bottom.
+    const follow = body.scrollHeight - body.clientHeight - body.scrollTop <= 8;
+    body.classList.toggle("chat-text", plain);
+    if (plain) {
+      entry.reasoningPlainNode = renderPlainStream(body, entry.reasoning, entry.reasoningPlainNode,
+        entry.renderedReasoningLen, entry.reasoningReplaced, entry.reasoningDirtyFrom);
+    } else {
+      entry.reasoningPlainNode = null;
+      body.replaceChildren(...markdown(entry.reasoning).childNodes);
+    }
+    if (follow) body.scrollTop = body.scrollHeight;
+  }
   let renderTimer = 0;
   let lastPaint = 0;
   function scheduleRender() {
@@ -4204,29 +4294,25 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       const scroll = $("scroll");
       const follow = visible() && followingChat(scroll);
       for (const entry of pending.values()) {
-        if (entry.text && entry.text !== entry.renderedText) {
-          renderChatContent(entry.stage, entry.text, true, true);
-          entry.renderedText = entry.text;
-        }
-        if (entry.reasoning !== undefined && entry.renderedReasoning !== entry.reasoning) {
-          if (!entry.details) {
-            entry.details = reasoningBlock(entry.reasoning, { streaming: true });
-            entry.stage.before(entry.details);
+        if (entry.textReplaced || entry.textDirtyFrom !== undefined || entry.text.length !== entry.renderedTextLen) {
+          const plain = entry.text.length > PLAIN_ANSWER_LIMIT;
+          entry.stage.classList.toggle("chat-text", plain);
+          if (plain) {
+            entry.textPlainNode = renderPlainStream(entry.stage, entry.text, entry.textPlainNode,
+              entry.renderedTextLen, entry.textReplaced, entry.textDirtyFrom);
           } else {
-            const body = entry.details.lastElementChild;
-            // The reasoning pane is its own scroll container. Follow new text
-            // only while the reader is already at its bottom.
-            const reasoningFollow = body.scrollHeight - body.clientHeight - body.scrollTop <= 8;
-            if (entry.reasoning.length > PLAIN_REASONING_LIMIT) {
-              // Very long streams are appended as text; the committed message
-              // is rendered as Markdown once the turn completes.
-              body.textContent = entry.reasoning;
-            } else {
-              body.replaceChildren(...markdown(entry.reasoning).childNodes);
-            }
-            if (reasoningFollow) body.scrollTop = body.scrollHeight;
+            entry.textPlainNode = null;
+            if (entry.text) renderChatContent(entry.stage, entry.text, true, true);
           }
-          entry.renderedReasoning = entry.reasoning;
+          entry.renderedTextLen = entry.text.length;
+          entry.textReplaced = false;
+          entry.textDirtyFrom = undefined;
+        }
+        if (entry.reasoningReplaced || entry.reasoningDirtyFrom !== undefined || entry.reasoning.length !== entry.renderedReasoningLen) {
+          renderReasoning(entry);
+          entry.renderedReasoningLen = entry.reasoning.length;
+          entry.reasoningReplaced = false;
+          entry.reasoningDirtyFrom = undefined;
         }
       }
       if (follow) scroll.scrollTop = scroll.scrollHeight;
@@ -4384,10 +4470,19 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         turns.model(turns.resolve(data.turnId), modelIdentity(null, data));
         if (visible()) { state.liveModel = data; renderModel(); }
       } else if (type === "run_status") {
-        if (data.phase === "retry") {
+        if (data.phase === "tool_args") {
+          const label = toolArgsLabel(data);
+          status.textContent = label;
+          status.dataset.state = "active";
+          const elapsed = Number.isFinite(data.elapsedMs) && data.elapsedMs >= 1000
+            ? ` · ${Math.floor(data.elapsedMs / 1000)}s` : "";
+          showThinking(activePending(), label + elapsed);
+        } else if (data.phase === "retry") {
+          showThinking(activePending());
           status.textContent = `Retrying in ${formatDuration(data.delayMs ?? 0)} · attempt ${Math.min(data.attempt + 1, data.maxAttempts)}/${data.maxAttempts}`;
           status.dataset.state = "retry";
         } else if (data.phase === "request") {
+          showThinking(activePending());
           status.textContent = data.attempt > 1
             ? `Requesting again · attempt ${data.attempt}/${data.maxAttempts}`
             : "Waiting for the model…";
@@ -4423,19 +4518,34 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         status.textContent = `${data.name} · ${display ? activityStatus(display) : data.status}`;
       } else if (type === "message_start") {
         status.textContent = "Waiting for the model…";
-        pendingEntry(data.responseId, data.turnId);
+        showThinking(pendingEntry(data.responseId, data.turnId));
       } else if (type === "message_reasoning") {
         status.textContent = "Thinking about the answer…";
         const entry = pendingEntry(data.responseId);
+        showThinking(entry);
         if (typeof data.text === "string" || typeof data.delta === "string") {
-          entry.reasoning = data.text ?? ((entry.reasoning ?? "") + data.delta);
+          const next = applyStreamUpdate(entry.reasoning, data);
+          entry.reasoningReplaced ||= next.replaced;
+          if (next.dirtyFrom !== undefined) {
+            entry.reasoningDirtyFrom = Math.min(entry.reasoningDirtyFrom ?? Infinity, next.dirtyFrom);
+          }
+          entry.reasoning = next.value;
           scheduleRender();
         }
       } else if (type === "message_delta") {
         status.textContent = "Writing the answer…";
         const entry = pendingEntry(data.responseId);
-        entry.text = data.text ?? entry.text + data.delta;
-        scheduleRender();
+        if (typeof data.text === "string" || typeof data.delta === "string") {
+          const next = applyStreamUpdate(entry.text, data);
+          entry.textReplaced ||= next.replaced;
+          if (next.dirtyFrom !== undefined) {
+            entry.textDirtyFrom = Math.min(entry.textDirtyFrom ?? Infinity, next.dirtyFrom);
+          }
+          entry.text = next.value;
+          // A later tool status may update or remove the label before the next paint.
+          if (!entry.text) showThinking(entry);
+          scheduleRender();
+        }
       } else if (type === "delta") {
         // Legacy text stream: consume it only when no identified message stream is active.
         if (pending.size <= (pending.has("delta") ? 1 : 0)) {
@@ -4469,6 +4579,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
             const tool = getTool({ id: data.toolCallId, name: data.name ?? data.display?.title }, turn);
             if (!tool.finished || data.display) finishTool(tool, data.content, data.changes, data.display);
             else workbench.artifact(tool.row, data.changes);
+            const warning = storageNotice(data);
+            if (warning) append(warning, turn);
           }
           status.textContent = "Waiting for the model…";
         } else {
@@ -4492,6 +4604,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           for (const call of data.toolCalls ?? []) getTool(call, turn, true);
         }
       } else if (type === "tool_start") {
+        activePending()?.stage.querySelector(".thinking")?.remove();
         const tool = getTool(data, turns.resolve(data.turnId), true);
         if (data.display) tool.update(data.display);
         else {

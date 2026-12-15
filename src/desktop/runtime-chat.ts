@@ -1,6 +1,6 @@
 import path from "node:path";
 import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, redactEvent, redactSecretsInString, redactStreamingReasoning,
-  type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
+  StreamingRedactor, type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
 import type { MainOptions } from "../cli.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
@@ -122,11 +122,11 @@ export async function runRuntimeChat(options: {
     }
     return redacted.slice(0, redacted.length - withheld);
   }
-  function scrubValue(value: unknown): unknown {
-    if (typeof value === "string") return scrub(value);
-    if (Array.isArray(value)) return value.map(scrubValue);
+  function scrubValue(value: unknown, streaming = false): unknown {
+    if (typeof value === "string") return scrub(value, streaming);
+    if (Array.isArray(value)) return value.map((item) => scrubValue(item, streaming));
     if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrub(key), scrubValue(item)]));
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrub(key, streaming), scrubValue(item, streaming)]));
     }
     return value;
   }
@@ -151,13 +151,20 @@ export async function runRuntimeChat(options: {
   }
   let answer = "";
   let reasoning = "";
+  let legacyTextLen = 0;
+  // Streamed text is redacted incrementally over a window longer than any secret: O(n), never a raw tail.
+  const streamOptions = {
+    redact: (text: string) => redactStreamingReasoning(scrub(text, true)),
+    lookback: () => Math.max(256, (activeSecrets()[0]?.length ?? 0) + 64),
+  };
+  const textStream = new StreamingRedactor(streamOptions);
+  const reasoningStream = new StreamingRedactor(streamOptions);
   let metadata: ResponseMetadata | undefined;
   let configuration: RuntimeConfiguration | undefined;
   const local = options.runtime.session === "local";
   let sessionId: string | undefined;
   let assistantEventIndex: number | undefined;
   let assistantCalls = new Map<string, { name: string; args: Record<string, unknown> }>();
-  let lastReasoning = "";
   let opened = false;
   let vendorTurnId: string | undefined;
   const handoff = options.handoff;
@@ -448,9 +455,11 @@ export async function runRuntimeChat(options: {
           const data = typeof event.data === "string" ? redactSecretsInString(scrub(event.data)) : scrubValue(event.data);
           send(event.name, data);
         }
-      } else if (event.type === "status") send("run_status", event.status);
+      } else if (event.type === "status") send("run_status", scrubValue(event.status, true));
       else if (event.type === "start") {
-        lastReasoning = "";
+        textStream.reset();
+        reasoningStream.reset();
+        legacyTextLen = 0;
         ensureTurn();
         send("message_start", { responseId: options.responseId(event.turn), sessionId, role: "assistant", turnId });
       } else if (event.type === "preview" && sessionId) {
@@ -481,15 +490,24 @@ export async function runRuntimeChat(options: {
         const responseId = options.responseId(event.turn ?? 1);
         if (local) {
           if (event.type === "text") {
-            send("delta", event.delta);
-            send("message_delta", { responseId, delta: event.delta });
+            const update = textStream.push(event.delta);
+            if (!update) return;
+            send("message_delta", { responseId, ...update });
+            if (update.text !== undefined) {
+              const rawDelta = update.text.slice(legacyTextLen);
+              legacyTextLen = update.text.length;
+              if (rawDelta) send("delta", rawDelta);
+            } else if (!update.trim) {
+              legacyTextLen += update.delta.length;
+              if (update.delta) send("delta", update.delta);
+            } else {
+              // Legacy append-only `delta` cannot trim backward; track length without emitting stale text.
+              legacyTextLen = Math.max(0, legacyTextLen - update.trim) + update.delta.length;
+            }
           } else {
-            const next = redactStreamingReasoning(event.delta);
-            if (next === lastReasoning) return;
-            const update = lastReasoning && next.startsWith(lastReasoning)
-              ? { delta: next.slice(lastReasoning.length) } : { text: next };
-            lastReasoning = next;
-            send("message_reasoning", { responseId, ...update });
+            // Older native builds sent cumulative snapshots; current ones send appended deltas.
+            const update = event.snapshot ? reasoningStream.pushSnapshot(event.delta) : reasoningStream.push(event.delta);
+            if (update) send("message_reasoning", { responseId, ...update });
           }
           return;
         }
@@ -497,10 +515,12 @@ export async function runRuntimeChat(options: {
         firstTokenMs ??= Date.now() - started;
         if (event.type === "text") {
           answer += event.delta;
-          send("message_delta", { responseId, text: redactStreamingReasoning(scrub(answer, true)) });
+          const update = textStream.push(event.delta);
+          if (update) send("message_delta", { responseId, ...update });
         } else {
           reasoning += event.delta;
-          send("message_reasoning", { responseId, text: redactStreamingReasoning(scrub(reasoning, true)) });
+          const update = reasoningStream.push(event.delta);
+          if (update) send("message_reasoning", { responseId, ...update });
         }
       } else if (event.type === "usage") {
         metadata = scrubValue(event.metadata) as ResponseMetadata;

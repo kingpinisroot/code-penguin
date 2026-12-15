@@ -16,6 +16,8 @@ import { responseVariants, selectedSessionEvents } from "./variants.js";
 import type { ReasoningMode } from "../llm/reasoning.js";
 import type { SourceReference } from "../sources.js";
 
+export { StreamingRedactor, type StreamingRedactorOptions, type StreamingRedactorUpdate } from "./streaming-redactor.js";
+
 export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
 /** Sidechat records (src/desktop/sidechat.ts), one `<sessionId>.json` per conversation, deleted with it. */
 export const SIDECHATS_DIR_NAME = "sidechats";
@@ -345,10 +347,10 @@ export function redactEvent(event: SessionEvent): SessionEvent {
   return out;
 }
 
-const AUTH_SECRET_RE = /(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+const AUTH_SECRET_RE = /(bearer\s{1,32})[A-Za-z0-9._~+/=-]{8,}/gi;
 const PROVIDER_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
 const ASSIGNED_SECRET_RE =
-  /((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s*[=:]\s*)(["']?)([^\s"',;]{6,})/gi;
+  /((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s{0,32}[=:]\s{0,32})(["']?)([^\s"',;]{6,})/gi;
 
 export function redactSecretsInString(s: string): string {
   return s
@@ -358,6 +360,47 @@ export function redactSecretsInString(s: string): string {
 }
 
 const REASONING_EVENT_MARKER = "\n…[reasoning truncated to fit the session event limit]";
+const RESPONSE_EVENT_MARKER = "\n…[response truncated to fit the session event limit]";
+const TOOL_OUTPUT_EVENT_MARKER = "\n…[tool output truncated to fit the session event limit]";
+const TOOL_ARGS_EVENT_MARKER = "\n…[tool arguments truncated to fit the session event limit]";
+const TOOL_ARGS_TRUNCATED_VALUE = "[tool arguments truncated to fit the session event limit]";
+/** Room tool calls keep in an event that also carries reasoning. */
+const TOOL_CALLS_RESERVED_BYTES = 24 * 1024;
+/** Short argument fields that identify a call in history and replay; trimmed last. */
+const TOOL_ARGS_METADATA_KEYS = new Set([
+  "path", "file", "command", "url", "uri", "query", "pattern", "agent", "runtime", "model", "title", "name", "id",
+  "include", "glob", "ref", "reason", "format",
+]);
+const TOOL_ARGS_MAX_DEPTH = 6;
+const TOOL_ARGS_NESTED_LIMIT = 512;
+const TOOL_ARGS_PATH_LIMIT = 256;
+
+/** Slice to at most `end` UTF-16 units without splitting a surrogate pair. */
+export function sliceUtf16Safe(value: string, end: number): string {
+  let cut = Math.max(0, Math.min(end, value.length));
+  if (cut > 0 && cut < value.length) {
+    const code = value.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut--;
+  }
+  return value.slice(0, cut);
+}
+
+/**
+ * The longest prefix of `value` that fits, followed by `marker`; `value`
+ * itself when it fits whole. Returns "" when not even the marker fits.
+ */
+export function boundedString(value: string, marker: string, fits: (candidate: string) => boolean): string {
+  if (fits(value)) return value;
+  if (!fits(marker)) return "";
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(sliceUtf16Safe(value, middle) + marker)) low = middle;
+    else high = middle - 1;
+  }
+  return sliceUtf16Safe(value, low) + marker;
+}
 
 /**
  * Keep as much reasoning as fits in one bounded session event. The truncation
@@ -372,18 +415,119 @@ function boundedReasoning(event: SessionEvent, limit: number): string {
   let high = source.length;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (fits(source.slice(0, middle) + REASONING_EVENT_MARKER)) low = middle;
+    if (fits(sliceUtf16Safe(source, middle) + REASONING_EVENT_MARKER)) low = middle;
     else high = middle - 1;
   }
-  return source.slice(0, low) + REASONING_EVENT_MARKER;
+  return sliceUtf16Safe(source, low) + REASONING_EVENT_MARKER;
+}
+
+type StoredToolCall = NonNullable<SessionEvent["tool_calls"]>[number];
+
+function capString(value: string, cap: number): string {
+  if (value.length <= cap) return value;
+  const candidate = sliceUtf16Safe(value, cap) + TOOL_ARGS_EVENT_MARKER;
+  return Buffer.byteLength(candidate) < Buffer.byteLength(value) ? candidate : value;
+}
+
+/**
+ * Copy `value`, capping string leaves longer than `cap`. Metadata fields keep
+ * at most `metadataCap` characters (Infinity keeps them whole).
+ */
+function capArgs(value: unknown, cap: number, metadataCap: number, depth = 0, key?: string): unknown {
+  if (typeof value === "string") {
+    if (key !== undefined && TOOL_ARGS_METADATA_KEYS.has(key)) {
+      return Number.isFinite(metadataCap) ? capString(value, metadataCap) : value;
+    }
+    return capString(value, cap);
+  }
+  if (depth >= TOOL_ARGS_MAX_DEPTH || !value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => capArgs(item, cap, metadataCap, depth + 1));
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .map(([name, item]) => [name, capArgs(item, cap, metadataCap, depth + 1, name)]));
+}
+
+function longestString(value: unknown, depth = 0): number {
+  if (typeof value === "string") return value.length;
+  if (depth >= TOOL_ARGS_MAX_DEPTH || !value || typeof value !== "object") return 0;
+  let longest = 0;
+  for (const item of Array.isArray(value) ? value : Object.values(value as Record<string, unknown>)) {
+    longest = Math.max(longest, longestString(item, depth + 1));
+  }
+  return longest;
+}
+
+/** Replace large nested (non-string) argument values with a visible placeholder. */
+function collapseNestedArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(args).map(([name, value]) => {
+    if (!value || typeof value !== "object") return [name, value];
+    const encoded = JSON.stringify(value);
+    return [name, encoded !== undefined && Buffer.byteLength(encoded) > TOOL_ARGS_NESTED_LIMIT
+      ? TOOL_ARGS_TRUNCATED_VALUE : value];
+  }));
+}
+
+function withArgs(calls: StoredToolCall[], args: Array<Record<string, unknown>>): StoredToolCall[] {
+  return calls.map((call, index) => ({ ...(call.id !== undefined ? { id: call.id } : {}), name: call.name, args: args[index] }));
+}
+
+/**
+ * Shrink tool-call arguments only as far as `fits` requires. Ids, names and
+ * short identifying fields (path, command, url, ...) are preserved first so
+ * history displays and replay stay accurate. Returns fresh objects; the
+ * caller's calls are never mutated. Events are redacted before this runs.
+ */
+export function boundedToolCalls(toolCalls: StoredToolCall[], fits: (candidate: StoredToolCall[]) => boolean): StoredToolCall[] {
+  if (fits(toolCalls)) return toolCalls;
+  const searchCap = (source: Array<Record<string, unknown>>, metadataCap: number) => {
+    const build = (cap: number) => withArgs(toolCalls, source.map((args) => capArgs(args, cap, metadataCap) as Record<string, unknown>));
+    let high = Math.max(0, ...source.map((args) => longestString(args)));
+    if (!fits(build(0))) return undefined;
+    let low = 0;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits(build(middle))) low = middle;
+      else high = middle - 1;
+    }
+    return build(low);
+  };
+  const original = toolCalls.map(({ args }) => args ?? {});
+  // Pass 1: cap long argument strings; identifying fields stay whole.
+  const capped = searchCap(original, Infinity);
+  if (capped) return capped;
+  // Pass 2: large nested objects and arrays become a visible placeholder.
+  const collapsed = original.map(collapseNestedArgs);
+  const flattened = searchCap(collapsed, Infinity);
+  if (flattened) return flattened;
+  // Pass 3: identifying fields are capped too, keeping a usable path.
+  const bounded = searchCap(collapsed, TOOL_ARGS_PATH_LIMIT);
+  if (bounded) return bounded;
+  // Last resort: reduce the largest argument objects to a marker, one call at a time.
+  const reduced = collapsed.map((args) => capArgs(args, 0, TOOL_ARGS_PATH_LIMIT) as Record<string, unknown>);
+  const order = reduced.map((args, index) => ({ index, size: Buffer.byteLength(JSON.stringify(args)) }))
+    .sort((a, b) => b.size - a.size);
+  for (const { index } of order) {
+    const args = original[index];
+    reduced[index] = {
+      ...(typeof args.path === "string" ? { path: sliceUtf16Safe(args.path, TOOL_ARGS_PATH_LIMIT) } : {}),
+      _truncated: TOOL_ARGS_EVENT_MARKER.trim(),
+    };
+    const candidate = withArgs(toolCalls, reduced);
+    if (fits(candidate)) return candidate;
+  }
+  for (const { index } of order) {
+    reduced[index] = { _truncated: true };
+    const candidate = withArgs(toolCalls, reduced);
+    if (fits(candidate)) return candidate;
+  }
+  return withArgs(toolCalls, reduced);
 }
 
 // A partial provider snapshot can end before a sensitive value reaches its normal redaction threshold.
 export function redactStreamingReasoning(text: string): string {
   return redactSecretsInString(text)
     .replace(/\bsk-[A-Za-z0-9_-]*$/i, "[redacted]")
-    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]*$/i, "$1[redacted]")
-    .replace(/((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s*[=:]\s*["']?)[^\s"',;]*$/i, "$1[redacted]");
+    .replace(/(bearer\s{1,32})[A-Za-z0-9._~+/=-]*$/i, "$1[redacted]")
+    .replace(/((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s{0,32}[=:]\s{0,32}["']?)[^\s"',;]*$/i, "$1[redacted]");
 }
 
 function eventToLine(event: SessionEvent): string {
@@ -668,23 +812,49 @@ export async function writeSessionEvents(
     const firstLine = lines.length;
     const encode = (event: SessionEvent) => {
       let line = JSON.stringify(event);
-      if (event.runtimeInterrupted !== undefined && event.content && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
-        // Reserve room for the visible reasoning marker before fitting the answer.
-        const marker = "\n…[response truncated to fit the session event limit]";
-        const base = { ...event, content: marker, reasoning: event.reasoning ? REASONING_EVENT_MARKER : undefined };
-        let low = 0;
-        let high = event.content.length;
-        while (low < high) {
-          const middle = Math.ceil((low + high) / 2);
-          if (Buffer.byteLength(JSON.stringify({ ...base, content: event.content.slice(0, middle) + marker })) <= MAX_EVENT_BYTES) low = middle;
-          else high = middle - 1;
+      // Model and tool output is bounded with visible markers; user and metadata events must fit as written.
+      if ((event.type === "assistant" || event.type === "tool") && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+        const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+        const reasoningMarker = () => event.reasoning ? REASONING_EVENT_MARKER : undefined;
+        if (event.type === "assistant" && event.tool_calls?.length) {
+          const calls = event.tool_calls;
+          if (size({ ...event, reasoning: reasoningMarker() }) > MAX_EVENT_BYTES || size(calls) > TOOL_CALLS_RESERVED_BYTES) {
+            // Tool calls use whatever the full answer and reasoning leave free, and at least
+            // the reserved room, so a large writeFile payload cannot wipe out the reasoning.
+            const others = { ...event, tool_calls: [] };
+            const free = MAX_EVENT_BYTES - size(others) + 2;
+            const reserved = Math.min(TOOL_CALLS_RESERVED_BYTES, MAX_EVENT_BYTES + 2 - size({
+              ...others, reasoning: reasoningMarker(), content: event.content ? RESPONSE_EVENT_MARKER : event.content,
+            }));
+            const budget = Math.max(free, reserved);
+            event.tool_calls = boundedToolCalls(calls, (candidate) => size(candidate) <= budget);
+            line = JSON.stringify(event);
+          }
         }
-        if (low < event.content.length) event.content = event.content.slice(0, low) + marker;
-        line = JSON.stringify(event);
-      }
-      if (event.reasoning && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
-        event.reasoning = boundedReasoning(event, MAX_EVENT_BYTES);
-        line = JSON.stringify(event);
+        if (event.content && size({ ...event, reasoning: reasoningMarker() }) > MAX_EVENT_BYTES) {
+          const marker = event.type === "tool" && event.runtimeInterrupted === undefined ? TOOL_OUTPUT_EVENT_MARKER : RESPONSE_EVENT_MARKER;
+          // Reserve room for the visible reasoning marker before fitting the answer.
+          const base = { ...event, reasoning: reasoningMarker() };
+          event.content = boundedString(event.content, marker, (content) => size({ ...base, content }) <= MAX_EVENT_BYTES);
+          line = JSON.stringify(event);
+        }
+        if (event.reasoning && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+          event.reasoning = boundedReasoning(event, MAX_EVENT_BYTES);
+          line = JSON.stringify(event);
+        }
+        if (event.type === "tool" && Array.isArray(event.activities) && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+          const activities = [...event.activities];
+          while (activities.length && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+            activities.pop();
+            event.activities = activities;
+            line = JSON.stringify(event);
+          }
+        }
+        if (event.type === "assistant" && event.tool_calls?.length && Buffer.byteLength(line) > MAX_EVENT_BYTES) {
+          event.tool_calls = boundedToolCalls(event.tool_calls,
+            (candidate) => size({ ...event, tool_calls: candidate }) <= MAX_EVENT_BYTES);
+          line = JSON.stringify(event);
+        }
       }
       if (Buffer.byteLength(line) > MAX_EVENT_BYTES) throw new Error(`Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`);
       return line;

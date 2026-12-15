@@ -14,6 +14,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { isReasoningMode, type ReasoningMode } from "../llm/reasoning.js";
 import { PROVIDER_ALIASES } from "../llm/registry.js";
+import { isValidMaxTokens, MAX_OUTPUT_TOKENS_LIMIT } from "../llm/provider.js";
 
 export const PENGUIN_CONFIG_FILE_NAME = "penguin.json";
 export const PROJECT_CONFIG_DIR = ".penguin";
@@ -34,6 +35,8 @@ export interface ModelConfig {
   reasoning?: ReasoningMode;
   /** Idle timeout for provider streams, in milliseconds. */
   timeoutMs?: number;
+  /** Completion budget (1..1,000,000 tokens). When unset, OpenAI-compatible requests omit it. */
+  maxTokens?: number;
   fallbacks?: Array<Omit<ModelConfig, "fallbacks" | "temperature" | "reasoning">>;
 }
 
@@ -388,13 +391,17 @@ function validateConfig(
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
       throw new ConfigError(`${source}: "model.timeoutMs" must be a positive integer`, source);
     }
+    const maxTokens = (model as ModelConfig).maxTokens;
+    if (maxTokens !== undefined && !isValidMaxTokens(maxTokens)) {
+      throw new ConfigError(`${source}: "model.maxTokens" must be an integer between 1 and ${MAX_OUTPUT_TOKENS_LIMIT}`, source);
+    }
     if (model.fallbacks !== undefined) {
       if (!Array.isArray(model.fallbacks) || model.fallbacks.length > 10) {
         throw new ConfigError(`${source}: "model.fallbacks" must contain up to 10 provider targets`, source);
       }
       for (const target of model.fallbacks) {
         if (!isPlainObject(target) || !target.provider ||
-            Object.keys(target).some((key) => !["provider", "baseUrl", "name", "apiKeyEnv", "timeoutMs"].includes(key))) {
+            Object.keys(target).some((key) => !["provider", "baseUrl", "name", "apiKeyEnv", "timeoutMs", "maxTokens"].includes(key))) {
           throw new ConfigError(`${source}: invalid fallback provider target`, source);
         }
         validateConfig({ model: target }, `${source}.model.fallbacks`);
@@ -730,7 +737,7 @@ export function untrustedProjectSettings(
   if (config.cost?.prices !== undefined) found.push("cost.prices");
   const model = config.model;
   if (model) {
-    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv", "fallbacks"] as const) {
+    for (const key of ["provider", "baseUrl", "name", "apiKeyEnv", "maxTokens", "timeoutMs", "fallbacks"] as const) {
       if (model[key] !== undefined) found.push(`model.${key}`);
     }
   }
