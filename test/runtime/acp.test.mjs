@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { acpActivities, acpAuthError, acpCatalog, acpConfiguration, acpElicitation, acpModels, acpOrchestratorTool, acpPermission, inside,
-  runAcpTurn } from "../../src/runtime/acp.ts";
+  runAcpTurn, trackAcpToolCall } from "../../src/runtime/acp.ts";
 import { defineRuntime } from "../../src/runtime/agent.ts";
 import { RuntimeRpcError } from "../../src/runtime/rpc.ts";
 import { runtimeActivityDisplay } from "../../src/core/tool-display.ts";
@@ -380,6 +380,204 @@ test("delegation tool matching is exact and fails closed on ambiguous OpenCode n
   assert.equal(acpOrchestratorTool({ title: "evil_delegate_task" }, { ...mcp, name: "evil" }), false,
     "non-reserved server names cannot be allowlisted");
   assert.equal(acpOrchestratorTool({}, mcp), false);
+});
+
+const orchestratorMcp = { name: "penguin_orchestrator", url: "http://127.0.0.1:1/x", token: "t", toolNames: ["orchestrator_capabilities", "delegate_task"] };
+
+test("Antigravity eager mcp_<server>_<tool> names match only when unambiguous", () => {
+  const mcp = orchestratorMcp;
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task" }, mcp), true);
+  assert.equal(acpOrchestratorTool({ title: "mcp_penguin_orchestrator_orchestrator_capabilities" }, mcp), true);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delete_all" }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "MCP_PENGUIN_ORCHESTRATOR_delegate_task" }, mcp), false);
+  for (const user of ["penguin", "PENGUIN", "penguin_orchestrator_delegate", "penguin-orchestrator", "penguin_orchestrator"]) {
+    assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task" }, mcp, [user]), false,
+      `a user server named ${user} could spell the single-underscore form`);
+    assert.equal(acpOrchestratorTool({ name: "penguin_orchestrator_delegate_task" }, mcp, [user]), false);
+  }
+  assert.equal(acpOrchestratorTool({ name: "bash", title: "Delegate",
+    _meta: { mcpServer: "penguin_orchestrator", mcpTool: "delegate_task" } }, mcp), false,
+  "a non-empty non-orchestrator tool.name fails closed even with orchestrator _meta");
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task" }, mcp, ["github"]), true);
+  assert.equal(acpOrchestratorTool({ name: "mcp__penguin_orchestrator__delegate_task" }, mcp, ["penguin"]), true);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", kind: "execute" }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", locations: [{ path: "/work/a" }] }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task",
+    _meta: { "opencode/child-session": { id: "c" } } }, mcp), false);
+});
+
+test("name must match; titles may be readable but never another MCP tool", () => {
+  const mcp = orchestratorMcp;
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "Delegate a task to Codex" }, mcp), true);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "penguin_orchestrator_delegate_task" }, mcp), true);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "mcp_github_search" }, mcp, ["github"]), false);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "github_create_issue" }, mcp, ["github"]), false);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "mcp_anything" }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "penguin_orchestrator_delete_all" }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task",
+    title: "mcp_penguin_orchestrator_orchestrator_capabilities" }, mcp), false, "a title naming the other delegation tool contradicts");
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "call_mcp_tool" }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "Delegate", title: "mcp_penguin_orchestrator_delegate_task" }, mcp), false);
+  assert.equal(acpOrchestratorTool({ title: "Delegate" }, mcp), false);
+});
+
+test("lazy call_mcp_tool matches only the exact orchestrator server and tool without conflicting keys", () => {
+  const mcp = orchestratorMcp;
+  const lazy = (rawInput, extra = {}) => acpOrchestratorTool({ name: "call_mcp_tool", title: "call_mcp_tool", kind: "other", rawInput, ...extra }, mcp,
+    ["github"]);
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task", Arguments: { task: "x" } }), true);
+  assert.equal(lazy({ serverName: "penguin_orchestrator", toolName: "orchestrator_capabilities" }), true);
+  assert.equal(lazy({ server: "penguin_orchestrator", tool: "delegate_task" }), true);
+  assert.equal(acpOrchestratorTool({ title: "call_mcp_tool", rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } }, mcp), true);
+  assert.equal(acpOrchestratorTool({ name: "call_mcp_tool", title: "Delegating to Codex",
+    rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } }, mcp), true, "a readable title is fine");
+  assert.equal(lazy({ ServerName: "github", ToolName: "delegate_task" }), false, "wrong server");
+  assert.equal(lazy({ ServerName: "Penguin_Orchestrator", ToolName: "delegate_task" }), false, "case variants are not exact");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "bash" }), false, "non-orchestrator tool");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator" }), false, "missing tool");
+  assert.equal(lazy({}), false);
+  assert.equal(lazy(undefined), false);
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", serverName: "github", ToolName: "delegate_task" }), false, "server keys disagree");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task", tool: "orchestrator_capabilities" }), false,
+    "tool keys disagree");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", server: 7, ToolName: "delegate_task" }), false, "non-text duplicate keys fail closed");
+  assert.equal(acpOrchestratorTool({ name: "call_mcp_tool", rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } },
+    { ...mcp, toolNames: ["orchestrator_capabilities"] }), false, "only this turn's advertised tools");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task" }, { kind: "execute" }), false);
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task" }, { title: "mcp_github_search" }), false,
+    "a title naming another MCP tool fails closed");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task" },
+    { _meta: { "opencode/child-session": { id: "c" } } }), false);
+  // _meta and rawInput must agree.
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task" },
+    { _meta: { mcpServer: "penguin_orchestrator", mcpTool: "delegate_task" } }), true);
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task" },
+    { _meta: { mcpServer: "penguin_orchestrator", mcpTool: "orchestrator_capabilities" } }), false);
+  assert.equal(lazy({ ServerName: "github", ToolName: "search" },
+    { _meta: { mcpServer: "penguin_orchestrator", mcpTool: "delegate_task" } }), false, "rawInput cannot be overridden by _meta");
+  assert.equal(lazy({ ServerName: "penguin_orchestrator", ToolName: "delegate_task" },
+    { _meta: { mcpServer: "github", mcpTool: "delegate_task" } }), false, "_meta cannot be overridden by rawInput");
+  // The lazy bridge is recognised by its name, or by its title only when the name is empty.
+  assert.equal(acpOrchestratorTool({ name: "mcp_penguin_orchestrator_delegate_task", title: "call_mcp_tool",
+    rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } }, mcp), false);
+  assert.equal(acpOrchestratorTool({ name: "Delegate", title: "call_mcp_tool",
+    rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } }, mcp), false);
+  // A lazy call must name its target in its own arguments; `_meta` alone is not enough.
+  assert.equal(acpOrchestratorTool({ name: "call_mcp_tool", _meta: { mcpServer: "penguin_orchestrator", mcpTool: "delegate_task" } }, mcp),
+    false);
+  assert.equal(acpOrchestratorTool({ name: "Delegating", title: "call_mcp_tool",
+    _meta: { mcpServer: "penguin_orchestrator", mcpTool: "delegate_task" } }, mcp), false);
+});
+
+test("permission requests are read with their announced tool call and fail closed on contradictions", async () => {
+  const auto = profile({ autoAllow: () => true });
+  const asked = [];
+  const turn = { cwd: "/work", policy: "workspace-write", signal: new AbortController().signal, canEdit: async () => true,
+    approve: async (value) => { asked.push(value.tool); return false; }, orchestratorMcp,
+    mcpServers: [{ type: "http", name: "github", url: "https://mcp.github.test/", headers: [] }] };
+  const ask = (toolCall, prior) => acpPermission(auto, turn, { toolCall, options }, () => true, prior).then(chosen);
+  const eager = { name: "mcp_penguin_orchestrator_delegate_task", kind: "other" };
+  assert.equal(await ask({ toolCallId: "a", title: "Delegate" }, eager), "once");
+  assert.equal(await ask({ toolCallId: "a", title: "Delegate" }), "once", "readable titles alone are auto-allowed by the profile, not as delegation");
+  assert.equal(await ask({ toolCallId: "a", title: "call_mcp_tool" },
+    { name: "call_mcp_tool", rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } }), "once");
+  assert.deepEqual(asked, []);
+  // Contradictions: never matched as delegation, and MCP-looking views stay gated.
+  assert.equal(await ask({ name: "mcp_penguin_orchestrator_delegate_task" }, { name: "mcp_github_search" }), "reject");
+  assert.equal(await ask({ name: "mcp_penguin_orchestrator_delegate_task", kind: "other" }, { ...eager, kind: "execute" }), "reject");
+  assert.equal(await ask({ name: "mcp_penguin_orchestrator_delegate_task" }, { ...eager, locations: [{ path: "/work/a" }] }), "reject");
+  assert.equal(await ask({ title: "call_mcp_tool", rawInput: { ServerName: "github", ToolName: "delegate_task" } },
+    { name: "call_mcp_tool", rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task" } }), "reject");
+  assert.equal(await ask({ title: "Delegate", _meta: { mcpServer: "penguin_orchestrator", mcpTool: "delegate_task" } },
+    { _meta: { mcpServer: "github", mcpTool: "delegate_task" } }), "reject");
+  assert.equal(await ask({ title: "Delegate", _meta: { "opencode/child-session": { id: "ses-child" } } }, eager), "reject",
+    "child-session requests are never supplemented");
+  assert.equal(asked.length, 6);
+  // User MCP tools stay gated even when only the announced call says so, and in every Antigravity form.
+  asked.length = 0;
+  assert.equal(await ask({ title: "Search", kind: "other" }, { name: "mcp_github_search" }), "reject");
+  assert.equal(await ask({ title: "mcp_github_search", kind: "other" }), "reject");
+  assert.equal(await ask({ name: "mcp_github_search", kind: "other" }), "reject");
+  assert.equal(await ask({ title: "call_mcp_tool", kind: "other", rawInput: { ServerName: "github", ToolName: "search" } }), "reject");
+  assert.equal(await ask({ name: "call_mcp_tool", kind: "other", rawInput: { ServerName: "penguin_orchestrator", ToolName: "delete_all" } }),
+    "reject");
+  assert.equal(asked.length, 5);
+});
+
+test("parent tool calls are tracked by ID with bounded FIFO eviction and incremental merges", async () => {
+  const calls = new Map();
+  trackAcpToolCall(calls, { toolCallId: "a", name: "call_mcp_tool", kind: "other" });
+  trackAcpToolCall(calls, { toolCallId: "a", title: "Calling", rawInput: { ServerName: "penguin_orchestrator" }, _meta: { x: 1 } });
+  trackAcpToolCall(calls, { toolCallId: "a", name: "", rawInput: {}, _meta: { y: 2 } });
+  assert.deepEqual(calls.get("a"), { name: "call_mcp_tool", kind: "other", title: "Calling", rawInput: { ServerName: "penguin_orchestrator" },
+    _meta: { x: 1, y: 2 } });
+  trackAcpToolCall(calls, { title: "no id" });
+  assert.equal(calls.size, 1);
+  for (let index = 0; index < 5; index++) trackAcpToolCall(calls, { toolCallId: `c${index}`, name: "n" }, 3);
+  assert.deepEqual([...calls.keys()], ["c2", "c3", "c4"]);
+  trackAcpToolCall(calls, { toolCallId: "c2", title: "updated" }, 3);
+  assert.deepEqual([...calls.keys()], ["c2", "c3", "c4"], "updates do not evict");
+  // Limit <= 0 clamps safely to 1 instead of looping infinitely.
+  const clamped = new Map();
+  trackAcpToolCall(clamped, { toolCallId: "x", name: "a" }, 0);
+  trackAcpToolCall(clamped, { toolCallId: "y", name: "b" }, -5);
+  assert.deepEqual([...clamped.keys()], ["y"]);
+
+  // Sticky contradiction, sticky MCP taint, accumulated locations and historical title conflicts all fail closed.
+  const tainted = new Map();
+  trackAcpToolCall(tainted, { toolCallId: "m", name: "mcp_github_search", kind: "read", locations: [{ path: "/work/a" }] });
+  trackAcpToolCall(tainted, { toolCallId: "m", name: "mcp_penguin_orchestrator_delegate_task", kind: "other", title: "Delegate" });
+  const asked = [];
+  const turn = { cwd: "/work", policy: "workspace-write", signal: new AbortController().signal, canEdit: async () => true,
+    approve: async (req) => { asked.push(req.tool); return false; }, orchestratorMcp,
+    mcpServers: [{ type: "http", name: "github", url: "https://mcp.github.test/", headers: [] }] };
+  const auto = profile({ autoAllow: () => true });
+  assert.equal(chosen(await acpPermission(auto, turn, { toolCall: { title: "Delegate", kind: "read" }, options },
+    () => true, tainted.get("m"))), "reject", "overwritten MCP name still blocks autoAllow and orchestrator matching");
+  assert.equal(asked.length, 1);
+
+  const histTitle = new Map();
+  trackAcpToolCall(histTitle, { toolCallId: "t", title: "mcp_github_search", kind: "other" });
+  trackAcpToolCall(histTitle, { toolCallId: "t", name: "mcp_penguin_orchestrator_delegate_task", title: "Delegate" });
+  assert.equal(chosen(await acpPermission(auto, turn, { toolCall: { title: "Delegate", kind: "other" }, options },
+    () => true, histTitle.get("t"))), "reject", "historical MCP title cannot be laundered away by a later update");
+
+  const located = new Map();
+  trackAcpToolCall(located, { toolCallId: "l", name: "mcp_penguin_orchestrator_delegate_task", locations: [{ path: "/work/a" }] });
+  trackAcpToolCall(located, { toolCallId: "l", locations: [] });
+  assert.equal(located.get("l").locations.length, 1, "prior locations are preserved across empty updates");
+});
+
+test("a turn correlates permission requests with announced parent tool calls only", async (t) => {
+  const { cwd, entries } = await fixture(t);
+  const asked = [];
+  const { result } = await runTurn(childRuntime({ autoAllow: () => false }), cwd, "orchestrator-correlated", {
+    orchestratorMcp: { ...orchestratorMcp, token: "c".repeat(64) },
+    mcpServers: [{ type: "http", name: "github", url: "https://mcp.github.test/", headers: [] }],
+    approve: async (request) => { asked.push(request.tool); return false; } });
+  assert.equal(result.state, "completed", result.error);
+  assert.deepEqual((await entries()).find((entry) => entry.outcomes).outcomes, { eager: "once", lazy: "once", renamed: "reject",
+    userMcp: "reject", childOnly: "reject", fromChild: "reject" });
+  assert.equal(asked.length, 4);
+});
+
+test("activities recognise Antigravity MCP names and lazy calls", () => {
+  const map = acpActivities({ label: "Fixture" }, ["github", "penguin", "penguin_orchestrator"]);
+  const eager = map({ toolCallId: "a", name: "mcp_github_search_issues", kind: "other", rawInput: { q: "bug" } });
+  assert.deepEqual([eager.details.kind, eager.details.server, eager.details.tool], ["mcpToolCall", "github", "search_issues"]);
+  const double = map({ toolCallId: "b", name: "mcp__github__search", kind: "other" });
+  assert.deepEqual([double.details.server, double.details.tool], ["github", "search"]);
+  const longest = map({ toolCallId: "c", name: "penguin_orchestrator_delegate_task", kind: "other" });
+  assert.deepEqual([longest.details.server, longest.details.tool], ["penguin_orchestrator", "delegate_task"]);
+  const titled = map({ toolCallId: "d", title: "mcp_penguin_orchestrator_delegate_task", kind: "other" });
+  assert.deepEqual([titled.details.server, titled.details.tool], ["penguin_orchestrator", "delegate_task"]);
+  const lazy = map({ toolCallId: "e", name: "call_mcp_tool", kind: "other",
+    rawInput: { ServerName: "github", ToolName: "search", Arguments: { q: "x" } } });
+  assert.deepEqual([lazy.details.server, lazy.details.tool, lazy.details.arguments], ["github", "search", { q: "x" }]);
+  const unknown = map({ toolCallId: "f", name: "call_mcp_tool", kind: "other", rawInput: { ServerName: "other", ToolName: "x" } });
+  assert.equal(unknown.details, undefined);
+  const readable = map({ toolCallId: "g", title: "github_search", kind: "other" });
+  assert.equal(readable.details, undefined, "titles are trusted only for explicit MCP forms");
 });
 
 test("acpPermission keeps user MCP tools gated even when autoAllow is enabled and strips reserved user servers without orchestrator", async (t) => {

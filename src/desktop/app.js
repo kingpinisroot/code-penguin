@@ -3694,9 +3694,9 @@ function approve(data, view, expired) {
     panel.append(el("p", error.message));
   }
   const controls = el("div", undefined, "row-actions");
-  async function decide(allow) {
+  async function decide(allow, rememberChoice = remember) {
     if (allow && (!valid || !panel.reportValidity())) return;
-    const payload = { id: data.id, runId: view.id, allow, remember: allow && remember };
+    const payload = { id: data.id, runId: view.id, allow, remember: allow && Boolean(rememberChoice) };
     if (allow && (input || elicitation && !urlMode)) {
       payload[input ? "answers" : "content"] = Object.fromEntries(Array.from(fields, ([key, read]) => [key, read()]));
     }
@@ -3711,7 +3711,13 @@ function approve(data, view, expired) {
       for (const child of controls.children) child.disabled = false;
     }
   }
-  controls.append(button(input || elicitation ? "Decline" : "Deny", () => decide(false)));
+  controls.append(button(input || elicitation ? "Decline" : "Deny", () => decide(false, false)));
+  if (valid && !input && !elicitation && !remember && data.canRemember === true) {
+    const allowRun = button("Allow for this run", () => decide(true, true));
+    allowRun.dataset.action = "allow-run";
+    allowRun.title = "Remember this tool or command for this run only. Never saved to disk.";
+    controls.append(allowRun);
+  }
   if (valid) controls.append(button(remember ? "Always allow" : input ? "Send answers" : urlMode ? "Confirm" :
     elicitation ? "Submit" : "Allow once", () => decide(true), "primary"));
   panel.onsubmit = (event) => { event.preventDefault(); };

@@ -12,7 +12,7 @@ import { runtimeActivityDisplay, type RuntimeActivityDetails } from "../core/too
 import { redactSecretsInString } from "../sessions/index.js";
 import type { RuntimeConfiguration, RuntimeEvent, RuntimeMcpHttpServer, RuntimeModel, RuntimeOrchestratorMcp, RuntimePolicy, RuntimeTerminal,
   RuntimeTurn } from "./agent.js";
-import { isOrchestratorTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
+import { isOrchestratorTool, isReservedOrchestratorName, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, RuntimeRpcError, runtimeRpc, string,
   type RpcObject, type RuntimeEnvironment } from "./rpc.js";
 
@@ -212,11 +212,42 @@ const MCP_NAME_FORMS = [(server: string, tool: string) => `mcp__${server}__${too
   (server: string, tool: string) => `${server}/${tool}`, (server: string, tool: string) => `${server}.${tool}`,
   (server: string, tool: string) => `${server}:${tool}`, (server: string, tool: string) => `${server}: ${tool}`];
 
+/** Antigravity's lazy MCP bridge tool: the target server and tool are in its arguments. */
+const LAZY_MCP_TOOL = "call_mcp_tool";
+const LAZY_SERVER_KEYS = ["ServerName", "serverName", "server"] as const;
+const LAZY_TOOL_KEYS = ["ToolName", "toolName", "tool"] as const;
+
+/** One value from several equivalent keys; `conflict` when present keys disagree. */
+function agreed(source: RpcObject, keys: readonly string[], ignoreEmpty = false): { value: string; conflict: boolean } {
+  const present = keys.filter((key) => source[key] !== undefined).map((key) => string(source[key]));
+  const values = new Set(ignoreEmpty ? present.filter(Boolean) : present);
+  return values.size > 1 ? { value: "", conflict: true } : { value: [...values][0] ?? "", conflict: false };
+}
+
+/** The MCP server and tool a tool call names in `_meta` (direct or nested). */
+function metaTarget(value: unknown): { server: string; tool: string; conflict: boolean } {
+  const meta = object(value);
+  const server = agreed({ a: meta.mcpServer, b: object(meta.mcp).server }, ["a", "b"], true);
+  const tool = agreed({ a: meta.mcpTool, b: object(meta.mcp).tool }, ["a", "b"], true);
+  return { server: server.value, tool: tool.value, conflict: server.conflict || tool.conflict };
+}
+
+/** The MCP server and tool a lazy `call_mcp_tool` call names in its arguments. */
+function lazyTarget(value: unknown): { server: string; tool: string; conflict: boolean } {
+  const input = object(value);
+  const server = agreed(input, LAZY_SERVER_KEYS);
+  const tool = agreed(input, LAZY_TOOL_KEYS);
+  return { server: server.value, tool: tool.value, conflict: server.conflict || tool.conflict };
+}
+
 /**
  * Whether a permission request is for this turn's own delegation tools: the
  * exact orchestrator server and one of its exact tool names. Child sessions
- * and look-alike names never match. OpenCode's `<server>_<tool>` form is only
- * trusted when no user MCP server name could produce the same string.
+ * and look-alike names never match. Underscore forms (OpenCode's
+ * `<server>_<tool>`, Antigravity's `mcp_<server>_<tool>`) are only trusted
+ * when no user MCP server name could produce the same string. Antigravity's
+ * lazy `call_mcp_tool` matches only when its arguments name the exact server
+ * and tool without contradiction.
  */
 export function acpOrchestratorTool(tool: RpcObject, orchestrator: RuntimeOrchestratorMcp | undefined,
   userServers: readonly string[] = []): boolean {
@@ -229,25 +260,177 @@ export function acpOrchestratorTool(tool: RpcObject, orchestrator: RuntimeOrches
   const kind = string(tool.kind);
   if (kind && kind !== "other") return false;
   if (array(tool.locations).length > 0) return false;
-  const directServer = string(meta.mcpServer);
-  const nestedServer = string(object(meta.mcp).server);
-  const directTool = string(meta.mcpTool);
-  const nestedTool = string(object(meta.mcp).tool);
-  if ((directServer && nestedServer && directServer !== nestedServer) || (directTool && nestedTool && directTool !== nestedTool)) {
-    return false;
+  const named = metaTarget(meta);
+  if (named.conflict) return false;
+  const toolName = string(tool.name);
+  const toolTitle = string(tool.title);
+  // Lazy call: the arguments name the target, and every present key must agree.
+  let lazy: string | undefined;
+  if (toolName === LAZY_MCP_TOOL || (!toolName && toolTitle === LAZY_MCP_TOOL)) {
+    const target = lazyTarget(tool.rawInput);
+    if (target.conflict) return false;
+    if (target.server || target.tool) {
+      if (target.server !== server || !isOrchestratorTool(target.tool) || !allowedTools.includes(target.tool)) return false;
+      lazy = target.tool;
+    }
   }
-  const metaServer = directServer || nestedServer;
-  const metaTool = directTool || nestedTool;
-  if (metaServer || metaTool) return metaServer === server && isOrchestratorTool(metaTool) && allowedTools.includes(metaTool);
   const lowerServer = server.toLowerCase();
-  const underscore = !userServers.some((name) => {
+  const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "_");
+  const others = new Set<string>();
+  for (const name of userServers) {
     const lower = name.toLowerCase();
-    return lower !== lowerServer && `${lowerServer}_`.startsWith(`${lower}_`);
-  });
-  const forms = new Set(allowedTools.flatMap((name) => [...MCP_NAME_FORMS.map((form) => form(server, name)),
-    ...(underscore ? [`${server}_${name}`] : [])]));
-  const names = [string(tool.title), string(tool.name)].filter(Boolean);
-  return names.length > 0 && names.every((name) => forms.has(name));
+    const norm = normalize(name);
+    if (lower) others.add(lower);
+    if (norm) others.add(norm);
+  }
+  // A user server whose normalized/underscore-joined name could spell this form makes it ambiguous.
+  const unambiguous = (form: string, prefix: string) => {
+    const lowerForm = form.toLowerCase();
+    for (const name of others) if (lowerForm.startsWith(`${prefix}${name}_`)) return false;
+    return true;
+  };
+  const forms = new Map<string, string>();
+  for (const name of allowedTools) {
+    for (const form of MCP_NAME_FORMS) forms.set(form(server, name), name);
+    if (unambiguous(`${server}_${name}`, "")) forms.set(`${server}_${name}`, name);
+    if (unambiguous(`mcp_${server}_${name}`, "mcp_")) forms.set(`mcp_${server}_${name}`, name);
+  }
+  const resolve = (value: string) => value === LAZY_MCP_TOOL ? lazy : forms.get(value);
+  // The lazy bridge counts as MCP-looking: it matches only through its own arguments.
+  const mcpLooking = (value: string) => value === LAZY_MCP_TOOL || /^mcp_/i.test(value) ||
+    matchesMcpServerPrefix(value, [...userServers, server]);
+  if (named.server || named.tool) {
+    if (named.server !== server || !isOrchestratorTool(named.tool) || !allowedTools.includes(named.tool)) return false;
+    if (lazy && lazy !== named.tool) return false;
+    if (toolName && resolve(toolName) !== named.tool) return false;
+    // Display titles may be anything readable, never another MCP tool's name.
+    if (toolTitle) {
+      const resolved = resolve(toolTitle);
+      if (resolved ? resolved !== named.tool : mcpLooking(toolTitle)) return false;
+    }
+    return true;
+  }
+  if (toolName) {
+    const resolved = resolve(toolName);
+    if (!resolved) return false;
+    if (!toolTitle || toolTitle === toolName) return true;
+    const titled = resolve(toolTitle);
+    if (titled) return titled === resolved;
+    return !mcpLooking(toolTitle);
+  }
+  return Boolean(toolTitle && resolve(toolTitle));
+}
+
+/** Bounded per-turn record of parent tool calls, keyed by `toolCallId`. */
+const MAX_TRACKED_CALLS = 256;
+
+interface TrackedCallMeta {
+  contradicted: boolean;
+  names: Set<string>;
+  titles: Set<string>;
+  wasMcp: boolean;
+}
+
+const trackedCallMeta = new WeakMap<RpcObject, TrackedCallMeta>();
+
+function hasMcpIndicator(item: RpcObject): boolean {
+  const meta = object(item._meta);
+  return [string(item.title), string(item.name)].some((value) => /^mcp_/i.test(value) || value === LAZY_MCP_TOOL)
+    || Boolean(string(meta.mcpServer) || object(meta.mcp).server);
+}
+
+/**
+ * Fold one parent `tool_call` / `tool_call_update` into its tracked call.
+ * Accumulates locations, preserves sticky contradiction/MCP metadata, and
+ * enforces a bounded FIFO cache.
+ */
+export function trackAcpToolCall(calls: Map<string, RpcObject>, update: RpcObject, limit = MAX_TRACKED_CALLS) {
+  const id = string(update.toolCallId);
+  if (!id) return;
+  const max = Math.max(1, Math.floor(Number.isFinite(limit) ? limit : MAX_TRACKED_CALLS));
+  const previous = calls.get(id);
+  const prevState = previous ? trackedCallMeta.get(previous) : undefined;
+  const next: RpcObject = { ...previous };
+  for (const key of ["name", "title", "kind"] as const) if (string(update[key])) next[key] = update[key];
+  const prevLocations = array(previous?.locations);
+  const updateLocations = array(update.locations);
+  if (prevLocations.length || updateLocations.length) {
+    const merged = [...prevLocations];
+    const seen = new Set(prevLocations.map((entry) => JSON.stringify(entry)));
+    for (const entry of updateLocations) {
+      const serialized = JSON.stringify(entry);
+      if (!seen.has(serialized)) {
+        seen.add(serialized);
+        merged.push(entry);
+      }
+    }
+    next.locations = merged;
+  }
+  if (Object.keys(object(update.rawInput)).length) next.rawInput = update.rawInput;
+  if (Object.keys(object(update._meta)).length) next._meta = { ...object(previous?._meta), ...object(update._meta) };
+
+  const differs = (a: string, b: string) => Boolean(a && b && a !== b);
+  let contradicted = prevState?.contradicted ?? false;
+  const updateMetaTarget = metaTarget(update._meta);
+  const updateLazyTarget = lazyTarget(update.rawInput);
+  if (updateMetaTarget.conflict || updateLazyTarget.conflict) contradicted = true;
+  if (previous) {
+    if (differs(string(previous.name), string(update.name)) || differs(string(previous.kind), string(update.kind))) {
+      contradicted = true;
+    }
+    const prevMetaTarget = metaTarget(previous._meta);
+    const prevLazyTarget = lazyTarget(previous.rawInput);
+    if (prevMetaTarget.conflict || prevLazyTarget.conflict
+      || differs(prevMetaTarget.server, updateMetaTarget.server) || differs(prevMetaTarget.tool, updateMetaTarget.tool)
+      || differs(prevLazyTarget.server, updateLazyTarget.server) || differs(prevLazyTarget.tool, updateLazyTarget.tool)) {
+      contradicted = true;
+    }
+  }
+  const names = new Set(prevState?.names ?? []);
+  if (string(previous?.name)) names.add(string(previous?.name));
+  if (string(update.name)) names.add(string(update.name));
+  const titles = new Set(prevState?.titles ?? []);
+  if (string(previous?.title)) titles.add(string(previous?.title));
+  if (string(update.title)) titles.add(string(update.title));
+  const wasMcp = Boolean(prevState?.wasMcp) || (previous ? hasMcpIndicator(previous) : false) || hasMcpIndicator(update);
+  trackedCallMeta.set(next, { contradicted, names, titles, wasMcp });
+
+  if (!previous) while (calls.size >= max) calls.delete(calls.keys().next().value!);
+  calls.set(id, next);
+}
+
+/**
+ * The permission request's tool call supplemented with what earlier updates of
+ * the same call said (`name`, `title`, `locations`, `rawInput`, `_meta`). Returns
+ * undefined when any updates contradict, so the call is never matched as a
+ * delegation tool.
+ */
+function correlatedTool(tool: RpcObject, prior: RpcObject | undefined): RpcObject | undefined {
+  if (!prior || object(tool._meta)["opencode/child-session"] !== undefined) return tool;
+  if (object(prior._meta)["opencode/child-session"] !== undefined) return undefined;
+  const priorState = trackedCallMeta.get(prior);
+  if (priorState?.contradicted) return undefined;
+  const differs = (a: string, b: string) => Boolean(a && b && a !== b);
+  if (differs(string(tool.kind), string(prior.kind)) || differs(string(tool.name), string(prior.name))) return undefined;
+  if (string(tool.name) && priorState && [...priorState.names].some((name) => name !== string(tool.name))) return undefined;
+  const locations = [...array(tool.locations), ...array(prior.locations)];
+  const toolMeta = metaTarget(tool._meta);
+  const priorMeta = metaTarget(prior._meta);
+  const toolLazy = lazyTarget(tool.rawInput);
+  const priorLazy = lazyTarget(prior.rawInput);
+  if (toolMeta.conflict || priorMeta.conflict || toolLazy.conflict || priorLazy.conflict ||
+      differs(toolMeta.server, priorMeta.server) || differs(toolMeta.tool, priorMeta.tool) ||
+      differs(toolLazy.server, priorLazy.server) || differs(toolLazy.tool, priorLazy.tool)) return undefined;
+  const metaServer = toolMeta.server || priorMeta.server;
+  const metaTool = toolMeta.tool || priorMeta.tool;
+  const rawInput = { ...object(prior.rawInput), ...object(tool.rawInput) };
+  const meta = { ...object(prior._meta), ...object(tool._meta),
+    ...(metaServer ? { mcpServer: metaServer } : {}), ...(metaTool ? { mcpTool: metaTool } : {}) };
+  const title = string(tool.title) || string(prior.title) || undefined;
+  return { ...tool, ...(title ? { title } : {}), kind: string(tool.kind) || string(prior.kind) || undefined,
+    name: string(tool.name) || string(prior.name) || undefined,
+    ...(locations.length ? { locations } : {}),
+    ...(Object.keys(rawInput).length ? { rawInput } : {}), ...(Object.keys(meta).length ? { _meta: meta } : {}) };
 }
 
 function matchesMcpServerPrefix(rawName: string, serverNames: readonly string[]): boolean {
@@ -270,7 +453,8 @@ function matchesMcpServerPrefix(rawName: string, serverNames: readonly string[])
  * `cancelled` so the agent never waits forever.
  */
 export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn, "cwd" | "policy" | "signal" | "canEdit" |
-  "approve" | "interact" | "orchestratorMcp" | "mcpServers">, params: RpcObject, active: () => boolean): Promise<RpcObject> {
+  "approve" | "interact" | "orchestratorMcp" | "mcpServers">, params: RpcObject, active: () => boolean,
+  priorTool?: RpcObject): Promise<RpcObject> {
   const cancelled = { outcome: { outcome: "cancelled" } };
   if (!active() || turn.signal.aborted) return cancelled;
   const options = array(params.options).map(object);
@@ -281,8 +465,15 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
   const tool = object(params.toolCall);
   // Delegation applies this session's own policy to the delegate, so the call itself needs no prompt. Never remembered.
   const once = options.find(({ kind }) => kind === "allow_once");
-  if (once && typeof once.optionId === "string" &&
-      acpOrchestratorTool(tool, turn.orchestratorMcp, (turn.mcpServers ?? []).map(({ name }) => name))) {
+  // Earlier updates of the same call may carry the name or arguments the request omits.
+  const priorState = priorTool ? trackedCallMeta.get(priorTool) : undefined;
+  const userServerNames = (turn.mcpServers ?? []).map(({ name }) => name);
+  const effectiveTool = correlatedTool(tool, priorTool);
+  const historicalTitleConflict = priorState && effectiveTool
+    ? [...priorState.titles].some((title) => !acpOrchestratorTool({ ...effectiveTool, title }, turn.orchestratorMcp, userServerNames))
+    : false;
+  if (once && typeof once.optionId === "string" && effectiveTool && !historicalTitleConflict &&
+      acpOrchestratorTool(effectiveTool, turn.orchestratorMcp, userServerNames)) {
     return { outcome: { outcome: "selected", optionId: once.optionId } };
   }
   const kind = string(tool.kind) || "other";
@@ -303,13 +494,16 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
     (await Promise.all(checkedPaths.map(async (location) =>
       (inside(turn.cwd, location) || inside(realCwd, location)) && await turn.canEdit(location)))).every(Boolean));
   const permitted = inScope && (turn.policy !== "read-only" || ACP_READ_KINDS.has(kind));
-  const meta = object(tool._meta);
-  const mcpServerNames = [...(turn.mcpServers ?? []).map(({ name }) => name), ORCHESTRATOR_MCP_NAME];
-  const toolTitle = string(tool.title);
-  const toolName = string(tool.name);
-  const isMcp = /^mcp__/i.test(toolTitle) || /^mcp__/i.test(toolName)
-    || Boolean(string(meta.mcpServer) || object(meta.mcp).server)
-    || matchesMcpServerPrefix(toolTitle, mcpServerNames) || matchesMcpServerPrefix(toolName, mcpServerNames);
+  const mcpServerNames = [...userServerNames, ORCHESTRATOR_MCP_NAME];
+  // What earlier updates of the same call said counts too: a call is MCP if any view of it is.
+  const views = priorTool ? [tool, priorTool] : [tool];
+  const isMcp = Boolean(priorState?.wasMcp) || (priorState ? [...priorState.names, ...priorState.titles].some((value) =>
+    /^mcp_/i.test(value) || value === LAZY_MCP_TOOL || matchesMcpServerPrefix(value, mcpServerNames)) : false) ||
+    views.some((view) => {
+      const meta = object(view._meta);
+      return [string(view.title), string(view.name)].some((value) => /^mcp_/i.test(value) || value === LAZY_MCP_TOOL ||
+        matchesMcpServerPrefix(value, mcpServerNames)) || Boolean(string(meta.mcpServer) || object(meta.mcp).server);
+    });
   const needsLocatedPath = kind === "read" || kind === "search" || LOCATED_KINDS.has(kind);
   const autoAllowed = !isMcp && (!needsLocatedPath || checkedPaths.length > 0)
     && Boolean(profile.autoAllow?.(turn.policy, kind));
@@ -353,6 +547,32 @@ function text(value: unknown) {
   }).join("\n");
 }
 
+/**
+ * The MCP server and tool an activity calls: `mcp__<server>__<tool>`,
+ * Antigravity's `mcp_<server>_<tool>` and lazy `call_mcp_tool`, or OpenCode's
+ * `<server>_<tool>`. The longest matching server prefix wins.
+ */
+function mcpActivityTarget(call: { name: string; title: string; input: RpcObject }, servers: readonly string[]) {
+  if (call.name === LAZY_MCP_TOOL || (!call.name && call.title === LAZY_MCP_TOOL)) {
+    const target = lazyTarget(call.input);
+    if (target.conflict || !target.tool || !servers.includes(target.server)) return undefined;
+    const args = call.input.Arguments ?? call.input.arguments;
+    return { server: target.server, tool: target.tool, arguments: args !== undefined ? object(args) : call.input };
+  }
+  const match = (value: string, explicitOnly: boolean) => {
+    let best: { server: string; prefix: string } | undefined;
+    for (const server of servers) {
+      if (!server) continue;
+      for (const prefix of [`mcp__${server}__`, `mcp_${server}_`, ...(explicitOnly ? [] : [`${server}_`])]) {
+        if (value.length > prefix.length && value.startsWith(prefix) && (!best || prefix.length > best.prefix.length)) best = { server, prefix };
+      }
+    }
+    return best ? { server: best.server, tool: value.slice(best.prefix.length), arguments: call.input } : undefined;
+  };
+  // Antigravity may only title the call; trust a title only for the explicit MCP forms.
+  return call.name ? match(call.name, false) : match(call.title, true);
+}
+
 /** Tracks ACP tool calls across partial `tool_call_update`s and maps them to activities. */
 export function acpActivities(profile: Pick<AcpProfile, "label">, mcpServers: readonly string[] = []) {
   const calls = new Map<string, { title: string; kind: string; name: string; locations: string[]; input: RpcObject;
@@ -383,11 +603,11 @@ export function acpActivities(profile: Pick<AcpProfile, "label">, mcpServers: re
     const exit = metadata.exit ?? call.output.exitCode ?? call.output.exit_code;
     const nested = call.parent ? { parentToolUseId: call.parent, ...(call.agent ? { agent: call.agent } : {}) } : {};
     let details: RuntimeActivityDetails | undefined;
-    const server = mcpServers.find((name) => call.name.startsWith(`${name}_`));
+    const mcp = mcpActivityTarget(call, mcpServers);
     if (call.kind === "edit" || call.kind === "delete" || call.kind === "move") {
       details = { kind: "fileChange", ...(call.locations.length ? { paths: call.locations } : {}), ...nested };
-    } else if (server) {
-      details = { kind: "mcpToolCall", server, tool: call.name.slice(server.length + 1), arguments: call.input,
+    } else if (mcp) {
+      details = { kind: "mcpToolCall", server: mcp.server, tool: mcp.tool, arguments: mcp.arguments,
         ...(output && status === "completed" ? { result: { content: [{ type: "text", text: output }] } } : {}), ...nested };
     } else if (call.kind === "think" && string(call.input.agent)) {
       details = { kind: "subagent", agent: string(call.input.agent), ...nested };
@@ -445,10 +665,8 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
   let lastUsage: { used: number; size?: number } | undefined;
   const orchestrator = turn.orchestratorMcp;
   // The reserved delegation server name always refers to Penguin's own endpoint.
-  const userServers = (turn.mcpServers ?? []).filter(({ name }) => {
-    const lower = name.toLowerCase();
-    return lower !== ORCHESTRATOR_MCP_NAME && (!orchestrator || lower !== orchestrator.name.toLowerCase());
-  });
+  const userServers = (turn.mcpServers ?? []).filter(({ name }) =>
+    !isReservedOrchestratorName(name) && (!orchestrator || name.toLowerCase() !== orchestrator.name.toLowerCase()));
   const turnSecrets = [
     ...(orchestrator ? [orchestrator.token, `Bearer ${orchestrator.token}`] : []),
     ...userServers.flatMap(({ headers }) => headers.map(({ value }) => value)),
@@ -458,6 +676,8 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
   const activity = acpActivities(profile, [...userServers.map(({ name }) => name), ...(orchestrator ? [orchestrator.name] : [])]);
   const children = new Map<string, string>();
   const agents = new Map<string, ChildAgent>();
+  /** Top-level tool calls by ID, so a permission request can be read with what its call announced. */
+  const parentCalls = new Map<string, RpcObject>();
   let promptReturned = false;
   let disconnected = false;
   let wake: (() => void) | undefined;
@@ -516,7 +736,8 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
   rpc.requests(async (method, params) => {
     const current = () => active() && Boolean(sessionId) && params.sessionId === sessionId;
     if (method === "session/request_permission") {
-      const reply = await acpPermission(profile, turn, params, current);
+      const prior = parentCalls.get(string(object(params.toolCall).toolCallId));
+      const reply = await acpPermission(profile, { ...turn, mcpServers: userServers }, params, current, prior);
       const outcome = object(reply.outcome);
       const option = array(params.options).map(object).find(({ optionId }) => optionId === outcome.optionId);
       if (outcome.outcome !== "selected" || !string(option?.kind).startsWith("allow")) denied++;
@@ -550,6 +771,7 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
         }
       }
     } else if (kind === "tool_call" || kind === "tool_call_update") {
+      if (!child && object(update._meta)["opencode/child-session"] === undefined) trackAcpToolCall(parentCalls, update);
       const event = activity(update, child);
       if (event) turn.onEvent(event);
       if (event && agent && !agent.finished) {

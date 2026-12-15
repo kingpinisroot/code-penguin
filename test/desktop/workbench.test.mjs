@@ -916,12 +916,12 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await visible(".tool-status");
     await click(".tool-status summary");
     await visible(".tool-result");
-    const ask = async (kind, args) => {
-      await evaluate(`emit("approval", ${JSON.stringify({ id: kind, kind, tool: "Fixture question", args })})`);
+    const ask = async (kind, args, canRemember) => {
+      await evaluate(`emit("approval", ${JSON.stringify({ id: kind, kind, tool: "Fixture question", args, canRemember })})`);
       await visible(`#approval [data-kind="${kind}"]`);
     };
-    const decide = async (number) => {
-      await click("#approval .primary");
+    const decide = async (number, selector = "#approval .primary") => {
+      await click(selector);
       await waitFor(() => evaluate(`decisions.length === ${number} && !document.querySelector("#approval form")`), "approval response");
     };
     await ask("input", { questions: [
@@ -953,6 +953,22 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     assert.equal(await evaluate('document.querySelector("#approval .primary")'), null);
     await click("#approval button");
     await waitFor(() => evaluate("decisions[4]?.allow === false"), "unsafe URL declined");
+    const allowRun = '#approval [data-action="allow-run"]';
+    await ask("approval", {});
+    assert.equal(await evaluate(get(allowRun)), null);
+    await decide(6);
+    assert.equal(await evaluate("decisions[5].remember"), false);
+    await ask("approval", {}, true);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#approval .row-actions button"),
+      b => [b.textContent, b.classList.contains("primary")])`), [
+      ["Deny", false], ["Allow for this run", false], ["Allow once", true],
+    ]);
+    assert.equal(await evaluate(`${get(allowRun)}.textContent`), "Allow for this run");
+    await decide(7, allowRun);
+    assert.deepEqual(await evaluate("decisions[6]"), { id: "approval", runId: "test", allow: true, remember: true });
+    await ask("approval", {}, true);
+    await decide(8);
+    assert.deepEqual(await evaluate("decisions[7]"), { id: "approval", runId: "test", allow: true, remember: false });
     await evaluate(`emit("message", { role: "assistant", content: "Partial…[response truncated to fit the session event limit]", runtimeInterrupted: true });
       emit("finished", { stopped: true, code: 1 }); finish()`);
     await visible('.turn-notice[data-state="truncated"]');

@@ -94,14 +94,24 @@ export async function runRuntimeChat(options: {
   const previous = session && runtimeLink(session.events);
   const started = Date.now();
   let firstTokenMs: number | undefined;
-  const secrets = [...options.secrets ?? [], ...options.orchestratorMcp
-    ? [options.orchestratorMcp.token, `Bearer ${options.orchestratorMcp.token}`] : []].filter(Boolean).sort((a, b) => b.length - a.length);
+  const extraSecrets = options.orchestratorMcp ? [options.orchestratorMcp.token, `Bearer ${options.orchestratorMcp.token}`] : [];
+  let seenCount = -1;
+  let secrets: string[] = [];
+  function activeSecrets() {
+    const count = options.secrets?.length ?? 0;
+    if (count !== seenCount) {
+      seenCount = count;
+      secrets = [...options.secrets ?? [], ...extraSecrets].filter(Boolean).sort((a, b) => b.length - a.length);
+    }
+    return secrets;
+  }
   function scrub(text: string, streaming = false) {
-    const redacted = secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
+    const list = activeSecrets();
+    const redacted = list.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
     let withheld = 0;
     if (streaming) {
       // The next delta can complete a credential that is currently split across chunks.
-      for (const secret of secrets) {
+      for (const secret of list) {
         for (let length = Math.min(redacted.length, secret.length - 1); length > withheld; length--) {
           if (redacted.endsWith(secret.slice(0, length))) {
             withheld = length;

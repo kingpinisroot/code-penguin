@@ -56,6 +56,10 @@ export interface ToolApprovalRequest {
   turn: number;
   /** The tool call waiting for this decision (matches tool_start.id), when there is one. */
   callId?: string;
+  /** Internal caller identity for run-scoped approval caching (stripped before UI delivery). */
+  scope?: string;
+  /** Set by the desktop when the user may allow this request for the rest of the run. */
+  canRemember?: boolean;
 }
 
 export type ToolApprover = (request: ToolApprovalRequest) => Promise<boolean>;
@@ -1206,7 +1210,7 @@ async function runSubagentTask(
       sandboxManager: ctx.sandbox,
       hookManager: ctx.hooks,
       memoryManager: ctx.memory,
-      approveTool: ctx.opts.approveTool,
+      approveTool: ctx.opts.approveTool ? (request) => ctx.opts.approveTool!({ ...request, scope: `subagent:${id}` }) : undefined,
       ui: ctx.opts.trackAgents ? {
         onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event: helperEvent(event) } }),
       } : ctx.opts.ui,
@@ -1289,7 +1293,10 @@ async function checkPermission(
     return `Permission denied: ${tool} can modify the workspace but the sandbox is read-only`;
   }
 
-  const allowByDefault = host || (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
+  // A helper inherits this run's policy for every tool it calls, so starting
+  // one needs no prompt by default. Explicit task rules still apply.
+  const subagent = source === "subagent";
+  const allowByDefault = host || subagent || (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
     (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
   const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;

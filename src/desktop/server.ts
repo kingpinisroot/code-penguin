@@ -5,7 +5,9 @@ import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../run
 import { buildHandoff, openHandoff } from "./handoff.js";
 import { runRuntimeChat } from "./runtime-chat.js";
 import { createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
-  ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type RunOrchestrator } from "./orchestrator.js";
+  ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type NativeChildSecurity, type RunOrchestrator } from "./orchestrator.js";
+import { createRunApprovalCache } from "./approval-cache.js";
+import { delegateMcpLoader } from "./delegate-mcp.js";
 import { EXTERNAL_RUNTIME_IDS, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -26,6 +28,8 @@ import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
 import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { mcpCatalog } from "../mcp/catalog.js";
+import { McpManager } from "../mcp/client.js";
+import type { McpServerDef } from "../mcp/index.js";
 import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
@@ -2416,7 +2420,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const attachments = [...new Map([
       ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
     ].map((source) => [source.path, source])).values()];
-    const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy } =
+    const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval } =
       await planRuntimeTurn({ runtime, input: planInput, config, runPrefs, savedChat, requestedSession, runWorkspace,
         workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments, readOnlyCommand, isChatRun,
         key: settings.preferences?.key });
@@ -2493,6 +2497,40 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const runSecrets: string[] = [];
     const scrubRunError = (text: string) => redactSecretsInString([...runSecrets].filter(Boolean)
       .sort((a, b) => b.length - a.length).reduce((current, secret) => current.replaceAll(secret, "[redacted]"), text));
+    // Penguin delegates of an external lead use this run's local Penguin MCP
+    // servers. They connect once, on the first delegation, and close with the run.
+    const delegateMcp = delegateMcpLoader<McpManager>(abort.signal);
+    const ensureDelegateMcp = (security: NativeChildSecurity) => delegateMcp.ensure(async () => {
+      const prepared = await runtimeMcp(defaultRuntime, await inventory.activeIds(defaultRuntime), runWorkspace, config.mcpServers,
+        (name) => send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`));
+      runSecrets.push(...prepared.secrets);
+      orchestrator?.addSecrets(prepared.secrets);
+      const defs: Record<string, McpServerDef> = Object.fromEntries(Object.entries(prepared.local ?? {})
+        .map(([name, entry]) => [name, { ...entry, name }]));
+      if (!Object.values(defs).some((entry) => !entry.disabled) || abort.signal.aborted) return { secrets: prepared.secrets };
+      const manager = new McpManager();
+      try {
+        const result = await manager.connectAll(defs, { env: security.sandboxManager.sanitizeEnv(process.env),
+          sandbox: security.sandboxManager, signal: abort.signal });
+        if (!abort.signal.aborted) {
+          for (const failure of result.errors) send("log", scrubRunError(`MCP unavailable: ${failure.server}: ${failure.error}`));
+        }
+      } catch (error) {
+        await manager.closeAll().catch(() => undefined);
+        throw error;
+      }
+      return { manager, secrets: prepared.secrets };
+    });
+    const closeDelegateMcp = () => delegateMcp.close();
+    const nativeSecurity = async (): Promise<NativeChildSecurity> => {
+      const security = await policySecurity(policy, config, runWorkspace, penguinHome, process.env, { approval });
+      if (runtime.id === defaultRuntime.id || delegateMcp.closed ||
+          !security.sandboxManager.permitsExternalMcp()) return security;
+      const loaded = await ensureDelegateMcp(security);
+      return { ...security, ...(loaded.manager ? { mcpManager: loaded.manager } : {}), secrets: loaded.secrets };
+    };
+    // "Allow for this run" approvals: in memory, for this run only.
+    const approvalCache = createRunApprovalCache();
     try {
       if (requestedSession) {
         release = await claimSession(requestedSession.id, id);
@@ -2530,10 +2568,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }
           active.approvals.set(approvalId, decide);
           abort.signal.addEventListener("abort", deny, { once: true });
-          send("approval", { id: approvalId, runId: id, ...request });
+          const { scope: _scope, ...publicRequest } = request;
+          send("approval", { id: approvalId, runId: id, ...publicRequest });
         }));
         queue = pending.then(() => undefined);
         return pending;
+      };
+      const approve = async (request: ToolApprovalRequest): Promise<boolean> => {
+        const key = approvalCache.key(request);
+        if (key && approvalCache.has(key)) return true;
+        const reply = await interact({ ...request, canRemember: Boolean(key) });
+        if (reply.allow && reply.remember && key) approvalCache.remember(key);
+        return reply.allow;
       };
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
       const canEdit = async (file: string) => {
@@ -2555,7 +2601,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           parent: { runtime: runtime.id, ...parentModel,
             effort: runtime.id === defaultRuntime.id ? runReasoning?.effective : runtimeSelection?.effort },
           policy, workspace: runWorkspace, signal: abort.signal, sessionId: () => active.sessionId,
-          transcripts: subagentTranscripts, canEdit, interact, approve: async (request) => (await interact(request)).allow,
+          transcripts: subagentTranscripts, canEdit, interact, approve,
           nativeProviders: async () => groupNativeProviders(providerModels(config, runPrefs), runPrefs.providers ?? []),
           nativeTarget: (provider, model) => {
             const profile = runPrefs.providers?.find((item) => item.id === provider);
@@ -2572,7 +2618,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             const shared = await runtimeMcp(item, await inventory.activeIds(item), runWorkspace, runPrefs.mcp, () => undefined);
             return { servers: shared.shared, secrets: shared.secrets };
           },
-          nativeSecurity: () => policySecurity(policy, config, runWorkspace, penguinHome),
+          nativeSecurity,
         });
       }
       // Vendor runtimes that reach tools over MCP get a loopback server with a
@@ -2617,14 +2663,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
         signal: abort.signal, prompt, attachments, messageAttachments, selection: runtimeSelection,
         skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)),
-        mcpServers: mcp.shared, secrets: mcp.secrets, orchestrator, orchestratorMcp, subagentTranscripts, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
+        mcpServers: mcp.shared, secrets: runSecrets, orchestrator, orchestratorMcp, subagentTranscripts, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
         claimSession: async (sessionId) => { release ??= await claimSession(sessionId, id); },
         registerSteer: (handler) => {
           if (active.steer === handler) return;
           active.steer = handler;
           send(handler ? "steer_ready" : "steer_closed", { id });
         },
-        canEdit, interact, approve: async (request) => (await interact(request)).allow,
+        canEdit, interact, approve,
         native: argv && { argv, desktop: {
           capabilityIds, agents, tool, continueSession, command, regenerateAt, initialTool, permissionPreset,
           reasoning: runReasoning?.effective, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
@@ -2641,6 +2687,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     } finally {
       revokeOrchestrator?.();
       orchestrator?.close();
+      await closeDelegateMcp().catch(() => undefined);
       for (const decide of [...active.approvals.values()]) decide({ allow: false });
       browser?.end();
       if (browserOwner === id) browserOwner = undefined;

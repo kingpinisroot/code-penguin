@@ -219,6 +219,47 @@ test("arguments cannot raise permissions, and read-only leads give Penguin deleg
   assert.deepEqual([full.permissionMode, full.sandboxManager.getMode()], ["bypass", "off"]);
 });
 
+test("Penguin delegates of an external lead follow the run's approval mode, never above a read-only ceiling", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "penguin-orchestrator-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  for (const approval of ["default", "accept-edits", "bypass"]) {
+    const readOnly = await policySecurity("read-only", {}, home, home, {}, { approval });
+    assert.deepEqual([readOnly.permissionMode, readOnly.sandboxManager.getMode()], ["plan", "read-only"], approval);
+  }
+  // The Workspace Write preset bypasses prompts inside its sandbox; a custom preset stays restricted.
+  const preset = await policySecurity("workspace-write", {}, home, home, {}, { approval: "bypass" });
+  assert.deepEqual([preset.permissionMode, preset.sandboxManager.getMode()], ["bypass", "workspace-write"]);
+  const custom = await policySecurity("workspace-write", {}, home, home, {}, { approval: "default" });
+  assert.equal(custom.permissionMode, "default");
+  const planned = await policySecurity("workspace-write", {}, home, home, {}, { approval: "plan" });
+  assert.equal(planned.permissionMode, "plan");
+  const full = await policySecurity("full-access", {}, home, home, {}, { approval: "default" });
+  assert.deepEqual([full.permissionMode, full.sandboxManager.getMode()], ["default", "off"]);
+});
+
+test("Penguin delegates of an external lead get the run's local MCP servers and redact their credentials", async (t) => {
+  const secret = "brave-key-1234567890";
+  const mcpManager = { tools: () => [], callTool: async () => ({ content: [] }) };
+  const helper = fakeSubagents(async (_agent, _task, options) => {
+    options.onDelta(`delta ${secret}`);
+    await options.ui.onEvent({ type: "tool_error", data: { id: "t1", name: "mcp__brave__search", error: `failed with ${secret}` } });
+    return { success: false, output: `found ${secret}`, error: `boom ${secret}`, toolsUsed: [`tool-${secret}`], turns: 1,
+      transcript: { entries: [{ kind: "text", text: `entry ${secret}` }], truncated: false } };
+  });
+  const { orchestrator, events, saved } = orchestratorFor(t, {
+    parent: { runtime: "codex", model: "gpt-6" }, subagents: helper.subagents,
+    nativeSecurity: async () => ({ ...SECURITY, mcpManager, secrets: [secret] }),
+  });
+  const result = await orchestrator.delegate({ task: "Search", target: { runtime: "penguin", provider: "faik", model: "gpt-6.2-sol" } });
+  assert.equal(helper.calls[0].options.mcpManager, mcpManager);
+  assert.equal(result.status, "failed");
+  await new Promise((resolve) => setImmediate(resolve));
+  const everything = JSON.stringify({ result, events, saved });
+  assert.ok(!everything.includes(secret), everything);
+  assert.match(result.output, /\[redacted\]/);
+  assert.match(JSON.stringify(events.filter(({ type }) => type === "agent_delta")), /\[redacted\]/);
+});
+
 test("at most four delegates run at once", async (t) => {
   const gates = [];
   const codex = fakeRuntime("codex", "Codex", () => new Promise((resolve) => gates.push(() => resolve({ state: "completed", code: 0 }))));
@@ -318,6 +359,8 @@ test("the loopback MCP endpoint authenticates each run and serves only the deleg
   const list = await rpc("tools/list", {});
   assert.deepEqual(list.body.result.tools.map(({ name }) => name), [...ORCHESTRATOR_TOOL_NAMES]);
   assert.equal(list.body.result.tools[1].inputSchema.additionalProperties, false);
+  // Antigravity loads MCP tools lazily unless they ask to be loaded eagerly.
+  assert.ok(list.body.result.tools.every((tool) => tool._meta?.["antigravity/alwaysLoad"] === true));
 
   const capabilities = await rpc("tools/call", { name: "orchestrator_capabilities", arguments: { search: "x" } });
   assert.deepEqual(capabilities.body.result, { content: [{ type: "text", text: JSON.stringify({ targets: [] }) }], isError: false });
@@ -406,4 +449,29 @@ test("loopback MCP strictly validates Content-Type, Origin, chunked body limits 
   // Case-variant reserved server name is stripped for external delegates.
   const ext = await orchestrator.delegate({ task: "check", target: { runtime: "opencode" } });
   assert.equal(ext.status, "completed");
+});
+
+test("distinct delegates sharing a title receive distinct approval scopes and scrub dynamic secrets on thrown errors", async (t) => {
+  const scopes = [];
+  const dynamicSecret = "late-unlocked-secret-9988";
+  const helper = fakeSubagents(async (_agent, task, options) => {
+    await options.approveTool({ tool: "writeFile", args: { path: "a" }, reason: "write", turn: 1 });
+    if (task.includes("boom")) throw new Error(`crashed with ${dynamicSecret}`);
+    return { success: true, output: "ok", toolsUsed: [], turns: 1, transcript: { entries: [{ kind: "task", text: task }], truncated: false } };
+  });
+  const { orchestrator, events, saved, approvals } = orchestratorFor(t, {
+    parent: { runtime: "codex", model: "gpt-6" },
+    subagents: helper.subagents,
+    nativeSecurity: async () => ({ ...SECURITY, secrets: [dynamicSecret] }),
+    approve: async (req) => { scopes.push(req.scope); return true; },
+  });
+  await orchestrator.delegate({ task: "first", title: "Same Title", target: { runtime: "penguin", provider: "faik", model: "gpt-6.2-sol" } });
+  const failed = await orchestrator.delegate({ task: "boom", title: "Same Title", target: { runtime: "penguin", provider: "faik", model: "gpt-6.2-sol" } });
+  assert.equal(scopes.length, 2);
+  assert.notEqual(scopes[0], scopes[1]);
+  assert.match(scopes[0], /^delegate:delegate-/);
+  assert.equal(failed.status, "failed");
+  assert.ok(!JSON.stringify({ failed, events, saved, approvals }).includes(dynamicSecret),
+    "lazily unlocked nativeSecurity secrets are scrubbed even when executeNative throws");
+  assert.match(failed.error, /\[redacted\]/);
 });

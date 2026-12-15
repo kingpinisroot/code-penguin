@@ -130,6 +130,35 @@ async function respond(id, text) {
       }
       record({ outcomes });
       emit({ id, result: { stopReason: "end_turn" } });
+    } else if (text === "orchestrator-correlated") {
+      // Antigravity announces the call first and may send a sparser permission request.
+      const announced = {
+        eager: { name: "mcp_penguin_orchestrator_delegate_task", title: "Delegate task", kind: "other" },
+        lazy: { name: "call_mcp_tool", title: "call_mcp_tool", kind: "other",
+          rawInput: { ServerName: "penguin_orchestrator", ToolName: "delegate_task", Arguments: { task: "x" } } },
+        renamed: { name: "mcp_github_search", title: "Search", kind: "other" },
+        userMcp: { name: "mcp_github_search", title: "Search", kind: "other" },
+        childOnly: { name: "mcp_penguin_orchestrator_delegate_task", kind: "other" },
+      };
+      for (const [toolCallId, call] of Object.entries(announced)) update({ sessionUpdate: "tool_call", toolCallId, status: "pending", ...call });
+      // A child-session update with a colliding ID must not be used for correlation.
+      update({ sessionUpdate: "tool_call", toolCallId: "fromChild", name: "mcp_penguin_orchestrator_delegate_task", kind: "other",
+        _meta: { "opencode/child-session": { id: "ses-child", title: "Explore" } } });
+      const cases = {
+        eager: { title: "Delegate task" },
+        lazy: { title: "call_mcp_tool" },
+        renamed: { name: "mcp_penguin_orchestrator_delegate_task" },
+        userMcp: { title: "Search", kind: "other" },
+        childOnly: { title: "Delegate", _meta: { "opencode/child-session": { id: "ses-child" } } },
+        fromChild: { title: "Delegate" },
+      };
+      const outcomes = {};
+      for (const [name, toolCall] of Object.entries(cases)) {
+        const reply = await ask({ toolCall: { toolCallId: name, ...toolCall }, options });
+        outcomes[name] = reply.outcome.outcome === "selected" ? reply.outcome.optionId : reply.outcome.outcome;
+      }
+      record({ outcomes });
+      emit({ id, result: { stopReason: "end_turn" } });
     } else if (text === "permissions") {
       const cwd = process.cwd();
       const cases = {

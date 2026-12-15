@@ -2,7 +2,7 @@ import { mcpCredentialHeader } from "../mcp/index.js";
 import type { PenguinConfig } from "../config/index.js";
 import type { RuntimeDescriptor, RuntimeMcpHttpServer } from "../runtime/agent.js";
 import { SHARED_MCP_RUNTIMES, type SharedMcpRuntimeId } from "../runtime/capabilities.js";
-import { ORCHESTRATOR_MCP_NAME } from "../runtime/orchestrator-tools.js";
+import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 
 type McpServer = NonNullable<PenguinConfig["mcpServers"]>[string];
 
@@ -28,7 +28,7 @@ function shareableUrl(server: McpServer) {
 export function sharedMcpRuntimes(servers: PenguinConfig["mcpServers"]): Map<string, SharedMcpRuntimeId[]> {
   const shared = new Map<string, SharedMcpRuntimeId[]>();
   for (const [name, server] of Object.entries(servers ?? {})) {
-    if (name.toLowerCase() === ORCHESTRATOR_MCP_NAME) continue;
+    if (isReservedOrchestratorName(name)) continue;
     const runtimes = mcpShareRuntimes(server);
     if (runtimes.length && shareableUrl(server)) shared.set(name, runtimes);
   }
@@ -55,7 +55,7 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
     const remote = runtime.mcp === "shared-https";
     // The delegation server owns this name in external runtimes; a user server
     // with the same name would shadow it or inherit its automatic approval.
-    if (remote && name.toLowerCase() === ORCHESTRATOR_MCP_NAME) continue;
+    if (remote && isReservedOrchestratorName(name)) continue;
     if (remote && !(mcpShareRuntimes(server) as string[]).includes(runtime.id)) continue;
     const url = remote && shareableUrl(server);
     if (remote && !url) continue;
@@ -70,13 +70,21 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
       continue;
     }
     const authType = oauth ? "bearer" : server.authType;
+    // Every unlocked credential is redacted from output, local servers included
+    // (a stdio `authEnv` value or an HTTP token and the header built from it).
+    if (token) {
+      secrets.push(token);
+      if (server.transport === "http" && authType) {
+        // A malformed credential fails where it is used, not while collecting secrets.
+        try { secrets.push(mcpCredentialHeader(authType, token, server.authHeaderName)[1]); } catch { /* reported on connect */ }
+        if (authType === "basic") secrets.push(Buffer.from(token).toString("base64"));
+      }
+    }
     if (remote && url) {
       const headers: RuntimeMcpHttpServer["headers"] = [];
       if (authType && token) {
         const [header, value] = mcpCredentialHeader(authType, token, server.authHeaderName);
         headers.push({ name: header, value });
-        secrets.push(token, value);
-        if (authType === "basic") secrets.push(Buffer.from(token).toString("base64"));
       }
       shared.push({ type: "http", name, url: url.href, headers });
     } else {

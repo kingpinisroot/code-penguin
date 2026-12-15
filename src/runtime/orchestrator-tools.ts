@@ -12,6 +12,10 @@ export type OrchestratorToolName = typeof ORCHESTRATOR_TOOL_NAMES[number];
 /** Delegated tasks one parent run may have in flight. */
 export const MAX_CONCURRENT_DELEGATES = 4;
 
+export function isReservedOrchestratorName(name: string): boolean {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "_") === ORCHESTRATOR_MCP_NAME;
+}
+
 export function isOrchestratorTool(name: unknown): name is OrchestratorToolName {
   return typeof name === "string" && (ORCHESTRATOR_TOOL_NAMES as readonly string[]).includes(name);
 }

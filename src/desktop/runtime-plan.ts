@@ -163,10 +163,12 @@ export async function planRuntimeTurn(context: {
   } as Record<string, unknown>;
   let permissionPreset: PermissionPreset | undefined;
   let policy: RuntimePolicy = "workspace-write";
+  let presetApproval: ApprovalMode | undefined;
   if (isChatRun) {
     permissionPreset = requested ?? savedPreset;
     const resolved = resolvePermissionPreset(permissionPreset, permissionFallback(runPrefs, config));
     policy = resolved.shell === "off" ? "full-access" : resolved.shell;
+    presetApproval = resolved.approval;
     if (requested) {
       // The composer preset is the user's choice for this run.
       overrides["permission-mode"] = resolved.approval;
@@ -177,7 +179,16 @@ export async function planRuntimeTurn(context: {
       if (overrides.sandbox === undefined) overrides.sandbox = resolved.shell;
     }
   }
-  if (runtime.modelSource !== "provider") return { runtimeSelection, permissionPreset, policy };
+  // Read-only commands narrow every runtime the same way, before any return.
+  if (readOnlyCommand) overrides["permission-mode"] = "plan";
+  const planned = overrides["permission-mode"] === "plan";
+  if (planned) policy = "read-only";
+  else if (isShellMode(overrides.sandbox)) policy = overrides.sandbox === "off" ? "full-access" : overrides.sandbox;
+  // The run's approval mode (Penguin delegates of an external lead ask exactly
+  // when a Penguin lead would). A read-only run always plans.
+  const approvalFor = (current: RuntimePolicy): ApprovalMode | undefined => current === "read-only" ? "plan"
+    : isApprovalMode(overrides["permission-mode"]) ? overrides["permission-mode"] : presetApproval;
+  if (runtime.modelSource !== "provider") return { runtimeSelection, permissionPreset, policy, approval: approvalFor(policy) };
   let runReasoning: ReturnType<typeof reasoningStatus> | undefined;
   if (isChatRun) {
     const selection = modelSelection(config, runPrefs, savedChat.model,
@@ -189,9 +200,6 @@ export async function planRuntimeTurn(context: {
       throw new RequestError(400, `${selection.displayName} does not support ${runReasoning.selected} reasoning effort.`);
     }
   }
-  if (readOnlyCommand) overrides["permission-mode"] = "plan";
-  if (overrides["permission-mode"] === "plan") policy = "read-only";
-  else if (isShellMode(overrides.sandbox)) policy = overrides.sandbox === "off" ? "full-access" : overrides.sandbox;
   if (savedChat.model) {
     assertModelSelection(runPrefs, savedChat.model.provider, savedChat.model.model);
     Object.assign(overrides, savedChat.model);
@@ -220,5 +228,5 @@ export async function planRuntimeTurn(context: {
     argv.push(`--${flag}=${value}`);
   }
 
-  return { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy };
+  return { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval: approvalFor(policy) };
 }

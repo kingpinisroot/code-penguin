@@ -161,15 +161,45 @@ test("HTTPS MCP sharing is per runtime; the legacy Antigravity flag keeps its me
   assert.deepEqual(antigravity.shared.map(({ name }) => name), ["legacy", "both"]);
   const claude = await prepareRuntimeMcp(runtimes.claude, new Set(["mcp:both"]), servers, { oauth: async () => "x" });
   assert.deepEqual([claude.shared, claude.local], [[], {}], "Claude Code keeps its own MCP configuration");
-  const reserved = await prepareRuntimeMcp(runtimes.opencode, new Set(["mcp:penguin_orchestrator", "mcp:Penguin_Orchestrator", "mcp:both"]),
-    { ...servers, penguin_orchestrator: { ...servers.both }, Penguin_Orchestrator: { ...servers.both } }, { oauth: async () => undefined, unavailable() {} });
-  assert.deepEqual(reserved.shared.map(({ name }) => name), ["both"], "the delegation server name is reserved regardless of case");
-  assert.equal(sharedMcpRuntimes({ ...servers, penguin_orchestrator: { ...servers.both }, Penguin_Orchestrator: { ...servers.both } }).has("penguin_orchestrator"), false);
-  assert.equal(sharedMcpRuntimes({ ...servers, Penguin_Orchestrator: { ...servers.both } }).has("Penguin_Orchestrator"), false);
+  const reserved = await prepareRuntimeMcp(runtimes.opencode,
+    new Set(["mcp:penguin_orchestrator", "mcp:Penguin_Orchestrator", "mcp:penguin-orchestrator", "mcp:Penguin.Orchestrator", "mcp:both"]),
+    { ...servers, penguin_orchestrator: { ...servers.both }, Penguin_Orchestrator: { ...servers.both },
+      "penguin-orchestrator": { ...servers.both }, "Penguin.Orchestrator": { ...servers.both } },
+    { oauth: async () => undefined, unavailable() {} });
+  assert.deepEqual(reserved.shared.map(({ name }) => name), ["both"],
+    "the delegation server name is reserved regardless of case or punctuation normalization");
+  assert.equal(sharedMcpRuntimes({ ...servers, penguin_orchestrator: { ...servers.both },
+    "penguin-orchestrator": { ...servers.both }, "Penguin.Orchestrator": { ...servers.both } }).size, 3);
   assert.deepEqual([...MCP_GRANT_RUNTIMES], ["penguin", "antigravity", "opencode"]);
   assert.equal(runtimeFor("opencode"), runtimes.opencode);
   assert.equal(runtimeFor("claude"), runtimes.claude);
   const descriptors = await runtimeDescriptors();
   assert.deepEqual(descriptors.map(({ id }) => id), ["penguin", "codex", "antigravity", "opencode", "claude"]);
   assert.ok(descriptors.every((descriptor) => !("searchDirectories" in descriptor) && !("command" in descriptor)));
+});
+
+test("credentials unlocked for local Penguin MCP servers are collected for redaction", async () => {
+  const servers = {
+    brave: { transport: "stdio", command: "brave-mcp", authEnv: "BRAVE_API_KEY", authToken: "encrypted" },
+    local: { transport: "http", url: "http://127.0.0.1:9/mcp", authType: "bearer", authToken: "encrypted" },
+    basic: { transport: "http", url: "http://127.0.0.1:9/mcp", authType: "basic", authToken: "encrypted" },
+    keyed: { transport: "http", url: "http://127.0.0.1:9/mcp", authType: "api-key", authHeaderName: "X-Key", authToken: "encrypted" },
+    plain: { transport: "stdio", command: "plain-mcp" },
+  };
+  const tokens = { brave: "brave-secret", local: "local-secret", basic: "user:basic-secret", keyed: "keyed-secret" };
+  const active = new Set(Object.keys(servers).map((name) => `mcp:${name}`));
+  const prepared = await prepareRuntimeMcp(runtimes.penguin, active, servers,
+    { token: async (name) => tokens[name], oauth: async () => undefined, unavailable: () => assert.fail("unexpected") });
+  assert.equal(prepared.local.brave.env.BRAVE_API_KEY, "brave-secret");
+  assert.equal(prepared.local.local.authToken, "local-secret");
+  assert.deepEqual(prepared.local.plain, servers.plain);
+  for (const secret of ["brave-secret", "local-secret", "Bearer local-secret", "user:basic-secret",
+    `Basic ${Buffer.from("user:basic-secret").toString("base64")}`, Buffer.from("user:basic-secret").toString("base64"), "keyed-secret"]) {
+    assert.ok(prepared.secrets.includes(secret), secret);
+  }
+  assert.deepEqual(prepared.shared, []);
+  // A malformed credential is still redacted; the connection reports the error later.
+  const malformed = await prepareRuntimeMcp(runtimes.penguin, new Set(["mcp:basic"]), servers,
+    { token: async () => "no-colon", oauth: async () => undefined, unavailable: () => {} });
+  assert.deepEqual(malformed.secrets, ["no-colon", Buffer.from("no-colon").toString("base64")]);
 });

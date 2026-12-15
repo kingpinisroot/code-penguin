@@ -664,3 +664,200 @@ test("projects keep sources and chats while metadata can be renamed and deleted"
   assert.equal((await (await send(`/api/sessions?projectId=${project.id}`)).json()).length, 1);
   assert.equal((await (await send(`/api/sessions/${session.id}`)).json()).attachments.length, 1);
 });
+
+/** An OpenAI-compatible provider that answers with `respond(messages)` ({ content } or { call: [name, args] }). */
+async function scriptedProvider(t, respond) {
+  const { createServer } = await import("node:http");
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+    const reply = respond(messages);
+    const message = reply.call
+      ? { content: "", tool_calls: [{ id: `call-${++calls}`, type: "function", function: { name: reply.call[0], arguments: JSON.stringify(reply.call[1]) } }] }
+      : { content: reply.content };
+    response.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ choices: [{ message, finish_reason: reply.call ? "tool_calls" : "stop" }] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  return `http://127.0.0.1:${server.address().port}/v1`;
+}
+
+/** Tool results after the latest user message. */
+function toolResults(messages) {
+  const last = messages.findLastIndex((message) => message.role === "user");
+  return messages.slice(last + 1).filter((message) => message.role === "tool");
+}
+
+async function desktopFixture(t, { config, peer, preferences } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "penguin-desktop-run-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const bin = join(root, "bin");
+  await Promise.all([mkdir(home), mkdir(workspace), mkdir(bin)]);
+  const old = { PATH: process.env.PATH, PENGUIN_HOME: process.env.PENGUIN_HOME };
+  Object.assign(process.env, { PATH: `${bin}:${old.PATH}`, PENGUIN_HOME: home });
+  t.after(async () => {
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { force: true, recursive: true });
+  });
+  if (peer) {
+    await writeFile(join(root, "peer.mjs"), peer);
+    await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${join(root, "codex.log")}" "$@"\n`,
+      { mode: 0o700 });
+  }
+  // `mcp` entries are desktop-stored servers (their credentials live in the desktop store).
+  const { mcp, ...saved } = await config(workspace);
+  await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, ...saved }));
+  const projects = [{ id: "fixture", workspace, name: "Fixture", sources: [] }];
+  const { url, server } = await startDesktop({ cwd: workspace,
+    preferences: { get: () => ({ projects, activeProjectId: "fixture", ...(mcp ? { mcp } : {}) }), ...preferences } });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const send = (path, body) => fetch(origin + path, { method: "POST", body: JSON.stringify(body),
+    headers: { Origin: origin, "Content-Type": "application/json", "X-Penguin-Token": hash.slice(1) } });
+  const run = async (input, onEvent = async () => {}) => {
+    const response = await send("/api/run", input);
+    assert.equal(response.status, 200, response.status === 200 ? undefined : await response.text());
+    const events = [];
+    let buffer = "";
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines.filter(Boolean)) {
+        const event = JSON.parse(line);
+        events.push(event);
+        await onEvent(event);
+      }
+    }
+    assert.equal(events.at(-1).type, "finished", JSON.stringify(events));
+    return events;
+  };
+  return { root, workspace, send, run };
+}
+
+test("\"allow for this run\" approvals are remembered in memory for the run only", { timeout: 20_000 }, async (t) => {
+  const { workspace, send, run } = await desktopFixture(t, { config: async () => ({
+    model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await scriptedProvider(t, (messages) => {
+      const done = toolResults(messages).length;
+      if (done === 0) return { call: ["writeFile", { path: "one.txt", content: "1" }] };
+      if (done === 1) return { call: ["writeFile", { path: "two.txt", content: "2" }] };
+      return { content: "written" };
+    }) },
+  }) });
+  const approvals = [];
+  await run({ projectId: "fixture", prompt: "write twice" }, async (event) => {
+    if (event.type !== "approval") return;
+    approvals.push(event.data);
+    assert.equal((await send("/api/approval", { id: event.data.id, allow: true, remember: true })).status, 200);
+  });
+  assert.deepEqual(approvals.map(({ tool, canRemember }) => [tool, canRemember]), [["writeFile", true]]);
+  assert.equal(await readFile(join(workspace, "one.txt"), "utf8"), "1");
+  assert.equal(await readFile(join(workspace, "two.txt"), "utf8"), "2");
+
+  // A new run starts without remembered approvals; a plain "allow" is not remembered.
+  approvals.length = 0;
+  await run({ projectId: "fixture", prompt: "write twice" }, async (event) => {
+    if (event.type !== "approval") return;
+    approvals.push(event.data);
+    await send("/api/approval", { id: event.data.id, allow: true });
+  });
+  assert.equal(approvals.length, 2);
+});
+
+// A Codex App Server that delegates to a Penguin model when the prompt asks for it.
+const delegatingCodex = `import process from "node:process";
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const log = process.argv.find((arg) => arg.startsWith("--log=")).slice(6);
+const emit = (message) => console.log(JSON.stringify(message));
+const threadId = "codex-thread";
+const done = () => emit({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", status: "completed" } } });
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === "initialize") emit({ id, result: {} });
+  else if (method === "account/read") emit({ id, result: { account: { type: "chatgpt" } } });
+  else if (method === "model/list") emit({ id, result: { data: [{ model: "fixture-codex", displayName: "Fixture", isDefault: true,
+    supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
+  else if (method === "thread/start") emit({ id, result: { thread: { id: threadId }, model: "fixture-codex", sandbox: { type: "workspaceWrite" } } });
+  else if (method === "turn/start") {
+    emit({ id, result: { turn: { id: "turn-1" } } });
+    emit({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+    if (params.input[0].text.includes("delegate")) {
+      emit({ id: "delegate-1", method: "item/tool/call", params: { threadId, turnId: "turn-1", callId: "call-1", tool: "delegate_task",
+        arguments: { task: "Echo the token", target: { runtime: "penguin", provider: "openai-compatible", model: "fixture-model" } } } });
+    } else done();
+  } else if (id === "delegate-1" && !method) {
+    appendFileSync(log, JSON.stringify(result) + "\\n");
+    done();
+  } else if (id !== undefined && method) emit({ id, result: {} });
+}
+`;
+
+test("Penguin delegates of an external lead connect the run's local MCP servers lazily, redact them and close them with the run",
+  { timeout: 30_000 }, async (t) => {
+    const secret = "fixture-mcp-token-4f1d2c";
+    // The MCP server holds a socket open while it lives (it may run in a sandbox with its own PIDs).
+    const { createServer: createTcpServer } = await import("node:net");
+    const lifecycle = [];
+    const watcher = createTcpServer((socket) => {
+      lifecycle.push("start");
+      socket.on("close", () => lifecycle.push("exit"));
+      socket.resume();
+    });
+    watcher.listen(0, "127.0.0.1");
+    await once(watcher, "listening");
+    t.after(() => new Promise((resolve) => { watcher.close(resolve); }));
+    const { root, run } = await desktopFixture(t, {
+      peer: delegatingCodex,
+      preferences: { mcpAuthToken: async (name) => name === "fixture" ? secret : undefined },
+      config: async (workspace) => {
+        await copyFile(fileURLToPath(new URL("../mcp/fakeServer.mjs", import.meta.url)), join(workspace, "mcp-fixture.mjs"));
+        await writeFile(join(workspace, "mcp-wrapper.mjs"), `import { connect } from "node:net";
+connect(${watcher.address().port}, "127.0.0.1").on("error", () => {});
+await import("./mcp-fixture.mjs");
+`);
+        return {
+          model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await scriptedProvider(t, (messages) => {
+            const [result] = toolResults(messages);
+            return result ? { content: `echo: ${result.content}` } : { call: ["mcp__fixture__echo", {}] };
+          }) },
+          mcp: { fixture: { transport: "stdio", command: process.execPath,
+            args: [join(workspace, "mcp-wrapper.mjs"), "--echo-env=FIXTURE_TOKEN"], authEnv: "FIXTURE_TOKEN", authToken: "stored" } },
+        };
+      },
+    });
+    const turn = { projectId: "fixture", runtime: "codex", permissionPreset: "workspace-write",
+      runtimeSelection: { model: "fixture-codex", effort: "low" } };
+
+    const plain = await run({ ...turn, prompt: "Just answer" });
+    assert.equal(plain.at(-1).data.code, 0, JSON.stringify(plain));
+    assert.deepEqual(lifecycle, [], "no delegation, no MCP connection");
+
+    const events = await run({ ...turn, prompt: "Please delegate this" });
+    assert.equal(events.at(-1).data.code, 0, JSON.stringify(events));
+    assert.ok(!events.some(({ type }) => type === "approval"), "the Workspace Write preset needs no prompt inside its sandbox");
+    const [delegated] = (await readFile(join(root, "codex.log"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(delegated.success, true, JSON.stringify(delegated));
+    const output = JSON.parse(delegated.contentItems[0].text);
+    assert.equal(output.status, "completed", JSON.stringify(output));
+    assert.match(output.output, /^echo: .*\[redacted\]/);
+    assert.ok(!JSON.stringify({ events, delegated }).includes(secret), "the MCP credential never leaves the server");
+    // The run closed the delegate MCP connection when it ended.
+    for (let attempt = 0; attempt < 60 && !lifecycle.includes("exit"); attempt++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(lifecycle, ["start", "exit"]);
+
+    // Narrowing an external run via options.sandbox narrows its policy and blocks delegate MCP connections.
+    lifecycle.length = 0;
+    const { permissionPreset: _preset, ...baseTurn } = turn;
+    const narrowed = await run({ ...baseTurn, options: { sandbox: "read-only" }, prompt: "Please delegate this" });
+    assert.equal(narrowed.find(({ type }) => type === "started").data.policy, "read-only");
+    assert.deepEqual(lifecycle, [], "read-only sandbox prevents delegate MCP connection");
+  });

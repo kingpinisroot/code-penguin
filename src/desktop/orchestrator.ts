@@ -23,6 +23,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { PenguinConfig } from "../config/index.js";
 import type { HostToolParent, ToolApprovalRequest } from "../core/loop.js";
+import type { McpManager } from "../mcp/client.js";
 import { HookManager } from "../hooks/manager.js";
 import { HOOK_EVENTS, type HookEvent } from "../hooks/index.js";
 import { runtimeActivityDisplay, type ToolDisplay } from "../core/tool-display.js";
@@ -32,8 +33,8 @@ import type { ProviderTarget } from "../llm/routing.js";
 import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeEvent, RuntimeInteraction, RuntimeMcpHttpServer,
   RuntimeModel, RuntimeOrchestrator, RuntimePolicy, RuntimeSelection, RuntimeId } from "../runtime/agent.js";
 import { EXTERNAL_RUNTIME_IDS } from "../runtime/agent.js";
-import { isOrchestratorTool, MAX_CONCURRENT_DELEGATES, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME, ORCHESTRATOR_TOOL_NAMES,
-  ORCHESTRATOR_TOOL_SPECS } from "../runtime/orchestrator-tools.js";
+import { isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME,
+  ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS } from "../runtime/orchestrator-tools.js";
 import { redactEvent, redactSecretsInString, redactStreamingReasoning } from "../sessions/index.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionRule } from "../permissions/index.js";
@@ -43,6 +44,7 @@ import { SubagentManager, type SubagentLoopOptions } from "../subagents/manager.
 import type { SubagentTranscript, SubagentTranscriptEntry, SubagentTranscriptStore } from "../subagents/transcript.js";
 import type { Ui, UiEvent } from "../ui/index.js";
 import { VERSION } from "../version.js";
+import type { ApprovalMode } from "./permissions.js";
 
 export { DELEGATE_TASK_TOOL_SPEC, MAX_CONCURRENT_DELEGATES, ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, ORCHESTRATOR_HINT,
   ORCHESTRATOR_MCP_NAME, ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS, isOrchestratorTool } from "../runtime/orchestrator-tools.js";
@@ -97,17 +99,25 @@ export interface NativeProvider {
 
 /** Permission context for a Penguin delegate of an external runtime (built from the run's policy). */
 export type NativeChildSecurity = Pick<HostToolParent, "permissionMode" | "permissionEngine" | "sandboxManager" | "hookManager"> &
-  Partial<Pick<HostToolParent, "memoryManager">>;
+  Partial<Pick<HostToolParent, "memoryManager">> & {
+    /** The run's local Penguin MCP servers, when the lead is an external runtime. */
+    mcpManager?: Pick<McpManager, "tools" | "callTool">;
+    /** Credentials those servers use, redacted from delegate output, events and transcripts. */
+    secrets?: readonly string[];
+  };
 
 /**
  * Penguin delegate security for an external lead: the lead's policy, never
- * more. Read-only runs in plan mode; workspace-write keeps the configured
- * permission rules and a workspace-write sandbox; full-access matches a lead
- * that already runs without a sandbox.
+ * more. Read-only runs in plan mode whatever approval is asked for;
+ * workspace-write keeps the configured permission rules and a workspace-write
+ * sandbox; full-access matches a lead that already runs without a sandbox.
+ * `options.approval` is the run's own approval mode (for example from its
+ * permission preset), so delegates ask exactly when a Penguin lead would.
  */
 export async function policySecurity(policy: RuntimePolicy, config: PenguinConfig, workspace: string, penguinHome: string,
-  env: NodeJS.ProcessEnv = process.env): Promise<NativeChildSecurity> {
-  const permissionMode = policy === "read-only" ? "plan" : policy === "workspace-write" ? "default" : "bypass";
+  env: NodeJS.ProcessEnv = process.env, options: { approval?: ApprovalMode } = {}): Promise<NativeChildSecurity> {
+  const permissionMode: ApprovalMode = policy === "read-only" ? "plan"
+    : policy === "workspace-write" ? options.approval ?? "default" : options.approval ?? "bypass";
   const sandboxManager = createRuntimeSandbox(config.sandbox, workspace, penguinHome, policy === "read-only",
     policy === "full-access" ? "off" : "workspace-write");
   const permissionEngine = new PermissionEngine((config.permissions?.rules ?? []) as PermissionRule[],
@@ -658,20 +668,27 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     return resolved;
   }
 
+  function registerSecrets(extra: readonly string[]) {
+    for (const secret of extra) if (secret && !baseSecrets.includes(secret)) baseSecrets.push(secret);
+  }
+
   function scrubber(extra: readonly string[]) {
-    const secrets = [...baseSecrets, ...extra].filter(Boolean).sort((a, b) => b.length - a.length);
-    const scrub = (value: string) => redactSecretsInString(secrets.reduce((current, secret) => current.replaceAll(secret, "[redacted]"), value));
+    const scrub = (value: string) => {
+      const secrets = [...baseSecrets, ...extra].filter(Boolean).sort((a, b) => b.length - a.length);
+      return redactSecretsInString(secrets.reduce((current, secret) => current.replaceAll(secret, "[redacted]"), value));
+    };
     const scrubValue = (value: unknown): unknown => typeof value === "string" ? scrub(value)
       : Array.isArray(value) ? value.map(scrubValue)
         : plain(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [scrub(key), scrubValue(item)])) : value;
     return { scrub, scrubValue };
   }
 
-  /** Approval and input requests from a delegate say which delegate is asking. */
-  function delegateRequests(label: string, scrub: ReturnType<typeof scrubber>, approveFn: (request: ToolApprovalRequest) => Promise<boolean> = options.approve) {
+  /** Approval and input requests from a delegate say which delegate is asking and carry its immutable scope ID. */
+  function delegateRequests(label: string, scope: string, scrub: ReturnType<typeof scrubber>,
+    approveFn: (request: ToolApprovalRequest) => Promise<boolean> = options.approve) {
     const clean = <T extends ToolApprovalRequest>(request: T): T => ({
       ...request, tool: `${label}: ${scrub.scrub(request.tool)}`.slice(0, 200), reason: scrub.scrub(request.reason),
-      args: scrub.scrubValue(redactEvent({ type: "meta", args: request.args, timestamp: "" }).args) as Record<string, unknown>,
+      scope, args: scrub.scrubValue(redactEvent({ type: "meta", args: request.args, timestamp: "" }).args) as Record<string, unknown>,
     });
     return {
       approve: (request: ToolApprovalRequest) => approveFn(clean(request)),
@@ -696,8 +713,10 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
       if (!target) throw new Error(`Penguin provider ${resolved.providerLabel ?? resolved.provider ?? "(none)"} cannot be used for delegation.`);
       ({ provider, model } = await target.resolve());
     }
-    const scrub = scrubber([]);
-    const requests = delegateRequests(label, scrub, parent?.approveTool ?? options.approve);
+    const extraSecrets = security.secrets ?? [];
+    registerSecrets(extraSecrets);
+    const scrub = scrubber(extraSecrets);
+    const requests = delegateRequests(label, `delegate:${id}`, scrub, parent?.approveTool ?? options.approve);
     const reasoning = isReasoningMode(resolved.effort) ? resolved.effort : undefined;
     const ui: Ui = { onEvent: async (event) => {
       await emit("agent_event", { id, event: scrub.scrubValue(helperEvent(event)) });
@@ -709,7 +728,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
       projectContext: parent?.projectContext, penguinHome: parent?.penguinHome, temperature: parent?.temperature,
       permissionMode: security.permissionMode, permissionEngine: security.permissionEngine, sandboxManager: security.sandboxManager,
       hookManager: security.hookManager, memoryManager: security.memoryManager, allowedTools: parent?.allowedTools,
-      approveTool: requests.approve, mcpManager: parent?.mcpManager, env: parent?.env,
+      approveTool: requests.approve, mcpManager: parent?.mcpManager ?? security.mcpManager, env: parent?.env,
       maxTurns: 30, signal, ui,
       onDelta: (delta) => { void emit("agent_delta", { id, text: scrub.scrub(delta) }); },
       // Depth one: a delegate gets no orchestrator, host tools, browser, guidance or helpers of its own.
@@ -731,8 +750,9 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     id: string, label: string): Promise<Execution> {
     const runtime = options.runtimes[resolved.runtime as ExternalRuntimeId]!;
     const shared = runtime.mcp === "shared-https" && options.sharedMcp ? await options.sharedMcp(runtime) : { servers: [], secrets: [] };
+    registerSecrets(shared.secrets);
     const scrub = scrubber(shared.secrets);
-    const requests = delegateRequests(label, scrub);
+    const requests = delegateRequests(label, `delegate:${id}`, scrub);
     const transcript = new ExternalTranscript(args.task);
     const toolsUsed = new Set<string>();
     let answer = "";
@@ -741,7 +761,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const terminal = await runtime.run({
       cwd: options.workspace, threadId: undefined, policy: options.policy, selection,
       prompt: args.task, attachments: [],
-      mcpServers: shared.servers.filter(({ name }) => name.toLowerCase() !== ORCHESTRATOR_MCP_NAME),
+      mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),
       // Depth one: the delegate gets no delegation tools of its own.
       orchestratorMcp: undefined, orchestrator: undefined,
       signal, canEdit: options.canEdit, approve: requests.approve, interact: requests.interact,
@@ -855,9 +875,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     delegate,
     bindEvents(emit) { sink = emit; },
     addSecrets(extra) {
-      for (const secret of extra) {
-        if (secret && !baseSecrets.includes(secret)) baseSecrets.push(secret);
-      }
+      registerSecrets(extra);
     },
     scrub(value) { return scrubber([]).scrub(value); },
     turn: {
@@ -1011,7 +1029,12 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
       instructions: ORCHESTRATOR_HINT });
   } else if (method === "ping") reply({});
   else if (method === "tools/list") {
-    reply({ tools: ORCHESTRATOR_TOOL_SPECS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+    // Antigravity loads MCP tools lazily behind `call_mcp_tool` unless a tool asks to be loaded eagerly.
+    reply({
+      tools: ORCHESTRATOR_TOOL_SPECS.map(({ name, description, inputSchema }) => ({
+        name, description, inputSchema, _meta: { "antigravity/alwaysLoad": true },
+      })),
+    });
   } else if (method === "tools/call") {
     const name = params.name;
     if (!isOrchestratorTool(name)) {

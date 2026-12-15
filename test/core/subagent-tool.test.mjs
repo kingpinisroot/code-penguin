@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { runAgentLoop } from "../../src/core/loop.ts";
+import { PermissionEngine } from "../../src/permissions/engine.ts";
 import { NullUI } from "../../src/ui/index.ts";
 
 const workspace = path.dirname(fileURLToPath(import.meta.url));
@@ -165,6 +166,120 @@ test("invalid task arguments fail as a tool result, not a crash", async () => {
     result.messages.find((message) => message.role === "tool").content,
   );
   assert.match(toolResult.error, /Unknown subagent "missing"/);
+});
+
+const defaultHelper = [{ name: "general", description: "general helper", prompt: "Help." }];
+
+function delegatingProvider() {
+  return {
+    id: "scripted",
+    async chat(request) {
+      if (request.messages.some((message) => message.role === "tool")) {
+        return { content: "done", toolCalls: [], finishReason: "stop" };
+      }
+      return {
+        content: "",
+        toolCalls: [{ id: "call-1", name: "task", args: { agent: "general", prompt: "Edit the file" } }],
+        finishReason: "stop",
+      };
+    },
+  };
+}
+
+function recordingManager(seen) {
+  return {
+    async spawn(def, task, options) {
+      seen.push({ def, task, options });
+      return { name: def.name, output: "ok", toolsUsed: [], summary: "ok", success: true, turns: 1 };
+    },
+  };
+}
+
+test("task starts a helper without prompting in default mode; the helper keeps the inherited policy and approver", async () => {
+  const seen = [];
+  const approvals = [];
+  const approveTool = async (request) => { approvals.push(request.tool); return false; };
+  const permissionEngine = new PermissionEngine([], "ask");
+  const result = await runAgentLoop({
+    prompt: "delegate", workspace, provider: delegatingProvider(), permissionMode: "default", permissionEngine,
+    subagentManager: recordingManager(seen), subagents: defaultHelper, approveTool, ui: new NullUI(), maxTurns: 3,
+  });
+  assert.equal(result.finalContent, "done");
+  assert.deepEqual(approvals, []);
+  assert.equal(seen.length, 1);
+  // The helper's own non-read-only tools still go through the same policy and approver with an isolated caller scope.
+  assert.equal(seen[0].options.permissionMode, "default");
+  assert.equal(seen[0].options.permissionEngine, permissionEngine);
+  const childApproved = await seen[0].options.approveTool({ tool: "writeFile", args: { path: "a.txt" }, reason: "write", turn: 1 });
+  assert.equal(childApproved, false);
+  assert.deepEqual(approvals, ["writeFile"]);
+  assert.equal(permissionEngine.checkTool("writeFile", {}, false), "ask");
+});
+
+test("native task subagents isolate approval scope across helpers and away from the lead", async () => {
+  const seenScopes = [];
+  let callCount = 0;
+  const result = await runAgentLoop({
+    prompt: "delegate twice",
+    workspace,
+    provider: {
+      id: "scripted",
+      async chat(request) {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "sub-1", name: "task", args: { agent: "general", prompt: "one" } },
+              { id: "sub-2", name: "task", args: { agent: "general", prompt: "two" } },
+            ],
+            finishReason: "stop",
+          };
+        }
+        return { content: "done", toolCalls: [], finishReason: "stop" };
+      },
+    },
+    permissionMode: "default",
+    permissionEngine: new PermissionEngine([], "ask"),
+    subagentManager: {
+      async spawn(def, _task, options) {
+        await options.approveTool({ tool: "writeFile", args: {}, reason: "write", turn: 1 });
+        return { name: def.name, output: "ok", toolsUsed: [], summary: "ok", success: true, turns: 1 };
+      },
+    },
+    subagents: defaultHelper,
+    approveTool: async (request) => { seenScopes.push(request.scope); return true; },
+    ui: new NullUI(),
+    maxTurns: 3,
+  });
+  assert.equal(result.finalContent, "done");
+  assert.deepEqual(seenScopes, ["subagent:sub-1", "subagent:sub-2"]);
+});
+
+test("explicit task deny rules and a deny fallback still block helpers", async () => {
+  for (const permissionEngine of [new PermissionEngine([{ tool: "task", decision: "deny" }], "ask"), new PermissionEngine([], "deny")]) {
+    const seen = [];
+    const result = await runAgentLoop({
+      prompt: "delegate", workspace, provider: delegatingProvider(), permissionMode: "default", permissionEngine,
+      subagentManager: recordingManager(seen), subagents: defaultHelper, approveTool: async () => true, ui: new NullUI(), maxTurns: 3,
+    });
+    assert.equal(seen.length, 0);
+    assert.match(result.messages.find((message) => message.role === "tool").content, /Permission denied for tool: task/);
+  }
+});
+
+test("an explicit task ask rule still asks before starting a helper", async () => {
+  const seen = [];
+  const approvals = [];
+  const result = await runAgentLoop({
+    prompt: "delegate", workspace, provider: delegatingProvider(), permissionMode: "default",
+    permissionEngine: new PermissionEngine([{ tool: "task", decision: "ask" }], "ask"),
+    subagentManager: recordingManager(seen), subagents: defaultHelper,
+    approveTool: async (request) => { approvals.push(request.tool); return false; }, ui: new NullUI(), maxTurns: 3,
+  });
+  assert.deepEqual(approvals, ["task"]);
+  assert.equal(seen.length, 0);
+  assert.equal(result.finalContent, "done");
 });
 
 async function trackedRun(spawn, { signal } = {}) {
