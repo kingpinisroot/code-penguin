@@ -31,6 +31,8 @@ contextBridge.exposeInMainWorld("penguinDesktop", {
     forward: () => ipcRenderer.invoke("workbench-browser:forward"),
     reload: () => ipcRenderer.invoke("workbench-browser:reload"),
     getState: () => ipcRenderer.invoke("workbench-browser:get-state"),
+    select: (slotId) => ipcRenderer.invoke("workbench-browser:select", typeof slotId === "string" ? slotId : ""),
+    closeSlot: (slotId) => ipcRenderer.invoke("workbench-browser:close-slot", typeof slotId === "string" ? slotId : ""),
     onState: (callback) => {
       const listener = (_event, state) => callback(state);
       ipcRenderer.on("workbench-browser:state", listener);

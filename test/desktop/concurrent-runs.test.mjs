@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { startDesktop } from "../../dist/desktop/server.mjs";
+import { BrowserAgent, BrowserPool, startDesktop } from "../../dist/desktop/server.mjs";
 
 const KEYS = ["alpha", "beta", "gamma"];
 
@@ -278,4 +278,59 @@ test("shutdown stops every run, denies nothing twice and releases every lease", 
   assert.deepEqual(eventsA.at(-1).data, { code: 0, stopped: true });
   assert.deepEqual(eventsB.at(-1).data, { code: 0, stopped: true });
   assert.deepEqual((await readdir(join(home, "runs"))).filter((name) => name.endsWith(".json")), []);
+});
+
+/** A BrowserPage/slot adapter that never touches a real view. */
+function fakeSlot({ id, isVisible }) {
+  const current = { url: "", title: "", loading: false, canGoBack: false, canGoForward: false, error: null, httpStatus: null };
+  const page = {
+    state: () => ({ ...current, visible: isVisible() }),
+    async load(url) { current.url = url; },
+    history() {}, stop() {}, async evaluate() { return {}; }, async click() {}, async pressEnter() {},
+    blockedOrigins: () => [],
+  };
+  return { id, page, getState: () => ({ ...current }), ensureView() {}, setVisible() {}, layout() {},
+    async navigate(url) { current.url = url; }, back() {}, forward() {}, reload() {}, destroy() {} };
+}
+
+test("concurrent native runs each get a pooled browser slot; a single browser still serves one run", { timeout: 60_000 }, async (t) => {
+  const pool = new BrowserPool({ createSlot: fakeSlot });
+  const pooled = await desktop(t, { browser: () => pool });
+  const [a, b] = [await pooled.session("A"), await pooled.session("B")];
+  pooled.fake.hold("alpha");
+  pooled.fake.hold("beta");
+  const runA = await pooled.run({ prompt: "task alpha", session: a });
+  const startedA = await runA.next("started");
+  const runB = await pooled.run({ prompt: "task beta", session: b });
+  const startedB = await runB.next("started");
+  await Promise.all([pooled.fake.reached("alpha"), pooled.fake.reached("beta")]);
+  assert.deepEqual(startedA.browser, { available: true, reason: null });
+  assert.deepEqual(startedB.browser, { available: true, reason: null });
+  assert.deepEqual(pool.getState().slots.map(({ id, kind, runId, sessionId, label }) => ({ id, kind, runId, sessionId, label })), [
+    { id: "primary", kind: "primary", runId: startedA.id, sessionId: a, label: "A" },
+    { id: `run:${startedB.id}`, kind: "run", runId: startedB.id, sessionId: b, label: "B" },
+  ]);
+  pooled.fake.release("beta");
+  assert.deepEqual((await runB.done).at(-1).data, { code: 0, stopped: false });
+  assert.deepEqual(pool.getState().slots.map(({ id }) => id), ["primary"], "a background slot closes with its run");
+  pooled.fake.release("alpha");
+  assert.deepEqual((await runA.done).at(-1).data, { code: 0, stopped: false });
+  assert.deepEqual(pool.getState().slots.map(({ id, runId }) => [id, runId]), [["primary", null]]);
+  await pooled.close();
+
+  const agent = new BrowserAgent({ page: fakeSlot({ id: "single", isVisible: () => false }).page });
+  const single = await desktop(t, { browser: () => agent });
+  const [c, d] = [await single.session("C"), await single.session("D")];
+  single.fake.hold("gamma");
+  const runC = await single.run({ prompt: "task gamma", session: c });
+  const startedC = await runC.next("started");
+  await single.fake.reached("gamma");
+  const runD = await single.run({ prompt: "task alpha", session: d });
+  const startedD = await runD.next("started");
+  assert.deepEqual(startedC.browser, { available: true, reason: null });
+  assert.equal(startedD.browser.available, false);
+  assert.match(startedD.browser.reason, /Another conversation is using the workbench browser/);
+  assert.deepEqual((await runD.done).at(-1).data, { code: 0, stopped: false });
+  single.fake.release("gamma");
+  assert.deepEqual((await runC.done).at(-1).data, { code: 0, stopped: false });
 });

@@ -24,13 +24,21 @@ function shareableUrl(server: McpServer) {
   } catch { return undefined; }
 }
 
-/** Shareable HTTPS servers and the runtimes each is shared with. */
+/**
+ * A local server an ACP runtime can reach through the desktop's per-run
+ * loopback proxy (src/desktop/stdio-mcp-proxy.ts).
+ */
+function shareableStdio(server: McpServer) {
+  return server.transport === "stdio" && typeof server.command === "string" && server.command.trim().length > 0;
+}
+
+/** Shareable HTTPS and local (stdio) servers and the runtimes each is shared with. */
 export function sharedMcpRuntimes(servers: PenguinConfig["mcpServers"]): Map<string, SharedMcpRuntimeId[]> {
   const shared = new Map<string, SharedMcpRuntimeId[]>();
   for (const [name, server] of Object.entries(servers ?? {})) {
     if (isReservedOrchestratorName(name)) continue;
     const runtimes = mcpShareRuntimes(server);
-    if (runtimes.length && shareableUrl(server)) shared.set(name, runtimes);
+    if (runtimes.length && (shareableUrl(server) || shareableStdio(server))) shared.set(name, runtimes);
   }
   return shared;
 }
@@ -40,7 +48,12 @@ export function sharedMcpNames(servers: PenguinConfig["mcpServers"]) {
   return new Set(sharedMcpRuntimes(servers).keys());
 }
 
-/** Only unlock credentials after resolution, for the destination chosen by the adapter. */
+/**
+ * Only unlock credentials after resolution, for the destination chosen by the adapter.
+ * For a shared-https runtime, explicitly shared HTTPS servers go to `shared` and
+ * explicitly shared local servers to `proxiedStdio` (with their unlocked
+ * `authEnv` value in `env`), which the desktop serves over a loopback proxy.
+ */
 export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: ReadonlySet<string>,
   servers: PenguinConfig["mcpServers"], credentials: {
     token?(name: string): Promise<string | undefined>;
@@ -49,6 +62,7 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
   }) {
   const local: PenguinConfig["mcpServers"] = {};
   const shared: RuntimeMcpHttpServer[] = [];
+  const proxiedStdio: Record<string, McpServer> = {};
   const secrets: string[] = [];
   for (const [name, server] of Object.entries(servers ?? {})) {
     if (runtime.mcp === "vendor" || !active.has(`mcp:${name}`) || server.disabled) continue;
@@ -58,7 +72,8 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
     if (remote && isReservedOrchestratorName(name)) continue;
     if (remote && !(mcpShareRuntimes(server) as string[]).includes(runtime.id)) continue;
     const url = remote && shareableUrl(server);
-    if (remote && !url) continue;
+    const proxied = remote && !url && shareableStdio(server);
+    if (remote && !url && !proxied) continue;
     const oauth = server.transport === "http" && await credentials.oauth(name);
     const needsToken = server.transport === "http" ? server.authType : server.authEnv;
     const token = oauth || (needsToken && (remote || server.authToken)
@@ -87,10 +102,13 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
         headers.push({ name: header, value });
       }
       shared.push({ type: "http", name, url: url.href, headers });
+    } else if (proxied) {
+      proxiedStdio[name] = { ...server, authToken: undefined,
+        ...(token && server.authEnv ? { env: { ...server.env, [server.authEnv]: token } } : {}) };
     } else {
       local[name] = !token ? server : server.transport === "http" ? { ...server, authToken: token, authType }
         : { ...server, authToken: undefined, env: { ...server.env, [server.authEnv!]: token } };
     }
   }
-  return { local, shared, secrets };
+  return { local, shared, proxiedStdio, secrets };
 }

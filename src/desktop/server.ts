@@ -7,8 +7,11 @@ import { runRuntimeChat } from "./runtime-chat.js";
 import { createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type NativeChildSecurity, type RunOrchestrator } from "./orchestrator.js";
 import { createRunApprovalCache } from "./approval-cache.js";
+import { handleStdioMcpProxyRequest, MAX_PROXIED_STDIO_PER_RUN, STDIO_MCP_PROXY_PREFIX, StdioMcpProxyRegistry,
+  type StdioMcpProxyRegistration } from "./stdio-mcp-proxy.js";
+import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 import { delegateMcpLoader } from "./delegate-mcp.js";
-import { EXTERNAL_RUNTIME_IDS, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
+import { EXTERNAL_RUNTIME_IDS, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
@@ -83,6 +86,10 @@ export { normalizePalette } from "./theme.js";
 export { browserProxy } from "./browser-network.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { BrowserAgent } from "../browser/agent.js";
+export { BROWSER_POOL_LIMITS, BrowserPool, PRIMARY_SLOT_ID, browserSlotLabel } from "../browser/pool.js";
+export type { BrowserPoolBindOptions, BrowserPoolOptions, BrowserPoolRunHost, BrowserPoolState, BrowserSlotAdapter, BrowserSlotContext,
+  BrowserSlotKind, BrowserSlotSummary } from "../browser/pool.js";
+export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
 import { handleReviewRoute } from "./review-api.js";
@@ -266,9 +273,11 @@ interface DesktopOptions {
   openExternal?: (url: string) => Promise<void>;
   /**
    * The workbench browser (Electron only). Returns undefined until the window
-   * has created it. See src/desktop/BROWSER_AGENT_CONTRACT.md.
+   * has created it. A BrowserPool (`concurrent: true`) gives each concurrent
+   * native run its own slot; a single BrowserAgent serves one run at a time.
+   * See src/desktop/BROWSER_AGENT_CONTRACT.md.
    */
-  browser?: () => { bind(runId: string, options?: BrowserBindOptions): BrowserRunHost } | undefined;
+  browser?: () => DesktopBrowser | undefined;
   /** Concurrent runs per window (default RUN_LIMITS.perWindow; 1-8). */
   runLimit?: number;
   preferences?: {
@@ -281,6 +290,15 @@ interface DesktopOptions {
     saveMcpOAuth?(serverName: string, tokens: OAuthTokens | null, workspace?: string): Promise<void>;
   };
 }
+
+/** A run's handle on the workbench browser; pooled hosts also learn the run's conversation. */
+export type DesktopBrowserHost = BrowserRunHost & { setSession?(sessionId: string | null, label?: string): void };
+
+/** The workbench browser as startDesktop sees it: a BrowserPool or a legacy single BrowserAgent. */
+export type DesktopBrowser =
+  | { readonly concurrent: true;
+    bind(runId: string, options?: BrowserBindOptions & { sessionId?: string | null; label?: string }): DesktopBrowserHost | undefined }
+  | { readonly concurrent?: false; bind(runId: string, options?: BrowserBindOptions): BrowserRunHost };
 
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
@@ -333,7 +351,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
    * src/desktop/CONCURRENT_RUNS_CONTRACT.md.
    */
   const runs = new RunRegistry(Math.min(8, Math.max(1, Math.floor(settings.runLimit ?? RUN_LIMITS.perWindow))));
-  /** The run that holds the workbench browser, if any. */
+  /** The run that holds a single (non-pooled) workbench browser, if any. */
   let browserOwner: string | undefined;
   /** Short exclusive operations (deletion, configuration writes) hold this flag. */
   let deleting = false;
@@ -456,6 +474,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const subagentTranscripts = new SubagentTranscriptStore(penguinHome);
   // Per-run bearer tokens for the loopback delegation MCP endpoint.
   const orchestrators = new OrchestratorRegistry();
+  // Per-run slots of the loopback proxy that serves shared local MCP servers to ACP runtimes.
+  const stdioMcpProxies = new StdioMcpProxyRegistry();
   const memoryDrafts = new MemoryDraftStore(penguinHome);
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
@@ -526,6 +546,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     // not the desktop token; the handler rejects browser (Origin) requests.
     if (pathname === ORCHESTRATOR_MCP_PATH) {
       await handleOrchestratorMcpRequest(request, response, orchestrators);
+      return;
+    }
+    // Shared local MCP servers, one slot per server and run, each with its own
+    // bearer token; same hardening as the delegation endpoint.
+    if (pathname.startsWith(STDIO_MCP_PROXY_PREFIX)) {
+      await handleStdioMcpProxyRequest(request, response, stdioMcpProxies, pathname.slice(STDIO_MCP_PROXY_PREFIX.length));
       return;
     }
     const asset = assets.get(pathname);
@@ -2514,14 +2540,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     response.on("close", () => abort.abort());
     let release: (() => Promise<void>) | undefined;
     let terminal: RuntimeTerminal;
-    // Only native chat runs may drive the workbench browser, one run at a time:
-    // the first run that receives it keeps it until it ends.
+    // Only native chat runs may drive the workbench browser. A BrowserPool gives
+    // each concurrent run its own slot (BROWSER_BUSY_REASON once every slot
+    // belongs to a running conversation); a single browser serves one run at a
+    // time, and the first run that receives it keeps it until it ends.
     const browserBinding = isChatRun && runtime.id === defaultRuntime.id ? settings.browser?.() : undefined;
-    const browserReason = !isChatRun ? "Tool requests do not use the workbench browser."
-      : browserUnavailableReason(runtime, Boolean(browserBinding))
-        ?? (browserOwner && runs.get(browserOwner) ? BROWSER_BUSY_REASON : null);
-    if (browserBinding && !browserReason) browserOwner = id;
-    const browser = browserBinding && !browserReason ? browserBinding.bind(id, {
+    let browserReason = !isChatRun ? "Tool requests do not use the workbench browser."
+      : browserUnavailableReason(runtime, Boolean(browserBinding));
+    const browserLabel = requestedSession?.title || prompt;
+    const browserOptions: BrowserBindOptions = {
       preview: { urlFor: async (file) => {
         try { return await preview.urlFor(await previewScope(projectId), file); }
         catch (error) {
@@ -2531,7 +2558,18 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } },
       // Screenshots are refused once the window shows another project.
       isCurrent: () => projectState().selectedProjectId === projectId,
-    }) : undefined;
+    };
+    let browser: DesktopBrowserHost | undefined;
+    if (browserBinding && !browserReason) {
+      if (browserBinding.concurrent === true) {
+        browser = browserBinding.bind(id, { ...browserOptions, sessionId: active.sessionId ?? null, label: browserLabel });
+        if (!browser) browserReason = BROWSER_BUSY_REASON;
+      } else if (browserOwner && runs.get(browserOwner)) browserReason = BROWSER_BUSY_REASON;
+      else {
+        browserOwner = id;
+        browser = browserBinding.bind(id, browserOptions);
+      }
+    }
     // Native chat runs accept queued guidance; regenerated responses do not.
     const guidance = pathname === "/api/run" && runtime.steeringMode === "queued" ? new GuidanceQueue({
       onUpdate: (update) => send("guidance", guidanceEvent(update)),
@@ -2581,6 +2619,47 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const loaded = await ensureDelegateMcp(security);
       return { ...security, ...(loaded.manager ? { mcpManager: loaded.manager } : {}), secrets: loaded.secrets };
     };
+    /**
+     * Shared local (stdio) MCP servers for a shared-https runtime, served
+     * through this run's loopback proxy slots. `proxiedStdio` comes from the
+     * desktop's own servers (runPrefs.mcp), never from repository configuration,
+     * after the capability, opt-in and credential checks of prepareRuntimeMcp.
+     * The servers start inside a sandbox built from this run's policy, and only
+     * when that sandbox allows external MCP. `cleanup` revokes every slot.
+     */
+    const proxyStdioMcp = async (target: AgentRuntime, proxiedStdio: NonNullable<PenguinConfig["mcpServers"]>,
+      secrets: readonly string[], signal: AbortSignal, notice: (text: string) => void) => {
+      const servers: RuntimeMcpHttpServer[] = [];
+      const tokens: string[] = [];
+      const registrations: StdioMcpProxyRegistration[] = [];
+      const cleanup = async () => { await Promise.all(registrations.splice(0).map((item) => item.revoke())); };
+      const entries = Object.entries(proxiedStdio).filter(([name, server]) => target.mcp === "shared-https" &&
+        !isReservedOrchestratorName(name) && !server.disabled && (mcpShareRuntimes(server) as string[]).includes(target.id));
+      if (!entries.length || signal.aborted) return { servers, secrets: tokens, cleanup };
+      const runSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only",
+        policy === "full-access" ? "off" : "workspace-write");
+      if (!runSandbox.permitsExternalMcp()) {
+        notice(`Local MCP servers were not shared with ${target.label}: this run's sandbox does not allow external MCP servers.`);
+        return { servers, secrets: tokens, cleanup };
+      }
+      if (entries.length > MAX_PROXIED_STDIO_PER_RUN) {
+        notice(`Only the first ${MAX_PROXIED_STDIO_PER_RUN} shared local MCP servers are available to ${target.label} in this run.`);
+      }
+      try {
+        for (const [name, server] of entries.slice(0, MAX_PROXIED_STDIO_PER_RUN)) {
+          const registration = stdioMcpProxies.register({ name, server: { ...server, name }, sandbox: runSandbox, secrets, signal });
+          registrations.push(registration);
+          tokens.push(registration.token, `Bearer ${registration.token}`);
+          servers.push({ type: "http", name, url: `http://${host}${registration.path}`,
+            headers: [{ name: "Authorization", value: `Bearer ${registration.token}` }] });
+        }
+      } catch (error) {
+        await cleanup();
+        throw error;
+      }
+      return { servers, secrets: tokens, cleanup };
+    };
+    let cleanupStdioProxies: (() => Promise<void>) | undefined;
     // "Allow for this run" approvals: in memory, for this run only.
     const approvalCache = createRunApprovalCache();
     try {
@@ -2666,9 +2745,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             .filter(({ name }) => !Array.isArray(agents) || agents.includes(name)),
           runtimes: externals,
           installed: async (item) => !item.command || Boolean(await runtimeExecutable(item.command, item.searchDirectories)),
-          sharedMcp: async (item) => {
+          sharedMcp: async (item, signal) => {
             const shared = await runtimeMcp(item, await inventory.activeIds(item), runWorkspace, runPrefs.mcp, () => undefined);
-            return { servers: shared.shared, secrets: shared.secrets };
+            runSecrets.push(...shared.secrets);
+            orchestrator?.addSecrets(shared.secrets);
+            const proxied = await proxyStdioMcp(item, shared.proxiedStdio, shared.secrets, signal, (text) => send("log", text));
+            runSecrets.push(...proxied.secrets);
+            orchestrator?.addSecrets(proxied.secrets);
+            return { servers: [...shared.shared, ...proxied.servers], secrets: [...shared.secrets, ...proxied.secrets],
+              cleanup: proxied.cleanup };
           },
           nativeSecurity,
         });
@@ -2709,14 +2794,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       });
       runSecrets.push(...mcp.secrets);
       orchestrator?.addSecrets(mcp.secrets);
+      const proxied = await proxyStdioMcp(runtime, mcp.proxiedStdio, mcp.secrets, abort.signal, (text) => send("log", text));
+      cleanupStdioProxies = proxied.cleanup;
+      runSecrets.push(...proxied.secrets);
+      orchestrator?.addSecrets(proxied.secrets);
       terminal = await runRuntimeChat({
         runtime, policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
         handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
           settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
         signal: abort.signal, prompt, attachments, messageAttachments, selection: runtimeSelection,
         skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)),
-        mcpServers: mcp.shared, secrets: runSecrets, orchestrator, orchestratorMcp, subagentTranscripts, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
-        claimSession: async (sessionId) => { release ??= await claimSession(sessionId, id); },
+        mcpServers: [...mcp.shared, ...proxied.servers], secrets: runSecrets, orchestrator, orchestratorMcp, subagentTranscripts, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
+        claimSession: async (sessionId) => {
+          release ??= await claimSession(sessionId, id);
+          // A pooled browser slot learns its conversation once the run has one.
+          browser?.setSession?.(sessionId, browserLabel);
+        },
         registerSteer: (handler) => {
           if (active.steer === handler) return;
           active.steer = handler;
@@ -2740,6 +2833,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       revokeOrchestrator?.();
       orchestrator?.close();
       await closeDelegateMcp().catch(() => undefined);
+      await cleanupStdioProxies?.().catch(() => undefined);
       for (const decide of [...active.approvals.values()]) decide({ allow: false });
       browser?.end();
       if (browserOwner === id) browserOwner = undefined;
@@ -2849,6 +2943,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     void watchers.closeAll("shutdown");
     void stopPreview();
     void sidechats.shutdown();
+    void stdioMcpProxies.closeAll();
     return closeServer(callback);
   }) as typeof server.close;
   return {

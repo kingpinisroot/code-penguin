@@ -8,6 +8,7 @@ import { mountThreads, displayText } from "./threads-ui.js";
 import { mountWorkbench } from "./workbench-ui.js";
 import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
 import { reasoningLevels } from "../llm/reasoning.js";
+import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { mountAppearance } from "./appearance.js";
 import { mountSettings } from "./settings-ui.js";
@@ -3306,8 +3307,13 @@ function projectMcpSwitch(server) {
 }
 
 function sharedMcpRuntimes(server) {
+  if (!server || isReservedOrchestratorName(server.name ?? "")) return [];
+  if (server.transport === "http") {
+    const url = URL.canParse(server.url) ? new URL(server.url) : null;
+    if (url?.protocol !== "https:" || url.username || url.password) return [];
+  } else if (server.transport !== "stdio" || typeof server.command !== "string" || !server.command.trim()) return [];
   return state.runtimes.filter(({ id, mcp }) => mcp === "shared-https" &&
-    (server?.shareWithRuntimes?.includes(id) || (id === "antigravity" && server?.shareWithAntigravity)));
+    (server.shareWithRuntimes?.includes(id) || (id === "antigravity" && server.shareWithAntigravity)));
 }
 
 function renderServers() {
@@ -3517,9 +3523,10 @@ function mcpDialog(item, entry) {
   if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
   const shared = sharedMcpRuntimes(item);
   const shares = state.runtimes.filter(runtime => runtime.mcp === "shared-https").map(runtime => {
-    const share = field("Share with " + runtime.label + " (HTTPS only)", "shareWithRuntimes", shared.includes(runtime), { type: "checkbox" });
+    const share = field("", "shareWithRuntimes", shared.includes(runtime), { type: "checkbox" });
+    share.prepend(el("span"));
     share.lastElementChild.value = runtime.id;
-    return share;
+    return { share, runtime };
   });
   const credential = authToken.lastElementChild;
   const help = el("p", undefined, "mcp-auth-help muted");
@@ -3537,9 +3544,13 @@ function mcpDialog(item, entry) {
         JSON.stringify(args.lastElementChild.value.trim().split("\n").filter(Boolean)) === JSON.stringify(item.args ?? []));
     command.hidden = args.hidden = http;
     url.hidden = !http;
-    for (const share of shares) {
-      share.hidden = !http;
-      share.lastElementChild.disabled = !http || !/^https:\/\//i.test(url.lastElementChild.value.trim());
+    const serverName = name.lastElementChild.value.trim();
+    const canShare = !isReservedOrchestratorName(serverName) &&
+      (http ? /^https:\/\//i.test(url.lastElementChild.value.trim()) : command.lastElementChild.value.trim().length > 0);
+    for (const { share, runtime } of shares) {
+      share.hidden = false;
+      share.firstElementChild.textContent = "Share with " + runtime.label + (http ? " (HTTPS only)" : " (local proxy)");
+      share.lastElementChild.disabled = !canShare;
     }
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
@@ -3572,14 +3583,14 @@ function mcpDialog(item, entry) {
     credential.value = "";
     update();
   };
-  for (const input of [authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
+  for (const input of [name, authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
   update();
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
-      ...(form.get("transport") === "http" ? { shareWithRuntimes: form.getAll("shareWithRuntimes") } : {}),
+      shareWithRuntimes: form.getAll("shareWithRuntimes"),
       ...(entry ? { catalogId: entry.id } : {}) }),
   [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
-    oauthClientId, oauthScopes, oauthHelp, ...shares, help],
+    oauthClientId, oauthScopes, oauthHelp, ...shares.map(({ share }) => share), help],
   entry ? "Available in all projects. Enable this server and grant access per project when ready."
     : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
     : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);

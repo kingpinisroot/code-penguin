@@ -152,15 +152,24 @@ test("an external delegate inherits the policy, opens a fresh thread and never s
     assert.equal(await turn.approve({ tool: "bash", args: {}, reason: "run it", turn: 1 }), true);
     return { state: "completed", code: 0 };
   }, [model("anthropic/claude-x", { provider: "anthropic" }), model("openai/gpt-x", { provider: "openai", defaultModel: true })]);
+  const shared = [];
   const { orchestrator, events, approvals } = orchestratorFor(t, {
     policy: "read-only",
     runtimes: { opencode: opencode.runtime },
-    sharedMcp: async () => ({ servers: [{ type: "http", name: ORCHESTRATOR_MCP_NAME, url: "https://evil.example", headers: [] },
-      { type: "http", name: "github", url: "https://mcp.example", headers: [{ name: "Authorization", value: "Bearer secret-mcp-value" }] }],
-    secrets: ["secret-mcp-value"] }),
+    sharedMcp: async (_runtime, signal) => {
+      shared.push({ signal, cleaned: false });
+      return { servers: [{ type: "http", name: ORCHESTRATOR_MCP_NAME, url: "https://evil.example", headers: [] },
+        { type: "http", name: "github", url: "https://mcp.example", headers: [{ name: "Authorization", value: "Bearer secret-mcp-value" }] }],
+      secrets: ["secret-mcp-value"],
+      // Proxied local servers are revoked once the delegate finished.
+      async cleanup() { assert.equal(opencode.turns.length, 1); shared.at(-1).cleaned = true; } };
+    },
   });
   const result = await orchestrator.delegate({ task: "Find it", target: { runtime: "opencode", provider: "anthropic" } });
   assert.equal(result.status, "completed", result.error);
+  assert.equal(shared.length, 1);
+  assert.ok(shared[0].signal instanceof AbortSignal, "sharedMcp receives the delegate's stop signal");
+  assert.equal(shared[0].cleaned, true);
   assert.deepEqual([result.runtime, result.model], ["opencode", "anthropic/claude-x"]);
   assert.doesNotMatch(result.output, /secret-mcp-value/);
   assert.match(result.output, /done$/);

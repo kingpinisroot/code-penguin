@@ -152,8 +152,14 @@ export interface OrchestratorOptions {
   installed?(runtime: AgentRuntime): Promise<boolean>;
   /** Model catalog of an external runtime (defaults to runtime.models(workspace)). */
   catalog?(runtime: AgentRuntime): Promise<RuntimeModel[]>;
-  /** User HTTPS MCP servers enabled for a shared-https runtime, with their secrets for redaction. */
-  sharedMcp?(runtime: AgentRuntime): Promise<{ servers: RuntimeMcpHttpServer[]; secrets: string[] }>;
+  /**
+   * User MCP servers enabled for a shared-https runtime, with their secrets for
+   * redaction: HTTPS servers, plus local servers behind the desktop's loopback
+   * proxy. `signal` is the delegate's stop signal; `cleanup` (when present)
+   * runs once the delegate finished and revokes what was set up for it.
+   */
+  sharedMcp?(runtime: AgentRuntime, signal: AbortSignal): Promise<{ servers: RuntimeMcpHttpServer[]; secrets: string[];
+    cleanup?(): Promise<void> }>;
   /** Penguin delegate security when the lead is an external runtime. */
   nativeSecurity?(): Promise<NativeChildSecurity>;
   /** Test hook: the Penguin helper runner. */
@@ -750,7 +756,17 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
   async function executeExternal(resolved: ResolvedTarget, args: DelegateArgs, signal: AbortSignal, emit: DelegateEmitter,
     id: string, label: string): Promise<Execution> {
     const runtime = options.runtimes[resolved.runtime as ExternalRuntimeId]!;
-    const shared = runtime.mcp === "shared-https" && options.sharedMcp ? await options.sharedMcp(runtime) : { servers: [], secrets: [] };
+    const shared: Awaited<ReturnType<NonNullable<OrchestratorOptions["sharedMcp"]>>> = runtime.mcp === "shared-https" && options.sharedMcp
+      ? await options.sharedMcp(runtime, signal) : { servers: [], secrets: [] };
+    try {
+      return await runExternal(runtime, shared, resolved, args, signal, emit, id, label);
+    } finally {
+      await shared.cleanup?.().catch(() => undefined);
+    }
+  }
+
+  async function runExternal(runtime: AgentRuntime, shared: { servers: RuntimeMcpHttpServer[]; secrets: string[] },
+    resolved: ResolvedTarget, args: DelegateArgs, signal: AbortSignal, emit: DelegateEmitter, id: string, label: string): Promise<Execution> {
     registerSecrets(shared.secrets);
     const scrub = scrubber(shared.secrets);
     const requests = delegateRequests(label, `delegate:${id}`, scrub);

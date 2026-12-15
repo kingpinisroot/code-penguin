@@ -668,7 +668,10 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     !isReservedOrchestratorName(name) && (!orchestrator || name.toLowerCase() !== orchestrator.name.toLowerCase()));
   const turnSecrets = [
     ...(orchestrator ? [orchestrator.token, `Bearer ${orchestrator.token}`] : []),
-    ...userServers.flatMap(({ headers }) => headers.map(({ value }) => value)),
+    ...userServers.flatMap(({ headers }) => headers.flatMap(({ value }) => {
+      const bare = /^(?:Bearer|Basic)\s+(.+)$/i.exec(value.trim())?.[1];
+      return bare ? [value, bare] : [value];
+    })),
   ].filter(Boolean).sort((a, b) => b.length - a.length);
   const scrubText = (value: string) => redactSecretsInString(turnSecrets.reduce((current, secret) =>
     current.replaceAll(secret, "[redacted]"), value));

@@ -85,7 +85,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
     await evaluate(`document.querySelector("#workbench-toggle").click(); document.querySelector("#tab-browser").click()`);
-    assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden &&
+    assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden && document.querySelector("#browser-slots").hidden &&
       document.querySelector("#browser-status").textContent.includes("Electron")`));
     await evaluate(`document.querySelector("#workbench-close").click()`);
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
@@ -1547,7 +1547,7 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed, preferences) {
+async function threadPage(t, seed, preferences, initScript) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
@@ -1563,6 +1563,10 @@ async function threadPage(t, seed, preferences) {
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
   const until = expression => waitFor(() => evaluate(expression), expression);
+  if (initScript) {
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
+  }
   await send("Page.navigate", { url });
   await until('document.querySelector(".session") && !document.querySelector("#thread-picker-open").disabled');
   await evaluate(`window.q = s => document.querySelector(s);
@@ -1582,6 +1586,104 @@ async function threadPage(t, seed, preferences) {
   }
   return { send, evaluate, until, browse, submit };
 }
+
+test("browser sessions follow chat selection, keep background agents hidden and close only idle run tabs", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First chat");
+    await create("Second chat");
+  }, undefined, `
+    window.calls = [];
+    window.snapshot = { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false,
+      activeSlotId: "primary", slots: [{ id: "primary", kind: "primary", sessionId: null, runId: null }] };
+    window.penguinDesktop = { browser: {
+      onState(callback) { window.emitState = callback; return () => {}; },
+      async show() { snapshot.visible = true; return snapshot; },
+      async hide() { snapshot.visible = false; return snapshot; },
+      async setBounds() {},
+      async getState() { return snapshot; },
+      async select(id) {
+        calls.push(["select", id]);
+        snapshot.activeSlotId = id;
+        snapshot.agent = id === "primary" ? null : { runId: "b", status: "running", activity: [] };
+        return snapshot;
+      },
+      async closeSlot(id) {
+        calls.push(["closeSlot", id]);
+        snapshot.slots = snapshot.slots.filter(slot => slot.id !== id);
+        snapshot.activeSlotId = "primary";
+        return snapshot;
+      }
+    } };
+  `);
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]") && !q("#new").disabled');
+  await evaluate('emitState(snapshot)');
+  assert.ok(await evaluate('q("#browser-slots").hidden && !q("#browser-slots").childElementCount'));
+  const label = '<img src=x onerror="window.__xss=1">';
+  await evaluate(`snapshot.slots.push({ id: "run:b", kind: "run", label: ${JSON.stringify(label)},
+      sessionId: q(".session-row:not([aria-current])").dataset.sessionId, runId: "b" });
+    snapshot.activeSlotId = "run:b";
+    snapshot.title = snapshot.slots[1].label;
+    snapshot.agent = { runId: "b", status: "running", activity: [] };
+    emitState(snapshot)`);
+  assert.ok(await evaluate('q("#workbench").hidden && !q("#browser-slots").hidden'));
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#browser-slots [role=tab]"), tab =>
+    [tab.textContent, tab.ariaSelected, tab.classList.contains("active"), !!tab.querySelector(".browser-slot-dot")])`),
+    [["Browser", "false", false, false], [label, "true", true, true]]);
+  assert.equal(await evaluate('q("#browser-status").textContent'), label);
+  assert.ok(await evaluate('!window.__xss && !q("#panel-browser img") && !q(".browser-slot-close")'));
+  await evaluate('q("#workbench-toggle").click(); q("#tab-browser").click()');
+  await until('snapshot.visible');
+  await evaluate(`q(".browser-slot.active").focus();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    emitState(snapshot)`);
+  assert.ok(await evaluate('document.activeElement === q(".browser-slot") && !calls.length'));
+  await evaluate('document.activeElement.click()');
+  await until('q(".browser-slot.active").textContent === "Browser"');
+  assert.deepEqual(await evaluate('calls'), [["select", "primary"]]);
+  await evaluate('q("#workbench-close").click(); q(".session-row:not([aria-current]) .session").click()');
+  await until('snapshot.activeSlotId === "run:b" && snapshot.visible && !q("#panel-browser").hidden');
+  assert.deepEqual(await evaluate('calls.at(-1)'), ["select", "run:b"]);
+  await evaluate('snapshot.agent = null; snapshot.slots[1].runId = null; emitState(snapshot)');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".browser-slot-close"), close =>
+    [close.textContent, close.ariaLabel, close.previousElementSibling.textContent])`), [["×", "Close browser session", label]]);
+  assert.ok(await evaluate('!q(".browser-slot-dot") && !q(".browser-slot button")'));
+  await evaluate('q(".browser-slot-close").focus(); document.activeElement.click()');
+  await until('q("#browser-slots").hidden && !q("#browser-slots").childElementCount');
+  assert.deepEqual(await evaluate('calls.at(-1)'), ["closeSlot", "run:b"]);
+  assert.ok(await evaluate('document.activeElement === q("#tab-browser")'));
+
+  // Regression: typing on the current chat must not override a manual slot choice
+  // or close its inspected idle tab; New chat must not auto-reveal a background slot.
+  await evaluate(`const secondId = q(".session-row[aria-current]").dataset.sessionId;
+    window.firstId = q(".session-row:not([aria-current])").dataset.sessionId;
+    calls.length = 0;
+    snapshot.slots = [
+      { id: "primary", kind: "primary", label: "First", sessionId: firstId, runId: null },
+      { id: "run:c", kind: "run", label: "Second", sessionId: secondId, runId: "c" },
+    ];
+    snapshot.activeSlotId = "run:c";
+    snapshot.agent = { runId: "c", status: "running", activity: [] };
+    emitState(snapshot)`);
+  await evaluate('q(".session-row:not([aria-current]) .session").click()');
+  await until('snapshot.activeSlotId === "primary"');
+  await evaluate('document.querySelectorAll("#browser-slots [role=tab]")[1].click()');
+  await until('snapshot.activeSlotId === "run:c"');
+  await evaluate('q("#prompt").value = "keep slot"; q("#prompt").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:c");
+  assert.deepEqual(await evaluate('calls.at(-1)'), ["select", "run:c"]);
+  await evaluate('snapshot.slots[1].runId = null; snapshot.agent = null; emitState(snapshot)');
+  assert.ok(await evaluate('Boolean(q(".browser-slot-close"))'));
+  await evaluate(`q("#workbench-close").click();
+    snapshot.slots = [{ id: "primary", kind: "primary", label: "First", sessionId: firstId, runId: "a" }];
+    snapshot.activeSlotId = "primary";
+    snapshot.agent = null;
+    emitState(snapshot);
+    q("#new").click()`);
+  await until('!q(".session-row[aria-current]") && !q("#breadcrumb").textContent');
+  await evaluate('snapshot.agent = { runId: "a", status: "acting", activity: [] }; emitState(snapshot)');
+  assert.ok(await evaluate('q("#workbench").hidden'));
+});
 
 test("Full Access confirmation belongs to the draft or saved chat that requested it", threadBrowser, async t => {
   const { evaluate, until, submit } = await threadPage(t, create => create("Saved chat"), {
@@ -2659,7 +2761,9 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('q("#breadcrumb").textContent==="New chat" && !q("#runtime").disabled && q(".session-row.running")');
   assert.equal(await evaluate('requests.length'), 0);
   assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
-  await evaluate('submit("Second question")');
+  await evaluate('q("#prompt").value="Second question"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('document.querySelectorAll(".session-row.running").length===2 && q(".pending")');
   assert.match(await evaluate('q("#run-note").textContent'), /Another conversation/);
   assert.equal(await evaluate('new Set(runs.map(r=>r.clientRequestId)).size'), 2);
@@ -2821,6 +2925,47 @@ test("MCP catalog filters all categories and defaults to the hosted server's aut
   assert.ok(await evaluate(`document.documentElement.dataset.density = "compact";
     q("#mcp-catalog").clientWidth > 0 && q("#mcp-catalog").scrollWidth <= q("#mcp-catalog").clientWidth &&
     [...document.querySelectorAll(".catalog-entry")].every(card => card.scrollWidth <= card.clientWidth)`));
+});
+
+test("MCP sharing saves local proxy choices and disables them for cleartext HTTP", threadBrowser, async t => {
+  const updates = [];
+  const mcp = {};
+  const { evaluate, until, submit } = await threadPage(t, create => create("Local MCP"), {
+    get: () => ({ mcp }),
+    keyStorage: () => false, key: async () => undefined, save: async update => {
+      if (update.kind !== "mcp") return;
+      updates.push(update);
+      const { name, transport, command, url, shareWithRuntimes } = update;
+      mcp[name] = { transport, command, url, shareWithRuntimes };
+    },
+  });
+  await evaluate(`q("[data-view=mcp]").click(); q("#add-mcp").click();
+    window.setField = (name, value) => {
+      const input = q("#dialog [name=" + name + "]");
+      input.value = value;
+      input.dispatchEvent(new Event(input.type === "select-one" ? "change" : "input"));
+    };
+    window.shares = () => [...document.querySelectorAll("#dialog [name=shareWithRuntimes]")];
+    setField("name", "local-tool"); setField("command", "   ")`);
+  assert.deepEqual(await evaluate('shares().map(input => [input.parentElement.innerText, input.disabled])'),
+    [["Share with Antigravity (local proxy)", true], ["Share with OpenCode (local proxy)", true]]);
+  await evaluate('setField("command", "local-tool")');
+  assert.ok(await evaluate('shares().every(input => input.checkVisibility() && !input.disabled)'));
+  await evaluate('shares().forEach(input => input.click())');
+  await submit("Add MCP server");
+  assert.equal(updates.at(-1).transport, "stdio");
+  assert.deepEqual(updates.at(-1).shareWithRuntimes, ["antigravity", "opencode"]);
+  await until('q("#servers").textContent.includes("Shared with Antigravity, OpenCode")');
+  await evaluate(`[...q("#servers").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
+  assert.ok(await evaluate('shares().length === 2 && shares().every(input => input.checked && !input.disabled)'));
+  await evaluate('setField("transport", "http"); setField("url", "https://example.test/mcp")');
+  assert.deepEqual(await evaluate('shares().map(input => [input.parentElement.innerText, input.disabled])'),
+    [["Share with Antigravity (HTTPS only)", false], ["Share with OpenCode (HTTPS only)", false]]);
+  await evaluate('setField("url", "http://127.0.0.1/mcp")');
+  assert.ok(await evaluate('shares().every(input => input.checkVisibility() && input.disabled)'));
+  await submit("Edit MCP server");
+  assert.deepEqual(updates.at(-1).shareWithRuntimes, []);
+  assert.ok(await evaluate('!q("#servers").textContent.includes("Shared with")'));
 });
 
 test("global MCP access is project-specific and automatic continuations are saved as strings", threadBrowser, async t => {

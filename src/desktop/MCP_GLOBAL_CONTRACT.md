@@ -27,6 +27,16 @@ saving (409 "already used by a harness MCP server").
 - Sandbox rules (`allowExternalMcp`, network), permission rules, approvals and the ACP sharing rules (HTTPS, and `shareWithRuntimes` or the legacy `shareWithAntigravity`) apply unchanged. Grants for a new server enable it for Penguin, Antigravity and OpenCode choices (`MCP_GRANT_RUNTIMES`).
 - Global stdio servers have no fixed working directory. They start in the workspace of the run that uses them, inside that run's sandbox. A migrated server keeps a custom `cwd` it already had.
 
+## Local servers in external runtimes
+
+Antigravity and OpenCode load HTTP MCP servers only. A desktop stdio server the user shares with one of them (`shareWithRuntimes`, which now accepts stdio servers with a non-empty `command`; HTTP servers still need HTTPS) reaches it through a loopback proxy (`src/desktop/stdio-mcp-proxy.ts`):
+
+- **Gates.** All must hold: the runtime uses `mcp: "shared-https"`; the server is explicitly shared with that runtime; its capability is active for the project and it is not disabled; its name is not the reserved delegation name; it comes from the desktop's own servers, never from repository `penguin.json`; and the run's sandbox, built from the run's policy (`read-only`, `workspace-write`, `full-access` → off), allows external MCP. Otherwise it is not offered, and a sandbox refusal is logged on the run stream. At most 16 servers per run.
+- **Slots.** Each server gets one slot per run (and per delegate of a run): `http://127.0.0.1:<port>/api/mcp/proxy/<32 hex>` with its own 32-byte bearer token. A token opens only its own slot. Slots are revoked when the run or delegate ends; the token then returns 401.
+- **Process.** The server starts on the first `tools/list` or `tools/call`, once, with the sandbox's sanitized environment plus the server's own `env` and unlocked `authEnv` credential. A crashed connection is restarted on the next request; a call is never replayed.
+- **HTTP.** POST JSON-RPC 2.0 only, no `Origin`, `application/json`, at most 1 MiB, no batches, at most 16 calls in flight per slot. Methods: `initialize`, `ping`, `tools/list` (no `_meta` hints), `tools/call`; others return `-32601`.
+- **Secrets.** The proxy token, the unlocked credential and the run's other MCP secrets are redacted from tool results and errors, and from the run's events and transcripts.
+
 ## Credentials
 
 - Secrets are only stored encrypted in the desktop preference file. They are never copied into project files, `penguin.json`, logs or API responses. Project config still rejects plaintext `authToken`.

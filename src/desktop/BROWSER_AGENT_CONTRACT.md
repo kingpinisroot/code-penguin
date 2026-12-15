@@ -1,12 +1,13 @@
 # Browser agent contract
 
-A native Penguin run can control the workbench's embedded browser: the same Electron `WebContentsView` the user sees in the workbench's Browser tab. No other browser is started, and Chromium, Playwright and similar binaries are not needed. This contract covers the agent tools, the main-process host, the renderer's control indicator and the run stream. The browser itself (isolation, URL rules, preload bridge) is described in `WORKBENCH_CONTRACT.md` under "Embedded browser".
+A native Penguin run can control the workbench's embedded browser: an Electron `WebContentsView` of the browser the user sees in the workbench's Browser tab. Concurrent native runs each get their own view (a slot of the `BrowserPool`, see "Concurrent browser sessions"); no other browser is started, and Chromium, Playwright and similar binaries are not needed. This contract covers the agent tools, the main-process host, the renderer's control indicator and the run stream. The browser itself (isolation, URL rules, preload bridge) is described in `WORKBENCH_CONTRACT.md` under "Embedded browser".
 
 Implementation:
 - `src/browser/agent.ts`: tool specs, validation, action policy, page scripts and the controller. It has no Electron imports.
-- `electron.mjs` (`createWorkbenchBrowser`): the page driver.
+- `src/browser/pool.ts`: `BrowserPool`, one slot (view and `BrowserAgent`) per concurrent run. It has no Electron imports.
+- `electron.mjs` (`createWorkbenchBrowser`): the slot adapters and page drivers.
 - `src/core/loop.ts`: the `browser` tool source.
-- `src/desktop/server.ts`: binds the browser to one run at a time and owns the preview server's lifecycle. With concurrent conversations, the first native run that receives the browser keeps it until it ends. Runs started meanwhile get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools.
+- `src/desktop/server.ts`: binds each native run to a browser slot and owns the preview server's lifecycle. With the desktop's `BrowserPool`, every concurrent native run gets its own slot; only when all slots (8) belong to running conversations does a new run get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools. A single `BrowserAgent` host (tests, embedders) keeps the old rule: the first native run that receives it keeps it until it ends.
 - `src/desktop/preview-server.ts`: the managed, read-only workspace preview server.
 - `src/runtime/prompt.ts`: `BROWSER_PROMPT_GUIDANCE`, added to the system prompt only when the browser tools are available.
 - `src/desktop/workbench-ui.js`: the indicator.
@@ -17,11 +18,13 @@ Implementation:
 model ─ tool call ─▶ runAgentLoop (main process)
                        │ permission check, confirmation for consequential actions
                        ▼
-                     BrowserRunHost (one per run, from server.ts)
+                     BrowserRunHost (one per run, from server.ts via BrowserPool.bind)
+                       ▼
+                     BrowserPool slot (src/browser/pool.ts): primary or run:<runId>
                        ▼
                      BrowserAgent controller (src/browser/agent.ts): validation, refs, policy, queue, activity
                        ▼
-                     BrowserPage driver (electron.mjs): WebContentsView, fixed scripts in an isolated world
+                     BrowserPage driver (electron.mjs): the slot's WebContentsView, fixed scripts in an isolated world
                        ▼
                      workbench-browser:state ─▶ renderer (indicator, activity)
 ```
@@ -200,9 +203,9 @@ The checks run in the main process on element properties read from the isolated 
 
 ## Run binding, control indicator and activity
 
-The server binds the browser to the active run only:
+The server binds each slot to one run only:
 - Actions from a run that has ended are refused.
-- Actions are queued, so only one runs at a time.
+- Actions are queued per slot, so only one runs at a time on a page. Different slots act concurrently.
 - Control starts with the run's first browser action and ends when the run finishes.
 
 `BrowserState` (the `workbench-browser:state` event and every bridge result) gains one field:
@@ -227,7 +230,7 @@ interface BrowserActivity {
 }
 ```
 
-`agent` is `null` when no run controls the browser. When `agent` first becomes non-null, the renderer opens the workbench on the Browser tab. While `agent` is non-null, it shows:
+`agent` describes the active slot (see below) and is `null` when no run controls it. When `agent` first becomes non-null, the renderer opens the workbench on the Browser tab. While `agent` is non-null, it shows:
 - a "Penguin is controlling this browser" banner with the current action;
 - the activity list;
 - a Stop button that calls `POST /api/stop` for the run.
@@ -235,6 +238,43 @@ interface BrowserActivity {
 The user can still use the toolbar. A user navigation invalidates the agent's refs.
 
 **Run stream.** The `started` event of `/api/run` includes `browser: { available: boolean; reason: string | null }`. `reason` explains why the run cannot use the browser, for example "Codex uses its own tools and cannot control the workbench browser." Browser tool calls appear in the transcript as normal `tool_start`, `tool_end` and `tool_error` activity; `tool_error.details` is the `BrowserFailure`.
+
+## Concurrent browser sessions
+
+`BrowserPool` (`src/browser/pool.ts`) holds up to 8 slots, all in the one in-memory browser session and behind the one proxy of the window:
+
+| Slot | `id` | Lifetime |
+| --- | --- | --- |
+| Primary | `"primary"` | The user's browser. Created on first use and kept until the window closes. A run that starts while no run holds it uses it, so the first run can inspect the page the user opened. When that run ends, the page stays open and the slot's label returns to `"Browser"`. |
+| Run | `"run:<runId>"` | Created for a native run that starts while the primary belongs to another run. When the run ends, a background slot closes at once. The slot the Browser tab shows stays open, idle, until the user switches away (which closes it), closes it, or a new run needs the room. |
+
+- **Visibility.** Only the active slot (`activeSlotId`) is ever visible, and only while the Browser tab is shown. Background slots stay hidden with a 1280×800 viewport, so their runs navigate, read, click, fill and wait in the background. A click on a hidden page uses the page-script click instead of an input event.
+- **Screenshots** need the run's own slot to be the active slot of the window and its project to be the one shown: otherwise `page_changed`. A hidden Browser tab still reports `hidden`. Both are checked again after the capture.
+- **Capacity.** At 8 slots, a new run first closes the oldest idle run slot (a background one before the shown one; the Browser tab then shows the primary). When every slot belongs to a running conversation, the run gets `BROWSER_BUSY_REASON`.
+- **Blocked pages** are reported to the slot whose page made the request, never to the shown one.
+- **Labels and conversations.** A slot shows its conversation's title (or the prompt) as a single-line label of at most 80 characters, and its `sessionId` once the run has one.
+
+`BrowserState` gains two fields; the existing top-level fields, including `agent`, describe the active slot:
+
+```ts
+interface BrowserState {
+  // ...existing fields
+  activeSlotId: string;            // "primary" or "run:<runId>"
+  slots: Array<{
+    id: string;
+    kind: "primary" | "run";
+    label: string;                 // at most 80 characters, single line
+    sessionId: string | null;      // the conversation that uses (or last used) the slot
+    runId: string | null;          // null when idle
+    url: string;
+    title: string;
+    loading: boolean;
+    active: boolean;
+  }>;
+}
+```
+
+The renderer switches with `workbench-browser:select` and closes an idle run slot with `workbench-browser:close-slot` (see `WORKBENCH_CONTRACT.md`). The toolbar (navigate, back, forward, reload) always acts on the active slot.
 
 ## Local preview
 
@@ -292,7 +332,7 @@ Queued actions of the stopped run are refused and never reach the page.
 
 | Runtime | Browser tools |
 | --- | --- |
-| Penguin (native), Electron desktop | Available, using the chat's selected provider and model |
+| Penguin (native), Electron desktop | Available, using the chat's selected provider and model; one browser slot per concurrent run |
 | Penguin (native), CLI, TUI or a server without Electron | Not available (`reason`: the browser is only available in the desktop app) |
 | External runtimes (Codex, Antigravity, …) | Not available. They run their own tool loops in separate processes that cannot be given this view safely. `started.browser.reason` says so, no other browser is launched for them, and they do not receive the browser prompt guidance or the preview tool. |
 
@@ -305,4 +345,5 @@ Queued actions of the stopped run are refused and never reach the page.
 - The browser session is shared with the user's browsing in the Browser tab, so the agent sees the user's sign-ins in this in-memory partition.
 - The preview serves static files only. Pages that need a build step or a server-side API do not work there. Scripts on a preview page have HTTPS network access like any other page in the browser (so a page can still send what it can read to an HTTPS server), but cannot load from or connect to plain-HTTP origins other than the preview.
 - A server that accepts the connection but never responds is reported as `timeout` after 15 s, not as `connection_refused`.
-- Screenshots show the visible viewport only; there is no full-page capture. They need the Browser tab visible, because a hidden view is not drawn.
+- Screenshots show the visible viewport only; there is no full-page capture. They need the Browser tab visible and showing the run's own slot, because a hidden view is not drawn.
+- All slots share one browser session, so sign-ins and cookies are shared between concurrent runs and the user's browsing.

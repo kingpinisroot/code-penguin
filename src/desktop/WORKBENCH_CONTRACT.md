@@ -589,11 +589,12 @@ IPC channels, for reference: `workbench:reveal-file` and `workbench:open-file` (
 
 ## Embedded browser (Electron)
 
-The browser is an Electron `WebContentsView` layered over the renderer. The main process owns it, and the renderer controls it through `window.penguinDesktop.browser`. `webviewTag` stays disabled.
+The browser is a pool of Electron `WebContentsView`s layered over the renderer: the primary slot, plus one slot per concurrent native run that uses the browser (`BrowserPool`, `src/browser/pool.ts`). Only the active slot is ever visible. The main process owns the views, and the renderer controls them through `window.penguinDesktop.browser`. `webviewTag` stays disabled.
 
 ### Isolation
 
-- It uses its own session, partition `penguin-workbench-browser`. The partition is in memory, so cookies and storage do not survive a restart and are never shared with the app.
+- It uses its own session, partition `penguin-workbench-browser`, shared by every slot of the window behind one proxy. The partition is in memory, so cookies and storage do not survive a restart and are never shared with the app.
+- Every slot's view has the same web preferences, request rules and navigation guards listed here.
 - Pages run with `sandbox`, `contextIsolation` and `webSecurity` enabled, Node integration disabled everywhere, and no preload. Pages cannot see `penguinDesktop`.
 - Only `http:` and `https:` top-level pages are allowed. Subresources may also use `ws:`, `wss:`, `data:` and `blob:`.
 - These are blocked: URLs with embedded credentials, every other scheme, and every request to the desktop's own server (`127.0.0.1`, `localhost` or `[::1]` on its port).
@@ -607,16 +608,20 @@ All methods return Promises. A rejection carries an `Error` whose message is sui
 
 | Method | Resolves | Notes |
 | --- | --- | --- |
-| `show(bounds?)` | `BrowserState` | Creates the view on first use and shows it. Rejects if no bounds were ever supplied. |
-| `hide()` | `BrowserState` | Hides the view and keeps the page loaded. |
+| `show(bounds?)` | `BrowserState` | Creates the active slot's view on first use and shows it. Rejects if no bounds were ever supplied. |
+| `hide()` | `BrowserState` | Hides the view and keeps every page loaded. |
 | `setBounds(bounds)` | `undefined` | Repositions the view. Call it whenever the container moves or resizes. |
 | `navigate(url)` | `BrowserState` | Address-bar input; see URL rules below. Resolves once navigation starts. Load progress and failures arrive as state events. |
 | `back()` / `forward()` | `BrowserState` | Does nothing when not possible. |
 | `reload()` | `BrowserState` | Does nothing before the first navigation. |
 | `getState()` | `BrowserState` | Current snapshot. |
+| `select(slotId)` | `BrowserState` | Show another slot from `state.slots` (`slotId`: string, 1–128 characters). Leaving an idle run slot (`runId: null`) closes it. Rejects with "Browser session not found." for an unknown slot. |
+| `closeSlot(slotId)` | `BrowserState` | Close an idle run slot. Rejects for `"primary"` and for a slot whose conversation is still running. If it was shown, the primary is shown instead. |
 | `onState(callback)` | unsubscribe function | `callback(state: BrowserState)` on every change: loading, navigation, title, errors, show/hide. Call the returned function to remove the listener. |
 
-IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin.
+Navigation, history and reload act on the active slot.
+
+IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`.
 
 ```ts
 interface BrowserState {
@@ -632,11 +637,25 @@ interface BrowserState {
     description: string;  // e.g. "ERR_NAME_NOT_RESOLVED"
     url: string;
   };                      // cleared when a new main-frame navigation starts
+  httpStatus: number | null;
+  activeSlotId: string;   // "primary" or "run:<runId>"; the fields above describe this slot
+  slots: BrowserSlot[];   // every open slot, primary first
+}
+interface BrowserSlot {
+  id: string;
+  kind: "primary" | "run";
+  label: string;          // single line, at most 80 characters: the conversation title, prompt or "Browser"
+  sessionId: string | null;
+  runId: string | null;   // null when idle
+  url: string;
+  title: string;
+  loading: boolean;
+  active: boolean;
 }
 interface BrowserBounds { x: number; y: number; width: number; height: number }
 ```
 
-`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`. Screenshots of this view (`browserScreenshot`) are described in `BROWSER_AGENT_CONTRACT.md` under "Screenshots". The sidechat is in `SIDECHAT_CONTRACT.md`, and the compact tool-call `display` in `TOOL_EVENTS_CONTRACT.md`.
+`BrowserState` also has `agent`: `null`, or the run that controls the active slot with its current action and recent activity. Slot lifetimes and capacity are in `BROWSER_AGENT_CONTRACT.md` under "Concurrent browser sessions". Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`. Screenshots of this view (`browserScreenshot`) are described in `BROWSER_AGENT_CONTRACT.md` under "Screenshots". The sidechat is in `SIDECHAT_CONTRACT.md`, and the compact tool-call `display` in `TOOL_EVENTS_CONTRACT.md`.
 
 **URL rules for `navigate`.** Input is trimmed and may not contain whitespace or be longer than 8192 characters. The scheme is added when missing:
 
@@ -662,4 +681,5 @@ The renderer is responsible for keeping the view aligned:
 - The view is a native layer drawn above all renderer content, so DOM menus, popovers and modals cannot appear over it. Call `hide()`, or set zero-size bounds, while an overlay covers the browser area, and `show()` afterwards. Also call `hide()` when the Browser tab is not active.
 - When the window is resized, the main process re-clamps the last bounds to the new content size, so the view never extends past the window before the renderer's next `setBounds`.
 - A renderer reload or project switch hides the view automatically, because the old container no longer exists. The page stays loaded. After remounting, call `show(bounds)` and then `getState()` to restore the toolbar.
-- When the window closes, the view, its WebContents and all IPC handlers are destroyed.
+- Background slots keep a 1280×800 viewport; the active slot follows `setBounds`. Switching slots applies the bounds to the newly shown view.
+- When the window closes, every slot's view, its WebContents and all IPC handlers are destroyed.

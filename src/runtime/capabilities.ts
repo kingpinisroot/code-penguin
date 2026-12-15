@@ -82,7 +82,9 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
     ...Object.entries(config.mcpServers ?? {}).map(([name, server]): Capability => ({
       id: `mcp:${name}`, type: "mcp", name, description: server.transport === "http" ? "Remote MCP server" : "Local MCP process",
       source: server.catalogId ?? "Penguin configuration",
-      supportedRuntimes: server.transport === "http" && isShareableHttpsUrl(server.url)
+      // Shared runtimes reach HTTPS servers directly and local servers through the desktop's loopback proxy.
+      supportedRuntimes: (server.transport === "http" && isShareableHttpsUrl(server.url)) ||
+        (server.transport === "stdio" && Boolean(server.command?.trim()))
         ? ["penguin", ...sharedWith(sharedMcp, name)] : ["penguin"],
       permissions: ["external-mcp"],
       authentication: server.authType ?? (server.authEnv ? "environment" : "none"),
@@ -115,7 +117,8 @@ export const codexCapabilities: CapabilityAdapter = (entry) =>
   entry.type === "skill" && entry.origin === "configured" ? "opt-in" : "vendor-managed";
 
 /**
- * ACP runtimes receive only HTTPS MCP servers shared with that runtime.
+ * ACP runtimes receive only MCP servers shared with that runtime: HTTPS
+ * servers directly and local (stdio) servers through the desktop's loopback proxy.
  * OpenCode can also receive configured Penguin skills as prompt text (opt-in);
  * Antigravity receives none.
  */

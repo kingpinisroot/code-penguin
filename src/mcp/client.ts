@@ -218,7 +218,7 @@ abstract class BaseMcpClient implements McpClient {
 
   async readResource(uri: string): Promise<McpToolResult> {
     await this.listTools();
-    if (!this.resources.some((entry) => entry.uri === uri)) throw new McpProtocolError("Resource is not allowlisted.");
+    if (!this.resources.some((entry) => entry.uri === uri)) throw new McpProtocolError("Resource is not allowlisted.", -32602);
     let result;
     try { result = asRecord(await this.sendRequest("resources/read", { uri })); }
     catch (error) {
@@ -233,11 +233,11 @@ abstract class BaseMcpClient implements McpClient {
     if (this.loadedRevision !== this.revision) await this.listTools();
     if (name === RESOURCE_TOOL && this.supportsResources) {
       const match = this.resources.find(({ uri }) => resourceHandle(uri) === args.id);
-      if (!match || Object.keys(args).length !== 1) throw new McpProtocolError("Resource is not allowlisted.");
+      if (!match || Object.keys(args).length !== 1) throw new McpProtocolError("Resource is not allowlisted.", -32602);
       return this.readResource(match.uri);
     }
     if (!Object.prototype.hasOwnProperty.call(toToolMap(this.tools), name)) {
-      throw new McpProtocolError(`Unknown MCP tool "${name}" on server "${this.serverName}"`);
+      throw new McpProtocolError(`Unknown MCP tool "${name}" on server "${this.serverName}"`, -32602);
     }
     const raw = await this.sendRequest("tools/call", { name, arguments: args });
     return this.redactValue(normalizeToolResult(raw, this.serverName));
@@ -822,7 +822,7 @@ export class McpManager {
   async callTool(qualifiedName: string, args: Record<string, unknown>): Promise<McpToolResult> {
     const tool = (await this.tools()).find(({ name }) => name === qualifiedName);
     const client = tool && this.clients.get(tool.server);
-    if (!tool || !client) throw new McpProtocolError(`Unknown MCP tool "${qualifiedName}"`);
+    if (!tool || !client) throw new McpProtocolError(`Unknown MCP tool "${qualifiedName}"`, -32602);
     try { return await client.callTool(tool.originalName, args); }
     catch (error) {
       // A call may have taken effect. Never replay it after a transport failure.

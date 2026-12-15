@@ -30,10 +30,10 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   }
   const panel = $("workbench");
   const toggle = $("workbench-toggle");
-  const tabs = [...panel.querySelectorAll('[role="tab"]')];
+  const tabs = [...panel.querySelectorAll('.wb-top [role="tab"]')];
   // Agent control reveals the Browser tab (src/desktop/BROWSER_AGENT_CONTRACT.md).
   const browser = mountBrowser($, transientMenus, {
-    request,
+    el, button, request,
     reveal() {
       active = "browser";
       if (panel.hidden) setOpen(true);
@@ -446,6 +446,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     },
     activity,
     syncChat(id, locked, conversation) {
+      browser.syncChat(id);
       activity.sync(id, conversation);
       docs.session(id);
       ai.syncChat(id, locked);
@@ -507,21 +508,86 @@ function installSplitter(panel, handle, layout) {
 const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", screenshot: "Browser screenshot", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
 const BROWSER_OUTCOMES = { error: "failed", declined: "declined", cancelled: "stopped" };
 
-function mountBrowser($, menus, { request, reveal }) {
+function mountBrowser($, menus, { el, button, request, reveal }) {
   const bridge = window.penguinDesktop?.browser;
+  const slots = $("browser-slots");
   const viewport = $("browser-viewport");
   const url = $("browser-url");
   const status = $("browser-status");
   const toolbar = $("browser-toolbar");
   if (!bridge) {
+    slots.hidden = true;
+    slots.replaceChildren();
     toolbar.hidden = true;
     status.textContent = "The embedded browser is available in the Electron desktop app.";
-    return { layout() {}, withMenu: (show) => show(), runStarted() {} };
+    return { layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {} };
   }
+  let lastState, currentSessionId;
+  function renderSlots(state) {
+    const hadFocus = slots.contains(document.activeElement);
+    slots.hidden = !Array.isArray(state.slots) || state.slots.length <= 1;
+    if (slots.hidden) {
+      slots.replaceChildren();
+      if (hadFocus) $("tab-browser").focus();
+      return;
+    }
+    // Keep each surviving tab and its keyboard focus across page updates.
+    const previous = new Map([...slots.children].map(item => [item.dataset.slotId, item]));
+    state.slots.forEach((slot, index) => {
+      let item = previous.get(slot.id);
+      previous.delete(slot.id);
+      if (!item) {
+        item = el("div", undefined, "browser-slot-item");
+        item.dataset.slotId = slot.id;
+        const tab = button("", () => void invoke("select", slot.id), "browser-slot");
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-controls", "browser-viewport");
+        tab.append(el("span"));
+        item.append(tab);
+      }
+      if (slots.children[index] !== item) slots.insertBefore(item, slots.children[index] ?? null);
+      const tab = item.firstElementChild;
+      const active = slot.active || slot.id === state.activeSlotId;
+      const label = slot.label || (slot.kind === "primary" ? "Browser" : "Chat browser");
+      tab.classList.toggle("active", active);
+      tab.ariaSelected = String(active);
+      tab.tabIndex = active ? 0 : -1;
+      if (tab.title !== label) tab.lastElementChild.textContent = tab.title = label;
+      const dot = tab.querySelector(".browser-slot-dot");
+      if (slot.runId && !dot) {
+        tab.prepend(el("span", undefined, "browser-slot-dot"));
+        tab.setAttribute("aria-description", "Running");
+      } else if (!slot.runId && dot) {
+        dot.remove();
+        tab.removeAttribute("aria-description");
+      }
+      const closable = slot.kind === "run" && !slot.runId;
+      if (closable && !tab.nextElementSibling) {
+        const close = button("×", () => void invoke("closeSlot", slot.id), "browser-slot-close");
+        close.setAttribute("aria-label", "Close browser session");
+        item.append(close);
+      } else if (!closable) tab.nextElementSibling?.remove();
+    });
+    for (const item of previous.values()) item.remove();
+    const selected = slots.querySelector(".active");
+    if (hadFocus && !slots.contains(document.activeElement)) selected?.focus();
+    if (state.activeSlotId !== lastState?.activeSlotId) selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  // Move focus only. Activating a different tab can close an idle session.
+  slots.onkeydown = (event) => {
+    const tabs = [...slots.querySelectorAll(".browser-slot")];
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    const count = tabs.length;
+    const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    tabs[next].focus();
+  };
   // Agent control. Every string shown here comes from page content or the
   // model, so it is set as text only.
   let agentRun = null;
-  function renderAgent(agent) {
+  function renderAgent(agent, state) {
     const box = $("browser-agent");
     if (!agent) {
       box.hidden = true;
@@ -532,7 +598,9 @@ function mountBrowser($, menus, { request, reveal }) {
       agentRun = agent.runId;
       $("browser-agent-log").open = true;
       $("browser-run-note").hidden = true;
-      if (innerWidth > 1024 || !$("approval").childElementCount) reveal();
+      const activeSlot = Array.isArray(state.slots) && state.slots.find(slot => slot.active || slot.id === state.activeSlotId);
+      const currentChat = !activeSlot?.sessionId || activeSlot.sessionId === currentSessionId;
+      if (currentChat && (innerWidth > 1024 || !$("approval").childElementCount)) reveal();
     }
     box.hidden = false;
     box.dataset.status = agent.status;
@@ -566,6 +634,8 @@ function mountBrowser($, menus, { request, reveal }) {
     status.classList.add("wb-error");
   }
   function update(state) {
+    renderSlots(state);
+    lastState = state;
     if (document.activeElement !== url && (state.url !== currentUrl || state.loading)) url.value = state.url;
     currentUrl = state.url;
     $("browser-back").disabled = !state.canGoBack;
@@ -579,7 +649,7 @@ function mountBrowser($, menus, { request, reveal }) {
       const label = { blocked: "Blocked", load: "Load failed", crashed: "Page crashed" }[state.error.kind];
       report(`${label} · ${state.error.description}`);
     }
-    renderAgent(state.agent ?? null);
+    renderAgent(state.agent ?? null, state);
   }
 
   async function invoke(method, arg) {
@@ -668,6 +738,13 @@ function mountBrowser($, menus, { request, reveal }) {
   });
   return {
     layout,
+    syncChat(sessionId) {
+      const changed = sessionId !== currentSessionId;
+      currentSessionId = sessionId;
+      if (!changed || !sessionId || !bridge.select || !Array.isArray(lastState?.slots)) return;
+      const match = lastState.slots.find(slot => slot.sessionId === sessionId);
+      if (match && match.id !== lastState.activeSlotId) void invoke("select", match.id);
+    },
     /** Say when a run cannot use this browser (the `started` event's `browser` field). */
     runStarted(info) {
       const note = $("browser-run-note");

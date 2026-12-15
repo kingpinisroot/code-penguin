@@ -82,5 +82,6 @@ stream. Never apply an event to "the active chat" by position.
 
 - A run holds the cross-process lease of its conversation for its whole lifetime, and transcript writes go through that conversation's locked writer.
 - Approvals, guidance queues and steering handlers are stored per run.
-- The workbench browser serves one run at a time. The first native run that receives it keeps it until it ends. Runs started meanwhile get `started.browser = { available: false, reason: "Another conversation is using the workbench browser…" }` and no browser tools.
+- Each concurrent native run gets its own workbench browser slot (`BrowserPool`, see `BROWSER_AGENT_CONTRACT.md`, "Concurrent browser sessions"): the first uses the primary slot, the others get `run:<runId>` slots that act in the background. Only when all 8 slots belong to running conversations does a run get `started.browser = { available: false, reason: "Another conversation is using the workbench browser…" }` and no browser tools. A non-pooled browser host keeps the old rule: the first native run that receives it keeps it until it ends.
+- Shared local MCP servers for an external runtime (`src/desktop/stdio-mcp-proxy.ts`) are per run: each run, and each delegate of a run, starts its own server processes behind its own proxy slots and tokens, and stops them when it ends.
 - Each run keeps its own permission preset, sandbox and approval flow. Concurrency changes none of them.
