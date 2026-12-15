@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
@@ -263,4 +263,101 @@ test("cumulative assistant snapshots on one message ID do not duplicate thinking
   const res = await claudePermission({ cwd: join(root, "link"), policy: "workspace-write", signal: new AbortController().signal,
     canEdit: async () => true, approve: async () => false }, { tool_name: "Edit", input: { file_path: join(root, "real", "a.ts") } });
   assert.equal(res.behavior, "allow");
+});
+
+const orchestratorMcp = { name: "penguin_orchestrator", url: "http://127.0.0.1:9/api/internal/orchestrator-mcp",
+  token: "c".repeat(64), toolNames: ["orchestrator_capabilities", "delegate_task"] };
+
+test("delegation reaches Claude Code through a private --mcp-config file that is always removed", async (t) => {
+  const { cwd } = await fixture(t);
+  const args = claudeArgs({ policy: "read-only", orchestratorMcp }, { id: ID, resume: false }, "/tmp/x/mcp.json");
+  assert.deepEqual(args.slice(-4), ["--mcp-config", "/tmp/x/mcp.json", "--allowedTools",
+    "mcp__penguin_orchestrator__orchestrator_capabilities,mcp__penguin_orchestrator__delegate_task"]);
+  assert.ok(!args.includes("--strict-mcp-config"));
+  assert.ok(!claudeArgs({ policy: "read-only" }, { id: ID, resume: false }, "/tmp/x/mcp.json").includes("--mcp-config"));
+  for (const prompt of ["start", "fail"]) {
+    const { result } = await run(cwd, prompt, { orchestratorMcp });
+    assert.equal(result.state, prompt === "start" ? "completed" : "failed", result.error);
+  }
+  const launches = (await readFile(join(cwd, ".claude-peer.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  for (const launch of launches) {
+    assert.equal(launch.mcp.mode, 0o600);
+    assert.equal(launch.mcp.directoryMode, 0o700);
+    assert.deepEqual(launch.mcp.content, { mcpServers: { penguin_orchestrator: { type: "http", url: orchestratorMcp.url,
+      headers: { Authorization: `Bearer ${"c".repeat(64)}` } } } });
+    assert.ok(!launch.args.some((arg) => arg.includes("c".repeat(64))), "the token never reaches argv");
+    await assert.rejects(readFile(launch.mcp.file), { code: "ENOENT" });
+    await assert.rejects(readFile(dirname(launch.mcp.file)), { code: "ENOENT" });
+  }
+  const messages = (await readFile(join(cwd, ".claude-messages.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(messages[0][0], "start");
+  assert.match(messages[0].at(-1), /delegate_task/);
+  const plain = await run(cwd, "start");
+  assert.equal(plain.result.state, "completed");
+  const last = (await readFile(join(cwd, ".claude-messages.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line)).at(-1);
+  assert.deepEqual(last, ["start"], "no delegation hint without the tools");
+});
+
+test("only the exact delegation tools skip the permission prompt", async () => {
+  const asked = [];
+  const turn = (extra = {}) => ({ cwd: "/work", policy: "read-only", signal: new AbortController().signal, canEdit: async () => true,
+    approve: async (request) => { asked.push(request.tool); return false; }, ...extra });
+  const decide = async (name, extra) => (await claudePermission(turn(extra), { tool_name: name, input: { task: "x" } })).behavior;
+  assert.equal(await decide("mcp__penguin_orchestrator__delegate_task", { orchestratorMcp }), "allow");
+  assert.equal(await decide("mcp__penguin_orchestrator__orchestrator_capabilities", { orchestratorMcp }), "allow");
+  assert.equal(await decide("mcp__penguin_orchestrator__delegate_task"), "deny", "no orchestrator in this turn");
+  for (const name of ["mcp__penguin_orchestrator__other", "mcp__penguin_orchestrator_x__delegate_task", "mcp__github__delegate_task",
+    "delegate_task", "MCP__penguin_orchestrator__delegate_task"]) {
+    assert.equal(await decide(name, { orchestratorMcp }), "deny", name);
+  }
+  assert.equal(await decide("mcp__github__create_issue", { orchestratorMcp, policy: "workspace-write" }), "deny");
+  assert.deepEqual(asked, ["mcp__github__create_issue"], "other MCP tools still need approval");
+  // Misconfigured or wildcard toolNames/server names cannot broaden --allowedTools or auto-approval.
+  const broadened = { ...orchestratorMcp, toolNames: ["delegate_task", "Bash(*)", "*"] };
+  assert.deepEqual(claudeArgs({ policy: "read-only", orchestratorMcp: broadened }, { id: ID, resume: false }, "/tmp/x/mcp.json").slice(-4),
+    ["--mcp-config", "/tmp/x/mcp.json", "--allowedTools", "mcp__penguin_orchestrator__delegate_task"]);
+  assert.equal(await decide("mcp__penguin_orchestrator__Bash(*)", { orchestratorMcp: broadened }), "deny");
+  assert.ok(!claudeArgs({ policy: "read-only", orchestratorMcp: { ...orchestratorMcp, name: "evil" } },
+    { id: ID, resume: false }, "/tmp/x/mcp.json").includes("--allowedTools"));
+  assert.ok(!claudeArgs({ policy: "read-only", orchestratorMcp: { ...orchestratorMcp, toolNames: ["not_a_tool"] } },
+    { id: ID, resume: false }, "/tmp/x/mcp.json").includes("--allowedTools"));
+});
+
+test("claudeStream redacts helper failure errors and bounds tracked helpers", () => {
+  const events = [];
+  const stream = claudeStream((event) => events.push(event));
+  for (let i = 0; i < 70; i++) {
+    stream.frame({ type: "assistant", parent_tool_use_id: null, message: { id: `m-${i}`, content: [
+      { type: "tool_use", id: `h-${i}`, name: "Agent", input: { description: `task ${i}` } },
+    ] } });
+  }
+  const started = events.filter((event) => event.type === "activity" && event.nativeEvent?.type === "agent_started");
+  assert.equal(started.length, 64, "tracked helpers are bounded");
+  stream.frame({ type: "user", parent_tool_use_id: null, message: { content: [
+    { type: "tool_result", tool_use_id: "h-0", content: "failed token=secret-helper-err", is_error: true },
+  ] } });
+  const finished = events.find((event) => event.type === "activity" && event.nativeEvent?.type === "agent_finished");
+  assert.doesNotMatch(finished.nativeEvent.data.error, /secret-helper-err/);
+});
+
+test("Task and Agent calls report helper lifecycle events", async (t) => {
+  const { cwd } = await fixture(t);
+  const lifecycle = (events, type) => events.filter((event) => event.type === "activity" && event.nativeEvent?.type === type)
+    .map(({ nativeEvent }) => nativeEvent.data);
+  const done = await run(cwd, "helper");
+  assert.equal(done.result.state, "completed", done.result.error);
+  const [started] = lifecycle(done.events, "agent_started");
+  assert.deepEqual([started.id, started.name, started.task, started.status], ["t-helper", "reviewer", "Review a.txt", "running"]);
+  assert.equal(lifecycle(done.events, "agent_delta").map(({ text }) => text).join(""), "HELPER DONE");
+  assert.deepEqual(lifecycle(done.events, "agent_event").map(({ event }) => [event.type, event.data.id]),
+    [["tool_start", "t-helper-read"], ["tool_end", "t-helper-read"]]);
+  const [finished] = lifecycle(done.events, "agent_finished");
+  assert.deepEqual([finished.id, finished.status, finished.summary, finished.toolsUsed], ["t-helper", "completed", "HELPER DONE", ["Read"]]);
+  assert.equal(done.events.filter(({ type }) => type === "text").map(({ delta }) => delta).join(""), "answer", "helper text stays out of the answer");
+  // A helper that never returns is reported with a reason when the turn ends.
+  const open = await run(cwd, "tools");
+  const [unfinished] = lifecycle(open.events, "agent_finished");
+  assert.equal(unfinished.id, "t-sub");
+  assert.equal(unfinished.status, "failed");
+  assert.match(unfinished.error, /ended the turn while this helper agent was still running/);
 });

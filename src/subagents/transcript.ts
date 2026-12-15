@@ -40,7 +40,10 @@ export type SubagentTranscriptEntry =
   | { kind: "tool"; toolCallId: string; name: string; display: ToolDisplay };
 
 export interface SubagentTranscript {
-  /** The parent's `task` tool call ID (= agent_started/agent_finished id). */
+  /**
+   * The helper's ID (= agent_started/agent_finished id): the parent's `task`
+   * tool call ID, a `delegate_task` subagentId, or an external runtime's child ID.
+   */
   id: string;
   name: string;
   status: Exclude<ToolDisplayStatus, "running">;
@@ -57,6 +60,13 @@ export interface SubagentTranscript {
   /** True when entries were dropped or clipped to fit the limits. */
   truncated: boolean;
   entries: SubagentTranscriptEntry[];
+  /** Runtime that ran the helper ("penguin", "codex", "opencode", "claude", ...). Absent in older files. */
+  runtime?: string;
+  runtimeLabel?: string;
+  model?: string;
+  provider?: string;
+  /** True for cross-runtime `delegate_task` helpers. */
+  delegated?: boolean;
 }
 
 interface StoredTranscript extends SubagentTranscript { version: typeof SUBAGENT_TRANSCRIPT_VERSION; sessionId: string }
@@ -162,6 +172,13 @@ function iso(value: unknown): string | null {
   return typeof value === "string" && value.length <= 40 && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
+/** An optional single-line label (runtime, model, provider), redacted and bounded. */
+function label(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const clean = redactSecretsInString(value).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  return clean ? clean.slice(0, max) : undefined;
+}
+
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -199,8 +216,12 @@ export function sanitizeTranscript(value: unknown): SubagentTranscript | undefin
     }
   }
   if (Array.isArray(raw.entries) && raw.entries.length > limits.entries) truncated = true;
+  const runtime = label(raw.runtime, 40);
+  const runtimeLabel = label(raw.runtimeLabel, 80);
+  const model = label(raw.model, 200);
+  const provider = label(raw.provider, 200);
   return fitRecord({
-    id: raw.id, name: redactSecretsInString(raw.name).slice(0, 80), status: raw.status as SubagentTranscript["status"],
+    id: raw.id, name: label(raw.name, 80) ?? "", status: raw.status as SubagentTranscript["status"],
     task: task.text, taskTruncated: task.truncated || raw.taskTruncated === true,
     summary: summary?.text ?? null, summaryTruncated: Boolean(summary?.truncated) || raw.summaryTruncated === true,
     error: error?.text ?? null, turns: count(raw.turns),
@@ -208,6 +229,9 @@ export function sanitizeTranscript(value: unknown): SubagentTranscript | undefin
       .slice(0, limits.tools).map((item) => redactSecretsInString(item).slice(0, 80)),
     durationMs: count(raw.durationMs), startedAt: iso(raw.startedAt), finishedAt: iso(raw.finishedAt),
     truncated, entries,
+    ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
+    ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+    ...(raw.delegated === true ? { delegated: true } : {}),
   });
 }
 

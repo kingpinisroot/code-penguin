@@ -58,6 +58,7 @@ export class SubagentManager {
         ...subagentPolicy(def, opts.permissionMode ?? "default", opts.allowedTools),
         prompt: task,
         // Helpers must not recursively delegate; depth is bounded to one level.
+        hostTools: undefined,
         subagentManager: undefined,
         subagents: undefined,
         systemPrompt: [opts.systemPrompt, system].filter(Boolean).join("\n\n"),

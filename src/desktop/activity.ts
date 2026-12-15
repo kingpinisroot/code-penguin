@@ -20,8 +20,11 @@ export interface ActivitySource extends ToolSource {
   at: string;
 }
 
-export interface ActivitySubagent extends Omit<SubagentDisplay, "status"> {
-  /** The `task` tool call ID; equals `id` in the live agent_started/agent_finished events. */
+export interface ActivitySubagent extends Omit<SubagentDisplay, "status" | "id"> {
+  /**
+   * Equals `id` in the live agent_started/agent_finished events: the `task`
+   * tool call ID, the `delegate_task` subagentId, or an external runtime's child ID.
+   */
   id: string;
   messageId: string;
   turnId?: string;
@@ -66,25 +69,44 @@ export function conversationActivity(timeline: readonly TimelineItem[], events: 
       sources.set(source.url, { ...source, toolCallId, messageId: item.id, ...(item.turnId ? { turnId: item.turnId } : {}), at: item.timestamp });
     }
   };
+  const seen = new Map<string, number>();
+  const addSubagent = (agent: SubagentDisplay, id: string, item: TimelineItem) => {
+    const known = seen.get(id);
+    if (known !== undefined) {
+      // The same helper reported twice (a runtime row and its lifecycle): keep the first, fill in what it lacks.
+      const first = subagents[known];
+      for (const key of ["runtime", "runtimeLabel", "model", "provider", "delegated", "summary", "error", "task"] as const) {
+        if (first[key] === undefined && agent[key] !== undefined) (first as unknown as Record<string, unknown>)[key] = agent[key];
+      }
+      return;
+    }
+    if (subagents.length >= ACTIVITY_LIMITS.subagents) { truncated.subagents = true; return; }
+    const finished = Date.parse(item.timestamp);
+    const delegated = item.assistantEventIndex !== undefined ? events[item.assistantEventIndex]?.timestamp : undefined;
+    const startedAt = agent.durationMs !== undefined && Number.isFinite(finished)
+      ? new Date(finished - agent.durationMs).toISOString() : delegated;
+    const { id: _id, ...details } = agent;
+    seen.set(id, subagents.length);
+    subagents.push({ ...details, status: agent.status === "running" ? "stopped" : agent.status, id,
+      messageId: item.id, ...(item.turnId ? { turnId: item.turnId } : {}),
+      ...(startedAt ? { startedAt } : {}), finishedAt: item.timestamp, hasTranscript: hasTranscript(id) });
+  };
   for (const item of timeline) {
     if (item.role !== "tool") continue;
     if (item.display && item.toolCallId) {
       addSources(item.display.sources, item.toolCallId, item);
       const agent = item.display.subagent;
-      if (agent && item.display.title === "task") {
-        if (subagents.length >= ACTIVITY_LIMITS.subagents) truncated.subagents = true;
-        else {
-          const finished = Date.parse(item.timestamp);
-          const delegated = item.assistantEventIndex !== undefined ? events[item.assistantEventIndex]?.timestamp : undefined;
-          const startedAt = agent.durationMs !== undefined && Number.isFinite(finished)
-            ? new Date(finished - agent.durationMs).toISOString() : delegated;
-          subagents.push({ ...agent, status: agent.status === "running" ? "stopped" : agent.status, id: item.toolCallId,
-            messageId: item.id, ...(item.turnId ? { turnId: item.turnId } : {}),
-            ...(startedAt ? { startedAt } : {}), finishedAt: item.timestamp, hasTranscript: hasTranscript(item.toolCallId) });
-        }
+      // Native helpers (`task`) and cross-runtime delegates (`delegate_task`, keyed by their subagentId).
+      if (agent && (item.display.title === "task" || item.display.title === "delegate_task")) {
+        addSubagent(agent, agent.id ?? item.toolCallId, item);
       }
     }
-    for (const activity of item.activities ?? []) addSources(activity.display.sources, activity.id, item);
+    for (const activity of item.activities ?? []) {
+      addSources(activity.display.sources, activity.id, item);
+      // External runtime helpers (OpenCode child sessions, Claude Code Task/Agent) and their delegates.
+      const agent = activity.display.subagent;
+      if (agent) addSubagent(agent, agent.id ?? activity.id, item);
+    }
   }
   return { version: ACTIVITY_VERSION, sources: [...sources.values()], subagents, truncated, limits: ACTIVITY_LIMITS };
 }

@@ -4,9 +4,11 @@
 // frames repeat each block and are deduplicated against what streamed for the
 // same message. Frames with a `parent_tool_use_id` come from a subagent: their
 // tool calls appear as nested activities and their text never joins the answer.
+// Task/Agent calls also report helper lifecycle events (agent_started,
+// agent_delta, agent_event, agent_finished) for the live activity view.
 import type { ResponseMetadata } from "../core/loop.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
-import { mcpToolName } from "../core/tool-display.js";
+import { mcpToolName, runtimeActivityDisplay } from "../core/tool-display.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import type { RuntimeEvent, RuntimeTerminal } from "./agent.js";
 import { array, count, object, string, type RpcObject } from "./rpc.js";
@@ -97,6 +99,10 @@ export function claudeTerminal(result: RpcObject): RuntimeTerminal {
 
 interface StreamedBlock { index?: number; type: string; text: string }
 
+interface HelperAgent { name: string; started: number; output: string; tools: Set<string>; finished: boolean }
+const HELPER_TOOLS = new Set(["Task", "Agent"]);
+const MAX_HELPERS = 64;
+
 /**
  * Stateful frame mapper for one turn. Returns the `system/init` frame for the
  * caller to verify, and the `result` frame when the turn ends.
@@ -106,10 +112,29 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
   const blocks = new Map<number, { type: string; id?: string; name?: string; json: string }>();
   const tools = new Map<string, { name: string; input: RpcObject; parent?: string; agent?: string }>();
   const agents = new Map<string, string>();
+  const helpers = new Map<string, HelperAgent>();
+  const helperText = new Map<string, number>();
   let message = "";
   let context: number | undefined;
   let model: string | undefined;
   let answered = false;
+
+  function lifecycle(type: "agent_started" | "agent_delta" | "agent_event" | "agent_finished", id: string, data: RpcObject) {
+    // Keyed apart from the Task activity row itself; the event data carries the tool-use ID.
+    onEvent({ type: "activity", id: `${id}:agent`, name: type, status: type === "agent_finished" ? string(data.status) || "completed" : "in progress",
+      nativeEvent: { type, data: { id, ...data } } });
+  }
+
+  function finishHelper(id: string, status: "completed" | "failed" | "stopped", error?: string) {
+    const helper = helpers.get(id);
+    if (!helper || helper.finished) return;
+    helper.finished = true;
+    const finished = Date.now();
+    lifecycle("agent_finished", id, { name: helper.name, status, summary: redactSecretsInString(helper.output.trim()).slice(0, 4000),
+      ...(error ? { error } : {}), toolsUsed: [...helper.tools].slice(0, 20), durationMs: finished - helper.started, hasTranscript: false,
+      startedAt: new Date(helper.started).toISOString(), finishedAt: new Date(finished).toISOString(),
+      runtime: "claude", runtimeLabel: "Claude Code" });
+  }
 
   function tool(id: string, name: string, input: RpcObject, status: string, parent?: string, extra: Partial<Activity> = {}) {
     const previous = tools.get(id);
@@ -121,6 +146,29 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
     }
     const { command, details } = claudeToolDetails(call.name, call.input, { parentToolUseId: call.parent, agent: call.agent });
     onEvent({ type: "activity", id, name: call.name, status, ...(command ? { command } : {}), ...(details ? { details } : {}), ...extra });
+    if (HELPER_TOOLS.has(call.name) && !call.parent) {
+      if (!helpers.has(id) && helpers.size < MAX_HELPERS && status === "in progress" && Object.keys(call.input).length) {
+        const task = redactSecretsInString(string(call.input.description) || string(call.input.prompt));
+        helpers.set(id, { name: agents.get(id) ?? "subagent", started: Date.now(), output: "", tools: new Set(), finished: false });
+        lifecycle("agent_started", id, { name: agents.get(id) ?? "subagent", task: task.slice(0, 2000),
+          ...(task.length > 2000 ? { taskTruncated: true } : {}), status: "running", startedAt: new Date().toISOString(),
+          runtime: "claude", runtimeLabel: "Claude Code" });
+      } else if (status !== "in progress") {
+        const helper = helpers.get(id);
+        if (helper && extra.output && !helper.output) helper.output = extra.output;
+        finishHelper(id, status === "completed" ? "completed" : status === "failed" ? "failed" : "stopped",
+          status === "completed" ? undefined : status === "declined" ? "The helper agent was declined."
+            : extra.output ? redactSecretsInString(extra.output).slice(0, 1000) : undefined);
+      }
+    } else if (call.parent) {
+      const helper = helpers.get(call.parent);
+      if (helper && !helper.finished) {
+        helper.tools.add(call.name);
+        const display = runtimeActivityDisplay({ name: call.name, status, output: extra.output, command, exitCode: extra.exitCode, details });
+        lifecycle("agent_event", call.parent, { event: { type: display.status === "running" ? "tool_start"
+          : display.status === "completed" ? "tool_end" : "tool_error", data: { id, name: call.name, tool: call.name, display } } });
+      }
+    }
   }
 
   function usageFrom(value: unknown) {
@@ -202,10 +250,20 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
     const list = id ? (streamed.get(id) ?? []) : [];
     if (id && !streamed.has(id)) streamed.set(id, list);
     const used = new Set<StreamedBlock>();
-    for (const block of array(body.content).map(object)) {
+    for (const [index, block] of array(body.content).map(object).entries()) {
       const kind = string(block.type);
       if (kind === "tool_use" && string(block.id)) {
         tool(string(block.id), string(block.name), object(block.input), "in progress", parent);
+      } else if (parent && kind === "text") {
+        // A helper's text is its own transcript: forward only what this message block has not sent yet.
+        const helper = helpers.get(parent);
+        const key = `${parent}:${id}:${index}`;
+        const sent = helperText.get(key) ?? 0;
+        const value = string(block.text);
+        if (!helper || helper.finished || value.length <= sent) continue;
+        helperText.set(key, value.length);
+        helper.output = (helper.output + value.slice(sent)).slice(-16_384);
+        lifecycle("agent_delta", parent, { text: redactSecretsInString(value.slice(sent)) });
       } else if (!parent && (kind === "text" || kind === "thinking")) {
         const text = kind === "text" ? string(block.text) : string(block.thinking);
         if (!text) continue;
@@ -278,6 +336,14 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
         return { result: frame };
       }
       return {};
+    },
+    /** Report every helper still running when the turn ends, with the reason. */
+    end(stopped: boolean, reason?: string) {
+      for (const [id, helper] of helpers) {
+        if (!helper.finished) finishHelper(id, stopped ? "stopped" : "failed", stopped
+          ? "The run was stopped before this helper agent finished."
+          : reason ?? "Claude Code ended the turn while this helper agent was still running.");
+      }
     },
     get model() { return model; },
   };

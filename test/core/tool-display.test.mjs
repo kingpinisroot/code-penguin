@@ -233,3 +233,53 @@ test("result previews of non-command tools are bounded and redacted at the cut",
   assert.equal(big.output.truncated, true);
   assert.doesNotMatch(big.output.text, /abcdefghijkl/);
 });
+
+test("delegate_task carries target metadata and storedActivities preserves redacted subagent details", () => {
+  const args = { task: "Investigate", target: { runtime: "opencode", model: "subq/subq-savant-1.4" }, title: "Savant" };
+  const start = toolStartDisplay("delegate_task", args);
+  assert.deepEqual(start.subagent, {
+    name: "Savant", status: "running", task: "Investigate",
+    runtime: "opencode", model: "subq/subq-savant-1.4", delegated: true,
+  });
+  const done = toolEndDisplay("delegate_task", args, {
+    subagentId: "delegate-1", name: "Savant", status: "failed",
+    runtime: "opencode", runtimeLabel: "OpenCode", model: "subq/subq-savant-1.4", provider: "opencode",
+    output: "Partial token=sk-delegatesecret001", error: "Rate limited", toolsUsed: ["grep"], durationMs: 2500,
+  });
+  assert.equal(done.status, "failed");
+  assert.equal(done.error, "Rate limited");
+  assert.deepEqual(done.subagent, {
+    id: "delegate-1", name: "Savant", status: "failed", delegated: true, task: "Investigate",
+    summary: "Partial token=[redacted]", error: "Rate limited", toolsUsed: ["grep"], durationMs: 2500,
+    runtime: "opencode", runtimeLabel: "OpenCode", model: "subq/subq-savant-1.4", provider: "opencode",
+  });
+  const saved = storedActivities([{ id: "delegate-1", display: runtimeActivityDisplay({
+    name: "delegate_task", status: "completed", output: "Answer",
+    details: { kind: "subagent", agent: "Savant", subagent: done.subagent },
+  }) }]);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].display.subagent.id, "delegate-1");
+  assert.equal(saved[0].display.subagent.runtimeLabel, "OpenCode");
+  assert.equal(saved[0].display.subagent.model, "subq/subq-savant-1.4");
+  assert.equal(saved[0].display.subagent.delegated, true);
+  assert.doesNotMatch(JSON.stringify(saved), /sk-delegatesecret001/);
+
+  // Tampered metadata: control characters/ANSI escapes, negative turns, Infinity duration, non-boolean delegated, secrets in toolsUsed.
+  const tamperedDone = toolEndDisplay("delegate_task", args, {
+    subagentId: "delegate-2", name: "Bad", status: "completed", turns: -5, durationMs: Infinity,
+    toolsUsed: ["tool token=sk-secrettool0001"], output: "ok",
+  });
+  assert.equal(tamperedDone.subagent.turns, undefined);
+  assert.equal(tamperedDone.subagent.durationMs, undefined);
+  assert.doesNotMatch(JSON.stringify(tamperedDone), /sk-secrettool0001/);
+  const [cleanStored] = storedActivities([{ id: "d2", display: {
+    version: 1, kind: "tool", title: "delegate_task", status: "completed", category: "agent", summary: "Delegated",
+    subagent: { id: "bad\nid", name: "Helper\u001b[31m\nRed", status: "completed",
+      runtime: "opencode\x00evil", runtimeLabel: "Open\u001bCode", model: "m\n1", provider: "p\x071", delegated: "yes" },
+  } }]);
+  assert.equal(cleanStored.display.subagent.id, undefined, "multiline subagent ID is dropped");
+  assert.equal(cleanStored.display.subagent.delegated, undefined, "non-boolean delegated is dropped");
+  for (const field of ["name", "runtime", "runtimeLabel", "model", "provider"]) {
+    assert.doesNotMatch(cleanStored.display.subagent[field], /[\x00-\x1f\x7f]/, `${field} strips control chars`);
+  }
+});

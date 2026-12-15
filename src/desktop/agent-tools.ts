@@ -1,10 +1,13 @@
 // Desktop tools for native chat runs: artifactWrite and proposeMemory.
 // Both write only application-managed records that the user reviews. See
 // src/desktop/ARTIFACTS_CONTRACT.md and src/desktop/MEMORY_DRAFTS_CONTRACT.md.
+// A top-level run also gets the delegation tools (orchestrator_capabilities,
+// delegate_task) when it has an orchestrator; see src/desktop/orchestrator.ts.
 import type { HostToolProvider } from "../core/loop.js";
 import type { ToolSpec } from "../tools/types.js";
 import { ARTIFACT_LIMITS, type Artifact, type ArtifactStore } from "./artifacts.js";
 import { MEMORY_DRAFT_LIMITS, type MemoryDraft, type MemoryDraftStore } from "./memory-drafts.js";
+import { DELEGATE_TASK_TOOL_SPEC, ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, type RunOrchestrator } from "./orchestrator.js";
 import { RequestError } from "./request.js";
 
 export const ARTIFACT_TOOL_SPEC: ToolSpec = Object.freeze({
@@ -58,6 +61,11 @@ export interface DesktopToolBinding {
   drafts: MemoryDraftStore;
   onArtifact(action: "created" | "updated", artifact: Artifact, toolCallId: string): void;
   onDraft(draft: MemoryDraft, duplicate: boolean, toolCallId: string): void;
+  /**
+   * The run's orchestrator. Only top-level runs pass one; without it the
+   * delegation tools are not offered.
+   */
+  orchestrator?: RunOrchestrator;
 }
 
 /** Turn API errors into tool errors that keep their stable code. */
@@ -71,10 +79,17 @@ export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
   let created = 0;
   let proposed = 0;
   return {
-    specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC],
-    async execute(name, args, { signal, callId }) {
+    specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC,
+      ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC] : [])],
+    async execute(name, args, { signal, callId, parent }) {
       if (signal?.aborted) throw new Error("Run stopped");
       try {
+        if (binding.orchestrator && name === ORCHESTRATOR_CAPABILITIES_TOOL_SPEC.name) return await binding.orchestrator.capabilities(args);
+        if (binding.orchestrator && name === DELEGATE_TASK_TOOL_SPEC.name) {
+          // Lifecycle events go out on the calling run's own stream, so they carry its conversation turn.
+          return await binding.orchestrator.delegate(args, { callId, native: parent, signal,
+            ...(parent ? { emit: (type, data) => parent.emit({ type, data }) } : {}) });
+        }
         if (name === "artifactWrite") {
           const sessionId = binding.sessionId();
           if (!sessionId) throw new Error("This conversation has not been saved yet, so it cannot hold artifacts.");

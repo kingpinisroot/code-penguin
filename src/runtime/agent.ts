@@ -101,6 +101,27 @@ export interface RuntimeMcpHttpServer {
   headers: Array<{ name: string; value: string }>;
 }
 
+/**
+ * The desktop's loopback delegation endpoint for this turn (Streamable HTTP
+ * MCP). The bearer token is per run and revoked when the run ends; adapters
+ * pass it only in configuration the CLI reads, never in argv.
+ */
+export interface RuntimeOrchestratorMcp {
+  name: string;
+  url: string;
+  token: string;
+  toolNames: readonly string[];
+}
+
+/**
+ * Delegation tools served in process (Codex dynamic tools). Results are plain
+ * JSON values; failures throw with a message the model may read.
+ */
+export interface RuntimeOrchestrator {
+  capabilities(args: Record<string, unknown>): Promise<unknown>;
+  delegate(args: Record<string, unknown>, callId?: string): Promise<unknown>;
+}
+
 export interface RuntimeTurn {
   cwd: string;
   threadId?: string;
@@ -116,6 +137,14 @@ export interface RuntimeTurn {
   prompt: string;
   attachments: SourceReference[];
   mcpServers?: RuntimeMcpHttpServer[];
+  /**
+   * Delegation for a top-level run only (src/desktop/orchestrator.ts). A
+   * delegated run never receives either field, which bounds delegation depth
+   * to one. Runtimes that load MCP servers use `orchestratorMcp`; Codex calls
+   * `orchestrator` directly.
+   */
+  orchestratorMcp?: RuntimeOrchestratorMcp;
+  orchestrator?: RuntimeOrchestrator;
   signal: AbortSignal;
   onThread(threadId: string): Promise<void>;
   onEvent(event: RuntimeEvent): void;

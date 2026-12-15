@@ -314,8 +314,32 @@ export interface ResponseMetadata {
 /** Desktop-supplied tools; see AgentLoopOptions.hostTools. */
 export interface HostToolProvider {
   specs: readonly ToolSpec[];
-  execute(name: string, args: Record<string, unknown>, context: { signal?: AbortSignal; callId: string }): Promise<unknown>;
+  execute(name: string, args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
 }
+
+/**
+ * The run a host tool was called from. `parent` is this run's own permission
+ * engine, sandbox, hooks, approver, provider and MCP connections, so a host
+ * tool that starts a helper (delegate_task) reuses them and cannot widen
+ * them. `emit` reports helper lifecycle events on the run's event stream.
+ */
+export interface HostToolContext {
+  signal?: AbortSignal;
+  callId: string;
+  parent?: HostToolParent;
+}
+
+export type HostToolParent = Pick<AgentLoopOptions, "provider" | "model" | "sources" | "memoryDirectory" | "agentSettings" |
+  "projectContext" | "penguinHome" | "temperature" | "reasoning" | "approveTool" | "mcpManager" | "env" | "allowedTools" |
+  "onSubagentTranscript" | "signal"> & {
+  workspace: string;
+  permissionMode: PermissionMode;
+  permissionEngine: PermissionEngine;
+  sandboxManager: SandboxManager;
+  hookManager: HookManager;
+  memoryManager: MemoryFileManager;
+  emit(event: UiEvent): Promise<void>;
+};
 
 interface PreparedTool {
   spec: ToolSpec;
@@ -1062,7 +1086,7 @@ async function runOneTool(
       }
       result = rest;
     } else if (tool.source === "host" && ctx.opts.hostTools) {
-      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id });
+      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id, parent: hostToolParent(ctx) });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -1108,6 +1132,20 @@ async function runOneTool(
       display: toolErrorDisplay(call.name, call.args, message, details, Date.now() - started) } });
     return toolError(call, message, details);
   }
+}
+
+/** This run's own context for a host tool (see HostToolContext). */
+function hostToolParent(ctx: ToolRunContext): HostToolParent {
+  const { opts } = ctx;
+  return {
+    workspace: ctx.workspace, provider: ctx.provider, model: opts.model, sources: opts.sources,
+    memoryDirectory: opts.memoryDirectory, agentSettings: opts.agentSettings, projectContext: opts.projectContext,
+    penguinHome: opts.penguinHome, temperature: opts.temperature, reasoning: opts.reasoning,
+    permissionMode: ctx.permissionMode, permissionEngine: ctx.permissions, sandboxManager: ctx.sandbox, hookManager: ctx.hooks,
+    memoryManager: ctx.memory, approveTool: opts.approveTool, mcpManager: opts.mcpManager, env: opts.env,
+    allowedTools: opts.allowedTools, onSubagentTranscript: opts.onSubagentTranscript, signal: opts.signal,
+    emit: (event) => emit(opts.ui, event),
+  };
 }
 
 async function runSubagentTask(

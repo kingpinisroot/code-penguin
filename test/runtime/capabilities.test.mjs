@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { capabilityInventory, CapabilityStore, resolveCapabilities, nativeCapabilities, codexCapabilities,
   acpCapabilities } from "../../src/runtime/capabilities.ts";
-import { prepareRuntimeMcp } from "../../src/desktop/runtime-mcp.ts";
+import { prepareRuntimeMcp, sharedMcpRuntimes } from "../../src/desktop/runtime-mcp.ts";
 import { runtimes } from "../../src/runtime/registry.ts";
 import { startDesktop } from "../../src/desktop/server.ts";
 
@@ -161,6 +161,11 @@ test("HTTPS MCP sharing is per runtime; the legacy Antigravity flag keeps its me
   assert.deepEqual(antigravity.shared.map(({ name }) => name), ["legacy", "both"]);
   const claude = await prepareRuntimeMcp(runtimes.claude, new Set(["mcp:both"]), servers, { oauth: async () => "x" });
   assert.deepEqual([claude.shared, claude.local], [[], {}], "Claude Code keeps its own MCP configuration");
+  const reserved = await prepareRuntimeMcp(runtimes.opencode, new Set(["mcp:penguin_orchestrator", "mcp:Penguin_Orchestrator", "mcp:both"]),
+    { ...servers, penguin_orchestrator: { ...servers.both }, Penguin_Orchestrator: { ...servers.both } }, { oauth: async () => undefined, unavailable() {} });
+  assert.deepEqual(reserved.shared.map(({ name }) => name), ["both"], "the delegation server name is reserved regardless of case");
+  assert.equal(sharedMcpRuntimes({ ...servers, penguin_orchestrator: { ...servers.both }, Penguin_Orchestrator: { ...servers.both } }).has("penguin_orchestrator"), false);
+  assert.equal(sharedMcpRuntimes({ ...servers, Penguin_Orchestrator: { ...servers.both } }).has("Penguin_Orchestrator"), false);
   assert.deepEqual([...MCP_GRANT_RUNTIMES], ["penguin", "antigravity", "opencode"]);
   assert.equal(runtimeFor("opencode"), runtimes.opencode);
   assert.equal(runtimeFor("claude"), runtimes.claude);

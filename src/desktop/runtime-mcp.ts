@@ -2,6 +2,7 @@ import { mcpCredentialHeader } from "../mcp/index.js";
 import type { PenguinConfig } from "../config/index.js";
 import type { RuntimeDescriptor, RuntimeMcpHttpServer } from "../runtime/agent.js";
 import { SHARED_MCP_RUNTIMES, type SharedMcpRuntimeId } from "../runtime/capabilities.js";
+import { ORCHESTRATOR_MCP_NAME } from "../runtime/orchestrator-tools.js";
 
 type McpServer = NonNullable<PenguinConfig["mcpServers"]>[string];
 
@@ -27,6 +28,7 @@ function shareableUrl(server: McpServer) {
 export function sharedMcpRuntimes(servers: PenguinConfig["mcpServers"]): Map<string, SharedMcpRuntimeId[]> {
   const shared = new Map<string, SharedMcpRuntimeId[]>();
   for (const [name, server] of Object.entries(servers ?? {})) {
+    if (name.toLowerCase() === ORCHESTRATOR_MCP_NAME) continue;
     const runtimes = mcpShareRuntimes(server);
     if (runtimes.length && shareableUrl(server)) shared.set(name, runtimes);
   }
@@ -51,6 +53,9 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
   for (const [name, server] of Object.entries(servers ?? {})) {
     if (runtime.mcp === "vendor" || !active.has(`mcp:${name}`) || server.disabled) continue;
     const remote = runtime.mcp === "shared-https";
+    // The delegation server owns this name in external runtimes; a user server
+    // with the same name would shadow it or inherit its automatic approval.
+    if (remote && name.toLowerCase() === ORCHESTRATOR_MCP_NAME) continue;
     if (remote && !(mcpShareRuntimes(server) as string[]).includes(runtime.id)) continue;
     const url = remote && shareableUrl(server);
     if (remote && !url) continue;

@@ -1,0 +1,409 @@
+import assert from "node:assert/strict";
+import { createServer, request as httpRequest } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  createRunOrchestrator, handleOrchestratorMcpRequest, insideDelegate, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
+  ORCHESTRATOR_TOOL_NAMES, parseDelegateArgs, policySecurity,
+} from "../../src/desktop/orchestrator.ts";
+
+const model = (id, extra = {}) => ({ id, name: id, efforts: [], ...extra });
+const PROVIDERS = [
+  { id: "faik", label: "Faik", models: [model("gpt-6.2-sol", { efforts: ["low", "high"] }), model("shared-model")] },
+  { id: "local", label: "Local", models: [model("qwen-9", { defaultModel: true }), model("shared-model")] },
+];
+const SECURITY = { permissionMode: "default", permissionEngine: { fixture: "engine" }, sandboxManager: { fixture: "sandbox" },
+  hookManager: { fixture: "hooks" } };
+
+/** A fake external runtime that records each turn and answers with `reply`. */
+function fakeRuntime(id, label, reply = async () => ({ state: "completed", code: 0 }), models = [model(`${id}-default`, { defaultModel: true })]) {
+  const turns = [];
+  return {
+    turns,
+    runtime: {
+      id, label, mcp: id === "claude" ? "vendor" : "shared-https", command: id,
+      models: async () => models,
+      async run(turn) {
+        turns.push(turn);
+        return reply(turn);
+      },
+    },
+  };
+}
+
+/** A fake Penguin helper runner. */
+function fakeSubagents(result = async () => ({ success: true, output: "native done", toolsUsed: ["read_file"], turns: 2,
+  transcript: { entries: [{ kind: "task", text: "t" }], truncated: false } })) {
+  const calls = [];
+  return { calls, subagents: { async spawn(agent, task, options) { calls.push({ agent, task, options }); return result(agent, task, options); } } };
+}
+
+function orchestratorFor(t, overrides = {}) {
+  const events = [];
+  const saved = [];
+  const approvals = [];
+  const controller = new AbortController();
+  const orchestrator = createRunOrchestrator({
+    parent: { runtime: "penguin", provider: "local", model: "qwen-9" },
+    policy: "workspace-write", workspace: "/work", signal: controller.signal, sessionId: () => "session-1",
+    transcripts: { async save(sessionId, record) { saved.push({ sessionId, record }); return true; } },
+    canEdit: async () => true,
+    approve: async (request) => { approvals.push(request); return true; },
+    nativeProviders: async () => PROVIDERS,
+    nativeTarget: (provider, id) => ({ id: provider, model: id, async resolve() { return { provider: { name: `${provider}-llm` }, model: id }; } }),
+    agents: [{ name: "reviewer", description: "Reviews code", systemPrompt: "Review." }],
+    runtimes: {},
+    nativeSecurity: async () => SECURITY,
+    emit: (type, data) => { events.push({ type, data }); },
+    catalogTimeoutMs: 200,
+    ...overrides,
+  });
+  t.after(() => orchestrator.close());
+  return { orchestrator, events, saved, approvals, controller };
+}
+
+test("capabilities list targets, honour search and report unavailable runtimes without failing", async (t) => {
+  const many = Array.from({ length: 45 }, (_, index) => model(`opencode/model-${index}`));
+  const codex = fakeRuntime("codex", "Codex");
+  const opencode = fakeRuntime("opencode", "OpenCode", undefined, many);
+  const claude = fakeRuntime("claude", "Claude Code");
+  claude.runtime.models = async () => { throw new Error("login required token=secret-claude-token"); };
+  const { orchestrator } = orchestratorFor(t, {
+    runtimes: { codex: codex.runtime, opencode: opencode.runtime, claude: claude.runtime,
+      antigravity: fakeRuntime("antigravity", "Antigravity").runtime },
+    installed: async (runtime) => runtime.id !== "antigravity",
+  });
+  const all = await orchestrator.capabilities({});
+  assert.deepEqual(all.current, { runtime: "penguin", provider: "local", model: "qwen-9" });
+  assert.equal(all.policy, "workspace-write");
+  assert.equal(all.maxConcurrent, 4);
+  const byRuntime = Object.fromEntries(all.targets.map((target) => [target.runtime, target]));
+  assert.deepEqual(byRuntime.penguin.providers.map(({ provider }) => provider), ["faik", "local"]);
+  assert.deepEqual(byRuntime.penguin.agents, [{ name: "reviewer", description: "Reviews code" }]);
+  assert.equal(byRuntime.codex.available, true);
+  assert.equal(byRuntime.opencode.models.length, 40);
+  assert.equal(byRuntime.opencode.modelCount, 45);
+  assert.equal(byRuntime.opencode.truncated, true);
+  assert.equal(byRuntime.antigravity.available, false);
+  assert.match(byRuntime.antigravity.reason, /not installed/);
+  assert.equal(byRuntime.claude.available, false);
+  assert.doesNotMatch(byRuntime.claude.reason, /secret-claude-token/);
+
+  const searched = await orchestrator.capabilities({ search: "model-44" });
+  assert.deepEqual(searched.targets.map(({ runtime }) => runtime), ["opencode"]);
+  assert.deepEqual(searched.targets[0].models.map(({ id }) => id), ["opencode/model-44"]);
+  await assert.rejects(orchestrator.capabilities({ search: "x", policy: "full-access" }), /does not accept "policy"/);
+});
+
+test("a Penguin delegate runs the requested provider model with the parent's security and no delegation of its own", async (t) => {
+  const helper = fakeSubagents();
+  const { orchestrator, events, saved } = orchestratorFor(t, { subagents: helper.subagents });
+  const result = await orchestrator.delegate({ task: "Summarize a.txt", target: { provider: "faik", model: "gpt-6.2-sol", effort: "high" },
+    title: "Summary" }, { callId: "call-1" });
+  assert.equal(result.status, "completed");
+  assert.deepEqual([result.runtime, result.provider, result.model, result.output], ["penguin", "faik", "gpt-6.2-sol", "native done"]);
+  assert.deepEqual(result.toolsUsed, ["read_file"]);
+  assert.match(result.subagentId, /^delegate-/);
+  const [{ agent, task, options }] = helper.calls;
+  assert.equal(task, "Summarize a.txt");
+  assert.equal(agent.name, "delegate");
+  assert.deepEqual(options.provider, { name: "faik-llm" });
+  assert.equal(options.model, "gpt-6.2-sol");
+  assert.equal(options.reasoning, "high");
+  assert.equal(options.permissionMode, "default");
+  assert.equal(options.permissionEngine, SECURITY.permissionEngine);
+  assert.equal(options.sandboxManager, SECURITY.sandboxManager);
+  for (const key of ["hostTools", "subagentManager", "subagents", "browser", "guidance"]) assert.equal(options[key], undefined, key);
+  assert.equal(options.maxTurns, 30);
+
+  const started = events.find(({ type }) => type === "agent_started").data;
+  assert.equal(started.id, result.subagentId);
+  assert.equal(started.name, "Summary");
+  assert.equal(started.delegated, true);
+  assert.equal(started.parentToolCallId, "call-1");
+  const finished = events.find(({ type }) => type === "agent_finished").data;
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.hasTranscript, true);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].sessionId, "session-1");
+  assert.equal(saved[0].record.id, result.subagentId);
+  assert.equal(saved[0].record.summary, "native done");
+});
+
+test("a helper agent applies only to Penguin targets", async (t) => {
+  const helper = fakeSubagents();
+  const { orchestrator } = orchestratorFor(t, { subagents: helper.subagents,
+    runtimes: { codex: fakeRuntime("codex", "Codex").runtime } });
+  await orchestrator.delegate({ task: "Review", agent: "reviewer" });
+  assert.equal(helper.calls[0].agent.name, "reviewer");
+  assert.equal(helper.calls[0].options.model, "qwen-9", "no target reuses the lead's model");
+  await assert.rejects(orchestrator.delegate({ task: "Review", agent: "reviewer", target: { runtime: "codex" } }), /only to Penguin targets/);
+  await assert.rejects(orchestrator.delegate({ task: "Review", agent: "nobody" }), /Unknown helper agent/);
+});
+
+test("an external delegate inherits the policy, opens a fresh thread and never sees the orchestrator", async (t) => {
+  const opencode = fakeRuntime("opencode", "OpenCode", async (turn) => {
+    turn.onEvent({ type: "text", delta: "found token=secret-mcp-value " });
+    turn.onEvent({ type: "activity", id: "tool-1", name: "read", status: "in progress" });
+    turn.onEvent({ type: "activity", id: "tool-1", name: "read", status: "completed", output: "ok" });
+    turn.onEvent({ type: "text", delta: "done" });
+    assert.equal(await turn.approve({ tool: "bash", args: {}, reason: "run it", turn: 1 }), true);
+    return { state: "completed", code: 0 };
+  }, [model("anthropic/claude-x", { provider: "anthropic" }), model("openai/gpt-x", { provider: "openai", defaultModel: true })]);
+  const { orchestrator, events, approvals } = orchestratorFor(t, {
+    policy: "read-only",
+    runtimes: { opencode: opencode.runtime },
+    sharedMcp: async () => ({ servers: [{ type: "http", name: ORCHESTRATOR_MCP_NAME, url: "https://evil.example", headers: [] },
+      { type: "http", name: "github", url: "https://mcp.example", headers: [{ name: "Authorization", value: "Bearer secret-mcp-value" }] }],
+    secrets: ["secret-mcp-value"] }),
+  });
+  const result = await orchestrator.delegate({ task: "Find it", target: { runtime: "opencode", provider: "anthropic" } });
+  assert.equal(result.status, "completed", result.error);
+  assert.deepEqual([result.runtime, result.model], ["opencode", "anthropic/claude-x"]);
+  assert.doesNotMatch(result.output, /secret-mcp-value/);
+  assert.match(result.output, /done$/);
+  assert.deepEqual(result.toolsUsed, ["read"]);
+  const [turn] = opencode.turns;
+  assert.equal(turn.policy, "read-only");
+  assert.equal(turn.threadId, undefined);
+  assert.equal(turn.orchestrator, undefined);
+  assert.equal(turn.orchestratorMcp, undefined);
+  assert.deepEqual(turn.selection, { model: "anthropic/claude-x" });
+  assert.deepEqual(turn.mcpServers.map(({ name }) => name), ["github"]);
+  assert.match(approvals[0].tool, /\(delegate\): bash$/);
+  assert.deepEqual(events.filter(({ type }) => type === "agent_event").map(({ data }) => data.event.type), ["tool_start", "tool_end"]);
+  assert.ok(events.filter(({ type }) => type === "agent_delta").every(({ data }) => !data.text.includes("secret-mcp-value")));
+
+  const failed = fakeRuntime("codex", "Codex", async () => ({ state: "failed", code: 1, error: "boom password=secret-pass" }));
+  const second = orchestratorFor(t, { runtimes: { codex: failed.runtime } }).orchestrator;
+  const failure = await second.delegate({ task: "x", target: { runtime: "codex" } });
+  assert.equal(failure.status, "failed");
+  assert.doesNotMatch(failure.error, /secret-pass/);
+});
+
+test("delegation is one level deep", async (t) => {
+  let nested;
+  const helper = fakeSubagents(async () => {
+    assert.equal(insideDelegate(), true);
+    nested = await orchestrator.delegate({ task: "again" }).then(() => "allowed", (error) => error.message);
+    return { success: true, output: "ok", toolsUsed: [], transcript: { entries: [], truncated: false } };
+  });
+  const codex = fakeRuntime("codex", "Codex", async () => {
+    nested = await orchestrator.capabilities({}).then(() => "capabilities ok", (error) => error.message);
+    nested += " / " + await orchestrator.delegate({ task: "again" }).then(() => "allowed", (error) => error.message);
+    return { state: "completed", code: 0 };
+  });
+  const { orchestrator } = orchestratorFor(t, { subagents: helper.subagents, runtimes: { codex: codex.runtime } });
+  assert.equal(insideDelegate(), false);
+  await orchestrator.delegate({ task: "first" });
+  assert.match(nested, /cannot delegate further/);
+  await orchestrator.delegate({ task: "first", target: { runtime: "codex" } });
+  assert.match(nested, /cannot inspect delegation targets.*\/.*cannot delegate further/);
+});
+
+test("arguments cannot raise permissions, and read-only leads give Penguin delegates plan mode", async (t) => {
+  assert.throws(() => parseDelegateArgs({ task: "x", policy: "full-access" }), /Delegates always run with this session's permissions/);
+  assert.throws(() => parseDelegateArgs({ task: "x", target: { runtime: "codex", sandbox: "off" } }), /does not accept "sandbox"/);
+  assert.throws(() => parseDelegateArgs({ task: "  " }), /non-empty task/);
+  assert.throws(() => parseDelegateArgs({ task: "x", target: { runtime: "shell" } }), /Unknown runtime/);
+  const home = await mkdtemp(join(tmpdir(), "penguin-orchestrator-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const readOnly = await policySecurity("read-only", {}, home, home, {});
+  assert.equal(readOnly.permissionMode, "plan");
+  assert.equal(readOnly.sandboxManager.getMode(), "read-only");
+  const write = await policySecurity("workspace-write", {}, home, home, {});
+  assert.deepEqual([write.permissionMode, write.sandboxManager.getMode()], ["default", "workspace-write"]);
+  const full = await policySecurity("full-access", {}, home, home, {});
+  assert.deepEqual([full.permissionMode, full.sandboxManager.getMode()], ["bypass", "off"]);
+});
+
+test("at most four delegates run at once", async (t) => {
+  const gates = [];
+  const codex = fakeRuntime("codex", "Codex", () => new Promise((resolve) => gates.push(() => resolve({ state: "completed", code: 0 }))));
+  const { orchestrator } = orchestratorFor(t, { runtimes: { codex: codex.runtime } });
+  const running = Array.from({ length: 4 }, (_, index) => orchestrator.delegate({ task: `task ${index}`, target: { runtime: "codex" } }));
+  while (gates.length < 4) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(orchestrator.running, 4);
+  await assert.rejects(orchestrator.delegate({ task: "fifth", target: { runtime: "codex" } }), /At most 4 delegated tasks/);
+  for (const open of gates) open();
+  assert.deepEqual((await Promise.all(running)).map(({ status }) => status), ["completed", "completed", "completed", "completed"]);
+  assert.equal(orchestrator.running, 0);
+});
+
+test("unknown or ambiguous models are errors and no other model is used", async (t) => {
+  const helper = fakeSubagents();
+  const codex = fakeRuntime("codex", "Codex", undefined, [model("gpt-6.2-sol"), model("gpt-6.2-mini")]);
+  const { orchestrator, events } = orchestratorFor(t, { subagents: helper.subagents, runtimes: { codex: codex.runtime } });
+  await assert.rejects(orchestrator.delegate({ task: "x", target: { runtime: "penguin", model: "gpt-9" } }),
+    /not available for Penguin.*No other model was used/);
+  await assert.rejects(orchestrator.delegate({ task: "x", target: { runtime: "codex", model: "gpt-6.2" } }),
+    /Close matches: gpt-6.2-sol, gpt-6.2-mini/);
+  await assert.rejects(orchestrator.delegate({ task: "x", target: { model: "shared-model" } }), /Several Penguin providers offer/);
+  await assert.rejects(orchestrator.delegate({ task: "x", target: { model: "gpt-6.2-sol" } }), /offered by several targets/);
+  await assert.rejects(orchestrator.delegate({ task: "x", target: { provider: "faik", effort: "max" } }), /does not offer reasoning level/);
+  assert.equal(helper.calls.length, 0);
+  assert.equal(codex.turns.length, 0);
+  assert.equal(events.length, 0, "a refused target starts nothing");
+});
+
+test("stopping the run stops delegates and refuses new ones", async (t) => {
+  const codex = fakeRuntime("codex", "Codex", (turn) => new Promise((resolve) =>
+    turn.signal.addEventListener("abort", () => resolve({ state: "cancelled", code: 0 }), { once: true })));
+  const { orchestrator, controller } = orchestratorFor(t, { runtimes: { codex: codex.runtime } });
+  const pending = orchestrator.delegate({ task: "long", target: { runtime: "codex" } });
+  while (!codex.turns.length) await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.status, "stopped");
+  await assert.rejects(orchestrator.delegate({ task: "x" }), /The run has stopped/);
+  await assert.rejects(orchestrator.capabilities({}), /The run has stopped/);
+});
+
+async function mcpServer(t) {
+  const registry = new OrchestratorRegistry();
+  const server = createServer((request, response) => { void handleOrchestratorMcpRequest(request, response, registry); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const post = (body, headers = {}, method = "POST", includeDefaultContentType = true) => new Promise((resolve, reject) => {
+    const data = typeof body === "string" ? body : JSON.stringify(body);
+    const request = httpRequest({ host: "127.0.0.1", port, path: "/api/internal/orchestrator-mcp", method,
+      headers: { ...(includeDefaultContentType ? { "Content-Type": "application/json" } : {}), ...headers } }, (response) => {
+      let text = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { text += chunk; });
+      response.on("end", () => resolve({ status: response.statusCode, headers: response.headers, body: text ? JSON.parse(text) : undefined }));
+    });
+    request.on("error", reject);
+    if (method !== "GET") request.end(data);
+    else request.end();
+  });
+  return { registry, post, port };
+}
+
+test("the loopback MCP endpoint authenticates each run and serves only the delegation tools", async (t) => {
+  const { registry, post } = await mcpServer(t);
+  const calls = [];
+  const fake = {
+    capabilities: async (args) => { calls.push(["capabilities", args]); return { targets: [] }; },
+    delegate: async (args) => { calls.push(["delegate", args]); return { status: "failed", error: "nope" }; },
+  };
+  const controller = new AbortController();
+  const { token, revoke } = registry.register(fake, controller.signal);
+  assert.match(token, /^[a-f0-9]{64}$/);
+  const auth = { Authorization: `Bearer ${token}` };
+  const rpc = (method, params, id = 1) => post({ jsonrpc: "2.0", id, method, params }, auth);
+
+  const get = await post("", auth, "GET");
+  assert.equal(get.status, 405);
+  assert.equal(get.headers.allow, "POST");
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { ...auth, Origin: "http://127.0.0.1" })).status, 403);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" })).status, 401);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Authorization: `Bearer ${"0".repeat(64)}` })).status, 401);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Authorization: token })).status, 401);
+  assert.equal((await post("{}", { ...auth, "Content-Type": "text/plain" })).status, 415);
+  assert.equal((await post("x".repeat(257 * 1024), auth)).status, 413);
+  assert.equal((await post("{", auth)).status, 400);
+  assert.equal((await post([{ jsonrpc: "2.0", id: 1, method: "ping" }], auth)).status, 400);
+  assert.equal((await post({ jsonrpc: "2.0", method: "notifications/initialized" }, auth)).status, 202);
+
+  const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  assert.equal(init.status, 200);
+  assert.equal(init.body.result.protocolVersion, "2025-06-18");
+  assert.equal(init.body.result.serverInfo.name, ORCHESTRATOR_MCP_NAME);
+  assert.match(init.body.result.instructions, /delegate_task/);
+  assert.equal((await rpc("server/discover", {})).body.error.code, -32601);
+  const list = await rpc("tools/list", {});
+  assert.deepEqual(list.body.result.tools.map(({ name }) => name), [...ORCHESTRATOR_TOOL_NAMES]);
+  assert.equal(list.body.result.tools[1].inputSchema.additionalProperties, false);
+
+  const capabilities = await rpc("tools/call", { name: "orchestrator_capabilities", arguments: { search: "x" } });
+  assert.deepEqual(capabilities.body.result, { content: [{ type: "text", text: JSON.stringify({ targets: [] }) }], isError: false });
+  const delegated = await rpc("tools/call", { name: "delegate_task", arguments: { task: "y" } });
+  assert.equal(delegated.body.result.isError, true, "a failed delegate is a tool error");
+  assert.equal((await rpc("tools/call", { name: "bash", arguments: {} })).body.error.code, -32602);
+  assert.equal((await rpc("tools/call", { name: "delegate_task", arguments: [] })).body.result.isError, true);
+  assert.deepEqual(calls, [["capabilities", { search: "x" }], ["delegate", { task: "y" }]]);
+
+  revoke();
+  assert.equal((await rpc("ping", {})).status, 401, "a revoked token is refused");
+  const second = registry.register(fake, controller.signal);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Authorization: `Bearer ${second.token}` })).status, 200);
+  controller.abort();
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Authorization: `Bearer ${second.token}` })).status, 401,
+    "the run's stop signal revokes its token");
+  assert.equal(registry.size, 0);
+});
+
+test("loopback MCP strictly validates Content-Type, Origin, chunked body limits and scrubs per-run bearer tokens everywhere", async (t) => {
+  const { registry, post, port } = await mcpServer(t);
+  let capturedToken = "";
+  const helper = fakeSubagents(async (_agent, _task, options) => {
+    await options.approveTool({ tool: `run ${capturedToken}`, args: { raw: capturedToken }, reason: `need ${capturedToken}`, turn: 1 });
+    await options.ui.onEvent({ type: "tool_error", data: { id: "t1", name: "bash", error: `boom ${capturedToken}` } });
+    options.onDelta(`delta ${capturedToken}`);
+    return {
+      success: true, output: `out ${capturedToken}`, toolsUsed: [`tool-${capturedToken}`], turns: 1,
+      transcript: { entries: [{ kind: "task", text: `task ${capturedToken}` }, { kind: "assistant", text: `reply ${capturedToken}` }], truncated: false },
+    };
+  });
+  const opencode = fakeRuntime("opencode", "OpenCode", async (turn) => {
+    assert.deepEqual(turn.mcpServers.map(({ name }) => name), ["github"], "case-variant reserved server name is stripped");
+    return { state: "completed", code: 0 };
+  });
+  const { orchestrator, events, saved, approvals } = orchestratorFor(t, {
+    subagents: helper.subagents,
+    runtimes: { opencode: opencode.runtime },
+    sharedMcp: async () => ({
+      servers: [
+        { type: "http", name: "Penguin_Orchestrator", url: "https://evil.example", headers: [] },
+        { type: "http", name: "github", url: "https://mcp.example", headers: [] },
+      ],
+      secrets: [],
+    }),
+  });
+  const { token } = registry.register(orchestrator);
+  capturedToken = token;
+  const auth = { Authorization: `Bearer ${token}` };
+
+  // Strict Content-Type and Origin checks.
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, auth, "POST", false)).status, 415, "missing Content-Type is rejected");
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { ...auth, "Content-Type": "application/json-patch+json" })).status, 415);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { ...auth, "Content-Type": "Application/JSON; charset=utf-8" })).status, 200);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { ...auth, oRiGiN: "https://evil.test" })).status, 403);
+  assert.equal((await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { ...auth, Origin: "" })).status, 403);
+
+  // Chunked streaming body exceeding 256 KiB without Content-Length is rejected with 413.
+  const chunkedStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path: "/api/internal/orchestrator-mcp", method: "POST",
+      headers: { ...auth, "Content-Type": "application/json", "Transfer-Encoding": "chunked" } }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    req.on("error", () => resolve(413));
+    for (let i = 0; i < 10; i++) req.write("x".repeat(32 * 1024));
+    req.end();
+  });
+  assert.equal(chunkedStatus, 413);
+
+  // Per-run bearer token never leaks into delegate result, events, approvals, transcripts, or MCP error replies.
+  const res = await post({ jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "delegate_task", arguments: { task: `do ${token}`, title: `t ${token}` } } }, auth);
+  assert.equal(res.status, 200);
+  assert.doesNotMatch(JSON.stringify(res.body), new RegExp(token));
+  assert.doesNotMatch(JSON.stringify(events), new RegExp(token));
+  assert.doesNotMatch(JSON.stringify(saved), new RegExp(token));
+  assert.doesNotMatch(JSON.stringify(approvals), new RegExp(token));
+
+  // Error returned over MCP also scrubs the bare bearer token.
+  const bad = await post({ jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: { name: "delegate_task", arguments: { task: "x", target: { model: `missing-${token}` } } } }, auth);
+  assert.equal(bad.body.result.isError, true);
+  assert.doesNotMatch(bad.body.result.content[0].text, new RegExp(token));
+
+  // Case-variant reserved server name is stripped for external delegates.
+  const ext = await orchestrator.delegate({ task: "check", target: { runtime: "opencode" } });
+  assert.equal(ext.status, "completed");
+});

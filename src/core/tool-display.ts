@@ -55,6 +55,12 @@ export interface ToolDisplayField {
 }
 
 export interface SubagentDisplay {
+  /**
+   * Stable helper ID when it differs from the row's tool call ID: the
+   * `delegate_task` subagentId, or an external runtime's child ID. Equals the
+   * live agent_* event `id` and the saved transcript's ID.
+   */
+  id?: string;
   /** Helper name, e.g. "explore". */
   name: string;
   /** The delegated task, bounded. */
@@ -68,6 +74,13 @@ export interface SubagentDisplay {
   toolsUsed?: string[];
   durationMs?: number;
   error?: string;
+  /** Runtime that ran the helper, e.g. "penguin", "codex", "opencode" or "claude". */
+  runtime?: string;
+  runtimeLabel?: string;
+  model?: string;
+  provider?: string;
+  /** True for cross-runtime `delegate_task` helpers. */
+  delegated?: boolean;
 }
 
 export interface ToolDisplay {
@@ -98,7 +111,7 @@ export interface ToolDisplay {
   output?: ToolDisplayOutput;
   /** Web sources this call returned (validated public http(s) URLs). Absent when there are none. */
   sources?: ToolSource[];
-  /** Helper-agent details for the `task` tool. */
+  /** Helper-agent details for the `task` and `delegate_task` tools and external runtime helpers. */
   subagent?: SubagentDisplay;
   /** Error message for failed or stopped calls. */
   error?: string;
@@ -119,7 +132,7 @@ const LABELS: Record<string, string> = {
   path: "Path", pattern: "Pattern", offset: "From line", limit: "Lines", include: "Include", glob: "Files",
   query: "Query", name: "Note", title: "Title", reason: "Reason", format: "Format", id: "ID", url: "URL",
   history: "Action", ref: "Element", submit: "Submit", for: "Wait for", text: "Text", agent: "Helper",
-  prompt: "Task", files: "Files",
+  prompt: "Task", files: "Files", runtime: "Runtime", provider: "Provider", model: "Model", task: "Task",
 };
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -282,6 +295,14 @@ function describeCall(name: string, args: unknown): Description {
       return { category: "agent", summary: agent ? `Delegated to ${shown(agent)}` : "Delegated a task",
         input: [...pick(input, ["agent"]), ...(prompt ? [field("prompt", prompt, TOOL_DISPLAY_LIMITS.subagentTask)] : [])] };
     }
+    case "delegate_task": {
+      const target = object(input.target) ?? {};
+      const task = str(input, "task");
+      const to = str(target, "model") ?? str(input, "agent") ?? str(target, "runtime");
+      return { category: "agent", summary: `Delegated to ${to ? shown(to) : "helper"}`,
+        input: [...pick(target, ["runtime", "provider", "model"]), ...pick(input, ["agent", "title"]),
+          ...(task ? [field("task", task, TOOL_DISPLAY_LIMITS.subagentTask)] : [])] };
+    }
   }
   const mcp = mcpToolName(name);
   if (mcp) {
@@ -316,6 +337,21 @@ function base(name: string, args: unknown, status: ToolDisplayStatus): ToolDispl
     const task = prompt ? clip(redactSecretsInString(prompt), TOOL_DISPLAY_LIMITS.subagentTask) : undefined;
     display.subagent = { name: str(input, "agent") ?? "helper", status,
       ...(task ? { task: task.text, ...(task.truncated ? { taskTruncated: true } : {}) } : {}) };
+  } else if (name === "delegate_task") {
+    const target = object(input.target) ?? {};
+    const prompt = str(input, "task");
+    const task = prompt ? clip(redactSecretsInString(prompt), TOOL_DISPLAY_LIMITS.subagentTask) : undefined;
+    const label = (key: string, max: number) => {
+      const value = str(target, key);
+      return value ? oneLine(redactSecretsInString(value), max) : undefined;
+    };
+    const runtime = label("runtime", 40);
+    const provider = label("provider", 200);
+    const model = label("model", 200);
+    const helper = str(input, "title") ?? str(input, "agent") ?? str(target, "model") ?? str(target, "runtime");
+    display.subagent = { name: helper ? oneLine(redactSecretsInString(helper), 80) : "delegate", status,
+      ...(task ? { task: task.text, ...(task.truncated ? { taskTruncated: true } : {}) } : {}),
+      ...(runtime ? { runtime } : {}), ...(model ? { model } : {}), ...(provider ? { provider } : {}), delegated: true };
   }
   return display;
 }
@@ -354,16 +390,62 @@ function subagentResult(display: ToolDisplay, data: Record<string, unknown> | un
   const output = typeof data.output === "string" && data.output.trim()
     ? clip(redactSecretsInString(data.output), TOOL_DISPLAY_LIMITS.subagentSummary) : undefined;
   const tools = Array.isArray(data.toolsUsed)
-    ? data.toolsUsed.filter((item): item is string => typeof item === "string").slice(0, TOOL_DISPLAY_LIMITS.subagentTools).map((item) => item.slice(0, 80))
+    ? data.toolsUsed.filter((item): item is string => typeof item === "string" && item.length > 0)
+      .slice(0, TOOL_DISPLAY_LIMITS.subagentTools).map((item) => redactSecretsInString(item).slice(0, 80))
     : undefined;
   display.status = status;
   display.subagent = {
     ...agent, name: typeof data.agent === "string" && data.agent ? data.agent.slice(0, 80) : agent.name, status,
     ...(output ? { summary: output.text, ...(output.truncated ? { summaryTruncated: true } : {}) } : {}),
-    ...(Number.isInteger(data.turns) ? { turns: data.turns as number } : {}),
+    ...(Number.isSafeInteger(data.turns) && (data.turns as number) >= 0 ? { turns: data.turns as number } : {}),
     ...(tools ? { toolsUsed: tools } : {}),
-    ...(typeof data.durationMs === "number" && data.durationMs >= 0 ? { durationMs: Math.round(data.durationMs) } : {}),
+    ...(typeof data.durationMs === "number" && Number.isFinite(data.durationMs) && data.durationMs >= 0
+      ? { durationMs: Math.round(data.durationMs) } : {}),
     ...(error ? { error: redactSecretsInString(error).slice(0, TOOL_DISPLAY_LIMITS.error) } : {}),
+  };
+  if (error && status !== "completed") display.error = display.subagent.error;
+}
+
+const DELEGATE_STATUSES = new Set(["completed", "failed", "stopped"]);
+
+/** A delegate_task result (DelegateResult in src/desktop/orchestrator.ts): its helper ID, outcome and target. */
+function delegateResult(display: ToolDisplay, data: Record<string, unknown> | undefined, raw: unknown) {
+  if (!data) {
+    subagentResult(display, data, raw);
+    return;
+  }
+  const agent = display.subagent ?? { name: "delegate", status: display.status, delegated: true };
+  const error = typeof data.error === "string" && data.error ? data.error : undefined;
+  const status: ToolDisplayStatus = DELEGATE_STATUSES.has(data.status as string) ? data.status as ToolDisplayStatus
+    : error ? error === "Run stopped" ? "stopped" : "failed" : "completed";
+  const answer = str(data, "output") ?? str(data, "summary");
+  const output = answer ? clip(redactSecretsInString(answer), TOOL_DISPLAY_LIMITS.subagentSummary) : undefined;
+  const tools = Array.isArray(data.toolsUsed)
+    ? data.toolsUsed.filter((item): item is string => typeof item === "string" && item.length > 0)
+      .slice(0, TOOL_DISPLAY_LIMITS.subagentTools).map((item) => redactSecretsInString(item).slice(0, 80))
+    : undefined;
+  const id = str(data, "subagentId");
+  const label = (key: string, max: number) => {
+    const value = str(data, key);
+    return value ? oneLine(redactSecretsInString(value), max) : undefined;
+  };
+  const runtime = label("runtime", 40);
+  const runtimeLabel = label("runtimeLabel", 80);
+  const model = label("model", 200);
+  const provider = label("provider", 200);
+  const name = label("name", 80);
+  display.status = status;
+  display.subagent = {
+    ...agent, ...(name ? { name } : {}), status, delegated: true,
+    ...(id && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id) ? { id } : {}),
+    ...(output ? { summary: output.text, ...(output.truncated ? { summaryTruncated: true } : {}) } : {}),
+    ...(Number.isSafeInteger(data.turns) && (data.turns as number) >= 0 ? { turns: data.turns as number } : {}),
+    ...(tools ? { toolsUsed: tools } : {}),
+    ...(typeof data.durationMs === "number" && Number.isFinite(data.durationMs) && data.durationMs >= 0
+      ? { durationMs: Math.round(data.durationMs) } : {}),
+    ...(error ? { error: redactSecretsInString(error).slice(0, TOOL_DISPLAY_LIMITS.error) } : {}),
+    ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
+    ...(model ? { model } : {}), ...(provider ? { provider } : {}),
   };
   if (error && status !== "completed") display.error = display.subagent.error;
 }
@@ -380,7 +462,8 @@ export function toolEndDisplay(name: string, args: unknown, result: unknown, dur
     try { value = JSON.parse(value); } catch { /* plain text result */ }
   }
   const data = object(value);
-  if (data && typeof data.error === "string" && !("exitCode" in data) && !(name === "task" && "success" in data)) {
+  if (data && typeof data.error === "string" && !("exitCode" in data) && !(name === "task" && "success" in data)
+    && !(name === "delegate_task" && ("status" in data || "subagentId" in data))) {
     return toolErrorDisplay(name, args, data.error, data.details, durationMs);
   }
   const display = base(name, args, "completed");
@@ -400,6 +483,10 @@ export function toolEndDisplay(name: string, args: unknown, result: unknown, dur
   }
   if (name === "task") {
     subagentResult(display, data, value);
+    return display;
+  }
+  if (name === "delegate_task") {
+    delegateResult(display, data, value);
     return display;
   }
   if (display.mcp && data?.isError === true) display.status = "failed";
@@ -452,6 +539,11 @@ export interface RuntimeActivityDetails {
   parentToolUseId?: string;
   /** The subagent that ran a nested activity, or that a subagent activity started. */
   agent?: string;
+  /**
+   * Helper details for a subagent activity (external runtime children and
+   * cross-runtime delegates), kept as `display.subagent`.
+   */
+  subagent?: SubagentDisplay;
 }
 
 /** Display for an external runtime's activity (Codex items). */
@@ -506,6 +598,9 @@ export function runtimeActivityDisplay(activity: { name: string; status: string;
         : query ? `Searched for “${oneLine(redactSecretsInString(query), 80)}”` : `Used ${oneLine(activity.name, 80)}`,
       input: [...(query ? [field("query", query)] : []), ...paths.slice(0, 4).map((item, index) => field(index ? `path${index + 1}` : "path", item))] };
   }
+  const subagent = !command && (details.subagent || details.kind === "subagent")
+    ? storedSubagent({ name: typeof details.agent === "string" && details.agent.trim() ? details.agent : activity.name, status,
+      ...object(details.subagent) }) : undefined;
   return {
     version: TOOL_DISPLAY_VERSION, kind: command ? "command" : "tool", title: command ? "Command" : activity.name, status,
     category: description.category, summary: oneLine(description.summary, TOOL_DISPLAY_LIMITS.summary),
@@ -516,6 +611,7 @@ export function runtimeActivityDisplay(activity: { name: string; status: string;
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(output ? { output } : {}),
     ...(sources.length ? { sources } : {}),
+    ...(subagent ? { subagent } : {}),
   };
 }
 
@@ -526,6 +622,53 @@ const CATEGORIES = new Set<ToolActivityCategory>(["command", "read", "search", "
 
 function storedText(value: unknown, max: number): string | undefined {
   return typeof value === "string" && value ? redactSecretsInString(value).slice(0, max) : undefined;
+}
+
+function storedLine(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const clean = redactSecretsInString(value).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  return clean ? oneLine(clean, max) : undefined;
+}
+
+/**
+ * Helper details as saved with a transcript or activity row, and as read back:
+ * a fixed set of fields, each redacted and bounded. Undefined when invalid.
+ */
+function storedSubagent(value: unknown): SubagentDisplay | undefined {
+  const agent = object(value);
+  if (!agent || !STATUSES.has(agent.status as ToolDisplayStatus)) return undefined;
+  const name = storedLine(agent.name, 80) ?? "helper";
+  const id = typeof agent.id === "string" && agent.id && agent.id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(agent.id)
+    ? agent.id : undefined;
+  const bounded = (raw: unknown, max: number) => {
+    if (typeof raw !== "string" || !raw) return undefined;
+    const text = redactSecretsInString(raw);
+    return { text: text.slice(0, max), truncated: text.length > max };
+  };
+  const task = bounded(agent.task, TOOL_DISPLAY_LIMITS.subagentTask);
+  const summary = bounded(agent.summary, TOOL_DISPLAY_LIMITS.subagentSummary);
+  const error = storedText(agent.error, TOOL_DISPLAY_LIMITS.error);
+  const tools = Array.isArray(agent.toolsUsed)
+    ? agent.toolsUsed.filter((item): item is string => typeof item === "string" && item.length > 0)
+      .slice(0, TOOL_DISPLAY_LIMITS.subagentTools).map((item) => redactSecretsInString(item).slice(0, 80))
+    : undefined;
+  const runtime = storedLine(agent.runtime, 40);
+  const runtimeLabel = storedLine(agent.runtimeLabel, 80);
+  const model = storedLine(agent.model, 200);
+  const provider = storedLine(agent.provider, 200);
+  return {
+    ...(id ? { id } : {}), name, status: agent.status as ToolDisplayStatus,
+    ...(task ? { task: task.text, ...(task.truncated || agent.taskTruncated === true ? { taskTruncated: true } : {}) } : {}),
+    ...(summary ? { summary: summary.text, ...(summary.truncated || agent.summaryTruncated === true ? { summaryTruncated: true } : {}) } : {}),
+    ...(Number.isSafeInteger(agent.turns) && (agent.turns as number) >= 0 ? { turns: agent.turns as number } : {}),
+    ...(tools?.length ? { toolsUsed: tools } : {}),
+    ...(typeof agent.durationMs === "number" && Number.isFinite(agent.durationMs) && agent.durationMs >= 0
+      ? { durationMs: Math.round(agent.durationMs) } : {}),
+    ...(error ? { error } : {}),
+    ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
+    ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+    ...(agent.delegated === true ? { delegated: true } : {}),
+  };
 }
 
 function storedStream(value: unknown, max: number): ToolDisplayOutput | undefined {
@@ -550,6 +693,7 @@ export function storedToolDisplay(value: unknown, outputChars: number = TOOL_DIS
   const [base] = storedActivities([{ id: "stored", display }]);
   if (!base) return undefined;
   const result: ToolDisplay = { ...base.display };
+  delete result.subagent;
   if (display.commandTruncated === true && result.command) result.commandTruncated = true;
   const cwd = storedText(display.cwd, TOOL_DISPLAY_LIMITS.cwd);
   if (cwd && result.kind === "command") result.cwd = cwd;
@@ -573,7 +717,8 @@ export function storedToolDisplay(value: unknown, outputChars: number = TOOL_DIS
 /**
  * External-runtime activity displays as saved with a transcript, and as read
  * back from it: a fixed set of fields, bounded, outputs left out (the event's
- * text keeps them) and sources revalidated. Invalid entries are dropped.
+ * text keeps them), sources revalidated and helper details (`subagent`)
+ * re-bounded. Invalid entries are dropped.
  */
 export function storedActivities(value: unknown): Array<{ id: string; display: ToolDisplay }> {
   if (!Array.isArray(value)) return [];
@@ -594,6 +739,7 @@ export function storedActivities(value: unknown): Array<{ id: string; display: T
         ...(fieldValue?.truncated === true ? { truncated: true } : {}) }] : [];
     }) : [];
     const sources = revalidateSources(display.sources);
+    const subagent = storedSubagent(display.subagent);
     const result: ToolDisplay = {
       version: TOOL_DISPLAY_VERSION, kind, title, status: display.status as ToolDisplayStatus,
       category: CATEGORIES.has(display.category as ToolActivityCategory) ? display.category as ToolActivityCategory : "other",
@@ -604,6 +750,7 @@ export function storedActivities(value: unknown): Array<{ id: string; display: T
       ...(input.length ? { input } : {}),
       ...(Number.isInteger(display.exitCode) ? { exitCode: display.exitCode as number } : {}),
       ...(sources.length ? { sources } : {}),
+      ...(subagent ? { subagent } : {}),
     };
     return [{ id, display: result }];
   });

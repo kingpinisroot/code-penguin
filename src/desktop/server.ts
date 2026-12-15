@@ -4,6 +4,10 @@ import type { AgentRuntime, InteractionResponse, RuntimeTerminal } from "../runt
 import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../runtime/registry.js";
 import { buildHandoff, openHandoff } from "./handoff.js";
 import { runRuntimeChat } from "./runtime-chat.js";
+import { createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
+  ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type RunOrchestrator } from "./orchestrator.js";
+import { EXTERNAL_RUNTIME_IDS, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
+import { runtimeExecutable } from "../runtime/rpc.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -20,7 +24,7 @@ import { modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { mcpCatalog } from "../mcp/catalog.js";
 import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
@@ -445,6 +449,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // storage, beside transcripts and project memory, never inside them.
   const artifactStore = new ArtifactStore(penguinHome);
   const subagentTranscripts = new SubagentTranscriptStore(penguinHome);
+  // Per-run bearer tokens for the loopback delegation MCP endpoint.
+  const orchestrators = new OrchestratorRegistry();
   const memoryDrafts = new MemoryDraftStore(penguinHome);
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
@@ -511,6 +517,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if (request.headers.host !== host) throw new RequestError(403, "Invalid local host.");
     const { pathname, searchParams } = new URL(request.url ?? "/", `http://${host}`);
+    // External runtimes reach delegation over MCP with their run's bearer token,
+    // not the desktop token; the handler rejects browser (Origin) requests.
+    if (pathname === ORCHESTRATOR_MCP_PATH) {
+      await handleOrchestratorMcpRequest(request, response, orchestrators);
+      return;
+    }
     const asset = assets.get(pathname);
     if (request.method === "GET" && asset) {
       const [file, type] = asset;
@@ -1391,6 +1403,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       try {
         let config: PenguinConfig | undefined;
         if (update.kind === "mcp" && typeof update.name === "string") {
+          if (update.name.trim().toLowerCase() === ORCHESTRATOR_MCP_NAME) {
+            throw new RequestError(400, "This MCP server name is reserved by Code Penguin.");
+          }
           config = await loadConfig(configOptions);
           if (Object.hasOwn(config.mcpServers ?? {}, update.name.trim())) {
             throw new RequestError(409, "This name is already used by a harness MCP server.");
@@ -1982,6 +1997,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         ? conversationActivity(chatTimeline(session.id, events), events).subagents.find(({ id }) => id === subagentId) : undefined;
       const saved = validSubagentId(subagentId) ? await subagentTranscripts.read(session.id, subagentId) : undefined;
       if (!known && !saved) throw new RequestError(404, "This helper is not part of this conversation.", "subagent_not_found");
+      const runtime = saved?.runtime ?? known?.runtime;
+      const runtimeLabel = saved?.runtimeLabel ?? known?.runtimeLabel;
+      const model = saved?.model ?? known?.model;
+      const provider = saved?.provider ?? known?.provider;
+      const delegated = saved?.delegated ?? known?.delegated;
       json(response, { subagent: {
         id: subagentId,
         name: known?.name ?? saved!.name,
@@ -1999,6 +2019,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         hasTranscript: Boolean(saved),
         truncated: saved?.truncated ?? false,
         entries: saved?.entries ?? [],
+        ...(runtime ? { runtime } : {}),
+        ...(runtimeLabel ? { runtimeLabel } : {}),
+        ...(model ? { model } : {}),
+        ...(provider ? { provider } : {}),
+        ...(delegated ? { delegated: true } : {}),
       } });
       return;
     }
@@ -2462,23 +2487,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         ...(sessionId && update.eventIndex !== undefined ? { messageId: `${sessionId}:${update.eventIndex}`, turnId: `${sessionId}:${update.eventIndex}` } : {}) };
     };
     if (guidance) active.guidance = guidance;
-    // Native chat runs may create artifacts and propose memory drafts. Both
-    // land in application storage; only the user can accept a draft.
-    const hostTools = isChatRun && runtime.id === defaultRuntime.id ? desktopTools({
-      runId: id, projectId, memoryWorkspace: project.workspace, sessionId: () => active.sessionId,
-      artifacts: artifactStore, drafts: memoryDrafts,
-      onArtifact: (action, artifact, toolCallId) => {
-        const { content, ...meta } = artifact;
-        send("artifact", { action, runId: id, sessionId: artifact.sessionId, toolCallId, artifact: meta, content });
-        broadcast(projectId, artifactEvent(artifact.sessionId, action, artifact));
-      },
-      onDraft: (draft, duplicate, toolCallId) => {
-        send("memory_draft", { action: "proposed", runId: id, sessionId: active.sessionId ?? null, projectId, toolCallId, duplicate,
-          draft: draftView(draft, project.workspace) });
-        if (!duplicate) broadcast(projectId, draftEvent("proposed", draft));
-      },
-    }) : undefined;
     let runSession = requestedSession;
+    let orchestrator: RunOrchestrator | undefined;
+    let revokeOrchestrator: (() => void) | undefined;
+    const runSecrets: string[] = [];
+    const scrubRunError = (text: string) => redactSecretsInString([...runSecrets].filter(Boolean)
+      .sort((a, b) => b.length - a.length).reduce((current, secret) => current.replaceAll(secret, "[redacted]"), text));
     try {
       if (requestedSession) {
         release = await claimSession(requestedSession.id, id);
@@ -2521,6 +2535,72 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         queue = pending.then(() => undefined);
         return pending;
       };
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
+      const canEdit = async (file: string) => {
+        try {
+          const target = await resolveAllowedToolPath(runWorkspace, file, (item) => sandbox.isToolPathDenied(item));
+          sandbox.validateWritePath(target);
+          return true;
+        } catch { return false; }
+      };
+      // Cross-runtime delegation (src/desktop/orchestrator.ts): chat runs only,
+      // one level deep. Delegates inherit this run's policy and approvals.
+      if (isChatRun) {
+        const externals = project.workspace ? Object.fromEntries(EXTERNAL_RUNTIME_IDS.map((runtimeId) => [runtimeId, runtimes[runtimeId]])) : {};
+        const parentModel = runtime.id === defaultRuntime.id
+          ? providerTarget?.profileId ? { provider: providerTarget.profileId, model: providerTarget.model }
+            : (({ provider, model }) => ({ provider, model }))(modelSelection(config, runPrefs, savedChat.model ?? undefined))
+          : { model: runtimeSelection?.model };
+        orchestrator = createRunOrchestrator({
+          parent: { runtime: runtime.id, ...parentModel,
+            effort: runtime.id === defaultRuntime.id ? runReasoning?.effective : runtimeSelection?.effort },
+          policy, workspace: runWorkspace, signal: abort.signal, sessionId: () => active.sessionId,
+          transcripts: subagentTranscripts, canEdit, interact, approve: async (request) => (await interact(request)).allow,
+          nativeProviders: async () => groupNativeProviders(providerModels(config, runPrefs), runPrefs.providers ?? []),
+          nativeTarget: (provider, model) => {
+            const profile = runPrefs.providers?.find((item) => item.id === provider);
+            if (profile) return profile.models.includes(model) ? desktopTarget(profile, model, settings.preferences?.key) : undefined;
+            if (modelSelection(config, runPrefs).provider !== provider) return undefined;
+            return configuredTarget(config.model?.provider === provider ? { ...config.model, name: model, model }
+              : { provider, name: model, model });
+          },
+          agents: [...DEFAULT_SUBAGENTS, ...activePluginComponents(plugins.filter(({ id }) => capabilityIds.has(`plugin:${id}`))).agents]
+            .filter(({ name }) => !Array.isArray(agents) || agents.includes(name)),
+          runtimes: externals,
+          installed: async (item) => !item.command || Boolean(await runtimeExecutable(item.command, item.searchDirectories)),
+          sharedMcp: async (item) => {
+            const shared = await runtimeMcp(item, await inventory.activeIds(item), runWorkspace, runPrefs.mcp, () => undefined);
+            return { servers: shared.shared, secrets: shared.secrets };
+          },
+          nativeSecurity: () => policySecurity(policy, config, runWorkspace, penguinHome),
+        });
+      }
+      // Vendor runtimes that reach tools over MCP get a loopback server with a
+      // bearer token for this run only; Codex receives dynamic tools instead.
+      let orchestratorMcp: RuntimeOrchestratorMcp | undefined;
+      if (orchestrator && (runtime.id === "antigravity" || runtime.id === "opencode" || runtime.id === "claude")) {
+        const registration = orchestrators.register(orchestrator, abort.signal);
+        revokeOrchestrator = registration.revoke;
+        runSecrets.push(registration.token, `Bearer ${registration.token}`);
+        orchestratorMcp = { name: ORCHESTRATOR_MCP_NAME, url: `http://${host}${ORCHESTRATOR_MCP_PATH}`, token: registration.token,
+          toolNames: ORCHESTRATOR_TOOL_NAMES };
+      }
+      // Native chat runs may create artifacts and propose memory drafts. Both
+      // land in application storage; only the user can accept a draft.
+      const hostTools = isChatRun && runtime.id === defaultRuntime.id ? desktopTools({
+        runId: id, projectId, memoryWorkspace: project.workspace, sessionId: () => active.sessionId,
+        artifacts: artifactStore, drafts: memoryDrafts, orchestrator,
+        onArtifact: (action, artifact, toolCallId) => {
+          const { content, ...meta } = artifact;
+          send("artifact", { action, runId: id, sessionId: artifact.sessionId, toolCallId, artifact: meta, content });
+          broadcast(projectId, artifactEvent(artifact.sessionId, action, artifact));
+        },
+        onDraft: (draft, duplicate, toolCallId) => {
+          send("memory_draft", { action: "proposed", runId: id, sessionId: active.sessionId ?? null, projectId, toolCallId, duplicate,
+            draft: draftView(draft, project.workspace) });
+          if (!duplicate) broadcast(projectId, draftEvent("proposed", draft));
+        },
+      }) : undefined;
       const runOverrides = desktopOverrides(runPrefs);
       // Penguin can authenticate harness-configured servers too. Vendor sharing
       // remains limited to explicit desktop assignments.
@@ -2529,28 +2609,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (pathname === "/api/tools") send("mcp_connection", { name, status: "credential-unavailable" });
         send("log", `MCP unavailable: ${name}. Its saved credential could not be unlocked.`);
       });
-      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
+      runSecrets.push(...mcp.secrets);
+      orchestrator?.addSecrets(mcp.secrets);
       terminal = await runRuntimeChat({
         runtime, policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
         handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
           settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
         signal: abort.signal, prompt, attachments, messageAttachments, selection: runtimeSelection,
         skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)),
-        mcpServers: mcp.shared, secrets: mcp.secrets, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
+        mcpServers: mcp.shared, secrets: mcp.secrets, orchestrator, orchestratorMcp, subagentTranscripts, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
         claimSession: async (sessionId) => { release ??= await claimSession(sessionId, id); },
         registerSteer: (handler) => {
           if (active.steer === handler) return;
           active.steer = handler;
           send(handler ? "steer_ready" : "steer_closed", { id });
         },
-        canEdit: async (file) => {
-          try {
-            const target = await resolveAllowedToolPath(runWorkspace, file, (item) => sandbox.isToolPathDenied(item));
-            sandbox.validateWritePath(target);
-            return true;
-          } catch { return false; }
-        },
-        interact, approve: async (request) => (await interact(request)).allow,
+        canEdit, interact, approve: async (request) => (await interact(request)).allow,
         native: argv && { argv, desktop: {
           capabilityIds, agents, tool, continueSession, command, regenerateAt, initialTool, permissionPreset,
           reasoning: runReasoning?.effective, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
@@ -2563,8 +2637,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }).finally(() => { accepting = false; });
     } catch (error) {
       if (!response.headersSent) throw error;
-      terminal = { state: "failed", code: 1, error: error instanceof Error ? error.message : String(error) };
+      terminal = { state: "failed", code: 1, error: scrubRunError(error instanceof Error ? error.message : String(error)) };
     } finally {
+      revokeOrchestrator?.();
+      orchestrator?.close();
       for (const decide of [...active.approvals.values()]) decide({ allow: false });
       browser?.end();
       if (browserOwner === id) browserOwner = undefined;
@@ -2577,7 +2653,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       guidance.close(terminal.state === "cancelled" ? "stopped" : terminal.state === "completed" ? "completed" : "failed");
       send("steer_closed", { id });
     }
-    if (terminal.error) send("error", terminal.error);
+    if (terminal.error) send("error", scrubRunError(terminal.error));
     send("finished", { code: terminal.code, stopped: terminal.state === "cancelled" });
     response.end();
   };

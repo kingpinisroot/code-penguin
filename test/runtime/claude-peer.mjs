@@ -1,13 +1,17 @@
 // A Claude Code stream-json peer for tests: `claude -p --input-format stream-json ...`.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
 const flag = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
 const sessionId = flag("--session-id") ?? flag("--resume");
 const send = (frame) => console.log(JSON.stringify(frame));
+const mcpConfig = flag("--mcp-config");
 appendFileSync(".claude-peer.jsonl", JSON.stringify({ args, cwd: process.cwd(),
-  env: Object.keys(process.env).filter((name) => /^(ANTHROPIC|OPENCODE|CLAUDE_CODE|OPENAI|AWS)_/.test(name)) }) + "\n");
+  env: Object.keys(process.env).filter((name) => /^(ANTHROPIC|OPENCODE|CLAUDE_CODE|OPENAI|AWS|PENGUIN)_/.test(name)),
+  ...(mcpConfig ? { mcp: { file: mcpConfig, mode: statSync(mcpConfig).mode & 0o777, directoryMode: statSync(dirname(mcpConfig)).mode & 0o777,
+    content: JSON.parse(readFileSync(mcpConfig, "utf8")) } } : {}) }) + "\n");
 const base = { session_id: sessionId, parent_tool_use_id: null };
 const usage = { input_tokens: 10, cache_read_input_tokens: 4, cache_creation_input_tokens: 2, output_tokens: 6, output_tokens_details: { thinking_tokens: 2 } };
 const result = (extra) => send({ type: "result", subtype: "success", is_error: false, session_id: sessionId, stop_reason: "end_turn",
@@ -58,6 +62,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     continue;
   }
   if (frame.type !== "user") continue;
+  appendFileSync(".claude-messages.jsonl", JSON.stringify(frame.message.content.map(({ text }) => text)) + "\n");
   // Answer asynchronously so control responses can still be read.
   void turn(frame.message.content[0].text);
 }
@@ -99,6 +104,20 @@ async function turn(prompt) {
     send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t-nested", content: "nested" }] },
       session_id: sessionId, parent_tool_use_id: "t-sub" });
     send({ type: "control_request", request_id: "unknown", request: { subtype: "mystery" } });
+  }
+  if (prompt === "helper") {
+    send({ type: "assistant", message: { id: "m3", content: [
+      { type: "tool_use", id: "t-helper", name: "Agent", input: { subagent_type: "reviewer", description: "Review a.txt", prompt: "Review it" } },
+    ] }, ...base });
+    send({ type: "assistant", message: { id: "h1", content: [{ type: "text", text: "HELPER " },
+      { type: "tool_use", id: "t-helper-read", name: "Read", input: { file_path: `${process.cwd()}/a.txt` } }] },
+      session_id: sessionId, parent_tool_use_id: "t-helper" });
+    // A cumulative snapshot of the same helper message must not repeat its text.
+    send({ type: "assistant", message: { id: "h1", content: [{ type: "text", text: "HELPER DONE" }] },
+      session_id: sessionId, parent_tool_use_id: "t-helper" });
+    send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t-helper-read", content: "contents" }] },
+      session_id: sessionId, parent_tool_use_id: "t-helper" });
+    send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t-helper", content: "Looks good." }] }, ...base });
   }
   result({});
 }

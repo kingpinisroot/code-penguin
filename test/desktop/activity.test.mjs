@@ -96,3 +96,32 @@ test("the aggregate is bounded", () => {
   assert.equal(activity.sources.length, ACTIVITY_LIMITS.sources);
   assert.equal(activity.truncated.sources, true);
 });
+
+test("cross-runtime delegates and external subagent activities are extracted and deduplicated", () => {
+  const delegatedDisplay = {
+    id: "ses-child", name: "Explore files", status: "completed", task: "Find references",
+    summary: "Found 2 files", runtime: "opencode", runtimeLabel: "OpenCode", model: "subq/subq-savant-1.4", provider: "opencode", delegated: true,
+  };
+  const events = [
+    { type: "user", role: "user", content: "run delegates", timestamp: at(0) },
+    { type: "assistant", role: "assistant", content: "", timestamp: at(1), tool_calls: [
+      { id: "call-del", name: "delegate_task", args: { task: "Audit auth", target: { provider: "faik", model: "gpt-6.2-sol" } } },
+    ] },
+    { type: "tool", role: "tool", tool_call_id: "call-del", timestamp: at(5), content: JSON.stringify({
+      subagentId: "delegate-abc", name: "GPT 6.2 Sol", status: "completed", runtime: "penguin", runtimeLabel: "Penguin",
+      provider: "faik", model: "gpt-6.2-sol", output: "Looks clean", toolsUsed: ["readFile"], durationMs: 1200,
+    }) },
+    { type: "tool", role: "tool", name: "OpenCode", content: "Explore", timestamp: at(10), activities: [
+      { id: "ses-child", display: runtimeActivityDisplay({ name: "Explore files", status: "completed",
+        details: { kind: "subagent", agent: "Explore files", subagent: delegatedDisplay } }) },
+      { id: "dup-row", display: runtimeActivityDisplay({ name: "Explore files", status: "completed",
+        details: { kind: "subagent", agent: "Explore files", subagent: { ...delegatedDisplay, provider: "extra-provider" } } }) },
+    ] },
+  ];
+  const activity = conversationActivity(chatTimeline("s5", events), events, (id) => id === "delegate-abc" || id === "ses-child");
+  assert.deepEqual(activity.subagents.map(({ id, name, runtime, runtimeLabel, model, provider, delegated, hasTranscript }) =>
+    [id, name, runtime, runtimeLabel, model, provider, delegated, hasTranscript]), [
+    ["delegate-abc", "GPT 6.2 Sol", "penguin", "Penguin", "gpt-6.2-sol", "faik", true, true],
+    ["ses-child", "Explore files", "opencode", "OpenCode", "subq/subq-savant-1.4", "opencode", true, true],
+  ]);
+});

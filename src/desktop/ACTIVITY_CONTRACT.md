@@ -63,34 +63,36 @@ Display `title` and `url` as text (never as HTML) and open a source in the syste
 
 ## 3. Subagents (helper agents)
 
-Native Penguin runs only, when the `task` tool is available (helpers enabled, not plan mode). Helpers cannot delegate further, and there is no chat-with-helper feature.
+All top-level chat runtimes report helpers uniformly: native Penguin runs (`task` and `delegate_task`), cross-runtime `delegate_task` calls from external runtimes, OpenCode child sessions (`opencode/child-session`, `opencode/session/child_update`), and Claude Code `Task`/`Agent` calls. Helpers cannot delegate further (depth 1), and there is no chat-with-helper feature.
 
 ### Live events (run stream)
 
-Both now carry `turnId`, like tool events.
+All lifecycle events carry `turnId`, plus optional target metadata (`runtime`, `runtimeLabel`, `model`, `provider`, `delegated`).
 
 ```ts
 // type "agent_started"
-{ id: string;            // the task tool call ID: equals tool_start.data.id and history toolCallId
-  name: string;          // helper name, e.g. "explore"
-  prompt: string;        // unchanged, full prompt (existing field)
-  task: string;          // new: redacted, ≤ 2000 characters
+{ id: string;            // task toolCallId, delegate_task subagentId, or external child session/tool ID
+  name: string;          // helper or target model/title label
+  prompt?: string;       // present on native `task`
+  task: string;          // redacted, ≤ 2000 characters
   taskTruncated?: true;
   status: "running";
   startedAt: string;     // ISO time
+  runtime?: string; runtimeLabel?: string; model?: string; provider?: string; delegated?: true;
   turnId?: string }
 
 // type "agent_finished" — exactly once after every agent_started, including failures and stopped runs
-{ id: string; name: string; agent: string;
+{ id: string; name: string; agent?: string;
   status: "completed" | "failed" | "stopped";
-  success: boolean;
+  success?: boolean;
   startedAt: string; finishedAt: string; durationMs: number;
-  summary?: string;      // new: redacted final answer, ≤ 4000 characters
+  summary?: string;      // redacted final answer, ≤ 4000 characters
   summaryTruncated?: true;
-  output?: string;       // existing field, up to 50 000 characters; prefer `summary`
+  output?: string;       // native `task` up to 50 000 characters; prefer `summary`
   toolsUsed?: string[]; turns?: number;
   error?: string;        // failed or stopped
-  hasTranscript: boolean; // revision 3: a transcript was saved; fetch it with the route below
+  hasTranscript: boolean; // a transcript was saved; fetch it with the route below
+  runtime?: string; runtimeLabel?: string; model?: string; provider?: string; delegated?: true;
   turnId?: string }
 ```
 
@@ -132,6 +134,8 @@ Render a running helper as a chat: its `task`, then rows from `agent_event` tool
     hasTranscript: boolean;  // false: an older chat without a saved transcript; entries is []
     truncated: boolean;      // entries were dropped or clipped to fit the limits
     entries: SubagentTranscriptEntry[];             // oldest first, ≤ 100
+    runtime?: string; runtimeLabel?: string;        // optional target/source runtime
+    model?: string; provider?: string; delegated?: true;
 } }
 type SubagentTranscriptEntry =
   | { kind: "task"; text: string; truncated?: true }        // always first: the delegated task (≤ 8000)
@@ -147,30 +151,26 @@ type SubagentTranscriptEntry =
 - Fallback: when the timeline has the helper but no transcript was saved (older chats, helpers over the limit), the route returns the timeline's details with `hasTranscript: false` and `entries: []` instead of failing.
 - Errors: 404 `{ error, code: "subagent_not_found" }` when the conversation has no such helper (or the ID cannot be decoded); 404 when the conversation does not exist; 400 for an invalid session ID. While a helper is still running it has no saved result yet: the route answers 404 and the live events are the source.
 
-### Saved history
+### Saved history and other runtimes
 
-The `task` tool item's `display.subagent`:
+The `task` / `delegate_task` tool item's `display.subagent` and external runtime `activities[].display.subagent` (persisted via `storedActivities` on reload; `storedToolDisplay` still omits `subagent`):
 
 ```ts
 interface SubagentDisplay {
+  id?: string;           // present when different from toolCallId (delegate_task subagentId, external child ID)
   name: string;
   task?: string; taskTruncated?: boolean;       // ≤ 2000
   status: "running" | "completed" | "failed" | "stopped";
   summary?: string; summaryTruncated?: boolean; // ≤ 4000
   turns?: number;
   toolsUsed?: string[];                         // ≤ 20 names
-  durationMs?: number;                          // results saved from this revision on
+  durationMs?: number;
   error?: string;
+  runtime?: string; runtimeLabel?: string; model?: string; provider?: string; delegated?: boolean;
 }
 ```
 
-The task tool result (model-facing and saved) gained `durationMs`.
-
-**Not recoverable:** a helper that was still running when the window reloaded. Reloading closes the run stream, which stops the run; the helper then has no saved result. Show only what the stream reported.
-
-### Other runtimes
-
-Codex and Antigravity do not report child-agent lifecycle through the adapters, so their chats have no subagents. Hide the section.
+**Not recoverable:** a helper that was still running when the window reloaded. Reloading closes the run stream, which stops the run; any in-flight external helper is finalized on teardown.
 
 ## 4. Conversation aggregate: `GET /api/sessions/:id`
 

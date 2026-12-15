@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 
 const peer = `import process from "node:process";
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const acp = process.argv[2] === "acp";
 const wire = { jsonrpc: "2.0" };
@@ -52,8 +53,15 @@ for await (const { id, method, params, result } of (async function*() {
     if (resumed && params.threadId !== threadId) process.exit(4);
     emit({id,result:{thread:{id:threadId},model:"fixture-codex",sandbox:{type:params.sandbox === "read-only" ? "readOnly" : "workspaceWrite"}}});
   } else if (method === "session/new" || method === "session/resume") {
-    const [server] = params.mcpServers;
-    if (params.mcpServers.length !== 1 || server.name !== "selected" || server.type !== "http" ||
+    // A chat run's delegation server is a loopback endpoint with its own bearer token.
+    const delegation = params.mcpServers.filter(({ name }) => name === "penguin_orchestrator");
+    if (delegation.length) appendFileSync(".delegation-servers", method + "\\n");
+    if (delegation.length > 1 || (delegation.length &&
+        (!/^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/api\\/internal\\/orchestrator-mcp$/.test(delegation[0].url) ||
+        !/^Bearer [a-f0-9]{64}$/.test(delegation[0].headers[0]?.value)))) process.exit(12);
+    const servers = params.mcpServers.filter(({ name }) => name !== "penguin_orchestrator");
+    const [server] = servers;
+    if (servers.length !== 1 || server.name !== "selected" || server.type !== "http" ||
         server.url !== "https://example.test/selected" || server.headers[0]?.name !== "Authorization" ||
         server.headers[0]?.value !== "Bearer fixture-mcp-secret") process.exit(5);
     resumed = method === "session/resume";
@@ -306,6 +314,8 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       assert.equal(next.find(({ type }) => type === "started").data.runtime, "antigravity");
       assert.equal(next.at(-1).data.code, 0);
       assert.ok(next.some(({ type, data }) => type === "message" && data.content === "Resumed existing thread."));
+      // Antigravity chat runs reach delegation through the run's loopback MCP server.
+      assert.match(await readFile(join(workspace, ".delegation-servers"), "utf8"), /session\/(new|resume)/);
     }
   }
 });

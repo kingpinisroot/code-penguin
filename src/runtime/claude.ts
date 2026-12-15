@@ -4,16 +4,23 @@
 // `--resume <uuid>` for a saved one (never a bare `--resume` or `--continue`).
 // Restricted policies route every permission prompt to Penguin through the
 // `can_use_tool` control request (`--permission-prompt-tool stdio`).
+//
+// Delegation (src/desktop/orchestrator.ts) reaches Claude Code as an HTTP MCP
+// server in a private temporary `--mcp-config` file, so the per-run bearer
+// token never appears in argv. The file is removed when the turn ends.
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { claudeCapabilities } from "./capabilities.js";
-import { defineRuntime, type RuntimeModel, type RuntimePolicy, type RuntimeTerminal, type RuntimeTurn } from "./agent.js";
+import { defineRuntime, type RuntimeModel, type RuntimeOrchestratorMcp, type RuntimePolicy, type RuntimeTerminal,
+  type RuntimeTurn } from "./agent.js";
 import { inside } from "./acp.js";
 import { ClaudeControlError, claudeTransport, type ClaudeTransport } from "./claude-protocol.js";
 import { CLAUDE_SIGN_IN, claudeStream, claudeTerminal } from "./claude-stream.js";
+import { isOrchestratorTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
 import { array, object, runtimeAbort, runtimeExecutable, string, type RpcObject } from "./rpc.js";
 
 export const CLAUDE_MODEL_PROBE = Object.freeze({ timeoutMs: 20_000, cacheMs: 60_000, maxEntries: 32 });
@@ -37,25 +44,52 @@ export function claudePermissionArgs(policy: RuntimePolicy): string[] {
     : ["--permission-mode", "default", "--permission-prompt-tool", "stdio"];
 }
 
-/** The full argument list for one turn. */
-export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection">, session: { id: string; resume: boolean }): string[] {
+/** Claude Code's names for the delegation tools of a turn's orchestrator server. */
+export function claudeOrchestratorTools(orchestrator: RuntimeOrchestratorMcp | undefined): string[] {
+  if (!orchestrator || orchestrator.name !== ORCHESTRATOR_MCP_NAME) return [];
+  return orchestrator.toolNames.filter((tool) => isOrchestratorTool(tool)).map((tool) => `mcp__${orchestrator.name}__${tool}`);
+}
+
+/** The full argument list for one turn. `mcpConfig` is the delegation server file (see writeMcpConfig). */
+export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection" | "orchestratorMcp">, session: { id: string; resume: boolean },
+  mcpConfig?: string): string[] {
   const model = turn.selection?.model;
   const effort = turn.selection?.effort;
   if (model && model !== "default" && !MODEL_ID.test(model)) throw new Error("Choose a valid Claude Code model.");
   if (effort && effort !== "default" && !EFFORT.test(effort)) throw new Error("Choose a valid Claude Code reasoning effort.");
   if (!UUID.test(session.id)) throw new Error("Invalid saved Claude Code session.");
+  const allowedOrchestratorTools = claudeOrchestratorTools(turn.orchestratorMcp);
   return [...BASE_ARGS, "--include-partial-messages",
     ...(session.resume ? ["--resume", session.id] : ["--session-id", session.id]),
     ...(model && model !== "default" ? ["--model", model] : []),
     ...(effort && effort !== "default" ? ["--effort", effort] : []),
-    ...claudePermissionArgs(turn.policy)];
+    ...claudePermissionArgs(turn.policy),
+    ...(mcpConfig && allowedOrchestratorTools.length
+      ? ["--mcp-config", mcpConfig, "--allowedTools", allowedOrchestratorTools.join(",")] : [])];
+}
+
+/**
+ * Write the delegation server for one turn into a new private directory
+ * (0700, file 0600). The caller removes the directory when the turn ends.
+ */
+export async function writeMcpConfig(orchestrator: RuntimeOrchestratorMcp): Promise<{ directory: string; file: string }> {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "penguin-claude-mcp-"));
+  const file = path.join(directory, "mcp.json");
+  try {
+    await writeFile(file, JSON.stringify({ mcpServers: { [orchestrator.name]: { type: "http", url: orchestrator.url,
+      headers: { Authorization: `Bearer ${orchestrator.token}` } } } }), { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  return { directory, file };
 }
 
 /**
  * Decide a `can_use_tool` request. Fails closed: anything the policy does not
  * clearly permit is denied or needs an explicit `turn.approve`.
  */
-export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" | "signal" | "canEdit" | "approve">,
+export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" | "signal" | "canEdit" | "approve" | "orchestratorMcp">,
   request: RpcObject): Promise<RpcObject> {
   const name = string(request.tool_name);
   const input = object(request.input);
@@ -63,6 +97,8 @@ export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" 
   const allow = { behavior: "allow", updatedInput: input };
   if (turn.signal.aborted) return { ...deny("The turn was stopped."), interrupt: true };
   if (turn.policy === "full-access") return allow;
+  // Delegation runs the delegate under this session's own policy; only these exact tool names qualify.
+  if (claudeOrchestratorTools(turn.orchestratorMcp).includes(name)) return allow;
   if (input.dangerouslyDisableSandbox === true) return deny("Penguin does not allow sandbox escapes in this session.");
   if (request.blocked_path !== undefined && request.blocked_path !== null && typeof request.blocked_path !== "string") {
     return deny("Penguin only allows access inside the workspace in this session.");
@@ -183,6 +219,7 @@ async function catalogModels(cwd: string): Promise<RuntimeModel[]> {
 async function userMessage(turn: RuntimeTurn) {
   const content: RpcObject[] = [{ type: "text", text: turn.prompt }];
   for (const skill of turn.skills ?? []) content.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}` });
+  if (turn.orchestratorMcp) content.push({ type: "text", text: ORCHESTRATOR_HINT });
   let bytesLeft = 20 * 1024 * 1024;
   for (const attachment of turn.attachments) {
     const image = await readAttachedImage(attachment, bytesLeft);
@@ -217,7 +254,14 @@ async function runClaude(turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
   turn.signal.throwIfAborted();
   const resume = Boolean(turn.threadId);
   const id = turn.threadId ?? randomUUID();
-  const args = claudeArgs(turn, { id, resume });
+  claudeArgs(turn, { id, resume });
+  const config = turn.orchestratorMcp ? await writeMcpConfig(turn.orchestratorMcp) : undefined;
+  try { return await runClaudeTurn(turn, id, resume, config?.file); }
+  finally { if (config) await rm(config.directory, { recursive: true, force: true }).catch(() => undefined); }
+}
+
+async function runClaudeTurn(turn: RuntimeTurn, id: string, resume: boolean, mcpConfig: string | undefined): Promise<RuntimeTerminal | void> {
+  const args = claudeArgs(turn, { id, resume }, mcpConfig);
   const workspace = await realpath(turn.cwd).catch(() => path.resolve(turn.cwd));
   const transport: ClaudeTransport = claudeTransport({ command: await claudeCommand(), args, cwd: turn.cwd });
   let prompting = true;
@@ -276,6 +320,7 @@ async function runClaude(turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
     return terminal;
   } finally {
     prompting = false;
+    stream.end(turn.signal.aborted);
     clearTimeout(deadline);
     stopAbort();
     transport.stop();

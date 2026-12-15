@@ -4,11 +4,57 @@ import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, r
 import type { MainOptions } from "../cli.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
-import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
+import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimeOrchestratorMcp,
+  RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
+import type { RunOrchestrator } from "./orchestrator.js";
 import { chatMessage, segmentMessage, turnIdFor } from "./chat.js";
-import { historyToolDisplay, runtimeActivityDisplay, storedActivities, type RuntimeActivityDetails,
-  type ToolDisplay } from "../core/tool-display.js";
+import { historyToolDisplay, runtimeActivityDisplay, storedActivities, storedToolDisplay, type RuntimeActivityDetails,
+  type SubagentDisplay, type ToolDisplay, type ToolDisplayStatus } from "../core/tool-display.js";
+import { SUBAGENT_TRANSCRIPT_LIMITS, validSubagentId, type SubagentTranscript, type SubagentTranscriptEntry,
+  type SubagentTranscriptStore } from "../subagents/transcript.js";
 import type { PermissionPreset } from "./permissions.js";
+
+/** Helpers tracked per external runtime turn; later ones are forwarded live but not saved. */
+const TRACKED_SUBAGENTS = 100;
+const LIFECYCLE = new Set(["agent_started", "agent_delta", "agent_event", "agent_finished"]);
+const FINISHED = new Set(["completed", "failed", "stopped"]);
+
+/**
+ * A helper an external runtime reported during this turn: an OpenCode child
+ * session, a Claude Code Task/Agent call, or a cross-runtime delegate. Its
+ * live events build a bounded transcript, saved when it finishes.
+ */
+interface TrackedSubagent {
+  id: string;
+  name: string;
+  task: string;
+  started: number;
+  runtime?: string;
+  runtimeLabel?: string;
+  model?: string;
+  provider?: string;
+  delegated: boolean;
+  entries: SubagentTranscriptEntry[];
+  /** Helper tool call ID → index in `entries`. */
+  calls: Map<string, number>;
+  toolsUsed: Set<string>;
+  truncated: boolean;
+  /** Set when it finished: the display saved with the turn's activity rows. */
+  display?: SubagentDisplay;
+}
+
+function plain(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function line(value: unknown, max: number): string | undefined {
+  return typeof value === "string" && value.trim() ? value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, max) : undefined;
+}
+
+function timeOf(value: unknown): number | undefined {
+  const time = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(time) ? time : undefined;
+}
 
 export async function runRuntimeChat(options: {
   native?: MainOptions;
@@ -19,6 +65,17 @@ export async function runRuntimeChat(options: {
   session?: Session; projectId: string; prompt: string; attachments: SourceReference[]; selection?: RuntimeSelection;
   permissionPreset?: PermissionPreset;
   mcpServers?: RuntimeMcpHttpServer[]; secrets?: string[];
+  /**
+   * Cross-runtime delegation for this run. Vendor runtimes receive the
+   * in-process view and, where they reach tools over MCP, the loopback server.
+   * Lifecycle events are sent as the matching agent_* events of this turn.
+   */
+  orchestrator?: RunOrchestrator; orchestratorMcp?: RuntimeOrchestratorMcp;
+  /**
+   * Where helper transcripts of external runtime turns are saved (OpenCode
+   * child sessions, Claude Code Task/Agent). Delegates save their own.
+   */
+  subagentTranscripts?: Pick<SubagentTranscriptStore, "save">;
   responseId(turn: number): string; claimSession(id: string): Promise<void>;
   canEdit(file: string): Promise<boolean>;
   send(type: string, data: unknown): void; approve(request: ToolApprovalRequest): Promise<boolean>;
@@ -37,7 +94,8 @@ export async function runRuntimeChat(options: {
   const previous = session && runtimeLink(session.events);
   const started = Date.now();
   let firstTokenMs: number | undefined;
-  const secrets = (options.secrets ?? []).filter(Boolean).sort((a, b) => b.length - a.length);
+  const secrets = [...options.secrets ?? [], ...options.orchestratorMcp
+    ? [options.orchestratorMcp.token, `Bearer ${options.orchestratorMcp.token}`] : []].filter(Boolean).sort((a, b) => b.length - a.length);
   function scrub(text: string, streaming = false) {
     const redacted = secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
     let withheld = 0;
@@ -62,6 +120,25 @@ export async function runRuntimeChat(options: {
     }
     return value;
   }
+  // Events keep their order while a helper transcript is being saved: an
+  // agent_finished waits for its save (so `hasTranscript` is accurate) and
+  // everything sent after it queues behind it.
+  let outbox: Promise<void> | undefined;
+  let queued = 0;
+  function enqueue(work: () => unknown) {
+    queued += 1;
+    outbox = (outbox ?? Promise.resolve()).then(work).catch(() => undefined).then(() => {
+      queued -= 1;
+      if (!queued) outbox = undefined;
+    });
+  }
+  function send(type: string, data: unknown) {
+    if (outbox) enqueue(() => options.send(type, data));
+    else options.send(type, data);
+  }
+  async function drain() {
+    while (outbox) await outbox;
+  }
   let answer = "";
   let reasoning = "";
   let metadata: ResponseMetadata | undefined;
@@ -78,7 +155,7 @@ export async function runRuntimeChat(options: {
   // A handoff opens a new thread: the previous runtime's interrupted turn is not repeated there.
   const uncertain = !local && !handoff && (prior?.runtimeState === "failed" || prior?.runtimeState === "running");
   if (uncertain) {
-    options.send("log", "The last turn may have run before disconnecting. Check its effects before repeating any actions.");
+    send("log", "The last turn may have run before disconnecting. Check its effects before repeating any actions.");
     const last = session?.events.slice().reverse().find(({ type }) => type === "user");
     if (last?.content === redactSecretsInString(options.prompt) && !await options.approve({ tool: "Repeat interrupted request",
       args: {}, turn: 1, reason: "The previous request may already have run. Send it again?" })) {
@@ -100,7 +177,7 @@ export async function runRuntimeChat(options: {
   let turnId: string | undefined;
   function beginTurn(id: string, userEventIndex: number | null, cause: "prompt" | "guidance" | "continue" | "regenerate") {
     turnId = id;
-    options.send("turn_start", { turnId, sessionId, userEventIndex, cause });
+    send("turn_start", { turnId, sessionId, userEventIndex, cause });
   }
   /** Runs without a new user message continue the turn of the last user event. */
   function ensureTurn() {
@@ -118,7 +195,7 @@ export async function runRuntimeChat(options: {
     const view = chatMessage(session!.id, saved.event, saved.eventIndex, false);
     if (!view) return;
     if (view.role === "user") beginTurn(view.id, saved.eventIndex, "prompt");
-    options.send("message", { ...segmentMessage(view, saved.event, options.runtime.id, true), responseId, turnId });
+    send("message", { ...segmentMessage(view, saved.event, options.runtime.id, true), responseId, turnId });
   }
   const cleanRequest = <T extends ToolApprovalRequest>(request: T): T => ({
     ...request, tool: redactSecretsInString(scrub(request.tool)), reason: redactSecretsInString(scrub(request.reason)),
@@ -134,8 +211,169 @@ export async function runRuntimeChat(options: {
     // The session lease is already held; the native turn reads the new segment.
     await openSegment(session, session.id, handoff.settings);
   }
+  function pushEntry(tracked: TrackedSubagent, entry: SubagentTranscriptEntry) {
+    if (tracked.entries.length >= SUBAGENT_TRANSCRIPT_LIMITS.entries) {
+      const drop = tracked.entries[0]?.kind === "task" ? 1 : 0;
+      if (drop < tracked.entries.length) {
+        tracked.entries.splice(drop, 1);
+        tracked.truncated = true;
+        for (const [callId, index] of tracked.calls) {
+          if (index === drop) tracked.calls.delete(callId);
+          else if (index > drop) tracked.calls.set(callId, index - 1);
+        }
+      }
+    }
+    tracked.entries.push(entry);
+  }
+  function recordTool(tracked: TrackedSubagent, event: unknown) {
+    if (!plain(event)) return;
+    if (event.type !== "tool_start" && event.type !== "tool_end" && event.type !== "tool_error") return;
+    const call = plain(event.data) ? event.data : undefined;
+    if (!call || !validSubagentId(call.id)) return;
+    const name = line(call.name ?? call.tool, 160);
+    const display = storedToolDisplay(call.display, SUBAGENT_TRANSCRIPT_LIMITS.output);
+    if (!name || !display) return;
+    if (tracked.toolsUsed.size < SUBAGENT_TRANSCRIPT_LIMITS.tools) tracked.toolsUsed.add(name);
+    const entry: SubagentTranscriptEntry = { kind: "tool", toolCallId: call.id, name, display };
+    const existing = tracked.calls.get(call.id);
+    if (existing !== undefined && tracked.entries[existing]?.kind === "tool") tracked.entries[existing] = entry;
+    else {
+      pushEntry(tracked, entry);
+      tracked.calls.set(call.id, tracked.entries.length - 1);
+    }
+  }
+  const trackedSubagents = new Map<string, TrackedSubagent>();
+  function handleLifecycle(type: string, rawData: unknown) {
+    const data = plain(rawData) ? scrubValue(rawData) as Record<string, unknown> : undefined;
+    if (!data || !validSubagentId(data.id)) {
+      send(type, data ? { ...data, turnId } : rawData);
+      return;
+    }
+    const id = data.id;
+    if (type === "agent_started") {
+      if (!trackedSubagents.has(id) && trackedSubagents.size < TRACKED_SUBAGENTS) {
+        const name = line(data.name, 80) ?? "Subagent";
+        const task = redactSecretsInString(typeof data.task === "string" ? data.task : "");
+        const entries: SubagentTranscriptEntry[] = task
+          ? [{ kind: "task", text: task.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.text),
+              ...(task.length > SUBAGENT_TRANSCRIPT_LIMITS.text ? { truncated: true } : {}) }]
+          : [];
+        trackedSubagents.set(id, {
+          id, name, task, started: timeOf(data.startedAt) ?? Date.now(),
+          runtime: line(data.runtime, 40), runtimeLabel: line(data.runtimeLabel, 80),
+          model: line(data.model, 200), provider: line(data.provider, 200),
+          delegated: data.delegated === true, entries, calls: new Map(), toolsUsed: new Set(), truncated: false,
+        });
+      }
+      send(type, { ...data, turnId });
+      return;
+    }
+    if (type === "agent_delta") {
+      const tracked = trackedSubagents.get(id);
+      const text = typeof data.text === "string" ? redactSecretsInString(data.text) : "";
+      if (tracked && !tracked.display && text) {
+        const last = tracked.entries.at(-1);
+        if (last?.kind === "assistant") {
+          const combined = last.text + text;
+          last.text = combined.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.text);
+          if (combined.length > SUBAGENT_TRANSCRIPT_LIMITS.text) {
+            last.truncated = true;
+            tracked.truncated = true;
+          }
+        } else {
+          const clipped = text.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.text);
+          if (text.length > SUBAGENT_TRANSCRIPT_LIMITS.text) tracked.truncated = true;
+          pushEntry(tracked, { kind: "assistant", text: clipped, ...(text.length > SUBAGENT_TRANSCRIPT_LIMITS.text ? { truncated: true } : {}) });
+        }
+      }
+      send(type, { ...data, turnId });
+      return;
+    }
+    if (type === "agent_event") {
+      const tracked = trackedSubagents.get(id);
+      if (tracked && !tracked.display) recordTool(tracked, data.event);
+      send(type, { ...data, turnId });
+      return;
+    }
+    if (type === "agent_finished") {
+      const tracked = trackedSubagents.get(id);
+      const name = line(data.name, 80) ?? tracked?.name ?? "Subagent";
+      const status = (typeof data.status === "string" && FINISHED.has(data.status)
+        ? data.status : "completed") as Exclude<ToolDisplayStatus, "running">;
+      const delegated = data.delegated === true || tracked?.delegated === true;
+      const task = typeof data.task === "string" ? redactSecretsInString(data.task) : tracked?.task ?? "";
+      const summary = typeof data.summary === "string" ? redactSecretsInString(data.summary)
+        : typeof data.output === "string" ? redactSecretsInString(data.output) : "";
+      const error = typeof data.error === "string" ? redactSecretsInString(data.error) : "";
+      const toolsUsed = [...new Set([
+        ...(Array.isArray(data.toolsUsed) ? data.toolsUsed.filter((item): item is string => typeof item === "string") : []),
+        ...(tracked?.toolsUsed ?? []),
+      ])].slice(0, SUBAGENT_TRANSCRIPT_LIMITS.tools).map((item) => redactSecretsInString(item).slice(0, 80));
+      const durationMs = typeof data.durationMs === "number" && Number.isFinite(data.durationMs) && data.durationMs >= 0
+        ? Math.round(data.durationMs) : tracked ? Math.max(0, Date.now() - tracked.started) : undefined;
+      const turns = typeof data.turns === "number" && Number.isSafeInteger(data.turns) && data.turns >= 0 ? data.turns : undefined;
+      const runtime = line(data.runtime, 40) ?? tracked?.runtime;
+      const runtimeLabel = line(data.runtimeLabel, 80) ?? tracked?.runtimeLabel;
+      const model = line(data.model, 200) ?? tracked?.model;
+      const provider = line(data.provider, 200) ?? tracked?.provider;
+      const subagentDisplay: SubagentDisplay = {
+        id, name, status,
+        ...(task ? { task: task.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.task),
+          ...(task.length > SUBAGENT_TRANSCRIPT_LIMITS.task || data.taskTruncated === true ? { taskTruncated: true } : {}) } : {}),
+        ...(summary ? { summary: summary.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.summary),
+          ...(summary.length > SUBAGENT_TRANSCRIPT_LIMITS.summary || data.summaryTruncated === true ? { summaryTruncated: true } : {}) } : {}),
+        ...(error ? { error: error.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.error) } : {}),
+        ...(turns !== undefined ? { turns } : {}),
+        ...(toolsUsed.length ? { toolsUsed } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
+        ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+        ...(delegated ? { delegated: true } : {}),
+      };
+      // Replace any OpenCode `${id}:agent` progress row with the finished subagent display so reload stays deduped.
+      tools.delete(`${id}:agent`);
+      const rowName = delegated ? "delegate_task" : name;
+      const outputText = summary || error || undefined;
+      const display = runtimeActivityDisplay({ name: rowName, status, output: outputText,
+        details: { kind: "subagent", agent: name, subagent: subagentDisplay } });
+      tools.set(id, { name: rowName, status, output: outputText, display });
+      if (tracked) tracked.display = subagentDisplay;
+      const targetSessionId = session?.id ?? sessionId;
+      if (!delegated && options.subagentTranscripts && targetSessionId && tracked) {
+        const finishedAt = typeof data.finishedAt === "string" ? data.finishedAt : new Date().toISOString();
+        const startedAt = typeof data.startedAt === "string" ? data.startedAt : new Date(tracked.started).toISOString();
+        const record: SubagentTranscript = {
+          id, name, status,
+          task: task.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.task), taskTruncated: task.length > SUBAGENT_TRANSCRIPT_LIMITS.task,
+          summary: summary ? summary.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.summary) : null,
+          summaryTruncated: summary.length > SUBAGENT_TRANSCRIPT_LIMITS.summary,
+          error: error ? error.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.error) : null,
+          turns: turns ?? null, toolsUsed, durationMs: durationMs ?? null, startedAt, finishedAt,
+          truncated: tracked.truncated, entries: tracked.entries,
+          ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
+          ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+        };
+        const currentTurnId = turnId;
+        enqueue(async () => {
+          const saved = await options.subagentTranscripts!.save(targetSessionId, record).catch(() => false);
+          options.send("agent_finished", { ...data, hasTranscript: saved || data.hasTranscript === true, turnId: currentTurnId });
+        });
+        return;
+      }
+      send("agent_finished", { ...data, turnId });
+      return;
+    }
+    send(type, { ...data, turnId });
+  }
+  const delegation = !local && options.orchestrator;
+  if (delegation) options.orchestrator!.bindEvents((type, data) => {
+    ensureTurn();
+    handleLifecycle(type, data);
+  });
   const result = await options.runtime.run({
     native: options.native, skills: options.skills,
+    ...(delegation ? { orchestrator: options.orchestrator!.turn,
+      ...(options.orchestratorMcp ? { orchestratorMcp: options.orchestratorMcp } : {}) } : {}),
     previousTurnId: uncertain && typeof prior?.vendorTurnId === "string" ? prior.vendorTurnId : undefined,
     async onTurnId(id) {
       vendorTurnId = id;
@@ -154,6 +392,7 @@ export async function runRuntimeChat(options: {
             secrets.push(...reply.answers[question.id].filter(Boolean));
           }
         }
+        secrets.sort((a, b) => b.length - a.length);
       }
       return reply;
     },
@@ -161,7 +400,7 @@ export async function runRuntimeChat(options: {
       if (local) {
         sessionId = threadId;
         await options.claimSession(threadId);
-        options.send("session", threadId);
+        send("session", threadId);
         return;
       }
       options.signal.throwIfAborted();
@@ -177,7 +416,7 @@ export async function runRuntimeChat(options: {
         if (secrets.some((secret) => threadId.includes(secret))) throw new Error("Unsafe runtime metadata. The previous segment is still active.");
         // Same order as a new chat: the session, then the divider, then the user's message.
         sessionId = session.id;
-        options.send("session", sessionId);
+        send("session", sessionId);
         await openSegment(session, threadId, { ...handoff.settings, ...settings });
       } else {
         if (!previous) await appendSessionEvent(session, { type: "meta", runtimeSegments: [
@@ -188,23 +427,26 @@ export async function runRuntimeChat(options: {
       opened = true;
       if (!handoff) {
         sessionId = session.id;
-        options.send("session", sessionId);
+        send("session", sessionId);
       }
       message(await appendSessionEvent(session, { type: "user", role: "user", content: options.prompt, attachments: options.messageAttachments, runtimeState: "running" }));
     },
     onEvent(event) {
       if (event.type === "notice") {
-        if (!(options.signal.aborted && event.name === "error")) options.send(event.name, event.data);
-      } else if (event.type === "status") options.send("run_status", event.status);
+        if (!(options.signal.aborted && event.name === "error")) {
+          const data = typeof event.data === "string" ? redactSecretsInString(scrub(event.data)) : scrubValue(event.data);
+          send(event.name, data);
+        }
+      } else if (event.type === "status") send("run_status", event.status);
       else if (event.type === "start") {
         lastReasoning = "";
         ensureTurn();
-        options.send("message_start", { responseId: options.responseId(event.turn), sessionId, role: "assistant", turnId });
+        send("message_start", { responseId: options.responseId(event.turn), sessionId, role: "assistant", turnId });
       } else if (event.type === "preview" && sessionId) {
         const view = chatMessage(sessionId, redactEvent(event.event), 0, false);
         if (!view) return;
         const { id: _id, eventIndex: _index, ...preview } = view;
-        options.send("message", { ...preview, actions: [], preview: true, responseId: options.responseId(event.turn) });
+        send("message", { ...preview, actions: [], preview: true, responseId: options.responseId(event.turn) });
       } else if (event.type === "message" && sessionId) {
         const view = chatMessage(sessionId, event.event, event.eventIndex, event.hasPreviousUser);
         if (!view) return;
@@ -222,21 +464,21 @@ export async function runRuntimeChat(options: {
         const call = view.role === "tool" && assistantEventIndex !== undefined && event.event.tool_call_id
           ? assistantCalls.get(event.event.tool_call_id) : undefined;
         const display = call ? historyToolDisplay(call.name, call.args, event.event.content) : undefined;
-        options.send("message", { ...committed, responseId: event.turn !== undefined ? options.responseId(event.turn) : undefined,
+        send("message", { ...committed, responseId: event.turn !== undefined ? options.responseId(event.turn) : undefined,
           assistantEventIndex: view.role === "tool" ? assistantEventIndex : undefined, turnId, ...(display ? { display } : {}) });
       } else if (event.type === "text" || event.type === "reasoning") {
         const responseId = options.responseId(event.turn ?? 1);
         if (local) {
           if (event.type === "text") {
-            options.send("delta", event.delta);
-            options.send("message_delta", { responseId, delta: event.delta });
+            send("delta", event.delta);
+            send("message_delta", { responseId, delta: event.delta });
           } else {
             const next = redactStreamingReasoning(event.delta);
             if (next === lastReasoning) return;
             const update = lastReasoning && next.startsWith(lastReasoning)
               ? { delta: next.slice(lastReasoning.length) } : { text: next };
             lastReasoning = next;
-            options.send("message_reasoning", { responseId, ...update });
+            send("message_reasoning", { responseId, ...update });
           }
           return;
         }
@@ -244,22 +486,25 @@ export async function runRuntimeChat(options: {
         firstTokenMs ??= Date.now() - started;
         if (event.type === "text") {
           answer += event.delta;
-          options.send("message_delta", { responseId, text: redactStreamingReasoning(scrub(answer, true)) });
+          send("message_delta", { responseId, text: redactStreamingReasoning(scrub(answer, true)) });
         } else {
           reasoning += event.delta;
-          options.send("message_reasoning", { responseId, text: redactStreamingReasoning(scrub(reasoning, true)) });
+          send("message_reasoning", { responseId, text: redactStreamingReasoning(scrub(reasoning, true)) });
         }
       } else if (event.type === "usage") {
         metadata = scrubValue(event.metadata) as ResponseMetadata;
-        options.send("model_usage", metadata);
+        send("model_usage", metadata);
       } else if (event.type === "configuration") {
         configuration = scrubValue(redactEvent({ type: "meta", chatSettings: { runtimeConfiguration: event.configuration },
           timestamp: "" }).chatSettings?.runtimeConfiguration) as RuntimeConfiguration;
       } else if (event.type === "activity") {
         if (event.nativeEvent) {
           ensureTurn();
-          const data = event.nativeEvent.data;
-          options.send(event.nativeEvent.type, data && typeof data === "object" && !Array.isArray(data) ? { ...data, turnId } : data);
+          if (LIFECYCLE.has(event.nativeEvent.type)) handleLifecycle(event.nativeEvent.type, event.nativeEvent.data);
+          else {
+            const data = scrubValue(event.nativeEvent.data);
+            send(event.nativeEvent.type, data && typeof data === "object" && !Array.isArray(data) ? { ...data, turnId } : data);
+          }
           return;
         }
         const name = redactSecretsInString(scrub(event.name));
@@ -269,17 +514,31 @@ export async function runRuntimeChat(options: {
         const details = event.details ? scrubValue(event.details) as RuntimeActivityDetails : undefined;
         const display = runtimeActivityDisplay({ name, status, output, command, exitCode: event.exitCode, details });
         tools.set(event.id, { name, status, output, display });
-        options.send("runtime_activity", { id: event.id, name, status, output, turnId, display });
+        send("runtime_activity", { id: event.id, name, status, output, turnId, display });
       }
     },
   });
   if (result.error) result.error = redactSecretsInString(scrub(result.error));
   if (local) {
     // Native runs report their own result; a provider rejection ends them before one exists.
-    if (result.limit?.kind === "context") options.send("result", { stopReason: "failed", limit: result.limit });
+    if (result.limit?.kind === "context") send("result", { stopReason: "failed", limit: result.limit });
     return result;
   }
   options.registerSteer?.(undefined);
+  for (const tracked of trackedSubagents.values()) {
+    if (tracked.display) continue;
+    handleLifecycle("agent_finished", {
+      id: tracked.id, name: tracked.name,
+      status: options.signal.aborted ? "stopped" : "failed",
+      error: options.signal.aborted ? "Run stopped" : result.error || `${options.runtime.label} ended the turn before this subagent finished.`,
+      ...(tracked.runtime ? { runtime: tracked.runtime } : {}),
+      ...(tracked.runtimeLabel ? { runtimeLabel: tracked.runtimeLabel } : {}),
+      ...(tracked.model ? { model: tracked.model } : {}),
+      ...(tracked.provider ? { provider: tracked.provider } : {}),
+      ...(tracked.delegated ? { delegated: true } : {}),
+    });
+  }
+  await drain();
   const completed = result.state === "completed";
   const durationMs = Date.now() - started;
   if (session && opened) {
@@ -319,6 +578,6 @@ export async function runRuntimeChat(options: {
     });
   }
   const stopReason = result.stopReason ?? (completed ? "complete" : result.state === "cancelled" ? "aborted" : "failed");
-  options.send("result", { durationMs, firstTokenMs, stopReason, ...(result.limit ? { limit: result.limit } : {}) });
+  send("result", { durationMs, firstTokenMs, stopReason, ...(result.limit ? { limit: result.limit } : {}) });
   return result;
 }
