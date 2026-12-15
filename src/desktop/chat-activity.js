@@ -41,8 +41,9 @@ export function refreshActivity(row, el, icon) {
   heading.querySelector("span").textContent = activityTitle(rows.map(item => item.dataset.category));
   const active = rows.filter(item => ["queued", "running", "waiting for approval"].includes(item.dataset.state));
   const failed = rows.filter(item => ["failed", "timed out", "denied"].includes(item.dataset.state));
+  const stopped = rows.filter(item => item.dataset.state === "stopped");
   heading.querySelector("small").textContent = [rows.length, active.length && active.length + " active",
-    failed.length && failed.length + " failed"].filter(Boolean).join(" · ");
+    failed.length && failed.length + " failed", stopped.length && stopped.length + " stopped"].filter(Boolean).join(" · ");
   group.classList.toggle("running", !!active.length);
   group.classList.toggle("failed", !!failed.length);
 
@@ -101,22 +102,39 @@ export function sourceLink(el, source) {
   return link;
 }
 
+export function helperTarget(el, agent) {
+  const host = agent.providerLabel || (agent.runtime === "penguin" && agent.provider) ||
+    agent.runtimeLabel || agent.provider || agent.runtime;
+  // Keep the model ID intact, including any provider namespace used for routing.
+  const label = [host, agent.model].filter(Boolean).join(" · ");
+  if (!label) return;
+  const badge = el("span", label, "helper-target");
+  badge.title = label;
+  return badge;
+}
+
+export function helperMetadata(el, agent, formatDuration, status) {
+  const metadata = [status, Number.isInteger(agent.turns) && agent.turns + (agent.turns === 1 ? " turn" : " turns"),
+    formatDuration(agent.durationMs), agent.toolsUsed?.join(", ")].filter(Boolean).join(" · ");
+  return [helperTarget(el, agent), metadata].filter(Boolean);
+}
+
 export function helperDetail(el, agent, formatDuration) {
   const body = el("div", undefined, "helper-detail");
-  const metadata = [agent.status, Number.isInteger(agent.turns) && agent.turns + (agent.turns === 1 ? " turn" : " turns"),
-    formatDuration(agent.durationMs), agent.toolsUsed?.join(", ")].filter(Boolean).join(" · ");
-  body.append(el("small", metadata));
+  const meta = el("small", undefined, "helper-meta");
+  meta.append(...helperMetadata(el, agent, formatDuration, agent.status));
+  body.append(meta);
   for (const [key, label] of [["task", "Task"], ["summary", "Result"], ["error", "Error"]]) {
-    if (!agent[key]) continue;
-    body.append(el("h3", label), el("p", agent[key]));
+    if (!agent[key] || (key === "summary" && agent.summary === agent.error)) continue;
+    body.append(el("h3", label), el("p", agent[key], key === "error" ? "danger" : undefined));
     if (agent[key + "Truncated"]) body.append(el("small", label + " shortened"));
   }
   return body;
 }
 
 export function conversationActivity(saved) {
-  const sources = new Map(saved?.sources.map(source => [source.id, source]));
-  const agents = new Map(saved?.subagents.map(agent => [agent.id, agent]));
+  const sources = new Map(saved?.sources?.map(source => [source.id, source]));
+  const agents = new Map(saved?.subagents?.map(agent => [agent.id, agent]));
   const truncated = { ...saved?.truncated };
   function receive(type, data) {
     if (type === "agent_delta" || type === "agent_event") {
@@ -146,12 +164,23 @@ export function conversationActivity(saved) {
       return true;
     }
     if (type === "agent_started" || type === "agent_finished") {
-      // Only carry the bounded task and result into the panel.
-      const { id, name, status, task, taskTruncated, summary, summaryTruncated, error, turns, toolsUsed, durationMs } = data;
-      if (type === "agent_started") agents.set(id, { id, name, task, taskTruncated, status: "running",
-        turnId: data.turnId, toolRevision: 0, entries: [{ kind: "task", text: task }] });
-      else agents.set(id, { ...agents.get(id), id, name, status, summary, summaryTruncated,
-        error, turns, toolsUsed, durationMs, hasTranscript: data.hasTranscript });
+      // Merge only display fields. Finishes may omit the target and task, or include raw output.
+      const { id } = data;
+      const starting = type === "agent_started";
+      const agent = starting ? { id, status: "running", toolRevision: 0 } : { ...agents.get(id), id };
+      for (const key of ["name", "turnId", "parentToolCallId", "startedAt", "finishedAt", "runtime", "runtimeLabel",
+        "model", "provider", "providerLabel", "effort", "delegated", "taskTruncated", "summary", "summaryTruncated",
+        "error", "turns", "toolsUsed", "durationMs", "hasTranscript"]) {
+        if (data[key] != null) agent[key] = data[key];
+      }
+      const task = data.task ?? agent.task ?? data.prompt;
+      if (task != null) {
+        agent.task = task.slice(0, 2000);
+        if (task.length > 2000) agent.taskTruncated = true;
+      }
+      if (starting) agent.entries = [{ kind: "task", text: agent.task }];
+      else agent.status = data.status ?? (agent.error || data.success === false ? "failed" : "completed");
+      agents.set(id, agent);
       return true;
     }
     let changed = false;

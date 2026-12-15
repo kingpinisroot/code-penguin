@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore, MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { contrastRatio } from "../../src/desktop/theme.ts";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
+import { ORCHESTRATOR_HINT } from "../../src/runtime/orchestrator-tools.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
@@ -1054,7 +1055,7 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     assert.equal(await evaluate("liveDividers.at(-1)"), 2);
     const handoff = JSON.parse((await readFile(join(workspace, "handoffs.jsonl"), "utf8")).trim());
     assert.equal(handoff.acp, true);
-    assert.equal(handoff.input.length, 1);
+    assert.deepEqual(handoff.input.slice(1), [{ type: "text", text: ORCHESTRATOR_HINT }]);
     assert.match(handoff.input[0].text, /keep the original title/);
     assert.match(handoff.input[0].text, /--- User message ---[\s\S]*Answer in the same turn/);
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
@@ -2434,7 +2435,9 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
       }
       return original(path,opts);
     };
-    submit("First question")`);
+    q("#prompt").value="First question"; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('q(".session-row.running") && q(".pending")');
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "n", modifiers: 2 });
   await until('q("#breadcrumb").textContent==="New chat" && !q("#runtime").disabled && q(".session-row.running")');
@@ -2527,6 +2530,45 @@ test("Penguin groups models by provider and identifies families across hosts", t
     document.activeElement.click()`);
   await until('q("#model-choices [aria-selected=true]")?.dataset.model === "profile-one:kimi-k3-pro"');
   assert.equal(await evaluate('q("#runtime-logo").getAttribute("href")'), "#i-brand-moonshot");
+});
+
+test("MCP catalog filters all categories and defaults to the hosted server's authentication", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Catalog"); }, {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate('q("[data-view=mcp]").click(); q("#mcp-catalog-tab").click()');
+  await until('q(".catalog-entry button")');
+  assert.deepEqual(await evaluate('Array.from(q("#mcp-category").options, option => option.text)'),
+    ["All categories", "Search and research", "Development", "Files and databases", "Collaboration",
+      "Media and creative", "Design", "Cloud and infrastructure"]);
+  await evaluate(`window.catalogNames = () => Array.from(document.querySelectorAll(".catalog-entry h3"), node => node.textContent);
+    window.category = id => { q("#mcp-category").value = id; q("#mcp-category").dispatchEvent(new Event("change")); }; void 0`);
+  const all = await evaluate("catalogNames()");
+  assert.equal(all.length, 28);
+  const filtered = await evaluate('Array.from(q("#mcp-category").options).slice(1).flatMap(option => { category(option.value); return catalogNames(); })');
+  assert.deepEqual(filtered.sort(), all.sort());
+  assert.deepEqual(await evaluate('category("media"); catalogNames()'), ["Higgsfield", "ElevenLabs"]);
+  assert.deepEqual(await evaluate('q("#mcp-search").value="ELEVEN"; q("#mcp-search").dispatchEvent(new Event("input")); catalogNames()'), ["ElevenLabs"]);
+  await evaluate(`q("#mcp-search").value=""; category("");
+    window.configure = name => {
+      const card = [...document.querySelectorAll(".catalog-entry")].find(node => node.querySelector("h3").textContent === name);
+      card.querySelector("button").click();
+      const input = key => q("#dialog [name=" + key + "]");
+      const defaults = [input("transport").value, input("authType").value, input("authHeaderName").value,
+        input("authHeaderName").required, input("authToken").required, input("authEnv").disabled ? "" : input("authEnv").value];
+      q("#dialog").close();
+      return defaults;
+    }; void 0`);
+  assert.deepEqual(await evaluate('configure("Exa")'), ["http", "header", "x-api-key", true, true, ""]);
+  assert.deepEqual(await evaluate('configure("Firecrawl")'), ["http", "bearer", "", false, true, ""]);
+  for (const name of ["GitHub", "Linear", "Notion", "Higgsfield", "ElevenLabs"]) {
+    assert.deepEqual(await evaluate(`configure("${name}")`), ["http", "", "", false, false, ""], name);
+  }
+  assert.deepEqual(await evaluate('configure("Brave Search")'), ["stdio", "", "", false, true, "BRAVE_API_KEY"]);
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate(`document.documentElement.dataset.density = "compact";
+    q("#mcp-catalog").clientWidth > 0 && q("#mcp-catalog").scrollWidth <= q("#mcp-catalog").clientWidth &&
+    [...document.querySelectorAll(".catalog-entry")].every(card => card.scrollWidth <= card.clientWidth)`));
 });
 
 test("global MCP access is project-specific and automatic continuations are saved as strings", threadBrowser, async t => {
@@ -3146,6 +3188,47 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement === q("#activity-toggle")'));
 });
 
+test("thread details, transcripts and chat rows explain failed delegates and stopped runtime helpers", threadBrowser, async t => {
+  const error = "Access denied <img src=x> " + "more detail ".repeat(30).trim();
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Helpers");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    await save("user", "Check");
+    await save("assistant", "", { tool_calls: [{ id: "call", name: "delegate_task", args: { task: "Review changes" } }] });
+    await save("tool", JSON.stringify({ subagentId: "delegate", name: "Reviewer", runtime: "penguin", runtimeLabel: "Penguin",
+      provider: "faik", model: "gpt-6.2-sol", status: "failed", error, turns: 2, toolsUsed: ["grep"], durationMs: 1200 }),
+      { tool_call_id: "call" });
+    await save("tool", "OpenCode activity", { name: "OpenCode", activities: [
+      { id: "child", display: { version: 1, title: "Explore", category: "agent", status: "running",
+        subagent: { id: "child", name: "Explore", task: "Search files", runtime: "opencode", runtimeLabel: "OpenCode",
+          model: "subq/subq-savant-1.4", status: "stopped", error: "Runtime closed" } } },
+    ] });
+  });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".panel-helpers button").length === 2');
+  await evaluate('q("#activity-toggle").click(); q(".panel-section summary").click()');
+  const cases = [
+    ["delegate", "call", "faik · gpt-6.2-sol", "failed", error],
+    ["child", "child", "OpenCode · subq/subq-savant-1.4", "stopped", "Runtime closed"],
+  ];
+  for (const [id, call, label, status, reason] of cases) {
+    assert.deepEqual(await evaluate(`(() => {
+      const row = q(".panel-helpers [data-id=${id}]"), tool = q("#messages [data-call-id=${call}]");
+      if (q("#activity-panel").hidden) q("#activity-toggle").click();
+      const result = [row.querySelector(".helper-target").textContent, row.querySelector(".helper-status").textContent,
+        row.querySelector(".danger").title, tool.dataset.state, tool.querySelector(".helper-detail .danger").textContent];
+      row.click();
+      return result;
+    })()`), [label, status, reason, status, reason]);
+    await until('q("#subagent-chat").open && q("#subagent-entries .danger")');
+    assert.deepEqual(await evaluate(`[q("#subagent-meta .helper-target").textContent, q("#subagent-status").textContent,
+      q("#subagent-entries .danger").textContent, !!q(".panel-helpers img, #subagent-chat img, .helper-detail img")]`),
+      [label, status, reason, false]);
+    if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1.2 s · grep/);
+    await evaluate('q("#subagent-chat button").click()');
+  }
+});
+
 test("live activity preserves disclosures, safe inputs, source identity and running helper order", threadBrowser, async t => {
   const { evaluate, until } = await threadPage(t, async create => { await create("Live activity"); });
   await evaluate('q(".session").click()');
@@ -3205,6 +3288,12 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 3);
   await evaluate('q("#activity-toggle").click();q(".panel-sources button").click()');
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 5);
+  await evaluate(`emit("agent_started",{id:"child",turnId:"t",name:"Explore",task:"Read",runtimeLabel:"OpenCode",model:"subq/savant"});
+    emit("runtime_activity",{id:"child:agent",turnId:"t",name:"Explore",status:"in progress",
+      display:{category:"agent",title:"Explore",status:"running",subagent:{name:"Explore",status:"running"}}});
+    emit("agent_finished",{id:"child",turnId:"t",status:"failed",error:"Child disconnected",hasTranscript:false})`);
+  await until(`q('[data-call-id="child:agent"]')?.dataset.state === "failed"`);
+  assert.match(await evaluate('q("#messages .helper-detail").textContent'), /OpenCode · subq\/savant.*Child disconnected/);
   await evaluate('emit("finished",{code:0});finish()');
 });
 

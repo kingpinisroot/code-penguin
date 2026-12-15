@@ -1040,6 +1040,11 @@ function toolResult(text) {
   return el("pre", text, "tool-result");
 }
 
+function activityStatus(display) {
+  const status = display.subagent?.status;
+  return status === "failed" || status === "stopped" ? status : display.status;
+}
+
 function toolActivity(call = {}) {
   const row = el("details", undefined, "tool-status");
   if (call.id) row.dataset.callId = call.id;
@@ -1055,7 +1060,7 @@ function toolActivity(call = {}) {
   let args = call.args;
   const fallback = bash ? "command" : /^browser/.test(name) ? "browser" : /mcp/i.test(name) ? "mcp"
     : /grep|glob/.test(name) ? "search" : /read|list/i.test(name) ? "read" : /file|edit|patch|artifact/i.test(name) ? "edit"
-      : name === "task" ? "agent" : "other";
+      : name === "task" || name === "delegate_task" ? "agent" : "other";
   row.dataset.state = "queued";
   row.dataset.category = row.dataset.repeat = fallback;
   row.append(el("summary"), output);
@@ -1091,7 +1096,8 @@ function toolActivity(call = {}) {
   }
   function update(display, content) {
     args = undefined;
-    row.dataset.category = display.category ?? fallback;
+    const agent = display.subagent;
+    row.dataset.category = agent ? "agent" : display.category ?? fallback;
     row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
     row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
     if (display.command && !display.summary) label.replaceChildren(el("code", display.command));
@@ -1107,22 +1113,26 @@ function toolActivity(call = {}) {
     if (display.command && display.summary) field("Command", display.command, display.commandTruncated);
     if (display.cwd) field("Working directory", display.cwd);
     if (display.mcp) field("Tool", display.mcp.server + " / " + display.mcp.tool);
-    for (const input of display.input ?? []) field(input.label || input.name, input.value, input.truncated);
+    for (const input of display.input ?? []) {
+      if (agent?.task && input.value === agent.task && ["task", "prompt"].includes(input.name)) continue;
+      field(input.label || input.name, input.value, input.truncated);
+    }
     if (display.inputOmitted) output.append(el("small", display.inputOmitted +
       (display.inputOmitted === 1 ? " more argument hidden" : " more arguments hidden")));
-    const text = display.timedOut ? "Timed out" : display.status[0].toUpperCase() + display.status.slice(1);
-    set(text, undefined, display.status === "failed" && !display.timedOut,
+    const state = activityStatus(display);
+    const text = display.timedOut ? "Timed out" : state[0].toUpperCase() + state.slice(1);
+    set(text, undefined, state === "failed" && !display.timedOut,
       Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome);
     for (const key of ["stdout", "stderr", "output"]) {
       const stream = display[key];
-      if (!stream) continue;
+      if (!stream || (agent && (stream.text === agent.summary || stream.text === agent.error))) continue;
       output.append(el("h3", key), toolResult(stream.text));
       if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
     }
-    if (display.subagent) output.append(helperDetail(el, display.subagent, formatDuration));
+    if (agent) output.append(helperDetail(el, { ...agent, status: state }, formatDuration));
     for (const source of display.sources ?? []) output.append(sourceLink(el, source));
-    if (!screenshot && display.error && display.error !== display.subagent?.error) field("Error", display.error);
-    if (display.durationMs != null) output.append(el("small", formatDuration(display.durationMs)));
+    if (!screenshot && display.error && display.error !== agent?.error) field("Error", display.error);
+    if (display.durationMs != null && display.durationMs !== agent?.durationMs) output.append(el("small", formatDuration(display.durationMs)));
     if (screenshot) showCapture(content, display.outcome);
     if (!output.childElementCount) output.append(el("small", display.title + " · " + text));
   }
@@ -1346,7 +1356,7 @@ function appendSavedActivities(item, block) {
   for (const { id, display } of item.activities) {
     const tool = toolActivity({ id, display });
     tool.update(display);
-    if (display.status === "running") tool.set("Interrupted");
+    if (activityStatus(display) === "running") tool.set("Interrupted");
     if (item.content) {
       const output = tool.row.querySelector(".tool-output");
       if (item.activities.length === 1) output.append(log.lastElementChild);
@@ -3179,7 +3189,8 @@ function renderMcpCatalog() {
   const query = $("mcp-search").value.trim().toLowerCase();
   const entries = catalogData.entries.filter((entry) => (!category || entry.category === category) &&
     `${entry.name} ${entry.description} ${entry.provider.name}`.toLowerCase().includes(query));
-  $("mcp-catalog-status").textContent = entries.length ? "" : "No matching MCP servers.";
+  $("mcp-catalog-status").textContent = entries.length
+    ? entries.length + (entries.length === 1 ? " server" : " servers") : "No matching MCP servers.";
   $("mcp-catalog-list").replaceChildren(...entries.map((entry) => {
     const card = el("article", undefined, "catalog-entry");
     const header = el("header");
@@ -3441,9 +3452,11 @@ function mcpDialog(item, entry) {
   const url = field("Server URL", "url", item?.url ?? install?.url, { type: "url", placeholder: "https://server.example/mcp" });
   const github = (entry?.id ?? item?.catalogId) === "github";
   const methods = github ? httpAuthOptions.map(([id, label]) => [id, id === "bearer" ? "GitHub personal access token" : label]) : httpAuthOptions;
-  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType
-    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: methods });
-  const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
+  const hostedAuth = !item && install?.kind === "hosted" ? entry.authentication : undefined;
+  const defaultMethod = hostedAuth?.type === "api-key" ? "header" : hostedAuth?.type === "bearer" ? "bearer" : "";
+  const header = defaultMethod === "header" && /\bx-api-key\b/i.test(hostedAuth.detail ?? "") ? "x-api-key" : "";
+  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType : defaultMethod, { choices: methods });
+  const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName ?? header, { placeholder: "X-Service-Key" });
   const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv ?? entry?.authentication.environmentVariable, {
     placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
   });
@@ -4026,6 +4039,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   }
   const toolCalls = new Map();
   const liveActivities = new Map();
+  const runtimeKey = (turnId, id, name) => JSON.stringify([turnId, id, id ? null : name]);
   const runtimeRows = [];
   const pending = new Map();
   let stopped = false;
@@ -4158,6 +4172,25 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }
     return tool;
   }
+  function finishHelper(agent) {
+    // OpenCode streams child progress under a suffixed ID. Claude uses the tool ID,
+    // and a native delegate can have a separate parent tool call.
+    const { id, turnId, name } = agent;
+    const turn = turns.resolve(turnId);
+    const native = toolCalls.get(agent.parentToolCallId ?? id);
+    const key = runtimeKey(turnId, id);
+    let tool = liveActivities.get(runtimeKey(turnId, id + ":agent"))?.[0] ?? liveActivities.get(key)?.[0];
+    if (!tool && native?.turn === turn) tool = native;
+    if (!tool && info.session === "vendor") {
+      tool = toolActivity({ id, name });
+      liveActivities.set(key, [tool]);
+      runtimeRows.push(tool.row);
+      append(tool.row, turn);
+    }
+    if (!tool) return;
+    tool.update({ title: name, summary: "Ran subagent " + name, status: agent.status, subagent: agent });
+    tool.finished = true;
+  }
   try {
     if (prompt && !handoff && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
       const title = prompt.replace(/\s+/g, " ").slice(0, 80);
@@ -4289,9 +4322,13 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       } else if (type === "runtime_activity") {
         // Modern runtimes identify individual calls, including concurrent commands.
         // Older producers only supply a name, so pair their events in order.
-        const key = JSON.stringify([data.turnId, data.id, data.id ? null : data.name]);
+        const key = runtimeKey(data.turnId, data.id, data.name);
         const queue = liveActivities.get(key) ?? [];
-        const done = data.display ? data.display.status !== "running" : /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
+        const terminal = data.status === "failed" || data.status === "stopped";
+        const display = data.display && terminal
+          ? { ...data.display, status: data.status, error: data.display.error || data.error } : data.display;
+        const done = display ? activityStatus(display) !== "running"
+          : /^(completed|failed|stopped|cancelled|declined|success|error)$/i.test(data.status);
         let tool = data.id ? queue[0] : done ? queue.shift() : undefined;
         if (!tool) {
           tool = toolActivity(data);
@@ -4301,9 +4338,9 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         }
         tool.finished = done;
         liveActivities.set(key, queue);
-        if (data.display) tool.update(data.display);
-        else tool.set(data.status, data.output, /failed|error/i.test(data.status));
-        status.textContent = `${data.name} · ${data.status}`;
+        if (display) tool.update(display);
+        else tool.set(data.status, data.error || data.output, /failed|error/i.test(data.status));
+        status.textContent = `${data.name} · ${display ? activityStatus(display) : data.status}`;
       } else if (type === "message_start") {
         status.textContent = "Waiting for the model…";
         pendingEntry(data.responseId, data.turnId);
@@ -4429,6 +4466,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           }
         }
       } else if (type === "agent_finished") {
+        finishHelper(view.activity.agents.get(data.id));
         const agent = state.agents.get(data.id);
         state.agents.set(data.id, { ...agent, ...data, done: true });
         renderAgents();

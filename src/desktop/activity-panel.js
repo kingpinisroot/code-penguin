@@ -1,4 +1,4 @@
-import { activityDisclosures, appendActivity, sourceLink } from "./chat-activity.js";
+import { activityDisclosures, appendActivity, helperMetadata, helperTarget, sourceLink } from "./chat-activity.js";
 
 function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActivity, reasoningBlock }) {
   const dialog = $("subagent-chat");
@@ -34,14 +34,11 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     const restore = activityDisclosures(body);
     $("subagent-name").textContent = agent.name;
     $("subagent-status").textContent = agent.status;
-    $("subagent-meta").textContent = [
-      Number.isInteger(agent.turns) && agent.turns + (agent.turns === 1 ? " turn" : " turns"),
-      formatDuration(agent.durationMs), agent.toolsUsed?.join(", "),
-    ].filter(Boolean).join(" · ");
+    $("subagent-status").dataset.status = agent.status;
+    $("subagent-meta").replaceChildren(...helperMetadata(el, agent, formatDuration));
     body.replaceChildren();
-    const entries = agent.entries?.length ? agent.entries : [
-      { kind: "task", text: agent.task }, { kind: "assistant", text: agent.summary },
-    ];
+    if (agent.error) body.append(el("p", agent.error, "danger"));
+    const entries = agent.entries?.length ? agent.entries : [{ kind: "task", text: agent.task }];
     for (const entry of entries) {
       if (entry.kind === "tool") {
         const tool = toolActivity({ id: entry.toolCallId, name: entry.name, display: entry.display });
@@ -57,10 +54,12 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
         } else if (entry.text) body.append(markdown(entry.text));
       } else if (entry.text) body.append(el("p", entry.text, "helper-prompt"));
     }
-    if (agent.error) body.append(el("p", agent.error, "danger"));
+    if (agent.summary && agent.summary !== agent.error && !entries.some(entry => entry.kind === "assistant" && entry.text))
+      body.append(markdown(agent.summary));
     if (agent.truncated || agent.taskTruncated && running || (!agent.entries?.length && (agent.taskTruncated || agent.summaryTruncated)))
       body.append(el("small", "Transcript shortened"));
     restore();
+    if (agent.error) body.scrollTop = 0;
     if (running && follow) body.scrollTop = body.scrollHeight;
   }
 
@@ -76,10 +75,11 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     const target = selected;
     target.requested = true;
     render(agent);
+    if (agent.hasTranscript === false) return;
     try {
       const { subagent } = await request("/api/sessions/" + encodeURIComponent(target.session) +
         "/subagents/" + encodeURIComponent(target.id));
-      if (target === selected) render(subagent);
+      if (target === selected) render({ ...agent, ...subagent, error: subagent.error || agent.error });
     } catch (error) {
       if (target === selected) body.append(el("small", error.message));
     }
@@ -236,6 +236,7 @@ export function mountActivityPanel(options) {
     const finished = agents.size - active;
     subagents.count.textContent = [active && active + " active", finished && finished + " finished"].filter(Boolean).join(" · ");
     subagents.count.classList.toggle("running", !!active);
+    subagents.count.classList.toggle("danger", !active && sorted.some(agent => ["failed", "stopped"].includes(agent.status)));
     const focus = helpers.contains(document.activeElement) && document.activeElement.dataset.id;
     helpers.replaceChildren(...sorted.map(agent => {
       const row = button("", () => {
@@ -243,7 +244,17 @@ export function mountActivityPanel(options) {
         chat.open(id, agent.id, agents);
       }, "quiet-button");
       row.dataset.id = agent.id;
-      row.append(el("strong", agent.name), el("small", agent.status), el("span", agent.task));
+      const status = el("small", agent.status, "helper-status");
+      status.dataset.status = agent.status;
+      row.append(el("strong", agent.name), status);
+      const target = helperTarget(el, agent);
+      if (target) row.append(target);
+      if (agent.task) row.append(el("span", agent.task));
+      if (agent.status !== "running" && agent.error) {
+        const reason = el("span", agent.error, "danger");
+        reason.title = agent.error;
+        row.append(reason);
+      }
       return row;
     }));
     if (focus) helpers.querySelector('[data-id="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true });
