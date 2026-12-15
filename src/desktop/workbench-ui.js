@@ -48,7 +48,8 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     setOpen(true);
     $(`tab-${name}`).focus();
   }
-  const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, reveal, closeWorkbench: () => setOpen(false) });
+  const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, markdown, reveal,
+    toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock, closeWorkbench: () => setOpen(false) });
   const sidechat = mountSidechat({ $, el, button, request, markdown, chat, presence: activity.sidechat });
   const docs = mountDocuments({ $, el, button, icon, request, markdown, notice, reveal, ...documents });
   const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
@@ -64,13 +65,13 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   function watch() {
     stopWatch?.();
     stopWatch = undefined;
-    void activity.git(project?.id);
+    void activity.git(project);
     if (project) {
       stopWatch = watchWorkspace({ projectId: project.id, request, status: $("wb-watch"),
         syncProject: () => syncProject().catch((error) => notice(error.message)),
         refresh(event) {
           if (event?.type === "artifact_changed" || event?.type === "memory_draft_changed") return docs.event(event.type, event);
-          void activity.git(project.id);
+          void activity.git(project);
           if (!event) docs.refresh();
           for (const [name, view] of Object.entries(views)) {
             if (!panel.hidden && active === name) view.refresh(event);

@@ -119,11 +119,39 @@ export function conversationActivity(saved) {
   const agents = new Map(saved?.subagents.map(agent => [agent.id, agent]));
   const truncated = { ...saved?.truncated };
   function receive(type, data) {
+    if (type === "agent_delta" || type === "agent_event") {
+      const agent = agents.get(data.id);
+      if (agent?.status !== "running" || agent.turnId !== data.turnId) return false;
+      const entries = agent.entries;
+      if (type === "agent_delta") {
+        if (entries.at(-1)?.kind !== "assistant") entries.push({ kind: "assistant", text: "" });
+        const entry = entries.at(-1);
+        entry.text += data.text;
+        if (entry.text.length > 20000) {
+          entry.text = entry.text.slice(-20000);
+          agent.truncated = true;
+        }
+      } else {
+        const { type: kind, data: call } = data.event;
+        if (!["tool_start", "tool_end", "tool_error"].includes(kind) || !call.display) return false;
+        agent.toolRevision++;
+        const row = entries.find(item => item.kind === "tool" && item.toolCallId === call.id);
+        if (row) row.display = call.display;
+        else entries.push({ kind: "tool", toolCallId: call.id, name: call.name, display: call.display });
+      }
+      if (entries.length > 100) {
+        entries.splice(1, 1);
+        agent.truncated = true;
+      }
+      return true;
+    }
     if (type === "agent_started" || type === "agent_finished") {
       // Only carry the bounded task and result into the panel.
       const { id, name, status, task, taskTruncated, summary, summaryTruncated, error, turns, toolsUsed, durationMs } = data;
-      if (type === "agent_started") agents.set(id, { id, name, task, taskTruncated, status: "running" });
-      else agents.set(id, { ...agents.get(id), id, name, status, summary, summaryTruncated, error, turns, toolsUsed, durationMs });
+      if (type === "agent_started") agents.set(id, { id, name, task, taskTruncated, status: "running",
+        turnId: data.turnId, toolRevision: 0, entries: [{ kind: "task", text: task }] });
+      else agents.set(id, { ...agents.get(id), id, name, status, summary, summaryTruncated,
+        error, turns, toolsUsed, durationMs, hasTranscript: data.hasTranscript });
       return true;
     }
     let changed = false;

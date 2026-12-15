@@ -290,7 +290,9 @@ function activeProject() {
 }
 
 const runtimeNames = {};
-const activeRuntime = () => state.session?.runtime || state.draftRuntime || "penguin";
+const handoffs = new Map();
+const pendingHandoff = () => handoffs.get(state.session?.id);
+const activeRuntime = () => pendingHandoff()?.runtime || state.session?.runtime || state.draftRuntime || "penguin";
 const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
 const vendorDrafts = new Map();
 const segmentStart = () => state.session?.runtimeSegments?.at(-1)?.startEventIndex ?? 0;
@@ -307,10 +309,10 @@ function runtimeLogo(id) {
   return logo;
 }
 
-const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? state.session?.settings?.runtimeSelection;
+const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? (pendingHandoff() ? undefined : state.session?.settings?.runtimeSelection);
 
 function vendorModels() {
-  const config = state.session?.settings?.runtimeConfiguration;
+  const config = !pendingHandoff() && state.session?.settings?.runtimeConfiguration;
   return catalog()?.models ?? config?.models?.map((model) => ({
     ...model, defaultModel: model.id === config.model,
     efforts: model.id === config.model ? config.efforts.map(({ id }) => id) : [],
@@ -328,12 +330,12 @@ function renderVendorSelection() {
   choices(model, [["", sessionRuntime() ? "Use session setting" : label + " default"],
     ...models.map(({ id, name }) => [id, name])], selection?.model || selected?.id);
   const levels = selected?.efforts ?? [];
-  const labels = state.session?.settings?.runtimeConfiguration?.efforts;
+  const labels = pendingHandoff() ? undefined : state.session?.settings?.runtimeConfiguration?.efforts;
   choices(effort, [["default", sessionRuntime() ? "Use session setting" : "Auto"],
     ...levels.filter((key) => key !== "default").map((key) =>
       [key, labels?.find(({ id }) => id === key)?.name ?? effortLabel(key)])], selection?.effort);
   model.disabled = state.busy || !models.length;
-  effort.disabled = state.busy || !levels.length;
+  effort.disabled = state.busy || !selected;
   $(id + "-model-note").textContent = selection?.model && models.length && !selected
     ? "Saved model unavailable. Choose a model before sending."
     : sessionRuntime() && selected && !selected.defaultModel
@@ -342,19 +344,26 @@ function renderVendorSelection() {
   return { selected, effort };
 }
 
+function runtimeError(runtime, message) {
+  return runtime === "antigravity" && /auth|sign[ -]?in|login|log in|credentials|401|403/i.test(message)
+    && !message.includes("agy acp --login") ? message + " Run agy acp --login, then retry." : message;
+}
+
 async function loadRuntimeModels() {
+  const runtime = activeRuntime();
   const projectId = activeProject()?.id;
   if (!projectId || !runtimeInfo()?.installed || catalog()?.loading) return;
   const params = new URLSearchParams({ projectId });
-  if (state.session?.id) params.set("session", state.session.id);
+  if (state.session?.id && !pendingHandoff()) params.set("session", state.session.id);
   const pending = { key: catalogKey(), loading: true, models: catalog()?.models };
   state.catalog = pending;
+  if (pendingHandoff()) pendingHandoff().catalog = pending;
   renderModelPicker();
   try {
     const { models } = await request(`/api/runtimes/${activeRuntime()}/models?${params}`);
     pending.models = models;
   } catch (error) {
-    pending.error = error.message;
+    pending.error = runtimeError(runtime, error.message);
   }
   pending.loading = false;
   if (catalog() === pending) renderModel();
@@ -363,6 +372,8 @@ async function loadRuntimeModels() {
 function renderRuntime() {
   const id = activeRuntime();
   const info = runtimeInfo();
+  $("handoff-hint").hidden = !pendingHandoff() || state.busy;
+  $("handoff-hint").textContent = pendingHandoff() ? "Next message hands off to " + info.label : "";
   $("prompt").placeholder = info.features.commands ? "Ask Code Penguin, / for commands, @ for context" : "Message " + info.label;
   $("runtime-logo").setAttribute("href", "#i-" + id);
   const select = $("runtime");
@@ -1624,6 +1635,17 @@ function renderRunNote() {
   }
   box.hidden = !box.childElementCount;
 }
+
+function runtimeDivider(item, label, settings) {
+  const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
+  const divider = el("details", undefined, "runtime-divider");
+  const summary = el("summary");
+  summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + label),
+    el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
+  divider.append(summary, el("pre", item.content));
+  return divider;
+}
+
 function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const scroll = $("scroll");
   const scrollTop = scroll.scrollTop;
@@ -1659,14 +1681,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       openTools.clear();
       previousTimestamp = undefined;
       const segment = state.session.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex);
-      const settings = segment.settings;
-      const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
-      const divider = el("details", undefined, "runtime-divider");
-      const summary = el("summary");
-      summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + segment.label),
-        el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
-      divider.append(summary, el("pre", item.content));
-      turns.divider(divider);
+      turns.divider(runtimeDivider(item, segment.label, segment.settings));
       continue;
     }
     if (item.role === "user") {
@@ -2051,6 +2066,7 @@ function selectSession(session) {
   }
   closeMentions();
   state.session = session;
+  if (pendingHandoff()) state.catalog = pendingHandoff().catalog;
   renderChat();
   void loadCommands();
   updateCommandHint();
@@ -2588,7 +2604,7 @@ function reasoningPath() {
   const params = new URLSearchParams();
   const session = state.session;
   const projectId = session?.projectId ?? activeProject()?.id;
-  if (session?.id) params.set("session", session.id);
+  if (session?.id && !pendingHandoff()) params.set("session", session.id);
   if (projectId) params.set("projectId", projectId);
   params.set("provider", $("provider").value);
   if ($("model").value) params.set("model", $("model").value);
@@ -2720,7 +2736,7 @@ function renderModel() {
   const runtime = activeRuntime();
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
-    const model = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
+    const model = !pendingHandoff() && latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
     $("provider-label").textContent = runtimeNames[runtime];
     $("model-label").textContent = selected?.name || (model ? formatModelName(model) : "Runtime default");
     const summary = $("model-picker").firstElementChild;
@@ -2733,7 +2749,7 @@ function renderModel() {
     syncDraft();
     return;
   }
-  const chatModel = state.session?.settings?.model;
+  const chatModel = pendingHandoff()?.model ?? state.session?.settings?.model;
   const profile = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value));
   const provider = chatModel
     ? profiles().find(({ id }) => id === chatModel.provider)?.label || chatModel.provider
@@ -3669,7 +3685,7 @@ function defaultPermissionPreset() {
 }
 
 function activePermissionPreset() {
-  return state.permission || state.session?.settings?.permissionPreset || defaultPermissionPreset();
+  return pendingHandoff()?.permission || state.permission || state.session?.settings?.permissionPreset || defaultPermissionPreset();
 }
 
 function permissionShell(preset) {
@@ -3735,15 +3751,18 @@ function renderPermission() {
   picker.firstElementChild.title = description;
 
   const apply = (id) => {
-    state.permission = id;
+    if (pendingHandoff()) pendingHandoff().permission = id;
+    else {
+      state.permission = id;
+      void persistPermissionPreset(id);
+    }
     renderPermission();
-    void persistPermissionPreset(id);
     picker.firstElementChild.focus();
   };
   const choose = (id) => {
     picker.open = false;
     if (state.busy) return;
-    if (permissionShell(id) === "off" && active !== id) {
+    if (!pendingHandoff() && permissionShell(id) === "off" && active !== id) {
       modal("Enable Full Access?", "Enable Full Access", () => apply(id), [],
         `This allows ${runtimeNames[activeRuntime()]} to run anything on your computer without approval or sandbox restrictions. ${permissionNote(id)}`);
       return;
@@ -3774,54 +3793,25 @@ function renderPermission() {
   $("permission-mode").replaceChildren(...controls, note, configure);
 }
 
-async function switchRuntime(next, confirmed = false) {
-  const session = state.session;
-  const preset = activePermissionPreset();
-  const full = permissionShell(preset) === "off";
-  if (full && !confirmed) {
-    modal("Enable Full Access?", "Enable Full Access", () => switchRuntime(next, true), [],
-      `Allow ${runtimeNames[next]} to run without sandbox restrictions in this chat?`);
-    return;
-  }
+function switchRuntime(next) {
   $("model-search").value = "";
   closeSlash();
   closeMentions();
-  if (!session) {
-    state.draftRuntime = next;
-    renderModel();
-    void loadRuntimeModels();
-    updateCommandHint();
-    return;
+  const session = state.session;
+  const reverting = session?.runtime === next;
+  if (!session) state.draftRuntime = next;
+  else if (reverting) {
+    state.catalog = pendingHandoff()?.originalCatalog;
+    handoffs.delete(session.id);
+  } else {
+    const draft = pendingHandoff() ?? { originalCatalog: catalog() };
+    draft.runtime = next;
+    handoffs.set(session.id, draft);
   }
-  state.busy = true;
-  state.tracking++;
-  $("model-picker").open = false;
-  $("run-status").textContent = `Handing off to ${runtimeNames[next]}…`;
+  renderModel();
   syncControls();
-  try {
-    await permissionSave;
-    const target = state.runtimes.find(({ id }) => id === next);
-    const runtimeSelection = target.modelSource === "provider" && $("provider").value && $("model").value
-      ? { provider: $("provider").value, model: $("model").value } : undefined;
-    const updated = await request(`/api/sessions/${session.id}/runtime`, "POST", {
-      runtime: next, runtimeSelection, permissionPreset: full ? "full-access" : preset, confirmFullAccess: confirmed,
-    });
-    state.catalog = null;
-    effort.key = "";
-    effort.generation++;
-    effort.drafts.delete(session.id);
-    state.permission = updated.settings.permissionPreset;
-    state.draftRuntime = next;
-    selectSession(updated);
-    void loadRuntimeModels();
-  } catch (error) {
-    $("run-status").textContent = "Handoff failed";
-    notice(error.message);
-  } finally {
-    state.busy = false;
-    renderModel();
-    syncControls();
-  }
+  if (!reverting) void loadRuntimeModels();
+  updateCommandHint();
 }
 
 $("runtime").onchange = () => {
@@ -3864,7 +3854,7 @@ for (const select of document.querySelectorAll('.picker-state select[id$="-model
   };
 }
 
-async function runChat(prompt, continueSession = false, regenerateAt) {
+async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false) {
   // A pending permission change holds the session lease briefly; wait for it
   // instead of racing the run and receiving a 409.
   const owner = currentView;
@@ -3874,6 +3864,16 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   if (state.busy || state.operation || state.picking || effort.saving || !projectId) return;
   const runtime = activeRuntime();
   const info = runtimeInfo();
+  const handoff = pendingHandoff();
+  if (handoff && (continueSession || Number.isInteger(regenerateAt)))
+    return notice("Send a new message to hand off, or switch back to continue this chat.");
+  const full = handoff && permissionShell(activePermissionPreset()) === "off";
+  if (full && !confirmed) {
+    modal("Enable Full Access?", "Enable Full Access", () => {
+      if (currentView === owner && activeRuntime() === runtime) void runChat(prompt, false, undefined, true);
+    }, [], "Allow " + info.label + " to run without sandbox restrictions in this chat?");
+    return;
+  }
   const view = currentView;
   const { turns, guidance, timing, status } = view;
   const visible = () => currentView === view;
@@ -3884,14 +3884,18 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     ...(automatic ? { "auto-continue": automatic } : {}) } : {};
   const requestId = crypto.randomUUID();
   const selection = !providerRuntime() && vendorSelection();
-  const runtimeSelection = selection ? {
+  let runtimeSelection = selection ? {
     ...selection, effort: vendorModels().length ? $(runtime + "-effort").value : selection.effort,
   } : undefined;
+  if (handoff && !providerRuntime() && !selection)
+    runtimeSelection = { model: $(runtime + "-model").value, effort: $(runtime + "-effort").value };
   const chosenReasoning = providerRuntime() ? effort.drafts.get(composerKey()) : undefined;
   const reasoning = providerRuntime()
     ? effort.error ? "default" : effort.data?.modes.includes(chosenReasoning) ? chosenReasoning : undefined : undefined;
   const reasoningKey = composerKey();
-  const permission = activePermissionPreset();
+  if (handoff && providerRuntime() && options.provider && options.model)
+    runtimeSelection = { provider: options.provider, model: options.model, effort: reasoning };
+  const permission = full ? "full-access" : activePermissionPreset();
   const attachments = continueSession ? [] : pendingAttachments();
   let draftKey = composerKey();
   const acceptAttachments = () => {
@@ -4075,7 +4079,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     return tool;
   }
   try {
-    if (prompt && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
+    if (prompt && !handoff && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
       const title = prompt.replace(/\s+/g, " ").slice(0, 80);
       await request(`/api/sessions/${previous.id}`, "PATCH", { title });
       previous.title = title;
@@ -4094,6 +4098,9 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       ...(permission === "full-access" ? { confirmFullAccess: true } : {}),
       options,
     }, ({ type, data, at }) => {
+      if (type === "agent_delta" || type === "agent_event") {
+        if (view.activity.receive(type, data) && visible()) workbench.activity.progress(view.activity.agents);
+      }
       if (["agent_started", "agent_finished", "tool_end", "runtime_activity", "message"].includes(type)
           && view.activity.receive(type, data) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
       if (type === "started") {
@@ -4121,7 +4128,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           renderRunNote();
           workbench.browserRun?.(data.browser);
         }
-        status.textContent = data.command ? `Running /${data.command.name}…`
+        if (data.handoff) {
+          view.info = "Handing off from " + runtimeNames[data.handoff.from] + " to " + runtimeNames[data.handoff.to] + "…";
+          if (visible()) renderRunNote();
+        }
+        status.textContent = data.handoff ? view.info : data.command ? `Running /${data.command.name}…`
           : info.session === "vendor" ? `Opening ${info.label}…`
           : regenerating ? "Regenerating…" : "Starting…";
         renderSessions();
@@ -4157,7 +4168,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         guidance.bind(data);
         if (view.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
-        if (runtimeSelection) vendorDrafts.set(runtime + ":" + data + ":0", runtimeSelection);
+        if (runtimeSelection && info.session === "vendor") vendorDrafts.set(runtime + ":" + data + ":0", runtimeSelection);
         view.session = { id: data, projectId, runtime, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
           settings: permission ? { permissionPreset: permission } : {} };
         inheritDraft();
@@ -4236,7 +4247,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           scheduleRender();
         }
       } else if (type === "message") {
-        if (data.role === "user") {
+        if (data.role === "system" && data.runtimeHandoff) {
+          turns.divider(runtimeDivider(data, info.label, { runtimeSelection, reasoning }));
+          view.info = "";
+          if (visible()) renderRunNote();
+        } else if (data.role === "user") {
           sent = true;
           acceptAttachments();
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
@@ -4354,7 +4369,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (visible()) renderRunNote();
       } else if (type === "error") {
         runFailed = true;
-        if (!view.limit) report(typeof data === "string" ? data : pretty(data));
+        if (!view.limit) report(runtimeError(runtime, typeof data === "string" ? data : pretty(data)));
       } else if (type === "variant_committed") {
         variantCommitted = true;
       } else if (type === "context") {
@@ -4393,8 +4408,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       view.recover = error.details.runId;
       status.textContent = "Checking run…";
     } else {
-      const message = error.code === "run_limit" ? "Up to " + (error.details?.limit ?? state.runLimit ?? 3) +
-        " conversations can run at once. Stop one or wait." : error.message;
+      const message = error.code === "full_access_unconfirmed" ? "Confirm Full Access for the new runtime or choose a restricted preset."
+        : error.code === "handoff_unsupported" ? "This command cannot hand off. Switch back or send a new message."
+        : error.code === "run_limit" ? "Up to " + (error.details?.limit ?? state.runLimit ?? 3) +
+        " conversations can run at once. Stop one or wait." : runtimeError(runtime, error.message);
       report(message);
       view.info = message;
       status.textContent = error.code === "run_limit" ? "Run limit reached" : "Run interrupted";
@@ -4421,6 +4438,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     if (visible()) { state.run = null; state.steer = false; }
     const previewReply = preview?.querySelector(".assistant-response:last-of-type");
     const previewReasoning = reasoningState(previewReply);
+    if (handoff) {
+      handoffs.delete(previous.id);
+      if (visible() && !sent) state.catalog = handoff.originalCatalog;
+    }
     // Stop and delete: the chat is deleted once this run has ended.
     const deletingRun = Boolean(view.sessionId) && view.sessionId === state.stopDeleting;
     try {
@@ -4428,7 +4449,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         // The delete flow resets the chat when it completes.
       } else if (view.sessionId) {
         view.session = await request(`/api/sessions/${view.sessionId}`);
-        if (visible()) state.session = view.session;
+        if (visible()) {
+          state.session = view.session;
+          if (handoff) state.permission = view.session.settings?.permissionPreset;
+        }
         if (visible() && sessionRuntime() && sent) {
           vendorDrafts.delete(vendorKey());
           state.catalog = null;
@@ -4539,7 +4563,7 @@ $("reasoning-mode").onchange = async () => {
   if (!effort.data?.modes.includes(chosen) || state.busy || effort.saving) return;
   const session = state.session;
   effort.fallback = "";
-  if (!session?.id) {
+  if (!session?.id || pendingHandoff()) {
     effort.drafts.set(composerKey(), chosen);
     renderReasoning();
     return;
@@ -4590,6 +4614,11 @@ $("edit-project-sources").onclick = () => sourceEditor(true);
 async function selectChatModel() {
   const session = state.session;
   const selected = { provider: $("provider").value, model: $("model").value };
+  if (pendingHandoff()) {
+    pendingHandoff().model = selected;
+    renderModel();
+    return;
+  }
   const segmented = session?.runtimeSegments?.length > 1;
   if (segmented || session?.settings?.model) {
     state.operation = true;
@@ -4786,6 +4815,7 @@ function renderContextUsage() {
   const label = usage ? `${usage.source === "estimated" ? "~" : ""}${Math.round(usage.utilization * 100)}% · ${formatTokens.format(usage.tokens)} / ${formatTokens.format(usage.window)}`
     : matching && Number.isFinite(latest.contextTokens) ? `${formatTokens.format(latest.contextTokens)} tokens · limit not configured`
     : catalogWindow ? `Context limit ${formatTokens.format(catalogWindow)}` : "Context unavailable";
+  workbench.activity.context(usage ?? contextUsage(latest));
   const indicator = $("context-indicator");
   $("context-label").textContent = label;
   indicator.title = usage ? `Last request context (${usage.source}): ${label}` : label;
@@ -4847,7 +4877,7 @@ menuBounds.observe($("composer"));
 menuBounds.observe($("chat"));
 const transientMenus = ["chat-actions", "project-picker", "model-picker", "permission-picker", "attachment-menu"].map($);
 document.addEventListener("keydown", (event) => {
-  if ($("dialog").open || $("quick-dialog").open) return;
+  if ($("dialog").open || $("quick-dialog").open || $("subagent-chat").open) return;
   const openMenu = transientMenus.find((menu) => menu.open);
   if (event.key === "Escape" && openMenu) {
     openMenu.open = false;
@@ -4969,7 +4999,7 @@ const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transient
   },
   syncProject: () => changeProject(),
   chat: {
-    stream,
+    stream, toolActivity, reasoningBlock,
     selection() {
       if (!providerRuntime() || state.session?.settings?.model) return;
       const provider = $("provider").value;

@@ -180,6 +180,7 @@
           </div>
         </div>
         <div class="composer-wrap">
+          <div id="handoff-hint" class="muted" role="status" hidden></div>
           <div id="run-note" role="status" hidden></div>
           <div id="approval"></div>
           <div id="guidance" role="region" aria-label="Run guidance" hidden></div>
@@ -544,8 +545,13 @@ SOFTWARE.</pre>
         </div>
       </section>
     </main>
+    <dialog id="subagent-chat" aria-labelledby="subagent-name">
+      <header><h2 id="subagent-name"></h2><span id="subagent-status"></span><button type="button" class="quiet-button" autofocus>Back</button></header>
+      <small id="subagent-meta"></small>
+      <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
+    </dialog>
     <aside id="activity-panel" aria-label="Chat details" hidden>
-      <header><h2>Chat details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
+      <header><h2>Thread details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
     </aside>
     <aside id="workbench" aria-label="Workbench" hidden>
       <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" tabindex="0"></div>

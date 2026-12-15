@@ -799,7 +799,16 @@ test("runtime descriptors drive the picker, capability switches and interactive 
         if (path === "/api/runtimes") {
           const data = await (await original(path, options)).json();
           Object.assign(data.descriptors.find(d => d.id === "codex"), { installed: true, label: "Fixture CLI" });
+          data.descriptors.find(d => d.id === "antigravity").installed = true;
           return Response.json(data);
+        }
+        if (path.startsWith("/api/runtimes/antigravity/models?")) {
+          window.catalogPath = path;
+          if (window.signedOut) return Response.json({ error: "Authentication required" }, { status: 401 });
+          return Response.json({ models: [
+            { id: "first", name: "First model", defaultModel: true, efforts: ["high"] },
+            { id: "second", name: "Second model", efforts: [] },
+          ] });
         }
         if (path.startsWith("/api/runtimes/codex/models?")) {
           return Response.json({ models: [{ id: "fixture", name: "Fixture model", defaultModel: true, efforts: ["high"] }] });
@@ -852,6 +861,16 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await click("#runtime-tabs [data-runtime=antigravity]");
     assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-antigravity");
     assert.doesNotMatch(await evaluate('document.querySelector("#send-hint").textContent'), /commands|guide/);
+    await visible('#model-choices [data-model="second"]');
+    assert.ok(await evaluate('!window.submission && !catalogPath.includes("session=")'));
+    await visible('#effort-choices [data-effort="high"]');
+    await click('#model-choices [data-model="second"]');
+    assert.equal(await evaluate('document.querySelector("#effort-choices").innerText.trim()'), "Auto");
+    assert.ok(await evaluate('!document.querySelector("#antigravity-effort").disabled'));
+    await evaluate("window.signedOut = true");
+    await click("#runtime-tabs [data-runtime=penguin]");
+    await click("#runtime-tabs [data-runtime=antigravity]");
+    await waitFor(() => evaluate('document.querySelector("#model-choices").innerText.includes("agy acp --login")'), "login guidance");
     await click("#runtime-tabs [data-runtime=codex]");
     await waitFor(() => evaluate('document.querySelector("#model-label").textContent === "Fixture model"'), "vendor model");
     assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-codex");
@@ -960,9 +979,9 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     const ready = () => evaluate('document.querySelector("#runtime")?.disabled === false');
     const switchTo = async (id) => {
       await waitFor(ready, "idle");
-      await click("#model-picker > summary");
+      if (!await evaluate('document.querySelector("#model-picker").open')) await click("#model-picker > summary");
       await click(`#runtime-tabs [data-runtime="${id}"]`);
-      await waitFor(ready, "handoff");
+      await waitFor(() => evaluate('!document.querySelector("#send").disabled || !document.querySelector("#prompt").value'), "model readiness");
       assert.equal(await evaluate('document.querySelector("#dialog").open'), false);
     };
     const run = async (prompt) => {
@@ -974,33 +993,65 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     await waitFor(() => evaluate('!!document.querySelector(".session")'), "saved chat");
     await click(".session");
     await waitFor(() => evaluate('document.querySelector("#runtime").value === "codex"'), "legacy link");
-    await evaluate('document.querySelector("#prompt").value = "Draft"');
+    await evaluate(`window.q = s => document.querySelector(s);
+      q("#prompt").value = "Draft";
+      window.requests = []; window.submissions = []; window.liveDividers = [];
+      const original = window.fetch;
+      window.fetch = (path, opts) => {
+        requests.push(path);
+        if (path === "/api/run") submissions.push(JSON.parse(opts.body));
+        if (path === "/api/sessions/${saved.id}" && submissions.length)
+          liveDividers.push(document.querySelectorAll(".runtime-divider + .chat-turn").length);
+        if (window.stale && path.startsWith("/api/runtimes/codex/models?"))
+          return Response.json({ models: [{ id: "gone", name: "Gone", defaultModel: true, efforts: [] }] });
+        return original(path, opts);
+      }; void 0`);
     await switchTo("penguin");
     assert.equal(await evaluate('document.querySelector("#runtime").value'), "penguin");
     assert.equal(await evaluate('document.querySelector("#prompt").value'), "Draft");
     assert.equal(await evaluate('document.querySelector("#permission-label").textContent'), "Read Only");
+    assert.match(await evaluate('q("#handoff-hint").innerText'), /Penguin/);
+    assert.ok(await evaluate('!requests.some(p=>p.endsWith("/runtime")) && !submissions.length'));
+    assert.equal(await evaluate('const n=requests.length; q("#runtime-tabs [data-runtime=codex]").click(); requests.length-n'), 0);
+    assert.ok(await evaluate('q("#handoff-hint").hidden'));
+    await switchTo("penguin");
     await run("Native follow-up");
+    assert.equal(await evaluate("liveDividers.at(-1)"), 1);
     assert.equal(calls.length, 1);
     assert.match(JSON.stringify(calls[0].messages), /Build successful/);
     assert.doesNotMatch(JSON.stringify(calls[0].messages), /hidden thinking|tool_call_id|"role":"tool"/);
     await switchTo("antigravity");
     assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
+    await run("Answer in the same turn");
+    assert.equal(await evaluate("liveDividers.at(-1)"), 2);
     const handoff = JSON.parse((await readFile(join(workspace, "handoffs.jsonl"), "utf8")).trim());
     assert.equal(handoff.acp, true);
     assert.equal(handoff.input.length, 1);
     assert.match(handoff.input[0].text, /keep the original title/);
-    await run("reject-handoff");
+    assert.match(handoff.input[0].text, /--- User message ---[\s\S]*Answer in the same turn/);
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
       ["#i-codex", "#i-penguin", "#i-antigravity"]);
     assert.equal(await evaluate('document.querySelectorAll(".runtime-divider").length'), 2);
     assert.equal(await evaluate('document.querySelectorAll(".session").length'), 1);
     assert.equal(await evaluate('document.querySelector("#breadcrumb").textContent'), "Shared window");
-    const before = await readFile(saved.filePath, "utf8");
+    await evaluate('window.stale=true');
     await switchTo("codex");
-    assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
-    assert.match(await evaluate('document.querySelector("#alert").textContent'), /handoff/);
-    assert.equal(await readFile(saved.filePath, "utf8"), before);
+    await waitFor(() => evaluate('!!q("[data-model=gone]")'), "stale catalog");
+    const before = await loadSession({ penguinHome: home, id: saved.id });
+    await evaluate('q("[data-permission=full-access]").click()');
+    await evaluate('q("#prompt").value="Keep this draft";q("#composer").requestSubmit()');
+    await waitFor(() => evaluate('q("#dialog").open'), "handoff confirmation");
+    assert.equal(await evaluate("submissions.length"), 2);
+    await click("#confirm");
+    await waitFor(() => evaluate('submissions.length===3 && !q("#runtime").disabled'), "rollback");
+    assert.ok(await evaluate('submissions[2].confirmFullAccess && submissions[2].permissionPreset==="full-access" && submissions[2].runtimeSelection.model==="gone"'));
+    assert.equal(await evaluate('q("#runtime").value'), "antigravity");
+    assert.equal(await evaluate('q("#prompt").value'), "Keep this draft");
+    assert.match(await evaluate('q("#alert").textContent'), /advertises/);
+    assert.ok(await evaluate('!requests.some(p=>p.endsWith("/runtime"))'));
+    assert.equal(await evaluate('q("#permission-picker").dataset.mode'), "read-only");
     const reloaded = await loadSession({ penguinHome: home, id: saved.id });
+    assert.deepEqual(reloaded.events, before.events);
     assert.deepEqual(runtimeSegments(reloaded.events).map(({ runtime }) => runtime), ["codex", "penguin", "antigravity"]);
     assert.equal(runtimeLink(reloaded.events).runtime, "antigravity");
   });
@@ -2555,7 +2606,9 @@ test("project switches leave the original run live and show its project indicato
         emit("message",{role:"user",turnId:body.session+":1",content:body.prompt});
       }}));
     };
-    q("#prompt").value="In alpha";q("#composer").requestSubmit()`);
+    q("#prompt").value="In alpha";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('q(".session-row.running") && q("[data-project=alpha] .project-running")?.textContent==="1 running"');
   await evaluate('q("#projects [data-project=beta]").click()');
   await until('q("#workspace-name").textContent==="Beta" && !q("#runtime").disabled');
@@ -2967,33 +3020,58 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   assert.match(await evaluate('q(\'[data-call-id="g"]\').innerText'), /findMe.*src[\s\S]*findMe[\s\S]*src\/index.js:2/);
   assert.match(await evaluate('q(\'[data-call-id="s"]\').textContent'), /Penguins[\s\S]*1 more argument hidden/);
   assert.doesNotMatch(await evaluate('q("#messages").textContent'), /hidden-input/);
-  await evaluate('window.sections=()=>Array.from(document.querySelectorAll(".panel-section:not([hidden]) > :first-child strong"), n=>n.firstChild.textContent)');
+  await evaluate(`window.sections=()=>Array.from(document.querySelectorAll(".panel-section:not([hidden])"), n=>n.querySelector("strong").firstChild.textContent);
+    window.chatWidth=q("main").offsetWidth; q("#activity-toggle").click()`);
   assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
-  await evaluate('document.querySelectorAll(".panel-section > summary").forEach(n=>n.click()); q(".panel-helpers summary").click()');
-  assert.match(await evaluate('q(".panel-helpers").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
+  assert.ok(await evaluate(`(() => {
+    const rect=q("#activity-panel").getBoundingClientRect(), anchor=q("#activity-toggle").getBoundingClientRect();
+    return q("main").offsetWidth===chatWidth && rect.top>=anchor.bottom && rect.top-anchor.bottom<12 &&
+      Math.abs(rect.right-anchor.right)<2 && rect.height<innerHeight*0.75;
+  })()`));
+  await evaluate('q("#messages").click()');
+  assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")'));
+  await evaluate('q("#activity-toggle").click(); q(".panel-section > summary").click(); q(".panel-helpers button").click()');
+  await until('q("#subagent-chat").open && q("#subagent-chat").innerText.includes("Found the entry point")');
+  assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('!q("#subagent-chat").open && document.activeElement===q("#activity-toggle")');
+  await evaluate('q("#activity-toggle").click()');
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".panel-links a"), a=>[a.href,a.target,a.firstChild.textContent,!!a.querySelector("img")])'),
     [["https://example.org/page", "_blank", "<img src=x>", false]]);
   await writeFile(join(project, "unrelated.txt"), "Project edit");
   await until('sections().includes("Changes")');
+  assert.deepEqual(await evaluate(`[".panel-section strong small",".panel-section .wb-plus",".panel-section .wb-minus"].map(s=>q(s).textContent)`),
+    ["project", "+1", "−0"]);
+  assert.ok(await evaluate('getComputedStyle(q(".panel-section .wb-plus")).color!==getComputedStyle(q(".panel-section .wb-minus")).color'));
   await evaluate('q("#activity-panel button.quiet-button").click()');
   await until('!q("#panel-diffs").hidden && q("#panel-diffs .wb-row")?.title === "unrelated.txt"');
   await evaluate('q("#tab-sidechat").click()');
   await until('sections().includes("Sidechat")');
-  await evaluate('q("#workbench-close").click(); q(".panel-section:nth-of-type(2) button").click()');
+  await evaluate('q("#workbench-close").click(); q("#activity-toggle").click(); q(".panel-section:nth-of-type(2) button").click()');
   await until('!q("#workbench").hidden && !q("#panel-sidechat").hidden');
   await evaluate('q("#workbench-close").click()');
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 700, deviceScaleFactor: 1, mobile: false });
   await until('q("#activity-panel").hidden');
   await evaluate('q("#workbench-toggle").click(); q("#activity-toggle").click()');
   assert.ok(await evaluate('!q("#activity-panel").hidden && q("#activity-panel").scrollWidth <= q("#activity-panel").clientWidth'));
-  await evaluate('q("#activity-close").click()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")');
+  await evaluate('q("#activity-toggle").click();q("#activity-close").click()');
   assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement === q("#activity-toggle")'));
 });
 
 test("live activity preserves disclosures, safe inputs, source identity and running helper order", threadBrowser, async t => {
   const { evaluate, until } = await threadPage(t, async create => { await create("Live activity"); });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent==="Live activity"');
+  assert.ok(await evaluate('q(".panel-sources").hidden'));
   await evaluate(`const original=window.fetch;
-    window.fetch=(path,opts)=>path!=="/api/run"?original(path,opts):new Response(new ReadableStream({start(c){
+    window.fetch=(path,opts)=>path.includes("/subagents/") ? (window.transcriptPath=path, Response.json({subagent:{
+      id:"2/x",name:"second",status:"completed",hasTranscript:true,truncated:true,entries:[
+        {kind:"task",text:"Check"},{kind:"user",text:"Next step"},
+        {kind:"tool",toolCallId:"nested",name:"grep",display:finalDisplay},
+        {kind:"assistant",text:"**All good**",reasoning:"Safe reasoning"}
+      ]}})) : path!=="/api/run"?original(path,opts):new Response(new ReadableStream({start(c){
       window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
       window.finish=()=>c.close();
       emit("started",{id:"live"});emit("turn_start",{turnId:"t",cause:"prompt"});
@@ -3003,21 +3081,44 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
       emit("tool_start",call);
       emit("agent_started",{id:"1",name:"first",task:"Read",prompt:"RAW"});
       emit("agent_finished",{id:"1",name:"first",status:"completed",summary:"Done",output:"RAW"});
-      emit("agent_started",{id:"2",name:"second",task:"Check",prompt:"RAW"});
+      emit("agent_started",{id:"2/x",turnId:"t",name:"second",task:"Check",prompt:"RAW"});
+      emit("model_usage",{contextWindow:1000,contextTokens:950,contextTokensSource:"reported"});
     }}));
-    q("#prompt").value="Check";q("#composer").requestSubmit()`);
-  await until('q(".tool-group[open] .tool-status") && q(".panel-helpers summary strong")?.textContent==="second"');
+    q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q(".tool-group[open] .tool-status") && q(".panel-helpers strong")?.textContent==="second"');
+  assert.ok(await evaluate(`!q(".panel-context").hidden && q(".panel-context [role=progressbar]").ariaValueNow==="95" &&
+    q(".panel-context [role=progressbar]").dataset.level==="critical" && q(".panel-context").textContent.includes("950 /")`));
+  await evaluate('q("#activity-toggle").click();q(".panel-section summary").click();q(".panel-helpers button").click()');
+  await evaluate(`emit("agent_delta",{id:"2/x",turnId:"t",text:"Checking now"});
+    window.nested = (type,display)=>emit("agent_event",{id:"2/x",turnId:"t",event:{type,data:{id:"nested",name:"grep",display,args:"RAW"}}});
+    nested("tool_start",call.display)`);
+  await until('q("#subagent-entries").innerText.includes("Checking now") && q("#subagent-entries .tool-status")?.dataset.state==="running"');
+  await evaluate('nested("tool_end",{...call.display,status:"completed"})');
+  await until('q("#subagent-entries .tool-status")?.dataset.state==="completed"');
+  assert.equal(await evaluate('document.querySelectorAll("#subagent-entries .tool-status").length'), 1);
+  assert.doesNotMatch(await evaluate('q("#subagent-chat").textContent'), /RAW/);
   await evaluate(`q(".tool-status summary").click(); q(".tool-group > summary").click();
     window.finalDisplay={...call.display,status:"completed",output:{text:"line 12"},
       sources:[{id:"s",host:"example.org",url:"https://example.org/"}]};
     emit("tool_end",{...call,display:finalDisplay});
     emit("message",{turnId:"t",role:"tool",toolCallId:"a",display:finalDisplay,content:"RAW"});
-    emit("agent_finished",{id:"2",name:"second",status:"completed",summary:"All good"})`);
-  await until('q(".tool-result") && q(".panel-helpers").textContent.includes("All good")');
+    emit("agent_finished",{id:"2/x",name:"second",status:"completed",hasTranscript:true,summary:"All good"})`);
+  await until('q("#subagent-entries .markdown strong")?.textContent==="All good"');
+  assert.ok(await evaluate(`transcriptPath.endsWith("/subagents/2%2Fx") && q("#subagent-entries .reasoning") && q("#subagent-entries .tool-group") &&
+    q("#subagent-entries").textContent.includes("Transcript shortened") && !q(".panel-sources").hidden`));
+  await evaluate('q("#subagent-chat button").click()');
   assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12"'));
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
   assert.doesNotMatch(await evaluate('q("#messages").textContent+q("#activity-panel").textContent'), /RAW/);
+  await evaluate(`emit("runtime_activity",{id:"more",display:{...finalDisplay,sources:
+    [1,2,3,4].map(id=>({id,host:"example.org",url:"https://example.org/"+id}))}})`);
+  await until('q(".panel-sources button").textContent==="Show all (5)"');
+  assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 3);
+  await evaluate('q("#activity-toggle").click();q(".panel-sources button").click()');
+  assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 5);
   await evaluate('emit("finished",{code:0});finish()');
 });
 
