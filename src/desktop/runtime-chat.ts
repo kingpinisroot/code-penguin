@@ -167,7 +167,8 @@ export async function runRuntimeChat(options: {
   if (uncertain) {
     send("log", "The last turn may have run before disconnecting. Check its effects before repeating any actions.");
     const last = session?.events.slice().reverse().find(({ type }) => type === "user");
-    if (last?.content === redactSecretsInString(options.prompt) && !await options.approve({ tool: "Repeat interrupted request",
+    // Full Access runs without prompts; the notice above still informs the user.
+    if (options.policy !== "full-access" && last?.content === redactSecretsInString(options.prompt) && !await options.approve({ tool: "Repeat interrupted request",
       args: {}, turn: 1, reason: "The previous request may already have run. Send it again?" })) {
       return { state: "cancelled" as const, code: 0 };
     }

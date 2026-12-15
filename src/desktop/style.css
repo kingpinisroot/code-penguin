@@ -1105,8 +1105,8 @@ dialog::backdrop { background: #08090bb8; }
 
 #permission-picker > summary { display: flex; align-items: center; gap: 5px; padding: 4px 7px; min-height: 30px; border-radius: 7px; font-size: 12px; list-style: none; }
 #permission-picker > summary:hover, #permission-picker[open] > summary { background: var(--raised); }
-#permission-picker[data-mode="full-access"] > summary > svg { color: var(--bad); }
-.permission-popover { grid-template-columns: 1fr; width: min(185px, 100%); gap: 2px; padding: 5px; }
+#permission-picker[data-full-access="true"] > summary > svg, #permission-picker[data-mode="full-access"] > summary > svg { color: var(--bad); }
+.permission-popover { grid-template-columns: 1fr; width: min(255px, 100%); gap: 2px; padding: 5px; }
 .permission-popover button { display: flex; align-items: center; gap: 8px; text-align: left; }
 .permission-popover button[aria-pressed="true"] { background: var(--raised); color: var(--accent); }
 .unified-picker { width: min(440px, 100%); }
@@ -1987,6 +1987,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .settings-detail h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-bottom: 12px; }
 .settings-detail .section-actions h2 { margin: 0; }
 .settings-detail .section-actions { flex-wrap: wrap; }
+.settings-detail .field-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: 13px; }
 .settings-detail p { margin-block: 6px 12px; font-size: 13px; }
 .settings-detail summary { font-weight: 500; margin-bottom: 10px; }
 .settings-links button { padding: 12px 8px; border-bottom-color: var(--stroke); color: var(--text); }

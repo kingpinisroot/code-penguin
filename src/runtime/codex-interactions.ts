@@ -86,24 +86,26 @@ export async function codexRequest(turn: RuntimeTurn, method: string, params: Rp
           status: "declined", output: "This command requires execution outside the selected sandbox." });
         return decision(false);
       }
-      return decision(await approve("Codex command", { command: params.command, cwd: params.cwd, kind: params.kind,
-        network: params.networkApprovalContext }, string(params.reason) || "Allow this command outside the sandbox?"));
+      // Full Access has no sandbox to step outside of, so the user already chose this.
+      return decision(true);
     }
     case "item/fileChange/requestApproval": {
       const targets = files.get(string(params.itemId));
       if (!active || params.grantRoot != null || turn.policy === "read-only" || !targets?.length) return decision(false);
-      if (turn.policy !== "full-access") {
-        for (const target of targets) {
-          const relative = path.relative(turn.cwd, path.resolve(turn.cwd, target));
-          if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !await turn.canEdit(target)) {
-            return decision(false);
-          }
+      // Full Access chose no file boundary: accept without a second prompt.
+      if (turn.policy === "full-access") return decision(true);
+      for (const target of targets) {
+        const relative = path.relative(turn.cwd, path.resolve(turn.cwd, target));
+        if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !await turn.canEdit(target)) {
+          return decision(false);
         }
       }
       return decision(await approve("Codex file changes", { paths: targets }, "Codex requested approval for file changes."));
     }
     case "item/permissions/requestApproval": {
       const permissions = active && await scopedPermissions(turn, params);
+      // Still scoped and validated above; Full Access only skips the prompt.
+      if (permissions && turn.policy === "full-access") return { permissions, scope: "turn" };
       const allowed = permissions && await approve("Codex permissions", permissions, string(params.reason) || "Grant for this turn only?");
       return { permissions: allowed ? permissions : {}, scope: "turn" };
     }

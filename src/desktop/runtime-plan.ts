@@ -12,8 +12,8 @@ import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { createRuntimeSandbox, DEFAULT_DENY_PATHS } from "../sandbox/manager.js";
 import type { DesktopPreferences } from "./server.js";
 import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, profileAdapter } from "./providers.js";
-import { derivePermissionPreset, isApprovalMode, isPermissionPreset, isShellMode, resolvePermissionPreset,
-  type ApprovalMode, type PermissionPreset, type ShellMode } from "./permissions.js";
+import { derivePermissionPreset, isApprovalMode, isPermissionPreset, isShellMode, requiresFullAccessConfirmation,
+  resolveEffectiveAccess, type ApprovalMode, type PermissionPreset, type ShellMode } from "./permissions.js";
 import { RequestError, record } from "./request.js";
 
 const options = ["provider", "model", "base-url", "permission-mode", "sandbox", "max-turns", "auto-continue"] as const;
@@ -149,25 +149,29 @@ export async function planRuntimeTurn(context: {
   }
   const requested = isChatRun && isPermissionPreset(input.permissionPreset) ? input.permissionPreset : undefined;
   const savedPreset = savedChat.permissionPreset ?? activePermissionPreset(runPrefs, config);
+  const fallback = permissionFallback(runPrefs, config);
+  const previousAccess = resolveEffectiveAccess(savedPreset, fallback);
   // Full Access removes the sandbox, so a request can only turn it on with an
   // explicit confirmation; a chat that already uses it keeps it.
-  if (requested === "full-access" && savedPreset !== "full-access" && input.confirmFullAccess !== true) {
-    throw new RequestError(400, "Confirm Full Access before enabling it for this chat.", "full_access_unconfirmed");
-  }
-  const baseline = resolvePermissionPreset(isChatRun ? savedPreset : activePermissionPreset(runPrefs, config),
-    permissionFallback(runPrefs, config));
+  const unconfirmed = () =>
+    new RequestError(400, "Confirm Full Access before enabling it for this chat.", "full_access_unconfirmed");
+  const baseline = resolveEffectiveAccess(isChatRun ? savedPreset : activePermissionPreset(runPrefs, config), fallback);
+  // Any requested preset that enables Full Access (including `custom` over a
+  // sandbox-off fallback) must be confirmed upfront before persisting on the chat,
+  // even if a slash command like /plan narrows the current turn.
+  if (requested !== undefined && input.confirmFullAccess !== true &&
+      requiresFullAccessConfirmation(resolveEffectiveAccess(requested, fallback), previousAccess)) throw unconfirmed();
   const overrides = {
-    sandbox: savedChat.permissionPreset ? undefined : runPrefs.defaults?.sandbox,
     "max-turns": runPrefs.defaults?.maxTurns, "auto-continue": runPrefs.defaults?.autoContinue,
     ...clientRunOptions(input.options, baseline),
   } as Record<string, unknown>;
   let permissionPreset: PermissionPreset | undefined;
-  let policy: RuntimePolicy = "workspace-write";
-  let presetApproval: ApprovalMode | undefined;
+  let policy: RuntimePolicy = baseline.policy;
+  let presetApproval: ApprovalMode | undefined = baseline.approval;
   if (isChatRun) {
     permissionPreset = requested ?? savedPreset;
-    const resolved = resolvePermissionPreset(permissionPreset, permissionFallback(runPrefs, config));
-    policy = resolved.shell === "off" ? "full-access" : resolved.shell;
+    const resolved = resolveEffectiveAccess(permissionPreset, fallback);
+    policy = resolved.policy;
     presetApproval = resolved.approval;
     if (requested) {
       // The composer preset is the user's choice for this run.
@@ -178,12 +182,19 @@ export async function planRuntimeTurn(context: {
       if (overrides["permission-mode"] === undefined) overrides["permission-mode"] = resolved.approval;
       if (overrides.sandbox === undefined) overrides.sandbox = resolved.shell;
     }
+  } else {
+    if (overrides["permission-mode"] === undefined) overrides["permission-mode"] = baseline.approval;
+    if (overrides.sandbox === undefined) overrides.sandbox = baseline.shell;
   }
   // Read-only commands narrow every runtime the same way, before any return.
   if (readOnlyCommand) overrides["permission-mode"] = "plan";
   const planned = overrides["permission-mode"] === "plan";
   if (planned) policy = "read-only";
   else if (isShellMode(overrides.sandbox)) policy = overrides.sandbox === "off" ? "full-access" : overrides.sandbox;
+  // Any requested preset that ends up without a sandbox (including `custom`
+  // over a sandbox-off fallback) needs the same confirmation as Full Access.
+  if (requested !== undefined && input.confirmFullAccess !== true &&
+      requiresFullAccessConfirmation({ isFullAccess: policy === "full-access" }, previousAccess)) throw unconfirmed();
   // The run's approval mode (Penguin delegates of an external lead ask exactly
   // when a Penguin lead would). A read-only run always plans.
   const approvalFor = (current: RuntimePolicy): ApprovalMode | undefined => current === "read-only" ? "plan"

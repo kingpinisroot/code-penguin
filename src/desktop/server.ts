@@ -69,7 +69,8 @@ import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog
 import { desktopTools } from "./agent-tools.js";
 import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
 import type { ShadowedSkill } from "../skills/codex.js";
-import { isPermissionPreset, resolvePermissionPreset } from "./permissions.js";
+import { isPermissionPreset, isShellMode, requiresFullAccessConfirmation, resolveEffectiveAccess,
+  resolvePermissionPreset } from "./permissions.js";
 export { desktopMcpServers, grantMcpServers, mcpServerScope, migrateMcpPreferences, storedMcpOAuth } from "./mcp-preferences.js";
 export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
 export { migrateSkillActivation, readSkillActivation } from "../skills/activation.js";
@@ -940,7 +941,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const input = await bodyOf(request);
         if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
         const fields = ["agent", "projectContext", "sandbox"].filter((field) => Object.hasOwn(input, field));
-        if (fields.length !== 1 || Object.keys(input).length !== 1) throw new RequestError(400, "Update one settings category at a time.");
+        const extraKeys = Object.keys(input).filter((key) => !fields.includes(key));
+        const allowedExtra = extraKeys.length === 0 || (fields[0] === "sandbox" && extraKeys.length === 1 && extraKeys[0] === "confirmFullAccess");
+        if (fields.length !== 1 || !allowedExtra) throw new RequestError(400, "Update one settings category at a time.");
         deleting = true;
         try {
           if (input.projectContext !== undefined) {
@@ -954,6 +957,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             await saveProjectContext(project.workspace, next);
           } else {
             const user = await readUserSettings(penguinHome);
+            let pendingSandboxOff = false;
+            let prevConfig: PenguinConfig | undefined;
             if (input.agent !== undefined) {
               try { user.agent = readRuntimeSettings({ ...user.agent, ...record(input.agent) }, undefined).agent; }
               catch (error) { throw new RequestError(400, (error as Error).message); }
@@ -962,10 +967,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               if (Object.keys(sandbox).some((key) => !["mode", "network", "denyPaths", "allowExternalMcp", "runtimeExecutables"].includes(key))) {
                 throw new RequestError(400, "Unknown sandbox setting.");
               }
+              pendingSandboxOff = sandbox.mode === "off";
+              if (pendingSandboxOff) prevConfig = await chatConfig(runWorkspace, runPrefs);
               user.sandbox = { ...user.sandbox, ...sandbox };
             }
-            try { await loadConfig({ penguinHome, overrides: user }); }
+            let validated: PenguinConfig;
+            try { validated = await loadConfig({ penguinHome, overrides: user }); }
             catch (error) { throw new RequestError(400, (error as Error).message); }
+            if (pendingSandboxOff && prevConfig) {
+              const nextConfig = { ...prevConfig, sandbox: validated.sandbox };
+              const prevAccess = resolveEffectiveAccess(activePermissionPreset(runPrefs, prevConfig), permissionFallback(runPrefs, prevConfig));
+              const nextAccess = resolveEffectiveAccess(activePermissionPreset(runPrefs, nextConfig), permissionFallback(runPrefs, nextConfig));
+              if ((prevConfig.sandbox?.mode !== "off" || requiresFullAccessConfirmation(nextAccess, prevAccess)) &&
+                  input.confirmFullAccess !== true) {
+                throw new RequestError(400, "Confirm Full Access before disabling the shell sandbox.", "full_access_unconfirmed");
+              }
+            }
             await saveUserConfig(penguinHome, user);
           }
         } finally { deleting = false; }
@@ -973,7 +990,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const config = await chatConfig(runWorkspace, runPrefs);
       const effective = readRuntimeSettings(config.agent, config.projectContext);
       const permissionPreset = activePermissionPreset(runPrefs, config);
-      const resolved = resolvePermissionPreset(permissionPreset, permissionFallback(runPrefs, config));
+      const fallback = permissionFallback(runPrefs, config);
+      const resolved = resolvePermissionPreset(permissionPreset, fallback);
       const mode = resolved.shell;
       const permissionMode = resolved.approval ?? "default";
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, permissionMode === "plan", mode);
@@ -984,11 +1002,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, {
         ...effective, autonomyRanges: AUTONOMY_RANGES, core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
         projectId: project?.id, projectWorkspace: project?.workspace ?? null,
-        sandbox: { mode, desktopMode: runPrefs.defaults?.sandbox ?? "", permissionPreset, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
+        sandbox: { mode, customSandbox: fallback.shell, desktopMode: runPrefs.defaults?.sandbox ?? "", permissionPreset, effectiveMode, network: config.sandbox?.network ?? "blocked", effectiveNetwork,
           denyPaths: config.sandbox?.denyPaths ?? [], readPaths: config.sandbox?.readPaths ?? [],
           allowExternalMcp: config.sandbox?.allowExternalMcp ?? false,
           runtimeExecutables: config.sandbox?.runtimeExecutables ?? [],
-          externalMcpEnabled, permissionMode, workspace: runWorkspace, diagnostic,
+          externalMcpEnabled, permissionMode, workspace: runWorkspace, diagnostic, isFullAccess: effectiveMode === "off",
           enforcement: sandbox.enforcement(),
           httpMcpEnforcement: externalMcpEnabled ? sandbox.applicationNetworkEnforcement() : null },
       });
@@ -1419,11 +1437,35 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         // Saved defaults that remove the shell sandbox apply to every later
         // chat, so turning them on takes the same confirmation as a chat.
         const savedDefaults = settings.preferences.get(activeWorkspace).defaults;
-        const enablesFullAccess = (update.kind === "permissionPreset" && update.preset === "full-access" &&
-            savedDefaults?.permissionPreset !== "full-access") ||
-          (update.kind === "desktopSandbox" && update.sandbox === "off" && savedDefaults?.sandbox !== "off");
-        if (enablesFullAccess && update.confirmFullAccess !== true) {
-          throw new RequestError(400, "Confirm Full Access before saving it as the default.", "full_access_unconfirmed");
+        if (update.kind === "permissionPreset" || update.kind === "desktopSandbox" ||
+            (update.kind === "defaults" && update.permission !== undefined)) {
+          // Compare effective access: a `custom` preset over a sandbox-off
+          // fallback, or relaxing legacy permission from `plan` under `sandbox: off`,
+          // is Full Access too.
+          const accessConfig = config ?? await chatConfig(activeWorkspace, activePrefs);
+          const prevFallback = permissionFallback(activePrefs, accessConfig);
+          const prevPreset = activePermissionPreset(activePrefs, accessConfig);
+          const prevAccess = resolveEffectiveAccess(prevPreset, prevFallback);
+          let nextAccess = prevAccess;
+          if (update.kind === "permissionPreset") {
+            if (isPermissionPreset(update.preset)) nextAccess = resolveEffectiveAccess(update.preset, prevFallback);
+          } else if (update.kind === "desktopSandbox") {
+            if (isShellMode(update.sandbox)) nextAccess = resolveEffectiveAccess(prevPreset, { ...prevFallback, shell: update.sandbox });
+          } else if (update.kind === "defaults" && typeof update.permission === "string") {
+            const nextPrefs: DesktopPreferences = {
+              ...activePrefs,
+              defaults: { ...activePrefs.defaults, permission: update.permission },
+            };
+            nextAccess = resolveEffectiveAccess(
+              activePermissionPreset(nextPrefs, accessConfig),
+              permissionFallback(nextPrefs, accessConfig),
+            );
+          }
+          const enablesFullAccess = requiresFullAccessConfirmation(nextAccess, prevAccess) ||
+            (update.kind === "desktopSandbox" && update.sandbox === "off" && savedDefaults?.sandbox !== "off");
+          if (enablesFullAccess && update.confirmFullAccess !== true) {
+            throw new RequestError(400, "Confirm Full Access before saving it as the default.", "full_access_unconfirmed");
+          }
         }
         let skillChoice: { id: string; enabled: boolean; revision?: string } | undefined;
         if (["skill", "toggleSkill", "removeSkill"].includes(String(update.kind))) {
@@ -1514,8 +1556,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const config = await chatConfig(activeWorkspace, activePrefs);
       const installed = await pluginRegistry.list();
       const selectedModel = modelSelection(config, prefs);
-      const permissionPreset = activePermissionPreset(prefs, config);
-      const resolvedPermission = resolvePermissionPreset(permissionPreset, permissionFallback(prefs, config));
+      const permissionPreset = activePermissionPreset(activePrefs, config);
+      const permissionFallbackShell = permissionFallback(activePrefs, config);
+      const resolvedPermission = resolvePermissionPreset(permissionPreset, permissionFallbackShell);
       const selectedProfile = prefs.providers?.find((item) => item.id === selectedModel.provider);
       const selectedPreference = modelPreference(selectedProfile, selectedModel.model);
       const inventory = await inventoryFor(config, installed, activeWorkspace, activePrefs);
@@ -1560,6 +1603,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           cliProvider: config.model?.provider, cliModel: config.model?.name,
           permission: resolvedPermission.approval,
           sandbox: resolvedPermission.shell,
+          customSandbox: permissionFallbackShell.shell,
           maxTurns: prefs.defaults?.maxTurns || String(config.maxTurns ?? 50),
           autoContinue: prefs.defaults?.autoContinue || String(config.autoContinue ?? 0),
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
@@ -2071,7 +2115,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments: session.attachments,
           readOnlyCommand: false, isChatRun: true, key: settings.preferences?.key });
         if (plan.policy === "full-access" && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
-          throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.");
+          throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.", "full_access_unconfirmed");
         }
         const inventory = runtime.mcp === "shared-https"
           ? await inventoryFor(config, await pluginRegistry.list(), runWorkspace, runPrefs) : undefined;
@@ -2103,8 +2147,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       deleting = true;
       try {
         const session = await sessionById(permissionRoute[1]);
-        if (preset === "full-access" && confirmFullAccess !== true &&
-            chatSettings(session.events).permissionPreset !== "full-access") {
+        // Compare effective access: `custom` over a sandbox-off fallback is Full Access too.
+        const { runPrefs, runWorkspace } = chatContext(undefined, session);
+        const config = await chatConfig(runWorkspace, runPrefs);
+        const fallback = permissionFallback(runPrefs, config);
+        const prevAccess = resolveEffectiveAccess(chatSettings(session.events).permissionPreset ??
+          activePermissionPreset(runPrefs, config), fallback);
+        const nextAccess = resolveEffectiveAccess(preset, fallback);
+        if (requiresFullAccessConfirmation(nextAccess, prevAccess) && confirmFullAccess !== true) {
           throw new RequestError(400, "Confirm Full Access before enabling it for this chat.", "full_access_unconfirmed");
         }
         const release = await claimSession(session.id, randomUUID());
@@ -2424,7 +2474,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       await planRuntimeTurn({ runtime, input: planInput, config, runPrefs, savedChat, requestedSession, runWorkspace,
         workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments, readOnlyCommand, isChatRun,
         key: settings.preferences?.key });
-    if (handoffFrom && policy === "full-access" && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
+    const handoffFullAccess = policy === "full-access" ||
+      (permissionPreset !== undefined && resolveEffectiveAccess(permissionPreset, permissionFallback(runPrefs, config)).isFullAccess);
+    if (handoffFrom && handoffFullAccess && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
       throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.", "full_access_unconfirmed");
     }
     const runMemory = memoryForProject(project, runWorkspace);

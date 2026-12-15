@@ -197,3 +197,31 @@ test("a prompt to Penguin from a vendor segment hands off and answers natively i
   assert.match((await mismatch.json()).error, /original workspace/);
   assert.ok(moved);
 });
+
+test("switching runtimes into Full Access reports full_access_unconfirmed until confirmed", { timeout: 30_000 }, async (t) => {
+  const { home, workspace, request, chat } = await setup(t);
+  const session = await chat(workspace, "fixture");
+  await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: "full-access" } });
+  const route = `/api/sessions/${session.id}/runtime`;
+  const runtimeSelection = { model: "fixture-codex", effort: "low" };
+  // Inherited Full Access, an unconfirmed request, and a confirmation without
+  // the explicit preset are all refused with the same machine-readable code.
+  for (const body of [{}, { permissionPreset: "full-access" }, { confirmFullAccess: true }]) {
+    const response = await request(route, { runtime: "codex", runtimeSelection, ...body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).code, "full_access_unconfirmed", JSON.stringify(body));
+  }
+  const saved = await loadSession({ id: session.id, penguinHome: home });
+  assert.deepEqual(saved.runtimeSegments.map(({ runtime }) => runtime), ["penguin"]);
+  const switched = await request(route, { runtime: "codex", runtimeSelection, permissionPreset: "full-access", confirmFullAccess: true });
+  assert.equal(switched.status, 200, await switched.clone().text());
+  const payload = await switched.json();
+  assert.deepEqual(payload.runtimeSegments.map(({ runtime }) => runtime), ["penguin", "codex"]);
+  assert.equal(payload.settings.permissionPreset, "full-access");
+
+  // Two-step bypass check: handing off a Full Access chat with /plan still requires
+  // explicit `permissionPreset: "full-access"` and `confirmFullAccess: true`.
+  const planBypass = await request("/api/run", { projectId: "fixture", session: session.id, runtime: "penguin", prompt: "/plan check" });
+  assert.equal(planBypass.status, 400);
+  assert.equal((await planBypass.json()).code, "full_access_unconfirmed");
+});

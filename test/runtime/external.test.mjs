@@ -292,6 +292,15 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       assert.equal(repeat.at(-1).data.stopped, true);
       assert.ok(repeat.some(({ type, data }) => type === "approval" && data.tool === "Repeat interrupted request"));
       assert.equal(idOf(repeat), undefined);
+      // Full Access repeats without the prompt but still shows the notice.
+      const permission = `/api/sessions/${session}/permission`;
+      assert.equal((await request(permission, { preset: "full-access", confirmFullAccess: true })).status, 200);
+      const repeatFull = await run({ prompt: "Disconnect", session }, async ({ type, data }) => {
+        assert.ok(type !== "approval", `unexpected approval: ${data?.tool}`);
+      });
+      assert.ok(repeatFull.some(({ type, data }) => type === "log" && /may have run before disconnecting/.test(data)));
+      assert.equal(repeatFull.at(-1).data.code, 1);
+      assert.equal((await request(permission, { preset: "read-only" })).status, 200);
       const recovered = await run({ prompt: "Recover", session });
       assert.equal(recovered.at(-1).data.code, 0);
       const route = `/api/sessions/${session}/runtime`;

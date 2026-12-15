@@ -69,18 +69,30 @@ test("workspace-write enforces containment, requires locations for edits and app
   assert.equal(chosen(await acpPermission(auto, declined.turn, request({ kind: "execute" }), active)), "reject");
 });
 
-test("allow_always needs Full Access and an explicit remembered decision; inactive turns cancel", async () => {
+test("allow_always is denied in restricted sessions, auto-selected under Full Access; inactive turns cancel", async () => {
   const always = { sessionId: "s", toolCall: { kind: "edit", locations: [{ path: "/outside" }] },
     options: [{ optionId: "allow", kind: "allow_always" }, { optionId: "deny", kind: "reject_always" }] };
-  const restricted = permissionTurn("workspace-write", { interact: async () => ({ allow: true, remember: true }) });
-  assert.equal(chosen(await acpPermission(profile(), restricted.turn, { ...always, toolCall: { kind: "edit", locations: [{ path: "/work/a" }] } },
-    () => true)), "deny");
-  const once = permissionTurn("full-access", { interact: async () => ({ allow: true }) });
-  assert.equal(chosen(await acpPermission(profile(), once.turn, always, () => true)), "deny");
+  const inside = { ...always, toolCall: { kind: "edit", locations: [{ path: "/work/a" }] } };
+  const readAlways = { ...always, toolCall: { kind: "read", locations: [{ path: "/work/a" }] } };
+  for (const policy of ["workspace-write", "read-only"]) {
+    const seen = [];
+    const restricted = permissionTurn(policy, { interact: async (value) => { seen.push(value); return { allow: true, remember: true }; } });
+    for (const params of [inside, readAlways]) {
+      assert.equal(chosen(await acpPermission(profile(), restricted.turn, params, () => true)), "deny", policy);
+    }
+    assert.equal(seen.length, 0, policy);
+    assert.equal(restricted.asked.length, 0, policy);
+  }
   const seen = [];
-  const remember = permissionTurn("full-access", { interact: async (value) => { seen.push(value); return { allow: true, remember: true }; } });
+  const remember = permissionTurn("full-access", { interact: async (value) => { seen.push(value); return { allow: false }; } });
   assert.equal(chosen(await acpPermission(profile(), remember.turn, always, () => true)), "allow");
-  assert.equal(seen[0].kind, "permission");
+  assert.equal(seen.length, 0, "Full Access selects allow_always without an interaction");
+  assert.equal(remember.asked.length, 0);
+  assert.equal(chosen(await acpPermission(profile(), remember.turn, always, () => false)), "cancelled");
+  const stopped = new AbortController();
+  stopped.abort();
+  assert.equal(chosen(await acpPermission(profile(), { ...remember.turn, signal: stopped.signal }, always, () => true)), "cancelled");
+  assert.equal(seen.length, 0);
   const full = permissionTurn("full-access");
   assert.equal(chosen(await acpPermission(profile(), full.turn, request({ kind: "execute" }), () => true)), "once");
   assert.equal(full.asked.length, 0);

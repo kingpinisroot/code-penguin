@@ -2,6 +2,8 @@
 // renderer. A preset is UI shorthand for an approval mode plus a shell
 // isolation mode; the resolved values are what a run actually receives.
 
+import type { RuntimePolicy } from "../runtime/agent.js";
+
 export const PERMISSION_PRESETS = ["read-only", "workspace-write", "full-access", "custom"] as const;
 export type PermissionPreset = typeof PERMISSION_PRESETS[number];
 export type ApprovalMode = "default" | "plan" | "accept-edits" | "bypass";
@@ -63,4 +65,41 @@ export function resolvePermissionPreset(
     default:
       return { preset, approval: fallback.approval, shell: fallback.shell ?? "workspace-write" };
   }
+}
+
+/** What a preset actually grants once resolved, including the runtime policy. */
+export interface EffectiveAccess {
+  preset: PermissionPreset;
+  policy: RuntimePolicy;
+  approval: ApprovalMode | undefined;
+  shell: ShellMode;
+  isFullAccess: boolean;
+}
+
+/**
+ * Resolve a preset into its effective access. A `custom` preset whose shell
+ * fallback is `off` is Full Access, exactly like the explicit preset.
+ */
+export function resolveEffectiveAccess(
+  preset: PermissionPreset,
+  fallback: { approval?: ApprovalMode; shell?: ShellMode } = {},
+): EffectiveAccess {
+  const resolved = resolvePermissionPreset(preset, fallback);
+  const policy: RuntimePolicy = resolved.shell === "off" ? "full-access" : resolved.shell;
+  return { ...resolved, policy, isFullAccess: policy === "full-access" };
+}
+
+/**
+ * Whether moving to `next` access removes the sandbox and so needs an explicit
+ * confirmation. Staying on Full Access needs none, except across a runtime
+ * handoff, which always confirms it for the new runtime.
+ */
+export function requiresFullAccessConfirmation(
+  next: Pick<EffectiveAccess, "isFullAccess">,
+  previous: Pick<EffectiveAccess, "isFullAccess"> | undefined,
+  handoff = false,
+): boolean {
+  if (!next.isFullAccess) return false;
+  if (handoff) return true;
+  return !previous?.isFullAccess;
 }

@@ -39,6 +39,7 @@ const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
   boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0, stopDeleting: null,
   selected: null, agents: new Map(), agentHistory: [],
+  permissionConfirmedFullAccess: false,
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
@@ -85,6 +86,13 @@ function notice(message) {
 }
 
 let runtimeSettings;
+let savingDefaultPermission = false;
+
+function syncDefaultPermission() {
+  const select = $("default-permission-preset");
+  select.value = defaultPermissionPreset();
+  select.disabled = !state.boot?.native || !runtimeSettings || settingsBusy() || savingDefaultPermission;
+}
 
 function runtimeSettingsPath(probe = false) {
   const params = new URLSearchParams();
@@ -134,6 +142,14 @@ function renderRuntimeSettings(data) {
   $("core-prompt-version").textContent = `Protected core prompt v${data.core.version}`;
   $("core-prompt").textContent = data.core.text;
   $("runtime-project-folder").textContent = data.projectWorkspace ?? "Choose a project folder to save project behavior.";
+  const prevCustom = state.boot?.defaults?.customSandbox;
+  if (data.sandbox.customSandbox && state.boot?.defaults) state.boot.defaults.customSandbox = data.sandbox.customSandbox;
+  if ((data.sandbox.permissionPreset && data.sandbox.permissionPreset !== defaultPermissionPreset()) ||
+      (data.sandbox.customSandbox && data.sandbox.customSandbox !== prevCustom)) {
+    if (data.sandbox.permissionPreset) state.boot.preferences.defaults.permissionPreset = data.sandbox.permissionPreset;
+    renderPermission();
+  }
+  syncDefaultPermission();
   const { effectiveMode, effectiveNetwork, permissionMode, httpMcpEnforcement } = data.sandbox;
   const isolation = { "workspace-write": "Workspace write", "read-only": "Read-only workspace", off: "Host execution" };
   const approval = modeOptions.find(([value]) => value === permissionMode)?.[1] ?? permissionMode;
@@ -539,6 +555,7 @@ function syncControls() {
   guidance.show();
   // Shared configuration must wait for all conversations to finish.
   const settingsLocked = settingsBusy() || !booted;
+  syncDefaultPermission();
   $("reset-prompt").disabled = settingsLocked;
   // Rename, details, export and Stop and delete stay usable during a run.
   const runSafeLocked = operating || (state.busy && !runActive) || !booted;
@@ -555,7 +572,7 @@ function syncControls() {
   $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
   $("runtime").disabled = runLocked;
-  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
+  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked || Boolean(permissionSave);
   for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
   for (const control of document.querySelectorAll("[data-variant-step]")) {
     const boundary = control.hasAttribute("data-variant-boundary");
@@ -2104,7 +2121,7 @@ function renderChat() {
 function selectSession(session) {
   if (state.session?.id !== session.id) {
     state.permission = session.settings?.permissionPreset;
-    renderPermission();
+    state.permissionConfirmedFullAccess = false;
     const prompt = $("prompt");
     if (prompt.value) state.drafts.set(composerKey(), prompt.value);
     else state.drafts.delete(composerKey());
@@ -2201,6 +2218,7 @@ function resetChat(previousKey = composerKey()) {
   closeMentions();
   state.session = null;
   state.permission = undefined;
+  state.permissionConfirmedFullAccess = false;
   renderPermission();
   state.liveModel = null;
   $("prompt").value = state.drafts.get(composerKey()) ?? "";
@@ -2213,8 +2231,9 @@ function resetChat(previousKey = composerKey()) {
   syncControls();
 }
 
-function modal(title, action, submit, fields = [], description) {
+function modal(title, action, submit, fields = [], description, closedBy = "closerequest") {
   const form = $("dialog-form");
+  $("dialog").closedBy = closedBy;
   $("dialog-title").textContent = title;
   $("confirm").textContent = action;
   $("confirm").classList.remove("thread-delete");
@@ -3747,7 +3766,7 @@ async function stream(path, input, event) {
 const permissionPresets = [
   ["read-only", "Read Only", "shield", "Reads only. Writes are blocked by the runtime sandbox."],
   ["workspace-write", "Workspace Write", "edit", "No approvals. Writes stay inside the workspace."],
-  ["full-access", "Full Access", "warning", "No approvals and no sandbox. Everything is allowed."],
+  ["full-access", "Full Access", "warning", "No sandbox and no routine approval prompts. Penguin keeps core safety guards."],
   ["custom", "Custom", "adjustments", "Use the saved runtime defaults."],
 ];
 
@@ -3764,55 +3783,85 @@ function permissionShell(preset) {
   if (preset === "read-only") return "read-only";
   if (preset === "workspace-write") return "workspace-write";
   if (preset === "full-access") return "off";
-  return state.boot?.defaults?.sandbox || "workspace-write";
+  return state.boot?.defaults?.customSandbox || state.boot?.preferences?.defaults?.sandbox || state.boot?.defaults?.sandbox || "workspace-write";
 }
+
+$("default-permission-preset").onchange = ({ currentTarget: select }) => {
+  const prev = defaultPermissionPreset();
+  const next = select.value;
+  const full = permissionShell(next) === "off";
+  const saveDefault = async (confirmed = false) => {
+    savingDefaultPermission = true;
+    select.disabled = true;
+    try {
+      await request("/api/preferences", "PUT", {
+        kind: "permissionPreset", preset: next, ...(confirmed ? { confirmFullAccess: true } : {}),
+      });
+      state.boot.preferences.defaults.permissionPreset = next;
+      if (runtimeSettings) runtimeSettings.sandbox.permissionPreset = next;
+      renderPermission();
+      await loadRuntimeSettings().catch((error) => notice(error.message));
+    } catch (error) {
+      select.value = prev;
+      notice(error.message);
+    } finally {
+      savingDefaultPermission = false;
+      syncDefaultPermission();
+    }
+  };
+  if (full && permissionShell(prev) !== "off") {
+    // Keep the saved choice visible on every dismissal, including Escape and backdrop clicks.
+    select.value = prev;
+    modal("Enable Full Access by default?", "Enable Full Access", () => saveDefault(true), [],
+      "New chats across all runtimes will start without a sandbox or routine approval prompts. Native Penguin keeps its core safety guards. Existing chats keep their saved permissions.", "any");
+    return;
+  }
+  void saveDefault(false);
+};
 
 let permissionSave;
 
-async function persistPermissionPreset(preset) {
-  if (state.boot?.preferences?.defaults) state.boot.preferences.defaults.permissionPreset = preset;
-  // Full Access is only chosen through its confirmation dialog; the server
-  // refuses to enable it without this flag.
-  const confirmation = preset === "full-access" ? { confirmFullAccess: true } : {};
+async function persistPermissionPreset(preset, confirmedFullAccess = false) {
   const session = state.session;
-  const task = (async () => {
-    if (state.boot?.native) {
-      try { await request("/api/preferences", "PUT", { kind: "permissionPreset", preset, ...confirmation }); }
-      catch (error) { notice(error.message); }
-    }
-    if (!session?.id) return;
-    try {
-      await request(`/api/sessions/${session.id}/permission`, "PATCH", { preset, ...confirmation });
-      session.settings = { ...session.settings, permissionPreset: preset };
-    } catch (error) { notice(error.message); }
-  })();
-  permissionSave = task;
-  await task;
-  if (permissionSave === task) permissionSave = undefined;
+  const previous = state.permission;
+  state.permission = preset;
+  state.permissionConfirmedFullAccess = !session?.id && Boolean(confirmedFullAccess);
+  if (!session?.id) return;
+  try {
+    await request(`/api/sessions/${session.id}/permission`, "PATCH", {
+      preset, ...(confirmedFullAccess ? { confirmFullAccess: true } : {}),
+    });
+    session.settings = { ...session.settings, permissionPreset: preset };
+  } catch (error) {
+    if (state.session === session) state.permission = previous;
+    notice(error.message);
+  }
 }
 
 function permissionNote(preset) {
   const runtime = activeRuntime();
-  const shell = { "read-only": "Read-only shell", "workspace-write": "Workspace write shell", off: "Host shell (no sandbox)" }[permissionShell(preset)]
-    ?? "Workspace write shell";
+  if (permissionShell(preset) === "off") {
+    switch (runtime) {
+      case "codex": return "Codex runs without a sandbox (danger-full-access) and approves tool requests automatically.";
+      case "opencode": return "OpenCode keeps its own rules and Penguin allows ACP permission requests automatically. No OS sandbox.";
+      case "antigravity": return "Antigravity runs without a sandbox (--dangerously-skip-permissions) and allows ACP tool permissions automatically.";
+      case "claude": return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
+      default: return "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.";
+    }
+  }
   if (runtime === "codex") {
     if (preset === "custom") return "Codex uses its configured sandbox.";
-    return preset === "read-only" ? "Codex sandbox: read-only."
-      : preset === "workspace-write" ? "Codex sandbox: workspace-write."
-      : "Codex sandbox: full access (no sandbox).";
+    return preset === "read-only" ? "Codex sandbox: read-only." : "Codex sandbox: workspace-write.";
   }
   if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
-    const mode = permissionShell(preset);
-    return permissionNote(mode === "off" ? "full-access" : mode);
+    return permissionNote(permissionShell(preset));
   }
   if (runtime === "opencode") {
-    if (preset === "full-access") return "OpenCode keeps its own rules. Penguin allows each ACP request once. No OS sandbox.";
     const gate = "OpenCode forces tools to ask Penguin through ACP. No OS sandbox. ";
     return gate + (preset === "read-only" ? "Plan mode limits access to workspace reads and approved fetches."
       : "Build mode allows workspace reads and edits. Commands, fetches and other tools need approval.");
   }
   if (runtime === "claude") {
-    if (preset === "full-access") return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
     const gate = "Penguin checks Claude Code’s can_use_tool requests. No OS sandbox. ";
     return gate + (preset === "read-only" ? "Plan mode blocks edits and shell commands. Network tools need approval."
       : "Default mode allows workspace reads and edits. Shell, network and MCP tools need approval.");
@@ -3820,11 +3869,17 @@ function permissionNote(preset) {
   if (runtime === "antigravity") {
     if (preset === "custom") return "Antigravity uses its configured permissions.";
     return preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed."
-      : preset === "workspace-write" ? "Antigravity: tool permissions are limited to the workspace."
-      : "Antigravity: no sandbox; every tool permission is allowed.";
+      : "Antigravity: tool permissions are limited to the workspace.";
   }
+  const shell = preset === "read-only" ? "Read-only shell" : "Workspace write shell";
   return preset === "custom" ? "Uses permissions.mode and sandbox.mode from configuration."
     : `No approval prompts. Shell isolation: ${shell}.`;
+}
+
+function fullAccessWarning() {
+  return providerRuntime()
+    ? "This turns off shell isolation and routine approval prompts for this chat. Penguin’s core safety guards remain active."
+    : `Penguin will run ${runtimeNames[activeRuntime()]} without sandbox or approval restrictions in this chat. ${permissionNote("full-access")}`;
 }
 
 function renderPermission() {
@@ -3832,35 +3887,44 @@ function renderPermission() {
   const picker = $("permission-picker");
   const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
   $("permission-label").textContent = label;
-  picker.firstElementChild.setAttribute("aria-label", "Permissions for the next run: " + label);
+  picker.firstElementChild.setAttribute("aria-label", "Permissions for this chat: " + label);
   if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
   $("permission-icon").setAttribute("href", `#i-${symbol}`);
   picker.dataset.mode = active;
+  picker.dataset.fullAccess = String(permissionShell(active) === "off");
   picker.firstElementChild.title = providerRuntime() ? description : permissionNote(active);
 
-  const apply = (id) => {
+  const apply = (id, confirmedFullAccess = false) => {
     if (pendingHandoff()) pendingHandoff().permission = id;
     else {
-      state.permission = id;
-      void persistPermissionPreset(id);
+      const save = persistPermissionPreset(id, confirmedFullAccess);
+      if (state.session?.id) {
+        permissionSave = save.finally(() => {
+          permissionSave = undefined;
+          renderPermission();
+        });
+      }
     }
     renderPermission();
     picker.firstElementChild.focus();
   };
   const choose = (id) => {
     picker.open = false;
-    if (state.busy) return;
-    if (!pendingHandoff() && permissionShell(id) === "off" && active !== id) {
-      modal("Enable Full Access?", "Enable Full Access", () => apply(id), [],
-        `This allows ${runtimeNames[activeRuntime()]} to run anything on your computer without approval or sandbox restrictions. ${permissionNote(id)}`);
+    if (state.busy || state.operation || permissionSave) return;
+    const targetSession = state.session;
+    const targetRuntime = activeRuntime();
+    if (!pendingHandoff() && permissionShell(id) === "off" && permissionShell(active) !== "off") {
+      modal("Enable Full Access?", "Enable Full Access", () => {
+        if (state.session === targetSession && activeRuntime() === targetRuntime) apply(id, true);
+      }, [], fullAccessWarning(), "any");
       return;
     }
-    apply(id);
+    apply(id, permissionShell(id) === "off" && state.permissionConfirmedFullAccess);
   };
 
   const controls = permissionPresets.filter(([id]) => id === "custom" || runtimeInfo()?.policies.includes(id)).map(([id, label, symbol]) => {
     const control = button("", () => choose(id), "quiet-button");
-    control.disabled = state.busy || state.operation;
+    control.disabled = state.busy || state.operation || Boolean(permissionSave);
     control.dataset.permission = id;
     control.setAttribute("aria-pressed", String(id === active));
     control.title = providerRuntime() ? permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "" : permissionNote(id);
@@ -3877,8 +3941,8 @@ function renderPermission() {
     security.focus();
   }, "quiet-button permission-configure");
   const note = el("p", permissionNote(active), "permission-note");
-  if (active === "full-access") note.classList.add("permission-danger");
-  $("permission-mode").replaceChildren(...controls, note, configure);
+  if (permissionShell(active) === "off") note.classList.add("permission-danger");
+  $("permission-mode").replaceChildren(...controls, note, el("small", "Applies to this chat", "muted"), configure);
 }
 
 function switchRuntime(next) {
@@ -3887,7 +3951,10 @@ function switchRuntime(next) {
   closeMentions();
   const session = state.session;
   const reverting = session?.runtime === next;
-  if (!session) state.draftRuntime = next;
+  if (!session) {
+    if (next !== activeRuntime()) state.permissionConfirmedFullAccess = false;
+    state.draftRuntime = next;
+  }
   else if (reverting) {
     state.catalog = pendingHandoff()?.originalCatalog;
     handoffs.delete(session.id);
@@ -3957,8 +4024,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   // A pending permission change holds the session lease briefly; wait for it
   // instead of racing the run and receiving a 409.
   const owner = currentView;
+  const requestedPreset = activePermissionPreset();
   if (permissionSave) await permissionSave;
-  if (owner !== currentView) return;
+  // A rejected change may have restored a more permissive preset.
+  if (owner !== currentView || requestedPreset !== activePermissionPreset()) return;
   const projectId = state.session?.projectId ?? activeProject()?.id;
   if (state.busy || state.operation || state.picking || effort.saving || !projectId) return;
   const runtime = activeRuntime();
@@ -3966,11 +4035,13 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const handoff = pendingHandoff();
   if (handoff && (continueSession || Number.isInteger(regenerateAt)))
     return notice("Send a new message to hand off, or switch back to continue this chat.");
-  const full = handoff && permissionShell(activePermissionPreset()) === "off";
-  if (full && !confirmed) {
+  const full = handoff && permissionShell(requestedPreset) === "off";
+  const needsDraftConfirm = !state.session && !handoff && permissionShell(requestedPreset) === "off"
+    && !state.permissionConfirmedFullAccess && permissionShell(defaultPermissionPreset()) !== "off";
+  if ((full || needsDraftConfirm) && !confirmed) {
     modal("Enable Full Access?", "Enable Full Access", () => {
       if (currentView === owner && activeRuntime() === runtime) void runChat(prompt, false, undefined, true);
-    }, [], "Allow " + info.label + " to run without sandbox restrictions in this chat?");
+    }, [], fullAccessWarning(), "any");
     return;
   }
   const view = currentView;
@@ -3994,7 +4065,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const reasoningKey = composerKey();
   if (handoff && providerRuntime() && options.provider && options.model)
     runtimeSelection = { provider: options.provider, model: options.model, effort: reasoning };
-  const permission = full ? "full-access" : activePermissionPreset();
+  const permission = full ? "full-access" : requestedPreset;
+  const confirmFullAccess = confirmed === true || state.permissionConfirmedFullAccess === true;
   const attachments = continueSession ? [] : pendingAttachments();
   let draftKey = composerKey();
   const acceptAttachments = () => {
@@ -4214,7 +4286,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       permissionPreset: permission,
-      ...(permission === "full-access" ? { confirmFullAccess: true } : {}),
+      ...(confirmFullAccess ? { confirmFullAccess: true } : {}),
       options,
     }, ({ type, data, at }) => {
       if (type === "agent_delta" || type === "agent_event") {
@@ -4263,6 +4335,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           view.session = data.session;
           view.sessionId = data.session.id;
           state.session = data.session;
+          state.permissionConfirmedFullAccess = false;
           inheritDraft();
           $("breadcrumb").textContent = displayText(data.session.title);
           $("chat-actions").hidden = state.view !== "chat";
@@ -4295,6 +4368,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           state.sessions.unshift({ id: data, title: view.session.title, updatedAt: Date.now() });
         if (!visible()) { renderSessions(); syncControls(); return; }
         state.session = view.session;
+        state.permissionConfirmedFullAccess = false;
         renderSessions();
         $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
@@ -4575,7 +4649,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         view.session = await request(`/api/sessions/${view.sessionId}`);
         if (visible()) {
           state.session = view.session;
-          if (handoff) state.permission = view.session.settings?.permissionPreset;
+          state.permission = view.session.settings?.permissionPreset;
+          state.permissionConfirmedFullAccess = false;
         }
         if (visible() && sessionRuntime() && sent) {
           vendorDrafts.delete(vendorKey());
@@ -4831,6 +4906,7 @@ $("defaults").onsubmit = async (event) => {
     await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
     state.selected = null;
     state.permission = undefined;
+    state.permissionConfirmedFullAccess = false;
     renderBoot();
     await loadRuntimeSettings();
     notice("Run defaults saved.");

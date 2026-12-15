@@ -117,6 +117,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
       ["interface", "agent", "models", "integrations", "workspace", "security"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
+    assert.ok(await evaluate('document.querySelector("#default-permission-preset").disabled'));
     assert.match(await status("sandbox-mcp-status"), /Configured MCP integrations are allowed/);
     await evaluate('document.querySelector("#probe-sandbox").click()');
     await waitFor(async () => (await status("sandbox-diagnostic")).includes("Full enforcement verified"), "successful probe");
@@ -599,8 +600,11 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     const first = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "First chat" });
     const other = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "Other chat" });
     await appendSessionEvent(other, { type: "user", role: "user", content: "Remember the deployment checklist." });
+    const presetWrites = [];
     const { url, server } = await startDesktop({ cwd: workspace, preferences: {
-      get: () => ({}), save: async () => {}, key: async () => undefined,
+      get: () => ({ defaults: { permissionPreset: presetWrites.at(-1)?.preset } }),
+      save: async update => { if (update.kind === "permissionPreset") presetWrites.push(update); },
+      key: async () => undefined,
       keyStorage: () => false, mcpAuthToken: async () => undefined,
     } });
     t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
@@ -751,6 +755,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     // Full Access is a sandbox removal and needs a second, explicit decision.
     await click('[data-permission="full-access"]');
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Enable Full Access?");
+    assert.match(await evaluate(`${get("#dialog-body")}.textContent`), /core safety guards remain active/);
     await evaluate(`document.querySelector("#cancel").click()`);
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     await click("#permission-picker summary");
@@ -758,16 +763,50 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
     await evaluate(`${get("#prompt")}.value = "Continue with the existing attachments.";
       ${get("#composer")}.requestSubmit();`);
-    await waitFor(() => chatRequests.length === 2, "one-run permission override");
+    await waitFor(() => chatRequests.length === 2, "chat permission override");
     assert.ok(chatRequests[1].tools.some(({ function: tool }) => tool.name === "writeFile"));
     assert.deepEqual(chatRequests[1].messages.find(({ role }) => role === "user").content, input.messages.at(-1).content);
     await waitFor(idle, "finished follow-up");
-    // The preset is no longer a one-shot value: it survives the run...
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
-    // ...and a new chat inherits it instead of silently reverting to Custom.
-    await evaluate(`document.querySelector(".brand #new").click()`);
-    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
+    await send("Page.reload");
+    await waitFor(ready, "reloaded permissions");
     await open("First chat");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
+    await click(".brand #new");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
+    await click("#permission-picker summary");
+    await click(".permission-configure");
+    const preset = get("#default-permission-preset");
+    await waitFor(() => evaluate(`${preset}.offsetHeight && !${preset}.disabled`), "Security default");
+    assert.equal(await evaluate(`${preset}.value`), "read-only");
+    const chooseFull = async () => {
+      await evaluate(`${preset}.value = "full-access"; ${preset}.dispatchEvent(new Event("change"))`);
+      assert.equal(await evaluate(`${get("#dialog[open] #dialog-title")}.textContent`), "Enable Full Access by default?");
+    };
+    const dismissed = () => waitFor(() => evaluate(`!${get("#dialog")}.open && ${preset}.value === "read-only"`), "restored default");
+    await chooseFull();
+    await click("#cancel");
+    await dismissed();
+    await chooseFull();
+    for (const type of ["keyDown", "keyUp"])
+      await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await dismissed();
+    await chooseFull();
+    for (const type of ["mousePressed", "mouseReleased"])
+      await send("Input.dispatchMouseEvent", { type, x: 2, y: 2, button: "left", clickCount: 1 });
+    await dismissed();
+    assert.deepEqual(presetWrites, []);
+    await chooseFull();
+    await click("#confirm");
+    await waitFor(() => evaluate(`!${get("#dialog")}.open && ${preset}.value === "full-access"`), "saved default");
+    assert.deepEqual(presetWrites, [{ kind: "permissionPreset", preset: "full-access", confirmFullAccess: true }]);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
+    await click(".brand #new");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
+    assert.equal(await evaluate(`${get(".permission-note")}.textContent`),
+      "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.");
+    await open("First chat");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
     await click("#chat-actions summary");
     await click("#usage-open");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");
@@ -1543,6 +1582,74 @@ async function threadPage(t, seed, preferences) {
   }
   return { send, evaluate, until, browse, submit };
 }
+
+test("Full Access confirmation belongs to the draft or saved chat that requested it", threadBrowser, async t => {
+  const { evaluate, until, submit } = await threadPage(t, create => create("Saved chat"), {
+    get: () => ({ defaults: { permissionPreset: "read-only", sandbox: "off" } }),
+    keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate(`const original = window.fetch;
+    window.submissions = [];
+    window.patches = [];
+    window.fetch = async (path, options) => {
+      if (path === "/api/run") {
+        submissions.push(JSON.parse(options.body));
+        return Response.json({ error: "Run captured" }, { status: 400 });
+      }
+      if (path.endsWith("/permission")) {
+        patches.push(JSON.parse(options.body));
+        if (window.rejectPatch) return Response.json({ error: "Preset rejected" }, { status: 409 });
+      }
+      if (path === "/api/preferences") return Response.json({ error: "Default rejected" }, { status: 409 });
+      if (path.startsWith("/api/runtimes/codex/models")) {
+        return Response.json({ models: [{ id: "m1", name: "M1", defaultModel: true, efforts: [] }] });
+      }
+      return original(path, options);
+    }; void 0`);
+  const run = async count => {
+    await evaluate('q("#prompt").value = "Check permissions"; q("#composer").requestSubmit()');
+    await until(`submissions.length === ${count} && !q("#runtime").disabled`);
+  };
+  await evaluate('q("[data-permission=custom]").click()');
+  await submit("Enable Full Access?");
+  assert.equal(await evaluate('q("#permission-picker").dataset.fullAccess'), "true");
+  assert.match(await evaluate('q(".permission-note").textContent'), /Sensitive path denials/);
+  // Switching a Full Access draft from Native Penguin to an external runtime resets
+  // confirmation and prompts with external-runtime wording before sending.
+  await evaluate('q("#runtime").value = "codex"; q("#runtime").dispatchEvent(new Event("change"))');
+  await until('!q("#codex-model").disabled && q("#codex-model").value === "m1"');
+  await evaluate('q("#prompt").value = "Check external re-confirm"; q("#composer").requestSubmit()');
+  await submit("Enable Full Access?");
+  await until('submissions.length === 1 && !q("#runtime").disabled');
+  assert.ok(await evaluate('submissions[0].runtime === "codex" && submissions[0].permissionPreset === "custom" && submissions[0].confirmFullAccess === true'));
+  await evaluate('q("#runtime").value = "penguin"; q("#runtime").dispatchEvent(new Event("change"))');
+  await until('q("#runtime").value === "penguin" && !q("#runtime").disabled');
+  await evaluate('q("#prompt").value = "Check permissions"; q("#composer").requestSubmit()');
+  await submit("Enable Full Access?");
+  await until('submissions.length === 2 && !q("#runtime").disabled');
+  assert.ok(await evaluate('submissions[1].permissionPreset === "custom" && submissions[1].confirmFullAccess === true'));
+  assert.deepEqual(await evaluate("patches"), []);
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Saved chat"');
+  await run(3);
+  assert.ok(await evaluate('submissions[2].permissionPreset === "read-only" && !("confirmFullAccess" in submissions[2])'));
+  await evaluate('q("[data-permission=full-access]").click()');
+  await submit("Enable Full Access?");
+  await run(4);
+  assert.deepEqual(await evaluate("patches"), [{ preset: "full-access", confirmFullAccess: true }]);
+  assert.ok(await evaluate('submissions[3].permissionPreset === "full-access" && !("confirmFullAccess" in submissions[3])'));
+  await evaluate(`window.rejectPatch = true; q("[data-permission=workspace-write]").click();
+    q("#prompt").value = "Only with workspace access"; q("#composer").requestSubmit()`);
+  await until('q("#alert span").textContent === "Preset rejected"');
+  assert.equal(await evaluate("submissions.length"), 4);
+  assert.equal(await evaluate('q("#permission-label").textContent'), "Full Access");
+  await evaluate('q(".permission-configure").click()');
+  await until('!q("#default-permission-preset").disabled');
+  await evaluate(`q("#default-permission-preset").value = "workspace-write";
+    q("#default-permission-preset").dispatchEvent(new Event("change"))`);
+  await until('q("#alert span").textContent === "Default rejected"');
+  assert.equal(await evaluate('q("#default-permission-preset").value'), "read-only");
+});
 
 test("Slice A picker pages, filters, keyboard selection, metadata, read receipts and archive", threadBrowser, async t => {
   const { send, evaluate, until, browse, submit } = await threadPage(t, async create => {

@@ -400,6 +400,133 @@ test("permission presets persist per chat and are projected into bootstrap", asy
   assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
 });
 
+test("custom over a sandbox-off fallback is Full Access and needs confirmation on every route", { timeout: 15_000 }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-custom-off-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "project");
+  await mkdir(workspace);
+  await mkdir(process.env.PENGUIN_HOME);
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
+  }));
+  // The explicit preset is sandboxed, but the desktop sandbox default is off:
+  // choosing `custom` would silently drop the sandbox.
+  const prefs = { defaults: { permission: "default", sandbox: "off", permissionPreset: "workspace-write" } };
+  const saved = [];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => structuredClone(prefs),
+      async save(update) {
+        saved.push(update);
+        if (update.kind === "permissionPreset") prefs.defaults.permissionPreset = update.preset;
+        if (update.kind === "desktopSandbox") prefs.defaults.sandbox = update.sandbox;
+      },
+      key: async () => undefined,
+      keyStorage: () => false,
+      mcpAuthToken: async () => undefined,
+    },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", body) => fetch(origin + path, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const rejected = async (response) => {
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "full_access_unconfirmed");
+  };
+  const drain = async (response) => {
+    assert.equal(response.status, 200);
+    return (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+  };
+
+  const settingsSandbox = async () => (await (await send("/api/runtime/settings")).json()).sandbox;
+  assert.equal((await settingsSandbox()).isFullAccess, false);
+  assert.equal((await settingsSandbox()).permissionPreset, "workspace-write");
+  assert.equal((await settingsSandbox()).customSandbox, "off");
+
+  const boot = await (await send("/api/bootstrap")).json();
+  assert.deepEqual([boot.defaults.sandbox, boot.defaults.customSandbox], ["workspace-write", "off"]);
+  const created = await (await send("/api/sessions", "POST", { title: "Custom", projectId: boot.projectId })).json();
+  const permission = `/api/sessions/${created.id}/permission`;
+  await rejected(await send(permission, "PATCH", { preset: "custom" }));
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, undefined);
+
+  // POST /api/run: any requested preset resolving to Full Access (even narrowed by
+  // /plan, which would otherwise persist `custom`) is rejected unless confirmed;
+  // an already-restricted preset still runs `/plan` without confirmation.
+  await rejected(await send("/api/run", "POST", { prompt: "Go", session: created.id, projectId: boot.projectId, permissionPreset: "custom" }));
+  await rejected(await send("/api/run", "POST", { prompt: "/plan Go", session: created.id, projectId: boot.projectId,
+    permissionPreset: "custom" }));
+  const planned = await drain(await send("/api/run", "POST", { prompt: "/plan Go", session: created.id, projectId: boot.projectId,
+    permissionPreset: "workspace-write" }));
+  assert.ok(!planned.some(({ type }) => type === "error"), JSON.stringify(planned));
+  const confirmedRun = await drain(await send("/api/run", "POST", { prompt: "Go", session: created.id, projectId: boot.projectId,
+    permissionPreset: "custom", confirmFullAccess: true }));
+  assert.ok(!confirmedRun.some(({ type }) => type === "error"), JSON.stringify(confirmedRun));
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "custom");
+  // The chat already runs without a sandbox: staying there needs no new confirmation.
+  assert.equal((await send(permission, "PATCH", { preset: "full-access" })).status, 200);
+  assert.equal((await send(permission, "PATCH", { preset: "workspace-write" })).status, 200);
+  await rejected(await send(permission, "PATCH", { preset: "custom" }));
+  assert.equal((await send(permission, "PATCH", { preset: "custom", confirmFullAccess: true })).status, 200);
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "custom");
+
+  // Saved defaults: `custom` with the desktop sandbox off is Full Access too.
+  await rejected(await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "custom" }));
+  assert.ok(!saved.some(({ kind }) => kind === "permissionPreset"));
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "read-only" })).status, 200);
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "custom", confirmFullAccess: true })).status, 200);
+  assert.equal(prefs.defaults.permissionPreset, "custom");
+  assert.equal((await settingsSandbox()).isFullAccess, true);
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "custom" })).status, 200);
+  // Restoring the sandbox needs nothing; removing it again from `custom` does.
+  assert.equal((await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "workspace-write" })).status, 200);
+  assert.equal((await settingsSandbox()).isFullAccess, false);
+  await rejected(await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "off" }));
+  assert.equal(prefs.defaults.sandbox, "workspace-write");
+  assert.equal((await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "off", confirmFullAccess: true })).status, 200);
+  assert.equal((await settingsSandbox()).isFullAccess, true);
+
+  // Legacy defaults.sandbox: "off" never overrides a restricted preset when
+  // permissionPreset is omitted on /api/run or /api/tool.
+  prefs.defaults.permissionPreset = "read-only";
+  prefs.defaults.sandbox = "off";
+  const roRun = await drain(await send("/api/run", "POST", { prompt: "Hi", projectId: boot.projectId }));
+  assert.equal(roRun.find(({ type }) => type === "started").data.policy, "read-only");
+  const roTool = await drain(await send("/api/tool", "POST", {
+    projectId: boot.projectId, name: "writeFile", args: { path: "blocked.txt", content: "x" },
+  }));
+  assert.match(roTool.find(({ type }) => type === "tool_result").data.content, /read-only/i);
+
+  // PATCH /api/runtime/settings rejects sandbox.mode: "off" unless confirmed.
+  await rejected(await send("/api/runtime/settings", "PATCH", { sandbox: { mode: "off" } }));
+  assert.equal((await settingsSandbox()).effectiveMode, "read-only");
+  assert.equal((await send("/api/runtime/settings", "PATCH", { sandbox: { mode: "off" }, confirmFullAccess: true })).status, 200);
+  const diskConfig = JSON.parse(await readFile(join(process.env.PENGUIN_HOME, "penguin.json"), "utf8"));
+  assert.equal(diskConfig.sandbox.mode, "off");
+
+  // Legacy PUT /api/preferences kind: "defaults" cannot silently drop plan protection over sandbox: "off".
+  delete prefs.defaults.permissionPreset;
+  prefs.defaults.permission = "plan";
+  await rejected(await send("/api/preferences", "PUT", { kind: "defaults", permission: "bypass", maxTurns: "25", autoContinue: "0" }));
+  assert.equal((await send("/api/preferences", "PUT", {
+    kind: "defaults", permission: "bypass", maxTurns: "25", autoContinue: "0", confirmFullAccess: true,
+  })).status, 200);
+});
+
 test("desktop bootstrap exposes MCP credential metadata without the stored value", async (t) => {
   const temp = await mkdtemp(join(tmpdir(), "penguin-mcp-bootstrap-"));
   const previous = process.env.PENGUIN_HOME;

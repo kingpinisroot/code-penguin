@@ -512,10 +512,9 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
   let selected = deny;
   if (permitted && allow) {
     if (allow.kind === "allow_always") {
-      // A legacy boolean decision means once. Never persist a grant in a restricted session.
-      const reply = unrestricted && await turn.interact?.({ ...request, kind: "permission",
-        reason: `${profile.label} can only remember this permission. Always allow this operation?` });
-      if (reply && reply.allow && reply.remember) selected = allow;
+      // Never persist a grant in a restricted session. Full Access already
+      // removed the boundary, so remembering the grant needs no prompt.
+      if (unrestricted) selected = allow;
     } else if (unrestricted || autoAllowed
       || await turn.approve({ ...request, reason: "Allow this operation once?" })) {
       selected = allow;
