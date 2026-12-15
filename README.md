@@ -2,12 +2,12 @@
 
 **A Linux desktop workspace for coding agents, with a native CLI and multiple runtimes.**
 
-Code Penguin combines an agent chat, project workbench, provider configuration, and extension management in one Electron application. Use the built-in Penguin runtime or connect the official Codex and Antigravity CLIs.
+Code Penguin combines an agent chat, project workbench, provider configuration, and extension management in one Electron application. Use the built-in Penguin runtime or connect the official Codex, Antigravity, OpenCode, and Claude Code CLIs.
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Linux_amd64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux amd64" />
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
-  <img src="https://img.shields.io/badge/Version-0.4.1-blue?style=for-the-badge" alt="Version 0.4.1" />
+  <img src="https://img.shields.io/badge/Version-0.4.2-blue?style=for-the-badge" alt="Version 0.4.2" />
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
 
@@ -16,7 +16,7 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 ## What’s included
 
 - **Agent chat:** streaming responses, tool activity, approvals, reasoning and usage events, attachments, slash commands, response variants, and conversation branches.
-- **Three runtimes:** the native Penguin agent loop, OpenAI Codex through its App Server, and Google Antigravity through ACP. Runtime switches preserve the chat and create explicit handoff segments.
+- **Five runtimes:** the native Penguin agent loop, Codex through its App Server, Antigravity and OpenCode through ACP, and Claude Code through its CLI. Runtime switches preserve the chat and create explicit handoff segments.
 - **Providers and models:** configurable API connections, model IDs and display names, model discovery, reasoning-effort choices, defaults, and ordered fallbacks.
 - **Project workbench:** workspace file browsing and previews, Git status and diffs, history and blame, live refresh, and change artifacts. The workbench is read-only; it does not stage, commit, reset, or edit workspace files.
 - **Embedded browser:** a separate, isolated browser view that can also be driven by the native agent through its browser tools.
@@ -30,12 +30,12 @@ Build the Ubuntu/Debian amd64 desktop package from a checkout and install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.4.1_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.4.2_amd64.deb
 ```
 
 The package bundles Electron and the Penguin harness. The terminal interface is available as `code-penguin-tui`; it requires Node.js 20+ and Bun 1.4.5+ on `PATH`.
 
-For Codex or Antigravity, install the corresponding official CLI separately and authenticate it with its vendor login command. Code Penguin discovers these executables from `PATH` or `~/.local/bin`.
+For Codex, Antigravity, OpenCode, or Claude Code, install the corresponding official CLI separately and authenticate it with its vendor login command. Code Penguin discovers these executables from `PATH` or `~/.local/bin`.
 
 See [Installation](docs/INSTALL.md) for the standalone CLI installer, release tarballs, custom prefixes, and uninstall instructions.
 
@@ -89,7 +89,7 @@ Code Penguin applies permission policy and sandboxing at the harness/runtime bou
 - Shell commands, MCP calls, hooks, and agent tools pass through permission and approval handling. A best-effort dangerous-command denylist is a heuristic, not an operating-system security boundary.
 - On Linux, Bubblewrap provides the protected shell modes. Host execution and broader access are separate choices.
 - Project settings are untrusted by default. Hooks, MCP servers, provider routing, and policy settings from a project require explicit project trust.
-- Codex and Antigravity retain their own runtime behavior. Code Penguin maps its permission presets to each adapter; **Full Access** removes the runtime sandbox and requires explicit confirmation.
+- External runtimes retain their own tool rules. Code Penguin maps its permission presets to each adapter. OpenCode and Claude Code use permission checks without an OS sandbox. **Full Access** requires explicit confirmation.
 - The embedded browser runs in a separate Electron session with a restricted bridge and network policy.
 
 Read [Linux sandbox and agent runtime](docs/SANDBOX.md), [Desktop runtimes](docs/RUNTIMES.md), and [Architecture](docs/ARCHITECTURE.md) before changing trust or permission settings.

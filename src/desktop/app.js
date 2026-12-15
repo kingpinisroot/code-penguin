@@ -309,6 +309,31 @@ function runtimeLogo(id) {
   return logo;
 }
 
+const modelFamilies = [
+  ["claude", /^(claude|fable|opus|sonnet|haiku)(?=\d|$)/],
+  ["brand-moonshot", /^(kimi|moonshot)(?=\d|$)/],
+  ["brand-openai", /^(gpt|o[134]|chatgpt|codex|astra|luna|sol|terra)(?=\d|$)/],
+  ["brand-gemini", /^(gemini|gemma)(?=\d|$)/],
+  ["brand-deepseek", /^deepseek(?=\d|$)/],
+  ["brand-qwen", /^(qwen|qwq)(?=\d|$)/],
+  ["brand-meta", /^llama(?=\d|$)/],
+  ["brand-mistral", /^(mistral|mixtral|codestral|devstral)(?=\d|$)/],
+  ["brand-xai", /^grok(?=\d|$)/],
+  ["brand-glm", /^(glm|chatglm)(?=\d|$)/],
+  ["brand-subq", /^(subq|savant)(?=\d|$)/],
+];
+
+function modelFamilyLogo(modelId, modelName) {
+  // Prefer the model over the hosting namespace (e.g. opencode/deepseek-v3).
+  const parts = (modelId || "").split("/");
+  for (const source of [parts.pop(), modelName, ...parts.reverse()]) {
+    const tokens = (source || "").toLowerCase().split(/[^a-z0-9]+/);
+    const family = modelFamilies.find(([, pattern]) => tokens.some(token => pattern.test(token)));
+    if (family) return family[0];
+  }
+  return activeRuntime();
+}
+
 const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? (pendingHandoff() ? undefined : state.session?.settings?.runtimeSelection);
 
 function vendorModels() {
@@ -345,8 +370,9 @@ function renderVendorSelection() {
 }
 
 function runtimeError(runtime, message) {
-  return runtime === "antigravity" && /auth|sign[ -]?in|login|log in|credentials|401|403/i.test(message)
-    && !message.includes("agy acp --login") ? message + " Run agy acp --login, then retry." : message;
+  const login = state.runtimes.find(({ id }) => id === runtime)?.loginCommand;
+  return login && /auth|sign[ -]?in|log ?in|credentials|api key|401|403/i.test(message)
+    && !message.includes(login) ? message + " Run " + login + ", then retry." : message;
 }
 
 async function loadRuntimeModels() {
@@ -375,7 +401,6 @@ function renderRuntime() {
   $("handoff-hint").hidden = !pendingHandoff() || state.busy;
   $("handoff-hint").textContent = pendingHandoff() ? "Next message hands off to " + info.label : "";
   $("prompt").placeholder = info.features.commands ? "Ask Code Penguin, / for commands, @ for context" : "Message " + info.label;
-  $("runtime-logo").setAttribute("href", "#i-" + id);
   const select = $("runtime");
   choices(select, state.runtimes.map(({ id, label }) => [id, label]), id);
   select.disabled = Boolean(state.busy || state.operation || !state.boot);
@@ -391,13 +416,12 @@ function renderRuntime() {
 
 function pickerModelRows() {
   if (providerRuntime()) {
-    const owners = new Map(profiles().map((profile) => [profile.id, profile.label]));
     const models = catalog()?.models ?? profiles().flatMap((profile) => profile.models.map((id) =>
       ({ provider: profile.id, id, name: desktopModelName(profile, id) })));
-    return models.filter(({ provider }) => owners.has(provider)).map(({ provider, id, name }) => {
-      const owner = owners.get(provider);
+    const groups = Map.groupBy(models, model => model.provider);
+    return profiles().flatMap(({ id: provider, label: owner }) => (groups.get(provider) ?? []).map(({ id, name }) => {
       return {
-        key: `${provider}:${id}`, name, owner, badge: owner.slice(0, 1).toUpperCase(),
+        key: `${provider}:${id}`, id, name, provider, owner,
         selected: $("provider").value === provider && $("model").value === id,
         apply: () => {
           $("provider").value = provider;
@@ -405,11 +429,11 @@ function pickerModelRows() {
           $("model").dispatchEvent(new Event("change"));
         },
       };
-    });
+    }));
   }
   const model = $(activeRuntime() + "-model");
   return vendorModels().map(({ id, name }) => ({
-    key: id, name, owner: runtimeInfo().label, selected: model.value === id,
+    key: id, id, name, owner: runtimeInfo().label, selected: model.value === id,
     apply: () => {
       model.value = id;
       $(activeRuntime() + "-effort").value = "default";
@@ -448,25 +472,38 @@ function renderModelPicker() {
 
   const search = $("model-search").value.trim().toLowerCase();
   const rows = pickerModelRows();
-  const visible = rows.filter((row) => !search || `${row.name} ${row.owner}`.toLowerCase().includes(search));
+  const visible = rows.filter((row) => !search || `${row.name} ${row.id} ${row.owner}`.toLowerCase().includes(search));
   if (!visible.length) {
     const message = search ? "No matching models." : catalog()?.error ??
       (catalog()?.loading ? "Loading models…" : sessionRuntime() ? "Start a turn to discover session models."
         : providerRuntime() ? "Add a provider in Settings to choose a model." : "No models available.");
     $("model-choices").replaceChildren(el("p", message, "picker-empty"));
   } else {
-    $("model-choices").replaceChildren(...visible.map((row) => {
+    const items = [];
+    let provider;
+    for (const row of visible) {
+      if (row.provider !== provider) {
+        provider = row.provider;
+        const heading = el("div", row.owner, "picker-group-label");
+        heading.setAttribute("role", "presentation");
+        items.push(heading);
+      }
       const control = button("", row.apply, "picker-row");
       control.disabled = state.busy || state.operation;
       control.setAttribute("role", "option");
       control.dataset.model = row.key;
       control.setAttribute("aria-selected", String(Boolean(row.selected)));
       const copy = el("span", undefined, "picker-copy");
-      copy.append(el("strong", row.name), el("small", row.owner));
-      control.append(row.badge ? el("span", row.badge, "picker-badge") : runtimeLogo(runtime), copy);
+      copy.append(el("strong", row.name));
+      if (row.provider) control.setAttribute("aria-label", row.name + " · " + row.owner);
+      else copy.append(el("small", row.owner));
+      const logo = icon(modelFamilyLogo(row.id, row.name));
+      logo.classList.add("runtime-logo");
+      control.append(logo, copy);
       if (row.selected) control.append(icon("check"));
-      return control;
-    }));
+      items.push(control);
+    }
+    $("model-choices").replaceChildren(...items);
   }
 
   const efforts = pickerEffortRows();
@@ -2739,6 +2776,7 @@ function renderModel() {
     const model = !pendingHandoff() && latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
     $("provider-label").textContent = runtimeNames[runtime];
     $("model-label").textContent = selected?.name || (model ? formatModelName(model) : "Runtime default");
+    $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(selected?.id || model, selected?.name));
     const summary = $("model-picker").firstElementChild;
     summary.dataset.effort = selected?.efforts.length ? effortLabel(effort.value === "default"
       ? selected.defaultEffort ?? "default" : effort.value) : "";
@@ -2758,6 +2796,7 @@ function renderModel() {
   const model = modelId ? desktopModelName(profile, modelId) : "Provider default";
   $("provider-label").textContent = provider === model ? "" : provider;
   $("model-label").textContent = model;
+  $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(modelId, model));
   summaryEffort();
   const summary = $("model-picker").firstElementChild;
   summary.title = `${provider} / ${model}${modelId && modelId !== model ? ` (${modelId})` : ""}`;
@@ -3209,6 +3248,11 @@ function projectMcpSwitch(server) {
   return line;
 }
 
+function sharedMcpRuntimes(server) {
+  return state.runtimes.filter(({ id, mcp }) => mcp === "shared-https" &&
+    (server?.shareWithRuntimes?.includes(id) || (id === "antigravity" && server?.shareWithAntigravity)));
+}
+
 function renderServers() {
   const container = $("servers");
   container.replaceChildren(...state.boot.mcp.map((server) => {
@@ -3252,7 +3296,8 @@ function renderServers() {
       if (oauthPolls.has(server.name)) row.firstElementChild.append(el("small", "Waiting for browser authorization…"));
       if (server.disabled) row.firstElementChild.append(el("small", "Enable the server to try browser sign-in."));
     }
-    if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Shared with Antigravity · Manage project access in Runtime access above"));
+    const shared = sharedMcpRuntimes(server).map(({ label }) => label);
+    if (shared.length) copy.append(el("small", "Shared with " + shared.join(", ") + " · Manage project access in Runtime access above"));
     return row;
   }));
   if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
@@ -3411,7 +3456,12 @@ function mcpDialog(item, entry) {
   });
   const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
   if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
-  const share = field("Use with Antigravity too", "shareWithAntigravity", item?.shareWithAntigravity ?? false, { type: "checkbox" });
+  const shared = sharedMcpRuntimes(item);
+  const shares = state.runtimes.filter(runtime => runtime.mcp === "shared-https").map(runtime => {
+    const share = field("Share with " + runtime.label + " (HTTPS only)", "shareWithRuntimes", shared.includes(runtime), { type: "checkbox" });
+    share.lastElementChild.value = runtime.id;
+    return share;
+  });
   const credential = authToken.lastElementChild;
   const help = el("p", undefined, "mcp-auth-help muted");
   help.id = "mcp-auth-help";
@@ -3428,8 +3478,10 @@ function mcpDialog(item, entry) {
         JSON.stringify(args.lastElementChild.value.trim().split("\n").filter(Boolean)) === JSON.stringify(item.args ?? []));
     command.hidden = args.hidden = http;
     url.hidden = !http;
-    share.hidden = !http;
-    share.lastElementChild.disabled = !http;
+    for (const share of shares) {
+      share.hidden = !http;
+      share.lastElementChild.disabled = !http || !/^https:\/\//i.test(url.lastElementChild.value.trim());
+    }
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
     oauthClientId.hidden = oauthScopes.hidden = !http;
@@ -3465,9 +3517,10 @@ function mcpDialog(item, entry) {
   update();
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
+      ...(form.get("transport") === "http" ? { shareWithRuntimes: form.getAll("shareWithRuntimes") } : {}),
       ...(entry ? { catalogId: entry.id } : {}) }),
   [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
-    oauthClientId, oauthScopes, oauthHelp, share, help],
+    oauthClientId, oauthScopes, oauthHelp, ...shares, help],
   entry ? "Available in all projects. Enable this server and grant access per project when ready."
     : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
     : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);
@@ -3729,6 +3782,22 @@ function permissionNote(preset) {
       : preset === "workspace-write" ? "Codex sandbox: workspace-write."
       : "Codex sandbox: full access (no sandbox).";
   }
+  if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
+    const mode = permissionShell(preset);
+    return permissionNote(mode === "off" ? "full-access" : mode);
+  }
+  if (runtime === "opencode") {
+    if (preset === "full-access") return "OpenCode keeps its own rules. Penguin allows each ACP request once. No OS sandbox.";
+    const gate = "OpenCode forces tools to ask Penguin through ACP. No OS sandbox. ";
+    return gate + (preset === "read-only" ? "Plan mode limits access to workspace reads and approved fetches."
+      : "Build mode allows workspace reads and edits. Commands, fetches and other tools need approval.");
+  }
+  if (runtime === "claude") {
+    if (preset === "full-access") return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
+    const gate = "Penguin checks Claude Code’s can_use_tool requests. No OS sandbox. ";
+    return gate + (preset === "read-only" ? "Plan mode blocks edits and shell commands. Network tools need approval."
+      : "Default mode allows workspace reads and edits. Shell, network and MCP tools need approval.");
+  }
   if (runtime === "antigravity") {
     if (preset === "custom") return "Antigravity uses its configured permissions.";
     return preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed."
@@ -3748,7 +3817,7 @@ function renderPermission() {
   if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
   $("permission-icon").setAttribute("href", `#i-${symbol}`);
   picker.dataset.mode = active;
-  picker.firstElementChild.title = description;
+  picker.firstElementChild.title = providerRuntime() ? description : permissionNote(active);
 
   const apply = (id) => {
     if (pendingHandoff()) pendingHandoff().permission = id;
@@ -3775,7 +3844,7 @@ function renderPermission() {
     control.disabled = state.busy || state.operation;
     control.dataset.permission = id;
     control.setAttribute("aria-pressed", String(id === active));
-    control.title = permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "";
+    control.title = providerRuntime() ? permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "" : permissionNote(id);
     control.append(icon(symbol), label);
     return control;
   });
@@ -3821,6 +3890,17 @@ $("runtime").onchange = () => {
 };
 
 $("model-search").oninput = renderModelPicker;
+$("model-picker").addEventListener("keydown", event => {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const list = event.target === $("model-search") ? $("model-choices") : event.target.closest(".picker-list");
+  if (!list) return;
+  const options = [...list.querySelectorAll('[role="option"]:enabled')];
+  if (!options.length) return;
+  event.preventDefault();
+  const index = options.indexOf(event.target);
+  const next = event.key === "ArrowDown" ? index + 1 : (index <= 0 ? options.length : index) - 1;
+  options[next % options.length].focus();
+});
 $("run-auto").onkeydown = event => {
   if (event.key === "Enter") {
     event.preventDefault();

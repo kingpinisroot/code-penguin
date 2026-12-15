@@ -682,7 +682,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .record code { display: inline-block; margin-top: 6px; white-space: pre-wrap; }
 .record pre { margin-top: 7px; padding: 9px; max-height: 270px; border-radius: 6px; background: var(--sidebar); }
 .record .row-actions { justify-content: flex-end; }
-.record button { font-size: 12px; min-height: 30px; }
+.record button:not(.capability-toggle) { font-size: 12px; min-height: 30px; }
 .record .danger { background: transparent; border-color: transparent; }
 .status { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .status.enabled { color: var(--accent); }
@@ -1140,7 +1140,7 @@ dialog::backdrop { background: #08090bb8; }
 .picker-row:hover, .picker-row:focus-visible { background: var(--raised); }
 .picker-row[aria-selected="true"] { background: var(--accent-surface); }
 .picker-row > .icon-svg { flex: none; width: var(--icon-small); height: var(--icon-small); margin-left: auto; color: var(--accent); }
-.picker-badge { display: grid; place-items: center; flex: none; width: 22px; height: 22px; border: 1px solid var(--stroke); border-radius: 6px; background: var(--surface); color: var(--accent); font-size: 10.5px; font-weight: 650; }
+.picker-group-label { padding: 8px 7px 3px; color: var(--muted); font-size: 11px; font-weight: 650; overflow-wrap: anywhere; }
 .picker-copy { display: grid; min-width: 0; }
 .picker-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .picker-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10.5px; }
@@ -1236,7 +1236,7 @@ input, textarea { caret-color: var(--accent); }
 .capability-row strong { font-weight: 540; }
 .capability-status { color: var(--muted); }
 .capability-status[data-status="opt-in"] { color: var(--warn); }
-.capability-toggle { width: 32px; min-height: 19px; border-radius: 14px; padding: 2px; background: var(--raised); }
+button.capability-toggle { flex: none; width: 32px; height: 19px; min-height: 19px; border-radius: 14px; padding: 2px; background: var(--raised); }
 .capability-toggle::before { content: ""; display: block; width: 13px; height: 13px; border-radius: 50%; background: var(--muted); }
 button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-checked="true"]:hover:enabled { background: var(--accent); border-color: transparent; }
 .capability-toggle[aria-checked="true"]::before { margin-left: auto; background: var(--ink); }

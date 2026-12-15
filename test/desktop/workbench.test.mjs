@@ -629,7 +629,8 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#pending-attachments")}.hidden`), true);
     assert.deepEqual(await pending(), []);
     assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`),
-      ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort", "provider", "model", "reasoning-mode"]);
+      ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort",
+        "opencode-model", "opencode-effort", "claude-model", "claude-effort", "provider", "model", "reasoning-mode"]);
     // No configured profile means no pseudo-provider entry (the old DeepSeek leak).
     assert.deepEqual(await evaluate(`[...${get("#provider")}.options].map(({ textContent, disabled }) => [textContent, disabled])`),
       [["No provider configured", true]]);
@@ -799,7 +800,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
         if (path === "/api/runtimes") {
           const data = await (await original(path, options)).json();
           Object.assign(data.descriptors.find(d => d.id === "codex"), { installed: true, label: "Fixture CLI" });
-          data.descriptors.find(d => d.id === "antigravity").installed = true;
+          for (const descriptor of data.descriptors) descriptor.installed = true;
           return Response.json(data);
         }
         if (path.startsWith("/api/runtimes/antigravity/models?")) {
@@ -808,6 +809,13 @@ test("runtime descriptors drive the picker, capability switches and interactive 
           return Response.json({ models: [
             { id: "first", name: "First model", defaultModel: true, efforts: ["high"] },
             { id: "second", name: "Second model", efforts: [] },
+          ] });
+        }
+        if (path.startsWith("/api/runtimes/opencode/models?") || path.startsWith("/api/runtimes/claude/models?")) {
+          if (window.signedOut) return Response.json({ error: "Authentication required" }, { status: 401 });
+          return Response.json({ models: [
+            { id: "default", name: "Default", defaultModel: true, efforts: [] },
+            { id: path.includes("opencode") ? "opencode/deepseek-v3" : "sonnet", name: "Second", efforts: ["low", "high"] },
           ] });
         }
         if (path.startsWith("/api/runtimes/codex/models?")) {
@@ -857,7 +865,23 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await click("#back-to-chat");
     await click("#model-picker > summary");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#runtime-tabs use"), n => n.getAttribute("href"))`),
-      ["#i-penguin", "#i-codex", "#i-antigravity"]);
+      ["#i-penguin", "#i-codex", "#i-antigravity", "#i-opencode", "#i-claude"]);
+    for (const [runtime, model, logo, gate] of [
+      ["opencode", "opencode/deepseek-v3", "#i-brand-deepseek", /ACP/],
+      ["claude", "sonnet", "#i-claude", /can_use_tool/],
+    ]) {
+      await click(`#runtime-tabs [data-runtime=${runtime}]`);
+      const row = `#model-choices [data-model="${model}"]`;
+      await visible(row);
+      assert.equal(await evaluate(`${get(row + " use")}.getAttribute("href")`), logo);
+      await click(row);
+      assert.equal(await evaluate(`${get("#runtime-logo")}.getAttribute("href")`), logo);
+      assert.match(await evaluate(`${get(".permission-note")}.textContent`), gate);
+      assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#effort-choices button"), b => b.textContent)'), ["Auto", "Low", "High"]);
+      await click('#effort-choices [data-effort="high"]');
+      assert.equal(await evaluate(`${get("#" + runtime + "-effort")}.value`), "high");
+      assert.ok(await evaluate("!window.submission"));
+    }
     await click("#runtime-tabs [data-runtime=antigravity]");
     assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-antigravity");
     assert.doesNotMatch(await evaluate('document.querySelector("#send-hint").textContent'), /commands|guide/);
@@ -871,6 +895,10 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await click("#runtime-tabs [data-runtime=penguin]");
     await click("#runtime-tabs [data-runtime=antigravity]");
     await waitFor(() => evaluate('document.querySelector("#model-choices").innerText.includes("agy acp --login")'), "login guidance");
+    for (const runtime of ["opencode", "claude"]) {
+      await click(`#runtime-tabs [data-runtime=${runtime}]`);
+      await waitFor(() => evaluate(`${get("#model-choices")}.innerText.includes("${runtime} auth login")`), runtime + " login");
+    }
     await click("#runtime-tabs [data-runtime=codex]");
     await waitFor(() => evaluate('document.querySelector("#model-label").textContent === "Fixture model"'), "vendor model");
     assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-codex");
@@ -2472,17 +2500,75 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('!q(".session-row.running") && !q("#runtime").disabled');
 });
 
+test("Penguin groups models by provider and identifies families across hosts", threadBrowser, async t => {
+  const providers = [
+    { id: "profile-one", label: "North", models: ["kimi-k3-pro", "claude-fable"], modelPreferences: { "kimi-k3-pro": { name: "Custom name" } } },
+    { id: "profile-two", label: "South", models: ["google/gemini-3", "subq/savant"] },
+  ].map(profile => ({ ...profile, adapter: "openai", baseUrl: "https://example.com/v1" }));
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({ providers }), keyStorage: () => false, key: async () => undefined,
+  });
+  await evaluate(`q("#model-picker summary").click();
+    window.filterModels = value => {
+      q("#model-search").value = value;
+      q("#model-search").dispatchEvent(new Event("input"));
+      return [...q("#model-choices").children].map(n => n.dataset.model || n.textContent);
+    }; void 0`);
+  await until('q("#model-choices .picker-group-label")');
+  assert.deepEqual(await evaluate('filterModels("")'), ["North", "profile-one:kimi-k3-pro", "profile-one:claude-fable",
+    "South", "profile-two:google/gemini-3", "profile-two:subq/savant"]);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#model-choices button use:first-child"), n => n.getAttribute("href")).filter(h => h !== "#i-check")'),
+    ["#i-brand-moonshot", "#i-claude", "#i-brand-gemini", "#i-brand-subq"]);
+  assert.deepEqual(await evaluate('filterModels("SOUTH")'), ["South", "profile-two:google/gemini-3", "profile-two:subq/savant"]);
+  assert.deepEqual(await evaluate('filterModels("custom name")'), ["North", "profile-one:kimi-k3-pro"]);
+  assert.deepEqual(await evaluate('filterModels("kimi-k3")'), ["North", "profile-one:kimi-k3-pro"]);
+  await evaluate(`filterModels("");
+    q("#model-search").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    document.activeElement.click()`);
+  await until('q("#model-choices [aria-selected=true]")?.dataset.model === "profile-one:kimi-k3-pro"');
+  assert.equal(await evaluate('q("#runtime-logo").getAttribute("href")'), "#i-brand-moonshot");
+});
+
 test("global MCP access is project-specific and automatic continuations are saved as strings", threadBrowser, async t => {
   const updates = [];
+  const docs = { transport: "http", url: "https://docs.example/mcp", shareWithAntigravity: true };
   const { evaluate, until } = await threadPage(t, async create => { await create("Opt in"); }, {
-    get: () => ({ mcp: { docs: { transport: "http", url: "https://docs.example/mcp" },
+    get: () => ({ mcp: { docs,
       local: { transport: "stdio", command: "local-tool" } }, mcpScopes: { docs: "global", local: "project" } }),
-    keyStorage: () => false, key: async () => undefined, save: async update => { updates.push(update); },
+    keyStorage: () => false, key: async () => undefined, save: async update => {
+      updates.push(update);
+      if (update.kind === "mcp") {
+        delete docs.shareWithAntigravity;
+        docs.shareWithRuntimes = update.shareWithRuntimes;
+      }
+    },
   });
   await evaluate('q("[data-view=mcp]").click()');
   await until('q("#servers [data-scope=global] [role=switch]")');
   assert.match(await evaluate('q("#servers [data-scope=project]").innerText'), /This project only/);
   assert.match(await evaluate('q("#servers [data-scope=global]").innerText'), /All projects[\s\S]*Opt-in required/);
+  await until('q("#mcp .capability-panel [role=switch]")');
+  const [configured, access] = await evaluate(`["#servers", "#mcp .capability-panel"].map(selector => {
+    const { width, height } = q(selector + " [role=switch]").getBoundingClientRect();
+    return { width, height };
+  })`);
+  assert.ok(configured.height > 0 && configured.height <= 22 && configured.width > configured.height);
+  assert.deepEqual(configured, access);
+  for (const runtime of ["antigravity", "opencode", "claude"]) {
+    assert.match(await evaluate(`q("#mcp .capability-tabs [data-runtime=${runtime}] small").textContent`), /^\d+ active$/);
+  }
+  let previous = ["antigravity"];
+  for (const next of [["antigravity", "opencode"], ["opencode"], [], ["antigravity"]]) {
+    await evaluate(`[...q("#servers [data-scope=global]").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#dialog [name=shareWithRuntimes]:checked"), n => n.value)'), previous);
+    await evaluate(`for (const input of document.querySelectorAll("#dialog [name=shareWithRuntimes]")) {
+      if (input.checked !== ${JSON.stringify(next)}.includes(input.value)) input.click();
+    }
+    q("#confirm").click()`);
+    await until('!q("#dialog").open');
+    assert.deepEqual(updates.at(-1).shareWithRuntimes, next);
+    previous = next;
+  }
   for (const enabled of [true, false]) {
     await evaluate('q("#servers [role=switch]").click()');
     await until(`q("#servers [role=switch]").getAttribute("aria-checked")==="${enabled}"`);
