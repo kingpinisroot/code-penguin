@@ -298,8 +298,13 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const beforeNative = requests.length;
   assert.deepEqual((await invoke("/mcp")).servers, [{ name: "bravo", transport: "stdio", disabled: true }]);
   const catalog = await (await send("/api/mcp/catalog?projectId=one")).json();
-  assert.deepEqual(catalog.entries.map(({ id }) => id), ["brave-search", "github", "filesystem", "postgresql", "playwright", "slack", "google-drive", "chrome-devtools", "linear", "notion", "sentry", "memory", "sequential-thinking"]);
-  assert.deepEqual(catalog.entries.filter(({ authentication }) => authentication.type === "oauth").map(({ id }) => id), ["github", "slack", "google-drive", "linear", "notion", "sentry"]);
+  assert.deepEqual(catalog.entries.map(({ id }) => id), ["brave-search", "github", "filesystem", "postgresql", "playwright", "slack", "google-drive", "chrome-devtools", "linear", "notion", "sentry", "memory", "sequential-thinking",
+    "higgsfield", "elevenlabs", "figma", "cloudflare", "vercel", "firecrawl", "exa", "tavily", "context7", "stripe", "posthog",
+    "supabase", "neon", "huggingface", "atlassian"]);
+  assert.deepEqual(catalog.entries.filter(({ authentication }) => authentication.type === "oauth").map(({ id }) => id), ["github", "slack", "google-drive", "linear", "notion", "sentry",
+    "higgsfield", "elevenlabs", "figma", "cloudflare", "vercel", "tavily", "context7", "stripe", "posthog", "supabase", "neon", "huggingface", "atlassian"]);
+  assert.deepEqual(catalog.categories.map(({ id }) => id), ["search", "development", "data", "collaboration", "media", "design", "cloud"]);
+  assert.equal(catalog.entries.find(({ id }) => id === "figma").installationStatus, "not-configured");
   assert.match(catalog.entries.find(({ id }) => id === "github").authentication.detail, /Browser OAuth.*personal access token/);
   assert.deepEqual((await invoke("/mcp catalog")).catalog, catalog);
   assert.equal(catalog.entries[0].installationStatus, "disabled");
