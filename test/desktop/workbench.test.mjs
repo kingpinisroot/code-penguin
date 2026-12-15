@@ -643,7 +643,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
     await click("#model-picker summary");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
-      ["penguin", "codex", "antigravity"]);
+      ["penguin", "codex", "antigravity", "opencode", "claude"]);
     await click("#model-picker summary");
     const mention = async (value, label) => {
       await evaluate(`(() => {

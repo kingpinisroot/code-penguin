@@ -64,7 +64,10 @@ export interface HookDef {
 export interface McpServerConfig {
   transport: "stdio" | "http";
   catalogId?: string;
+  /** Legacy: share this HTTPS server with Antigravity. Read together with shareWithRuntimes. */
   shareWithAntigravity?: boolean;
+  /** External ACP runtimes this HTTPS server is shared with ("antigravity", "opencode"). */
+  shareWithRuntimes?: string[];
   command?: string;
   args?: string[];
   env?: Record<string, string>;

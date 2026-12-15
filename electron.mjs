@@ -654,11 +654,26 @@ else {
             const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
             if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw new Error("Choose a valid MCP catalog ID.");
             if (catalogId) serverConfig.catalogId = catalogId;
-            if (update.shareWithAntigravity === "on") {
+            // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
+            // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
+            const shareable = ["antigravity", "opencode"];
+            const requested = update.shareWithRuntimes !== undefined
+              ? (Array.isArray(update.shareWithRuntimes) ? update.shareWithRuntimes : String(update.shareWithRuntimes).split(","))
+                .map((item) => String(item).trim()).filter(Boolean)
+              : [
+                ...(update.shareWithAntigravity === "on" ? ["antigravity"] : []),
+                ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined &&
+                  servers[name]?.shareWithRuntimes?.includes?.("opencode") && servers[name]?.url === url) ? ["opencode"] : []),
+              ];
+            if (requested.some((item) => !shareable.includes(item))) throw new Error("Choose Antigravity or OpenCode to share this server with.");
+            const shareWith = shareable.filter((item) => requested.includes(item));
+            if (shareWith.length) {
               if (transport !== "http" || new URL(url).protocol !== "https:") {
-                throw new Error("Sharing with Antigravity requires an HTTPS MCP endpoint.");
+                throw new Error(shareWith.length === 1 && shareWith[0] === "antigravity"
+                  ? "Sharing with Antigravity requires an HTTPS MCP endpoint." : "Sharing with another runtime requires an HTTPS MCP endpoint.");
               }
-              serverConfig.shareWithAntigravity = true;
+              if (shareWith.includes("antigravity")) serverConfig.shareWithAntigravity = true;
+              serverConfig.shareWithRuntimes = shareWith;
             }
             const authType = transport === "http" ? field(update.authType) : "";
             const authHeaderName = authType === "header" ? field(update.authHeaderName, 100) : "";

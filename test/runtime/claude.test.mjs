@@ -1,0 +1,238 @@
+// Claude Code adapter: flags, permission callback, model catalog, stream
+// mapping and a full turn against a stream-json fixture.
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+import { claudeArgs, claudeModels, claudePermission, claudePermissionArgs, claudeRuntime, resetClaudeModelCache } from "../../src/runtime/claude.ts";
+import { claudeStream, claudeTerminal, claudeToolDetails, CLAUDE_SIGN_IN } from "../../src/runtime/claude-stream.ts";
+import { claudeCapabilities } from "../../src/runtime/capabilities.ts";
+import { isExternalRuntime } from "../../src/runtime/agent.ts";
+import { runtimeActivityDisplay } from "../../src/core/tool-display.ts";
+
+const peer = fileURLToPath(new URL("./claude-peer.mjs", import.meta.url));
+const ID = "0b7c2a5e-5d0f-4c1e-9b3a-2f6d8e1a4c7b";
+
+test("Claude Code is a first-class external runtime with vendor-managed MCP", () => {
+  const { id, label, command, loginCommand, session, modelSource, mcp, steering } = claudeRuntime;
+  assert.deepEqual({ id, label, command, loginCommand, session, modelSource, mcp, steering }, { id: "claude", label: "Claude Code",
+    command: "claude", loginCommand: "claude auth login", session: "vendor", modelSource: "catalog", mcp: "vendor", steering: false });
+  assert.equal(isExternalRuntime("claude"), true);
+  assert.equal(claudeCapabilities({ type: "skill", origin: "configured" }), "opt-in");
+  assert.equal(claudeCapabilities({ type: "mcp", supportedRuntimes: ["penguin"] }), "vendor-managed");
+});
+
+test("turn flags use an explicit session UUID, the selected model and effort, and policy permissions", () => {
+  const fresh = claudeArgs({ policy: "workspace-write", selection: { model: "opus", effort: "high" } }, { id: ID, resume: false });
+  assert.deepEqual(fresh, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "--session-id", ID, "--model", "opus", "--effort", "high", "--permission-mode", "default", "--permission-prompt-tool", "stdio"]);
+  const resumed = claudeArgs({ policy: "read-only", selection: { model: "default", effort: "default" } }, { id: ID, resume: true });
+  assert.deepEqual(resumed.slice(7, 9), ["--resume", ID]);
+  assert.ok(!resumed.includes("--model") && !resumed.includes("--effort") && !resumed.includes("--continue"));
+  assert.deepEqual(claudePermissionArgs("read-only"),
+    ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]);
+  assert.deepEqual(claudePermissionArgs("full-access"), ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
+  assert.throws(() => claudeArgs({ policy: "read-only" }, { id: "not-a-uuid", resume: true }), /Invalid saved/);
+  assert.throws(() => claudeArgs({ policy: "read-only", selection: { model: "bad model; rm" } }, { id: ID, resume: false }), /valid Claude Code model/);
+});
+
+test("the permission callback fails closed under each policy", async () => {
+  const asked = [];
+  const turn = (policy, approve = true) => ({ cwd: "/work", policy, signal: new AbortController().signal,
+    canEdit: async (file) => !file.endsWith(".env"), approve: async (request) => { asked.push(request.tool); return approve; } });
+  const decide = async (policy, tool_name, input, extra = {}, approve) =>
+    (await claudePermission(turn(policy, approve), { tool_name, input, ...extra })).behavior;
+  // Read Only
+  assert.equal(await decide("read-only", "Read", { file_path: "/work/a.ts" }), "allow");
+  assert.equal(await decide("read-only", "Read", { file_path: "/home/user/.ssh/id_rsa" }), "deny");
+  assert.equal(await decide("read-only", "Grep", { pattern: "x" }), "allow");
+  for (const tool of ["Edit", "Write", "Bash", "NotebookEdit", "ExitPlanMode", "mcp__github__create_issue"]) {
+    assert.equal(await decide("read-only", tool, { file_path: "/work/a.ts", command: "ls" }), "deny", tool);
+  }
+  assert.equal(await decide("read-only", "WebFetch", { url: "https://example.test" }), "allow");
+  // Workspace Write
+  assert.equal(await decide("workspace-write", "Edit", { file_path: "/work/src/a.ts" }), "allow");
+  assert.equal(await decide("workspace-write", "Edit", { file_path: "src/a.ts" }), "allow", "relative paths resolve inside the workspace");
+  assert.equal(await decide("workspace-write", "Edit", { file_path: "/work/../etc/passwd" }), "deny");
+  assert.equal(await decide("workspace-write", "Write", { file_path: "/work/.env" }), "deny");
+  assert.equal(await decide("workspace-write", "Write", {}), "deny");
+  assert.equal(await decide("workspace-write", "Read", {}, { blocked_path: "/etc/hosts" }), "deny");
+  asked.length = 0;
+  assert.equal(await decide("workspace-write", "Bash", { command: "ls" }), "allow");
+  assert.equal(await decide("workspace-write", "Bash", { command: "ls" }, {}, false), "deny");
+  assert.deepEqual(asked, ["Bash", "Bash"]);
+  assert.equal(await decide("workspace-write", "Bash", { command: "ls", dangerouslyDisableSandbox: true }), "deny");
+  assert.equal(await decide("workspace-write", "Bash", { command: "ls", cwd: "/tmp" }), "deny");
+  assert.equal(await decide("workspace-write", "mcp__github__create_issue", { title: "x" }), "allow");
+  assert.equal(asked.at(-1), "mcp__github__create_issue");
+  // Full Access and abort
+  assert.equal(await decide("full-access", "Bash", { command: "rm -rf /tmp/x" }), "allow");
+  const aborted = new AbortController();
+  aborted.abort();
+  const stopped = await claudePermission({ ...turn("full-access"), signal: aborted.signal }, { tool_name: "Read", input: {} });
+  assert.deepEqual(stopped, { behavior: "deny", message: "The turn was stopped.", interrupt: true });
+  const allowed = await claudePermission(turn("workspace-write"), { tool_name: "Edit", input: { file_path: "/work/a" } });
+  assert.deepEqual(allowed, { behavior: "allow", updatedInput: { file_path: "/work/a" } });
+});
+
+test("model rows map the default pseudo-row onto the model it resolves to", () => {
+  const models = claudeModels({ models: [
+    { value: "default", resolvedModel: "x-opus", displayName: "Default (recommended)", supportedEffortLevels: ["low", "max"] },
+    { value: "opus", resolvedModel: "x-opus", displayName: "Opus", supportedEffortLevels: ["low", "max", "BAD VALUE"] },
+    { value: "haiku", resolvedModel: "x-haiku", displayName: "Haiku" },
+    { value: "claude-x[1m]", resolvedModel: "claude-x[1m]", displayName: "Long context" },
+    { value: "bad id with spaces" },
+  ] });
+  assert.deepEqual(models, [
+    { id: "opus", name: "Opus", defaultModel: true, efforts: ["low", "max"] },
+    { id: "haiku", name: "Haiku", defaultModel: false, efforts: [] },
+    { id: "claude-x[1m]", name: "Long context", defaultModel: false, efforts: [] },
+  ]);
+  assert.deepEqual(claudeModels({ models: [{ value: "default", resolvedModel: "unique", displayName: "Default", supportedEffortLevels: ["high"] }] }),
+    [{ id: "default", name: "Default", defaultModel: true, efforts: ["high"] }]);
+});
+
+test("tool names translate into activity details", () => {
+  assert.deepEqual(claudeToolDetails("Bash", { command: "npm test" }), { command: "npm test" });
+  assert.deepEqual(claudeToolDetails("Edit", { file_path: "/w/a" }).details, { kind: "fileChange", paths: ["/w/a"] });
+  assert.deepEqual(claudeToolDetails("Grep", { pattern: "todo", path: "/w" }).details, { kind: "search", query: "todo", paths: ["/w"] });
+  assert.deepEqual(claudeToolDetails("WebSearch", { query: "acp" }).details, { kind: "webSearch", query: "acp" });
+  assert.deepEqual(claudeToolDetails("Task", { subagent_type: "explorer" }).details, { kind: "subagent", agent: "explorer" });
+  assert.deepEqual(claudeToolDetails("mcp__github__list", { a: 1 }).details,
+    { kind: "mcpToolCall", server: "github", tool: "list", arguments: { a: 1 } });
+  assert.deepEqual(claudeToolDetails("Read", { file_path: "/w/a" }, { parentToolUseId: "t1", agent: "explorer" }).details,
+    { kind: "read", paths: ["/w/a"], parentToolUseId: "t1", agent: "explorer" });
+  assert.equal(runtimeActivityDisplay({ name: "Read", status: "completed", details: { kind: "read", paths: ["/w/a"] } }).summary, "Read /w/a");
+  assert.equal(runtimeActivityDisplay({ name: "Task", status: "completed", details: { kind: "subagent", agent: "explorer" } }).category, "agent");
+});
+
+test("streamed partials are not duplicated by full assistant frames; subagent text stays out of the answer", () => {
+  const events = [];
+  const stream = claudeStream((event) => events.push(event));
+  const frame = (value) => stream.frame({ parent_tool_use_id: null, ...value });
+  frame({ type: "stream_event", event: { type: "message_start", message: { id: "m", model: "fixture", usage: { input_tokens: 5 } } } });
+  frame({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  frame({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hel" } } });
+  frame({ type: "assistant", message: { id: "m", content: [{ type: "text", text: "Hello" }] } });
+  frame({ type: "assistant", message: { id: "other", content: [{ type: "text", text: " unstreamed" }] } });
+  frame({ type: "assistant", parent_tool_use_id: "task", message: { id: "sub", content: [{ type: "text", text: "SUBAGENT" },
+    { type: "tool_use", id: "nested", name: "Read", input: { file_path: "/w/x" } }] } });
+  frame({ type: "stream_event", parent_tool_use_id: "task", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "SUB" } } });
+  assert.equal(events.filter(({ type }) => type === "text").map(({ delta }) => delta).join(""), "Hello unstreamed");
+  const nested = events.find(({ type, id }) => type === "activity" && id === "nested");
+  assert.equal(nested.details.parentToolUseId, "task");
+  const { result } = frame({ type: "result", subtype: "success", is_error: false, result: "Hello unstreamed",
+    usage: { input_tokens: 5, output_tokens: 2 }, modelUsage: { fixture: { contextWindow: 1000 } } });
+  assert.ok(result);
+  assert.equal(events.find(({ type }) => type === "usage").metadata.contextWindow, 1000);
+  assert.equal(events.filter(({ type }) => type === "text").length, 3, "the result text is not repeated");
+});
+
+test("result frames map to terminal states, provider limits and the sign-in hint", () => {
+  assert.deepEqual(claudeTerminal({ subtype: "success", is_error: false }), { state: "completed", code: 0 });
+  assert.equal(claudeTerminal({ subtype: "error_max_turns", is_error: true }).limit.kind, "turns");
+  assert.deepEqual(claudeTerminal({ subtype: "success", is_error: true, result: "Not logged in · Please run /login" }),
+    { state: "failed", code: 1, error: CLAUDE_SIGN_IN });
+  assert.match(claudeTerminal({ subtype: "error_during_execution", errors: ["boom token=secret-value"] }).error, /boom token=\[redacted\]/);
+  assert.equal(claudeTerminal({ subtype: "success", is_error: true, result: "Prompt is too long" }).limit.kind, "context");
+});
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), "penguin-claude-"));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  for (const name of ["workspace", "unsigned"]) await mkdir(join(root, name));
+  await writeFile(join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  const saved = Object.fromEntries(["PATH", "ANTHROPIC_BASE_URL", "OPENCODE_FIXTURE", "OPENAI_API_KEY"]
+    .map((name) => [name, process.env[name]]));
+  Object.assign(process.env, { PATH: `${bin}:${saved.PATH}`, ANTHROPIC_BASE_URL: "https://example.test", OPENCODE_FIXTURE: "1",
+    OPENAI_API_KEY: "fixture-openai" });
+  resetClaudeModelCache();
+  t.after(async () => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    resetClaudeModelCache();
+    await rm(root, { force: true, recursive: true });
+  });
+  return { root, cwd: join(root, "workspace") };
+}
+
+test("models come from one shared initialize request and never expose account details", async (t) => {
+  const { root, cwd } = await fixture(t);
+  const [first, second] = await Promise.all([claudeRuntime.models(cwd), claudeRuntime.models(cwd)]);
+  assert.deepEqual(first, second);
+  assert.deepEqual(first.map(({ id, defaultModel, efforts }) => [id, defaultModel, efforts]),
+    [["opus", true, ["low", "high"]], ["haiku", false, []]]);
+  assert.doesNotMatch(JSON.stringify(first), /private@example/);
+  await assert.rejects(claudeRuntime.models(join(root, "unsigned")), { message: CLAUDE_SIGN_IN });
+});
+
+async function run(cwd, prompt, extra = {}) {
+  const events = [];
+  const threads = [];
+  const result = await claudeRuntime.run({ cwd, prompt, policy: "workspace-write", attachments: [], signal: AbortSignal.timeout(8000),
+    onSteer() {}, approve: async () => false, canEdit: async () => true, async onThread(id) { threads.push(id); },
+    onEvent: (event) => events.push(event), ...extra });
+  return { result, events, threads };
+}
+
+test("a turn opens a new UUID session, resumes it by ID, and keeps other runtimes' variables out", async (t) => {
+  const { cwd } = await fixture(t);
+  const first = await run(cwd, "start", { selection: { model: "opus", effort: "low" } });
+  assert.equal(first.result.state, "completed", first.result.error);
+  const [thread] = first.threads;
+  assert.match(thread, /^[0-9a-f-]{36}$/);
+  const resumed = await run(cwd, "again", { threadId: thread });
+  assert.equal(resumed.result.state, "completed", resumed.result.error);
+  const launches = (await readFile(join(cwd, ".claude-peer.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(launches[0].args.slice(7, 13), ["--session-id", thread, "--model", "opus", "--effort", "low"]);
+  assert.deepEqual(launches[1].args.slice(7, 9), ["--resume", thread]);
+  assert.ok(launches.every(({ args }) => !args.includes("--continue")));
+  assert.equal(launches[0].cwd, cwd);
+  assert.equal(launches.length, 2);
+  assert.ok(launches[0].env.includes("ANTHROPIC_BASE_URL"));
+  assert.ok(!launches[0].env.includes("OPENCODE_FIXTURE") && !launches[0].env.includes("OPENAI_API_KEY"));
+  assert.equal(first.events.filter(({ type }) => type === "text").map(({ delta }) => delta).join(""), "answer");
+});
+
+test("tool permissions, nested subagent activity and unknown control requests", async (t) => {
+  const { cwd } = await fixture(t);
+  const { result, events } = await run(cwd, "tools");
+  assert.equal(result.state, "completed", result.error);
+  assert.deepEqual((await readFile(join(cwd, "decisions.jsonl"), "utf8")).trim(), JSON.stringify(["allow", "deny", "deny"]));
+  const text = events.filter(({ type }) => type === "text").map(({ delta }) => delta).join("");
+  assert.doesNotMatch(text, /SUBAGENT/);
+  const activity = (id) => events.filter((event) => event.type === "activity" && event.id === id).at(-1);
+  assert.equal(activity("t-edit").status, "completed");
+  assert.deepEqual(activity("t-edit").details.paths, [`${cwd}/a.txt`]);
+  assert.equal(activity("t-bash").status, "declined");
+  assert.equal(activity("t-bash").command, "ls");
+  assert.equal(activity("t-sub").details.agent, "explorer");
+  assert.equal(activity("t-nested").details.parentToolUseId, "t-sub");
+  assert.equal(activity("t-nested").details.agent, "explorer");
+  assert.ok(events.some(({ type, name }) => type === "notice" && name === "log"));
+});
+
+test("stop interrupts the turn; failures and disconnects are reported", async (t) => {
+  const { root, cwd } = await fixture(t);
+  const controller = new AbortController();
+  const stopped = await run(cwd, "wait", { signal: controller.signal,
+    onEvent: (event) => { if (event.type === "text") controller.abort(); } });
+  assert.deepEqual(stopped.result, { state: "cancelled", code: 0 });
+  const failed = await run(cwd, "fail");
+  assert.equal(failed.result.state, "failed");
+  assert.match(failed.result.error, /fixture error token=\[redacted\]/);
+  const unsigned = await run(join(root, "workspace"), "unsigned");
+  assert.equal(unsigned.result.error, CLAUDE_SIGN_IN);
+  const disconnected = await run(cwd, "disconnect");
+  assert.equal(disconnected.result.state, "failed");
+  assert.match(disconnected.result.error, /fixture disconnected/);
+  assert.doesNotMatch(disconnected.result.error, /private-diagnostic/);
+  const invalid = await run(cwd, "start", { threadId: "not-a-uuid" });
+  assert.equal(invalid.result.state, "failed");
+});

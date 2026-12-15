@@ -10,7 +10,7 @@ import type { RuntimeActivityDetails } from "../core/tool-display.js";
 async function codexConnection(cwd: string) {
   const command = await runtimeExecutable("codex");
   if (!command) throw new Error("Install Codex and restart Code Penguin.");
-  return runtimeRpc({ command, args: ["app-server", "--listen", "stdio://"], cwd });
+  return runtimeRpc({ command, args: ["app-server", "--listen", "stdio://"], cwd, environment: "codex" });
 }
 
 async function initialize(rpc: Awaited<ReturnType<typeof codexConnection>>) {

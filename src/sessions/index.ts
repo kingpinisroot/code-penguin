@@ -1,4 +1,4 @@
-import { isExternalRuntime, type RuntimeConfiguration, type RuntimeLink, type RuntimeSelection } from "../runtime/agent.js";
+import { isExternalRuntime, type ExternalRuntimeId, type RuntimeConfiguration, type RuntimeLink, type RuntimeSelection } from "../runtime/agent.js";
 // PENGUIN: robust JSONL session store.
 // One `<id>.jsonl` per session under <penguinHome>/sessions.
 // Line 1 is the session meta; subsequent lines are events.
@@ -80,6 +80,10 @@ export function chatSettings(events: readonly SessionEvent[]): ChatSettings {
   return settings;
 }
 
+const LEGACY_RUNTIME_LABELS: Record<ExternalRuntimeId, string> = {
+  codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode", claude: "Claude Code",
+};
+
 /** Event indexes exclude the JSONL file header. Legacy links never split a transcript. */
 export function runtimeSegments(events: readonly SessionEvent[], nativeId?: string): RuntimeLink[] {
   for (let index = events.length - 1; index >= 0; index--) {
@@ -89,7 +93,7 @@ export function runtimeSegments(events: readonly SessionEvent[], nativeId?: stri
     const link = event.runtimeLink as Partial<RuntimeLink> | undefined;
     if (link && isExternalRuntime(link.runtime) && typeof link.threadId === "string" && link.threadId) {
       return [{ runtime: link.runtime, threadId: link.threadId, startEventIndex: 0,
-        label: link.runtime === "codex" ? "Codex" : "Antigravity" }];
+        label: LEGACY_RUNTIME_LABELS[link.runtime] }];
     }
   }
   return nativeId ? [{ runtime: "penguin", threadId: nativeId, startEventIndex: 0, label: "Penguin" }] : [];

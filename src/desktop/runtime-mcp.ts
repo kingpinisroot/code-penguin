@@ -1,13 +1,41 @@
 import { mcpCredentialHeader } from "../mcp/index.js";
 import type { PenguinConfig } from "../config/index.js";
 import type { RuntimeDescriptor, RuntimeMcpHttpServer } from "../runtime/agent.js";
+import { SHARED_MCP_RUNTIMES, type SharedMcpRuntimeId } from "../runtime/capabilities.js";
 
-export function sharedMcpNames(servers: PenguinConfig["mcpServers"]) {
-  return new Set(Object.entries(servers ?? {}).filter(([, server]) => {
-    if (!server.shareWithAntigravity || !server.url || server.transport !== "http") return false;
+type McpServer = NonNullable<PenguinConfig["mcpServers"]>[string];
+
+/**
+ * The runtimes a stored server is shared with. The legacy `shareWithAntigravity`
+ * flag still means Antigravity; `shareWithRuntimes` lists any shared runtime.
+ */
+export function mcpShareRuntimes(server: Partial<McpServer> | undefined): SharedMcpRuntimeId[] {
+  if (!server) return [];
+  const listed = Array.isArray(server.shareWithRuntimes) ? server.shareWithRuntimes : [];
+  return SHARED_MCP_RUNTIMES.filter((runtime) => listed.includes(runtime) || (runtime === "antigravity" && server.shareWithAntigravity === true));
+}
+
+function shareableUrl(server: McpServer) {
+  if (!server.url || server.transport !== "http") return undefined;
+  try {
     const url = new URL(server.url);
-    return url.protocol === "https:" && !url.username && !url.password;
-  }).map(([name]) => name));
+    return url.protocol === "https:" && !url.username && !url.password ? url : undefined;
+  } catch { return undefined; }
+}
+
+/** Shareable HTTPS servers and the runtimes each is shared with. */
+export function sharedMcpRuntimes(servers: PenguinConfig["mcpServers"]): Map<string, SharedMcpRuntimeId[]> {
+  const shared = new Map<string, SharedMcpRuntimeId[]>();
+  for (const [name, server] of Object.entries(servers ?? {})) {
+    const runtimes = mcpShareRuntimes(server);
+    if (runtimes.length && shareableUrl(server)) shared.set(name, runtimes);
+  }
+  return shared;
+}
+
+/** Names of servers shared with at least one runtime. */
+export function sharedMcpNames(servers: PenguinConfig["mcpServers"]) {
+  return new Set(sharedMcpRuntimes(servers).keys());
 }
 
 /** Only unlock credentials after resolution, for the destination chosen by the adapter. */
@@ -23,9 +51,9 @@ export async function prepareRuntimeMcp(runtime: RuntimeDescriptor, active: Read
   for (const [name, server] of Object.entries(servers ?? {})) {
     if (runtime.mcp === "vendor" || !active.has(`mcp:${name}`) || server.disabled) continue;
     const remote = runtime.mcp === "shared-https";
-    if (remote && (server.transport !== "http" || !server.url || !server.shareWithAntigravity)) continue;
-    const url = remote && server.url && new URL(server.url);
-    if (remote && (!url || url.protocol !== "https:" || url.username || url.password)) continue;
+    if (remote && !(mcpShareRuntimes(server) as string[]).includes(runtime.id)) continue;
+    const url = remote && shareableUrl(server);
+    if (remote && !url) continue;
     const oauth = server.transport === "http" && await credentials.oauth(name);
     const needsToken = server.transport === "http" ? server.authType : server.authEnv;
     const token = oauth || (needsToken && (remote || server.authToken)

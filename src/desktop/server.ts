@@ -1,4 +1,4 @@
-import { prepareRuntimeMcp, sharedMcpNames } from "./runtime-mcp.js";
+import { mcpShareRuntimes, prepareRuntimeMcp, sharedMcpRuntimes } from "./runtime-mcp.js";
 import { capabilityInventory, CapabilityStore, resolveCapabilities } from "../runtime/capabilities.js";
 import type { AgentRuntime, InteractionResponse, RuntimeTerminal } from "../runtime/agent.js";
 import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../runtime/registry.js";
@@ -746,7 +746,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {
       const shadowed: ShadowedSkill[] = [];
       const [discovered, activation] = await Promise.all([projectSkills(config, plugins, cwd, shadowed), skillActivation()]);
-      const assigned = sharedMcpNames(preferences.mcp);
+      const assigned = sharedMcpRuntimes(preferences.mcp);
       const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {});
       const store = (runtime: AgentRuntime) => new CapabilityStore(penguinHome, cwd, runtime.id);
       // Skills follow one global choice; repository skills keep the workspace's choice.
@@ -1566,7 +1566,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             scope: custom ? activePrefs.mcpScopes?.[name] ?? "project" : "config",
             enabledInProject: mcpStates.get(name)?.state === "active",
             ...(mcpStates.get(name)?.reason === "opt-in" ? { projectOptIn: true } : {}),
-            shareWithAntigravity: custom?.shareWithAntigravity === true,
+            // `shareWithAntigravity` stays for older clients; `shareWithRuntimes` lists every ACP runtime it is shared with.
+            shareWithAntigravity: mcpShareRuntimes(custom).includes("antigravity"),
+            shareWithRuntimes: mcpShareRuntimes(custom),
             ...(oauthInfo.has(name) ? {
               oauth: true, oauthStatus: oauthInfo.get(name),
               oauthClientId: value.oauth?.clientId, oauthScopes: value.oauth?.scopes ?? [],

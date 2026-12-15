@@ -1,0 +1,272 @@
+// Claude Code (`claude -p` with stream-json input and output) as an external runtime.
+//
+// Each turn starts one CLI process: `--session-id <uuid>` for a new session or
+// `--resume <uuid>` for a saved one (never a bare `--resume` or `--continue`).
+// Restricted policies route every permission prompt to Penguin through the
+// `can_use_tool` control request (`--permission-prompt-tool stdio`).
+import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import path from "node:path";
+import { readAttachedImage } from "../llm/images.js";
+import { redactSecretsInString } from "../sessions/index.js";
+import { claudeCapabilities } from "./capabilities.js";
+import { defineRuntime, type RuntimeModel, type RuntimePolicy, type RuntimeTerminal, type RuntimeTurn } from "./agent.js";
+import { inside } from "./acp.js";
+import { ClaudeControlError, claudeTransport, type ClaudeTransport } from "./claude-protocol.js";
+import { CLAUDE_SIGN_IN, claudeStream, claudeTerminal } from "./claude-stream.js";
+import { array, object, runtimeAbort, runtimeExecutable, string, type RpcObject } from "./rpc.js";
+
+export const CLAUDE_MODEL_PROBE = Object.freeze({ timeoutMs: 20_000, cacheMs: 60_000, maxEntries: 32 });
+const BASE_ARGS = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MODEL_ID = /^[\w.:@/[\]-]{1,200}$/;
+const EFFORT = /^[a-z][a-z0-9_-]{0,20}$/;
+
+/** Tools a Read Only session may use (inside the workspace). */
+const READ_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "NotebookRead", "TodoWrite", "TodoRead", "Task", "Agent", "ToolSearch"]);
+const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+const PATH_FIELDS = ["file_path", "path", "notebook_path", "cwd"] as const;
+
+/** CLI flags for the permission policy. */
+export function claudePermissionArgs(policy: RuntimePolicy): string[] {
+  if (policy === "full-access") return ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"];
+  // Reads inside the working directory need no prompt in either mode. Everything
+  // else asks Penguin, which checks paths and the policy (claudePermission).
+  return policy === "read-only"
+    ? ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]
+    : ["--permission-mode", "default", "--permission-prompt-tool", "stdio"];
+}
+
+/** The full argument list for one turn. */
+export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection">, session: { id: string; resume: boolean }): string[] {
+  const model = turn.selection?.model;
+  const effort = turn.selection?.effort;
+  if (model && model !== "default" && !MODEL_ID.test(model)) throw new Error("Choose a valid Claude Code model.");
+  if (effort && effort !== "default" && !EFFORT.test(effort)) throw new Error("Choose a valid Claude Code reasoning effort.");
+  if (!UUID.test(session.id)) throw new Error("Invalid saved Claude Code session.");
+  return [...BASE_ARGS, "--include-partial-messages",
+    ...(session.resume ? ["--resume", session.id] : ["--session-id", session.id]),
+    ...(model && model !== "default" ? ["--model", model] : []),
+    ...(effort && effort !== "default" ? ["--effort", effort] : []),
+    ...claudePermissionArgs(turn.policy)];
+}
+
+/**
+ * Decide a `can_use_tool` request. Fails closed: anything the policy does not
+ * clearly permit is denied or needs an explicit `turn.approve`.
+ */
+export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" | "signal" | "canEdit" | "approve">,
+  request: RpcObject): Promise<RpcObject> {
+  const name = string(request.tool_name);
+  const input = object(request.input);
+  const deny = (message: string) => ({ behavior: "deny", message });
+  const allow = { behavior: "allow", updatedInput: input };
+  if (turn.signal.aborted) return { ...deny("The turn was stopped."), interrupt: true };
+  if (turn.policy === "full-access") return allow;
+  if (input.dangerouslyDisableSandbox === true) return deny("Penguin does not allow sandbox escapes in this session.");
+  const paths = [...PATH_FIELDS.map((field) => input[field]), request.blocked_path]
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .map((value) => path.resolve(turn.cwd, value));
+  const scoped = (await Promise.all(paths.map(async (file) => inside(turn.cwd, file) && await turn.canEdit(file)))).every(Boolean);
+  if (!scoped) return deny("Penguin only allows access inside the workspace in this session.");
+  const ask = async (reason: string) => await turn.approve({ turn: 1, tool: name || "Claude Code tool", reason,
+    args: { input, ...(paths.length ? { paths } : {}) } }) && !turn.signal.aborted ? allow : deny("The user declined this operation.");
+  if (turn.policy === "read-only") {
+    if (READ_TOOLS.has(name)) return allow;
+    if (name === "WebFetch" || name === "WebSearch") return ask("Allow this network request once?");
+    return deny("This session is read-only.");
+  }
+  if (EDIT_TOOLS.has(name)) return paths.length ? allow : deny("Penguin could not verify the file this tool changes.");
+  if (READ_TOOLS.has(name)) return allow;
+  if (name === "Bash") return ask("Allow this shell command once? A shell command is not limited to the workspace.");
+  return ask("Allow this operation once?");
+}
+
+async function claudeCommand() {
+  const command = await runtimeExecutable("claude", [".claude/local"]);
+  if (!command) throw new Error("Install Claude Code and restart Code Penguin.");
+  return command;
+}
+
+/** Map the `initialize` response's `models` list to runtime models. */
+export function claudeModels(response: RpcObject): RuntimeModel[] {
+  const rows = array(response.models).map(object);
+  const fallback = rows.find((row) => string(row.value) === "default");
+  const resolvedDefault = string(fallback?.resolvedModel);
+  const models = new Map<string, RuntimeModel>();
+  for (const row of rows.slice(0, 60)) {
+    const id = string(row.value).trim();
+    if (!id || id === "default" || !MODEL_ID.test(id) || redactSecretsInString(id) !== id) continue;
+    const efforts = [...new Set(array(row.supportedEffortLevels).map(string).filter((effort) => EFFORT.test(effort) && effort !== "default"))];
+    models.set(id, { id, name: redactSecretsInString(string(row.displayName)).slice(0, 100) || id, defaultModel: false, efforts });
+  }
+  // The "default" row is the CLI's own choice: mark the model it resolves to.
+  const match = resolvedDefault ? [...models.values()].find(({ id }) =>
+    string(rows.find((row) => string(row.value) === id)?.resolvedModel) === resolvedDefault) : undefined;
+  if (match) match.defaultModel = true;
+  else if (fallback) {
+    const efforts = [...new Set(array(fallback.supportedEffortLevels).map(string).filter((effort) => EFFORT.test(effort)))];
+    return [{ id: "default", name: redactSecretsInString(string(fallback.displayName)).slice(0, 100) || "Default", defaultModel: true, efforts },
+      ...models.values()];
+  }
+  return [...models.values()];
+}
+
+const modelCache = new Map<string, { at: number; models: RuntimeModel[] }>();
+const modelProbes = new Map<string, Promise<RuntimeModel[]>>();
+
+/** Test hook: forget cached catalogs. */
+export function resetClaudeModelCache() {
+  modelCache.clear();
+  modelProbes.clear();
+}
+
+/** One `initialize` control request, no prompt, then close. Failures are not cached. */
+async function probeModels(cwd: string): Promise<RuntimeModel[]> {
+  const transport = claudeTransport({ command: await claudeCommand(), args: BASE_ARGS, cwd });
+  try {
+    const response = await Promise.race([
+      transport.request("initialize", {}, CLAUDE_MODEL_PROBE.timeoutMs),
+      new Promise<never>((_resolve, reject) => transport.disconnected(reject)),
+    ]);
+    if (response.account === null) throw new Error(CLAUDE_SIGN_IN);
+    return claudeModels(response);
+  } catch (error) {
+    if (error instanceof ClaudeControlError && /log ?in|auth|api key/i.test(error.detail)) throw new Error(CLAUDE_SIGN_IN);
+    throw error;
+  } finally {
+    transport.stop();
+  }
+}
+
+async function catalogModels(cwd: string): Promise<RuntimeModel[]> {
+  const cached = modelCache.get(cwd);
+  if (cached && Date.now() - cached.at < CLAUDE_MODEL_PROBE.cacheMs) return cached.models;
+  let pending = modelProbes.get(cwd);
+  if (!pending) {
+    pending = probeModels(cwd).then((models) => {
+      modelCache.delete(cwd);
+      modelCache.set(cwd, { at: Date.now(), models });
+      while (modelCache.size > CLAUDE_MODEL_PROBE.maxEntries) modelCache.delete(modelCache.keys().next().value!);
+      return models;
+    }).finally(() => modelProbes.delete(cwd));
+    modelProbes.set(cwd, pending);
+  }
+  return pending;
+}
+
+async function userMessage(turn: RuntimeTurn) {
+  const content: RpcObject[] = [{ type: "text", text: turn.prompt }];
+  for (const skill of turn.skills ?? []) content.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}` });
+  let bytesLeft = 20 * 1024 * 1024;
+  for (const attachment of turn.attachments) {
+    const image = await readAttachedImage(attachment, bytesLeft);
+    if (!image) continue;
+    bytesLeft -= image.bytes.length;
+    content.push({ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.bytes.toString("base64") } });
+  }
+  return { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" };
+}
+
+/** Answer CLI control requests other than `can_use_tool`. Unknown requests fail closed. */
+async function controlRequest(turn: RuntimeTurn, request: RpcObject, active: () => boolean): Promise<RpcObject> {
+  const subtype = string(request.subtype);
+  if (subtype === "can_use_tool") {
+    if (!active()) return { behavior: "deny", message: "The turn is no longer active.", interrupt: true };
+    return claudePermission(turn, request);
+  }
+  if (subtype === "elicitation" || subtype === "request_user_dialog") {
+    const mode = string(request.mode) || "form";
+    const reply = active() && turn.interact ? await turn.interact({ kind: "elicitation", tool: "Claude Code MCP elicitation",
+      args: { serverName: request.mcp_server_name ?? request.server_name, mode, requestedSchema: request.requested_schema ?? request.schema,
+        url: request.url }, reason: string(request.message) || string(request.title), turn: 1 }).catch(() => undefined) : undefined;
+    const accepted = reply && reply.allow && active() && (mode === "url" || reply.content !== undefined);
+    if (!accepted) return { action: turn.signal.aborted ? "cancel" : "decline" };
+    return mode === "url" ? { action: "accept" } : { action: "accept", content: reply.content };
+  }
+  turn.onEvent({ type: "notice", name: "log", data: "Claude Code requested an unsupported client operation. No access was granted." });
+  throw new Error("Unsupported control request.");
+}
+
+async function runClaude(turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
+  turn.signal.throwIfAborted();
+  const resume = Boolean(turn.threadId);
+  const id = turn.threadId ?? randomUUID();
+  const args = claudeArgs(turn, { id, resume });
+  const workspace = await realpath(turn.cwd).catch(() => path.resolve(turn.cwd));
+  const transport: ClaudeTransport = claudeTransport({ command: await claudeCommand(), args, cwd: turn.cwd });
+  let prompting = true;
+  let opened = false;
+  let settled = false;
+  let finish!: (value: { result?: RpcObject; error?: Error }) => void;
+  const done = new Promise<{ result?: RpcObject; error?: Error }>((resolve) => { finish = resolve; });
+  const end = (value: { result?: RpcObject; error?: Error }) => {
+    if (settled) return;
+    settled = true;
+    finish(value);
+  };
+  const active = () => prompting && !turn.signal.aborted;
+  const stream = claudeStream(turn.onEvent);
+  // Frames are handled in order; the init frame waits for the session to be saved.
+  let queue = Promise.resolve();
+  transport.frames((frame) => {
+    queue = queue.then(async () => {
+      if (settled) return;
+      const { init, result } = stream.frame(frame);
+      if (init) {
+        const cwd = string(init.cwd);
+        if (string(init.session_id) !== id) throw new Error("Claude Code did not open the requested session.");
+        if (cwd && !inside(turn.cwd, cwd) && !inside(workspace, cwd)) throw new Error("Claude Code returned a different workspace.");
+        if (!opened) {
+          opened = true;
+          await turn.onThread(id);
+        }
+      }
+      if (result) end({ result });
+    }).catch((error: unknown) => end({ error: error instanceof Error ? error : new Error(String(error)) }));
+  });
+  transport.controls((request) => controlRequest(turn, request, active));
+  transport.disconnected((error) => { prompting = false; end({ error }); });
+  const stopAbort = runtimeAbort(turn.signal, () => {
+    // Pending permission prompts are denied first, then the turn is interrupted.
+    prompting = false;
+    transport.settlePending((request) => request.subtype === "can_use_tool"
+      ? { behavior: "deny", message: "The turn was stopped.", interrupt: true }
+      : request.subtype === "elicitation" || request.subtype === "request_user_dialog" ? { action: "cancel" } : undefined);
+    void transport.request("interrupt", {}, 2500).catch(() => transport.signal("SIGINT"));
+  }, () => transport.stop());
+  const deadline = setTimeout(() => {
+    end({ error: new Error("Claude Code did not complete the turn within 30 minutes. Reopen this chat to resume.") });
+  }, 30 * 60_000);
+  deadline.unref();
+  try {
+    transport.send(await userMessage(turn));
+    const outcome = await done;
+    prompting = false;
+    if (turn.signal.aborted) return { state: "cancelled", code: 0 };
+    if (outcome.error) throw outcome.error;
+    const terminal = claudeTerminal(outcome.result!);
+    if (!opened && terminal.state === "completed") throw new Error("Claude Code did not report its session.");
+    await transport.finish().catch(() => undefined);
+    return terminal;
+  } finally {
+    prompting = false;
+    clearTimeout(deadline);
+    stopAbort();
+    transport.stop();
+  }
+}
+
+export const claudeRuntime = defineRuntime({
+  features: { requiresWorkspace: true, localTools: false, commands: false, regenerate: false },
+  session: "vendor", modelSource: "catalog", mcp: "vendor", steering: false, steeringMode: null, capabilities: claudeCapabilities,
+  id: "claude",
+  label: "Claude Code",
+  command: "claude",
+  searchDirectories: [".claude/local"],
+  loginCommand: "claude auth login",
+  async models(cwd) {
+    return catalogModels(cwd);
+  },
+  run: runClaude,
+});

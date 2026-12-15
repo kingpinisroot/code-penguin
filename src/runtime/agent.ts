@@ -5,7 +5,7 @@ import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
 
-export type RuntimeId = "penguin" | "codex" | "antigravity";
+export type RuntimeId = "penguin" | "codex" | "antigravity" | "opencode" | "claude";
 export type ExternalRuntimeId = Exclude<RuntimeId, "penguin">;
 /**
  * Permission scope handed to an external runtime. `full-access` removes the
@@ -132,6 +132,8 @@ export interface RuntimeDescriptor {
   id: RuntimeId;
   label: string;
   command?: string;
+  /** Install directories searched after PATH and ~/.local/bin (relative to the home directory). */
+  searchDirectories?: readonly string[];
   loginCommand?: string;
   session: "local" | "vendor";
   modelSource: "provider" | "catalog" | "session";
@@ -201,6 +203,8 @@ export function defineRuntime(adapter: RuntimeDescriptor & {
   };
 }
 
+export const EXTERNAL_RUNTIME_IDS: readonly ExternalRuntimeId[] = Object.freeze(["codex", "antigravity", "opencode", "claude"]);
+
 export function isExternalRuntime(value: unknown): value is ExternalRuntimeId {
-  return value === "codex" || value === "antigravity";
+  return typeof value === "string" && (EXTERNAL_RUNTIME_IDS as readonly string[]).includes(value);
 }

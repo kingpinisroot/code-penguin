@@ -181,7 +181,12 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
   };
   const idOf = (events) => events.find(({ type }) => type === "session")?.data;
   const runtimes = await (await request("/api/runtimes")).json();
-  assert.deepEqual(runtimes.runtimes.map(({ id, installed }) => [id, installed]), [["codex", true], ["antigravity", true]]);
+  assert.deepEqual(runtimes.runtimes.map(({ id }) => id), ["codex", "antigravity", "opencode", "claude"]);
+  assert.deepEqual(runtimes.runtimes.slice(0, 2).map(({ installed }) => installed), [true, true]);
+  assert.deepEqual(runtimes.descriptors.map(({ id, label, modelSource, mcp }) => [id, label, modelSource, mcp]), [
+    ["penguin", "Penguin", "provider", "local"], ["codex", "Codex", "catalog", "vendor"],
+    ["antigravity", "Antigravity", "catalog", "shared-https"], ["opencode", "OpenCode", "catalog", "shared-https"],
+    ["claude", "Claude Code", "catalog", "vendor"]]);
   const inventory = await (await request("/api/capabilities?runtime=antigravity&projectId=fixture")).text();
   assert.doesNotMatch(inventory, /encrypted-fixture|fixture-mcp-secret|unassigned|disabled/);
   assert.deepEqual(JSON.parse(inventory).entries.map(({ id }) => id), ["mcp:selected"]);

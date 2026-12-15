@@ -11,7 +11,7 @@ import { codexRequest } from "../../src/runtime/codex-interactions.ts";
 import { runRuntimeChat } from "../../src/desktop/runtime-chat.ts";
 import { loadSession } from "../../src/sessions/index.ts";
 
-test("the three adapters share the turn contract", { timeout: 30000 }, async (t) => {
+test("every adapter shares the turn contract", { timeout: 30000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-contract-"));
   const home = join(root, "home");
   const cwd = join(root, "workspace");
@@ -19,8 +19,10 @@ test("the three adapters share the turn contract", { timeout: 30000 }, async (t)
   const old = process.env.PATH;
   t.after(async () => { process.env.PATH = old; await rm(root, { force: true, recursive: true }); });
   const peer = fileURLToPath(new URL("./peer.mjs", import.meta.url));
-  for (const exe of ["codex", "agy"]) {
-    await writeFile(join(root, exe), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  const claudePeer = fileURLToPath(new URL("./claude-peer.mjs", import.meta.url));
+  // Every external CLI is a fixture: the real installations are never started.
+  for (const exe of ["codex", "agy", "opencode", "claude"]) {
+    await writeFile(join(root, exe), `#!/bin/sh\nexec "${process.execPath}" "${exe === "claude" ? claudePeer : peer}" "$@"\n`, { mode: 0o700 });
   }
   process.env.PATH = root + ":" + old;
   const provider = createServer(async (req, res) => {
@@ -67,9 +69,14 @@ test("the three adapters share the turn contract", { timeout: 30000 }, async (t)
       assert.ok(events.some(({ type, delta }) => type === "reasoning" && delta === "thinking"));
       const usage = events.find(({ type }) => type === "usage").metadata;
       assert.ok(usage.contextTokens > 0);
-      if (runtime.id === "codex") {
+      if (runtime.id === "codex" || runtime.id === "claude") {
         assert.equal(usage.usage.reported.cachedInputTokens, 4);
         assert.equal(usage.usage.reported.reasoningOutputTokens, 2);
+      }
+      if (runtime.id === "claude") {
+        assert.equal(usage.usage.reported.cacheCreationInputTokens, 2);
+        assert.equal(usage.contextWindow, 200000);
+        assert.equal(usage.contextTokens, 16);
       }
     }
     const stopped = await run("wait");

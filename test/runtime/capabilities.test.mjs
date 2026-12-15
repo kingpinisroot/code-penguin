@@ -124,3 +124,47 @@ test("desktop resolves persisted choices per runtime and workspace without retur
   assert.deepEqual(events.filter((type) => type.startsWith("approval")), ["approval", "approval_closed", "approval", "approval_closed"]);
   assert.ok(!events.includes("error"));
 });
+
+test("HTTPS MCP sharing is per runtime; the legacy Antigravity flag keeps its meaning", async () => {
+  const { mcpShareRuntimes, sharedMcpRuntimes, sharedMcpNames } = await import("../../src/desktop/runtime-mcp.ts");
+  const { opencodeCapabilities, claudeCapabilities, acpCapabilitiesFor } = await import("../../src/runtime/capabilities.ts");
+  const { MCP_GRANT_RUNTIMES } = await import("../../src/desktop/mcp-preferences.ts");
+  const { runtimeFor, runtimeDescriptors } = await import("../../src/runtime/registry.ts");
+  const servers = {
+    legacy: { transport: "http", url: "https://legacy.test", shareWithAntigravity: true },
+    both: { transport: "http", url: "https://both.test", shareWithRuntimes: ["antigravity", "opencode", "codex"] },
+    opencode: { transport: "http", url: "https://opencode.test", shareWithRuntimes: ["opencode"], authType: "bearer" },
+    insecure: { transport: "http", url: "http://insecure.test", shareWithRuntimes: ["opencode"] },
+    credentials: { transport: "http", url: "https://user:pass@creds.test", shareWithRuntimes: ["opencode"] },
+    local: { transport: "stdio", command: "x", shareWithRuntimes: ["opencode"] },
+  };
+  assert.deepEqual(mcpShareRuntimes(servers.legacy), ["antigravity"]);
+  assert.deepEqual(mcpShareRuntimes(servers.both), ["antigravity", "opencode"], "only ACP runtimes can be listed");
+  assert.deepEqual([...sharedMcpRuntimes(servers)], [["legacy", ["antigravity"]], ["both", ["antigravity", "opencode"]],
+    ["opencode", ["opencode"]]]);
+  assert.deepEqual([...sharedMcpNames(servers)], ["legacy", "both", "opencode"]);
+  const entries = capabilityInventory({ mcpServers: servers, skills: [skill] }, [], [], sharedMcpRuntimes(servers));
+  const states = (adapter) => Object.fromEntries(resolveCapabilities(entries, adapter, { "skill:guide": entries[0].revision })
+    .map(({ id, state }) => [id, state]));
+  assert.deepEqual(states(acpCapabilitiesFor("antigravity")), { "skill:guide": "unsupported", "mcp:legacy": "active", "mcp:both": "active",
+    "mcp:opencode": "unsupported", "mcp:insecure": "unsupported", "mcp:credentials": "unsupported", "mcp:local": "unsupported" });
+  assert.deepEqual(states(opencodeCapabilities), { "skill:guide": "active", "mcp:legacy": "unsupported", "mcp:both": "active",
+    "mcp:opencode": "active", "mcp:insecure": "unsupported", "mcp:credentials": "unsupported", "mcp:local": "unsupported" });
+  assert.equal(resolveCapabilities(entries, opencodeCapabilities)[0].reason, "opt-in");
+  assert.deepEqual(new Set(Object.values(states(claudeCapabilities))), new Set(["active", "vendor-managed"]));
+  const opencode = await prepareRuntimeMcp(runtimes.opencode, new Set(["mcp:legacy", "mcp:both", "mcp:opencode", "mcp:insecure"]), servers,
+    { oauth: async () => undefined, token: async (name) => name === "opencode" ? "fixture-token" : undefined });
+  assert.deepEqual(opencode.shared.map(({ name }) => name), ["both", "opencode"]);
+  assert.deepEqual(opencode.shared[1].headers, [{ name: "Authorization", value: "Bearer fixture-token" }]);
+  const antigravity = await prepareRuntimeMcp(runtimes.antigravity, new Set(["mcp:legacy", "mcp:both", "mcp:opencode"]), servers,
+    { oauth: async () => undefined });
+  assert.deepEqual(antigravity.shared.map(({ name }) => name), ["legacy", "both"]);
+  const claude = await prepareRuntimeMcp(runtimes.claude, new Set(["mcp:both"]), servers, { oauth: async () => "x" });
+  assert.deepEqual([claude.shared, claude.local], [[], {}], "Claude Code keeps its own MCP configuration");
+  assert.deepEqual([...MCP_GRANT_RUNTIMES], ["penguin", "antigravity", "opencode"]);
+  assert.equal(runtimeFor("opencode"), runtimes.opencode);
+  assert.equal(runtimeFor("claude"), runtimes.claude);
+  const descriptors = await runtimeDescriptors();
+  assert.deepEqual(descriptors.map(({ id }) => id), ["penguin", "codex", "antigravity", "opencode", "claude"]);
+  assert.ok(descriptors.every((descriptor) => !("searchDirectories" in descriptor) && !("command" in descriptor)));
+});

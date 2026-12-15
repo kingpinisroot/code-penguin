@@ -429,7 +429,7 @@ test("desktop bootstrap exposes MCP credential metadata without the stored value
     assert.deepEqual(boot.mcp.find((server) => server.name === "testRemote"), {
       name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
       oauth: true, oauthStatus: "disconnected", oauthScopes: [],
-      hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, credentialSource: "keyring",
+      hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, shareWithRuntimes: [], credentialSource: "keyring",
       // A store without mcpScopes keeps the legacy, workspace-bound default.
       scope: "project", enabledInProject: true,
     });

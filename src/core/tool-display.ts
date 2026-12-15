@@ -446,6 +446,12 @@ export interface RuntimeActivityDetails {
   arguments?: unknown;
   /** MCP tools/call result as the runtime reported it. */
   result?: unknown;
+  /** Files a fileChange (edit) activity touched, as the runtime reported them. */
+  paths?: string[];
+  /** The parent tool call of a nested (subagent) activity. */
+  parentToolUseId?: string;
+  /** The subagent that ran a nested activity, or that a subagent activity started. */
+  agent?: string;
 }
 
 /** Display for an external runtime's activity (Codex items). */
@@ -483,7 +489,22 @@ export function runtimeActivityDisplay(activity: { name: string; status: string;
       summary: query ? `Searched ${server} for “${oneLine(redactSecretsInString(query), 80)}”` : `Called ${tool} on ${server}` };
     if (status === "completed") sources = mcpResultSources(details.result, server);
   } else if (!command && details.kind === "fileChange") {
-    description = { category: "edit", summary: "Edited files" };
+    const paths = Array.isArray(details.paths)
+      ? [...new Set(details.paths.filter((item): item is string => typeof item === "string" && item.length > 0))] : [];
+    const first = paths[0] ? oneLine(redactSecretsInString(paths[0]), 100) : undefined;
+    description = { category: "edit",
+      summary: !first ? "Edited files" : paths.length === 1 ? `Edited ${first}` : `Edited ${first} and ${paths.length - 1} more`,
+      input: paths.slice(0, TOOL_DISPLAY_LIMITS.fields).map((item, index) => field(index ? `path${index + 1}` : "path", item)) };
+  } else if (!command && details.kind === "subagent") {
+    const agent = typeof details.agent === "string" && details.agent.trim() ? oneLine(redactSecretsInString(details.agent), 80) : undefined;
+    description = { category: "agent", summary: agent ? `Ran subagent ${agent}` : `Ran ${oneLine(activity.name, 80)}` };
+  } else if (!command && (details.kind === "read" || details.kind === "search")) {
+    const paths = Array.isArray(details.paths) ? details.paths.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+    const query = typeof details.query === "string" && details.query ? details.query : undefined;
+    description = { category: details.kind,
+      summary: details.kind === "read" && paths[0] ? `Read ${oneLine(redactSecretsInString(paths[0]), 100)}`
+        : query ? `Searched for “${oneLine(redactSecretsInString(query), 80)}”` : `Used ${oneLine(activity.name, 80)}`,
+      input: [...(query ? [field("query", query)] : []), ...paths.slice(0, 4).map((item, index) => field(index ? `path${index + 1}` : "path", item))] };
   }
   return {
     version: TOOL_DISPLAY_VERSION, kind: command ? "command" : "tool", title: command ? "Command" : activity.name, status,

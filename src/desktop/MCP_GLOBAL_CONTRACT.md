@@ -24,7 +24,7 @@ saving (409 "already used by a harness MCP server").
 
 - A global server is **opt-in per project**. Its capability entry has `scope: "global"` and `projectOptIn: true`, and it resolves to `state: "disabled", reason: "opt-in"` until the project enables it with `PATCH /api/capabilities { runtime, id: "mcp:<name>", enabled: true }`. This applies to both `penguin` and `antigravity`. Adding or migrating a global server never grants access to other projects.
 - Adding a server with `PUT /api/preferences { kind: "mcp", … }` while a project is open enables it for that project only. An explicit "off" choice in that project is kept.
-- Sandbox rules (`allowExternalMcp`, network), permission rules, approvals and the Antigravity sharing rules (HTTPS and `shareWithAntigravity`) apply unchanged.
+- Sandbox rules (`allowExternalMcp`, network), permission rules, approvals and the ACP sharing rules (HTTPS, and `shareWithRuntimes` or the legacy `shareWithAntigravity`) apply unchanged. Grants for a new server enable it for Penguin, Antigravity and OpenCode choices (`MCP_GRANT_RUNTIMES`).
 - Global stdio servers have no fixed working directory. They start in the workspace of the run that uses them, inside that run's sandbox. A migrated server keeps a custom `cwd` it already had.
 
 ## Credentials

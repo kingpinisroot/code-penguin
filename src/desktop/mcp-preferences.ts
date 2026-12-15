@@ -139,7 +139,7 @@ export function storedMcpOAuth(prefs: McpPreferenceStore, name: string, workspac
 }
 
 /** Runtimes whose per-project choices an MCP grant enables. */
-export const MCP_GRANT_RUNTIMES = ["penguin", "antigravity"] as const;
+export const MCP_GRANT_RUNTIMES = ["penguin", "antigravity", "opencode"] as const;
 
 /**
  * Enable servers for projects (capability choice `true`) unless the project
