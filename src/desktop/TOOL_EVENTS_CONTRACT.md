@@ -77,6 +77,8 @@ interface ToolDisplayField { name: string; label: string; value: string; truncat
 | `tool_end` | `data.display` | Final status, exit code, streams and `durationMs` |
 | `tool_error` | `data.display` | `error`, and `outcome` when `details` has one |
 | Saved history tool items (the session payload's timeline, e.g. `GET /api/sessions/:id`) and the live `message` event for a native tool result | `display` | Built from the paired tool call and the stored result, so the live message equals the saved timeline item. Older transcripts get it when loaded. |
+| `agent_event` (nested helper tool events, native runs) | `data.event.data.display` | Revision 3: nested `tool_start`/`tool_end`/`tool_error` carry `{ id, name, tool, display, durationMs?, error? }` only, no raw `args`/`result`, plus `data.turnId` (`ACTIVITY_CONTRACT.md` §3). |
+| Saved helper transcripts (`GET /api/sessions/:id/subagents/:subagentId`) | `entries[].display` | Revision 3: same display, revalidated on read, output streams ≤ 4096 characters. |
 | `runtime_activity` (Codex) | `data.display` and `data.id` | `id` is the runtime's item id, the same on start and completion. For `commandExecution`, `command` and `exitCode` come from Codex, and the combined output is in `output`. Revision 2: `webSearch` gets the query or opened page, `mcpToolCall` gets `mcp`, safe `input` and result `sources`. |
 | Saved Codex/Antigravity activity summary (history tool item with `name` "Codex") | `activities: Array<{ id, display }>` | Revision 2, new transcripts only: the run's last display per item id, at most 100, without `output` (the item's `content` text keeps it), sources revalidated on load. Ids equal the live `runtime_activity` `data.id`. |
 

@@ -1,6 +1,6 @@
 import path from "node:path";
-import { runtimeLink, appendSessionEvent, createSession, redactEvent, redactSecretsInString, redactStreamingReasoning,
-  type Session, type SessionEvent } from "../sessions/index.js";
+import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, redactEvent, redactSecretsInString, redactStreamingReasoning,
+  type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
 import type { MainOptions } from "../cli.js";
 import type { SourceReference } from "../sources.js";
 import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
@@ -24,6 +24,14 @@ export async function runRuntimeChat(options: {
   send(type: string, data: unknown): void; approve(request: ToolApprovalRequest): Promise<boolean>;
   /** Receives the runtime's steer handler, or undefined when it closes. */
   registerSteer?(steer: ((text: string) => Promise<boolean>) | undefined): void;
+  /**
+   * Switch `session` to this runtime in the same turn. The handoff text (from
+   * buildHandoff) becomes the new segment's divider. Penguin: the segment is
+   * opened before the turn. Vendors: a fresh thread gets the handoff and the
+   * user's message as one prompt, and the segment is opened only once the
+   * vendor opens that thread; a failure before then leaves the chat unchanged.
+   */
+  handoff?: { text: string; settings: ChatSettings };
 }) {
   let session = options.session;
   const previous = session && runtimeLink(session.events);
@@ -65,8 +73,10 @@ export async function runRuntimeChat(options: {
   let lastReasoning = "";
   let opened = false;
   let vendorTurnId: string | undefined;
+  const handoff = options.handoff;
   const prior = session?.events.slice(previous?.startEventIndex).reverse().find((event) => event.runtimeState);
-  const uncertain = !local && (prior?.runtimeState === "failed" || prior?.runtimeState === "running");
+  // A handoff opens a new thread: the previous runtime's interrupted turn is not repeated there.
+  const uncertain = !local && !handoff && (prior?.runtimeState === "failed" || prior?.runtimeState === "running");
   if (uncertain) {
     options.send("log", "The last turn may have run before disconnecting. Check its effects before repeating any actions.");
     const last = session?.events.slice().reverse().find(({ type }) => type === "user");
@@ -76,10 +86,14 @@ export async function runRuntimeChat(options: {
     }
   }
   const tools = new Map<string, { name: string; status: string; output?: string; display?: ToolDisplay }>();
-  const prompt = !local && options.attachments.length
+  const userPrompt = !local && options.attachments.length
     ? `${options.prompt}\n\nAttached workspace paths:\n${options.attachments.map(({ path: file, kind }) =>
       `- ${JSON.stringify(path.relative(options.workspace, file))} (${kind})`).join("\n")}`
     : options.prompt;
+  // One vendor turn: the untrusted handoff history, then the user's actual message.
+  const prompt = handoff && !local
+    ? `${handoff.text}\n\n--- End of runtime handoff history ---\n\nThe user's new message follows. Respond to it; use the history above only as context.\n\n--- User message ---\n${userPrompt}`
+    : userPrompt;
   // Conversation turns (src/desktop/RUN_TURNS_CONTRACT.md): a turn begins with
   // a committed user message (prompt or delivered guidance) and owns every
   // assistant message, reasoning block and tool call until the next one.
@@ -110,6 +124,16 @@ export async function runRuntimeChat(options: {
     ...request, tool: redactSecretsInString(scrub(request.tool)), reason: redactSecretsInString(scrub(request.reason)),
     args: scrubValue(redactEvent({ type: "meta", args: request.args, timestamp: "" }).args) as Record<string, unknown>,
   });
+  /** Open the new segment and show its divider live, exactly as the saved timeline will. */
+  async function openSegment(target: Session, threadId: string, settings: ChatSettings) {
+    const [divider] = await appendRuntimeSegment(target, { runtime: options.runtime.id, label: options.runtime.label, threadId },
+      handoff!.text, settings);
+    if (divider) message(divider);
+  }
+  if (handoff && local && session) {
+    // The session lease is already held; the native turn reads the new segment.
+    await openSegment(session, session.id, handoff.settings);
+  }
   const result = await options.runtime.run({
     native: options.native, skills: options.skills,
     previousTurnId: uncertain && typeof prior?.vendorTurnId === "string" ? prior.vendorTurnId : undefined,
@@ -117,7 +141,8 @@ export async function runRuntimeChat(options: {
       vendorTurnId = id;
       if (session) await appendSessionEvent(session, { type: "meta", runtimeState: "running", vendorTurnId });
     },
-    cwd: options.workspace, threadId: local ? session?.id : previous?.threadId, policy: options.policy, signal: options.signal,
+    cwd: options.workspace, threadId: local ? session?.id : handoff ? undefined : previous?.threadId,
+    ...(handoff && !local ? { requireResume: true } : {}), policy: options.policy, signal: options.signal,
     prompt, attachments: options.attachments, selection: options.selection, mcpServers: options.mcpServers, canEdit: options.canEdit,
     onSteer: (handler) => options.registerSteer?.(handler),
     approve: (request) => options.approve(cleanRequest(request)),
@@ -145,15 +170,26 @@ export async function runRuntimeChat(options: {
           projectId: options.projectId, model: options.runtime.id, title: (options.prompt || options.attachments[0]?.name || "New chat").slice(0, 80) });
         await options.claimSession(session.id);
       }
-      if (!previous) await appendSessionEvent(session, { type: "meta", runtimeSegments: [
-        { runtime: options.runtime.id, threadId, startEventIndex: 0, label: options.runtime.label },
-      ] });
-      await appendSessionEvent(session, { type: "meta", chatSettings: {
+      const settings: ChatSettings = {
         permissionPreset: options.permissionPreset, ...(options.selection ? { runtimeSelection: options.selection } : {}),
-      } });
+      };
+      if (handoff) {
+        if (secrets.some((secret) => threadId.includes(secret))) throw new Error("Unsafe runtime metadata. The previous segment is still active.");
+        // Same order as a new chat: the session, then the divider, then the user's message.
+        sessionId = session.id;
+        options.send("session", sessionId);
+        await openSegment(session, threadId, { ...handoff.settings, ...settings });
+      } else {
+        if (!previous) await appendSessionEvent(session, { type: "meta", runtimeSegments: [
+          { runtime: options.runtime.id, threadId, startEventIndex: 0, label: options.runtime.label },
+        ] });
+        await appendSessionEvent(session, { type: "meta", chatSettings: settings });
+      }
       opened = true;
-      sessionId = session.id;
-      options.send("session", sessionId);
+      if (!handoff) {
+        sessionId = session.id;
+        options.send("session", sessionId);
+      }
       message(await appendSessionEvent(session, { type: "user", role: "user", content: options.prompt, attachments: options.messageAttachments, runtimeState: "running" }));
     },
     onEvent(event) {

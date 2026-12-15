@@ -507,6 +507,48 @@ function storedText(value: unknown, max: number): string | undefined {
   return typeof value === "string" && value ? redactSecretsInString(value).slice(0, max) : undefined;
 }
 
+function storedStream(value: unknown, max: number): ToolDisplayOutput | undefined {
+  const stream = object(value);
+  if (!stream || typeof stream.text !== "string") return undefined;
+  const text = redactSecretsInString(stream.text);
+  const bytes = typeof stream.bytes === "number" && Number.isSafeInteger(stream.bytes) && stream.bytes >= 0
+    ? stream.bytes : Buffer.byteLength(text);
+  return { text: text.slice(0, max), bytes, truncated: stream.truncated === true || text.length > max };
+}
+
+/**
+ * A full display read back from storage (helper transcripts): the same fields
+ * the live event carries, each redacted and bounded again, output streams cut
+ * to `outputChars`, sources revalidated, helper details left out. Undefined
+ * when the value is not a display.
+ */
+export function storedToolDisplay(value: unknown, outputChars: number = TOOL_DISPLAY_LIMITS.output): ToolDisplay | undefined {
+  const display = object(value);
+  const title = storedText(display?.title, 200);
+  if (!display || !title || display.version !== TOOL_DISPLAY_VERSION || !STATUSES.has(display.status as ToolDisplayStatus)) return undefined;
+  const [base] = storedActivities([{ id: "stored", display }]);
+  if (!base) return undefined;
+  const result: ToolDisplay = { ...base.display };
+  if (display.commandTruncated === true && result.command) result.commandTruncated = true;
+  const cwd = storedText(display.cwd, TOOL_DISPLAY_LIMITS.cwd);
+  if (cwd && result.kind === "command") result.cwd = cwd;
+  if (Number.isSafeInteger(display.inputOmitted) && (display.inputOmitted as number) > 0) result.inputOmitted = display.inputOmitted as number;
+  if (display.exitCode === null && result.kind === "command") result.exitCode = null;
+  if (display.timedOut === true) result.timedOut = true;
+  for (const key of ["stdout", "stderr", "output"] as const) {
+    const stream = storedStream(display[key], Math.min(outputChars, TOOL_DISPLAY_LIMITS.output));
+    if (stream) result[key] = stream;
+  }
+  const error = storedText(display.error, TOOL_DISPLAY_LIMITS.error);
+  if (error) result.error = error;
+  const outcome = storedText(display.outcome, 40);
+  if (outcome) result.outcome = outcome;
+  if (typeof display.durationMs === "number" && Number.isFinite(display.durationMs) && display.durationMs >= 0) {
+    result.durationMs = Math.round(display.durationMs);
+  }
+  return result;
+}
+
 /**
  * External-runtime activity displays as saved with a transcript, and as read
  * back from it: a fixed set of fields, bounded, outputs left out (the event's

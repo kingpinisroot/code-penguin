@@ -61,6 +61,10 @@ export const penguinRuntime = defineRuntime({
             const agent = object(data);
             turn.onEvent({ type: "activity", id: string(agent.id), name: string(agent.name),
               status: type === "agent_started" ? "in progress" : string(agent.status) || "completed", nativeEvent: { type, data } });
+          } else if (type === "agent_event" || type === "agent_delta") {
+            // Nested helper activity also carries the conversation turn.
+            const agent = object(data);
+            turn.onEvent({ type: "activity", id: string(agent.id), name: type, status: "in progress", nativeEvent: { type, data } });
           } else if (type !== "agent_thought") notice(type, data);
         } },
         onSession: turn.onThread,

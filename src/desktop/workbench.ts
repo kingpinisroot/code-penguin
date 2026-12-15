@@ -39,6 +39,10 @@ export const WORKBENCH_LIMITS = Object.freeze({
   changesetMaxPatchBytes: 64 * 1024,
   /** Patch text across one changeset page (at least one file is always returned). */
   changesetMaxPageBytes: 1024 * 1024,
+  /** Untracked files whose lines `/api/git/status` counts (`stats`). */
+  gitStatsMaxUntrackedFiles: 200,
+  /** Bytes of untracked files read for `stats`, in total. */
+  gitStatsMaxUntrackedBytes: 2 * 1024 * 1024,
   logDefaultPageSize: 50,
   logMaxPageSize: 100,
   logMaxBodyBytes: 4096,
@@ -607,7 +611,11 @@ function gitFailure(result: GitResult): WorkbenchError {
   return new WorkbenchError(500, "git_failed", "Git could not read this repository.");
 }
 
-interface Repository { prefix: string }
+interface Repository {
+  prefix: string;
+  /** Absolute repository root (working tree top level). */
+  toplevel: string;
+}
 
 /** Absolute Git directory for the workspace (for change notifications), or null. */
 export async function gitDirectoryFor(workspace: string): Promise<string | null> {
@@ -623,14 +631,14 @@ export async function gitDirectoryFor(workspace: string): Promise<string | null>
 
 /** Detect the repository containing the workspace; undefined if there is none. */
 async function repositoryFor(root: string): Promise<Repository | undefined> {
-  const result = await runGit(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix"], 64 * 1024);
+  const result = await runGit(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--show-toplevel"], 64 * 1024);
   if (result.code !== 0) {
     if (/not a git repository/i.test(result.stderr)) return undefined;
     throw gitFailure(result);
   }
-  const [inside, prefix = ""] = result.stdout.toString("utf8").split("\n");
+  const [inside, prefix = "", ...toplevel] = result.stdout.toString("utf8").split("\n");
   if (inside.trim() !== "true") return undefined;
-  return { prefix: prefix.trim() };
+  return { prefix: prefix.trim(), toplevel: toplevel.join("\n").replace(/\n+$/, "") };
 }
 
 /** Porcelain v2 status letters: "." unmodified, "M", "T", "A", "D", "R", "C", "U", "?" untracked. */
@@ -660,11 +668,31 @@ export interface GitBranch {
   behind: number | null;
 }
 
+/**
+ * Aggregate line changes of the workspace's visible changes: tracked files
+ * against HEAD (index and working tree together; before the first commit,
+ * staged plus unstaged changes) and the lines of untracked text files.
+ */
+export interface GitLineStats {
+  additions: number;
+  deletions: number;
+  /**
+   * True when the counts are a lower bound: the status listing or the diff
+   * output was cut off, an untracked-file cap was reached, or a changed file
+   * was not counted because it is binary, a symlink or unreadable.
+   */
+  truncated: boolean;
+}
+
 export interface GitStatusResponse {
   repository: boolean;
+  /** Basename of the repository root; null outside a repository. */
+  repoName: string | null;
   branch: GitBranch | null;
   files: GitStatusEntry[];
   counts: { staged: number; unstaged: number; untracked: number; conflicted: number };
+  /** Line totals (see GitLineStats); null outside a repository. Only `GET /api/git/status` computes them. */
+  stats: GitLineStats | null;
   truncated: boolean;
   limits: { maxFiles: number };
 }
@@ -773,18 +801,94 @@ async function runStatus(root: string, repository: Repository, pathspec: string,
 
 const zeroCounts = () => ({ staged: 0, unstaged: 0, untracked: 0, conflicted: 0 });
 
-/** Changed, staged and untracked files under the workspace. */
+/** Changed, staged and untracked files under the workspace, with aggregate line counts. */
 export async function gitStatus(scope: WorkbenchScope): Promise<GitStatusResponse> {
-  return (await statusSnapshot(scope)).status;
+  const { root, status, repository } = await statusSnapshot(scope);
+  if (!repository) return status;
+  return { ...status, stats: await lineStats(root, repository, status, scope.isDenied) };
 }
 
-async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; status: GitStatusResponse; objects: Map<string, string> }> {
+/** Parse `git diff --numstat -z --no-renames` records into visible line totals. */
+export function parseNumstat(output: string, prefix: string, truncated: boolean, visible: (relative: string) => boolean): GitLineStats {
+  const stats: GitLineStats = { additions: 0, deletions: 0, truncated };
+  const records = output.split("\0");
+  // A complete listing ends with an empty element; a cut-off one with a partial record.
+  records.pop();
+  for (const record of records) {
+    const match = /^(-|\d+)\t(-|\d+)\t([\s\S]+)$/.exec(record);
+    if (!match) { stats.truncated = true; continue; }
+    const [, added, deleted, repoPath] = match;
+    if (prefix && !repoPath.startsWith(prefix)) continue;
+    const relative = repoPath.slice(prefix.length);
+    if (!relative || !visible(relative)) continue;
+    if (added === "-" || deleted === "-") { stats.truncated = true; continue; }
+    stats.additions += Number(added);
+    stats.deletions += Number(deleted);
+  }
+  return stats;
+}
+
+/** Lines in a text buffer the way `git diff --numstat` counts an added file; null when it is binary. */
+export function countTextLines(data: Buffer): number | null {
+  if (data.includes(0)) return null;
+  let lines = 0;
+  for (const byte of data) if (byte === 0x0a) lines++;
+  return data.length && data[data.length - 1] !== 0x0a ? lines + 1 : lines;
+}
+
+async function lineStats(root: string, repository: Repository, status: GitStatusResponse, isDenied: PathDenied): Promise<GitLineStats> {
+  const visible = (relative: string) => !gitSegment(relative) && !isDenied(path.join(root, relative));
+  const maxBytes = WORKBENCH_LIMITS.gitStatusMaxBytes;
+  // Config-free Git (runGit): no external diff drivers or textconv filters run.
+  const diff = (extra: string[]) => runGit(root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=dirty", ...extra, "--", "."], maxBytes);
+  // Before the first commit there is no HEAD: count staged and unstaged changes separately.
+  const runs = status.branch?.oid ? [await diff(["HEAD"])] : [await diff(["--cached"]), await diff([])];
+  const stats: GitLineStats = { additions: 0, deletions: 0, truncated: status.truncated };
+  for (const result of runs) {
+    if (result.code !== 0 && !result.truncated) throw gitFailure(result);
+    const part = parseNumstat(result.stdout.toString("utf8"), repository.prefix, result.truncated, visible);
+    stats.additions += part.additions;
+    stats.deletions += part.deletions;
+    stats.truncated ||= part.truncated;
+  }
+  const untracked = status.files.filter((entry) => entry.untracked);
+  if (untracked.length > WORKBENCH_LIMITS.gitStatsMaxUntrackedFiles) stats.truncated = true;
+  let budget = WORKBENCH_LIMITS.gitStatsMaxUntrackedBytes;
+  for (const entry of untracked.slice(0, WORKBENCH_LIMITS.gitStatsMaxUntrackedFiles)) {
+    const lines = await untrackedLines(root, entry.path, isDenied, budget);
+    if (lines === undefined) { stats.truncated = true; continue; }
+    budget -= lines.bytes;
+    stats.additions += lines.lines;
+  }
+  return stats;
+}
+
+/** Lines of one untracked regular text file; undefined when it is skipped (symlink, binary, unreadable, over budget). */
+async function untrackedLines(root: string, relative: string, isDenied: PathDenied, budget: number) {
+  try {
+    const real = await resolveInside(root, relative, isDenied);
+    // resolveInside follows links; neither the file nor a folder above it may be one.
+    if (real !== path.join(root, relative)) return undefined;
+    // Non-blocking, O_NOFOLLOW, regular files only, bounded; re-checked by descriptor path.
+    const { data } = await readBoundedFile(real, { maxBytes: budget, verify: (opened) => {
+      if (!isInside(root, opened) || isDenied(opened)) throw new Error("denied");
+    } });
+    const lines = countTextLines(data);
+    return lines === null ? undefined : { lines, bytes: data.length };
+  } catch {
+    return undefined;
+  }
+}
+
+async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; repository?: Repository; status: GitStatusResponse; objects: Map<string, string> }> {
   const root = await workspaceRoot(scope);
   const maxFiles = WORKBENCH_LIMITS.gitStatusMaxFiles;
   const repository = await repositoryFor(root);
   if (!repository) {
     return { root, objects: new Map(),
-      status: { repository: false, branch: null, files: [], counts: zeroCounts(), truncated: false, limits: { maxFiles } } };
+      status: { repository: false, repoName: null, branch: null, files: [], counts: zeroCounts(), stats: null, truncated: false,
+        limits: { maxFiles } } };
   }
   const status = await runStatus(root, repository, ".", WORKBENCH_LIMITS.gitStatusMaxBytes);
   const visible = status.files.filter((entry) => !gitSegment(entry.path) && !scope.isDenied(path.join(root, entry.path)))
@@ -797,7 +901,8 @@ async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; st
     if (entry.untracked) counts.untracked++;
     if (entry.conflicted) counts.conflicted++;
   }
-  return { root, objects: status.objects, status: { repository: true, branch: status.branch, files, counts,
+  return { root, repository, objects: status.objects, status: { repository: true,
+    repoName: path.basename(repository.toplevel) || null, branch: status.branch, files, counts, stats: null,
     truncated: !status.complete || visible.length > maxFiles, limits: { maxFiles } } };
 }
 
@@ -1010,7 +1115,7 @@ export async function gitChangeset(scope: WorkbenchScope, query: { cursor: strin
   if (query.fingerprint !== null && !/^[0-9a-f]{64}$/.test(query.fingerprint)) {
     throw new WorkbenchError(400, "invalid_parameter", "fingerprint must come from a previous page.", { parameter: "fingerprint" });
   }
-  const status = await gitStatus(scope);
+  const { status } = await statusSnapshot(scope);
   if (!status.repository) {
     return { repository: false, branch: null, counts: status.counts, totalFiles: 0, fingerprint: null, offset: 0,
       files: [], nextCursor: null, statusTruncated: false, limits };

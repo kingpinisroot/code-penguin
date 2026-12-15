@@ -2,7 +2,7 @@ import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { VERSION } from "../version.js";
 import { acpCapabilities } from "./capabilities.js";
-import { defineRuntime, type RuntimeConfiguration } from "./agent.js";
+import { defineRuntime, type RuntimeConfiguration, type RuntimeModel } from "./agent.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, RuntimeRpcError, runtimeRpc, string } from "./rpc.js";
 
 function inside(root: string, file: string) {
@@ -23,20 +23,114 @@ function configOption(options: unknown, category: string) {
   return { id, current, choices: [...choices.values()] };
 }
 
+/** Model catalog probe: bounded, cached briefly per workspace, never caching failures. */
+export const ANTIGRAVITY_MODEL_PROBE = Object.freeze({ timeoutMs: 15_000, cacheMs: 60_000, maxEntries: 32 });
+const SIGN_IN = "Sign in with the official Antigravity CLI using agy acp --login.";
+const modelCache = new Map<string, { at: number; configuration: RuntimeConfiguration }>();
+const modelProbes = new Map<string, Promise<RuntimeConfiguration>>();
+
+/** Test hook: forget cached catalogs. */
+export function resetAntigravityModelCache() {
+  modelCache.clear();
+  modelProbes.clear();
+}
+
+/**
+ * Open a throwaway sandboxed ACP session to read the advertised model and
+ * reasoning choices, then close it. No prompt is sent and no MCP server is
+ * shared. Errors propagate (mapped to the sign-in hint for RPC -32000).
+ */
+async function probeConfiguration(cwd: string): Promise<RuntimeConfiguration> {
+  const command = await runtimeExecutable("agy");
+  if (!command) throw new Error("Install agy and restart Code Penguin.");
+  const rpc = runtimeRpc({ command, args: ["acp", "--sandbox"], cwd, acp: true });
+  rpc.requests(async (method) => method === "session/request_permission" ? { outcome: { outcome: "cancelled" } } : undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => { reject(new Error("Antigravity did not list its models in time.")); rpc.stop(); },
+      ANTIGRAVITY_MODEL_PROBE.timeoutMs);
+    timer.unref();
+  });
+  let sessionId = "";
+  let canClose = false;
+  try {
+    return await Promise.race([deadline, (async () => {
+      const initialized = await rpc.request("initialize", {
+        protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "code-penguin", version: VERSION },
+      }, ANTIGRAVITY_MODEL_PROBE.timeoutMs);
+      if (initialized.protocolVersion !== 1) throw new Error("This Antigravity CLI uses an unsupported ACP version.");
+      canClose = Boolean(object(object(initialized.agentCapabilities).sessionCapabilities).close);
+      const opened = await rpc.request("session/new", { cwd, mcpServers: [] }, ANTIGRAVITY_MODEL_PROBE.timeoutMs);
+      sessionId = string(opened.sessionId);
+      const models = configOption(opened.configOptions, "model");
+      const efforts = configOption(opened.configOptions, "thought_level");
+      const model = models.current || string(object(opened.models).currentModelId) || undefined;
+      return { model, effort: efforts.current || undefined, models: models.choices, efforts: efforts.choices };
+    })()]);
+  } catch (error) {
+    if (error instanceof RuntimeRpcError && error.code === -32000) throw new Error(SIGN_IN);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (canClose && sessionId) await rpc.request("session/close", { sessionId }, 2500).catch(() => undefined);
+    rpc.stop();
+  }
+}
+
+async function catalogConfiguration(cwd: string): Promise<RuntimeConfiguration> {
+  const cached = modelCache.get(cwd);
+  if (cached && Date.now() - cached.at < ANTIGRAVITY_MODEL_PROBE.cacheMs) return cached.configuration;
+  // Concurrent requests for one workspace share a single probe.
+  let pending = modelProbes.get(cwd);
+  if (!pending) {
+    pending = probeConfiguration(cwd).then((configuration) => {
+      modelCache.delete(cwd);
+      modelCache.set(cwd, { at: Date.now(), configuration });
+      while (modelCache.size > ANTIGRAVITY_MODEL_PROBE.maxEntries) modelCache.delete(modelCache.keys().next().value!);
+      return configuration;
+    }).finally(() => modelProbes.delete(cwd));
+    modelProbes.set(cwd, pending);
+  }
+  return pending;
+}
+
+/**
+ * Runtime models from the catalog and, for an open chat, its saved session
+ * configuration: the session's current model is the default and keeps its
+ * advertised efforts. ACP only lists efforts for the current model, so other
+ * models report none (pick "default").
+ */
+export function antigravityModels(catalog: RuntimeConfiguration | undefined, session?: RuntimeConfiguration): RuntimeModel[] {
+  const current = session?.model ?? catalog?.model;
+  const models = new Map<string, { id: string; name: string }>();
+  for (const model of [...(catalog?.models ?? []), ...(session?.models ?? [])]) if (!models.has(model.id)) models.set(model.id, model);
+  const effortsFor = (id: string) => session?.model === id ? session
+    : catalog?.model === id && !session?.model ? catalog : undefined;
+  return [...models.values()].map((model) => {
+    const source = effortsFor(model.id);
+    const efforts = source?.efforts.map(({ id }) => id) ?? [];
+    return { id: model.id, name: model.name, defaultModel: model.id === current, efforts,
+      defaultEffort: source?.effort && efforts.includes(source.effort) ? source.effort : undefined };
+  });
+}
+
 export const antigravityRuntime = defineRuntime({
   features: { requiresWorkspace: true, localTools: false, commands: false, regenerate: false },
-  session: "vendor", modelSource: "session", mcp: "shared-https", steering: false, steeringMode: null, capabilities: acpCapabilities,
+  session: "vendor", modelSource: "catalog", mcp: "shared-https", steering: false, steeringMode: null, capabilities: acpCapabilities,
   id: "antigravity",
   label: "Antigravity",
   command: "agy",
   loginCommand: "agy acp --login",
-  async models(_cwd, context) {
-    const configuration = context?.configuration;
-    return configuration?.models.map((model) => {
-      const current = model.id === configuration.model;
-      return { ...model, defaultModel: current, efforts: current ? configuration.efforts.map(({ id }) => id) : [],
-        defaultEffort: current ? configuration.effort : undefined };
-    }) ?? [];
+  async models(cwd, context) {
+    const session = context?.configuration;
+    let catalog: RuntimeConfiguration | undefined;
+    try { catalog = await catalogConfiguration(cwd); }
+    catch (error) {
+      // An open chat still has the choices its session advertised.
+      if (session?.models.length) return antigravityModels(undefined, session);
+      throw error;
+    }
+    return antigravityModels(catalog, session);
   },
   async run(turn) {
     turn.signal.throwIfAborted();

@@ -21,6 +21,8 @@ export const DEFAULT_SESSIONS_DIR_NAME = "sessions";
 export const SIDECHATS_DIR_NAME = "sidechats";
 /** Conversation artifacts (src/desktop/artifacts.ts), one `<sessionId>/` folder per conversation, deleted with it. */
 export const ARTIFACTS_DIR_NAME = "artifacts";
+/** Helper-agent transcripts (src/subagents/transcript.ts), one `<sessionId>/` folder per conversation, deleted with it. */
+export const SUBAGENT_TRANSCRIPTS_DIR_NAME = "subagent-transcripts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -102,7 +104,8 @@ export async function appendRuntimeSegment(session: Session, target: Omit<Runtim
   handoff: string, settings: ChatSettings) {
   const timestamp = nowIso();
   const expected = session.events.filter((event) => !(event.type === "meta" && event.id === session.id));
-  await writeSessionEvents(session, (events) => {
+  // Returns the saved handoff divider (a system event) and the segment boundary.
+  return writeSessionEvents(session, (events) => {
     if (JSON.stringify(events) !== JSON.stringify(expected)) throw new Error("Chat changed during handoff. Reopen it and try again.");
     const segments = runtimeSegments(events, session.id);
     return [
@@ -1008,4 +1011,6 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
   // So do its artifacts. Best effort for the same reason: they are only
   // listed through their conversation.
   await fsPromises.rm(path.join(home, ARTIFACTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
+  // And its helper transcripts, which are only read through it.
+  await fsPromises.rm(path.join(home, SUBAGENT_TRANSCRIPTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
 }

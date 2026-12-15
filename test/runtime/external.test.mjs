@@ -268,7 +268,8 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
     assert.equal(stopped.filter(({ type }) => type === "finished").length, 1);
     assert.ok(!stopped.some(({ type }) => type === "error"));
     assert.ok(stopped.some(({ type, data }) => type === "message" && data.reasoning === "Summary only."));
-    assert.equal((await request("/api/run", { runtime: "penguin", session, prompt: "Switch runtime" })).status, 400);
+    // Continuing cannot change runtimes; a normal prompt would hand off (tested in test/desktop/handoff-run.test.mjs).
+    assert.equal((await request("/api/run", { runtime: "penguin", session, continueSession: true })).status, 400);
     if (runtime === "codex") {
       const crashed = await run({ prompt: "Disconnect", session });
       assert.equal(crashed.at(-1).data.code, 1);

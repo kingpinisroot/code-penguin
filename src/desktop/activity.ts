@@ -29,6 +29,8 @@ export interface ActivitySubagent extends Omit<SubagentDisplay, "status"> {
   /** Derived: finishedAt minus durationMs, or the time the delegating message was saved for older transcripts. */
   startedAt?: string;
   finishedAt: string;
+  /** A saved transcript exists: `GET /api/sessions/:id/subagents/:subagentId` returns its entries. */
+  hasTranscript: boolean;
 }
 
 export interface ConversationActivity {
@@ -52,7 +54,8 @@ interface TimelineItem {
   activities?: Array<{ id: string; display: ToolDisplay }>;
 }
 
-export function conversationActivity(timeline: readonly TimelineItem[], events: readonly SessionEvent[]): ConversationActivity {
+export function conversationActivity(timeline: readonly TimelineItem[], events: readonly SessionEvent[],
+  hasTranscript: (id: string) => boolean = () => false): ConversationActivity {
   const sources = new Map<string, ActivitySource>();
   const subagents: ActivitySubagent[] = [];
   const truncated = { sources: false, subagents: false };
@@ -77,7 +80,7 @@ export function conversationActivity(timeline: readonly TimelineItem[], events: 
             ? new Date(finished - agent.durationMs).toISOString() : delegated;
           subagents.push({ ...agent, status: agent.status === "running" ? "stopped" : agent.status, id: item.toolCallId,
             messageId: item.id, ...(item.turnId ? { turnId: item.turnId } : {}),
-            ...(startedAt ? { startedAt } : {}), finishedAt: item.timestamp });
+            ...(startedAt ? { startedAt } : {}), finishedAt: item.timestamp, hasTranscript: hasTranscript(item.toolCallId) });
         }
       }
     }

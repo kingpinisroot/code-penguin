@@ -335,6 +335,9 @@ test("git status is scoped to a workspace inside a larger repository and handles
   const get = await desktop(t, join(repo, "app"));
   const status = await get("/api/git/status");
   assert.deepEqual(status.files.map((entry) => entry.path).sort(), ["inside.txt", "lib/new.txt"]);
+  // Line totals follow the same scope: outside.txt is not counted.
+  assert.equal(status.repoName, "repo");
+  assert.deepEqual(status.stats, { additions: 2, deletions: 1, truncated: false });
   assert.match((await get("/api/git/diff?path=inside.txt")).patch, /^\+b$/m);
   assert.equal((await get("/api/git/diff?path=../outside.txt", 403)).code, "outside_workspace");
 
@@ -343,8 +346,8 @@ test("git status is scoped to a workspace inside a larger repository and handles
   await writeFile(join(plain, "file.txt"), "x\n");
   const getPlain = await desktop(t, plain);
   assert.deepEqual(await getPlain("/api/git/status").then(({ projectId, ...rest }) => rest), {
-    repository: false, branch: null, files: [], counts: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 },
-    truncated: false, limits: { maxFiles: WORKBENCH_LIMITS.gitStatusMaxFiles },
+    repository: false, repoName: null, branch: null, files: [], counts: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 },
+    stats: null, truncated: false, limits: { maxFiles: WORKBENCH_LIMITS.gitStatusMaxFiles },
   });
   assert.equal((await getPlain("/api/git/diff?path=file.txt", 409)).code, "not_a_git_repository");
 });

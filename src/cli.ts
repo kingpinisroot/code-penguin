@@ -1,5 +1,6 @@
 import { hookId } from "./runtime/capabilities.js";
 import { runtimeLink } from "./sessions/index.js";
+import { SubagentTranscriptStore, type SubagentTranscript } from "./subagents/transcript.js";
 // Code Penguin: command-line interface.
 //
 // The CLI is intentionally thin: it loads layered configuration, constructs the
@@ -1085,6 +1086,12 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
         },
         trackAgents: Boolean(desktop),
+        // Helper transcripts belong to the desktop conversation and are deleted with it.
+        onSubagentTranscript: desktop && sessionCtx.session ? (() => {
+          const store = new SubagentTranscriptStore(ctx.penguinHome);
+          const sessionId = sessionCtx.session.id;
+          return (transcript: SubagentTranscript) => store.save(sessionId, transcript);
+        })() : undefined,
         selectedSkill,
         skills: enabledSkills,
       });

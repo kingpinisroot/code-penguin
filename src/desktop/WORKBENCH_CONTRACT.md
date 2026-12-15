@@ -190,6 +190,7 @@ image.src = url;            // the app CSP allows img-src blob:
 interface GitStatusResponse {
   projectId: string;
   repository: boolean;         // false: not a Git workspace; branch null, files []
+  repoName: string | null;     // basename of the repository root (not the workspace); null when repository is false
   branch: null | {
     head: string | null;       // branch name; null when detached
     oid: string | null;        // commit id; null before the first commit
@@ -199,6 +200,11 @@ interface GitStatusResponse {
   };
   files: GitStatusEntry[];     // Git's order: tracked changes by path, then untracked by path
   counts: { staged: number; unstaged: number; untracked: number; conflicted: number };
+  stats: null | {              // null when repository is false
+    additions: number;         // lines added, for the "+N" badge
+    deletions: number;         // lines removed, for the "−N" badge
+    truncated: boolean;        // the totals are a lower bound (see below); show e.g. "+120+"
+  };
   truncated: boolean;          // more than 2000 files, or output over 4 MiB
   limits: { maxFiles: 2000 };
 }
@@ -218,6 +224,14 @@ interface GitStatusEntry {
 ```
 
 The `index` and `worktree` letters work directly as badges. Use the booleans for the Staged, Changes and Untracked filters. A file can be both `staged` and `unstaged`; show it in both lists. `counts` are computed from the returned `files`.
+
+**Line totals (`stats`).** Additive; only this endpoint computes them (`/api/git/changes` and review signatures do not).
+
+- Tracked files: `git diff --numstat -z --no-renames HEAD -- .` from the workspace, i.e. staged and unstaged changes together against `HEAD`. Before the first commit (`branch.oid === null`) there is no `HEAD`; staged (`--cached`) and unstaged changes are summed instead. Git runs with the same config-free setup as every workbench Git call (no external diff, textconv or filter drivers) and the same 4 MiB / 10 s bounds.
+- Untracked files: the lines of each listed untracked file, counted like `--numstat` counts a new file (a final line without a newline counts). At most 200 files and 2 MiB read in total; files are opened without following symlinks, must be regular files inside the workspace, and are re-checked against the deny list by their opened path.
+- Same scope as `files`: only paths inside the workspace (repository paths are mapped through the workspace prefix), never `.git` internals or protected paths. A rename counts as a deletion plus an addition.
+- `truncated: true` means some changes were not counted, for any of these reasons: the status listing was truncated (`truncated` above), the diff output hit its byte limit, more than 200 untracked files or 2 MiB of untracked content, or a changed file was skipped because it is binary (`-` in numstat, or a NUL byte in an untracked file), an untracked symlink, or unreadable. The response does not say which; treat the numbers as "at least".
+- `deletions` never includes untracked files. Submodule working trees are not counted.
 
 Untracked files are listed one by one; folders are not collapsed. Ignored files and protected paths are left out. If the workspace is a subfolder of a larger repository, only changes inside the workspace are reported, with workspace-relative paths. Submodule working trees are not scanned, so only submodule commit changes appear.
 

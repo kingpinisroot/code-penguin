@@ -31,6 +31,7 @@ import type { Ui, UiEvent } from "../ui/index.js";
 import type { McpManager } from "../mcp/client.js";
 import { subagentPolicy, type SubagentDef } from "../subagents/index.js";
 import type { SubagentManager } from "../subagents/manager.js";
+import type { SubagentTranscript } from "../subagents/transcript.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import "../llm/registry.js";
 import { captureAfter, captureBefore, CHANGE_TOOLS, newChangeBudget, type ChangeArtifact, type ChangeBudget } from "./changes.js";
@@ -146,6 +147,12 @@ export interface AgentLoopOptions {
   onStatus?: (status: ProviderStatus) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
   trackAgents?: boolean;
+  /**
+   * Persists a finished helper's bounded transcript (desktop runs with a
+   * session). Resolves true when it was saved; agent_finished reports that as
+   * `hasTranscript`.
+   */
+  onSubagentTranscript?: (transcript: SubagentTranscript) => Promise<boolean>;
   /** Keep only the most recent N non-system messages once the conversation grows. */
   compactionThreshold?: number;
   compactionKeep?: number;
@@ -1163,7 +1170,7 @@ async function runSubagentTask(
       memoryManager: ctx.memory,
       approveTool: ctx.opts.approveTool,
       ui: ctx.opts.trackAgents ? {
-        onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event } }),
+        onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event: helperEvent(event) } }),
       } : ctx.opts.ui,
       onDelta: ctx.opts.trackAgents ? (text) => {
         void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
@@ -1183,7 +1190,18 @@ async function runSubagentTask(
     };
     const status = result.success ? "completed" : result.error === "Run stopped" ? "stopped" : "failed";
     const summary = redactSecretsInString(result.output.trim() || result.summary);
-    await finish({ ...detail, status,
+    const finishedAt = Date.now();
+    const task = redactSecretsInString(args.prompt);
+    const hasTranscript = Boolean(result.transcript && ctx.opts.onSubagentTranscript && await ctx.opts.onSubagentTranscript({
+      id, name: def.name, status,
+      task: task.slice(0, SUBAGENT_EVENT_LIMITS.task), taskTruncated: task.length > SUBAGENT_EVENT_LIMITS.task,
+      summary: summary.slice(0, SUBAGENT_EVENT_LIMITS.summary) || null, summaryTruncated: summary.length > SUBAGENT_EVENT_LIMITS.summary,
+      error: result.error ? redactSecretsInString(result.error).slice(0, 1000) : null,
+      turns: result.turns, toolsUsed: result.toolsUsed.slice(0, 20), durationMs: finishedAt - started,
+      startedAt, finishedAt: new Date(finishedAt).toISOString(),
+      truncated: result.transcript.truncated, entries: result.transcript.entries,
+    }).catch(() => false));
+    await finish({ ...detail, status, hasTranscript,
       summary: summary.slice(0, SUBAGENT_EVENT_LIMITS.summary), ...(summary.length > SUBAGENT_EVENT_LIMITS.summary ? { summaryTruncated: true } : {}) });
     // Run agent_end hook
     await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
@@ -1192,10 +1210,26 @@ async function runSubagentTask(
   } catch (error) {
     const stopped = ctx.opts.signal?.aborted === true;
     const message = stopped ? "Run stopped" : error instanceof Error ? error.message : String(error);
-    await finish({ agent: def.name, success: false, status: stopped ? "stopped" : "failed",
+    await finish({ agent: def.name, success: false, status: stopped ? "stopped" : "failed", hasTranscript: false,
       error: redactSecretsInString(message).slice(0, 1000) });
     throw error;
   }
+}
+
+/**
+ * A helper's nested event as forwarded in `agent_event`: tool events carry the
+ * renderer display and identity only, never raw arguments or results (file
+ * contents, command output beyond the display bounds). Other events pass as-is.
+ */
+function helperEvent(event: UiEvent): UiEvent {
+  if (event.type !== "tool_start" && event.type !== "tool_end" && event.type !== "tool_error") return event;
+  const data = (event.data && typeof event.data === "object" ? event.data : {}) as Record<string, unknown>;
+  const name = typeof data.name === "string" ? data.name : typeof data.tool === "string" ? data.tool : undefined;
+  return { type: event.type, data: {
+    id: data.id, name, tool: name, display: data.display,
+    ...(typeof data.durationMs === "number" ? { durationMs: data.durationMs } : {}),
+    ...(typeof data.error === "string" ? { error: redactSecretsInString(data.error).slice(0, 1000) } : {}),
+  } };
 }
 
 /** Bounds for helper-agent lifecycle events; the tool result keeps its own limits. */

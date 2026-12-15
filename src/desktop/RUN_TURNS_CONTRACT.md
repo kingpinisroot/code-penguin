@@ -13,7 +13,8 @@ Implementation:
 - `src/cli.ts`: persistence.
 - `src/desktop/runtime-chat.ts`: turn events.
 - `src/desktop/chat.ts`: `turnId` in history replay.
-- `src/desktop/server.ts`: API routes and `guidance` events.
+- `src/desktop/server.ts`: API routes and `guidance` events; runtime handoff guards.
+- `src/desktop/handoff.ts`: handoff text. Tests: `test/desktop/handoff-run.test.mjs`.
 
 ## Identifiers
 
@@ -35,6 +36,7 @@ New and extended events:
 | Event | Data | Notes |
 | --- | --- | --- |
 | `started` | `+ guidance: { mode: "queued" \| "immediate" \| null; maxPending?: number }` | `queued` for native chat runs. `immediate` for Codex. `null` for regenerate runs, tool runs and runtimes without steering. |
+| `started` | `+ handoff: { from: RuntimeId; to: RuntimeId } \| null` | Non-null when this run switches the chat to another runtime (see "Runtime handoff in one turn"). |
 | `turn_start` | `{ turnId, sessionId, userEventIndex: number \| null, cause: "prompt" \| "guidance" \| "continue" \| "regenerate" }` | Sent immediately before the user `message` that begins the turn. For continue and regenerate runs, which have no new user message, it is sent before the first `message_start` with the turn of the last user message. |
 | `message` | `+ turnId`; user messages from guidance also have `guidance: { id }` | All roles. |
 | `message_start` | `+ turnId` | `responseId` keeps its meaning. |
@@ -94,6 +96,39 @@ tool_start    { id, name, args, turnId: T } …
 ```
 
 When several items are delivered at the same boundary, each gets its own `turn_start` and user `message`, in submission order. They share one `responseId`. The continuation's `message_start.turnId` is the **last** item's turn, so earlier items' turns contain only their user message.
+
+## Runtime handoff in one turn
+
+`POST /api/run` with an existing `session` and a `runtime` different from the chat's active segment no longer returns 400 `"Switch the active runtime segment before sending."`. It switches the chat **and** answers the prompt in the same run. There is no extra acknowledgement turn. `POST /api/sessions/:id/runtime` still works unchanged.
+
+**Request.** As a normal prompt, plus the switch fields:
+
+| Field | Meaning |
+| --- | --- |
+| `runtime` | The target runtime. |
+| `permissionPreset` | Preset for the new segment. Default: the previous segment's preset, else the global default. |
+| `confirmFullAccess` | Must be `true`, with `permissionPreset: "full-access"` sent explicitly, whenever the new segment would run with Full Access, even when the previous segment already did. Otherwise 400 `full_access_unconfirmed`. |
+| `runtimeSelection` | Vendor target: `{ model, effort }`, validated like any run, and against the vendor's advertised choices before its thread opens. Penguin target: optional `{ provider?, model, effort? }`, validated against saved providers like the switch endpoint. |
+
+**Refused (400, nothing changes):** `continueSession: true`; `POST /api/sessions/:id/regenerate` with another runtime; `/continue` and the native slash commands that act on the current chat (code `handoff_unsupported`; `/subagent`, `/plan`, `/review` and skill commands are allowed); a chat whose project now points at another folder ("Restore the original workspace before switching."); invalid `runtimeSelection`/`reasoning`. The busy and lease checks of every run apply (409 `session_busy`, 409 "The active runtime changed. Reload this chat.").
+
+**What runs.** The handoff text is `buildHandoff` over the transcript (untrusted, redacted, ≤ 12 KiB), the same text the switch endpoint saves. Nothing is inherited: no vendor thread ID, no previous approvals, no reasoning or tool protocol.
+
+- **Vendor target (Codex, Antigravity).** A fresh thread (`threadId` unset, `requireResume`) gets one prompt: the handoff text, a `--- End of runtime handoff history ---` delimiter, a short instruction, `--- User message ---`, then the user's prompt (and attached paths). Only when the vendor opens the thread is the new segment saved. A failure before that (sign-in, unknown model or effort, sandbox mismatch) appends nothing and the previous segment stays active; the stream ends with `error` and `finished`.
+- **Penguin target.** After the session lease is taken, the new segment is saved and the native turn runs on it; its history is the handoff (as context) plus the new user message. A failure after that point keeps the new segment.
+
+**Stream order.**
+
+```
+started      { …, runtime: "codex", handoff: { from: "penguin", to: "codex" } }
+session      sessionId                 (vendor: when the thread opened; Penguin: after the divider)
+message      { role: "system", runtimeHandoff: true, content: <handoff text>, runtime, actions: [] }
+turn_start   { cause: "prompt", … }
+message      { role: "user", content: <the user's prompt only>, runtime, … }
+message_start / deltas / tools / assistant message … finished
+```
+
+The divider `message` is identical to the timeline item after reload (same `id`, `runtimeHandoff: true`), and the saved user message holds only the user's text, never the handoff preamble. `GET /api/sessions/:id` then lists the new segment last in `runtimeSegments`, with its `settings`.
 
 ## Guidance API
 

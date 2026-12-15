@@ -36,6 +36,7 @@ import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
 import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { conversationActivity } from "./activity.js";
+import { SubagentTranscriptStore, validSubagentId } from "../subagents/transcript.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease.js";
 import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions, type BrowserRunHost } from "../browser/agent.js";
@@ -443,6 +444,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // Conversation artifacts and project memory drafts live in application
   // storage, beside transcripts and project memory, never inside them.
   const artifactStore = new ArtifactStore(penguinHome);
+  const subagentTranscripts = new SubagentTranscriptStore(penguinHome);
   const memoryDrafts = new MemoryDraftStore(penguinHome);
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
@@ -994,7 +996,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         runtimeSegments: segments.map(({ threadId: _private, ...segment }, index) => ({
           ...segment, settings: desktopChatSettings(source.slice(segment.startEventIndex, segments[index + 1]?.startEventIndex), runPrefs),
         })),
-        timeline, activity: conversationActivity(timeline, events), tokenUsage: summarizeTokenUsage(events),
+        timeline, activity: conversationActivity(timeline, events, subagentTranscripts.presence(session.id)),
+        tokenUsage: summarizeTokenUsage(events),
         workspaceFolder: runWorkspace,
       };
     };
@@ -1965,6 +1968,38 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } finally { deleting = false; }
       return;
     }
+    const subagentRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/subagents\/([^/]{1,1024})$/i);
+    if (subagentRoute && request.method === "GET") {
+      // Read-only: a finished helper's saved transcript, revalidated on read.
+      // Older chats without a saved file get the timeline's helper details.
+      let subagentId = "";
+      try { subagentId = decodeURIComponent(subagentRoute[2]); } catch { /* not found below */ }
+      const session = await sessionById(subagentRoute[1]);
+      const events = session.events.filter((event) => !(event.type === "meta" && event.id === session.id));
+      const known = validSubagentId(subagentId)
+        ? conversationActivity(chatTimeline(session.id, events), events).subagents.find(({ id }) => id === subagentId) : undefined;
+      const saved = validSubagentId(subagentId) ? await subagentTranscripts.read(session.id, subagentId) : undefined;
+      if (!known && !saved) throw new RequestError(404, "This helper is not part of this conversation.", "subagent_not_found");
+      json(response, { subagent: {
+        id: subagentId,
+        name: known?.name ?? saved!.name,
+        status: known?.status ?? saved!.status,
+        task: saved?.task ?? known?.task ?? "",
+        taskTruncated: saved ? saved.taskTruncated : known?.taskTruncated === true,
+        summary: saved?.summary ?? known?.summary ?? null,
+        summaryTruncated: saved ? saved.summaryTruncated : known?.summaryTruncated === true,
+        error: saved?.error ?? known?.error ?? null,
+        turns: saved?.turns ?? known?.turns ?? null,
+        toolsUsed: saved?.toolsUsed ?? known?.toolsUsed ?? [],
+        durationMs: saved?.durationMs ?? known?.durationMs ?? null,
+        startedAt: saved?.startedAt ?? known?.startedAt ?? null,
+        finishedAt: saved?.finishedAt ?? known?.finishedAt ?? null,
+        hasTranscript: Boolean(saved),
+        truncated: saved?.truncated ?? false,
+        entries: saved?.entries ?? [],
+      } });
+      return;
+    }
     const switchRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/runtime$/i);
     if (switchRoute && request.method === "POST") {
       const input = await bodyOf(request);
@@ -2201,7 +2236,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const previousRuntime = savedRuntime?.runtime ?? defaultRuntime.id;
     const runtime = runtimeFor(input.runtime ?? previousRuntime);
     if (!runtime || (!isChatRun && !runtime.features.localTools)) throw new RequestError(400, "Choose a supported chat runtime.");
-    if (requestedSession && runtime.id !== previousRuntime) {
+    // A normal prompt to another runtime hands the chat off in the same turn
+    // (src/desktop/RUN_TURNS_CONTRACT.md). Regenerate and continue cannot.
+    const handoffFrom = requestedSession && runtime.id !== previousRuntime ? previousRuntime : undefined;
+    if (handoffFrom && (pathname !== "/api/run" || continueSession)) {
       throw new RequestError(400, "Switch the active runtime segment before sending.");
     }
     if (!runtime.features.regenerate && (regenerateRoute || continueSession)) {
@@ -2218,6 +2256,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
     }
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
+    if (handoffFrom && runWorkspace !== requestedSession!.workspace) {
+      throw new RequestError(400, "Restore the original workspace before switching.");
+    }
     let mcpProbe: string | undefined;
     if (pathname === "/api/tools" && input.mcpServer !== undefined) {
       const config = await chatConfig(runWorkspace, runPrefs);
@@ -2227,7 +2268,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       mcpProbe = input.mcpServer;
     }
-    const savedChat = desktopChatSettings(requestedSession?.events ?? [], runPrefs);
+    let savedChat = desktopChatSettings(requestedSession?.events ?? [], runPrefs);
     if (input.reasoning !== undefined && !isReasoningMode(input.reasoning)) {
       throw new RequestError(400, "Choose a supported reasoning effort.");
     }
@@ -2256,6 +2297,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         } else if (slash) {
           const selectedCommand = (await commandsFor(runWorkspace, runPrefs)).find(({ name }) => name === slash.name);
           if (!selectedCommand) throw new RequestError(400, `Unknown or unavailable command: /${slash.name}.`);
+          if (handoffFrom && (selectedCommand.kind === "continue" || (selectedCommand.kind === "native" && slash.name !== "subagent"))) {
+            throw new RequestError(400, "Send a regular message to switch this chat to another runtime.", "handoff_unsupported");
+          }
           command = { name: selectedCommand.name, skillId: selectedCommand.skillId };
           if (selectedCommand.kind === "continue") {
             const history = requestedSession && sessionHistory(runtimeMessages(requestedSession.events));
@@ -2321,14 +2365,37 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const plugins = await pluginRegistry.list();
     const inventory = await inventoryFor(config, plugins, runWorkspace, runPrefs);
     const capabilityIds = await inventory.activeIds(runtime);
-    const history = requestedSession ? runtimeMessages(requestedSession.events, regenerateAt) : [];
+    // A handoff starts the new segment from its own settings, like POST /api/sessions/:id/runtime.
+    let planInput = input;
+    let handoffSettings: ChatSettings | undefined;
+    if (handoffFrom && requestedSession) {
+      const preset = input.permissionPreset ?? chatSettings(requestedSession.events).permissionPreset ?? activePermissionPreset(runPrefs, config);
+      handoffSettings = {};
+      if (runtime.modelSource === "provider" && input.runtimeSelection !== undefined) {
+        const { provider, model, effort } = record(input.runtimeSelection);
+        const owner = provider ?? modelSelection(config, runPrefs).provider;
+        if (typeof owner !== "string" || typeof model !== "string" || (effort !== undefined && !isReasoningMode(effort))) {
+          throw new RequestError(400, "Choose a valid provider, model and reasoning effort.");
+        }
+        assertModelSelection(runPrefs, owner, model);
+        handoffSettings.model = { provider: owner, model };
+        if (isReasoningMode(effort)) handoffSettings.reasoning = effort;
+      }
+      planInput = { ...input, permissionPreset: preset, reasoning: handoffSettings.reasoning ?? input.reasoning };
+      savedChat = { ...handoffSettings };
+    }
+    // Only the new segment's history belongs to a handoff turn.
+    const history = requestedSession && !handoffFrom ? runtimeMessages(requestedSession.events, regenerateAt) : [];
     const attachments = [...new Map([
       ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
     ].map((source) => [source.path, source])).values()];
     const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy } =
-      await planRuntimeTurn({ runtime, input, config, runPrefs, savedChat, requestedSession, runWorkspace,
+      await planRuntimeTurn({ runtime, input: planInput, config, runPrefs, savedChat, requestedSession, runWorkspace,
         workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments, readOnlyCommand, isChatRun,
         key: settings.preferences?.key });
+    if (handoffFrom && policy === "full-access" && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
+      throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.", "full_access_unconfirmed");
+    }
     const runMemory = memoryForProject(project, runWorkspace);
     const names = new Set([...DEFAULT_SUBAGENTS, ...activePluginComponents(plugins.filter(({ id }) => capabilityIds.has(`plugin:${id}`))).agents].map(({ name }) => name));
     const agents = input.agents;
@@ -2409,18 +2476,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (!duplicate) broadcast(projectId, draftEvent("proposed", draft));
       },
     }) : undefined;
+    let runSession = requestedSession;
     try {
       if (requestedSession) {
         release = await claimSession(requestedSession.id, id);
-        const latest = runtimeLink((await sessionById(requestedSession.id)).events);
+        const current = await sessionById(requestedSession.id);
+        const latest = runtimeLink(current.events);
         if (latest?.runtime !== savedRuntime?.runtime || latest?.startEventIndex !== savedRuntime?.startEventIndex || latest?.threadId !== savedRuntime?.threadId) {
           throw new RequestError(409, "The active runtime changed. Reload this chat.");
         }
+        // The handoff is built from, and appended to, the transcript as of the lease.
+        if (handoffFrom) runSession = current;
       }
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
       send("started", { id, sessionId: active.sessionId ?? null, projectId: projectId ?? null, kind: active.kind,
         command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
+        handoff: handoffFrom ? { from: handoffFrom, to: runtime.id } : null,
         browser: { available: Boolean(browser), reason: browser ? null : browserReason },
         guidance: { mode: guidance ? "queued" : runtime.steeringMode === "immediate" ? "immediate" : null,
           maxPending: guidance ? GUIDANCE_LIMITS.pending : undefined } });
@@ -2457,7 +2529,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       });
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
       terminal = await runRuntimeChat({
-        runtime, policy, workspace: runWorkspace, penguinHome, session: requestedSession, projectId,
+        runtime, policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
+        handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
+          settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
         signal: abort.signal, prompt, attachments, messageAttachments, selection: runtimeSelection,
         skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)),
         mcpServers: mcp.shared, secrets: mcp.secrets, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
