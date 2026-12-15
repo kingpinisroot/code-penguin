@@ -120,18 +120,23 @@ test("incoming requests are answered, cancelled ones are not, and failures reply
 test("settlePending answers undecided requests immediately and drops the late decision", async (t) => {
   const { connection, next } = await transport(t);
   let release;
+  let markReady;
+  const ready = new Promise((resolve) => { markReady = resolve; });
   const late = new Promise((resolve) => { release = resolve; });
   connection.controls(async (request) => {
+    if (request.tool_name === "Read") markReady();
     if (request.subtype === "mystery") return {};
     await late;
     return { behavior: "allow" };
   });
   void connection.request("ask", {}, 500).catch(() => undefined);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  const [, mysterySeen] = await Promise.all([ready, next("seen")]);
   connection.settlePending((request) => request.subtype === "can_use_tool" ? { behavior: "deny", message: "stopped", interrupt: true } : undefined);
-  const seen = [(await next("seen")).response, (await next("seen")).response];
+  const settled = (await next("seen")).response;
   release();
-  assert.deepEqual(seen.find(({ request_id }) => request_id === "c1").response, { behavior: "deny", message: "stopped", interrupt: true });
+  assert.equal(mysterySeen.response.request_id, "c3");
+  assert.equal(settled.request_id, "c1");
+  assert.deepEqual(settled.response, { behavior: "deny", message: "stopped", interrupt: true });
   assert.equal(connection.pendingControls(), 0);
 });
 
