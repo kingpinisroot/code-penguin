@@ -14,8 +14,11 @@ import {
   updateSessionAttachments,
   summarizeTokenUsage,
   boundedToolCalls,
+  redactSecretsInString,
   redactStreamingReasoning,
   StreamingRedactor,
+  messagesFromEvents,
+  writeSessionEvents,
 } from "../../src/sessions/index.ts";
 
 const tmpDirs = [];
@@ -554,4 +557,95 @@ test("boundedToolCalls preserves short fields, scales to 250+ parallel calls, ha
   const serialized = JSON.stringify(secretEvent.event);
   assert.ok(Buffer.byteLength(serialized) <= EVENT_LIMIT);
   assert.doesNotMatch(serialized, /sk-cutsecret/);
+});
+
+const OMITTED_REASONING = "[reasoning omitted: session size limit]";
+
+test("assistant reasoning is restored into session messages, except the omission marker", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  await appendSessionEvent(session, { type: "user", role: "user", content: "Read it" });
+  await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", reasoning: "Check the file first.",
+    tool_calls: [{ id: "c1", name: "readFile", args: { path: "a" } }] });
+  await appendSessionEvent(session, { type: "tool", role: "tool", content: "a", tool_call_id: "c1" });
+  await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Done", reasoning: OMITTED_REASONING });
+  await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Also", reasoning: "" });
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const assistants = loaded.messages.filter(({ role }) => role === "assistant");
+  assert.equal(assistants[0].reasoning, "Check the file first.");
+  assert.ok(!Object.hasOwn(assistants[1], "reasoning"));
+  assert.ok(!Object.hasOwn(assistants[2], "reasoning"));
+  assert.ok(messagesFromEvents([{ type: "user", role: "user", content: "x", reasoning: "not for users" }]).every((m) => !m.reasoning));
+});
+
+/** Distinct, secret-free filler so redaction never rewrites it. */
+const filler = (seed, bytes) => {
+  const unit = `Step ${seed}: consider the plan. `;
+  return unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
+};
+
+test("over the session size limit, older reasoning is pruned first and the active turn keeps its reasoning", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  // About 24.5 MiB of older reasoning in one batch write.
+  await writeSessionEvents(session, () => Array.from({ length: 420 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: `answer ${index}`, reasoning: filler(index, 60 * 1024), timestamp: new Date().toISOString(),
+  })));
+  const active = filler("active", 60 * 1024);
+  const saved = await writeSessionEvents(session, () => Array.from({ length: 12 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: `current ${index}`, reasoning: `${active}${index}`, timestamp: new Date().toISOString(),
+  })));
+  assert.ok(saved.every(({ event }, index) => event.reasoning === `${active}${index}`));
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const reasoning = loaded.events.filter(({ type }) => type === "assistant").map(({ reasoning: text }) => text);
+  const pruned = reasoning.filter((text) => text === OMITTED_REASONING).length;
+  assert.ok(pruned > 0 && pruned < 420, `pruned ${pruned}`);
+  // Oldest first: the pruned events are exactly the leading ones.
+  assert.ok(reasoning.slice(0, pruned).every((text) => text === OMITTED_REASONING));
+  assert.ok(reasoning.slice(pruned).every((text) => text !== OMITTED_REASONING));
+  assert.equal(reasoning.at(-1), `${active}11`);
+  assert.deepEqual(loaded.events.slice(-12).map(({ reasoning: text }) => text), saved.map(({ event }) => event.reasoning));
+  assert.equal(session.events.filter(({ reasoning: text }) => text === OMITTED_REASONING).length, pruned);
+  const { size } = await fs.stat(session.filePath);
+  assert.ok(size <= 25 * 1024 * 1024);
+});
+
+test("the new events' reasoning is pruned only when older events cannot free enough room", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  // Older answers without reasoning fill the session almost to the limit.
+  await writeSessionEvents(session, () => Array.from({ length: 405 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: filler(index, 63 * 1024), timestamp: new Date().toISOString(),
+  })));
+  const saved = await writeSessionEvents(session, () => [
+    { type: "assistant", role: "assistant", content: "now", reasoning: filler("new", 60 * 1024), timestamp: new Date().toISOString() },
+  ]);
+  assert.equal(saved[0].event.reasoning, OMITTED_REASONING);
+  await assert.rejects(writeSessionEvents(session, () => Array.from({ length: 5 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: filler(index, 63 * 1024), timestamp: new Date().toISOString(),
+  }))), /exceeds 26214400 bytes/);
+});
+
+test("redactSecretsInString redacts JSON-quoted keys cleanly and short reasoning is skipped during size pruning", async () => {
+  const jsonInput = JSON.stringify({ api_key: "my-secret-key-12345", password: "pw-secret-value-1", ok: true });
+  const redacted = redactSecretsInString(jsonInput);
+  assert.doesNotMatch(redacted, /my-secret-key-12345|pw-secret-value-1/);
+  assert.deepEqual(JSON.parse(redacted), { api_key: "[redacted]", password: "[redacted]", ok: true });
+
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  // Leading event has tiny reasoning shorter than OMITTED_REASONING; second event has big reasoning.
+  await writeSessionEvents(session, () => [
+    { type: "assistant", role: "assistant", content: "tiny", reasoning: "ok", timestamp: new Date().toISOString() },
+    ...Array.from({ length: 420 }, (_, index) => ({
+      type: "assistant", role: "assistant", content: `answer ${index}`, reasoning: filler(index, 60 * 1024), timestamp: new Date().toISOString(),
+    })),
+  ]);
+  await writeSessionEvents(session, () => Array.from({ length: 12 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: `current ${index}`, reasoning: filler(`active-${index}`, 60 * 1024), timestamp: new Date().toISOString(),
+  })));
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const assistants = loaded.events.filter(({ type }) => type === "assistant");
+  assert.equal(assistants[0].reasoning, "ok", "tiny reasoning shorter than marker is preserved instead of growing the line");
+  assert.equal(assistants[1].reasoning, OMITTED_REASONING, "larger older reasoning is pruned first");
 });

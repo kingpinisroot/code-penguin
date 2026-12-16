@@ -26,7 +26,7 @@ import { configuredTarget, createProviderRoute } from "../llm/registry.js";
 import type { ProviderToolCall } from "../llm/provider.js";
 import { readAttachedImage } from "../llm/images.js";
 import { modelPreference } from "../llm/model-names.js";
-import { isReasoningMode, reasoningStatus } from "../llm/reasoning.js";
+import { isReasoningMode, reasoningCapabilities, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
 import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
@@ -59,7 +59,7 @@ import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, git
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
-import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
 import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
 import { handleSidechatRoute } from "./sidechat-api.js";
@@ -1612,7 +1612,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         preferences: {
           providers: prefs.providers?.map((profile) => {
             const { id, label, baseUrl, models, hasKey, modelPreferences } = profile;
-            return { id, label, baseUrl, models, hasKey, modelPreferences, protocol: profileAdapter(profile) };
+            const protocol = profileAdapter(profile);
+            // Per-model reasoning capabilities, so the picker can offer a thinking switch or effort levels.
+            const reasoningByModel = Object.fromEntries(models.map((model) => {
+              const { control, modes, reasoningSupported } = reasoningCapabilities(protocol, model, desktopReasoningOptions(profile, model));
+              return [model, { control, modes, reasoningSupported, source: desktopReasoningSource(profile, model) }];
+            }));
+            return { id, label, baseUrl, models, hasKey, modelPreferences, protocol, reasoningByModel };
           }),
           defaults: { ...prefs.defaults, permissionPreset },
         },
@@ -2282,6 +2288,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { stopping: true, id: slot.id, sessionId: slot.sessionId ?? null });
       return;
     }
+    if (request.method === "POST" && pathname === "/api/pause") {
+      const { id } = await bodyOf(request);
+      // Pauses exactly this run at its next safe boundary: a running tool
+      // finishes, unstarted calls are recorded as not run, /continue resumes.
+      const slot = runs.requestPause(id);
+      json(response, { pausing: true, id: slot.id, sessionId: slot.sessionId ?? null });
+      return;
+    }
     if (request.method === "POST" && pathname === "/api/steer") {
       const { id, text } = await bodyOf(request);
       // Guidance only reaches the run it names, never another conversation's run.
@@ -2552,6 +2566,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const active = runs.begin({ id: randomUUID(), kind: isChatRun ? "chat" : "tool", projectId,
       sessionId: requestedSession?.id, clientRequestId: input.clientRequestId });
     const { id, abort } = active;
+    // Only native /api/run turns persist paused progress and poll pauseRequested.
+    active.canPause = Boolean(pathname === "/api/run" && runtime.id === defaultRuntime.id);
     const send = (type: string, data?: unknown) => {
       if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify({ type, data, at: Date.now() }) + "\n");
     };
@@ -2698,7 +2714,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         handoff: handoffFrom ? { from: handoffFrom, to: runtime.id } : null,
         browser: { available: Boolean(browser), reason: browser ? null : browserReason },
         guidance: { mode: guidance ? "queued" : runtime.steeringMode === "immediate" ? "immediate" : null,
-          maxPending: guidance ? GUIDANCE_LIMITS.pending : undefined } });
+          maxPending: guidance ? GUIDANCE_LIMITS.pending : undefined },
+        canPause: Boolean(active.canPause),
+        model: runtime.id === defaultRuntime.id
+          ? providerTarget ? { provider: providerTarget.profileId ?? providerTarget.id, model: providerTarget.model ?? null,
+            label: selected?.label ?? null } : selected ? { label: selected.label ?? null } : null
+          : runtimeSelection?.model ? { model: runtimeSelection.model } : null,
+        reasoning: runtime.id === defaultRuntime.id ? runReasoning?.effective ?? null : runtimeSelection?.effort ?? null });
       if (guidance) send("steer_ready", { id, mode: "queued" });
       let accepting = true;
       let queue = Promise.resolve();
@@ -2842,6 +2864,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           providerName: selected?.label, overrides: { ...runOverrides, skills: config.skills, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
           memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance, hostTools,
+          pauseRequested: active.canPause ? () => Boolean(active.pauseRequested) : undefined,
         } },
       }).finally(() => { accepting = false; });
     } catch (error) {
@@ -2865,7 +2888,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       send("steer_closed", { id });
     }
     if (terminal.error) send("error", scrubRunError(terminal.error));
-    send("finished", { code: terminal.code, stopped: terminal.state === "cancelled" });
+    // A safe pause is a clean completion that /continue resumes.
+    send("finished", { code: terminal.code, stopped: terminal.state === "cancelled",
+      ...(terminal.stopReason === "paused" && terminal.state !== "cancelled" ? { paused: true, stopReason: "paused" } : {}) });
     response.end();
   };
 

@@ -35,6 +35,10 @@ export interface RunSlot {
   guidance?: GuidanceQueue;
   /** Open approval requests of this run, by approval ID. */
   approvals: Map<string, (reply: InteractionResponse) => void>;
+  /** Native chat runs can stop at the next safe boundary (POST /api/pause). */
+  canPause?: boolean;
+  /** Set once a pause was requested; the loop polls it at safe boundaries. */
+  pauseRequested?: boolean;
 }
 
 export interface RunSummary {
@@ -45,6 +49,8 @@ export interface RunSummary {
   startedAt: number;
   steering: "queued" | "immediate" | null;
   pendingApprovals: number;
+  canPause: boolean;
+  pauseRequested: boolean;
 }
 
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -121,7 +127,21 @@ export class RunRegistry {
     return [...this.#runs.values()].map((slot) => ({
       id: slot.id, kind: slot.kind, sessionId: slot.sessionId ?? null, projectId: slot.projectId ?? null, startedAt: slot.startedAt,
       steering: slot.guidance ? "queued" : slot.steer ? "immediate" : null, pendingApprovals: slot.approvals.size,
+      canPause: Boolean(slot.canPause), pauseRequested: Boolean(slot.pauseRequested),
     }));
+  }
+
+  /**
+   * Ask a run to pause at its next safe boundary. Throws 409 `run_ended` when
+   * the run is gone and 400 `pause_unsupported` when it cannot pause.
+   * Idempotent while the run is active.
+   */
+  requestPause(id: unknown): RunSlot {
+    const slot = this.get(id);
+    if (!slot) throw new RequestError(409, "This run has already ended.", "run_ended");
+    if (!slot.canPause) throw new RequestError(400, "This run cannot be paused. Stop it instead.", "pause_unsupported");
+    slot.pauseRequested = true;
+    return slot;
   }
 
   /** Remove a finished run. Open approvals are denied; idempotent. */

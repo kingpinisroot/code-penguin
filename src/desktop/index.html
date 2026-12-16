@@ -223,6 +223,15 @@
         <div class="composer-wrap">
           <div id="handoff-hint" class="muted" role="status" hidden></div>
           <div id="run-note" role="status" hidden></div>
+          <template id="resume-controls">
+            <form class="autonomy-strip paused">
+              <strong>Paused safely</strong>
+              <span class="pause-summary"></span>
+              <select id="resume-reasoning" aria-label="Reasoning before resuming" hidden></select>
+              <input type="text" aria-label="Instruction before resuming" placeholder="Optional instruction before resuming…" maxlength="48000" autocomplete="off">
+              <button type="submit" class="primary" id="resume-run">Resume</button>
+            </form>
+          </template>
           <div id="approval"></div>
           <div id="guidance" role="region" aria-label="Run guidance" hidden></div>
           <form id="composer" class="composer">

@@ -2862,6 +2862,56 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('!q(".session-row.running") && !q("#runtime").disabled');
 });
 
+test("provider rows show reasoning ranges and DeepSeek thinking switches save in chat and Model settings", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai-compatible", baseUrl: "https://example.com/v1",
+    models: ["deepseek-chat", "graded", "custom"], modelPreferences: {
+      graded: { name: "Very long model name ".repeat(6), discovered: {
+        reasoning: { control: "reasoning_effort", levels: ["none", "low", "medium", "high", "xhigh"] },
+      } },
+    } };
+  const updates = [];
+  const { evaluate, until } = await threadPage(t, create => create("Thinking"), {
+    get: () => ({ providers: [profile] }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      updates.push(update);
+      profile.modelPreferences = updateModelPreferences(profile, update);
+    },
+  });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Thinking" && !q("#reasoning-mode").disabled');
+  await evaluate('q("#model-picker summary").click()');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#model-choices .picker-model-reasoning"),
+    badge => [badge.textContent, badge.title])`), [
+    ["Off · On", "Auto, Off, On"], ["Off–XHigh", "Auto, Off, Low, Medium, High, Extra High"],
+  ]);
+  assert.ok(await evaluate(`q("#model-choices").scrollWidth <= q("#model-choices").clientWidth`));
+  assert.match(await evaluate('q("#reasoning-status").textContent'), /Thinking can be switched On or Off/);
+  for (const [mode, label] of [["none", "Off"], ["on", "On"]]) {
+    await evaluate(`q('#effort-choices [data-effort="${mode}"]').click()`);
+    await until(`!q("#reasoning-mode").disabled && q("#reasoning-mode").value === "${mode}"`);
+    assert.equal(await evaluate('q("#model-picker summary").dataset.effort'), label);
+  }
+  await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="models"]').click();
+    const openModels = () => [...document.querySelectorAll("#providers button")].find(b => b.textContent === "Model settings").click();
+    const mode = () => q('#dialog-form select[name="mode"]');
+    const selectModel = value => {
+      const field = q('#dialog-form select[name="model"]');
+      field.value = value;
+      field.dispatchEvent(new Event("change"));
+    };
+    openModels(); selectModel("graded")`);
+  assert.ok(await evaluate('mode().disabled && mode().value === "automatic"'));
+  await evaluate('selectModel("custom"); mode().value = "thinking"; mode().dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate('mode().selectedOptions[0].textContent'), "Thinking on/off");
+  assert.match(await evaluate('q("#dialog-body").innerText'), /thinking.type = enabled/);
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(updates.at(-1).mode, "thinking");
+  assert.deepEqual(profile.modelPreferences.custom.reasoning, { control: "thinking.type", levels: ["none", "on"] });
+  await evaluate('openModels(); selectModel("custom")');
+  assert.ok(await evaluate('mode().value === "thinking" && q(".model-effort-levels").hidden && !q("#dialog-form [name=level]")'));
+});
+
 test("per-model output token limits can be saved, switched and cleared", threadBrowser, async t => {
   const profile = { id: "profile-test", label: "Fixture", adapter: "anthropic",
     baseUrl: "https://example.com/v1", models: ["first", "second"] };
@@ -2883,6 +2933,7 @@ test("per-model output token limits can be saved, switched and cleared", threadB
       field.dispatchEvent(new Event("change"));
     };
     openModels()`);
+  assert.equal(await evaluate("Boolean(q('#dialog-form option[value=thinking]'))"), false);
   assert.deepEqual(await evaluate(`[limit().type, limit().min, limit().max, limit().required, limit().value, limit().placeholder]`),
     ["number", "1", "1000000", false, "", "Default (16,384)"]);
   await evaluate('limit().value = "8192"; q("#confirm").click()');
@@ -3207,6 +3258,87 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
   assert.equal(await evaluate('q("#prompt").value'), "Too many");
 });
 
+test("native progress, safe pause and controlled resume stay with their chat", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai-compatible", baseUrl: "https://example.com/v1",
+    models: ["deepseek-chat"], modelPreferences: { "deepseek-chat": { name: "DeepSeek" } } };
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    await create("First");
+    await create("Other");
+  }, { get: () => ({ providers: [profile] }), keyStorage: () => false, key: async () => undefined });
+  await evaluate(`const openChat = title => [...document.querySelectorAll(".session")]
+      .find(row => row.querySelector("span").textContent === title).click();
+    const original = window.fetch, prompts = [], pauses = [], changes = [];
+    window.fetch = (path, opts) => {
+      if (path === "/api/pause") {
+        pauses.push([opts.method, JSON.parse(opts.body)]);
+        return Response.json({ pausing: true });
+      }
+      if (path.startsWith("/api/reasoning?") && opts.method === "PATCH") changes.push(JSON.parse(opts.body));
+      if (path !== "/api/run") return original(path, opts);
+      const body = JSON.parse(opts.body);
+      prompts.push(body.prompt);
+      return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type, data, at: Date.now()}) + "\\n"));
+        window.finish = reason => {
+          emit("result", {stopReason: reason});
+          emit("finished", {code: reason === "loop-guard" ? 1 : 0, paused: reason === "paused"});
+          c.close();
+        };
+        emit("started", {id: "native-" + prompts.length, sessionId: body.session, canPause: true,
+          model: {provider: "profile-test", model: "deepseek-chat"}, reasoning: prompts.length === 1 ? "on" : "none"});
+        emit("message", {role: "user", content: body.prompt});
+        emit("turn_progress", {turn: 3});
+      }}));
+    };
+    openChat("First")`);
+  await until('q("#breadcrumb").textContent === "First" && !q("#reasoning-mode").disabled');
+  await evaluate('q("#prompt").value = "Start"; q("#composer").requestSubmit()');
+  await until('q("#safe-pause") && q("#run-note").innerText.includes("Turn 3")');
+  assert.match(await evaluate('q(".autonomy-strip").innerText'), /DeepSeek · On/);
+  assert.doesNotMatch(await evaluate('q(".autonomy-strip").innerText'), /Turn 3\/|Auto-continue/);
+  await evaluate(`emit("turn_limit", {action:"continued",maxTurns:6,autoContinued:1,autoContinueLimit:2});
+    emit("recovery", {kind:"provider_backoff"})`);
+  await until('q(".autonomy-strip .recovery")?.textContent === "Retrying provider"');
+  assert.match(await evaluate('q(".autonomy-strip").innerText'), /Turn 3\/6[\s\S]*Auto-continue 1\/2/);
+  await evaluate('q("#safe-pause").click()');
+  await until('q("#safe-pause").disabled && q("#safe-pause").textContent === "Pausing…"');
+  assert.deepEqual(await evaluate("pauses"), [["POST", { id: "native-1" }]]);
+  assert.ok(await evaluate('!q("#stop").disabled && !q("#stop").hidden'));
+  await evaluate('openChat("Other")');
+  await until('q("#breadcrumb").textContent === "Other" && !q(".autonomy-strip")');
+  await evaluate('emit("run_paused", {turns:3,skippedToolCalls:2}); finish("paused")');
+  await until('!q(".session-row.running")');
+  assert.equal(await evaluate('q("#run-note").hidden'), true);
+  await evaluate('openChat("First")');
+  await until('q(".autonomy-strip.paused") && !q("#resume-run").disabled && !q("#resume-reasoning").hidden');
+  assert.match(await evaluate('q(".autonomy-strip").innerText'), /Paused safely[\s\S]*3 turns · 2 actions skipped/);
+  assert.deepEqual(await evaluate('Array.from(q("#resume-reasoning").options, option => option.textContent)'), ["Auto", "Off", "On"]);
+  await evaluate('q("#resume-reasoning").value="none"; q("#resume-reasoning").dispatchEvent(new Event("change"))');
+  await until('!q("#resume-run").disabled && q("#reasoning-mode").value === "none"');
+  assert.deepEqual(await evaluate("changes"), [{ reasoning: "none" }]);
+  await evaluate('q("#prompt").value="A draft"; q("#resume-run").click()');
+  await until('q("#alert").innerText.includes("current draft")');
+  assert.deepEqual(await evaluate('prompts'), ["Start"]);
+  await evaluate('q("#prompt").value=""; q("#resume-run").click()');
+  await until('q("#safe-pause") && !q("#safe-pause").disabled');
+  assert.deepEqual(await evaluate('prompts'), ["Start", "/continue"]);
+  assert.doesNotMatch(await evaluate('q(".autonomy-strip").innerText'), /Retrying|Auto-continue|Pausing/);
+  await evaluate('finish("paused")');
+  await until('q("#resume-run") && !q("#resume-run").disabled');
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate('q("#run-note").scrollWidth <= q("#run-note").clientWidth'));
+  await evaluate('q(".paused input").value="  Review the changes  "; q("#resume-run").click()');
+  await until('q("#safe-pause") && prompts.length === 3');
+  assert.equal(await evaluate('prompts.at(-1)'), "Review the changes");
+  await evaluate('finish("loop-guard")');
+  await until('q("#run-note").innerText.includes("repeated identical tool errors")');
+  await evaluate('q("#run-note button").click()');
+  await until('prompts.length === 4 && q("#safe-pause")');
+  assert.equal(await evaluate('prompts.at(-1)'), "/continue");
+  await evaluate('finish("complete")');
+  await until('q("#run-note").hidden && q("#stop").hidden');
+});
+
 test("renderer reload recovers run identity, approval count and refreshed transcript", threadBrowser, async t => {
   let saved;
   const { send, evaluate, until } = await threadPage(t, async create => { saved = await create("Restored"); });
@@ -3217,7 +3349,8 @@ test("renderer reload recovers run identity, approval count and refreshed transc
     const original=window.fetch;
     window.fetch=(path,opts)=>{
       if(path==="/api/runs") return Response.json({limit:3,runs:active?[{
-        id:"restored",kind:"chat",sessionId:${JSON.stringify(saved.id)},steering:"queued",pendingApprovals:1
+        id:"restored",kind:"chat",sessionId:${JSON.stringify(saved.id)},steering:"queued",pendingApprovals:1,
+        canPause:true,pauseRequested:true,startedAt:Date.now()-4000
       }]:[]});
       if(path==="/api/steer"||path==="/api/stop"){
         controls.push(JSON.parse(opts.body));
@@ -3230,6 +3363,7 @@ test("renderer reload recovers run identity, approval count and refreshed transc
   await until('window.active && q(".session-row.running.awaiting")');
   await evaluate('q(".session").click()');
   await until('!q("#stop").hidden && q("#run-note").innerText.includes("Approval details")');
+  assert.ok(await evaluate('q("#safe-pause").disabled && q("#safe-pause").textContent === "Pausing…"'));
   await evaluate('q("#prompt").value="New instruction";q("#composer").requestSubmit()');
   await until('q("#guidance [data-status=queued]")');
   await appendSessionEvent(saved, { type: "user", role: "user", content: "Saved while running" });
@@ -3298,7 +3432,9 @@ test("lost submission retries with the same ID and attaches to the accepted run"
       if(path==="/api/stop"){window.stopped=JSON.parse(opts.body);return Response.json({stopping:true});}
       return original(path,opts);
     };
-    q("#prompt").value="Once";q("#composer").requestSubmit()`);
+    q("#prompt").value="Once";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('!q("#stop").hidden && q(".session-row.running")');
   const ids = await evaluate("attempts.map(item=>item.clientRequestId)");
   assert.equal(ids.length, 2);

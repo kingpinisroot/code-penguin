@@ -217,3 +217,22 @@ test("per-model maxTokens is validated, saved, kept by refresh and edits, cleare
   profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", maxTokens: "1000000" });
   assert.equal(modelPreference(profile, "model-a")?.maxTokens, 1_000_000);
 });
+
+test("model preferences accept a thinking switch on compatible endpoints only", () => {
+  const gateway = { id: "profile-gateway", label: "Gateway", baseUrl: "https://gateway.local/v1", models: ["qwen-fixture"] };
+  const toggle = { control: "thinking.type", levels: ["none", "on"] };
+  assert.deepEqual(updateModelPreferences(gateway, { model: "qwen-fixture", mode: "thinking" })["qwen-fixture"].reasoning, toggle);
+  const viaControl = updateModelPreferences(gateway, { model: "qwen-fixture", control: "thinking.type" });
+  assert.deepEqual(viaControl["qwen-fixture"].reasoning, toggle);
+  const saved = { ...gateway, modelPreferences: viaControl };
+  assert.equal(desktopReasoningSource(saved, "qwen-fixture"), "manual");
+  assert.deepEqual(reasoningStatus("openai-compatible", "qwen-fixture", "on", desktopReasoningOptions(saved, "qwen-fixture")),
+    { control: "thinking.type", modes: ["default", "none", "on"], reasoningSupported: true, selected: "on", effective: "on" });
+  // Automatic clears it again.
+  assert.equal(updateModelPreferences(saved, { model: "qwen-fixture", mode: "automatic" })["qwen-fixture"], undefined);
+  assert.throws(() => updateModelPreferences(gateway, { model: "qwen-fixture", mode: "thinking", control: "reasoning_effort" }), /not available/);
+  assert.throws(() => updateModelPreferences(gateway, { model: "qwen-fixture", mode: "bogus" }), /Choose automatic/);
+  assert.throws(() => updateModelPreferences(gateway, { model: "qwen-fixture", control: "reasoning_effort", levels: ["on"] }), /supported effort levels/);
+  const messages = { id: "profile-messages", label: "Messages", baseUrl: "https://messages.local/v1/messages", models: ["claude-fixture"] };
+  assert.throws(() => updateModelPreferences(messages, { model: "claude-fixture", mode: "thinking" }), /not available/);
+});

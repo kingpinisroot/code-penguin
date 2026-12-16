@@ -438,9 +438,9 @@ function pickerModelRows() {
     const models = catalog()?.models ?? profiles().flatMap((profile) => profile.models.map((id) =>
       ({ provider: profile.id, id, name: desktopModelName(profile, id) })));
     const groups = Map.groupBy(models, model => model.provider);
-    return profiles().flatMap(({ id: provider, label: owner }) => (groups.get(provider) ?? []).map(({ id, name }) => {
+    return profiles().flatMap(({ id: provider, label: owner, reasoningByModel }) => (groups.get(provider) ?? []).map(({ id, name }) => {
       return {
-        key: `${provider}:${id}`, id, name, provider, owner,
+        key: `${provider}:${id}`, id, name, provider, owner, reasoning: reasoningByModel?.[id],
         selected: $("provider").value === provider && $("model").value === id,
         apply: () => {
           $("provider").value = provider;
@@ -519,6 +519,17 @@ function renderModelPicker() {
       const logo = icon(modelFamilyLogo(row.id, row.name));
       logo.classList.add("runtime-logo");
       control.append(logo, copy);
+      if (row.reasoning?.modes.length > 1) {
+        const { modes, control: mapping } = row.reasoning;
+        const levels = modes.filter(mode => mode !== "default");
+        const compact = mode => mode === "xhigh" ? "XHigh" : effortLabel(mode);
+        const label = mapping === "thinking.type" || levels.length <= 2 ? levels.map(effortLabel).join(" · ")
+          : compact(levels[0]) + "–" + compact(levels.at(-1));
+        const badge = el("span", label, "picker-model-reasoning");
+        badge.title = modes.map(effortLabel).join(", ");
+        control.setAttribute("aria-description", "Reasoning: " + badge.title);
+        control.append(badge);
+      }
       if (row.selected) control.append(icon("check"));
       items.push(control);
     }
@@ -670,6 +681,7 @@ function syncDraft() {
     ? queued ? `${shortcut} to queue guidance for the next step` : `${shortcut} to guide this turn`
     : `${shortcut} to send` + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "");
   const ready = project && !state.operation && (steering || (!state.busy && runtimeReady)) && !state.picking;
+  if ($("resume-run")) $("resume-run").disabled = !ready;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
   $("send").disabled = !ready || !drafted || guidance.sending;
   $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
@@ -1594,9 +1606,15 @@ function mountConversation(session) {
     const outcome = !live && outcomes.get(session?.id);
     if (!live && !outcome) {
       const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
+      if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
+      view.loopGuard = last?.stopReason === "loop-guard";
       if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
     }
-    if (outcome) view.limit = outcome.limit;
+    if (outcome) {
+      view.limit = outcome.limit;
+      view.paused = outcome.paused;
+      view.loopGuard = outcome.loopGuard;
+    }
     renderMessages();
     if (outcome) {
       view.status.textContent = outcome.status;
@@ -1634,7 +1652,10 @@ async function restoreRuns(recoverId) {
       const known = runs.get(info.id);
       if (known && !known.restored) continue;
       if (known?.sessionId !== info.sessionId && info.sessionId) refreshList = true;
-      const view = Object.assign(known ?? {}, info, { restored: true, running: true, steer: Boolean(info.steering) });
+      const view = Object.assign(known ?? {}, info, {
+        restored: true, running: true, steer: Boolean(info.steering),
+        canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || known?.pausePending),
+      });
       runs.set(info.id, view);
       if (recoverId === info.id && view.sessionId && !state.session && !state.run) {
         state.busy = false;
@@ -1676,10 +1697,92 @@ function resultLimit(result, runtime) {
   return null;
 }
 
+async function safePause(view) {
+  if (view !== currentView || !view.running || view.finished || view.paused || view.pauseRequested) return;
+  const id = view.id;
+  view.pausePending = true;
+  view.pauseRequested = true;
+  renderRunNote();
+  try {
+    await request("/api/pause", "POST", { id });
+  } catch (error) {
+    if (view.id !== id || !view.running || view.finished || view.paused) return;
+    view.pauseRequested = false;
+    runNotice(view, error.message);
+    if (view === currentView) renderRunNote();
+  } finally {
+    view.pausePending = false;
+  }
+}
+
+function activeStrip(view) {
+  const strip = el("div", undefined, "autonomy-strip");
+  const model = view.runModelLabel || $("model-label").textContent;
+  const label = [model, view.runReasoning && effortLabel(view.runReasoning)].filter(Boolean).join(" · ");
+  const identity = el("strong", label, "run-model");
+  identity.title = label;
+  strip.append(identity);
+  if (view.turn != null) strip.append(el("span", "Turn " + view.turn + (view.maxTurns > 0 ? "/" + view.maxTurns : "")));
+  if (view.autoContinued > 0) strip.append(el("span", `Auto-continue ${view.autoContinued}/${view.autoContinueLimit}`, "run-pill"));
+  if (view.recoveryNote) strip.append(el("span", view.recoveryNote, "run-pill recovery"));
+  if (view.startedAt != null) {
+    const elapsed = el("span", formatDuration(Date.now() - view.startedAt), "muted");
+    elapsed.id = "run-elapsed";
+    elapsed.setAttribute("aria-hidden", "true");
+    strip.append(elapsed);
+  }
+  const pausing = view.pauseRequested || view.paused;
+  const pause = button(pausing ? "Pausing…" : "Safe pause", () => safePause(view), "quiet-button");
+  pause.id = "safe-pause";
+  pause.disabled = Boolean(pausing || view.finished);
+  pause.title = "Finish the current step and pause before starting another action.";
+  strip.append(pause);
+  return strip;
+}
+
+function pausedStrip(paused, command) {
+  const form = $("resume-controls").content.firstElementChild.cloneNode(true);
+  const { turns, skippedToolCalls } = paused;
+  const summary = [];
+  if (turns != null) summary.push(turns + (turns === 1 ? " turn" : " turns"));
+  if (skippedToolCalls) summary.push(skippedToolCalls + (skippedToolCalls === 1 ? " action skipped" : " actions skipped"));
+  form.querySelector(".pause-summary").textContent = summary.join(" · ");
+  const reasoning = form.querySelector("select");
+  reasoning.onchange = () => {
+    $("reasoning-mode").value = reasoning.value;
+    $("reasoning-mode").dispatchEvent(new Event("change"));
+  };
+  const input = form.querySelector("input");
+  input.value = paused.instruction ?? "";
+  input.oninput = () => { paused.instruction = input.value; };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if ($("resume-run")?.disabled) return;
+    command(input.value.trim() || "/continue");
+  };
+  return form;
+}
+
 function renderRunNote() {
   const box = $("run-note");
-  const { limit, info, running } = currentView;
+  const { limit, info, running, paused, loopGuard } = currentView;
+  const command = text => {
+    if ($("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.");
+    void runChat(text);
+  };
+  const focusedPause = document.activeElement === $("safe-pause");
   box.replaceChildren();
+  if (running && currentView.canPause) {
+    box.append(activeStrip(currentView));
+    if (focusedPause) $("safe-pause").focus({ preventScroll: true });
+  } else if (!running && paused) {
+    box.append(pausedStrip(paused, command));
+    syncReasoningControls(true);
+    if (state.boot) syncDraft();
+  } else if (!running && loopGuard) {
+    box.append(el("span", "Stopped after repeated identical tool errors. Review the last action before continuing."),
+      button("Continue", () => command("/continue")));
+  }
   if (info) box.append(el("span", info));
   if (limit) {
     const text = limit.kind === "context" ? "This conversation is too long for the model’s context window. Reduce the context before retrying."
@@ -1690,10 +1793,6 @@ function renderRunNote() {
     if (limit.skippedToolCalls) box.append(el("span", limit.skippedToolCalls === 1 ? "1 proposed action was not run."
       : limit.skippedToolCalls + " proposed actions were not run."));
     if (!running) {
-      const command = text => {
-        if ($("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.");
-        void runChat(text);
-      };
       if (limit.kind === "context") {
         if (runtimeInfo().features.commands) box.append(button("/compact", () => command("/compact")));
         if (activeRuntime() === "penguin") box.append(button("Fork", () => threads.manage(state.session.id, "fork")));
@@ -1809,11 +1908,13 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   restoreActivity();
   for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
-  if ((!currentView.running || currentView.finished) && !currentView.limit && (terminal === "running" || terminal === "failed")) {
+  if ((!currentView.running || currentView.finished) && !currentView.limit &&
+      !currentView.loopGuard && !currentView.paused && (terminal === "running" || terminal === "failed")) {
     $("messages").append(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
       : "Connection interrupted. The runtime may have performed work before the disconnect."));
   } else if (terminal === "cancelled") $("messages").append(turnNotice(terminal, "Turn cancelled."));
-  if (terminal && !state.busy) $("run-status").textContent = currentView.limit ? "Limit reached"
+  if (terminal && !state.busy) $("run-status").textContent = currentView.paused ? "Paused safely"
+    : currentView.loopGuard ? "Repeated tool errors" : currentView.limit ? "Limit reached"
     : terminal === "running" ? "Interrupted" : formatModelName(terminal);
   $("empty").hidden = $("messages").childElementCount > 0;
   for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
@@ -2670,8 +2771,8 @@ function choices(select, values, preferred) {
   if (values.some(([id]) => id === preferred)) select.value = preferred;
 }
 
-const effort = { key: "", drafts: new Map(), data: null, error: "", fallback: "", generation: 0, saving: false };
-const effortLabel = (mode) => ({ default: "Auto", xhigh: "Extra High", max: "Max" })[mode] ?? formatModelName(mode);
+const effort = { key: "", drafts: new Map(), data: null, error: "", fallback: "", generation: 0, saving: false, savePromise: Promise.resolve() };
+const effortLabel = (mode) => ({ default: "Auto", none: "Off", on: "On", xhigh: "Extra High", max: "Max" })[mode] ?? formatModelName(mode);
 
 function reasoningPath() {
   const params = new URLSearchParams();
@@ -2684,9 +2785,15 @@ function reasoningPath() {
   return `/api/reasoning?${params}`;
 }
 
-function syncReasoningControls() {
+function syncReasoningControls(refreshModes = false) {
   const picker = $("reasoning-mode");
-  picker.disabled = state.busy || effort.saving || !effort.data || effort.data.modes.length === 1;
+  picker.disabled = state.busy || Boolean(state.operation) || Boolean(permissionSave) || effort.saving || !effort.data || effort.data.modes.length === 1;
+  const quick = $("resume-reasoning");
+  if (quick) {
+    quick.disabled = picker.disabled;
+    quick.hidden = !(providerRuntime() && effort.data?.modes.length > 1);
+    if (refreshModes && !quick.hidden) choices(quick, effort.data.modes.map(mode => [mode, effortLabel(mode)]), picker.value);
+  }
   $("effort-choices")?.setAttribute("aria-busy", String(effort.saving || (!effort.data && !effort.error)));
 }
 
@@ -2696,13 +2803,17 @@ function renderReasoning() {
   choices($("reasoning-mode"), (data?.modes ?? ["default"]).map((mode) => [mode, effortLabel(mode)]),
     data?.modes.includes(draft) ? draft : data?.effective);
   const status = $("reasoning-status");
+  const thinking = data?.control === "thinking.type" && data.modes.length > 1;
   status.textContent = effort.error || effort.fallback || (!data ? "Checking effort options…" :
+    thinking ? "Thinking can be switched On or Off for this model." +
+      (data.reasoningSource === "manual" ? " Manually configured, unverified by the provider."
+        : data.reasoningSource === "heuristic" ? " Inferred from the model name." : "") :
     data.reasoningSource === "manual" ? "Effort levels are manually configured, not verified by the provider." :
     data.reasoningSource === "heuristic" && data.modes.length > 1 ? "Effort levels are inferred from the model name, not verified." :
     data.modes.length > 1 ? "" : data.reasoningSupported === false ? "This model reports no reasoning support." :
     data.reasoningSupported ? "This model manages its effort." : "Manual effort support is unverified.");
   status.hidden = !status.textContent;
-  syncReasoningControls();
+  syncReasoningControls(true);
   summaryEffort();
   renderContextUsage();
   renderModelPicker();
@@ -2871,6 +2982,7 @@ function renderModel() {
   const displayId = retired ? chatModel.model : modelId;
   $("provider-label").textContent = provider === model ? "" : provider;
   $("model-label").textContent = model;
+  if (currentView.restored && currentView.running) renderRunNote();
   $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(displayId, model));
   summaryEffort();
   const summary = $("model-picker").firstElementChild;
@@ -3131,8 +3243,10 @@ function modelSettingsDialog(profile) {
     placeholder: profile.protocol === "anthropic" ? "Default (16,384)" : "Provider default",
   });
   const mapping = profile.protocol === "anthropic" ? "output_config.effort" : "reasoning_effort";
-  const control = field("Reasoning support", "mode", "automatic",
-    { choices: [["automatic", "Automatic"], ["manual", "Manual"]] });
+  const modes = [["automatic", "Automatic"], ["manual", "Manual"]];
+  if (profile.protocol !== "anthropic") modes.push(["thinking", "Thinking on/off"]);
+  const control = field("Reasoning support", "mode", "automatic", { choices: modes });
+  const thinkingNote = el("p", "On sends thinking.type = enabled. Off sends thinking.type = disabled.", "muted");
   const detected = el("p", undefined, "muted");
   const levels = el("fieldset", undefined, "model-effort-levels");
   const modelInput = model.lastElementChild;
@@ -3141,6 +3255,7 @@ function modelSettingsDialog(profile) {
   const contextInput = contextWindow.lastElementChild;
   function showLevels(selected = []) {
     const manual = controlInput.value === "manual";
+    thinkingNote.hidden = controlInput.value !== "thinking";
     levels.hidden = !manual;
     levels.replaceChildren(el("legend", "Effort levels supported by this model"));
     if (!manual) return;
@@ -3163,7 +3278,8 @@ function modelSettingsDialog(profile) {
     contextInput.placeholder = advertised?.contextWindow
       ? `Detected: ${formatTokens.format(advertised.contextWindow)}`
       : "Not detected; enter a limit";
-    controlInput.value = saved?.reasoning ? "manual" : "automatic";
+    controlInput.value = saved?.reasoning?.control === "thinking.type" && profile.protocol !== "anthropic"
+      ? "thinking" : saved?.reasoning ? "manual" : "automatic";
     detected.textContent = advertised?.levels.length
       ? `Provider advertises ${advertised.levels.map(effortLabel).join(", ")}.`
       : advertised && !advertised.levelsUnknown ? "The provider advertises no configurable effort levels."
@@ -3177,7 +3293,7 @@ function modelSettingsDialog(profile) {
   showModel();
   modal(`Models for ${profile.label}`, "Save model settings", (form) =>
     save({ ...Object.fromEntries(form), mode: controlInput.value, kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
-    [model, id, name, contextWindow, maxTokens, control, detected, levels]);
+    [model, id, name, contextWindow, maxTokens, control, detected, thinkingNote, levels]);
 }
 
 function editFallbacks() {
@@ -4109,6 +4225,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const requestedPreset = activePermissionPreset();
   if (permissionSave) await permissionSave;
   await modelSave;
+  await effort.savePromise;
   // A rejected change may have restored a more permissive preset.
   if (owner !== currentView || requestedPreset !== activePermissionPreset()) return;
   const projectId = state.session?.projectId ?? activeProject()?.id;
@@ -4185,8 +4302,12 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     footer?.classList.remove("run-actions");
     footer?.querySelectorAll("[data-run-action]").forEach(control => control.remove());
   }
-  Object.assign(view, { running: true, options, session: previous, sessionId: previous?.id, projectId, runtime,
-    id: null, finished: false, completed: false, recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null });
+  const modelLabel = $("model-label").textContent;
+  Object.assign(view, {
+    running: true, options, session: previous, sessionId: previous?.id, projectId, runtime,
+    canPause: false, paused: null, loopGuard: false, id: null, finished: false, completed: false,
+    recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null,
+  });
   runs.set(requestId, view);
   outcomes.delete(view.sessionId);
   autoDrafts.delete(view.sessionId);
@@ -4442,17 +4563,24 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           && view.activity.receive(type, data) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
       if (type === "started") {
         announceResponse(view, "Response started");
-        view.steer = false;
+        const model = data.model;
+        const profile = profiles().find(item => item.id === model?.provider);
+        Object.assign(view, {
+          steer: false, canPause: Boolean(data.canPause), pauseRequested: false, paused: null, loopGuard: false,
+          turn: 0, maxTurns: 0, autoContinued: 0, autoContinueLimit: 0, recoveryNote: "",
+          runModelLabel: typeof model === "string" ? model : model?.model ? desktopModelName(profile, model.model)
+            : model?.label || modelLabel,
+          runReasoning: data.reasoning ?? null, startedAt: Date.now(),
+        });
         timing.textContent = "";
         timing.title = "";
-        runStartedAt = at;
+        runStartedAt = at ?? view.startedAt;
         lastRunTiming = undefined;
         clearInterval(runTick);
-        if (Number.isFinite(at)) {
-          runTick = setInterval(() => {
-            timing.textContent = formatDuration(Date.now() - at);
-          }, 1000);
-        }
+        runTick = setInterval(() => {
+          timing.textContent = formatDuration(Date.now() - runStartedAt);
+          if (visible() && $("run-elapsed")) $("run-elapsed").textContent = formatDuration(Date.now() - view.startedAt);
+        }, 1000);
         runs.delete(requestId);
         view.id = data.id;
         view.sessionId = data.sessionId ?? view.sessionId;
@@ -4735,13 +4863,34 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         toolCalls.get(data.toolCallId)?.documentResult(type === "artifact"
           ? { artifactId: data.artifact.id, title: data.artifact.title, action: data.action }
           : { draftId: data.draft.id, title: data.draft.title });
+      } else if (type === "turn_progress") {
+        view.turn = data.turn;
+        if (visible()) renderRunNote();
+      } else if (type === "recovery") {
+        view.recoveryNote = {
+          context_overflow: "Compacted context",
+          truncated: "Continuing truncated response",
+          provider_backoff: "Retrying provider",
+          loop_guard: "Repeated tool errors",
+          loop_guard_stop: "Stopping after repeated tool errors",
+        }[data.kind] ?? "";
+        if (visible()) renderRunNote();
       } else if (type === "turn_limit") {
+        view.maxTurns = data.maxTurns ?? 0;
+        view.autoContinued = data.autoContinued ?? 0;
+        view.autoContinueLimit = data.autoContinueLimit ?? 0;
         if (data.action === "continued") {
           view.info = "Continued automatically (" + data.autoContinued + "/" + data.autoContinueLimit + ")";
-          if (visible()) renderRunNote();
         }
+        if (visible()) renderRunNote();
+      } else if (type === "run_paused") {
+        view.paused = { turns: data.turns ?? view.turn, skippedToolCalls: data.skippedToolCalls ?? 0 };
+        view.pauseRequested = false;
+        if (visible()) renderRunNote();
       } else if (type === "result") {
         lastStopReason = data.stopReason;
+        if (lastStopReason === "paused") view.paused ??= { turns: data.turns ?? view.turn, skippedToolCalls: 0 };
+        view.loopGuard = lastStopReason === "loop-guard";
         lastRunTiming = { durationMs: data.durationMs, firstTokenMs: data.firstTokenMs };
         view.limit = resultLimit(data, runtime);
         if (visible()) renderRunNote();
@@ -4759,11 +4908,19 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       } else if (type === "finished") {
         view.finished = finished = true;
         stopped = data.stopped || lastStopReason === "aborted";
+        if (stopped) {
+          view.paused = null;
+          view.loopGuard = false;
+        } else if (data.paused || lastStopReason === "paused") {
+          view.paused ??= { turns: view.turn, skippedToolCalls: 0 };
+        }
+        view.pauseRequested = false;
         view.completed = !stopped && !runFailed && data.code === 0 && lastStopReason !== "failed";
         view.steer = false;
         clearInterval(runTick);
         clearPending();
-        status.textContent = data.stopped || lastStopReason === "aborted" ? "Cancelled"
+        status.textContent = stopped ? "Cancelled"
+          : view.paused ? "Paused safely" : view.loopGuard ? "Repeated tool errors"
           : view.limit?.kind === "context" ? "Context limit reached"
           : view.limit?.kind === "turns" || lastStopReason === "max-turns" ? "Turn limit reached"
           : view.limit?.kind === "output" || lastStopReason === "truncated" ? "Response truncated"
@@ -4864,6 +5021,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     if (visible()) state.run = null;
     if (finished) view.info = "";
     if (view.sessionId && !deletingRun && !view.recover) outcomes.set(view.sessionId, {
+      paused: view.paused, loopGuard: view.loopGuard,
       status: status.textContent, limit: view.limit, error: view.error, info: view.info, timing: timing.textContent,
     });
     guidance.end(stopped);
@@ -4939,7 +5097,7 @@ $("new").onclick = () => newChat();
 $("search").oninput = renderSessions;
 $("reasoning-mode").onchange = async () => {
   const chosen = $("reasoning-mode").value;
-  if (!effort.data?.modes.includes(chosen) || state.busy || effort.saving) return;
+  if (!effort.data?.modes.includes(chosen) || state.busy || state.operation || effort.saving || permissionSave) return;
   const session = state.session;
   effort.fallback = "";
   if (!session?.id || pendingHandoff()) {
@@ -4947,23 +5105,27 @@ $("reasoning-mode").onchange = async () => {
     renderReasoning();
     return;
   }
-  effort.saving = true;
   const path = reasoningPath();
-  syncControls();
-  try {
-    const data = await request(path, "PATCH", { reasoning: chosen });
-    effort.drafts.delete(session.id);
-    if (state.session?.id === session.id && reasoningPath() === path) {
-      state.session.settings = { ...state.session.settings, reasoning: data.selected };
-      await loadReasoning(true);
+  effort.saving = true;
+  const save = (async () => {
+    try {
+      const data = await request(path, "PATCH", { reasoning: chosen });
+      effort.drafts.delete(session.id);
+      if (state.session?.id === session.id && reasoningPath() === path) {
+        state.session.settings = { ...state.session.settings, reasoning: data.selected };
+        await loadReasoning(true);
+      }
+    } catch (error) {
+      notice(error.message);
+      renderReasoning();
+    } finally {
+      effort.saving = false;
+      syncControls();
     }
-  } catch (error) {
-    notice(error.message);
-    renderReasoning();
-  } finally {
-    effort.saving = false;
-    syncControls();
-  }
+  })();
+  effort.savePromise = save;
+  syncControls();
+  await save;
 };
 $("refresh-memory").onclick = refreshMemory;
 $("add-note").onclick = () => noteEditor();

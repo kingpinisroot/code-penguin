@@ -50,7 +50,8 @@ export interface RuntimeTerminal {
   state: "completed" | "cancelled" | "failed";
   code: number;
   error?: string;
-  stopReason?: "max-turns" | "truncated";
+  /** `paused`: the user safely paused the run; it completed cleanly and /continue resumes it. */
+  stopReason?: "max-turns" | "truncated" | "paused";
   /** The limit that ended the run, when one did. See src/desktop/TURN_LIMIT_CONTRACT.md. */
   limit?: RunLimit;
 }

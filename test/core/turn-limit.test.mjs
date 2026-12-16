@@ -150,8 +150,10 @@ test("a provider context rejection during continuation is reported as a non-cont
   const script = scripted({ onTurn: (turn) => {
     if (turn === 2) throw new ProviderHttpError(400, "This model's maximum context length is 8192 tokens.");
   } });
+  // Emergency compaction is disabled here so the rejection itself is surfaced
+  // (default recovery is covered in loop-recovery.test.mjs).
   await assert.rejects(runAgentLoop({ prompt: "go", workspace: dir, permissionMode: "bypass", maxTurns: 1, autoContinue: 2,
-    provider: script.provider }), (error) => isContextLimitError(error));
+    provider: script.provider, recovery: { maxContextRecoveries: 0 } }), (error) => isContextLimitError(error));
 
   assert.equal(isContextLimitError(new ProviderHttpError(413, "Request too large")), true);
   assert.equal(isContextLimitError(new ProviderHttpError(400, "prompt is too long: 210000 tokens > 200000 maximum")), true);

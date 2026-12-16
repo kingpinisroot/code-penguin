@@ -57,6 +57,8 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_DELAY_MS = 200;
 const ANTHROPIC_VERSION = "2023-06-01";
+/** Bound on the decoded answer, reasoning and tool arguments of one streamed response. */
+export const MAX_DECODED_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 interface WireMessage {
   role: "user" | "assistant";
@@ -182,7 +184,8 @@ export class AnthropicProvider implements LlmProvider {
 
       const rateLimits = parseRateLimitHeaders(res.headers);
       if ((req.onDelta || req.onReasoning || req.onReasoningDelta) && res.headers.get("content-type")?.includes("text/event-stream")) {
-      const content: Array<Record<string, unknown>> = [];
+      const MAX_STREAM_BLOCKS = 1024;
+      const contentMap = new Map<number, Record<string, unknown>>();
       // Chunks are joined once at the end: no repeated copies of large answers or arguments.
       const args = new Map<number, string[]>();
       const texts = new Map<number, string[]>();
@@ -192,8 +195,14 @@ export class AnthropicProvider implements LlmProvider {
       const reasoningChunks: string[] = [];
       // Cumulative snapshots are built only for the legacy onReasoning listener.
       let snapshot = "";
+      let decodedBytes = 0;
+      const countDecoded = (text: string) => {
+        decodedBytes += Buffer.byteLength(text, "utf8");
+        if (decodedBytes > MAX_DECODED_RESPONSE_BYTES) throw new ProviderResponseError("Anthropic response exceeds the decoded size limit.");
+      };
       const thought = (text: string) => {
         if (!text) return;
+        countDecoded(text);
         reasoningChunks.push(text);
         if (req.onReasoning) snapshot = appendReasoning(snapshot, text, req.onReasoning);
         req.onReasoningDelta?.(text);
@@ -207,37 +216,51 @@ export class AnthropicProvider implements LlmProvider {
           if (typeof event.message?.model === "string") actualModel = event.message.model;
           contextWindow = numOrUndef(event.message?.context_window) ?? contextWindow;
         }
-        if (event.type === "content_block_start" && Number.isInteger(event.index)) {
+        if (event.type === "content_block_start" && Number.isInteger(event.index) && event.index >= 0) {
           const block = event.content_block;
           if (isRecord(block)) {
-            content[event.index] = block;
+            if (!contentMap.has(event.index) && contentMap.size >= MAX_STREAM_BLOCKS) {
+              throw new ProviderResponseError("Anthropic returned too many content blocks.");
+            }
+            contentMap.set(event.index, block);
             if (block.type === "thinking" && typeof block.thinking === "string") {
               thought(block.thinking);
               delete block.thinking;
             }
             if (block.type === "text") {
               const initial = typeof block.text === "string" ? block.text : "";
+              countDecoded(initial);
               texts.set(event.index, [initial]);
               if (initial) req.onDelta?.(initial);
             }
+            if (block.type === "tool_use") {
+              if (typeof block.name === "string" && block.name) countDecoded(block.name);
+              if (block.input !== undefined) {
+                const serializedInput = JSON.stringify(block.input);
+                if (serializedInput) countDecoded(serializedInput);
+              }
+            }
           }
         }
-        if (event.type === "content_block_delta" && content[event.index]) {
+        if (event.type === "content_block_delta" && Number.isInteger(event.index) && contentMap.has(event.index)) {
+          const block = contentMap.get(event.index)!;
           const delta = event.delta;
           if (typeof delta?.text === "string") {
+            countDecoded(delta.text);
             const parts = texts.get(event.index);
             if (parts) parts.push(delta.text);
-            else content[event.index].text += delta.text;
+            else block.text = (typeof block.text === "string" ? block.text : "") + delta.text;
             req.onDelta?.(delta.text);
           }
-          if (content[event.index].type === "thinking" && typeof delta?.thinking === "string") {
+          if (block.type === "thinking" && typeof delta?.thinking === "string") {
             thought(delta.thinking);
           }
           if (typeof delta?.partial_json === "string") {
+            countDecoded(delta.partial_json);
             const parts = args.get(event.index);
             if (parts) parts.push(delta.partial_json);
             else args.set(event.index, [delta.partial_json]);
-            const name = content[event.index].name;
+            const name = block.name;
             progress.track(event.index, typeof name === "string" ? name : undefined, delta.partial_json);
           }
         }
@@ -248,12 +271,18 @@ export class AnthropicProvider implements LlmProvider {
         if (event.type === "message_stop") stopped = true;
       }
       if (!stopped) throw new ProviderResponseError("Anthropic stream ended before the turn finished.", undefined, true);
-      for (const [index, parts] of texts) content[index].text = parts.join("");
+      for (const [index, parts] of texts) {
+        const block = contentMap.get(index);
+        if (block) block.text = parts.join("");
+      }
       for (const [index, parts] of args) {
-        try { content[index].input = JSON.parse(parts.join("")); } catch {
+        const block = contentMap.get(index);
+        if (!block) continue;
+        try { block.input = JSON.parse(parts.join("")); } catch {
           throw new ProviderResponseError("Anthropic returned invalid tool arguments.");
         }
       }
+      const content = [...contentMap.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);
       const reasoning = reasoningChunks.join("");
       if (reasoning) content.push({ type: "thinking", thinking: reasoning });
       return withRateLimits(normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status), rateLimits);

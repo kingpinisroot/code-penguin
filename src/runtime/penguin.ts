@@ -89,6 +89,7 @@ export const penguinRuntime = defineRuntime({
 export function nativeLimit(result: { stopReason?: unknown; turns?: unknown; turnLimit?: Record<string, unknown> } | undefined, errorCode?: string):
   Pick<RuntimeTerminal, "stopReason" | "limit"> {
   if (errorCode === "context_limit") return { limit: { kind: "context", source: "provider", continuable: false } };
+  if (result?.stopReason === "paused") return { stopReason: "paused" };
   if (result?.stopReason === "truncated") return { stopReason: "truncated", limit: { kind: "output", source: "provider", continuable: true } };
   if (result?.stopReason !== "max-turns") return {};
   const stats = result.turnLimit ?? {};

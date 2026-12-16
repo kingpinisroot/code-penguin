@@ -128,6 +128,11 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
 
   const boot = await (await send("/api/bootstrap")).json();
   assert.equal(boot.capabilities.openWorkspaceFolder, true);
+  assert.deepEqual(boot.preferences.providers[0].reasoningByModel, {
+    manual: { control: null, modes: ["default"], source: "heuristic" },
+    "o3-mini": { control: "reasoning_effort", modes: ["default", "low", "medium", "high"], reasoningSupported: true, source: "heuristic" },
+    "old-model": { control: null, modes: ["default"], source: "heuristic" },
+  });
   const firstCatalog = await (await send("/api/commands?projectId=one")).json();
   assert.ok(firstCatalog.commands.some(({ name }) => name === "ponytail"));
   assert.ok(firstCatalog.commands.some(({ name }) => name === "fixture-codex-manual"));
@@ -155,7 +160,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.match(requests[0].messages[0].content, /explicitly invoked the ponytail skill/);
   assert.equal(requests[0].messages.at(-1).content, "Inspect the note.");
   assert.equal(requests[1].messages.at(-1).role, "tool");
-  assert.doesNotMatch(JSON.stringify(requests[1]), /The note is relevant/);
+  // Reasoning is replayed within the current task (checked against later tasks at the end of this test).
+  assert.equal(requests[1].messages.find(({ role }) => role === "assistant").reasoning_content, "The note is relevant.");
   assert.doesNotMatch(JSON.stringify(events), /example-private-token/);
   const live = events.filter(({ type }) => type === "message").map(({ data }) => data);
   const [user, first, tool, final] = live;
@@ -379,6 +385,13 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.match(loaded.messages.at(-1).content, /Only the provider tool should retrieve this guide/);
   await run({ projectId: "one", prompt: "/fixture-codex-manual Use the manual." });
   assert.match(requests.at(-1).messages[0].content, /The slash command loads this manual/);
+  // Once a later user message starts a new task, the earlier reasoning is never sent back.
+  const laterTasks = requests.filter(({ messages }) => {
+    const call = messages.findIndex(({ tool_calls: calls }) => calls?.some(({ function: fn }) => fn.arguments.includes("note.txt")));
+    return call >= 0 && messages.slice(call + 1).some(({ role }) => role === "user");
+  });
+  assert.ok(laterTasks.length > 0);
+  for (const request of laterTasks) assert.doesNotMatch(JSON.stringify(request), /The note is relevant/);
 });
 
 test("resuming pairs tool results by saved call ID and keeps legacy positional pairing", () => {
@@ -573,4 +586,80 @@ test("model selection routes, explicit run models and /model default persist per
     assert.deepEqual(await immediate.json(), { model: { provider: "profile-fixture", model } });
   }
   assert.deepEqual((await details(existing.id)).settings.model, { provider: "profile-fixture", model: "gamma" });
+});
+
+test("desktop DeepSeek runs send the thinking toggle as thinking.type", { timeout: 20_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-deepseek-toggle-"));
+  const previous = process.env.PENGUIN_HOME;
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  process.env.PENGUIN_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    return rm(root, { force: true, recursive: true });
+  });
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+
+  const bodies = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const input = JSON.parse(Buffer.concat(chunks).toString());
+    bodies.push(input);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      choices: [{ message: { content: "Toggle reply." }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
+  const profile = { id: "profile-deepseek", label: "DeepSeek",
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["deepseek-chat"] };
+  const projects = [{ id: "one", workspace, name: "DeepSeek project", sources: [] }];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects, activeProjectId: "one", providers: [profile],
+        defaults: { provider: profile.id, model: "deepseek-chat" } }),
+      key: async () => "fixture-key", keyStorage: () => false, save: async () => {},
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", data) => fetch(origin + path, { method, headers, body: JSON.stringify(data) });
+
+  const boot = await (await send("/api/bootstrap")).json();
+  assert.deepEqual(boot.preferences.providers[0].reasoningByModel["deepseek-chat"],
+    { control: "thinking.type", modes: ["default", "none", "on"], reasoningSupported: true, source: "heuristic" });
+  const created = await (await send("/api/sessions", "POST", { projectId: "one", title: "DeepSeek toggle" })).json();
+  const run = async (input) => {
+    const response = await send("/api/run", "POST", { session: created.id, ...input });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const events = text.trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events.at(-1).data, { code: 0, stopped: false });
+    return events;
+  };
+
+  await run({ prompt: "Think off.", reasoning: "none" });
+  assert.deepEqual(bodies.at(-1).thinking, { type: "disabled" });
+  assert.ok(!Object.hasOwn(bodies.at(-1), "reasoning_effort"));
+  await run({ prompt: "Think on.", reasoning: "on" });
+  assert.deepEqual(bodies.at(-1).thinking, { type: "enabled" });
+  assert.ok(!Object.hasOwn(bodies.at(-1), "reasoning_effort"));
+});
+
+test("resuming keeps saved assistant reasoning for providers that replay it", () => {
+  const history = sessionHistory([
+    { role: "user", content: "Read it." },
+    { role: "assistant", content: "", reasoning: "Look at the file.", tool_calls: [{ id: "r", name: "readFile", args: { path: "a" } }] },
+    { role: "tool", content: "a", tool_call_id: "r" },
+    { role: "assistant", content: "Done.", reasoning: "" },
+  ]);
+  assert.equal(history[1].reasoning, "Look at the file.");
+  assert.ok(!Object.hasOwn(history[3], "reasoning"));
 });

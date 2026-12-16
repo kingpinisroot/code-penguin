@@ -56,6 +56,8 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_DELAY_MS = 200;
+/** Bound on the decoded answer, reasoning and tool arguments of one streamed response. */
+export const MAX_DECODED_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 export class OpenAICompatibleProvider implements LlmProvider {
   id: string;
@@ -100,18 +102,26 @@ export class OpenAICompatibleProvider implements LlmProvider {
     const model = req.model ?? this.defaultModel;
 
     const images = await attachedImages(req.messages);
+    const reasoning = reasoningSetting(this.id, model, req.reasoning, req.reasoningOptions, req.requireReasoningEffort);
     const body: Record<string, unknown> = {
       model,
-      messages: toWireMessages(req.messages, images, inlineImages(req.messages)),
+      messages: toWireMessages(req.messages, images, inlineImages(req.messages), {
+        // Official OpenAI rejects unknown message fields: a run that falls back
+        // from DeepSeek to api.openai.com must never send reasoning_content.
+        replayReasoning: !isOfficialOpenAiEndpoint(this.id, this.baseUrl),
+        // DeepSeek thinking mode rejects a tool-call turn of the current task without reasoning_content.
+        includeEmptyReasoningAfterLastUser: (this.id === "deepseek" || /(?:^|\/)deepseek/i.test(model)) &&
+          reasoning?.effort !== "none",
+      }),
     };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
       body.tool_choice = "auto";
     }
-    const reasoning = reasoningSetting(this.id, model, req.reasoning, req.reasoningOptions, req.requireReasoningEffort);
-    if (reasoning?.control === "reasoning.effort") body.reasoning = { effort: reasoning.effort };
+    if (reasoning?.control === "thinking.type") body.thinking = { type: reasoning.effort === "none" ? "disabled" : "enabled" };
+    else if (reasoning?.control === "reasoning.effort") body.reasoning = { effort: reasoning.effort };
     else if (reasoning) body.reasoning_effort = reasoning.effort;
-    if (req.temperature !== undefined && !reasoning) {
+    if (req.temperature !== undefined && (!reasoning || reasoning.effort === "none")) {
       body.temperature = req.temperature;
     }
     const maxTokens = validateMaxTokens(req.maxTokens) ?? this.maxTokens;
@@ -190,9 +200,16 @@ export class OpenAICompatibleProvider implements LlmProvider {
         let finish: string | undefined;
         let actualModel: string | undefined;
         let contextWindow: number | undefined;
+        const MAX_STREAM_TOOL_CALLS = 1024;
         const calls = new Map<number, { id: string; name: string; args: string[] }>();
         const progress = new ToolCallProgressTracker({ onStatus: req.onStatus, attempt, maxAttempts });
-        for await (const event of readProviderEvents(res, () => deadline.touch())) {
+        let sawDone = false;
+        let decodedBytes = 0;
+        const countDecoded = (text: string) => {
+          decodedBytes += Buffer.byteLength(text, "utf8");
+          if (decodedBytes > MAX_DECODED_RESPONSE_BYTES) throw new ProviderResponseError("Provider response exceeds the decoded size limit.");
+        };
+        for await (const event of readProviderEvents(res, () => deadline.touch(), { onDone: () => { sawDone = true; } })) {
           if (typeof event.model === "string") actualModel = event.model;
           contextWindow = numOrUndef(event.context_window) ?? contextWindow;
           usage = event.usage ?? usage;
@@ -201,27 +218,52 @@ export class OpenAICompatibleProvider implements LlmProvider {
           finish = choice?.finish_reason ?? finish;
           const thought = reasoningText(delta);
           if (thought) {
+            countDecoded(thought);
             reasoningChunks.push(thought);
             if (req.onReasoning) snapshot = appendReasoning(snapshot, thought, req.onReasoning);
             req.onReasoningDelta?.(thought);
           }
           const text = normalizeContent(delta?.content);
           if (text) {
+            countDecoded(text);
             contentChunks.push(text);
             req.onDelta?.(text);
           }
           for (const part of delta?.tool_calls ?? []) {
-            if (!Number.isInteger(part.index)) continue;
+            if (!Number.isInteger(part.index) || part.index < 0) continue;
+            if (!calls.has(part.index) && calls.size >= MAX_STREAM_TOOL_CALLS) {
+              throw new ProviderResponseError("Provider returned too many tool calls.");
+            }
             const call = calls.get(part.index) ?? { id: "", name: "", args: [] };
-            call.id = part.id ?? call.id;
-            if (typeof part.function?.name === "string") call.name += part.function.name;
+            if (typeof part.id === "string" && part.id && part.id !== call.id) {
+              countDecoded(part.id);
+              call.id = part.id;
+            }
+            if (typeof part.function?.name === "string" && part.function.name) {
+              countDecoded(part.function.name);
+              call.name += part.function.name;
+            }
             const chunk = typeof part.function?.arguments === "string" ? part.function.arguments : "";
-            if (chunk) call.args.push(chunk);
+            if (chunk) {
+              countDecoded(chunk);
+              call.args.push(chunk);
+            }
             calls.set(part.index, call);
             progress.track(part.index, call.name, chunk);
           }
         }
-        if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.", undefined, true);
+        if (!finish) {
+          // Some gateways end a complete stream with [DONE] but never send finish_reason.
+          // Only synthesize completion when the response contains an actual non-whitespace answer
+          // or at least one complete, JSON-object-valid tool call (never from reasoning alone).
+          if (sawDone && calls.size > 0 && hasCompleteToolCalls(calls)) {
+            finish = "tool_calls";
+          } else if (sawDone && calls.size === 0 && contentChunks.some((chunk) => chunk.trim().length > 0)) {
+            finish = "stop";
+          } else {
+            throw new ProviderResponseError("Provider stream ended before the turn finished.", undefined, true);
+          }
+        }
         const tool_calls = [...calls].sort(([a], [b]) => a - b)
           .map(([, call]) => ({ id: call.id, function: { name: call.name, arguments: call.args.join("") } }));
         const content = contentChunks.join("");
@@ -251,7 +293,12 @@ export class OpenAICompatibleProvider implements LlmProvider {
  * that names the calls they belong to, so tool results stay contiguous.
  */
 function toWireMessages(messages: ChatMessage[], images: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>,
-  toolImages: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>): Array<Record<string, unknown>> {
+  toolImages: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>,
+  options: { replayReasoning?: boolean; includeEmptyReasoningAfterLastUser?: boolean } = {}): Array<Record<string, unknown>> {
+  // Reasoning is replayed only within the current task (after the last user message);
+  // earlier turns never send reasoning_content back.
+  let lastUserIndex = -1;
+  for (const [index, message] of messages.entries()) if (message.role === "user") lastUserIndex = index;
   const wire: Array<Record<string, unknown>> = [];
   let pending: Array<{ callId: string; images: Array<{ mimeType: string; base64: string }> }> = [];
   const flush = () => {
@@ -262,9 +309,14 @@ function toWireMessages(messages: ChatMessage[], images: Map<ChatMessage, Array<
     ]) });
     pending = [];
   };
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
     if (message.role !== "tool") flush();
-    wire.push(toWireMessage(message, message.role === "tool" ? undefined : images.get(message)));
+    const out = toWireMessage(message, message.role === "tool" ? undefined : images.get(message));
+    if (message.role === "assistant" && index > lastUserIndex && options.replayReasoning !== false) {
+      if (message.reasoning) out.reasoning_content = message.reasoning;
+      else if (options.includeEmptyReasoningAfterLastUser && message.toolCalls?.length) out.reasoning_content = "";
+    }
+    wire.push(out);
     const attached = message.role === "tool" ? toolImages.get(message) : undefined;
     if (attached?.length) pending.push({ callId: message.toolCallId ?? "", images: attached });
   }
@@ -430,6 +482,30 @@ function normalizeContent(content: unknown): string {
       .join("");
   }
   return String(content);
+}
+
+function isOfficialOpenAiEndpoint(id: string, baseUrl: string): boolean {
+  if (id === "openai") return true;
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
+function hasCompleteToolCalls(calls: Map<number, { id: string; name: string; args: string[] }>): boolean {
+  for (const call of calls.values()) {
+    if (!call.name.trim()) return false;
+    const raw = call.args.join("").trim();
+    if (!raw) return false;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseToolArgs(raw: unknown, name: string): Record<string, unknown> {

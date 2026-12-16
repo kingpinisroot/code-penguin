@@ -208,6 +208,8 @@ export interface SessionMessage {
   content: string;
   tool_calls?: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
   tool_call_id?: string;
+  /** Reasoning returned with an assistant turn, for providers that need it replayed. */
+  reasoning?: string;
 }
 
 export interface CreateSessionOptions {
@@ -261,7 +263,8 @@ export interface DeleteSessionOptions {
 
 const MAX_EVENTS_PER_SESSION = 10000;
 const MAX_EVENT_BYTES = 64 * 1024;
-const MAX_SESSION_BYTES = 5 * 1024 * 1024;
+const MAX_SESSION_BYTES = 25 * 1024 * 1024;
+const REASONING_OMITTED_MARKER = "[reasoning omitted: session size limit]";
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -310,7 +313,7 @@ function isSecretKey(key: string): boolean {
   );
 }
 
-function redactUnknown(value: unknown, key?: string): unknown {
+export function redactUnknown(value: unknown, key?: string): unknown {
   if (typeof value === "string") {
     if (key && isSecretKey(key)) return "[redacted]";
     return redactSecretsInString(value);
@@ -351,7 +354,7 @@ export function redactEvent(event: SessionEvent): SessionEvent {
 const AUTH_SECRET_RE = /(bearer\s{1,32})[A-Za-z0-9._~+/=-]{8,}/gi;
 const PROVIDER_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
 const ASSIGNED_SECRET_RE =
-  /((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s{0,32}[=:]\s{0,32})(["']?)([^\s"',;]{6,})/gi;
+  /((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)["']?\s{0,32}[=:]\s{0,32})(["']?)([^\s"',;}]{6,})/gi;
 
 export function redactSecretsInString(s: string): string {
   return s
@@ -579,6 +582,10 @@ export function messagesFromEvents(events: SessionEvent[], end = events.length, 
     if (ev.type === "user" && ev.attachments?.length) msg.attachments = ev.attachments;
     if (ev.type === "assistant" && ev.tool_calls) {
       msg.tool_calls = ev.tool_calls;
+    }
+    // The omission marker is a transcript note, not model reasoning: it is never replayed.
+    if (ev.type === "assistant" && typeof ev.reasoning === "string" && ev.reasoning && ev.reasoning !== REASONING_OMITTED_MARKER) {
+      msg.reasoning = ev.reasoning;
     }
     if (ev.type === "tool" && ev.tool_call_id) {
       msg.tool_call_id = ev.tool_call_id;
@@ -875,13 +882,32 @@ export async function writeSessionEvents(
     Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars,
       preview: sessionPreview(events) });
     lines[0] = JSON.stringify(metaRecord);
-    if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) {
-      for (const [index, event] of saved.entries()) {
-        if (!event.reasoning) continue;
-        event.reasoning = "[reasoning omitted: session size limit]";
-        lines[firstLine + index] = JSON.stringify(event);
+    let sessionBytes = Buffer.byteLength(lines.join("\n") + "\n");
+    if (sessionBytes > MAX_SESSION_BYTES) {
+      // Older reasoning goes first, oldest first, so the active turn keeps its reasoning intact.
+      for (let line = 1; line < firstLine && sessionBytes > MAX_SESSION_BYTES; line++) {
+        const event = existing[line - 1];
+        if (!event?.reasoning || event.reasoning === REASONING_OMITTED_MARKER) continue;
+        const previous = Buffer.byteLength(lines[line]);
+        const candidate = JSON.stringify({ ...event, reasoning: REASONING_OMITTED_MARKER });
+        const nextBytes = Buffer.byteLength(candidate);
+        if (nextBytes >= previous) continue;
+        event.reasoning = REASONING_OMITTED_MARKER;
+        lines[line] = candidate;
+        sessionBytes += nextBytes - previous;
       }
-      if (Buffer.byteLength(lines.join("\n") + "\n") > MAX_SESSION_BYTES) throw new Error(`Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`);
+      for (const [index, event] of saved.entries()) {
+        if (sessionBytes <= MAX_SESSION_BYTES) break;
+        if (!event.reasoning || event.reasoning === REASONING_OMITTED_MARKER) continue;
+        const previous = Buffer.byteLength(lines[firstLine + index]);
+        const candidate = JSON.stringify({ ...event, reasoning: REASONING_OMITTED_MARKER });
+        const nextBytes = Buffer.byteLength(candidate);
+        if (nextBytes >= previous) continue;
+        event.reasoning = REASONING_OMITTED_MARKER;
+        lines[firstLine + index] = candidate;
+        sessionBytes += nextBytes - previous;
+      }
+      if (sessionBytes > MAX_SESSION_BYTES) throw new Error(`Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`);
     }
     await writeJsonlFile(file, lines);
 

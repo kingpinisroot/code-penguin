@@ -482,12 +482,18 @@ function lastVisibleIndex(events: SessionEvent[]): number {
 
 export interface CompactionBoundary {
   version: 1;
-  mode: "idle" | "manual";
+  /** `auto`: recorded by a run that compacted its own context window mid-run. */
+  mode: "idle" | "manual" | "auto";
   /** First event index that stays in the model context. */
   boundaryEventIndex: number;
   droppedMessages: number;
   focus?: string;
+  /** Bounded, redacted digest of the compacted work (files, commands, failures, last status). */
+  summary?: string;
 }
+
+/** Longest compaction summary carried in a boundary or marker. */
+export const COMPACTION_SUMMARY_LIMIT = 3000;
 
 export interface IdleCompactionOptions {
   penguinHome?: string;
@@ -559,14 +565,16 @@ export async function compactThreadIdle(session: Session, options: IdleCompactio
 
 /** Messages for the next run, honoring a compaction boundary. */
 export function compactedMessages(messages: (events: SessionEvent[], end?: number, start?: number) => SessionMessage[],
-  events: SessionEvent[], runtimeStart: number, end = events.length): { messages: SessionMessage[]; prior?: { droppedMessages: number; focus?: string } } {
+  events: SessionEvent[], runtimeStart: number, end = events.length): { messages: SessionMessage[]; prior?: { droppedMessages: number; focus?: string; summary?: string } } {
   const boundary = compactionBoundary(events, end);
   if (!boundary || boundary.boundaryEventIndex <= runtimeStart || boundary.boundaryEventIndex >= end) {
     return { messages: messages(events, end, runtimeStart) };
   }
   return {
     messages: messages(events, end, boundary.boundaryEventIndex),
-    prior: { droppedMessages: boundary.droppedMessages, ...(boundary.focus ? { focus: boundary.focus } : {}) },
+    prior: { droppedMessages: boundary.droppedMessages, ...(boundary.focus ? { focus: boundary.focus } : {}),
+      ...(typeof boundary.summary === "string" && boundary.summary.trim()
+        ? { summary: boundary.summary.trim().slice(0, COMPACTION_SUMMARY_LIMIT) } : {}) },
   };
 }
 

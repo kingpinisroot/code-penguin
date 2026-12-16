@@ -18,6 +18,8 @@ export interface ChatMessage {
   toolCalls?: ProviderToolCall[];
   /** Present on tool messages; links back to the assistant's toolCalls entry. */
   toolCallId?: string;
+  /** Reasoning the provider returned with an assistant turn; replayed where the API requires it. */
+  reasoning?: string;
 }
 
 /** A tool call the model requested. */

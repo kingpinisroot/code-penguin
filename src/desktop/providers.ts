@@ -162,11 +162,20 @@ export function updateModelPreferences(profile: ProviderProfile, update: Record<
   const name = providerField(update.name ?? "", 160, "Display name");
   if (/[\x00-\x1f\x7f]/.test(name) || (secret && name.includes(secret))) throw new Error("Enter a display name without credentials.");
   const preference = modelPreference(profile, model);
-  const mode = update.mode ?? (update.control ? "manual" : "automatic");
-  if (mode !== "automatic" && mode !== "manual") throw new Error("Choose automatic or manual effort configuration.");
+  const anthropic = profileAdapter(profile) === "anthropic";
+  const mode = update.mode ?? (update.control === "thinking.type" ? "thinking" : update.control ? "manual" : "automatic");
+  if (mode !== "automatic" && mode !== "manual" && mode !== "thinking") {
+    throw new Error("Choose automatic, manual or thinking toggle configuration.");
+  }
   let reasoning: ReasoningOptions | undefined;
-  if (mode === "manual") {
-    const control = profileAdapter(profile) === "anthropic" ? "output_config.effort" : "reasoning_effort";
+  if (mode === "thinking") {
+    // A thinking switch (on/off) without graded effort, as DeepSeek-style endpoints expose it.
+    if (anthropic || (update.control !== undefined && update.control !== "thinking.type")) {
+      throw new Error("Thinking toggle configuration is not available for this provider.");
+    }
+    reasoning = { control: "thinking.type", levels: reasoningLevels("thinking.type") };
+  } else if (mode === "manual") {
+    const control = anthropic ? "output_config.effort" : "reasoning_effort";
     if (update.control && update.control !== control) throw new Error("Choose automatic or manual effort configuration.");
     const selected = update.levels;
     const valid = reasoningLevels(control);

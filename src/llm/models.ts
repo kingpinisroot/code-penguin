@@ -14,10 +14,22 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+/** Normalize provider spellings of the on/off switch to reasoning levels. */
+function normalizeDeclaredLevel(level: unknown): unknown {
+  if (level === "off" || level === "disabled") return "none";
+  if (level === "enabled") return "on";
+  return level;
+}
+
 function discoverReasoning(model: Record<string, unknown>, messages: boolean): ReasoningOptions | undefined {
   const capabilities = object(model.capabilities);
   const effort = object(capabilities?.effort) ?? object(capabilities?.reasoning_effort);
   const parameters = Array.isArray(model.supported_parameters) ? model.supported_parameters : undefined;
+  const toggle = object(capabilities?.thinking)?.toggleable === true;
+  if (!messages && (toggle || (parameters?.includes("thinking") && !parameters.includes("reasoning_effort") &&
+      !parameters.includes("reasoning")))) {
+    return { control: "thinking.type", levels: ["none", "on"], reasoningSupported: true };
+  }
   const control: ReasoningControl = messages ? "output_config.effort"
     : parameters?.includes("reasoning") && !parameters.includes("reasoning_effort") ? "reasoning.effort" : "reasoning_effort";
   const allowed = reasoningLevels(control);
@@ -27,7 +39,8 @@ function discoverReasoning(model: Record<string, unknown>, messages: boolean): R
   if (effort?.supported === false || reasoningSupported === false) return { control, levels: [], reasoningSupported };
   const declared = model.supported_reasoning_efforts ?? model.reasoning_efforts ?? effort?.levels;
   if (Array.isArray(declared)) {
-    return { control, levels: allowed.filter((level) => declared.includes(level)), reasoningSupported };
+    const levels = declared.map(normalizeDeclaredLevel);
+    return { control, levels: allowed.filter((level) => levels.includes(level)), reasoningSupported };
   }
   if (effort && allowed.some((level) => typeof object(effort[level])?.supported === "boolean")) {
     return { control, levels: allowed.filter((level) => object(effort[level])?.supported === true), reasoningSupported };

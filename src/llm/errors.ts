@@ -37,7 +37,7 @@ export class ProviderResponseError extends Error {
 }
 
 const MAX_BODY_CHARS = 400;
-const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

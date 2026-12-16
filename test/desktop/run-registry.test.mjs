@@ -63,3 +63,20 @@ test("stopSessions aborts only the affected runs and waits for them to end", asy
   assert.equal(b.abort.signal.aborted, true);
   runs.abortAll();
 });
+
+test("pause requests reach only runs that can pause", () => {
+  const runs = new RunRegistry(3);
+  const chat = runs.begin({ id: "chat", kind: "chat", sessionId: "s1" });
+  chat.canPause = true;
+  runs.begin({ id: "tool", kind: "tool" });
+  assert.deepEqual(runs.list().map(({ id, canPause, pauseRequested }) => [id, canPause, pauseRequested]),
+    [["chat", true, false], ["tool", false, false]]);
+  assert.deepEqual(code(() => runs.requestPause("tool")), [400, "pause_unsupported", undefined]);
+  assert.deepEqual(code(() => runs.requestPause("gone")), [409, "run_ended", undefined]);
+  assert.deepEqual(code(() => runs.requestPause(42)), [409, "run_ended", undefined]);
+  assert.equal(runs.requestPause("chat").pauseRequested, true);
+  assert.equal(runs.requestPause("chat").id, "chat", "idempotent while active");
+  assert.equal(runs.list().find(({ id }) => id === "chat").pauseRequested, true);
+  runs.end("chat");
+  assert.deepEqual(code(() => runs.requestPause("chat")), [409, "run_ended", undefined]);
+});

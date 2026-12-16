@@ -30,8 +30,8 @@ import {
   type SandboxMode,
   type SkillConfig,
 } from "./config/index.js";
-import { runAgentLoop, runStandaloneTool, type LoopResult, type PriorCompaction, type ResponseMetadata } from "./core/loop.js";
-import { compactedMessages } from "./sessions/threads.js";
+import { runAgentLoop, runStandaloneTool, type CompactionInfo, type LoopResult, type PriorCompaction, type ResponseMetadata } from "./core/loop.js";
+import { compactedMessages, compactionBoundary, COMPACTION_SUMMARY_LIMIT, type CompactionBoundary } from "./sessions/threads.js";
 import { resolveTelemetry, telemetryRequested } from "./telemetry/otel.js";
 import { DEFAULT_REPO_MAP_TOKENS, MAX_REPO_MAP_TOKENS } from "./context/repomap.js";
 import {
@@ -250,6 +250,8 @@ export interface MainOptions {
     hostTools?: import("./core/loop.js").HostToolProvider;
     /** Queued guidance for this run; delivered at model-turn boundaries. */
     guidance?: import("./core/guidance.js").GuidanceSource;
+    /** True once the user asked to pause this run at the next safe boundary. */
+    pauseRequested?: () => boolean;
   };
 }
 
@@ -649,6 +651,7 @@ export function sessionHistory(messages: ReadonlyArray<{
   tool_calls?: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
   tool_call_id?: string;
   attachments?: SourceReference[];
+  reasoning?: string;
 }>): ChatMessage[] {
   const result: ChatMessage[] = [];
   let pending: Array<{ sourceId?: string; id: string }> = [];
@@ -686,6 +689,7 @@ export function sessionHistory(messages: ReadonlyArray<{
         role: "assistant",
         content: message.content,
         toolCalls: calls.length > 0 ? calls : undefined,
+        ...(typeof message.reasoning === "string" && message.reasoning ? { reasoning: message.reasoning } : {}),
       });
       continue;
     }
@@ -856,7 +860,8 @@ async function readStdinPrompt(ctx: Ctx): Promise<string> {
 
 function resultExitCode(result: LoopResult): number {
   if (result.stopReason === "aborted") return 130;
-  if (result.stopReason === "max-turns" || result.stopReason === "truncated") return 1;
+  if (result.stopReason === "max-turns" || result.stopReason === "truncated" || result.stopReason === "loop-guard") return 1;
+  // A safe pause is a clean stop that /continue resumes.
   return 0;
 }
 
@@ -891,7 +896,9 @@ function printRunResult(
       durationMs: result.durationMs,
       firstTokenMs: result.firstTokenMs,
       stopReason: result.stopReason,
+      ...(result.stopReason === "paused" ? { paused: true } : {}),
       turnLimit: result.turnLimit,
+      recovery: result.recovery,
     });
     return;
   }
@@ -903,6 +910,10 @@ function printRunResult(
     line(ctx.stderr, `response truncated by the model output limit (${result.finishReason ?? "unknown"})`);
   } else if (result.stopReason === "aborted") {
     line(ctx.stderr, "aborted");
+  } else if (result.stopReason === "paused") {
+    line(ctx.stderr, "paused at a safe boundary; continue the session to resume");
+  } else if (result.stopReason === "loop-guard") {
+    line(ctx.stderr, "stopped after repeated identical failing tool calls");
   }
 }
 
@@ -1030,7 +1041,24 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         ? sessionCtx.session?.events.slice(0, desktop.regenerateAt).reverse().find((event) => event.type === "user" && !event.reverted)?.command?.skillId
         : undefined);
       const selectedSkill = enabledSkills.find((skill) => skill.id === explicitSkill)?.id;
+      const readOnlyCommand = desktop?.command?.name === "review" || desktop?.command?.name === "plan";
+      const recoverable = !options.planOnly && !readOnlyCommand;
       if (desktop?.command?.skillId && !selectedSkill) throw new Error("The selected skill is no longer enabled.");
+      // Event index of each message saved by this run, to place an in-run compaction boundary.
+      const savedIndexes = new WeakMap<ChatMessage, number>();
+      const onCompaction = async (info: CompactionInfo) => {
+        const session = sessionCtx.session;
+        if (!session || desktop?.regenerateAt !== undefined || !info.firstKept) return;
+        const boundaryEventIndex = savedIndexes.get(info.firstKept);
+        // Only a boundary inside this run's saved messages can be placed exactly.
+        if (boundaryEventIndex === undefined) return;
+        const previous = compactionBoundary(session.events);
+        if (previous && previous.boundaryEventIndex >= boundaryEventIndex) return;
+        const boundary: CompactionBoundary = { version: 1, mode: "auto", boundaryEventIndex, droppedMessages: info.dropped,
+          ...(info.focus?.trim() ? { focus: info.focus.trim().slice(0, 2000) } : {}),
+          ...(info.summary?.trim() ? { summary: redactSecretsInString(info.summary.trim()).slice(0, COMPACTION_SUMMARY_LIMIT) } : {}) };
+        await appendSessionEvent(session, { type: "meta", compaction: boundary }).catch(() => undefined);
+      };
       const onMessage = async (message: ChatMessage,
         response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string } }) => {
         if (!sessionCtx.session) return;
@@ -1051,6 +1079,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return;
         }
         const saved = await appendSessionEvent(sessionCtx.session, event);
+        savedIndexes.set(message, saved.eventIndex);
         // Only storage is bounded: a truncated assistant answer or reasoning stays complete live, as in runtime-chat.
         const restoreLive = event.type === "assistant";
         const liveContent = restoreLive && typeof event.content === "string" ? redactSecretsInString(event.content) : undefined;
@@ -1090,6 +1119,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         compactionTokenThreshold: config.compaction?.thresholdTokens,
         compactionFocus: savedChat.compactFocus ?? config.compaction?.focus,
         priorCompaction: sessionCtx.priorCompaction,
+        onCompaction,
+        // Self-healing for normal runs; plan and review runs keep single-shot semantics.
+        recovery: recoverable ? { maxTruncationRecoveries: 2, maxProviderRecoveries: 2, providerBackoffMs: 15_000 } : undefined,
+        pauseRequested: desktop?.pauseRequested,
         repoMap: repoMapOption(ctx, config),
         rules: config.context?.rules?.enabled !== false,
         telemetry,
@@ -1143,7 +1176,9 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       if (ctx.desktop && sessionCtx.session) {
         const usage: SessionEvent = {
           type: "meta", timestamp: new Date().toISOString(),
-          runtimeState: result.stopReason === "complete" ? "completed" : result.stopReason === "aborted" ? "cancelled" : "failed",
+          // A safe pause is a clean, resumable stop.
+          runtimeState: result.stopReason === "complete" || result.stopReason === "paused" ? "completed"
+            : result.stopReason === "aborted" ? "cancelled" : "failed",
           runUsage: result.usage,
           runUsageDetails: result.usageDetails,
           model: result.requestedModel ?? prepared.model,
@@ -1168,6 +1203,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           runAttribution: result.attribution,
           ...(result.turnUsage.length ? { turnUsage: result.turnUsage.slice(-100) } : {}),
           ...(result.compaction.passes ? { runCompaction: result.compaction } : {}),
+          ...(Object.values(result.recovery).some(Boolean) ? { runRecovery: result.recovery } : {}),
           ...(result.activeRules.length ? { activeRules: result.activeRules } : {}),
           ...(result.rateLimits ? { rateLimits: result.rateLimits } : {}),
         };

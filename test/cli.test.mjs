@@ -100,7 +100,8 @@ test("--max-turns is validated, documented and applies no default 50-turn cap", 
     const provider = { id: "fixture", async chat() {
       turns++;
       if (turns >= 52) return { content: "done", toolCalls: [], finishReason: "stop" };
-      return { content: "", toolCalls: [{ id: `call-${turns}`, name: "listFiles", args: { path: "." } }], finishReason: "tool_calls" };
+      // Alternating arguments: this checks the turn cap, not the identical-failure (doom-loop) guard.
+      return { content: "", toolCalls: [{ id: `call-${turns}`, name: "listFiles", args: { path: turns % 2 ? "." : "./" } }], finishReason: "tool_calls" };
     } };
     const desktop = { providerTarget: { id: "openai-compatible", model: "fixture", resolve: async () => ({ provider, model: "fixture" }) } };
     for (const value of ["0", "501", "12abc", "1.5"]) {
