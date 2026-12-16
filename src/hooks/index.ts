@@ -7,4 +7,10 @@ export interface HookDef {
   command: string;
   matcher?: string;
   timeoutMs?: number;
+  /** Extra environment for this hook's process (for example CLAUDE_PLUGIN_ROOT). */
+  env?: Record<string, string>;
+  /** Plugin that supplied this hook. */
+  pluginId?: string;
+  /** Original Claude Code event name; the hook then also receives Claude-style input fields. */
+  claudeEvent?: string;
 }

@@ -34,6 +34,19 @@ export interface Capability {
   scope?: "global" | "project" | "config";
   /** The project must enable this entry explicitly, whatever the runtime's default. */
   projectOptIn?: boolean;
+  /** Plugins only: presentation metadata from the plugin manifest. */
+  pluginId?: string;
+  displayName?: string;
+  iconPath?: string;
+  author?: InstalledPlugin["author"];
+  homepage?: string;
+  repository?: string;
+  license?: string;
+  keywords?: string[];
+  /** Plugins only: contributed MCP servers (names and transports, never credentials). */
+  mcpServers?: Array<{ name: string; transport: "stdio" | "http" }>;
+  /** Plugins only: contributed helper agents. */
+  agents?: Array<{ name: string; color?: string; pluginId?: string }>;
 }
 
 /** Runtimes that can receive a desktop HTTPS MCP server over their own protocol. */
@@ -78,6 +91,17 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
       version: plugin.version, supportedRuntimes: plugin.compatible ? ["penguin"] : [], permissions: plugin.permissions,
       status: !plugin.compatible || plugin.error ? "incompatible" : !plugin.enabled ? "disabled"
         : plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)) ? "available" : "missing-permission",
+      pluginId: plugin.id,
+      ...(plugin.displayName ? { displayName: plugin.displayName } : {}),
+      ...(plugin.iconPath ? { iconPath: plugin.iconPath } : {}),
+      ...(plugin.author ? { author: plugin.author } : {}),
+      ...(plugin.homepage ? { homepage: plugin.homepage } : {}),
+      ...(plugin.repository ? { repository: plugin.repository } : {}),
+      ...(plugin.license ? { license: plugin.license } : {}),
+      ...(plugin.keywords?.length ? { keywords: plugin.keywords } : {}),
+      ...(plugin.mcpServers?.length ? { mcpServers: plugin.mcpServers.map(({ name, transport }) => ({ name, transport })) } : {}),
+      ...(plugin.agents?.length ? { agents: plugin.agents.map(({ name, color, pluginId }) => ({ name,
+        ...(color ? { color } : {}), ...(pluginId ? { pluginId } : {}) })) } : {}),
     })),
     ...Object.entries(config.mcpServers ?? {}).map(([name, server]): Capability => ({
       id: `mcp:${name}`, type: "mcp", name, description: server.transport === "http" ? "Remote MCP server" : "Local MCP process",

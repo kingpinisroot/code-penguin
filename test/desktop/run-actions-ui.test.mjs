@@ -22,13 +22,52 @@ async function waitFor(check, description) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
+const BROWSER_FLAGS = [
+  "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+  "--disable-background-networking", "--disable-component-update", "--disable-extensions",
+  "--disable-sync", "--disable-crash-reporter", "--disable-breakpad", "--no-pings",
+  "--no-first-run", "--no-default-browser-check", "--renderer-process-limit=2",
+  "--remote-debugging-port=0",
+];
+
 async function browserPage(t, profile) {
-  const child = spawn(executable, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
-    "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0",
-    `--user-data-dir=${profile}`, "--window-size=1300,800", "about:blank"], { stdio: "ignore" });
-  const exited = once(child, "exit");
-  t.after(async () => { child.kill(); await exited; });
+  const detached = process.platform !== "win32";
+  const child = spawn(executable, [
+    ...BROWSER_FLAGS, `--user-data-dir=${profile}`, "--window-size=1300,800", "about:blank",
+  ], { stdio: "ignore", detached });
+  let exitedFlag = false;
+  const exited = once(child, "exit").then(() => { exitedFlag = true; });
+  const killGroup = (signal) => {
+    if (!child.pid) return;
+    if (detached) {
+      try { process.kill(-child.pid, signal); } catch { /* ESRCH */ }
+    }
+    try { child.kill(signal); } catch { /* already gone */ }
+  };
+  const onProcessExit = () => killGroup("SIGKILL");
+  process.once("exit", onProcessExit);
+  let browserSocket = null;
+  t.after(async () => {
+    process.off("exit", onProcessExit);
+    if (browserSocket?.readyState === WebSocket.OPEN) {
+      browserSocket.send(JSON.stringify({ id: 9999, method: "Browser.close" }));
+      await Promise.race([exited, delay(1500)]);
+      browserSocket.close();
+    }
+    if (!exitedFlag) {
+      killGroup("SIGTERM");
+      await Promise.race([exited, delay(1500)]);
+    }
+    killGroup("SIGKILL");
+    await Promise.race([exited, delay(500)]);
+  });
   const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split("\n")[0], "debugger");
+  const version = await waitFor(async () => {
+    const info = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json().catch(() => null);
+    return info?.webSocketDebuggerUrl ? info : null;
+  }, "browser WebSocket endpoint");
+  browserSocket = new WebSocket(version.webSocketDebuggerUrl);
+  await once(browserSocket, "open");
   const target = await waitFor(async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json())
     .find((item) => item.type === "page" && item.webSocketDebuggerUrl), "page target");
   const socket = new WebSocket(target.webSocketDebuggerUrl);

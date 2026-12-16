@@ -188,3 +188,48 @@ test("migration keeps the user's skills, drops unchanged built-in copies and fol
   await migrateSkillActivation(home, ["x"]);
   assert.equal((await readSkillActivation(home)).skills["skill:y"].enabled, true);
 });
+
+test("colon-namespaced plugin skills support GET detail, block edits/toggles cleanly, and reject invalid IDs", { timeout: 30_000 }, async (t) => {
+  const { root, one } = await fixture(t);
+  const pluginSrc = join(root, "egm-plugin");
+  await mkdir(join(pluginSrc, ".claude-plugin"), { recursive: true });
+  await mkdir(join(pluginSrc, "skills", "egm"), { recursive: true });
+  await writeFile(join(pluginSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "egm", version: "1.0.0" }));
+  await writeFile(join(pluginSrc, "skills", "egm", "SKILL.md"),
+    "---\nname: egm\ndescription: Dual memory pass.\n---\nDetailed EGM instructions.\n");
+
+  const call = await open(t, one, profile({}));
+  const installed = await call("/api/plugins/install", "POST", { path: pluginSrc });
+  assert.equal(installed.status, 201);
+  assert.equal((await call("/api/plugins/egm/permissions", "PUT", { granted: installed.body.plugin.permissions })).status, 200);
+  assert.equal((await call("/api/plugins/egm", "PATCH", { enabled: true })).status, 200);
+
+  const detail = await call("/api/skills/egm%3Aegm");
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.skill.id, "egm:egm");
+  assert.match(detail.body.skill.instructions, /Detailed EGM instructions\./);
+
+  const toggle = await call("/api/skills/egm%3Aegm", "PATCH", { enabled: false });
+  assert.equal(toggle.status, 409);
+  assert.equal(toggle.body.code, "skill_not_toggleable");
+
+  const edit = await call("/api/skills/egm%3Aegm", "PUT", {
+    name: "x", instructions: "y", revision: detail.body.skill.revision,
+  });
+  assert.equal(edit.status, 403);
+  assert.equal(edit.body.code, "skill_protected");
+
+  const remove = await call("/api/skills/egm%3Aegm", "DELETE");
+  assert.equal(remove.status, 403);
+  assert.equal(remove.body.code, "skill_protected");
+
+  const createNamespaced = await call("/api/skills", "POST", {
+    id: "egm:egm", name: "Bad", instructions: "Do not allow colons in created skill IDs.",
+  });
+  assert.equal(createNamespaced.status, 400);
+  assert.equal(createNamespaced.body.code, "invalid_parameter");
+
+  const malformed = await call("/api/skills/%E0%A4%A");
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.code, "invalid_parameter");
+});

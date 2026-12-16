@@ -113,6 +113,16 @@ export interface SkillConfig {
   tags?: string[];
   /** Glob patterns; the skill is offered only once the task touches a matching path. */
   paths?: string[];
+  /** Where the instructions were read from; skills with a source load lazily through loadSkill. */
+  sourcePath?: string;
+  /** With a sourcePath: whether the model may load the skill on its own (otherwise only by its slash command). */
+  allowImplicit?: boolean;
+  /** Plugin-relative PNG or SVG icon (plugin skills only). */
+  iconPath?: string;
+  /** Plugin that supplied this skill. */
+  pluginId?: string;
+  /** Hint shown for the slash command's arguments. */
+  argumentHint?: string;
 }
 
 export interface CompactionConfig {

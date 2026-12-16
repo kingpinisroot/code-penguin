@@ -252,3 +252,36 @@ test("sandbox pins workspace and external roots across launch and rejects redire
   await symlink(workspace, join(old, "denied"));
   await assert.rejects(linuxSandboxArgs({ ...options, readPaths: [old], denyPaths: [join(old, "denied")] }), /symlink/);
 });
+
+test("plugin read roots mount cleanly even when readPaths covers an ancestor of stateDirectory", async (t) => {
+  const root = await fs.realpath(await mkdtemp(join(tmpdir(), "penguin-plugin-readroot-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "project");
+  const stateDir = join(root, "state");
+  const pluginDir = join(stateDir, "plugins", "demo");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(pluginDir, { recursive: true });
+  await writeFile(join(stateDir, "registry.json"), '{"version":1}');
+  await writeFile(join(pluginDir, "SKILL.md"), "plugin content");
+
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", stateDir, false, [], [root], undefined, [pluginDir]);
+  const args = await linuxSandboxArgs({
+    workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
+    readPaths: sandbox.readPaths, denyPaths: sandbox.policy.denyPaths, pluginReadRoots: sandbox.policy.pluginReadRoots,
+    denied: (absolute) => sandbox.isPathDenied(absolute),
+  });
+  const tmpfsIndex = args.findIndex((value, index) => value === "--tmpfs" && args[index + 1] === stateDir);
+  const pluginMountIndex = args.findIndex((value, index) => (value === "--ro-bind" || value === "--ro-bind-fd") && args[index + 2] === pluginDir);
+  const remountIndex = args.findIndex((value, index) => value === "--remount-ro" && args[index + 1] === stateDir);
+  assert.ok(tmpfsIndex >= 0, "state directory is masked with a tmpfs");
+  assert.ok(pluginMountIndex > tmpfsIndex, "plugin dir mounts onto the masked state directory");
+  assert.ok(remountIndex > pluginMountIndex, "state directory --remount-ro is deferred until after plugin mounts");
+
+  const diagnostic = await sandbox.diagnose();
+  if (diagnostic.status !== "available") return t.skip(`Bubblewrap unavailable: ${diagnostic.detail}`);
+  const result = await bash({
+    command: `cat '${join(pluginDir, "SKILL.md")}' && test ! -e '${join(stateDir, "registry.json")}' && (touch '${join(stateDir, "probe")}' 2>/dev/null && echo writable || echo ro)`,
+  }, { workspace, sandbox });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "plugin contentro");
+});

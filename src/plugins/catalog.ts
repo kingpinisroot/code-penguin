@@ -1,0 +1,105 @@
+// Curated plugin catalog for the desktop: well-known Claude Code plugins that
+// install from their GitHub repositories, with bundled logos under
+// /plugin-logos/. Installation state comes from the plugin registry.
+import type { InstalledPlugin } from "./index.js";
+
+export const PLUGIN_CATALOG_CATEGORIES = Object.freeze([
+  { id: "development", name: "Development" },
+  { id: "review", name: "Code review" },
+  { id: "security", name: "Security" },
+  { id: "design", name: "Design" },
+  { id: "productivity", name: "Productivity" },
+] as const);
+
+export type PluginCatalogCategory = (typeof PLUGIN_CATALOG_CATEGORIES)[number]["id"];
+
+export interface PluginCatalogEntry {
+  id: string;
+  name: string;
+  description: string;
+  category: PluginCatalogCategory;
+  provider: { name: string; type: "official" | "community" };
+  logoUrl: string;
+  featured?: boolean;
+  /** A GitHub repository; `path` is the plugin folder inside it, `pluginName` its marketplace entry. */
+  install: { kind: "github"; repo: string; pluginName: string; path?: string; ref?: string };
+  homepage?: string;
+  repository: string;
+  documentationUrl?: string;
+  license?: string;
+  highlights?: string[];
+}
+
+export type PluginInstallationStatus = "enabled" | "installed" | "not-installed";
+
+const OFFICIAL_REPO = "anthropics/claude-plugins-official";
+const anthropic = { name: "Anthropic", type: "official" as const };
+
+function official(id: string, name: string, category: PluginCatalogCategory, logo: string, description: string,
+  highlights: string[]): PluginCatalogEntry {
+  const tree = `https://github.com/${OFFICIAL_REPO}/tree/main/plugins/${id}`;
+  return {
+    id, name, description, category, provider: anthropic, logoUrl: `/plugin-logos/${logo}.svg`,
+    install: { kind: "github", repo: OFFICIAL_REPO, pluginName: id, path: `plugins/${id}` },
+    homepage: tree, repository: `https://github.com/${OFFICIAL_REPO}`, documentationUrl: `${tree}/README.md`, highlights,
+  };
+}
+
+const entries: readonly PluginCatalogEntry[] = Object.freeze([
+  {
+    id: "egm", name: "Elephant-Goldfish Model", category: "development", featured: true,
+    description: "Plan, build and review with a long-memory author (the elephant) and fresh-context reviewers (the goldfish) " +
+      "that see only the work, never the conversation.",
+    provider: { name: "Google LLC", type: "official" }, logoUrl: "/plugin-logos/egm.svg",
+    install: { kind: "github", repo: "google/elephant-goldfish-model", pluginName: "egm" },
+    homepage: "https://egm.dev", repository: "https://github.com/google/elephant-goldfish-model",
+    documentationUrl: "https://github.com/google/elephant-goldfish-model/blob/main/docs/claude.md", license: "Apache-2.0",
+    highlights: ["10 specialized reviewers", "9 EGM skills", "Fresh-eyes Goldfish isolation"],
+  },
+  official("commit-commands", "Commit Commands", "productivity", "git-commit",
+    "Git workflow commands to commit, push and open pull requests from a chat.",
+    ["/commit", "/commit-push-pr", "Branch cleanup"]),
+  official("code-review", "Code Review", "review", "code-review",
+    "Automated pull request review with parallel specialized agents and confidence-scored findings.",
+    ["Parallel review agents", "Confidence scoring", "Fewer false positives"]),
+  official("pr-review-toolkit", "PR Review Toolkit", "review", "pr-review",
+    "Focused review agents for comments, tests, error handling, type design, code quality and simplification.",
+    ["Six review specialists", "Silent-failure hunting", "Test coverage analysis"]),
+  official("feature-dev", "Feature Development", "development", "feature-dev",
+    "A guided feature workflow: explore the codebase, design the architecture, implement and review.",
+    ["Codebase explorer", "Architecture planning", "Built-in review"]),
+  official("security-guidance", "Security Guidance", "security", "security",
+    "Warns about risky patterns such as injection, unsafe deserialization and secrets while files are edited.",
+    ["Edit-time hooks", "Common vulnerability patterns"]),
+  official("frontend-design", "Frontend Design", "design", "frontend-design",
+    "Create distinctive, production-grade interfaces with deliberate typography, color and layout.",
+    ["Design-first skill", "Production-ready UI"]),
+  official("plugin-dev", "Plugin Development", "development", "plugin-dev",
+    "A toolkit for building plugins: skills, commands, agents, hooks, MCP servers and manifests.",
+    ["Plugin scaffolding", "Component guides", "Validation agents"]),
+]);
+
+export function findCatalogPlugin(id: string): PluginCatalogEntry | undefined {
+  return entries.find((entry) => entry.id === id);
+}
+
+/** The installed plugin a catalog entry corresponds to: by recorded catalog ID, then by plugin ID. */
+export function installedCatalogPlugin(entry: PluginCatalogEntry, installed: readonly InstalledPlugin[]): InstalledPlugin | undefined {
+  return installed.find((plugin) => plugin.installOrigin?.catalogId === entry.id) ??
+    installed.find((plugin) => plugin.id === entry.install.pluginName);
+}
+
+export function pluginCatalog(installed: readonly InstalledPlugin[]) {
+  return {
+    categories: PLUGIN_CATALOG_CATEGORIES.map((category) => ({ ...category })),
+    entries: entries.map((entry) => {
+      const plugin = installedCatalogPlugin(entry, installed);
+      const installationStatus: PluginInstallationStatus = !plugin ? "not-installed" : plugin.enabled ? "enabled" : "installed";
+      return {
+        ...entry, install: { ...entry.install }, ...(entry.highlights ? { highlights: [...entry.highlights] } : {}),
+        installationStatus,
+        ...(plugin ? { installedVersion: plugin.version, installedPluginId: plugin.id } : {}),
+      };
+    }),
+  };
+}

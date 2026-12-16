@@ -6,6 +6,16 @@ export interface SubagentDef {
   maxTurns?: number;
   permissionMode?: "default" | "accept-edits" | "plan" | "bypass";
   allowedTools?: string[];
+  /** Display color from the agent definition. */
+  color?: string;
+  /** Run without project instruction files and rules (a fresh "goldfish" context). */
+  omitClaudeMd?: boolean;
+  /** May delegate once more to other helpers; the nested helper can never delegate. */
+  canDelegate?: boolean;
+  /** Plugin that supplied this helper. */
+  pluginId?: string;
+  /** Plugin-relative PNG or SVG icon. */
+  iconPath?: string;
 }
 
 /**

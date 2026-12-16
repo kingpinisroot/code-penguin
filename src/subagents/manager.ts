@@ -2,6 +2,7 @@
 // Subagents return structured results and never share mutable chat state.
 import { runAgentLoop, type AgentLoopOptions } from "../core/loop.js";
 import { subagentPolicy, type SubagentDef } from "./index.js";
+import { DEFAULT_PROJECT_CONTEXT } from "../runtime/settings.js";
 import { transcriptEntries, type CollectedMessage, type SubagentTranscriptEntry } from "./transcript.js";
 
 export interface SubagentResult {
@@ -41,6 +42,30 @@ export class SubagentManager {
       .filter(Boolean)
       .join("\n");
 
+    // Bounded delegation: a top-level helper marked canDelegate may spawn one
+    // more level of helpers. Those children never delegate (no canDelegate,
+    // no task tool), so recursion depth is at most two.
+    const depth = Math.max(0, Math.floor(opts.subagentDepth ?? 0));
+    const children = def.canDelegate === true && depth < 1
+      ? (opts.subagents ?? []).filter((child) => child.name !== def.name).map(({ canDelegate: _canDelegate, ...child }) => ({
+        ...child, ...(child.allowedTools ? { allowedTools: child.allowedTools.filter((tool) => tool !== "task") } : {}),
+      }))
+      : [];
+    const delegation = children.length
+      ? { subagentManager: this, subagents: children, subagentDepth: depth + 1 }
+      : { subagentManager: undefined, subagents: undefined, subagentDepth: depth + 1 };
+    const policy = subagentPolicy(def, opts.permissionMode ?? "default", opts.allowedTools);
+    const allowedTools = children.length ? policy.allowedTools : policy.allowedTools?.filter((tool) => tool !== "task");
+    // Goldfish isolation: no project instructions, user instructions, or rules.
+    const isolation = def.omitClaudeMd === true ? {
+      rules: false,
+      loadUserInstructionFiles: false,
+      projectContext: {
+        ...(opts.projectContext ?? DEFAULT_PROJECT_CONTEXT),
+        instructions: "",
+        loadInstructionFiles: false,
+      },
+    } : {};
     // Collected as the loop reports them, so a helper that throws still has a transcript.
     const collected: CollectedMessage[] = [];
     const onMessage: SubagentLoopOptions["onMessage"] = async (message, response) => {
@@ -55,12 +80,12 @@ export class SubagentManager {
         workspace,
         model: def.model ?? opts.model,
         maxTurns: Math.min(def.maxTurns ?? Infinity, opts.maxTurns ?? 20),
-        ...subagentPolicy(def, opts.permissionMode ?? "default", opts.allowedTools),
+        ...policy,
+        allowedTools,
+        ...isolation,
         prompt: task,
-        // Helpers must not recursively delegate; depth is bounded to one level.
         hostTools: undefined,
-        subagentManager: undefined,
-        subagents: undefined,
+        ...delegation,
         systemPrompt: [opts.systemPrompt, system].filter(Boolean).join("\n\n"),
       });
       const toolsUsed = [

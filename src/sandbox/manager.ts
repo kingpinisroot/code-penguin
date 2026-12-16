@@ -30,12 +30,18 @@ const SENSITIVE_ENV_KEYS = [
 
 const SENSITIVE_ENV_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
 
+/**
+ * `pluginReadRoots` are active plugin directories (`<stateDirectory>/plugins/<id>`).
+ * They become readable, never writable; every other deny rule still applies inside them.
+ */
 export function createRuntimeSandbox(config: SandboxConfig | undefined, workspace: string, stateDirectory: string,
-  plan: boolean, mode: SandboxMode = config?.mode ?? "workspace-write"): SandboxManager {
+  plan: boolean, mode: SandboxMode = config?.mode ?? "workspace-write", pluginReadRoots: readonly string[] = []): SandboxManager {
   return new SandboxManager(plan ? "read-only" : mode, config?.denyPaths ?? [], workspace, config?.envAllowlist ?? [],
     plan ? "blocked" : config?.network ?? "blocked", stateDirectory, config?.allowExternalMcp ?? false,
-    config?.runtimeExecutables ?? [], config?.readPaths ?? []);
+    config?.runtimeExecutables ?? [], config?.readPaths ?? [], undefined, pluginReadRoots);
 }
+
+const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export class SandboxManager {
   private readonly mode: SandboxMode;
@@ -43,6 +49,10 @@ export class SandboxManager {
   private denyBasenames: Set<string>;
   private readonly workspaceRoot: string;
   private readonly readPaths: string[];
+  /** Deny entries that come from the state directory; only these yield to plugin read roots. */
+  private readonly stateDenied = new Set<string>();
+  /** Verified active plugin directories (as given and as real paths). */
+  private readonly pluginRoots: string[];
   private envAllowlist: Set<string>;
   private readonly policy: SandboxPolicy;
   private readonly provider: SandboxProvider;
@@ -58,26 +68,41 @@ export class SandboxManager {
     runtimeExecutables: string[] = [],
     readPaths: string[] = [],
     provider?: SandboxProvider,
+    pluginReadRoots: readonly string[] = [],
   ) {
     this.mode = mode;
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.envAllowlist = new Set(envAllowlist);
     this.denyBasenames = new Set();
     this.denyPaths = [];
-    for (const pattern of [...DEFAULT_DENY_PATHS, ...denyPaths, ...(stateDirectory ? [stateDirectory] : [])]) {
+    const patterns = [...DEFAULT_DENY_PATHS, ...denyPaths].map((pattern) => ({ pattern, state: false }));
+    if (stateDirectory) patterns.push({ pattern: stateDirectory, state: true });
+    const explicitDenied = new Set<string>();
+    for (const { pattern, state } of patterns) {
       if (!pattern.includes("/") && !pattern.includes(path.sep) && !pattern.startsWith("~")) {
         this.denyBasenames.add(pattern);
         continue;
       }
-      const expanded = pattern.startsWith("~")
-        ? path.join(homedir(), pattern.slice(1))
-        : path.resolve(this.workspaceRoot, pattern);
-      this.denyPaths.push(path.resolve(expanded));
+      const expanded = path.resolve(
+        pattern.startsWith("~") ? path.join(homedir(), pattern.slice(1)) : path.resolve(this.workspaceRoot, pattern),
+      );
+      this.denyPaths.push(expanded);
+      if (!state) explicitDenied.add(expanded);
+      else if (!explicitDenied.has(expanded)) this.stateDenied.add(expanded);
       // Deny the real location as well, so a symlinked home or project
       // directory cannot reach a protected path under another name.
-      const real = realPathOrUndefined(path.resolve(expanded));
-      if (real && real !== path.resolve(expanded)) this.denyPaths.push(real);
+      const real = realPathOrUndefined(expanded);
+      if (real && real !== expanded) {
+        this.denyPaths.push(real);
+        if (!state) explicitDenied.add(real);
+        else if (!explicitDenied.has(real)) this.stateDenied.add(real);
+      }
     }
+    this.pluginRoots = stateDirectory && (stateDirectory.includes("/") || stateDirectory.includes(path.sep))
+      ? verifiedPluginRoots(pluginReadRoots, path.resolve(this.workspaceRoot, stateDirectory)) : [];
+    // With the roots in place only the state rule yields; any other deny rule
+    // covering a plugin directory (a home deny path, a denied name) removes it.
+    this.pluginRoots = this.pluginRoots.filter((root) => !this.isPathDenied(root));
     this.readPaths = [...new Set(readPaths.map((pattern) => path.resolve(
       pattern.startsWith("~") ? path.join(homedir(), pattern.slice(1)) : pattern,
     )))].filter((entry) => !this.isPathDenied(entry));
@@ -86,6 +111,7 @@ export class SandboxManager {
     this.policy = Object.freeze({
       mode, workspaceRoot: this.workspaceRoot, network, allowExternalMcp,
       denyPaths: Object.freeze([...this.denyPaths]), readPaths: Object.freeze([...this.readPaths]),
+      pluginReadRoots: Object.freeze(this.pluginRoots.filter((root) => realPathOrUndefined(root) === root)),
       runtimeExecutables: Object.freeze([...runtimeExecutables]),
       required: Object.freeze(required),
       isPathDenied: (absolute: string, relative?: string) => this.isPathDenied(absolute) || (!!relative && this.isPathDenied(relative)),
@@ -111,9 +137,18 @@ export class SandboxManager {
       if (this.denyBasenames.has(part) || (part.startsWith(".env.") && part !== ".env.example")) return true;
     }
     for (const denied of this.denyPaths) {
-      if (resolved === denied || resolved.startsWith(denied.endsWith(path.sep) ? denied : denied + path.sep)) return true;
+      if (resolved === denied || resolved.startsWith(denied.endsWith(path.sep) ? denied : denied + path.sep)) {
+        // Only the state-directory rule yields, and only inside an active plugin directory.
+        if (this.stateDenied.has(denied) && this.inPluginRoot(resolved)) continue;
+        return true;
+      }
     }
     return false;
+  }
+
+  /** True inside a verified active plugin directory (read-only for tools and shells). */
+  private inPluginRoot(target: string): boolean {
+    return this.pluginRoots?.some((root) => isWithin(root, target)) ?? false;
   }
 
   /**
@@ -171,6 +206,10 @@ export class SandboxManager {
     this.assertPathAllowed(resolved);
 
     const real = this.realTarget(resolved);
+    // Plugin directories are readable only; no mode makes them writable.
+    if (this.inPluginRoot(resolved) || this.inPluginRoot(real)) {
+      throw new Error(`Sandbox: plugin files are read-only: ${resolved}`);
+    }
     if (this.mode === "off") return;
     if (this.isToolPathDenied(real)) throw new Error(`Sandbox: access denied to nonregular or multiply linked path: ${resolved}`);
 
@@ -325,6 +364,35 @@ export class SandboxManager {
   getMode(): SandboxMode {
     return this.mode;
   }
+}
+
+/**
+ * Keep only existing, non-symlinked plugin directories directly below
+ * `<stateDirectory>/plugins`, returned both as given and as real paths.
+ * The state directory, the plugins folder and registry files never qualify.
+ */
+function verifiedPluginRoots(roots: readonly string[], stateDirectory: string): string[] {
+  const stateReal = realPathOrUndefined(stateDirectory) ?? stateDirectory;
+  const pluginsReal = path.join(stateReal, "plugins");
+  try {
+    const info = lstatSync(pluginsReal);
+    if (!info.isDirectory() || info.isSymbolicLink()) return [];
+  } catch { return []; }
+  const verified = new Set<string>();
+  for (const root of roots) {
+    if (typeof root !== "string" || !path.isAbsolute(root) || root.includes("\0")) continue;
+    const resolved = path.resolve(root);
+    const id = path.basename(resolved);
+    if (!PLUGIN_ID.test(id)) continue;
+    let info;
+    try { info = lstatSync(resolved); } catch { continue; }
+    if (!info.isDirectory() || info.isSymbolicLink()) continue;
+    const real = realPathOrUndefined(resolved);
+    if (!real || path.dirname(real) !== pluginsReal || path.basename(real) !== id) continue;
+    verified.add(real);
+    if (path.dirname(resolved) === path.join(stateDirectory, "plugins")) verified.add(resolved);
+  }
+  return [...verified];
 }
 
 function isWithin(root: string, target: string): boolean {

@@ -36,6 +36,7 @@ export interface SkillRouteContext {
 
 const ROUTE = /^\/api\/skills(?:\/([^/]+))?$/;
 const SKILL_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const CATALOG_SKILL_ID = /^[a-z0-9][a-z0-9-]{0,62}(?::[a-z0-9][a-z0-9-]{0,62})?$/;
 
 function invalid(parameter: string, message: string): never {
   throw new RequestError(400, message, "invalid_parameter", { parameter });
@@ -74,7 +75,7 @@ export function userSkillInput(input: Record<string, unknown>, id: string, enabl
 }
 
 function find(view: SkillCatalogView, id: string) {
-  const skill = SKILL_ID.test(id) ? view.skills.find((entry) => entry.id === id) : undefined;
+  const skill = CATALOG_SKILL_ID.test(id) ? view.skills.find((entry) => entry.id === id) : undefined;
   if (!skill) throw new RequestError(404, "This skill is not in the catalog.", "skill_not_found");
   return skill;
 }
@@ -98,7 +99,11 @@ export async function handleSkillRoute(request: IncomingMessage, response: Serve
   ctx: SkillRouteContext): Promise<boolean> {
   const match = url.pathname.match(ROUTE);
   if (!match) return false;
-  const id = match[1] === undefined ? undefined : decodeURIComponent(match[1]);
+  let id: string | undefined;
+  if (match[1] !== undefined) {
+    try { id = decodeURIComponent(match[1]); }
+    catch { invalid("id", "Invalid skill ID."); }
+  }
   const method = request.method ?? "GET";
   if (method === "GET") {
     const view = await ctx.catalog(url.searchParams.get("projectId"));

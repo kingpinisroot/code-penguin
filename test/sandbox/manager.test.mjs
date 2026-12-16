@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { SandboxManager } from "../../src/sandbox/manager.ts";
@@ -122,4 +123,21 @@ test("an unavailable provider is reported before MCP runtime resolution", async 
     assert.equal(error.kind, "backend-unavailable");
     return true;
   });
+});
+
+test("explicit denyPaths on stateDirectory override pluginReadRoots exception", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "penguin-state-deny-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const pluginDir = join(stateDir, "plugins", "demo");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(join(pluginDir, "SKILL.md"), "ok");
+
+  const allowed = new SandboxManager("workspace-write", [], workspace, [], "blocked", stateDir, false, [], [], undefined, [pluginDir]);
+  assert.equal(allowed.isPathDenied(join(pluginDir, "SKILL.md")), false);
+  assert.deepEqual(allowed.policy.pluginReadRoots, [pluginDir]);
+
+  const explicitlyDenied = new SandboxManager("workspace-write", [stateDir], workspace, [], "blocked", stateDir, false, [], [], undefined, [pluginDir]);
+  assert.equal(explicitlyDenied.isPathDenied(join(pluginDir, "SKILL.md")), true);
+  assert.deepEqual(explicitlyDenied.policy.pluginReadRoots, []);
 });

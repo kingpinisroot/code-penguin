@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore, MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { contrastRatio } from "../../src/desktop/theme.ts";
@@ -25,23 +25,25 @@ async function waitFor(check, description) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function browserPage(t, profile, switches = []) {
-  const child = spawn(executable, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
-    "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0",
-    `--user-data-dir=${profile}`, "--window-size=1200,760", ...switches, "about:blank"], { stdio: "ignore" });
-  const exited = once(child, "exit");
-  t.after(async () => { child.kill(); await exited; });
-  const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
-    .catch(() => "")).split("\n")[0], "browser debugger");
-  const page = await waitFor(async () => {
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
-  }, "Chromium page target");
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
+const BROWSER_FLAGS = [
+  "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+  "--disable-background-networking", "--disable-component-update", "--disable-extensions",
+  "--disable-sync", "--disable-crash-reporter", "--disable-breakpad", "--no-pings",
+  "--no-first-run", "--no-default-browser-check", "--renderer-process-limit=2",
+  "--remote-debugging-port=0",
+];
+
+async function connectCdp(wsUrl) {
+  const socket = new WebSocket(wsUrl);
   await once(socket, "open");
-  t.after(() => socket.close());
   let next = 0;
   const calls = new Map();
+  const rejectAll = (message) => {
+    for (const { reject } of calls.values()) reject(new Error(message));
+    calls.clear();
+  };
+  socket.addEventListener("close", () => rejectAll("Browser CDP connection closed"));
+  socket.addEventListener("error", () => rejectAll("Browser CDP connection failed"));
   socket.addEventListener("message", ({ data }) => {
     const event = JSON.parse(data);
     if (!calls.has(event.id)) return;
@@ -51,6 +53,10 @@ async function browserPage(t, profile, switches = []) {
     else resolve(event.result);
   });
   const send = (method, params = {}) => new Promise((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) {
+      reject(new Error("Browser CDP socket is not open"));
+      return;
+    }
     const id = ++next;
     calls.set(id, { resolve, reject });
     socket.send(JSON.stringify({ id, method, params }));
@@ -60,7 +66,128 @@ async function browserPage(t, profile, switches = []) {
     if (exceptionDetails) throw new Error(result.description ?? exceptionDetails.text);
     return result.value;
   };
-  return { send, evaluate };
+  const close = () => {
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
+  };
+  return { send, evaluate, close };
+}
+
+async function launchBrowser(profile, switches = []) {
+  const detached = process.platform !== "win32";
+  const child = spawn(executable, [
+    ...BROWSER_FLAGS, `--user-data-dir=${profile}`, "--window-size=1200,760", ...switches, "about:blank",
+  ], { stdio: "ignore", detached });
+  let exitedFlag = false;
+  const exited = once(child, "exit").then(() => { exitedFlag = true; });
+  const killGroup = (signal) => {
+    if (!child.pid) return;
+    // Kill the whole process group so wrapper scripts like /usr/bin/brave-browser
+    // cannot orphan their browser/renderer/crashpad children after child.kill().
+    if (detached) {
+      try { process.kill(-child.pid, signal); } catch { /* ESRCH */ }
+    }
+    try { child.kill(signal); } catch { /* already gone */ }
+  };
+  const onProcessExit = () => killGroup("SIGKILL");
+  process.once("exit", onProcessExit);
+  let browserCdp = null;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    process.off("exit", onProcessExit);
+    if (browserCdp) {
+      await Promise.race([browserCdp.send("Browser.close").catch(() => {}), delay(1500)]);
+      browserCdp.close();
+    }
+    if (!exitedFlag) await Promise.race([exited, delay(2000)]);
+    if (!exitedFlag) {
+      killGroup("SIGTERM");
+      await Promise.race([exited, delay(1500)]);
+    }
+    killGroup("SIGKILL");
+    await Promise.race([exited, delay(500)]);
+  };
+  try {
+    const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
+      .catch(() => "")).split("\n")[0], "browser debugger");
+    const version = await waitFor(async () => {
+      const info = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json().catch(() => null);
+      return info?.webSocketDebuggerUrl ? info : null;
+    }, "browser WebSocket endpoint");
+    browserCdp = await connectCdp(version.webSocketDebuggerUrl);
+    return { port, send: browserCdp.send, close, child, get alive() { return !closed && !exitedFlag; } };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+let sharedBrowserState = null;
+
+async function getSharedBrowser() {
+  if (sharedBrowserState) {
+    const current = await sharedBrowserState.catch(() => null);
+    if (current?.browser.alive) return current;
+    sharedBrowserState = null;
+  }
+  const promise = (async () => {
+    const profile = await mkdtemp(join(tmpdir(), "penguin-shared-browser-"));
+    try {
+      const browser = await launchBrowser(profile);
+      once(browser.child, "exit").then(() => {
+        if (sharedBrowserState === promise) sharedBrowserState = null;
+      });
+      return { browser, profile };
+    } catch (error) {
+      await rm(profile, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+      throw error;
+    }
+  })();
+  sharedBrowserState = promise;
+  return promise;
+}
+
+after(async () => {
+  const pending = sharedBrowserState;
+  sharedBrowserState = null;
+  if (!pending) return;
+  const state = await pending.catch(() => null);
+  if (!state) return;
+  await state.browser.close();
+  await rm(state.profile, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+});
+
+async function browserPage(t, profile, switches = []) {
+  if (switches.length > 0) {
+    const browser = await launchBrowser(profile, switches);
+    t.after(() => browser.close());
+    const page = await waitFor(async () => {
+      const targets = await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json();
+      return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+    }, "Chromium page target");
+    const cdp = await connectCdp(page.webSocketDebuggerUrl);
+    t.after(() => cdp.close());
+    return { send: cdp.send, evaluate: cdp.evaluate };
+  }
+  const { browser } = await getSharedBrowser();
+  const { browserContextId } = await browser.send("Target.createBrowserContext");
+  let targetId;
+  let cdp;
+  t.after(async () => {
+    cdp?.close();
+    if (targetId) await browser.send("Target.closeTarget", { targetId }).catch(() => {});
+    await browser.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
+  });
+  ({ targetId } = await browser.send("Target.createTarget", {
+    url: "about:blank", browserContextId, width: 1200, height: 760,
+  }));
+  const page = await waitFor(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json();
+    return targets.find((target) => target.id === targetId && target.webSocketDebuggerUrl);
+  }, "Chromium incognito page target");
+  cdp = await connectCdp(page.webSocketDebuggerUrl);
+  return { send: cdp.send, evaluate: cdp.evaluate };
 }
 
 test("Settings keeps behavior and read-only sandbox diagnostics without duplicated policy controls",
@@ -1580,7 +1707,7 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed, preferences, initScript) {
+async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
@@ -1592,7 +1719,7 @@ async function threadPage(t, seed, preferences, initScript) {
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
   await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
-  const { url, server } = await startDesktop({ cwd: workspace, preferences });
+  const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
   const until = expression => waitFor(() => evaluate(expression), expression);
@@ -3072,6 +3199,168 @@ test("Penguin groups models by provider and identifies families across hosts", t
     document.activeElement.click()`);
   await until('q("#model-choices [aria-selected=true]")?.dataset.model === "profile-one:kimi-k3-pro"');
   assert.equal(await evaluate('q("#runtime-logo").getAttribute("href")'), "#i-brand-moonshot");
+});
+
+async function pluginPage(t) {
+  const pluginInstaller = {
+    async cloneImpl({ url, destination }) {
+      assert.equal(url, "https://github.com/google/elephant-goldfish-model.git");
+      await writePlugin(destination);
+      return { commit: "a".repeat(40) };
+    },
+  };
+  async function writePlugin(root) {
+    for (const dir of [".claude-plugin", "skills/egm", "agents", "hooks"]) await mkdir(join(root, dir), { recursive: true });
+    await writeFile(join(root, ".claude-plugin/plugin.json"), JSON.stringify({
+      name: "egm", displayName: "Elephant-Goldfish Model", version: "1.2.3", icon: "./icon.svg", author: { name: "Example" },
+    }));
+    await writeFile(join(root, "icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/></svg>');
+    await writeFile(join(root, "skills/egm/SKILL.md"), "---\nname: egm\ndescription: Check work\nargument-hint: <brief>\n---\nCheck $ARGUMENTS.");
+    await writeFile(join(root, "agents/goldfish.md"), "---\ndescription: Fresh eyes\ncolor: orange\n---\nReview the work.");
+    await writeFile(join(root, "hooks/hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "true" }] }] } }));
+    await writeFile(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { type: "http", url: "https://example.com/mcp" } } }));
+  }
+  let folder, market;
+  const page = await threadPage(t, async (create, { workspace }) => {
+    await create("Plugins");
+    pluginInstaller.claudeHome = join(workspace, ".claude");
+    market = join(pluginInstaller.claudeHome, "plugins/cache/official");
+    folder = join(market, "egm");
+    await writePlugin(folder);
+    await mkdir(join(market, ".claude-plugin"));
+    await mkdir(join(market, "other/.claude-plugin"), { recursive: true });
+    await writeFile(join(market, "other/.claude-plugin/plugin.json"), JSON.stringify({ name: "other", version: "1.0.0" }));
+    await writeFile(join(market, ".claude-plugin/marketplace.json"), JSON.stringify({
+      name: "official", plugins: [{ name: "other", source: "./other" }, { name: "egm", source: "./egm", description: "Review work" }],
+    }));
+    await writeFile(join(pluginInstaller.claudeHome, "plugins/installed_plugins.json"), JSON.stringify({
+      version: 2, plugins: { "egm@official": [{ scope: "user", installPath: folder }] },
+    }));
+  }, undefined, undefined, pluginInstaller);
+  await page.evaluate(`window.installs = [];
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path === "/api/plugins/install" && options.method === "POST") installs.push(JSON.parse(options.body));
+      return originalFetch(path, options);
+    };
+    window.loaded = selector => q(selector)?.naturalWidth > 0 && q(selector).alt === "";
+    window.pluginAction = label => [...document.querySelectorAll("#plugin-list button")].find(b => b.textContent === label);
+    q("[data-view=plugins]").click()`);
+  return { ...page, folder, market };
+}
+
+test("Plugins catalog filters by category and search and installs EGM by catalog ID", threadBrowser, async t => {
+  const { evaluate, until, send } = await pluginPage(t);
+  await evaluate('q("#plugins-catalog-tab").click()');
+  await until(`loaded('#plugins-catalog img[src="/plugin-logos/egm.svg"]')`);
+  assert.equal(await evaluate('q("#plugins-catalog h3").textContent'), "Elephant-Goldfish Model");
+  await evaluate(`window.category = id => {
+    q("#plugin-catalog-category").value = id;
+    q("#plugin-catalog-category").dispatchEvent(new Event("change"));
+  }; category("design")`);
+  assert.equal(await evaluate('q("#plugins-catalog h3").textContent'), "Frontend Design");
+  await evaluate('q("#plugin-catalog-search").value = "GOOGLE"; q("#plugin-catalog-search").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('q("#plugins-catalog h3")'), null);
+  await evaluate('category("development")');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#plugins-catalog h3"), h => h.textContent)'), ["Elephant-Goldfish Model"]);
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate('q("#plugins-catalog").scrollWidth <= q("#plugins-catalog").clientWidth'));
+  await evaluate('q("#plugin-catalog-list button").click()');
+  await until('q("#plugin-catalog-list button")?.textContent === "View installed" && !q("#plugin-controls").disabled');
+  assert.deepEqual(await evaluate("installs"), [{ catalogId: "egm" }]);
+  await evaluate('q("#plugin-catalog-list button").click()');
+  assert.equal(await evaluate('document.activeElement.dataset.plugin'), "egm");
+  assert.match(await evaluate('q("#plugin-list").innerText'), /catalog: egm/);
+});
+
+test("Plugins import discovers local Claude Code icons and imports a disabled copy", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate('q("#plugins-claude-tab").click()');
+  await until('loaded("#plugins-claude img.plugin-icon")');
+  for (const text of ["Elephant-Goldfish Model", "v1.2.3", "user", "official", "1 skill", "1 agent", "1 hook", "1 MCP server"]) {
+    assert.ok(await evaluate(`q("#plugins-claude").textContent.includes(${JSON.stringify(text)})`), text);
+  }
+  await evaluate('q("#plugin-claude-list button").click()');
+  await until('q("#plugin-claude-list .status")?.textContent === "Installed" && !q("#plugin-controls").disabled');
+  assert.deepEqual(await evaluate("installs"), [{ claudeLocalKey: "egm@official" }]);
+  await evaluate('q("#refresh-claude-plugins").click()');
+  await until('loaded("#plugins-claude img.plugin-icon") && !q("#plugin-claude-list button")');
+  await evaluate('q("#plugins-installed-tab").click()');
+  assert.match(await evaluate('q("#plugin-list").innerText'), /Claude Code import[\s\S]*Disabled/);
+});
+
+test("Plugins enable refreshes helper, skill and slash icons and permissions without reloading", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t);
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(folder)}; q("#confirm").click()`);
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  assert.deepEqual(await evaluate("installs"), [{ path: folder }]);
+  assert.ok(await evaluate('pluginAction("Enable").disabled'));
+  await evaluate('pluginAction("Permissions…").click()');
+  assert.match(await evaluate('q("#dialog-body").innerText'), /Register helper agents[\s\S]*Register MCP servers/);
+  await evaluate('document.querySelectorAll("#dialog [name=granted]").forEach(box => box.click()); q("#confirm").click()');
+  await until('!q("#dialog").open && !pluginAction("Enable").disabled');
+  await evaluate('pluginAction("Enable").click()');
+  await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Enabled"');
+  await evaluate('location.hash = "agents"');
+  await until('!q("#agents").hidden && loaded("#agent-roster img.agent-icon")');
+  assert.match(await evaluate('q("#agent-roster [data-agent-color=orange]").parentElement.textContent'), /egm:goldfish/);
+  await evaluate('q("[data-view=skills]").click()');
+  await until('loaded("#skills-list img.skill-icon")');
+  await evaluate('q("#skills-list img.skill-icon").closest("button").click()');
+  await until('q("#dialog").open && loaded("#dialog-title img.skill-icon")');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  await evaluate(`q("[data-view=chat]").click(); q("#prompt").value = "/egm"; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('loaded("#slash-palette img.slash-icon")');
+  assert.ok(await evaluate(`[...document.querySelectorAll("#slash-palette .slash-row1")].some(row =>
+    row.querySelector("code").textContent === "/egm" && row.querySelector(".slash-hint")?.textContent === "<brief>" &&
+    row.querySelector("img.slash-icon")?.naturalWidth > 0)`));
+  await evaluate('q("[data-view=plugins]").click(); pluginAction("Disable").click()');
+  await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Disabled"');
+  assert.equal(await evaluate('q("#agent-roster img.agent-icon")'), null);
+});
+
+test("Plugins source dialog installs a single GitHub plugin and restores focus after uninstall", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = "google/elephant-goldfish-model";
+    q("#confirm").click()`);
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  assert.deepEqual(await evaluate("installs"), [{ source: "google/elephant-goldfish-model" }]);
+  assert.match(await evaluate('q("#plugin-list").innerText'), /github: google\/elephant-goldfish-model/);
+  await evaluate('pluginAction("Uninstall").click(); q("#confirm").click()');
+  await until('!q("#dialog").open && document.activeElement === q("#install-plugin")');
+  assert.equal(await evaluate('q("#plugin-list [data-plugin]")'), null);
+});
+
+test("Plugins catalog rejects foreign icons and unsafe links and falls back on decode failure", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate(`const fetchCatalog = window.fetch;
+    window.fetch = async (path, options) => {
+      const response = await fetchCatalog(path, options);
+      if (path !== "/api/plugins/catalog") return response;
+      const data = await response.json();
+      data.entries = data.entries.slice(0, 3);
+      data.entries[0].logoUrl = "https://example.com/image.svg";
+      data.entries[0].repository = "javascript:alert(1)";
+      data.entries[1].logoUrl = "/api/plugins/icon?id=egm#fragment";
+      data.entries[2].logoUrl = "/plugin-logos/missing.svg";
+      return Response.json(data);
+    };
+    q("#plugins-catalog-tab").click()`);
+  await until(`document.querySelectorAll('#plugins-catalog svg.icon-svg use[href="#i-plugin"]').length === 3`);
+  assert.equal(await evaluate('q("#plugins-catalog img")'), null);
+  assert.equal(await evaluate('q("#plugins-catalog a").textContent'), "Documentation");
+});
+
+test("Plugins local marketplace picker installs the selected plugin", threadBrowser, async t => {
+  const { evaluate, until, market } = await pluginPage(t);
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(market)}; q("#confirm").click()`);
+  await until('q("#dialog select[name=pluginName]") && !q("#confirm").disabled');
+  await evaluate('q("#dialog select").value = "egm"; q("#dialog select").dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate('q("#plugin-choice-description").textContent'), "Review work");
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  assert.deepEqual(await evaluate("installs.at(-1)"), { source: market, pluginName: "egm" });
 });
 
 test("MCP catalog filters all categories and defaults to the hosted server's authentication", threadBrowser, async t => {

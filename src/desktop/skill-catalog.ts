@@ -3,6 +3,7 @@
 // Contract: src/desktop/SKILLS_CONTRACT.md.
 import { createHash } from "node:crypto";
 import { DEFAULT_CONFIG, type SkillConfig } from "../config/index.js";
+import { pluginIconUrl } from "../plugins/index.js";
 import type { ResolvedCapability } from "../runtime/capabilities.js";
 import type { SkillActivation } from "../skills/activation.js";
 import type { CodexSkill, ShadowedSkill, SkillLocation } from "../skills/codex.js";
@@ -54,6 +55,12 @@ export interface CatalogSkill {
   shadows: SkillSource[];
   /** Other skill IDs with the same display name. */
   sameName?: string[];
+  /** Plugin skills: the plugin and its plugin-relative icon (served by /api/plugins/icon). */
+  pluginId?: string;
+  iconPath?: string;
+  /** Desktop URL of `iconPath`. */
+  iconUrl?: string;
+  argumentHint?: string;
 }
 
 const LOCATION_LABELS: Record<SkillLocation, string> = {
@@ -117,7 +124,7 @@ export interface CatalogInput {
   /** Configured skills before desktop skills were merged (built-ins or penguin.json). */
   configured: readonly SkillConfig[];
   user: readonly SkillConfig[];
-  plugins: ReadonlyArray<{ skill: SkillConfig; pluginId: string; pluginName: string; active: boolean }>;
+  plugins: ReadonlyArray<{ skill: SkillConfig; pluginId: string; pluginName: string; active: boolean; iconPath?: string }>;
   discovered: readonly CodexSkill[];
   shadowed: readonly ShadowedSkill[];
   activation: SkillActivation;
@@ -132,7 +139,8 @@ export function buildSkillCatalog(input: CatalogInput): CatalogSkill[] {
   const entries = new Map<string, CatalogSkill>();
   const resolved = new Map(input.resolved.map((entry) => [entry.id, entry]));
   const add = (skill: SkillConfig, source: SkillSource, options: { scope?: "global" | "project"; editable?: boolean;
-    invocation?: "model" | "explicit"; managed?: { active: boolean }; untrusted?: boolean } = {}) => {
+    invocation?: "model" | "explicit"; managed?: { active: boolean }; untrusted?: boolean;
+    extra?: Pick<CatalogSkill, "pluginId" | "iconPath" | "iconUrl" | "argumentHint"> } = {}) => {
     const existing = entries.get(skill.id);
     if (existing) {
       existing.shadows.push(source);
@@ -158,6 +166,7 @@ export function buildSkillCatalog(input: CatalogInput): CatalogSkill[] {
       toggleable: !options.managed && !options.untrusted,
       editable: Boolean(options.editable), removable: Boolean(options.editable),
       invocation: options.invocation ?? "model", revision: skillRevision(skill), shadows: [],
+      ...(options.extra ?? {}),
     });
   };
   const userIds = new Set(input.user.map(({ id }) => id));
@@ -165,8 +174,11 @@ export function buildSkillCatalog(input: CatalogInput): CatalogSkill[] {
   for (const skill of input.configured) {
     add(skill, isBuiltinSkill(skill) ? { kind: "builtin", label: "Built-in" } : { kind: "config", label: "penguin.json" });
   }
-  for (const { skill, pluginId, pluginName, active } of input.plugins) {
-    add(skill, { kind: "plugin", label: `Plugin: ${pluginName}`, pluginId }, { managed: { active } });
+  for (const { skill, pluginId, pluginName, active, iconPath } of input.plugins) {
+    const iconUrl = pluginIconUrl(pluginId, iconPath);
+    add(skill, { kind: "plugin", label: `Plugin: ${pluginName}`, pluginId }, { managed: { active },
+      invocation: skill.allowImplicit === false ? "explicit" : "model",
+      extra: { pluginId, ...(iconPath ? { iconPath } : {}), ...(iconUrl ? { iconUrl } : {}), ...(skill.argumentHint ? { argumentHint: skill.argumentHint } : {}) } });
   }
   for (const skill of input.discovered) {
     add(skill, { kind: skill.location, label: LOCATION_LABELS[skill.location], path: skill.sourcePath }, {

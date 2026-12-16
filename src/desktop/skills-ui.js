@@ -7,7 +7,7 @@ const reasons = {
   untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
 };
 
-export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, changed }) {
+export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed }) {
   const list = $("skills-list");
   const path = id => "/api/skills/" + encodeURIComponent(id);
   const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
@@ -71,6 +71,7 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
       const fields = [el("p", skill.description), el("pre", skill.instructions, "skill-instructions")];
       if (skill.tags.length) fields.push(el("small", skill.tags.join(" · ")));
       modal(skill.name, "Done", () => {}, fields, skill.editable ? "Your global skill" : "Managed by " + skill.source.label);
+      prependPluginIcon($("dialog-title"), skill.iconUrl, "skill-icon", "skills");
       $("cancel").hidden = true;
     } catch (error) {
       if (key === version) {
@@ -86,6 +87,7 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     const item = el("div", undefined, "skill-row");
     item.dataset.skill = id;
     const main = button("", () => inspect(skill, false, main), "skill-main");
+    prependPluginIcon(main, skill.iconUrl, "skill-icon", "skills");
     const badge = el("span", sources[source.kind] ?? source.label, "skill-source");
     badge.title = source.path || source.label;
     main.append(el("strong", skill.name + (skill.sameName?.length ? " · " + id : "")), badge);
@@ -115,7 +117,7 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
       const plugin = state.boot.plugins.find(p => p.id === source.pluginId);
       actions.append(button("Managed by plugin " + (plugin?.name ?? source.label.replace(/^Plugin: /, "")), () => {
         show("plugins");
-        $("plugin-list").querySelector(`[data-plugin="${CSS.escape(source.pluginId || "")}"]`)?.scrollIntoView({ block: "center" });
+        viewInstalledPlugin(source.pluginId);
       }, "quiet-button"));
     }
     item.append(main, actions);

@@ -39,7 +39,12 @@ import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
-import { activePluginComponents, PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
+import { activePluginComponents, pluginIconUrl, PluginRegistry, PluginRegistryError, type InstalledPlugin } from "../plugins/index.js";
+import { pluginCatalog } from "../plugins/catalog.js";
+import { discoverClaudeInstalledPlugins, findClaudeInstalledPlugin, inspectPluginSource, installClaudeInstalledPlugin,
+  installPluginFromSource, type CloneImpl } from "../plugins/installer.js";
+import { ICON_RESPONSE_HEADERS, readPluginIcon } from "../plugins/icon.js";
+export { iconKind, isPngIcon, isSafeSvgIcon, isValidIcon } from "../plugins/icon.js";
 import { discoverCodexSkills } from "../skills/codex.js";
 import { parseSkillMarkdown } from "../plugins/markdown.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
@@ -109,6 +114,15 @@ const assets = new Map([
   ["/provider-logos/notion.svg", ["provider-logos/notion.svg", "image/svg+xml"]],
   ["/provider-logos/sentry.svg", ["provider-logos/sentry.svg", "image/svg+xml"]],
   ["/provider-logos/googlechrome.svg", ["provider-logos/googlechrome.svg", "image/svg+xml"]],
+  ["/plugin-logos/egm.svg", ["plugin-logos/egm.svg", "image/svg+xml"]],
+  ["/plugin-logos/git-commit.svg", ["plugin-logos/git-commit.svg", "image/svg+xml"]],
+  ["/plugin-logos/code-review.svg", ["plugin-logos/code-review.svg", "image/svg+xml"]],
+  ["/plugin-logos/pr-review.svg", ["plugin-logos/pr-review.svg", "image/svg+xml"]],
+  ["/plugin-logos/feature-dev.svg", ["plugin-logos/feature-dev.svg", "image/svg+xml"]],
+  ["/plugin-logos/security.svg", ["plugin-logos/security.svg", "image/svg+xml"]],
+  ["/plugin-logos/frontend-design.svg", ["plugin-logos/frontend-design.svg", "image/svg+xml"]],
+  ["/plugin-logos/plugin-dev.svg", ["plugin-logos/plugin-dev.svg", "image/svg+xml"]],
+  ["/plugin-logos/claude-plugin.svg", ["plugin-logos/claude-plugin.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
   ["/geist-mono.woff2", ["geist-mono.woff2", "font/woff2"]],
 ]);
@@ -253,8 +267,30 @@ function pluginInventory(config: PenguinConfig, installed: InstalledPlugin[] = [
       id: `agent-${agent.name}`, name: agent.name, kind: "agent", enabled: true,
       capabilities: agent.allowedTools ?? [...TOOL_REGISTRY.keys()],
     })),
-    ...installed.map((plugin) => ({ ...plugin, capabilities: plugin.contributes })),
+    ...installed.map((plugin) => pluginSummary(plugin)),
   ];
+}
+
+/**
+ * An installed plugin for the desktop APIs. MCP servers are summarized: their
+ * environment and header values are never sent to the renderer.
+ */
+function pluginSummary(plugin: InstalledPlugin) {
+  const { mcpServers, ...rest } = plugin;
+  const iconUrl = pluginIconUrl(plugin.id, plugin.iconPath);
+  return {
+    ...rest,
+    capabilities: plugin.contributes,
+    ...(iconUrl ? { iconUrl } : {}),
+    ...(mcpServers ? { mcpServers: mcpServers.map((server) => ({ name: server.name, pluginServer: server.pluginServer,
+      transport: server.transport, ...(server.transport === "http" ? { url: server.url } : { command: server.command }) })) } : {}),
+  };
+}
+
+/** Plugin-relative icon paths the plugin declares (its own, its skills' and its agents'). */
+function pluginIconPaths(plugin: InstalledPlugin): Set<string> {
+  return new Set([plugin.iconPath, ...(plugin.skills ?? []).map(({ iconPath }) => iconPath),
+    ...(plugin.agents ?? []).map(({ iconPath }) => iconPath)].filter((item): item is string => Boolean(item)));
 }
 
 function agentSources(project: SourceReference[], attachments: SourceReference[]): AgentSource[] {
@@ -280,6 +316,8 @@ interface DesktopOptions {
   browser?: () => DesktopBrowser | undefined;
   /** Concurrent runs per window (default RUN_LIMITS.perWindow; 1-8). */
   runLimit?: number;
+  /** Plugin installation overrides (tests): a clone stand-in and the Claude Code home to import from. */
+  pluginInstaller?: { cloneImpl?: CloneImpl; claudeHome?: string };
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -355,6 +393,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   let browserOwner: string | undefined;
   /** Short exclusive operations (deletion, configuration writes) hold this flag. */
   let deleting = false;
+  let activeMarketplaceInspects = 0;
+  const MAX_MARKETPLACE_INSPECTS = 2;
   /** Window-wide configuration writes wait until no run uses the configuration. */
   const busy = () => runs.size > 0 || deleting;
   /** Conversation-scoped writes only wait for that conversation's run. */
@@ -823,14 +863,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const user = runPrefs.skills ?? [];
       const skills = buildSkillCatalog({
         configured: base.skills ?? [], user, discovered: inventory.discovered, shadowed: inventory.shadowed,
-        plugins: plugins.flatMap((plugin) => (plugin.skills ?? []).map((skill) => ({ skill, pluginId: plugin.id, pluginName: plugin.name,
-          active: pluginStates.get(plugin.id) === true }))),
+        plugins: plugins.flatMap((plugin) => (plugin.skills ?? []).map((skill) => ({ skill, pluginId: plugin.id,
+          pluginName: plugin.displayName ?? plugin.name, active: pluginStates.get(plugin.id) === true,
+          ...(skill.iconPath ?? plugin.iconPath ? { iconPath: skill.iconPath ?? plugin.iconPath } : {}) }))),
         activation: inventory.activation ?? { version: 1, skills: {} },
         projectChoices: await inventory.store(defaultRuntime).read(), resolved,
       });
       const definitions = new Map<string, { instructions: string; path?: string }>();
       for (const skill of [...(config.skills ?? []), ...plugins.flatMap((plugin) => plugin.skills ?? [])]) {
-        if (!definitions.has(skill.id)) definitions.set(skill.id, { instructions: skill.instructions });
+        if (!definitions.has(skill.id)) {
+          definitions.set(skill.id, { instructions: skill.instructions, ...(skill.pluginId && skill.sourcePath ? { path: skill.sourcePath } : {}) });
+        }
       }
       for (const skill of inventory.discovered) {
         if (!definitions.has(skill.id)) definitions.set(skill.id, { instructions: skill.instructions, path: skill.sourcePath });
@@ -1650,7 +1693,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           contextWindow: selectedPreference?.discovered?.contextWindow ?? selectedPreference?.contextWindow ?? null,
         },
         agents: [...DEFAULT_SUBAGENTS, ...activePluginComponents(installed).agents]
-          .map(({ name, description, permissionMode, maxTurns }) => ({ name, description, permissionMode, maxTurns })),
+          .map(({ name, description, permissionMode, maxTurns, color, pluginId, iconPath }) => {
+            // A plugin agent shows its own icon, else its plugin's.
+            const icon = pluginId ? iconPath ?? installed.find(({ id }) => id === pluginId)?.iconPath : undefined;
+            const iconUrl = pluginId ? pluginIconUrl(pluginId, icon) : undefined;
+            return { name, description, permissionMode, maxTurns, ...(color ? { color } : {}), ...(pluginId ? { pluginId } : {}),
+              ...(iconPath ? { iconPath } : {}), ...(iconUrl ? { iconUrl } : {}) };
+          }),
         tools: [...TOOL_REGISTRY.values()],
         plugins: pluginInventory(config, installed),
         mcp: Object.entries(config.mcpServers ?? {}).map(([name, value]) => {
@@ -1685,29 +1734,115 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, pluginInventory(config, await pluginRegistry.list()));
       return;
     }
-    if (pathname === "/api/plugins/install" && request.method === "POST") {
-      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+    const requestAbort = () => {
+      const controller = new AbortController();
+      const onClose = () => { if (!response.writableEnded) controller.abort(); };
+      response.on("close", onClose);
+      return { signal: controller.signal, cleanup: () => response.off("close", onClose) };
+    };
+    if (request.method === "GET" && pathname === "/api/plugins/icon") {
+      // Only icons a plugin declares are served, re-verified as regular, singly linked, small PNG/SVG files with valid content.
+      const id = searchParams.get("id");
+      const plugin = id ? await pluginRegistry.get(id) : undefined;
+      const relative = searchParams.get("path") ?? "";
+      if (!plugin?.pluginRoot || !pluginIconPaths(plugin).has(relative)) throw new RequestError(404, "Icon not found.");
+      const icon = await readPluginIcon(plugin.pluginRoot, relative);
+      if (!icon) throw new RequestError(404, "Icon not found.");
+      response.writeHead(200, { "Content-Type": icon.contentType, ...ICON_RESPONSE_HEADERS });
+      response.end(icon.data);
+      return;
+    }
+    const claudeOptions = async () => ({ claudeHome: settings.pluginInstaller?.claudeHome, installed: await pluginRegistry.list() });
+    const pluginError = (error: unknown): never => {
+      if (error instanceof PluginRegistryError) throw new RequestError(error.status, error.message);
+      throw error;
+    };
+    if (request.method === "GET" && pathname === "/api/plugins/catalog") {
+      json(response, { version: 1, ...pluginCatalog(await pluginRegistry.list()) });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/plugins/claude-local") {
+      const plugins = await discoverClaudeInstalledPlugins(await claudeOptions());
+      json(response, { version: 1, plugins: plugins.map((plugin) => ({ ...plugin,
+        ...(plugin.hasIcon ? { iconUrl: `/api/plugins/claude-local/icon?key=${encodeURIComponent(plugin.key)}` } : {}) })) });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/plugins/claude-local/icon") {
+      // The icon of a verified Claude Code installation, with the same checks as installed plugin icons.
+      let entry: Awaited<ReturnType<typeof findClaudeInstalledPlugin>> | undefined;
+      try { entry = await findClaudeInstalledPlugin(searchParams.get("key"), await claudeOptions()); } catch { entry = undefined; }
+      const icon = entry?.iconPath ? await readPluginIcon(entry.installPath, entry.iconPath) : undefined;
+      if (!icon) throw new RequestError(404, "Icon not found.");
+      response.writeHead(200, { "Content-Type": icon.contentType, ...ICON_RESPONSE_HEADERS });
+      response.end(icon.data);
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/plugins/marketplace/inspect") {
       const input = await bodyOf(request);
-      if (typeof input.path !== "string") throw new RequestError(400, "Choose a local plugin directory.");
-      deleting = true;
+      if (typeof input.source !== "string") throw new RequestError(400, "Enter a plugin source.");
+      if (activeMarketplaceInspects >= MAX_MARKETPLACE_INSPECTS) {
+        throw new RequestError(429, "Too many plugin inspections are running. Try again shortly.", "busy");
+      }
+      activeMarketplaceInspects++;
+      const { signal, cleanup } = requestAbort();
       try {
-        const plugin = await pluginRegistry.install(input.path);
-        json(response, { plugin }, 201);
+        const inspection = await inspectPluginSource(input.source, { cloneImpl: settings.pluginInstaller?.cloneImpl,
+          installed: await pluginRegistry.list(), signal });
+        json(response, { kind: inspection.kind, source: inspection.source,
+          ...(inspection.marketplace ? { marketplace: inspection.marketplace } : {}), plugins: inspection.plugins });
+      } catch (error) { pluginError(error); }
+      finally {
+        cleanup();
+        activeMarketplaceInspects--;
+      }
+      return;
+    }
+    if (pathname === "/api/plugins/install" && request.method === "POST") {
+      const input = await bodyOf(request);
+      // One of: { path } (a local folder), { catalogId, ref? }, { source, pluginName?, ref? } or { claudeLocalKey }.
+      const optional = (key: string) => {
+        const value = input[key];
+        if (value !== undefined && value !== null && typeof value !== "string") throw new RequestError(400, `${key} must be a string.`);
+        return typeof value === "string" && value ? value : undefined;
+      };
+      const forms = ["path", "catalogId", "source", "claudeLocalKey"].filter((key) => input[key] !== undefined && input[key] !== null);
+      if (forms.length !== 1 || typeof input[forms[0]] !== "string") {
+        throw new RequestError(400, "Choose a local plugin directory, catalog plugin, source or Claude Code plugin.");
+      }
+      if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
+      deleting = true;
+      const { signal, cleanup } = requestAbort();
+      try {
+        let plugin: InstalledPlugin;
+        if (typeof input.path === "string") {
+          plugin = await pluginRegistry.install(input.path, { kind: "local", source: input.path.slice(0, 4096) });
+        } else if (typeof input.claudeLocalKey === "string") {
+          plugin = await installClaudeInstalledPlugin(pluginRegistry, input.claudeLocalKey, { claudeHome: settings.pluginInstaller?.claudeHome });
+        } else {
+          plugin = await installPluginFromSource(pluginRegistry, {
+            ...(typeof input.catalogId === "string" ? { catalogId: input.catalogId } : { source: input.source as string }),
+            pluginName: optional("pluginName"), ref: optional("ref"), sha: optional("sha"),
+          }, { cloneImpl: settings.pluginInstaller?.cloneImpl, signal });
+        }
+        json(response, { plugin: pluginSummary(plugin) }, 201);
       } catch (error) {
         if (error instanceof Error && "status" in error && typeof error.status === "number") {
           throw new RequestError(error.status, error.message);
         }
         throw error;
-      } finally { deleting = false; }
+      } finally {
+        cleanup();
+        deleting = false;
+      }
       return;
     }
     const pluginRoute = pathname.match(/^\/api\/plugins\/([a-z0-9][a-z0-9-]{0,62})(?:\/(permissions))?$/i);
     if (pluginRoute) {
       const [, id, section] = pluginRoute;
       if (request.method === "GET" && !section) {
-        const plugin = (await pluginRegistry.list()).find((item) => item.id === id);
+        const plugin = await pluginRegistry.get(id);
         if (!plugin) throw new RequestError(404, "Plugin not found.");
-        json(response, { plugin });
+        json(response, { plugin: pluginSummary(plugin) });
         return;
       }
       if (busy()) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
@@ -1716,12 +1851,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (request.method === "PATCH" && !section) {
           const input = await bodyOf(request);
           if (typeof input.enabled !== "boolean") throw new RequestError(400, "Set enabled to true or false.");
-          json(response, { plugin: await pluginRegistry.setEnabled(id, input.enabled) });
+          json(response, { plugin: pluginSummary(await pluginRegistry.setEnabled(id, input.enabled)) });
           return;
         }
         if (request.method === "PUT" && section === "permissions") {
           const input = await bodyOf(request);
-          json(response, { plugin: await pluginRegistry.setPermissions(id, input.granted) });
+          json(response, { plugin: pluginSummary(await pluginRegistry.setPermissions(id, input.granted)) });
           return;
         }
         if (request.method === "DELETE" && !section) {
@@ -2413,6 +2548,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     let command: { name: string; skillId?: string } | undefined;
+    let commandArgs: string | undefined;
     let messageAttachments: SourceReference[] = [];
     let initialTool: ProviderToolCall | undefined;
     const resumedCommand = continueSession && requestedSession
@@ -2483,6 +2619,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               return;
             }
           } else {
+            if (slash.args) commandArgs = slash.args;
             prompt = slash.args || `Apply the ${selectedCommand.label} skill to the current conversation and workspace.`;
           }
         } else if (prompt.startsWith("//") && parseSlashPrompt(prompt.slice(1))) {
@@ -2857,7 +2994,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         },
         canEdit, interact, approve,
         native: argv && { argv, desktop: {
-          capabilityIds, agents, tool, continueSession, command, regenerateAt, initialTool, permissionPreset,
+          capabilityIds, agents, tool, continueSession, command, commandArgs, regenerateAt, initialTool, permissionPreset,
           reasoning: runReasoning?.effective, persistModel, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
           requireReasoningEffort: runReasoning?.effective !== "default", listTools: pathname === "/api/tools", mcpProbe,
           providerTarget, fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),

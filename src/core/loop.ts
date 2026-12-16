@@ -140,6 +140,8 @@ export interface AgentLoopOptions {
    */
   subagentManager?: Pick<SubagentManager, "spawn">;
   subagents?: SubagentDef[];
+  /** Delegation depth of this run: 0 for the top-level agent, 1 inside a helper. */
+  subagentDepth?: number;
   allowedTools?: string[];
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
@@ -175,6 +177,8 @@ export interface AgentLoopOptions {
   selectedSkill?: string;
   /** Load `.penguin/rules` and `<penguinHome>/rules` (default true). */
   rules?: boolean;
+  /** Load user memory files (`<penguinHome>/AGENTS.md` / `CLAUDE.md`, default true). */
+  loadUserInstructionFiles?: boolean;
   /** Rule IDs the user explicitly requested for this run (manual activation). */
   manualRules?: string[];
   /** Workspace paths that seed path-scoped rule and skill activation. */
@@ -477,7 +481,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   const plan = new PlanMode();
 
   const readProject = opts.projectContext?.loadInstructionFiles !== false;
-  let files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject);
+  const readUser = opts.loadUserInstructionFiles !== false;
+  let files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject, readUser);
   const isDenied = (file: string) => sandbox.isToolPathDenied(file);
   const loadRuleSet = () => opts.rules === false ? Promise.resolve([] as InstructionRule[])
     : loadRules({ workspace, penguinHome: opts.penguinHome, readProject, isPathDenied: isDenied }).catch(() => [] as InstructionRule[]);
@@ -564,7 +569,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   };
   /** Re-establish invariants from their current sources (after compaction). */
   const reloadInvariants = async (): Promise<string[]> => {
-    files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject);
+    files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject, readUser);
     rules = await loadRuleSet();
     repoMapText = await renderRepoMap();
     ({ tools, toolSpecs } = await availableTools());
@@ -1477,6 +1482,8 @@ async function runSubagentTask(
       agentSettings: ctx.opts.agentSettings,
       projectContext: ctx.opts.projectContext,
       penguinHome: ctx.opts.penguinHome,
+      rules: ctx.opts.rules,
+      loadUserInstructionFiles: ctx.opts.loadUserInstructionFiles,
       model: ctx.opts.model,
       maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
       temperature: ctx.opts.temperature,
@@ -1497,6 +1504,9 @@ async function runSubagentTask(
       mcpManager: ctx.opts.mcpManager,
       env: ctx.opts.env,
       signal: ctx.opts.signal,
+      // A helper marked canDelegate may hand work to these helpers, one level down.
+      subagents: ctx.opts.subagents,
+      subagentDepth: ctx.opts.subagentDepth ?? 0,
     });
     const detail = {
       agent: result.name,

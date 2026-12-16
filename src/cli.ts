@@ -81,6 +81,7 @@ import { DEFAULT_SUBAGENTS } from "./subagents/index.js";
 import { TOOL_REGISTRY } from "./tools/index.js";
 import type { AgentSource, SourceReference } from "./sources.js";
 import { activePluginComponents, PluginRegistry } from "./plugins/index.js";
+import { expandSkillArguments } from "./plugins/markdown.js";
 import { activateProject, importDesktopProjects, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "./projects/index.js";
 import { runApplicationHost } from "./application/host.js";
 import { CHANGE_LIMITS, withoutPatches, type ChangeArtifact } from "./core/changes.js";
@@ -216,6 +217,8 @@ export interface MainOptions {
     onVariant?: (eventIndex: number) => void;
     onPreviewMessage?: (event: SessionEvent, turn: number) => void;
     command?: SessionEvent["command"];
+    /** Arguments typed after a skill's slash command; expanded into $ARGUMENTS. */
+    commandArgs?: string;
     agents?: string[];
     tool?: ProviderToolCall;
     listTools?: boolean;
@@ -522,11 +525,15 @@ async function buildSecurity(
   config: PenguinConfig,
   forcedMode?: PermissionMode,
   pluginHooks: HookDef[] = [],
+  pluginRoots: readonly string[] = [],
 ): Promise<RuntimeSecurity> {
   const mode = forcedMode ?? permissionMode(ctx, config);
   const rules = (config.permissions?.rules ?? []) as PermissionRule[];
   const permissions = new PermissionEngine(rules, config.permissions?.default ?? "ask", ctx.env as NodeJS.ProcessEnv);
-  const sandbox = createRuntimeSandbox(config.sandbox, ctx.workspace, ctx.penguinHome, mode === "plan", sandboxMode(ctx, config));
+  // Active plugin directories are readable (never writable) so plugin agents,
+  // hooks and MCP servers can reach their own files.
+  const sandbox = createRuntimeSandbox(config.sandbox, ctx.workspace, ctx.penguinHome, mode === "plan", sandboxMode(ctx, config),
+    pluginRoots);
   const hooks = new HookManager({ env: sandbox.sanitizeEnv(ctx.env as NodeJS.ProcessEnv), sandbox, workspace: ctx.workspace });
   const validEvents = new Set<HookEvent>(HOOK_EVENTS);
   await hooks.loadHooks(
@@ -557,8 +564,10 @@ async function connectConfiguredMcp(
   config: PenguinConfig,
   sandbox: SandboxManager,
   signal?: AbortSignal,
+  pluginServers: Record<string, McpServerDef> = {},
 ): Promise<McpManager | undefined> {
-  const defs = mcpDefs(config);
+  // Plugin servers are namespaced (plugin-<id>-<name>); configured servers win on a clash.
+  const defs = { ...pluginServers, ...mcpDefs(config) };
   if (ctx.desktop?.listTools && ctx.desktop.mcpProbe) {
     for (const name of Object.keys(defs)) if (name !== ctx.desktop.mcpProbe) delete defs[name];
   }
@@ -936,6 +945,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     config,
     options.planOnly ? "plan" : undefined,
     plugins.hooks,
+    plugins.pluginRoots,
   );
 
   let prompt = collectPrompt(ctx);
@@ -1001,7 +1011,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
   let checkpoint: CheckpointMeta | undefined;
   let mcp: McpManager | undefined;
   try {
-    mcp = await connectConfiguredMcp(ctx, config, security.sandbox, signal);
+    mcp = await connectConfiguredMcp(ctx, config, security.sandbox, signal, plugins.mcpServers);
     if (boolFlag(ctx.flags, "checkpoint")) {
       const store = await createCheckpointStore({
         workspace: ctx.workspace,
@@ -1166,7 +1176,11 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return (transcript: SubagentTranscript) => store.save(sessionId, transcript);
         })() : undefined,
         selectedSkill,
-        skills: enabledSkills,
+        // Slash-command arguments fill $ARGUMENTS / $1..$9 in the invoked skill only.
+        skills: selectedSkill && desktop?.commandArgs
+          ? enabledSkills.map((skill) => skill.id === selectedSkill
+            ? { ...skill, instructions: expandSkillArguments(skill.instructions, desktop.commandArgs!) } : skill)
+          : enabledSkills,
       });
     };
 
@@ -1252,10 +1266,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 
 async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<number> {
   const plugins = await runtimePlugins(ctx);
-  const security = await buildSecurity(ctx, config, undefined, plugins.hooks);
+  const security = await buildSecurity(ctx, config, undefined, plugins.hooks, plugins.pluginRoots);
   const runtime = readRuntimeSettings(config.agent, config.projectContext);
   const desktop = ctx.desktop!;
-  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox, desktop.signal);
+  const mcp = await connectConfiguredMcp(ctx, config, security.sandbox, desktop.signal, plugins.mcpServers);
   try {
     if (desktop.listTools) {
       jsonLine(ctx.stdout, [...TOOL_REGISTRY.values(), ...(await mcp?.tools() ?? [])]);
@@ -1661,7 +1675,7 @@ async function mcpCommand(ctx: Ctx): Promise<number> {
   if (Object.keys(defs).length === 0) throw new Error("no MCP servers configured");
 
   const plugins = await runtimePlugins(ctx);
-  const security = await buildSecurity(ctx, config, undefined, plugins.hooks);
+  const security = await buildSecurity(ctx, config, undefined, plugins.hooks, plugins.pluginRoots);
   if (!security.sandbox.permitsExternalMcp()) throw new Error("MCP is disabled by the sandbox policy.");
   const manager = new McpManager();
   const controller = new AbortController();

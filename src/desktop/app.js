@@ -31,6 +31,36 @@ function icon(name) {
   svg.append(use);
   return svg;
 }
+const pluginIconPattern = /^\/(?:plugin-logos\/[a-z0-9-]+\.svg|api\/plugins\/(?:claude-local\/)?icon\?[a-zA-Z0-9_%&=.+-]+)$/;
+const pendingIcons = new Map();
+
+function prependPluginIcon(parent, url, cls, fallback = "plugin") {
+  if (typeof url !== "string" || !pluginIconPattern.test(url)) return;
+  const image = el("img", undefined, cls);
+  image.alt = "";
+  image.onerror = () => {
+    const replacement = icon(fallback);
+    replacement.classList.add(cls);
+    image.replaceWith(replacement);
+  };
+  parent.prepend(image);
+  if (url.startsWith("/plugin-logos/")) {
+    image.src = url;
+    return;
+  }
+  // Protected icons need the desktop request header. Share simultaneous reads
+  // (e.g. helpers with a common logo) and revoke each blob URL after decoding.
+  if (!pendingIcons.has(url)) {
+    pendingIcons.set(url, request(url, "GET", undefined, true).then(response => response.blob())
+      .finally(() => pendingIcons.delete(url)));
+  }
+  pendingIcons.get(url).then(blob => {
+    if (image.isConnected) showBlobImage(image, blob);
+  }, image.onerror);
+}
+
+const agentColors = new Set(["yellow", "blue", "green", "red", "orange", "purple", "cyan", "pink", "magenta", "gray", "grey"]);
+
 const tokenFromUrl = location.hash.slice(1);
 if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
   sessionStorage.setItem("penguin-token", tokenFromUrl);
@@ -193,6 +223,7 @@ async function loadCapabilities(runtime = activeRuntime()) {
   const title = $(view).querySelector(".section-title");
   const previous = $(view).querySelector(".capability-panel");
   if (previous) previous.replaceWith(panel);
+  else if (view === "plugins") $("plugin-list").after(panel);
   else title.after(panel);
   const tabs = el("div", undefined, "capability-tabs");
   const list = el("div", "Checking runtime access…");
@@ -299,7 +330,11 @@ function show(name, { push = true } = {}) {
   if (name === "files") renderSources();
   if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
   if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
-  if (name === "plugins" && !state.busy) void refreshPlugins().catch((error) => notice(error.message));
+  if (name === "plugins" && !state.busy) {
+    void refreshPlugins().catch((error) => notice(error.message));
+    if (!$("plugins-catalog").hidden) void loadPluginView("catalog");
+    if (!$("plugins-claude").hidden) void loadPluginView("claude");
+  }
 }
 
 function activeProject() {
@@ -2122,8 +2157,10 @@ function updateSlash() {
       row.addEventListener("mousedown", (event) => event.preventDefault());
       const first = el("span", undefined, "slash-row1");
       const kind = command.pluginId ? "Plugin" : command.kind === "skill" ? "Skill" : "Built-in";
+      prependPluginIcon(first, command.iconUrl, "slash-icon");
+      first.append(el("code", `/${command.name}`, "slash-name"));
+      if (command.argumentHint) first.append(el("span", command.argumentHint, "slash-hint"));
       first.append(
-        el("code", `/${command.name}`, "slash-name"),
         el("span", kind, "slash-kind"),
         el("span", command.label, "slash-label"),
       );
@@ -2482,9 +2519,17 @@ function previewAttachment(file, context) {
   return request("/api/attachments/preview", "POST", { path: file.path, ...context }, true);
 }
 
-function showAttachmentImage(image, blob) {
+function showBlobImage(image, blob) {
   const url = URL.createObjectURL(blob);
-  const release = () => URL.revokeObjectURL(url);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    clearTimeout(timer);
+    URL.revokeObjectURL(url);
+  };
+  // Fallback release in case an image is detached before load/error fires.
+  const timer = setTimeout(release, 30_000);
   image.addEventListener("load", release, { once: true });
   image.addEventListener("error", release, { once: true });
   image.src = url;
@@ -2514,14 +2559,14 @@ function attachmentItem(file, context, remove) {
       const thumbnail = button("", () => {
         const full = el("img", undefined, "attachment-full");
         full.alt = file.name;
-        showAttachmentImage(full, blob);
+        showBlobImage(full, blob);
         modal(file.name, "Done", () => {}, [full]);
         $("cancel").hidden = true;
       }, "attachment-thumbnail");
       thumbnail.setAttribute("aria-label", `Preview ${file.name}`);
       thumbnail.append(image);
       image.addEventListener("load", () => graphic.replaceChildren(thumbnail), { once: true });
-      showAttachmentImage(image, blob);
+      showBlobImage(image, blob);
     }).catch(() => { /* Keep the file chip when the local preview is unavailable. */ });
   }
   return row;
@@ -3032,7 +3077,18 @@ function renderBoot() {
     return row;
   }));
   const roster = $("agent-roster");
-  roster.replaceChildren(...data.agents.map((helper) => record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy")));
+  roster.replaceChildren(...data.agents.map((helper) => {
+    const row = record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy");
+    const title = row.querySelector("h3");
+    if (agentColors.has(helper.color)) {
+      const dot = el("span", undefined, "agent-color-dot");
+      dot.dataset.agentColor = helper.color;
+      dot.setAttribute("aria-hidden", "true");
+      title.prepend(dot);
+    }
+    prependPluginIcon(title, helper.iconUrl, "agent-icon");
+    return row;
+  }));
   renderProviders();
   refreshSettingsSearch();
   renderPlugins();
@@ -3092,16 +3148,46 @@ function editorButton(label, action, cls) {
   return item;
 }
 
+function installedRow(id) {
+  return $("plugin-list").querySelector(`[data-plugin="${CSS.escape(id)}"]`);
+}
+
+function viewInstalledPlugin(id) {
+  showPluginView("installed");
+  const row = installedRow(id);
+  row?.scrollIntoView({ block: "center" });
+  row?.focus({ preventScroll: true });
+}
+
 async function changePlugin(path, method, data) {
   if (state.operation) throw new Error("Wait for the current operation to finish.");
   state.operation = true;
   syncControls();
   try {
-    const { plugin, id } = await request(path, method, data);
-    state.boot.plugins = state.boot.plugins.filter((item) => item.kind !== "penguin" || item.id !== (plugin?.id ?? id));
-    if (plugin) state.boot.plugins.push(plugin);
-    renderPlugins();
-    void loadCapabilities();
+    const { plugin } = await request(path, method, data);
+    // A successful write can change commands, helpers and permissions together.
+    // Keep the dialog locked through refresh, but don't resubmit a saved change
+    // if refreshing the inventory fails.
+    try {
+      await reloadBoot();
+      if (!$("plugins-catalog").hidden) await loadPluginView("catalog");
+      if (!$("plugins-claude").hidden) await loadPluginView("claude");
+    } catch (error) {
+      notice(`Plugin change saved. Could not refresh plugins: ${error.message}`);
+    }
+    const restorePluginFocus = () => {
+      if (state.view !== "plugins" || $("dialog").open) return;
+      if (!$("plugins-installed").hidden) {
+        const row = plugin && installedRow(plugin.id);
+        (row ?? $("install-plugin")).focus();
+      } else {
+        const card = [...$("plugins").querySelectorAll(".plugin-card")].find(item =>
+          item.dataset.pluginId === plugin?.id && !item.closest("[hidden]"));
+        card?.focus();
+      }
+    };
+    if ($("dialog").open) $("dialog").addEventListener("close", restorePluginFocus, { once: true });
+    else restorePluginFocus();
   } finally {
     state.operation = false;
     syncControls();
@@ -3114,19 +3200,83 @@ async function refreshPlugins() {
   const inventory = await request("/api/plugins");
   if (state.boot.plugins !== previous) return;
   state.boot.plugins = inventory;
+  const focused = document.activeElement?.closest("[data-plugin]")?.dataset.plugin;
   renderPlugins();
+  if (focused) installedRow(focused)?.focus({ preventScroll: true });
 }
 
 function installPlugin() {
-  const path = field("Plugin folder", "path", "", { required: true, placeholder: "Absolute folder path" });
-  modal("Install plugin", "Install plugin", (form) =>
-    changePlugin("/api/plugins/install", "POST", { path: form.get("path").trim() }),
-  [path, ...browsePath(path.lastElementChild, [["folder", "Choose folder…"]])],
-  "Choose the folder containing penguin-plugin.json. New plugins start disabled.");
+  const path = field("GitHub repository, HTTPS URL or local folder", "path", "", {
+    required: true, placeholder: "google/elephant-goldfish-model",
+  });
+  const input = path.lastElementChild;
+  const inspectFolder = field("Inspect folder as a marketplace", "marketplace", false, { type: "checkbox" });
+  const browse = browsePath(input, [["folder", "Choose folder…"]]);
+  const install = data => changePlugin("/api/plugins/install", "POST", data);
+  const fields = [path, ...browse, inspectFolder];
+  modal("Install plugin", "Install plugin", async form => {
+    const source = form.get("path").trim();
+    if (!source) throw new Error("Enter a repository, HTTPS URL or absolute folder path.");
+    const local = /^(?:\/|[a-z]:[\\/])/i.test(source);
+    if (local && !form.has("marketplace")) {
+      try {
+        return await install({ path: source });
+      } catch (error) {
+        // Marketplace-only folders have no root Penguin or Claude manifest.
+        if (!["penguin-plugin.json or .claude-plugin/plugin.json is required.",
+          "Claude plugin manifest needs a lowercase plugin name."].includes(error.message)) throw error;
+      }
+    }
+    $("confirm").textContent = "Inspecting…";
+    const controller = new AbortController();
+    const cancelInspect = () => controller.abort();
+    $("dialog").addEventListener("close", cancelInspect, { once: true });
+    let inspected;
+    try {
+      inspected = await request("/api/plugins/marketplace/inspect", "POST", { source }, false, controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted && (!input.isConnected || !$("dialog").open)) return false;
+      throw error;
+    } finally {
+      $("dialog").removeEventListener("close", cancelInspect);
+      if (input.isConnected && $("dialog").open) $("confirm").textContent = "Install plugin";
+    }
+    if (controller.signal.aborted || !input.isConnected || !$("dialog").open) return false;
+    const { plugins, marketplace } = inspected;
+    if (source !== input.value.trim()) throw new Error("The source changed. Check it and try again.");
+    if (!plugins.length) throw new Error("No plugins found at this source.");
+    if (plugins.length === 1) {
+      const [entry] = plugins;
+      if (!entry.installable) throw new Error(entry.error || "This plugin cannot be installed.");
+      if (entry.alreadyInstalled) throw new Error(`${entry.name} is already installed.`);
+      return install(marketplace ? { source, pluginName: entry.name } : { source });
+    }
+    const picker = field("Plugin", "pluginName", "", { required: true, choices: [["", "Choose a plugin…"]] });
+    const select = picker.lastElementChild;
+    const detail = el("p", "", "muted");
+    detail.id = "plugin-choice-description";
+    detail.setAttribute("role", "status");
+    select.setAttribute("aria-describedby", detail.id);
+    for (const entry of plugins) {
+      const status = entry.alreadyInstalled ? " · Installed" : !entry.installable ? " · Unavailable" : "";
+      const option = new Option((entry.displayName || entry.name) + status, entry.name);
+      option.disabled = entry.alreadyInstalled || !entry.installable;
+      select.add(option);
+    }
+    select.onchange = () => {
+      detail.textContent = plugins.find(entry => entry.name === select.value)?.description ?? "";
+    };
+    if (!plugins.some(entry => entry.installable && !entry.alreadyInstalled)) detail.textContent = "No new plugins available.";
+    modal("Choose a plugin", "Install plugin", choice => install({ source, pluginName: choice.get("pluginName") }),
+      [picker, detail], marketplace.name);
+    select.focus();
+    return false;
+  }, fields, "Enter owner/repository, an HTTPS URL or an absolute folder path. New plugins start disabled.");
 }
 
 const permissionNames = {
   "tools.register": "Register tools", "commands.register": "Register commands",
+  "agents.register": "Register helper agents", "mcp.register": "Register MCP servers",
   "hooks.register": "Register hooks", "ui.register": "Register interface elements",
   "filesystem.read": "Read files", "filesystem.write": "Write files",
   network: "Access the network", "shell.execute": "Run shell commands",
@@ -3144,6 +3294,40 @@ function pluginPermissions(plugin) {
   modal(`Permissions for ${plugin.name}`, "Save permissions", (form) =>
     changePlugin(`/api/plugins/${plugin.id}/permissions`, "PUT", { granted: form.getAll("granted") }), fields,
   plugin.enabled ? "Revoking a requested permission also disables this plugin." : "Grant every requested permission to enable this plugin.");
+}
+
+function pluginLogo(url) {
+  const logo = el("span", undefined, "catalog-logo");
+  logo.setAttribute("aria-hidden", "true");
+  prependPluginIcon(logo, url, "plugin-icon");
+  if (!logo.firstChild) logo.append(icon("plugin"));
+  return logo;
+}
+
+function pluginLink(parent, label, url) {
+  if (!url) return;
+  const link = catalogLink(label, url);
+  if (link.hasAttribute("href")) parent.append(link);
+}
+
+function pluginPills(entry, labels = []) {
+  const pills = el("div", undefined, "plugin-meta-pills");
+  for (const [count, noun] of [
+    [entry.skillCount ?? entry.skills?.length, "skill"], [entry.agentCount ?? entry.agents?.length, "agent"],
+    [entry.hookCount ?? entry.hooks?.length, "hook"], [entry.mcpCount ?? entry.mcpServers?.length, "MCP server"],
+  ]) {
+    if (count) labels.push(`${count} ${noun}${count === 1 ? "" : "s"}`);
+  }
+  for (const label of labels.filter(Boolean)) pills.append(el("span", label));
+  return pills;
+}
+
+function pluginOrigin(origin) {
+  if (origin?.catalogId) return "catalog: " + origin.catalogId;
+  if (origin?.kind === "claude-import") return "Claude Code import";
+  if (origin?.kind === "github") return "github: " + origin.repo;
+  if (origin?.kind === "git") return "git: " + origin.url;
+  return "local";
 }
 
 function renderPlugins() {
@@ -3164,17 +3348,134 @@ function renderPlugins() {
     actions.push(button("Uninstall", () => modal(`Uninstall ${plugin.name}?`, "Uninstall plugin", () =>
       changePlugin(path, "DELETE"), [], "Remove the installed copy and its saved permissions from Penguin."), "danger"));
     const status = plugin.error ? "Unavailable" : !plugin.compatible ? "Incompatible" : plugin.enabled ? "Enabled" : "Disabled";
-    const row = record(plugin.name, plugin.description, actions, status);
+    const row = record(plugin.displayName || plugin.name, plugin.description, actions, status);
+    row.tabIndex = -1;
+    row.classList.add("plugin-card");
     row.dataset.plugin = plugin.id;
     const details = row.firstElementChild;
+    const title = details.firstElementChild;
+    title.prepend(pluginLogo(plugin.iconUrl));
     if (!plugin.error) {
-      details.firstElementChild.append(" ", el("span", `v${plugin.version}`, "plugin-version"));
+      title.append(el("span", `v${plugin.version}`, "plugin-version"));
+      const meta = el("p", [plugin.author?.name, pluginOrigin(plugin.installOrigin)].filter(Boolean).join(" · "), "plugin-meta");
+      pluginLink(meta, "Homepage", plugin.homepage);
+      pluginLink(meta, "Repository", plugin.repository);
+      details.append(meta, pluginPills(plugin, [plugin.format === "claude-code" && "Claude Code"]));
+      if (plugin.ignored?.length) {
+        const ignored = el("details", undefined, "plugin-ignored");
+        ignored.append(el("summary", `Ignored (${plugin.ignored.length})`));
+        for (const reason of plugin.ignored) ignored.append(el("p", reason));
+        details.append(ignored);
+      }
       details.append(el("small", plugin.permissions.length ? `${granted} of ${plugin.permissions.length} permissions granted` : "No permissions requested"));
     }
     if (plugin.compatibilityError) details.append(el("p", plugin.compatibilityError, "plugin-issue"));
     return row;
   }));
-  if (!installed.length) list.append(el("p", "No Penguin plugins installed. Choose a local plugin folder to get started.", "empty-row"));
+  if (!installed.length) list.append(el("p", "No plugins installed. Browse the catalog or install from a repository or folder.", "empty-row"));
+}
+
+let pluginCatalog;
+let pluginViewRequest = 0;
+
+function showPluginView(view) {
+  for (const tab of document.querySelectorAll(".plugin-views button")) {
+    const id = tab.getAttribute("aria-controls");
+    const selected = id === "plugins-" + view;
+    tab.setAttribute("aria-pressed", String(selected));
+    $(id).hidden = !selected;
+  }
+  if (view !== "installed") void loadPluginView(view);
+}
+
+async function loadPluginView(view) {
+  const current = ++pluginViewRequest;
+  const catalog = view === "catalog";
+  const list = $(`plugin-${view}-list`);
+  const status = $(`plugin-${view}-status`);
+  const category = $("plugin-catalog-category");
+  if (catalog) {
+    pluginCatalog = undefined;
+    category.disabled = true;
+  }
+  list.replaceChildren();
+  status.textContent = catalog ? "Loading catalog…" : "Looking for local Claude Code plugins…";
+  try {
+    const data = await request(catalog ? "/api/plugins/catalog" : "/api/plugins/claude-local");
+    if (current !== pluginViewRequest) return;
+    if (catalog) {
+      pluginCatalog = data;
+      choices(category, [["", "All categories"], ...data.categories.map(({ id, name }) => [id, name])], category.value);
+      category.disabled = false;
+      renderPluginCatalog();
+    } else {
+      status.textContent = data.plugins.length ? "Import a disabled copy without changing Claude Code." : "No local Claude Code plugins found.";
+      list.replaceChildren(...data.plugins.map(entry => pluginCard(entry, false)));
+    }
+  } catch (error) {
+    if (current !== pluginViewRequest) return;
+    status.textContent = error.message;
+    list.replaceChildren(button("Retry", () => loadPluginView(view)));
+  }
+}
+
+function renderPluginCatalog() {
+  if (!pluginCatalog) return;
+  const category = $("plugin-catalog-category").value;
+  const query = $("plugin-catalog-search").value.trim().toLowerCase();
+  const entries = pluginCatalog.entries.filter(entry => (!category || entry.category === category) &&
+    [entry.id, entry.name, entry.description, entry.provider.name, ...(entry.highlights ?? [])].join(" ").toLowerCase().includes(query));
+  $("plugin-catalog-status").textContent = entries.length
+    ? `${entries.length} plugin${entries.length === 1 ? "" : "s"}` : "No matching plugins.";
+  $("plugin-catalog-list").replaceChildren(...entries.map(entry => pluginCard(entry, true)));
+}
+
+function pluginCard(entry, catalog) {
+  const card = el("article", undefined, "catalog-entry plugin-card");
+  card.dataset.pluginId = entry.installedPluginId ?? entry.id;
+  card.tabIndex = -1;
+  const header = el("header");
+  const title = el("div");
+  title.append(el("h3", entry.displayName || entry.name));
+  title.append(el("p", catalog ? `${entry.provider.name} · ${entry.provider.type}` : `v${entry.version}`, "muted"));
+  header.append(pluginLogo(catalog ? entry.logoUrl : entry.iconUrl), title);
+  const installed = catalog ? entry.installationStatus !== "not-installed" : entry.alreadyInstalled;
+  const labels = catalog ? [entry.featured && "Featured", entry.license,
+    installed && (entry.installationStatus === "enabled" ? "Enabled" : "Installed")] : [entry.scope, entry.marketplace];
+  card.append(header, pluginPills(entry, labels));
+  if (entry.description) card.append(el("p", entry.description));
+  if (entry.highlights?.length) {
+    const highlights = el("ul");
+    highlights.append(...entry.highlights.map(text => el("li", text)));
+    card.append(highlights);
+  }
+  const actions = el("div", undefined, "row-actions");
+  if (catalog) {
+    pluginLink(actions, "Repository", entry.repository);
+    pluginLink(actions, "Documentation", entry.documentationUrl);
+  }
+  if (installed) {
+    if (catalog) actions.append(button("View installed", () => viewInstalledPlugin(entry.installedPluginId)));
+    else actions.append(el("span", "Installed", "status enabled"));
+  } else {
+    const label = catalog ? "Install" : "Import";
+    const install = button(label, async () => {
+      install.disabled = true;
+      install.textContent = catalog ? "Installing…" : "Importing…";
+      try {
+        await changePlugin("/api/plugins/install", "POST", catalog ? { catalogId: entry.id } : { claudeLocalKey: entry.key });
+      } catch (error) {
+        notice(error.message);
+        install.disabled = false;
+        install.textContent = label;
+        if (install.isConnected) install.focus();
+      }
+    }, "primary");
+    install.setAttribute("aria-label", `${label} ${entry.displayName || entry.name}`);
+    actions.append(install);
+  }
+  card.append(actions);
+  return card;
 }
 
 function renderProviders() {
@@ -5263,12 +5564,18 @@ $("dialog").addEventListener("close", () => {
 $("add-provider").onclick = () => providerDialog();
 $("edit-fallbacks").onclick = editFallbacks;
 $("install-plugin").onclick = installPlugin;
+for (const view of ["installed", "catalog", "claude"]) {
+  $(`plugins-${view}-tab`).onclick = () => showPluginView(view);
+}
+$("plugin-catalog-search").oninput = renderPluginCatalog;
+$("plugin-catalog-category").onchange = renderPluginCatalog;
+$("refresh-claude-plugins").onclick = () => loadPluginView("claude");
 $("add-mcp").onclick = () => mcpDialog();
 $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state,
+const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin,
   changed() { state.commandsKey = ""; void loadCommands(); },
 });
 $("import-skill").onclick = importSkill;

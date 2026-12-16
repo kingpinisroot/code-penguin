@@ -348,15 +348,33 @@
       </section>
       <section id="plugins" class="view sheet" aria-labelledby="plugins-title" hidden>
         <fieldset id="plugin-controls" class="sheet-inner" aria-labelledby="plugins-title" disabled>
-          <div class="section-title section-actions">
-            <div><h1 id="plugins-title">Installed plugins</h1><p>Manage local packages, permissions and runtime access.</p></div>
-            <button id="install-plugin" type="button" class="primary">Install plugin…</button>
+          <div class="section-title"><h1 id="plugins-title">Plugins</h1><p>Discover plugins and manage their permissions and runtime access.</p></div>
+          <nav class="row-actions plugin-views" aria-label="Plugin views">
+            <button type="button" id="plugins-installed-tab" aria-pressed="true" aria-controls="plugins-installed">Installed</button>
+            <button type="button" id="plugins-catalog-tab" aria-pressed="false" aria-controls="plugins-catalog">Catalog</button>
+            <button type="button" id="plugins-claude-tab" aria-pressed="false" aria-controls="plugins-claude">Import from Claude Code</button>
+          </nav>
+          <div id="plugins-installed">
+            <div class="section-actions"><h2>Installed plugins</h2><button id="install-plugin" type="button" class="primary">Install plugin…</button></div>
+            <div id="plugin-list"></div>
+            <details class="section-block">
+              <summary>Built-in tools</summary>
+              <div id="builtin-tools"></div>
+            </details>
           </div>
-          <div id="plugin-list"></div>
-          <details class="section-block">
-            <summary>Built-in tools</summary>
-            <div id="builtin-tools"></div>
-          </details>
+          <div id="plugins-catalog" hidden>
+            <div class="row-actions">
+              <label>Search <input id="plugin-catalog-search" type="search" placeholder="Find a plugin"></label>
+              <label>Category <select id="plugin-catalog-category" disabled></select></label>
+            </div>
+            <p id="plugin-catalog-status" role="status"></p>
+            <div id="plugin-catalog-list" class="plugin-grid"></div>
+          </div>
+          <div id="plugins-claude" hidden>
+            <div class="section-actions"><h2>Local Claude Code plugins</h2><button id="refresh-claude-plugins" type="button">Refresh</button></div>
+            <p id="plugin-claude-status" role="status"></p>
+            <div id="plugin-claude-list" class="plugin-grid"></div>
+          </div>
         </fieldset>
       </section>
       <section id="agents" class="view sheet" aria-labelledby="agents-title" hidden>
