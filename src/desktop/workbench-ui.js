@@ -145,7 +145,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     }
   }
   toggle.onclick = () => setOpen(panel.hidden);
-  $("workbench-close").onclick = () => setOpen(false);
+  $("workbench-collapse").onclick = $("workbench-close").onclick = () => setOpen(false);
   tabs.forEach((tab, index) => {
     tab.onclick = () => activate(tab.id.slice(4));
     tab.onkeydown = (event) => {
@@ -219,7 +219,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
         try {
           if (desktop?.copyCode) await desktop.copyCode(path);
           else await navigator.clipboard.writeText(path);
-          notice("Workspace-relative path copied.");
+          notice("Workspace-relative path copied.", "success");
         } catch { notice("Could not copy the path."); }
       });
     }
@@ -492,7 +492,10 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
 }
 
 function installSplitter(panel, handle, layout) {
-  let preferred = Number(sessionStorage.getItem("workbench-width")) || 440;
+  const defaultWidth = 440;
+  let preferred = Number(sessionStorage.getItem("workbench-width")) || defaultWidth;
+  try { preferred = Number(localStorage.getItem("workbench-width")) || preferred; } catch { /* Storage can be disabled. */ }
+  handle.title = "Drag to resize · Double-click to reset";
   let offset = 0;
   function resize(value = preferred) {
     const max = innerWidth <= 1024 ? innerWidth : innerWidth - 246 - 430;
@@ -507,7 +510,12 @@ function installSplitter(panel, handle, layout) {
   function save() {
     preferred = Number(handle.ariaValueNow);
     sessionStorage.setItem("workbench-width", String(preferred));
+    try { localStorage.setItem("workbench-width", String(preferred)); } catch { /* Keep this window's preference. */ }
   }
+  handle.ondblclick = () => {
+    resize(defaultWidth);
+    save();
+  };
   handle.onpointerdown = (event) => {
     if (event.button !== 0) return;
     offset = panel.getBoundingClientRect().left - event.clientX;
@@ -715,6 +723,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   url.onfocus = () => url.select();
   url.onkeydown = (event) => {
     if (event.key === "Escape") {
+      event.preventDefault();
       url.value = currentUrl;
       url.blur();
     }
@@ -730,7 +739,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   function covered() {
     return nativeMenu || document.hidden || $("workbench").hidden || $("panel-browser").hidden ||
       $("workbench").classList.contains("resizing") || Boolean(document.querySelector("dialog[open]")) || $("sidebar").classList.contains("open") ||
-      menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], #alert:not([hidden])") ||
+      menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], details.artifact-menu[open], #alert:not([hidden])") ||
       ((innerWidth <= 1024 || $("workbench").classList.contains("browser-fullscreen")) && ($("approval")?.childElementCount ?? 0) > 0);
   }
   function hide() {
@@ -772,6 +781,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
     if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });
+  observer.observe($("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
   observer.observe($("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
   document.addEventListener("visibilitychange", layout);
   window.addEventListener("pagehide", () => {

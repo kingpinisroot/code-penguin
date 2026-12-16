@@ -686,10 +686,18 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     await evaluate(`(() => { const mode = document.querySelector("#reasoning-mode");
       mode.value = "low"; mode.dispatchEvent(new Event("change")); })()`);
     await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "low" && !document.querySelector("#reasoning-mode").disabled`), "saved low effort");
-    await evaluate(`document.querySelector('[aria-label="Edit this message"]').click();
-      document.querySelector('#dialog-form textarea[name="content"]').value = "Edited in this chat.";
-      document.querySelector("#dialog-form").requestSubmit();`);
+    await evaluate(`document.querySelector('[aria-label="Edit this message"]').click()`);
+    await waitFor(() => evaluate(`Boolean(document.querySelector("#editing-message textarea[name=content]")) &&
+      document.querySelector("#editing-message").closest(".message.user") ===
+        document.querySelector('[aria-label="Edit this message"]').closest(".message.user") &&
+      document.activeElement === document.querySelector("#editing-message textarea")`), "inline message editor");
+    await evaluate(`(() => {
+      const form = document.querySelector("#editing-message");
+      form.querySelector('textarea[name="content"]').value = "Edited in this chat.";
+      form.requestSubmit();
+    })()`);
     await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled &&
+      !document.querySelector("#editing-message") &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
       document.querySelector(".message.assistant .assistant-response > .chat-text")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
@@ -830,7 +838,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await mention("@note", "Filenote.txt");
     await waitFor(async () => (await pending()).includes("note.txt"), "file mention attached");
     await click('#pending-attachments button[aria-label="Remove note.txt"]');
-    await mention("@Other", "Conversation excerptOther chat");
+    await mention("@Other", "Chat excerptOther chat");
     await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent.includes("Reference from Other chat")`), "reference picker");
     assert.ok(await evaluate(`document.querySelector(".excerpt-choice input:checked") !== null`));
     await click("#confirm");
@@ -1408,7 +1416,8 @@ test("right workbench previews files and both Git columns and keeps native brows
       q("#browser-fullscreen use").getAttribute("href") === "#i-minimize" &&
       getComputedStyle(q("#browser-fullscreen svg")).transform === "none" &&
       getComputedStyle(q("#browser-go svg")).transform !== "none"`));
-    await evaluate(`window.escapeKey = () => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await evaluate(`window.escapeKey = () => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       q("#browser-url").focus(); escapeKey(); q("#model-picker").open = true; escapeKey()`);
     assert.ok(await evaluate('!q("#model-picker").open && q("#workbench").classList.contains("browser-fullscreen")'));
     await evaluate("escapeKey()");
@@ -2825,9 +2834,19 @@ test("Sidechat streams, stops and clears independently of a running chat across 
 
 test("global Enter submits one ready draft and respects menus, IME, editors and Shift", threadBrowser, async t => {
   const { evaluate, until, send } = await threadPage(t, async create => { await create("Keyboard"); });
-  await evaluate(`window.count=0; q("#composer").addEventListener("submit", e=>{
-      e.stopImmediatePropagation(); e.preventDefault(); count++;
-    },true);
+  await evaluate(`window.runs=0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path !== "/api/run") return originalFetch(path, options);
+      runs++;
+      return new Response(new ReadableStream({ start(controller) {
+        const emit = (type, data) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        emit("started", { id: "keyboard-run" });
+        emit("message", { role: "user", content: "Valid draft" });
+        emit("finished", { code: 0, stopped: false });
+        controller.close();
+      } }));
+    };
     window.enter=(node, options={})=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true,...options}));
     enter(document.body);
     q("#prompt").value="Valid draft"; q("#prompt").dispatchEvent(new Event("input"))`);
@@ -2840,10 +2859,418 @@ test("global Enter submits one ready draft and respects menus, IME, editors and 
     q("#model-picker").open=true; enter(document.body); q("#model-picker").open=false;
     q("#dialog").showModal(); enter(document.body); q("#dialog").close(); q("#prompt").focus();`);
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", text: "\r", code: "Enter", modifiers: 8, windowsVirtualKeyCode: 13 });
-  assert.equal(await evaluate('count'), 0);
+  assert.equal(await evaluate('runs'), 0);
   assert.match(await evaluate('q("#prompt").value'), /\n/);
   assert.equal(await evaluate('q("#prompt").blur();enter(document.body)'), false);
-  assert.equal(await evaluate('count'), 1);
+  await until('runs === 1 && !q("#runtime").disabled');
+  await delay(100);
+  assert.equal(await evaluate('runs'), 1);
+});
+
+test("send action verbs and modifier keys choose Send, Queue, Steer and after-run", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Steering verbs"); });
+  await evaluate(`q(".session").click();
+    window.steerCalls = [];
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path === "/api/steer") {
+        const body = JSON.parse(options.body);
+        steerCalls.push(body);
+        return Response.json({ delivery: "queued", guidanceId: "g-" + steerCalls.length,
+          mode: body.mode ?? "queue", text: body.text });
+      }
+      if (path !== "/api/run") return originalFetch(path, options);
+      return new Response(new ReadableStream({ start(controller) {
+        window.emitRun = (type, data) => controller.enqueue(new TextEncoder().encode(
+          JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.closeRun = () => controller.close();
+        emitRun("started", { id: "verb-run", guidance: { mode: "queued" } });
+        emitRun("steer_ready", {});
+        emitRun("message", { role: "user", content: "Hold the run" });
+      } }));
+    };`);
+  await until('q("#breadcrumb").textContent === "Steering verbs" && !q("#runtime").disabled');
+  assert.equal(await evaluate('q("#send-label").textContent'), "Send");
+  assert.equal(await evaluate('q("#send").getAttribute("aria-keyshortcuts")'), "Enter");
+  assert.equal(await evaluate('q("#send-hint").innerText'), "Enter to send · / for commands");
+
+  await evaluate('q("#prompt").value = "Hold the run"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()');
+  await until('q("#send-label").textContent === "Queue" && q("#send-hint").innerText.includes("Steer")');
+  assert.equal(await evaluate('q("#send").getAttribute("aria-keyshortcuts")'), "Enter Control+Enter Meta+Enter Alt+Enter");
+  assert.ok(await evaluate(`(() => {
+    const hint = q("#send-hint");
+    return [...hint.querySelectorAll("kbd")].map(node => node.textContent).join("|") === "Enter|Ctrl+Enter|Alt+Enter" &&
+      hint.innerText.includes("queue guidance for the next step") &&
+      hint.innerText.includes("Ctrl+Enter Steer") && hint.innerText.includes("Alt+Enter Queue after run");
+  })()`));
+
+  await evaluate(`q("#prompt").value = "Queue this"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))`);
+  await until('steerCalls.length === 1 && !q("#prompt").value');
+  assert.deepEqual(await evaluate("steerCalls[0]"), { id: "verb-run", text: "Queue this" });
+
+  await evaluate(`q("#prompt").value = "Steer this"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }))`);
+  await until('steerCalls.length === 2 && !q("#prompt").value');
+  assert.deepEqual(await evaluate("steerCalls[1]"), { id: "verb-run", text: "Steer this", mode: "steer" });
+
+  await evaluate(`q("#prompt").value = "After this"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, cancelable: true }))`);
+  await until('q("#guidance").textContent.includes("After this") && q("#guidance").textContent.includes("Queued for after this run")');
+  assert.equal(await evaluate("steerCalls.length"), 2);
+  assert.equal(await evaluate('q("#prompt").value'), "");
+
+  await evaluate('emitRun("finished", { code: 0, stopped: true }); closeRun()');
+  await until('!q("#runtime").disabled && q("#send-label").textContent === "Send"');
+  assert.equal(await evaluate('q("#send-hint").innerText'), "Enter to send · / for commands");
+});
+
+test("optimistic sends become failure cards that retry, edit, discard and protect drafts", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Delivery"); });
+  await evaluate(`q(".session").click();
+    window.runRequests = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path !== "/api/run") return originalFetch(path, options);
+      runRequests++;
+      return new Response(new ReadableStream({ start(controller) {
+        window.emitRun = (type, data) => controller.enqueue(new TextEncoder().encode(
+          JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.closeRun = () => controller.close();
+      } }));
+    };`);
+  await until('q("#breadcrumb").textContent === "Delivery" && !q("#runtime").disabled');
+  const send = text => evaluate(`q("#prompt").value = ${JSON.stringify(text)};
+    q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()`);
+
+  await send("Unsent note");
+  await until('runRequests === 1 && typeof window.emitRun === "function"');
+  assert.ok(await evaluate(`q(".message.user.optimistic")?.textContent.includes("Unsent note") &&
+    q(".message.user.optimistic small")?.textContent === "Sending…"`));
+  await evaluate(`emitRun("started", { id: "failed-run" }); emitRun("error", "Provider rejected the request");
+    emitRun("finished", { code: 1, stopped: false }); closeRun()`);
+  await until(`q(".message.user.send-failure")?.textContent.includes("Message not sent") && !q("#runtime").disabled`);
+  const failure = await evaluate(`(() => {
+    const node = q(".message.user.send-failure");
+    return {
+      title: node.querySelector("strong").textContent,
+      body: node.querySelector("p").textContent,
+      error: node.querySelector("small").textContent,
+      actions: [...node.querySelectorAll(".row-actions button")].map(button => button.textContent),
+      optimistic: Boolean(q(".message.user.optimistic")),
+      prompt: q("#prompt").value,
+      alertHidden: q("#alert").hidden,
+      alertRole: q("#alert").getAttribute("role"),
+      alertText: q("#alert span").textContent,
+      errorToast: Boolean(q("#toasts .toast[data-severity=error]")),
+    };
+  })()`);
+  assert.match(failure.error, /Provider rejected the request/);
+  assert.deepEqual({ ...failure, error: undefined }, {
+    title: "Message not sent", body: "Unsent note", error: undefined,
+    actions: ["Retry", "Edit", "Discard"], optimistic: false, prompt: "Unsent note",
+    alertHidden: false, alertRole: "alert", alertText: "Provider rejected the request", errorToast: false,
+  });
+
+  await evaluate(`[...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Edit").click()`);
+  await until('!q(".message.user.send-failure") && q("#prompt").value === "Unsent note" && document.activeElement === q("#prompt")');
+  assert.equal(await evaluate("runRequests"), 1);
+  assert.equal(await evaluate('q("#alert").hidden'), true);
+
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+  await send("Unsent note");
+  await until('runRequests === 2');
+  await evaluate(`emitRun("started", { id: "failed-run-2" }); emitRun("error", "Still offline");
+    emitRun("finished", { code: 1, stopped: false }); closeRun()`);
+  await until(`q(".message.user.send-failure")?.textContent.includes("Still offline") && !q("#runtime").disabled`);
+  await evaluate(`q("#prompt").value = "Keep my new draft"; q("#prompt").dispatchEvent(new Event("input"));
+    [...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Retry").click()`);
+  await until(`q("#toasts .toast[data-severity=warning]")?.textContent.includes("Save or send your current draft before restoring this message.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=warning] use")?.getAttribute("href") === "#i-warning" &&
+    Boolean(q(".message.user.send-failure")) && q("#prompt").value === "Keep my new draft" && runRequests === 2`));
+
+  await evaluate(`q("#prompt").value = "Unsent note"; q("#prompt").dispatchEvent(new Event("input"));
+    [...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Retry").click()`);
+  await until(`runRequests === 3 && q(".message.user.optimistic")?.textContent.includes("Unsent note") && !q(".message.user.send-failure")`);
+  await evaluate(`emitRun("started", { id: "retry-run" }); emitRun("message", { role: "user", content: "Unsent note" });
+    emitRun("finished", { code: 0, stopped: false }); closeRun()`);
+  await until('!q("#runtime").disabled');
+  assert.equal(await evaluate('q(".message.user.send-failure") === null && q("#prompt").value === ""'), true);
+
+  await send("Discard me");
+  await until('runRequests === 4');
+  await evaluate(`emitRun("started", { id: "discard-run" }); emitRun("error", "Nope");
+    emitRun("finished", { code: 1, stopped: false }); closeRun()`);
+  await until(`q(".message.user.send-failure")?.textContent.includes("Discard me") && !q("#runtime").disabled`);
+  await evaluate(`[...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Discard").click()`);
+  await until('!q(".message.user.send-failure") && q("#prompt").value === ""');
+  assert.equal(await evaluate("runRequests"), 4);
+});
+
+test("mention and slash palettes preserve selection and match loose subsequences", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async (create, { workspace }) => {
+    await writeFile(join(workspace, "alpha.ts"), "alpha");
+    await writeFile(join(workspace, "alpine.ts"), "alpine");
+    await create("Zed");
+  });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Zed" && !q("#runtime").disabled');
+  const prompt = value => evaluate(`(() => {
+    const input = q("#prompt");
+    input.value = ${JSON.stringify(value)};
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  const mentionSelected = () => evaluate(`q("#mention-palette .mention-item[aria-selected=true] span")?.textContent`);
+
+  await prompt("@a");
+  await until(`q("#mention-palette")?.textContent.includes("alpha.ts") && q("#mention-palette")?.textContent.includes("alpine.ts")`);
+  const files = await evaluate(`[...document.querySelectorAll("#mention-palette .mention-item span")].map(node => node.textContent)`);
+  assert.equal(await mentionSelected(), files[0]);
+  await evaluate(`window.mentionFetches = 0; window.mentionOrder = ${JSON.stringify(files)};
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (String(path).startsWith("/api/mentions?")) {
+        mentionFetches++;
+        const query = new URL(String(path), location.origin).searchParams.get("q") ?? "";
+        const matched = query === "apha" ? ["alpha.ts"] : [...mentionOrder].reverse();
+        return Promise.resolve(Response.json({ files: matched }));
+      }
+      return originalFetch(path, options);
+    };`);
+  await prompt("@al");
+  await until(`window.mentionFetches > 0 && q("#mention-palette .mention-item span")?.textContent === "alpine.ts"`);
+  assert.equal(await mentionSelected(), files[0]);
+  await prompt("@apha");
+  await until(`window.mentionFetches > 1 && q("#mention-palette").textContent.includes("alpha.ts")`);
+  assert.equal(await mentionSelected(), "alpha.ts");
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+
+  await prompt("/");
+  await until('!q("#slash-palette").hidden && q("#slash-palette .slash-item")');
+  await evaluate(`(() => {
+    const input = q("#prompt");
+    const selected = () => q("#slash-palette .slash-item[aria-selected=true] .slash-name")?.textContent;
+    for (let index = 0; index < 20 && selected() !== "/compact"; index++) {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    }
+  })()`);
+  assert.equal(await evaluate(`q("#slash-palette .slash-item[aria-selected=true] .slash-name").textContent`), "/compact");
+  await prompt("/c");
+  assert.equal(await evaluate(`q("#slash-palette .slash-item[aria-selected=true] .slash-name").textContent`), "/compact");
+  await prompt("/cmpt");
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#slash-palette .slash-item .slash-name")].map(node => node.textContent)`),
+    ["/compact"]);
+  assert.equal(await evaluate(`q("#slash-palette .slash-item[aria-selected=true] .slash-name").textContent`), "/compact");
+});
+
+test("shortcut sheet documents the central keymap and restores focus", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Shortcuts"); });
+  await evaluate(`q("#shortcuts-open").focus();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true, cancelable: true }));`);
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Keyboard shortcuts"');
+  const sheet = await evaluate(`(() => {
+    const nodes = [...q("#dialog-body .shortcut-list").children];
+    const rows = [];
+    for (let index = 0; index < nodes.length; index += 2) rows.push([nodes[index].textContent, nodes[index + 1].textContent]);
+    return {
+      rows,
+      description: q("#dialog-body p.muted")?.textContent,
+      confirm: q("#confirm").textContent,
+      cancelHidden: q("#cancel").hidden,
+    };
+  })()`);
+  assert.deepEqual(sheet.rows, [
+    ["Ctrl+N", "New chat"],
+    ["Ctrl+K", "Search chats"],
+    ["Ctrl+P", "Quick Open"],
+    ["?", "Keyboard shortcuts"],
+    ["Enter", "Send or use the selected run action"],
+    ["Ctrl+Enter", "Switch between Queue and Steer for this message"],
+    ["Alt+Enter", "Queue after run"],
+    ["Shift+Enter", "Insert a line break"],
+    ["Escape", "Close the active menu, dialog or workbench"],
+  ]);
+  assert.equal(sheet.description, "Run shortcuts depend on the active runtime and chat settings.");
+  assert.equal(sheet.confirm, "Done");
+  assert.equal(sheet.cancelHidden, true);
+  assert.ok(await evaluate(`q("#new").getAttribute("aria-keyshortcuts") === "Control+n Meta+n" &&
+    q("#new").title === "New chat (Ctrl+N)" &&
+    q("#search").getAttribute("aria-keyshortcuts") === "Control+k Meta+k" &&
+    q(".chat-search kbd").textContent === "Ctrl+K" &&
+    q("#quick-open").getAttribute("aria-keyshortcuts") === "Control+p Meta+p" &&
+    q("#shortcuts-open").getAttribute("aria-keyshortcuts") === "?" &&
+    q("#shortcuts-open").title === "Keyboard shortcuts (?)"`));
+  await evaluate('q("#confirm").focus(); q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(await evaluate('document.activeElement === q("#shortcuts-open")'), true);
+
+  await evaluate(`q("#prompt").focus();
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true, cancelable: true }));`);
+  assert.equal(await evaluate('q("#dialog").open'), false);
+
+  await evaluate(`q("#workbench-toggle").click(); q("#prompt").blur();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));`);
+  await until('q("#workbench").hidden');
+  assert.equal(await evaluate('document.activeElement === q("#workbench-toggle")'), true);
+});
+
+test("message actions persist with quote, revert and inline editing", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const chat = await create("Actions");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Original question" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Original answer." });
+  });
+  const open = async () => {
+    await until(`document.querySelector(".session")`);
+    await evaluate('q(".session").click()');
+    await until(`q("#breadcrumb").textContent === "Actions" && q(".message.user") && q(".message.assistant .assistant-response")`);
+  };
+  await open();
+  const actions = () => evaluate(`({
+    user: [...document.querySelectorAll(".message.user [data-message-action]")].map(button =>
+      [button.dataset.messageAction, button.getAttribute("aria-label"), button.title]),
+    assistant: [...document.querySelectorAll(".message.assistant [data-message-action]")].map(button =>
+      [button.dataset.messageAction, button.getAttribute("aria-label"), button.title]),
+    runActions: [...document.querySelectorAll(".message.assistant [data-run-action]")].map(button => button.dataset.runAction),
+  })`);
+  const original = await actions();
+  assert.deepEqual(original.user, [
+    ["edit", "Edit this message", "Edit this message"],
+    ["quote", "Quote in reply", "Quote in reply"],
+    ["revert", "Revert from this message", "Revert from this message"],
+    ["fork", "Start new session with this message", "Fork chat from this message"],
+  ]);
+  assert.deepEqual(original.assistant, [
+    ["quote", "Quote in reply", "Quote in reply"],
+    ["regenerate", "Regenerate this response", "Regenerate this response"],
+    ["fork", "Start new session with this message", "Fork chat from this message"],
+  ]);
+  assert.deepEqual(original.runActions, ["regenerate", "fork"]);
+
+  await evaluate(`q('.message.assistant [data-message-action="quote"]').click()`);
+  assert.equal(await evaluate('q("#prompt").value'), "> Original answer.\n\n");
+  assert.equal(await evaluate('document.activeElement === q("#prompt")'), true);
+  await evaluate(`q("#prompt").value = "x".repeat(47990); q("#prompt").dispatchEvent(new Event("input"));
+    q('.message.assistant [data-message-action="quote"]').click()`);
+  await until(`q("#toasts .toast[data-severity=warning]")?.textContent.includes("This quote would exceed the message limit.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=warning] use")?.getAttribute("href") === "#i-warning" &&
+    q("#prompt").value.length === 47990`));
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+
+  await evaluate(`q('.message.user [data-message-action="edit"]').click()`);
+  await until(`Boolean(q("#editing-message")) && document.activeElement === q("#editing-message textarea")`);
+  const editor = await evaluate(`(() => {
+    const form = q("#editing-message");
+    return {
+      insideUser: form.closest(".message.user") === q('.message.user [data-message-action="edit"]').closest(".message.user"),
+      value: form.querySelector("textarea").value,
+      text: form.textContent,
+      buttons: [...form.querySelectorAll(".row-actions button")].map(button => [button.textContent, button.className]),
+    };
+  })()`);
+  assert.equal(editor.insideUser, true);
+  assert.equal(editor.value, "Original question");
+  assert.match(editor.text, /1 later message will be replaced\. Fork as a branch to keep them\. Sending starts a new model run\./);
+  assert.deepEqual(editor.buttons, [["Cancel", ""], ["Fork and send", ""], ["Send edited message", "primary"]]);
+  await evaluate('q("#prompt").value = "Another draft"; q("#prompt").dispatchEvent(new Event("input"))');
+  assert.ok(await evaluate(`q("#send").disabled && q("#send-reason").textContent === "Finish editing your message first."`));
+  await evaluate(`q("#editing-message textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+  await until(`!q("#editing-message") && document.activeElement === q('.message.user [data-message-action="edit"]')`);
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+  await evaluate(`q('.message.user [data-message-action="edit"]').click()`);
+  await until(`Boolean(q("#editing-message"))`);
+  await evaluate(`[...document.querySelectorAll("#editing-message .row-actions button")].find(button => button.textContent === "Cancel").click()`);
+  await until(`!q("#editing-message") && document.activeElement === q('.message.user [data-message-action="edit"]')`);
+
+  await evaluate(`q('.message.user [data-message-action="revert"]').click()`);
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Revert chat?"');
+  assert.ok(await evaluate(`q("#dialog-body").textContent.includes("Hide this message and all later messages. Workspace files stay unchanged.") &&
+    [...document.querySelectorAll("#dialog-body select[name=eventIndex] option")].some(option => option.textContent === "You · Original question") &&
+    q("#confirm").textContent === "Revert messages"`));
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+
+  await send("Page.reload");
+  await until('!window.q && document.querySelector(".session")');
+  await evaluate(`window.q = s => document.querySelector(s); void 0`);
+  await open();
+  assert.deepEqual(await actions(), original);
+});
+
+test("chat menu entries are unified between the titlebar and session rows", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First chat");
+    await create("Second chat");
+  });
+  await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.textContent.includes("First chat")).click()`);
+  await until('q("#breadcrumb").textContent === "First chat" && !q("#chat-actions").hidden');
+  const entries = selector => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)} + " .action-menu [data-chat-action]")].map(button => ({
+    id: button.dataset.chatAction,
+    label: button.textContent.trim(),
+    icon: button.querySelector("use")?.getAttribute("href"),
+    runSafe: button.hasAttribute("data-run-safe"),
+    danger: button.classList.contains("danger"),
+    disabled: button.disabled,
+  }))`);
+  const header = await entries("#chat-actions");
+  await evaluate(`q('.session-row[aria-current="true"] .session-menu').open = true`);
+  const row = await entries('.session-row[aria-current="true"] .session-menu');
+  assert.deepEqual(row, header);
+  const ids = header.map(entry => entry.id);
+  for (const id of ["rename", "thread-manage", "usage-open", "pin-chat", "read-chat", "fork-chat", "export", "archive-chat", "delete"]) {
+    assert.ok(ids.includes(id), id);
+  }
+  assert.equal(header.find(entry => entry.id === "delete").danger, true);
+  assert.equal(header.find(entry => entry.id === "pin-chat").label, "Pin chat");
+
+  await evaluate(`q('.session-row[aria-current="true"] .session-menu [data-chat-action="pin-chat"]').click()`);
+  await until(`[...document.querySelectorAll("#chat-actions .action-menu [data-chat-action=pin-chat]")].some(button => button.textContent.includes("Unpin chat"))`);
+  const headerPinned = await entries("#chat-actions");
+  const rowPinned = await entries('.session-row[aria-current="true"] .session-menu');
+  assert.deepEqual(rowPinned, headerPinned);
+  assert.equal(headerPinned.find(entry => entry.id === "pin-chat").label, "Unpin chat");
+  assert.ok(await evaluate(`q(".session-row").dataset.sessionId === q('.session-row[aria-current="true"]').dataset.sessionId &&
+    q(".session-row .session").textContent.includes("First chat") &&
+    document.activeElement === q('.session-row[aria-current="true"] .session-menu summary')`));
+});
+
+test("notices keep errors in the alert and route status messages to severity toasts", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Notices"); }, {
+    get: () => ({ defaults: { enterToSend: true, duringRunMode: "queue", queueAfterRun: true } }),
+    keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate(`q("[data-view=settings]").click(); q('[data-settings="interface"]').click();
+    q("#composer-settings").requestSubmit()`);
+  await until(`q("#toasts .toast[data-severity=success]")?.textContent.includes("Chat input settings saved.")`);
+  assert.ok(await evaluate(`q("#alert").hidden && q("#alert span").textContent === "Chat input settings saved." &&
+    q("#toasts").getAttribute("role") === "status" && q("#toasts").getAttribute("aria-live") === "polite" &&
+    q("#toasts .toast[data-severity=success] use")?.getAttribute("href") === "#i-check"`));
+
+  await evaluate(`q("[data-view=chat]").click(); q(".session").click();`);
+  await until('q("#breadcrumb").textContent === "Notices" && !q("#runtime").disabled');
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path !== "/api/run") return originalFetch(path, options);
+      return new Response(new ReadableStream({ start(controller) {
+        const emit = (type, data) => controller.enqueue(new TextEncoder().encode(
+          JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        emit("started", { id: "notice-run" });
+        emit("command_result", { message: "Command result ready.", name: "goal" });
+        emit("finished", { code: 0, stopped: false });
+        controller.close();
+      } }));
+    };
+    q("#prompt").value = "/goal"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit();`);
+  await until(`q("#toasts .toast[data-severity=info]")?.textContent.includes("Command result ready.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=info] use")?.getAttribute("href") === "#i-chat"`));
+  await until('!q("#runtime").disabled');
+
+  await evaluate(`q("#prompt").value = "After run draft"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, cancelable: true }));`);
+  await until(`q("#toasts .toast[data-severity=warning]")?.textContent.includes("Queue after run requires an active chat and follow-ups enabled in Settings.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=warning] use")?.getAttribute("href") === "#i-warning" &&
+    q("#prompt").value === "After run draft" && q("#alert").hidden`));
 });
 
 test("compact display rows pair Codex commands by ID and explain browser screenshots", threadBrowser, async t => {
@@ -3585,7 +4012,7 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
     await until(`!q("#runtime").disabled && q("#run-note").innerText.includes("${label}")`);
     assert.notEqual(await evaluate('q("#run-status").innerText'), "Completed");
   }
-  assert.deepEqual(await evaluate('Array.from(q("#run-note").querySelectorAll("button"),b=>b.textContent)'), ["/compact","Fork","New chat"]);
+  assert.deepEqual(await evaluate('Array.from(q("#run-note").querySelectorAll("button"),b=>b.textContent)'), ["Compact","Fork","New chat"]);
   await evaluate('submit("Too many")');
   await until('q("#run-note").textContent.includes("Up to 3 conversations") && !q("#runtime").disabled');
   assert.equal(await evaluate('q("#prompt").value'), "Too many");
@@ -4636,6 +5063,8 @@ test("steer mode settings, configured MCP icons, and full collapsible subagent c
     form.requestSubmit();
   })()`);
   await until('q("#alert span")?.textContent === "Chat input settings saved."');
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=success]")?.textContent.includes("Chat input settings saved.") &&
+    q("#toasts .toast[data-severity=success] use")?.getAttribute("href") === "#i-check"`));
   assert.equal(saved.some((p) => p.kind === "composer" && p.duringRunMode === "steer" &&
     (p.queueAfterRun === true || p.queueAfterRun === "true")), true);
 

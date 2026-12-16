@@ -18,6 +18,8 @@
       <symbol id="i-minimize" data-tabler="outline/arrows-minimize" viewBox="0 0 24 24"><path d="M5 9l4 0l0 -4" /><path d="M3 3l6 6" /><path d="M5 15l4 0l0 4" /><path d="M3 21l6 -6" /><path d="M19 9l-4 0l0 -4" /><path d="M15 9l6 -6" /><path d="M19 15l-4 0l0 4" /><path d="M15 15l6 6" /></symbol>
       <symbol id="i-copy" data-tabler="outline/copy" viewBox="0 0 24 24"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667l0 -8.666" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol>
       <symbol id="i-edit" data-tabler="outline/pencil" viewBox="0 0 24 24"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" /><path d="M13.5 6.5l4 4" /></symbol>
+      <symbol id="i-quote" viewBox="0 0 24 24"><path d="M5 6h6v7l-4 5H5l3-6H5zM15 6h6v7l-4 5h-2l3-6h-3z"/></symbol>
+      <symbol id="i-revert" viewBox="0 0 24 24"><path d="M9 5l-5 5 5 5M4 10h10a6 6 0 0 1 0 12h-2"/></symbol>
       <symbol id="i-fork" data-tabler="outline/git-branch" viewBox="0 0 24 24"><path d="M5 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M5 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M15 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M7 8l0 8" /><path d="M9 18h6a2 2 0 0 0 2 -2v-5" /><path d="M14 14l3 -3l3 3" /></symbol>
       <symbol id="i-regenerate" data-tabler="outline/refresh" viewBox="0 0 24 24"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></symbol>
       <symbol id="i-reason" data-tabler="outline/brain" viewBox="0 0 24 24"><path d="M15.5 13a3.5 3.5 0 0 0 -3.5 3.5v1a3.5 3.5 0 0 0 7 0v-1.8" /><path d="M8.5 13a3.5 3.5 0 0 1 3.5 3.5v1a3.5 3.5 0 0 1 -7 0v-1.8" /><path d="M17.5 16a3.5 3.5 0 0 0 0 -7h-.5" /><path d="M19 9.3v-2.8a3.5 3.5 0 0 0 -7 0" /><path d="M6.5 16a3.5 3.5 0 0 1 0 -7h.5" /><path d="M5 9.3v-2.8a3.5 3.5 0 0 1 7 0v10" /></symbol>
@@ -157,10 +159,10 @@
           <button data-view="plugins"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Plugins</span></button>
         </nav>
         <div class="history">
-          <div class="rail-label thread-rail">Conversations<button id="thread-picker-open" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse</button></div>
+          <div class="rail-label thread-rail">Chats<button id="thread-picker-open" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse chats</button></div>
           <label class="chat-search">
             <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
-            <span class="sr-only">Search chats</span><input id="search" type="search" placeholder="Search chats" aria-controls="sessions">
+            <span class="sr-only">Search chats</span><input id="search" type="search" placeholder="Search chats" aria-controls="sessions"><kbd aria-hidden="true"></kbd>
           </label>
           <div id="sessions" role="region" aria-label="Saved conversations" tabindex="0"></div>
         </div>
@@ -176,14 +178,14 @@
     <main>
       <header class="titlebar">
         <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-panel"></use></svg></button>
-        <div class="trail"><button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg> Chat</button><span id="area">Chat</span><span id="breadcrumb"></span></div>
+        <div class="trail"><button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg> Chat</button><span id="area" role="heading" aria-level="1">Chat</span><span id="breadcrumb"></span></div>
         <div class="titlebar-actions">
           <span id="run-timing" class="run-timing"></span>
           <span id="run-status"></span>
           <span id="action-announcement" class="sr-only" role="status" aria-atomic="true"></span>
           <span id="response-announcement" class="sr-only" role="status" aria-atomic="true"></span>
           <details id="chat-actions" hidden>
-            <summary class="icon" aria-label="Conversation actions" title="Conversation actions"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></summary>
+            <summary class="icon" aria-label="Chat options" title="Chat options"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></summary>
             <div class="action-menu">
               <button id="thread-manage" data-session-control data-run-safe class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Chat details</button>
               <button id="usage-open" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-usage"></use></svg>View usage</button>
@@ -196,7 +198,10 @@
           <button type="button" class="icon" id="workbench-toggle" title="Toggle workbench" aria-label="Toggle workbench" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg></button>
         </div>
       </header>
-      <div id="alert" role="status" hidden><span></span><button aria-label="Dismiss message"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+      <div class="notifications">
+        <div id="alert" role="alert" hidden><span></span><button aria-label="Dismiss message"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+        <div id="toasts" role="status" aria-live="polite"></div>
+      </div>
       <section id="chat" class="view chat" aria-label="Chat">
         <div id="branch-origin" class="branch-origin" hidden></div>
         <div id="scroll" class="chat-scroll" role="region" aria-label="Chat messages" tabindex="0">
@@ -221,6 +226,7 @@
           </div>
         </div>
         <div class="composer-wrap">
+          <button type="button" id="jump-latest" hidden>Jump to latest ↓</button>
           <div id="handoff-hint" class="muted" role="status" hidden></div>
           <div id="loaded-plugins" class="loaded-plugins" role="status" hidden></div>
           <div id="run-note" role="status" hidden></div>
@@ -238,10 +244,10 @@
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
-            <textarea aria-label="Message Code Penguin" id="prompt" placeholder="Message or run a task · / skills &amp; commands · @ plugins, files &amp; sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
-            <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Plugins, files and sessions" hidden></div>
+            <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Plugins, files and chats" hidden></div>
             <div id="code-composer" class="code-composer" role="dialog" aria-label="Insert code block" hidden>
               <div class="code-composer-head">
                 <label class="sr-only" for="code-composer-lang">Language</label>
@@ -277,7 +283,7 @@
                 <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
                 <details id="attachment-menu">
                   <summary aria-label="More attachment options" title="More attachment options"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></summary>
-                  <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button></div>
+                  <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button><small id="attachment-reason" hidden></small></div>
                 </details>
               </div>
               <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
@@ -303,9 +309,9 @@
                     </div>
                   </div>
                   <footer class="picker-foot">
-                    <button id="picker-permission" type="button" class="quiet-button">
+                    <button id="picker-permission" type="button" class="quiet-button" title="Open security settings">
                       <svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg>
-                      <span id="picker-permission-label">Custom</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-up"></use></svg></span>
+                      <span id="picker-permission-label">Custom</span> · Security settings
                     </button>
                   </footer>
                   <div class="picker-state" hidden>
@@ -335,11 +341,16 @@
                   </div>
                 </div>
               </details>
-              <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
-              <button id="stop" type="button" class="stop" aria-label="Stop run" title="Stop run" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-stop"></use></svg></button>
+              <button id="send" class="send" aria-label="Send message" title="Send message (Ctrl+Enter)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg><span id="send-label">Send</span></button>
+              <button id="stop" type="button" class="stop" aria-label="Stop run" title="Stop run" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-stop"></use></svg><span id="stop-label" hidden>Stopping…</span></button>
             </div>
           </form>
-          <div class="compose-meta"><span id="context-label">Context unavailable</span><span id="send-hint"></span></div>
+          <div class="compose-meta">
+            <span id="context-label">Context unavailable</span>
+            <span id="send-hint"></span>
+            <button type="button" id="shortcuts-open" class="quiet-button" aria-label="Keyboard shortcuts">?</button>
+            <span id="send-reason" hidden></span>
+          </div>
         </div>
       </section>
       <section id="files" class="view sheet" aria-labelledby="files-title" hidden>
@@ -351,7 +362,7 @@
             <div id="project-sources"></div>
           </section>
           <section class="section-block" aria-labelledby="attachments-title">
-            <div class="section-actions"><h2 id="attachments-title">Conversation sources</h2><button id="edit-attachments" type="button" disabled>Edit sources</button></div>
+            <div class="section-actions"><h2 id="attachments-title">Chat sources</h2><button id="edit-attachments" type="button" disabled>Edit sources</button></div>
             <p class="muted">Sources added here are available to the whole conversation.</p>
             <div id="chat-attachments"></div>
           </section>
@@ -646,7 +657,7 @@ SOFTWARE.</pre>
                 <p id="default-permission-note" class="muted">New chats inherit this default. You can override permissions for each chat in the composer.</p>
                 <p id="runtime-sandbox-summary" data-search="Saved sandbox policy" tabindex="-1"></p>
                 <p id="legacy-sandbox-policy" class="muted" hidden>Using the desktop isolation mode saved by an earlier release.</p>
-                <button id="settings-permissions" type="button">Open permissions for this chat</button>
+                <p id="settings-permissions" class="muted"></p>
               </section>
               <section class="section-block">
                 <h2>Project trust <span class="scope">Project</span></h2>
@@ -668,11 +679,12 @@ SOFTWARE.</pre>
       <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
     </dialog>
     <aside id="activity-panel" aria-label="Chat details" hidden>
-      <header><h2>Thread details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
+      <header><h2>Chat details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
     </aside>
     <aside id="workbench" aria-label="Workbench" hidden>
       <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" tabindex="0"></div>
       <div class="wb-top">
+        <button type="button" class="icon" id="workbench-collapse" title="Collapse workbench" aria-label="Collapse workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
         <div role="tablist" aria-label="Workbench">
           <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0" aria-label="Files" title="Files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use><use class="active-icon" href="#i-folder-active"></use></svg><span class="tab-label">Files</span></button>
           <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1" aria-label="Diffs" title="Diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg><span class="tab-label">Diffs</span></button>
@@ -686,12 +698,12 @@ SOFTWARE.</pre>
       </div>
       <div id="wb-watch" role="status" hidden></div>
       <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
-        <div class="wb-bar"><strong class="wb-heading">Conversation artifacts</strong><button id="artifact-refresh">Refresh</button><button id="artifact-new">New</button></div>
+        <div class="wb-bar"><strong class="wb-heading">Chat artifacts</strong><button id="artifact-refresh">Refresh</button><button id="artifact-new">New</button></div>
         <div id="artifact-status" role="status"></div>
         <div id="artifact-body" class="document-scroll"></div>
       </section>
       <section id="panel-drafts" role="tabpanel" aria-labelledby="tab-drafts" hidden>
-        <div class="wb-bar"><strong class="wb-heading">Project proposals</strong><button id="draft-refresh">Refresh</button></div>
+        <div class="wb-bar"><strong class="wb-heading">Memory Drafts</strong><button id="draft-refresh">Refresh</button></div>
         <div id="draft-status" role="status"></div>
         <div id="draft-body" class="document-scroll"></div>
       </section>

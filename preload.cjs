@@ -14,6 +14,18 @@ contextBridge.exposeInMainWorld("penguinDesktop", {
   copyCode: (text) => ipcRenderer.invoke("copy-code", text),
   showContextMenu: (options) => ipcRenderer.invoke("show-context-menu", options),
   onContextMenuAction: (callback) => ipcRenderer.on("context-menu-action", (_event, actionId) => callback(actionId)),
+  // A click on an OS notification (approval needed, run finished or failed):
+  // { kind, runId, sessionId, projectId }. Returns an unsubscribe function.
+  onFocusRun: (callback) => {
+    const listener = (_event, target) => callback({
+      kind: typeof target?.kind === "string" ? target.kind : "",
+      runId: typeof target?.runId === "string" ? target.runId : "",
+      sessionId: typeof target?.sessionId === "string" ? target.sessionId : null,
+      projectId: typeof target?.projectId === "string" ? target.projectId : null,
+    });
+    ipcRenderer.on("desktop:focus-run", listener);
+    return () => ipcRenderer.removeListener("desktop:focus-run", listener);
+  },
   // Workbench file actions (src/desktop/WORKBENCH_CONTRACT.md). Only a
   // project ID and a workspace-relative path cross to the main process.
   workbench: {

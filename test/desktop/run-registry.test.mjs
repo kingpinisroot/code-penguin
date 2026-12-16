@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { RUN_LIMITS, RunRegistry } from "../../src/desktop/run-registry.ts";
+import { RUN_LIMITS, RunEventLog, RunRegistry } from "../../src/desktop/run-registry.ts";
 
 const code = (fn) => { try { fn(); } catch (error) { return [error.status, error.code, error.details]; } return undefined; };
 
@@ -79,4 +79,75 @@ test("pause requests reach only runs that can pause", () => {
   assert.equal(runs.list().find(({ id }) => id === "chat").pauseRequested, true);
   runs.end("chat");
   assert.deepEqual(code(() => runs.requestPause("chat")), [409, "run_ended", undefined]);
+});
+
+test("run event logs number events, keep a bounded replay, flag gaps and broadcast unnumbered lines", () => {
+  let now = 1000;
+  const log = new RunEventLog({ events: 3, bytes: 100_000 }, () => now += 5);
+  const counts = [];
+  log.onSubscribers = (count) => counts.push(count);
+  const live = [];
+  let liveEnded = false;
+  const liveSink = {
+    write(line) { live.push(JSON.parse(line)); },
+    end() { liveEnded = true; },
+  };
+  assert.equal(log.attach(liveSink, 0, () => []), true);
+  assert.deepEqual(counts, [1]);
+  assert.equal(log.push("one", { a: 1 }), 1);
+  assert.equal(log.push("two", { b: 2 }, { b: "redacted" }), 2);
+  assert.equal(log.push("three", { c: 3 }), 3);
+  assert.equal(log.push("four", { d: 4 }), 4);
+  assert.equal(log.lastSeq, 4);
+  assert.equal(log.firstSeq, 2, "the oldest event beyond the bound is dropped");
+  // Live subscribers see the original payload; replay keeps the stored copy.
+  assert.deepEqual(live.map(({ type, data, seq }) => [type, data, seq]), [
+    ["one", { a: 1 }, 1], ["two", { b: 2 }, 2], ["three", { c: 3 }, 3], ["four", { d: 4 }, 4],
+  ]);
+  assert.equal(log.retains(1), false);
+  assert.equal(log.retains(2), true);
+  log.broadcast("ping", { seq: 4 });
+  const ping = live.at(-1);
+  assert.deepEqual(ping, { type: "ping", data: { seq: 4 }, at: now });
+  assert.equal("seq" in ping, false);
+  assert.equal(log.lastSeq, 4, "broadcast lines are not numbered or kept");
+
+  const replay = (after) => {
+    const lines = [];
+    const sink = {
+      write(line) { lines.push(JSON.parse(line)); },
+      end() {},
+    };
+    assert.equal(log.attach(sink, after, (range) => [
+      JSON.stringify({ type: "attached", data: { replay: range } }) + "\n",
+    ]), true);
+    return { lines, sink };
+  };
+
+  const gap = replay(0);
+  assert.deepEqual(gap.lines[0].data.replay, { from: 2, to: 4, gap: true });
+  assert.deepEqual(gap.lines.slice(1).map(({ type, seq }) => [type, seq]), [["two", 2], ["three", 3], ["four", 4]]);
+  assert.deepEqual(gap.lines[1].data, { b: "redacted" }, "replay uses the stored copy, not the live payload");
+  assert.equal(counts.at(-1), 2);
+  log.detach(gap.sink);
+  assert.equal(counts.at(-1), 1);
+
+  const exact = replay(1);
+  assert.deepEqual(exact.lines[0].data.replay, { from: 2, to: 4, gap: false });
+  assert.deepEqual(exact.lines.slice(1).map(({ seq }) => seq), [2, 3, 4]);
+  log.detach(exact.sink);
+
+  const tail = replay(3);
+  assert.deepEqual(tail.lines[0].data.replay, { from: 4, to: 4, gap: false });
+  assert.deepEqual(tail.lines.slice(1).map(({ type, seq }) => [type, seq]), [["four", 4]]);
+  log.detach(tail.sink);
+
+  const ended = [];
+  const endSink = { write() {}, end() { ended.push("ended"); } };
+  assert.equal(log.attach(endSink, 4, () => []), true);
+  log.close();
+  assert.equal(log.closed, true);
+  assert.equal(log.attach(endSink, 0, () => []), false, "closed logs accept no new streams");
+  assert.deepEqual(ended, ["ended"]);
+  assert.equal(liveEnded, true);
 });

@@ -7,7 +7,7 @@ const reasons = {
   untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
 };
 
-export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed }) {
+export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus }) {
   const list = $("skills-list");
   const path = id => "/api/skills/" + encodeURIComponent(id);
   const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
@@ -128,11 +128,13 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     const key = ++version;
     if (state.view !== "skills" || !state.boot) return;
     $("skills-empty").hidden = true;
-    list.replaceChildren(el("p", "Loading skills…", "empty-row"));
+    const restore = rowFocus(list, "data-skill");
+    if (!list.childElementCount) list.replaceChildren(el("p", "Loading skills…", "empty-row"));
     try {
       const { skills } = await request("/api/skills" + scope());
       if (version !== key) return;
       list.replaceChildren(...skills.map(row));
+      if (document.activeElement === document.body) restore();
       $("skills-empty").hidden = skills.length !== 0;
     } catch (error) {
       if (version === key) list.replaceChildren(el("p", error.message, "wb-error"), button("Retry", load));

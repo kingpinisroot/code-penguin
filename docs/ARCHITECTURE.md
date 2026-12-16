@@ -67,6 +67,37 @@ boundary automatically, with permissions resolved again for the destination.
 
 See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundaries.
 
+## Desktop run recovery, approvals and trust
+
+Each desktop run streams through a per-run event log (`RunEventLog` in
+`src/desktop/run-registry.ts`). Every NDJSON line carries a sequence number
+`seq`; the log keeps a bounded copy (5,000 events or 8 MiB, oldest dropped
+first) and writes each event to every attached stream. When a run's last
+stream closes after `started`, the run is *detached*: it keeps going for
+`detachGraceMs` (default 120 s, `startDesktop({ detachGraceMs: 0 })` restores
+the old stop-on-close behaviour) and stops unless a client reattaches with
+`GET /api/runs/:id/events?after=<seq>`. Closing the window or the server still
+stops every run; Electron asks before closing while runs are active.
+
+Open approvals are kept per run as redacted copies (`PendingApproval`):
+secret-looking keys, the run's own credentials and every environment or header
+value are removed, and payloads are bounded (`redactPayload` in
+`src/sessions/index.ts`). Only the live `approval` event on the stream that was
+open when the request arrived carries the original arguments; the replay log,
+`GET /api/approvals` and re-delivery use the redacted copy. Nothing about a
+pending approval is written to disk. The 5-minute auto-deny is unchanged and
+every approval carries `createdAt`/`expiresAt`.
+
+Project trust is a persistent, revocable list of folders in
+`PENGUIN_HOME/trusted-projects.json` (owner-only, atomically replaced; see
+`projectTrust` and `setProjectTrust` in `src/config/index.ts`). A workspace is
+trusted when its real path is a listed folder or lies inside one. A missing or
+damaged file trusts nothing. `PENGUIN_TRUST_PROJECT=1` and the launcher's
+`trustProject` option still trust every workspace and cannot be revoked from
+the app. Granting trust over HTTP needs `confirm: true`; the root and home
+folders cannot be trusted. Runs read trust when they start, so a change applies
+from each conversation's next run.
+
 ## Modules
 
 | Module | Responsibility |
@@ -133,8 +164,9 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
    a temporary npm cache; the release tarball is installable without npm access.
 10. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
    permission policy, and sandbox policy from `.penguin/settings.json` are
-   ignored unless the user opts in with `--trust-project`. Saving project
-   settings writes only the presentation-safe subset.
+   ignored unless the user opts in with `--trust-project` (or, in the desktop,
+   trusts the folder: see "Desktop run recovery, approvals and trust"). Saving
+   project settings writes only the presentation-safe subset.
 
 See [Linux sandbox and agent runtime](SANDBOX.md) for active namespaces, mounts,
 seccomp, trusted extension boundaries, and the layered prompt contract.

@@ -15,6 +15,11 @@ import {
   summarizeTokenUsage,
   boundedToolCalls,
   redactSecretsInString,
+  redactPayload,
+  redactPayloadDetailed,
+  REDACTED_PAYLOAD_LIMITS,
+  PAYLOAD_TRUNCATED_MARKER,
+  PAYLOAD_OMITTED_KEY,
   redactStreamingReasoning,
   StreamingRedactor,
   messagesFromEvents,
@@ -648,4 +653,142 @@ test("redactSecretsInString redacts JSON-quoted keys cleanly and short reasoning
   const assistants = loaded.events.filter(({ type }) => type === "assistant");
   assert.equal(assistants[0].reasoning, "ok", "tiny reasoning shorter than marker is preserved instead of growing the line");
   assert.equal(assistants[1].reasoning, OMITTED_REASONING, "larger older reasoning is pruned first");
+});
+
+test("redactPayload drops secret-looking keys, environment and header values and known run secrets", () => {
+  const result = redactPayload({
+    path: "a.txt",
+    content: "ok",
+    apiKey: "raw-secret",
+    Authorization: "Bearer raw-token",
+    password: "pw",
+    env: { HOME: "/home/me", API_TOKEN: "t" },
+    headers: { "X-Test": "1", Cookie: "c=1" },
+    cookies: { session: "cookie-value" },
+    secrets: ["literal"],
+    nested: { token: "tok", note: "keep", command: "uses run-secret-token now" },
+    note: "prefix run-secret-token suffix and sk-1234567890abcdef",
+    list: [{ apiKey: "z", safe: "yes" }],
+  }, ["run-secret-token"]);
+
+  assert.deepEqual(result, {
+    path: "a.txt",
+    content: "ok",
+    apiKey: "[redacted]",
+    Authorization: "[redacted]",
+    password: "[redacted]",
+    env: { HOME: "[redacted]", API_TOKEN: "[redacted]" },
+    headers: { "X-Test": "[redacted]", Cookie: "[redacted]" },
+    cookies: { session: "[redacted]" },
+    secrets: ["[redacted]"],
+    nested: { token: "[redacted]", note: "keep", command: "uses [redacted] now" },
+    note: "prefix [redacted] suffix and [redacted]",
+    list: [{ apiKey: "[redacted]", safe: "yes" }],
+  });
+  assert.deepEqual(redactPayload({
+    headers: [{ name: "Authorization", value: "Bearer hidden" }],
+    pairs: [{ key: "X-Test", value: "secret" }],
+  }, []), {
+    headers: [{ name: "Authorization", value: "[redacted]" }],
+    pairs: [{ key: "X-Test", value: "secret" }],
+  });
+  const headerMap = redactPayload({ headers: [{ name: "Authorization", value: "Bearer hidden" }, "raw"] }, []);
+  assert.deepEqual(headerMap, { headers: [{ name: "Authorization", value: "[redacted]" }, "[redacted]"] });
+  assert.doesNotMatch(JSON.stringify(result), /raw-secret|raw-token|cookie-value|run-secret-token|sk-1234567890abcdef/);
+});
+
+test("redactPayload bounds strings, entries, depth and total size", () => {
+  const long = "x".repeat(REDACTED_PAYLOAD_LIMITS.stringChars + 50);
+  const longResult = redactPayloadDetailed({ long });
+  const truncated = longResult.value.long;
+  assert.equal(longResult.truncated, true);
+  assert.ok(truncated.endsWith(PAYLOAD_TRUNCATED_MARKER));
+  assert.equal(truncated.length, REDACTED_PAYLOAD_LIMITS.stringChars + PAYLOAD_TRUNCATED_MARKER.length);
+
+  const omitted = 25 + 1;
+  const many = Object.fromEntries(Array.from({ length: REDACTED_PAYLOAD_LIMITS.entries + 25 }, (_, index) => [`k${index}`, index]));
+  const boundedObject = redactPayload(many);
+  assert.equal(Object.keys(boundedObject).length, REDACTED_PAYLOAD_LIMITS.entries);
+  assert.equal(boundedObject[PAYLOAD_OMITTED_KEY], `[${omitted} more keys omitted]`);
+  const manyResult = redactPayloadDetailed(Array.from({ length: REDACTED_PAYLOAD_LIMITS.entries + 25 }, (_, index) => index));
+  assert.equal(manyResult.truncated, true);
+  assert.equal(manyResult.value.length, REDACTED_PAYLOAD_LIMITS.entries);
+  assert.equal(manyResult.value.at(-1), `[${omitted} more entries omitted]`);
+  assert.equal(redactPayload(Array.from({ length: REDACTED_PAYLOAD_LIMITS.entries + 25 }, (_, index) => index)).length,
+    REDACTED_PAYLOAD_LIMITS.entries);
+
+  let deep = { leaf: "kept" };
+  for (let index = 0; index < REDACTED_PAYLOAD_LIMITS.depth + 2; index++) deep = { child: deep };
+  const out = redactPayload(deep);
+  assert.ok(JSON.stringify(out).includes("[nested value omitted]"));
+
+  const huge = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`field${index}`, "y".repeat(2000)]));
+  const bounded = redactPayload(huge);
+  assert.equal(bounded.truncated, true);
+  assert.equal(typeof bounded.preview, "string");
+  assert.ok(bounded.preview.length <= REDACTED_PAYLOAD_LIMITS.stringChars);
+  assert.ok(bounded.preview.endsWith(PAYLOAD_TRUNCATED_MARKER));
+});
+
+test("redactPayload removes secret-looking keys whatever their value type while keeping token counts and prose", () => {
+  const out = redactPayload({
+    apiKey: 987654321,
+    dbPassword: 42,
+    token: { value: "hidden-token-value" },
+    password: ["hidden-password-value"],
+    maxTokens: 4096,
+    input_tokens: 1234,
+    note: "Password: Use a strong one",
+  });
+  const text = JSON.stringify(out);
+  assert.doesNotMatch(text, /987654321|hidden-token-value|hidden-password-value/);
+  assert.equal(out.apiKey, "[redacted]");
+  assert.equal(out.dbPassword, "[redacted]");
+  assert.equal(out.token, "[redacted]");
+  assert.equal(out.password, "[redacted]");
+  assert.equal(out.maxTokens, 4096);
+  assert.equal(out.input_tokens, 1234);
+  assert.equal(out.note, "Password: Use a strong one");
+});
+
+test("redactPayload redacts specific secret key spellings, value maps and name/value pairs", () => {
+  const out = redactPayload({
+    "x-api-key": "x-api-key-secret",
+    dbPassword: "db-password-secret",
+    private_key: "private-key-secret",
+    cookie: "cookie-secret-value",
+    envVars: { API_TOKEN: "env-token-value", PATH: "/usr/bin" },
+    request_headers: { Authorization: "Bearer header-secret", "X-Trace": "trace-value" },
+    config: { name: "Authorization", value: "Basic dXNlcjpwYXNz" },
+    other: { name: "X-Test", value: "plain" },
+  });
+  assert.deepEqual(out, {
+    "x-api-key": "[redacted]",
+    dbPassword: "[redacted]",
+    private_key: "[redacted]",
+    cookie: "[redacted]",
+    envVars: { API_TOKEN: "[redacted]", PATH: "[redacted]" },
+    request_headers: { Authorization: "[redacted]", "X-Trace": "[redacted]" },
+    config: { name: "Authorization", value: "[redacted]" },
+    other: { name: "X-Test", value: "plain" },
+  });
+});
+
+test("redactSecretsInString and redactPayload scrub credential patterns in command strings", () => {
+  const command = [
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "Authorization: Basic dXNlcjpwYXNz",
+    "https://user:pass@host/api",
+    "--password x",
+    "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+  ].join(" ");
+  const redacted = redactSecretsInString(command);
+  assert.doesNotMatch(redacted, /wJalrXUtnFEMI|dXNlcjpwYXNz|user:pass|--password x|ghp_1234567890/);
+  assert.match(redacted, /AWS_SECRET_ACCESS_KEY=\[redacted\]/);
+  assert.match(redacted, /Authorization: Basic \[redacted\]/);
+  assert.match(redacted, /https:\/\/user:\[redacted\]@host\/api/);
+  assert.match(redacted, /--password \[redacted\]/);
+  assert.equal(redactPayload({ command }).command, redacted);
+  assert.equal(redactSecretsInString("Password: Use a strong one"), "Password: Use a strong one");
+  assert.equal(redactPayload({ note: "Password: Use a strong one" }).note, "Password: Use a strong one");
 });

@@ -27,11 +27,6 @@ export function mountSettings({ $, show, button, el }) {
       heading.focus();
     };
   }
-  $("settings-permissions").onclick = () => {
-    show("chat");
-    $("permission-picker").open = true;
-    $("permission-picker").querySelector("summary").focus();
-  };
 
   function jump(key, control) {
     select(key);

@@ -133,7 +133,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
         update(run, { id: result.guidanceId, text, priority: result.mode ?? priority,
           status: run.closed ? "not_delivered" : "queued",
           reason: run.closed ? "run_completed" : undefined });
-      } else notice("Sent to the running turn");
+      } else notice("Sent to the running turn", "success");
       if (state.session?.id === run.session && $("prompt").value.trim() === text) $("prompt").value = "";
       else if (state.drafts.get(run.session)?.trim() === text) state.drafts.delete(run.session);
     } catch (error) {

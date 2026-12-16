@@ -111,9 +111,90 @@ async function request(path, method = "GET", data, raw = false, signal) {
   return raw ? response : response.json();
 }
 
-function notice(message) {
-  $("alert").firstElementChild.textContent = message;
-  $("alert").hidden = false;
+const keymap = {
+  newChat: ["Mod+n", "New chat", "new"],
+  search: ["Mod+k", "Search chats", "search"],
+  quickOpen: ["Mod+p", "Quick Open", "quick-open"],
+  shortcuts: ["?", "Keyboard shortcuts", "shortcuts-open"],
+  send: ["Enter", "Send or use the selected run action"],
+  alternate: ["Mod+Enter", "Switch between Queue and Steer for this message"],
+  after: ["Alt+Enter", "Queue after run"],
+  newline: ["Shift+Enter", "Insert a line break"],
+  escape: ["Escape", "Close the active menu, dialog or workbench", "workbench-close"],
+};
+const shortcut = key => keymap[key][0].replace("Mod", /Mac/.test(navigator.platform) ? "⌘" : "Ctrl")
+  .replace(/\+[a-z]$/, letter => letter.toUpperCase());
+const ariaShortcut = key => {
+  const keys = keymap[key][0];
+  return keys.includes("Mod") ? ["Control", "Meta"].map(mod => keys.replace("Mod", mod)).join(" ") : keys;
+};
+function matchesKey(event, key) {
+  const keys = keymap[key][0].split("+");
+  return event.key.toLowerCase() === keys.at(-1).toLowerCase() &&
+    (event.ctrlKey || event.metaKey) === keys.includes("Mod") && event.altKey === keys.includes("Alt") &&
+    (event.key === "?" || event.shiftKey === keys.includes("Shift"));
+}
+
+function showShortcuts() {
+  const list = el("div", undefined, "shortcut-list");
+  for (const [key, [, label]] of Object.entries(keymap)) {
+    if (key === "send" && !state.boot?.defaults.enterToSend) continue;
+    const text = key === "alternate" && !state.boot?.defaults.enterToSend ? keymap.send[1] : label;
+    list.append(el("kbd", shortcut(key)), el("span", text));
+  }
+  modal("Keyboard shortcuts", "Done", () => {}, [list], "Run shortcuts depend on the active runtime and chat settings.");
+  $("cancel").hidden = true;
+}
+
+for (const [key, [, label, id]] of Object.entries(keymap)) {
+  if (!id) continue;
+  const control = $(id);
+  control.setAttribute("aria-keyshortcuts", ariaShortcut(key));
+  control.title = (key === "escape" ? control.ariaLabel : label) + " (" + shortcut(key) + ")";
+  const hint = control.querySelector("kbd") ?? control.closest(".chat-search")?.querySelector("kbd");
+  if (hint) hint.textContent = shortcut(key);
+}
+$("shortcuts-open").onclick = showShortcuts;
+
+function notice(message, severity = "error") {
+  if (!message) return;
+  if (severity === "error") {
+    $("alert").firstElementChild.textContent = message;
+    $("alert").hidden = false;
+    return;
+  }
+  // Keep the last status readable to existing desktop integrations without replacing a visible error.
+  if ($("alert").hidden) $("alert").firstElementChild.textContent = message;
+  const tray = $("toasts");
+  const toast = el("div", undefined, "toast");
+  toast.dataset.severity = severity;
+  let remaining = severity === "warning" ? 8000 : 4500;
+  let started;
+  let timer;
+  function dismiss() {
+    clearTimeout(timer);
+    toast.remove();
+  }
+  function pause() {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = undefined;
+    remaining -= performance.now() - started;
+  }
+  function resume() {
+    if (timer || toast.matches(":hover, :focus-within")) return;
+    started = performance.now();
+    timer = setTimeout(dismiss, remaining);
+  }
+  const close = button("", dismiss, "icon");
+  close.ariaLabel = "Dismiss notification";
+  close.append(icon("close"));
+  toast.append(icon(severity === "success" ? "check" : severity === "warning" ? "warning" : "chat"), el("span", message), close);
+  toast.onmouseenter = close.onfocus = pause;
+  toast.onmouseleave = close.onblur = resume;
+  if (tray.childElementCount >= 3) tray.querySelector(".toast:not(:hover, :focus-within)")?.remove();
+  tray.append(toast);
+  resume();
 }
 
 let runtimeSettings;
@@ -123,6 +204,8 @@ function syncDefaultPermission() {
   const select = $("default-permission-preset");
   select.value = defaultPermissionPreset();
   select.disabled = !state.boot?.native || !runtimeSettings || settingsBusy() || savingDefaultPermission;
+  describeDisabled(select, !state.boot?.native ? "Available in the desktop app." : !runtimeSettings ? "Loading security settings."
+    : savingDefaultPermission ? "Saving permissions…" : "Wait for all runs to finish.");
 }
 
 function runtimeSettingsPath(probe = false) {
@@ -203,7 +286,7 @@ async function saveRuntimeSettings(field, values) {
   const projectId = activeProject()?.id;
   const data = await request(runtimeSettingsPath(), "PATCH", { [field]: values });
   if (projectId === activeProject()?.id) renderRuntimeSettings(data);
-  notice("Settings saved.");
+  notice("Settings saved.", "success");
 }
 
 const integrationTypes = new Map([["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
@@ -222,6 +305,8 @@ async function loadCapabilities(runtime = activeRuntime()) {
   panel.setAttribute("aria-label", "Runtime access");
   const title = $(view).querySelector(".section-title");
   const previous = $(view).querySelector(".capability-panel");
+  const restore = rowFocus($(view), "data-capability");
+  const tabFocused = previous?.contains(document.activeElement) && document.activeElement.matches("[data-runtime]");
   if (previous) previous.replaceWith(panel);
   else if (view === "plugins") $("plugin-list").after(panel);
   else title.after(panel);
@@ -245,11 +330,14 @@ async function loadCapabilities(runtime = activeRuntime()) {
     return tab;
   }));
   renderTabs();
+  if (tabFocused) tabs.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
   try {
     const { entries } = await request("/api/capabilities?" + params);
     if (!panel.isConnected) return;
     counts[runtime] = entries.filter((entry) => entry.state === "active").length;
+    const restoreTab = rowFocus(tabs, "data-runtime");
     renderTabs();
+    restoreTab();
     const rows = entries.filter((entry) => entry.type === type).map((entry) => {
       const row = el("div", undefined, "capability-row");
       row.dataset.capability = entry.id;
@@ -294,6 +382,7 @@ async function loadCapabilities(runtime = activeRuntime()) {
     });
     summary.textContent = runtimeNames[runtime] + " · " + rows.length + " configured entries";
     list.replaceChildren(...(rows.length ? rows : [el("p", "No configured entries in this project.", "muted")]));
+    if (document.activeElement === document.body) restore();
   } catch (error) {
     list.textContent = summary.textContent = error.message;
     list.append(button("Retry", () => loadCapabilities(runtime)));
@@ -316,6 +405,11 @@ function show(name, { push = true } = {}) {
   if (changed && push) history.pushState({ view: name }, "", `#${name}`);
   $("area").textContent = document.querySelector(`[data-view="${name}"] span:last-of-type`)?.textContent ?? $(`${name}-title`)?.textContent ?? "";
   $("breadcrumb").textContent = name === "chat" ? displayText(state.session?.title) : "";
+  if (changed) {
+    const heading = $(name + "-title") ?? $("area");
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
   $("chat-actions").hidden = name !== "chat" || !state.session?.id;
   $("chat-actions").open = false;
   $("project-picker").open = false;
@@ -584,15 +678,25 @@ function renderModelPicker() {
     return control;
   }) : [el("p", "No reasoning options.", "picker-empty")]));
 
-  const note = [rows.length ? catalog()?.error : "", $(providerRuntime() ? "reasoning-status" : runtime + "-model-note").textContent,
+  const locked = state.busy || state.operation ? "Wait for the current operation to finish to change models or reasoning." : "";
+  for (const control of $("model-picker").querySelectorAll("button:disabled")) describeDisabled(control, locked);
+  const note = [locked, rows.length ? catalog()?.error : "", $(providerRuntime() ? "reasoning-status" : runtime + "-model-note").textContent,
     $("runtime-note").textContent].filter(Boolean).join(" ");
   $("picker-note").textContent = note;
   $("picker-note").hidden = !note;
 }
 
 function describeDisabled(control, reason) {
-  if (control.disabled) control.setAttribute("aria-description", reason);
-  else control.removeAttribute("aria-description");
+  if (control.disabled) {
+    if (!reason) return;
+    if (control.title !== control.getAttribute("aria-description")) control.dataset.enabledTitle = control.title;
+    control.title = reason;
+    control.setAttribute("aria-description", reason);
+  } else if (control.dataset.enabledTitle !== undefined) {
+    if (control.title === control.getAttribute("aria-description")) control.title = control.dataset.enabledTitle ?? "";
+    control.removeAttribute("aria-description");
+    delete control.dataset.enabledTitle;
+  }
 }
 
 function syncControls() {
@@ -622,7 +726,10 @@ function syncControls() {
   $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
   $("runtime").disabled = runLocked;
-  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked || Boolean(permissionSave);
+  for (const control of $("permission-mode").querySelectorAll("[data-permission]")) {
+    control.disabled = runLocked || Boolean(permissionSave);
+    describeDisabled(control, permissionSave ? "Saving permissions…" : "Wait for the current operation to finish.");
+  }
   for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
   for (const control of document.querySelectorAll("[data-variant-step]")) {
     const boundary = control.hasAttribute("data-variant-boundary");
@@ -631,9 +738,10 @@ function syncControls() {
   }
   if ($("resume-branch")) $("resume-branch").hidden = runLocked;
   syncDraft();
-  const steering = Boolean(state.run && state.steer);
-  $("send").hidden = Boolean(state.run) && !steering;
   $("stop").hidden = !state.run;
+  $("stop").disabled = Boolean(currentView.stopping);
+  $("stop-label").hidden = !currentView.stopping;
+  $("stop").ariaLabel = $("stop").title = currentView.stopping ? "Stopping…" : "Stop run";
   const project = activeProject();
   for (const option of $("projects").children) {
     option.disabled = navigationLocked() || !state.boot?.native;
@@ -649,7 +757,7 @@ function syncControls() {
   $("attach").disabled = $("attach-folder").disabled = runLocked || !project || !picker || state.picking;
   $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
   $("insert-code").disabled = !project || state.picking;
-  describeDisabled($("insert-code"), "Select a project first.");
+  describeDisabled($("insert-code"), state.picking ? "Finish choosing attachments." : "Select a project first.");
   for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = runLocked || state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
   $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
@@ -662,23 +770,28 @@ function syncControls() {
   }
   $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
   syncSessionControls(runLocked, runSafeLocked);
-  $("settings-permissions").disabled = runLocked || !project;
   for (const link of document.querySelectorAll('[data-open-view="memory"], [data-open-view="files"]')) {
     link.disabled = !project;
     describeDisabled(link, "Select a project first.");
   }
   const locked = !booted ? "Loading settings." : "Wait for the current operation to finish.";
+  $("attachment-reason").textContent = !project ? "Select a project first." : !picker ? "Attach files in the desktop app."
+    : state.picking ? "Finish choosing attachments." : runLocked ? "Wait for the run to finish to attach files." : "";
+  $("attachment-reason").hidden = !$("attachment-reason").textContent;
   const desktop = "Available in the desktop app.";
   for (const node of document.querySelectorAll("#settings button, [data-edit], #add-mcp, #add-hook, #add-skill, #import-skill")) {
     if (node.dataset.openView) continue;
     const nativeOnly = node.matches("[data-edit], #defaults button, #composer-settings button, #add-provider, #add-mcp, #add-hook, #add-skill, #import-skill");
     describeDisabled(node, nativeOnly && !state.boot?.native ? desktop :
       node.id === "edit-fallbacks" && !profiles().length ? "Add a provider first." :
-      !project && node.id === "settings-permissions" ? "Select a project first." : locked);
+      locked);
   }
   for (const id of ["new", "files-open", "memory-open", "thread-picker-open", "attach", "attach-folder", "discover"]) {
     describeDisabled($(id), !project ? "Select a project first." : id.startsWith("attach") && !picker ? desktop :
       id === "discover" && !runLocked ? "Enable an MCP server for this project first." : locked);
+  }
+  for (const node of document.querySelectorAll("[data-branch-action], #branch-origin button, #run-auto, .attachment-remove")) {
+    describeDisabled(node, locked);
   }
   syncReasoningControls();
 }
@@ -688,11 +801,12 @@ function syncSessionControls(runLocked, runSafeLocked) {
   for (const node of document.querySelectorAll("[data-session-control]")) {
     const owner = node.closest(".session-row")?.dataset.sessionId;
     node.disabled = node.hasAttribute("data-run-safe") ? runSafeLocked : owner ? navigationLocked() || Boolean(runFor(owner)) : runLocked;
+    if (!node.hasAttribute("data-delete-chat")) describeDisabled(node, "Wait for the current operation to finish.");
   }
   for (const node of document.querySelectorAll("[data-delete-chat]")) {
     const running = runFor(node.dataset.deleteChat);
     node.disabled = navigationLocked();
-    node.lastChild.textContent = running ? "Stop and delete…" : "Delete chat";
+    node.lastChild.textContent = running ? "Stop and delete chat…" : "Delete chat";
     node.title = running ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   }
   $("thread-picker-open").disabled = navigationLocked() || !project;
@@ -706,36 +820,57 @@ function syncSessionControls(runLocked, runSafeLocked) {
   }
 }
 
-const canQueueAfterRun = () => Boolean(state.run && !state.steer && state.boot?.defaults?.queueAfterRun !== false && state.session?.id);
+const canQueueAfterRun = () => Boolean(state.run && state.boot?.defaults?.queueAfterRun !== false && state.session?.id);
+
+function sendAction(override) {
+  if (!state.run) return "Send";
+  if (override === "after" || !state.steer) return "Queue after run";
+  if (guidance.mode !== "queued") return "Steer";
+  const steer = state.boot.defaults.duringRunMode === "steer";
+  return steer !== (override === "alternate") ? "Steer" : "Queue";
+}
 
 function syncDraft() {
   const project = activeProject();
-  const steering = Boolean(state.run && state.steer);
-  const queueAfter = canQueueAfterRun();
-  const duringRunMode = state.boot?.defaults?.duringRunMode ?? "queue";
   const info = runtimeInfo();
   const missingModel = !providerRuntime() && vendorSelection()?.model && vendorModels().length && !$(activeRuntime() + "-model").value;
-  const runtimeReady = !missingModel && info?.installed && (!info.features.requiresWorkspace || project?.workspace)
-    && (!providerRuntime() || (!effort.saving && Boolean(effort.data || effort.error)));
-  const shortcut = state.boot?.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
-  const queued = guidance.mode === "queued";
-  $("send-hint").textContent = guidance.sending ? "Sending guidance…" : steering
-    ? queued
-      ? (duringRunMode === "steer" ? `${shortcut} to steer this turn` : `${shortcut} to queue guidance for the next step`)
-      : `${shortcut} to guide this turn`
-    : queueAfter ? `${shortcut} to queue follow-up after run`
-    : `${shortcut} to send` + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "");
-  const ready = project && !state.operation && (steering || queueAfter || (!state.busy && runtimeReady)) && !state.picking;
-  if ($("resume-run")) $("resume-run").disabled = !ready;
-  const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
-  $("send").disabled = !ready || !drafted || guidance.sending;
-  $("send").title = steering
-    ? queued ? (duringRunMode === "steer" ? "Steer at earliest safe boundary" : "Queue for the next step") : "Send guidance to the running turn"
-    : queueAfter ? "Queue follow-up for after this run"
-    : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
-  $("send").ariaLabel = $("send").title;
-  describeDisabled($("send"), !project ? "Select a project first." : !drafted ? "Enter a message or attach a file." :
-    missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable." : "Wait for the current operation to finish.");
+  const action = sendAction();
+  const canAlternate = state.run && state.steer && guidance.mode === "queued";
+  const enter = state.boot?.defaults.enterToSend;
+  const key = enter ? "send" : "alternate";
+  const verb = action === "Send" ? "send" + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "")
+    : action === "Queue" ? "queue guidance for the next step"
+    : action === "Steer" ? (canAlternate ? "steer this turn" : "guide this turn") : "queue follow-up after run";
+  const hint = $("send-hint");
+  hint.replaceChildren();
+  hint.append(el("kbd", shortcut(key)), " to " + verb);
+  if (enter && canAlternate) hint.append(" · ", el("kbd", shortcut("alternate")), " " + sendAction("alternate"));
+  if (state.steer && canQueueAfterRun()) hint.append(" · ", el("kbd", shortcut("after")), " Queue after run");
+  const blocked = !state.boot ? "Loading settings." : !project ? "Select a project first."
+    : currentView.stopping ? "Stopping… Wait for the run to finish."
+    : state.picking ? "Finish choosing attachments."
+    : $("editing-message") ? "Finish editing your message first."
+    : state.operation || (state.busy && !state.run) ? "Wait for the current operation to finish."
+    : guidance.sending ? "Sending guidance…"
+    : state.run ? (!state.steer && !canQueueAfterRun() ? "Wait for the run to finish or enable follow-ups in Settings." : "")
+    : missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable."
+    : info.features.requiresWorkspace && !project.workspace ? "Select a workspace first."
+    : providerRuntime() && (effort.saving || !(effort.data || effort.error)) ? "Waiting for model settings." : "";
+  if ($("resume-run")) $("resume-run").disabled = Boolean(blocked);
+  const drafted = $("prompt").value.trim() || (!state.run && pendingAttachments().length);
+  const reason = blocked || (drafted ? "" : state.run ? "Enter a message." : "Enter a message or attach a file.");
+  const send = $("send");
+  $("send-label").textContent = action;
+  send.disabled = Boolean(reason);
+  send.title = action + (hint.textContent ? " · " + hint.textContent : "");
+  send.ariaLabel = action;
+  const keys = [key];
+  if (canAlternate && enter) keys.push("alternate");
+  if (canQueueAfterRun()) keys.push("after");
+  send.setAttribute("aria-keyshortcuts", keys.map(ariaShortcut).join(" "));
+  describeDisabled(send, reason);
+  $("send-reason").textContent = reason;
+  $("send-reason").hidden = !reason;
 }
 
 let sessionPreviewNode;
@@ -799,7 +934,26 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") hideSessionPreview();
 });
 
+// Restore the same control in a keyed row, even when sorting moved the row.
+function rowFocus(list, attribute) {
+  const active = document.activeElement;
+  const row = active?.closest("[" + attribute + "]");
+  if (!row || !list.contains(row)) return () => {};
+  const id = row.getAttribute(attribute);
+  const controls = "button, summary, input, select, a[href]";
+  const index = [...row.querySelectorAll(controls)].indexOf(active);
+  return () => {
+    const next = list.querySelector("[" + attribute + '="' + CSS.escape(id) + '"]');
+    const target = index < 0 ? next : next?.querySelectorAll(controls)[index];
+    if (!target || target.disabled) return;
+    const menu = target.closest("details");
+    if (menu && target.tagName !== "SUMMARY") menu.open = true;
+    target.focus({ preventScroll: true });
+  };
+}
+
 function renderSessions() {
+  const restore = rowFocus($("sessions"), "data-session-id");
   hideSessionPreview();
   const term = $("search").value.trim().toLowerCase();
   const items = state.sessions.filter(item => [item.title, ...(item.tags ?? [])].join(" ").toLowerCase().includes(term))
@@ -832,17 +986,10 @@ function renderSessions() {
   }));
   if (state.moreThreads) $("sessions").append(button("Browse all chats…", threads.picker, "quiet-button"));
   if (!items.length) $("sessions").append(el("p", term ? "No matching chats." : "No conversations yet.", "muted"));
+  const selected = state.sessions.find(item => item.id === state.session?.id) ?? state.session;
+  if (selected) renderChatMenu($("chat-actions").querySelector(".action-menu"), selected, true);
   syncSessionControls(state.busy || state.operation, navigationLocked());
-}
-
-function sessionMenuItem(label, action, title, symbol, runSafe = false) {
-  const item = button(label, action);
-  if (symbol) item.prepend(icon(symbol));
-  if (title) item.title = title;
-  item.dataset.sessionControl = "";
-  // Run-safe items stay available while a run is active.
-  if (runSafe) item.dataset.runSafe = "";
-  return item;
+  restore();
 }
 
 function sessionMenu(item) {
@@ -874,26 +1021,55 @@ function sessionMenu(item) {
     }
     requestAnimationFrame(place);
   });
-  body.append(
-    sessionMenuItem("Rename", () => renameSession(item), undefined, "edit", true),
-    sessionMenuItem("Chat details", () => threads.manage(item.id), "Tags, usage and conversation actions", "chat", true),
-  );
-  if (item.runtime === "penguin") {
-    body.append(sessionMenuItem("Fork chat", () => threads.manage(item.id, "fork"), "Copy messages without a model call", "fork"));
-  }
-  body.append(
-    sessionMenuItem(item.unread ? "Mark read" : "Mark unread", () =>
-      threads.markRead(item.id, !item.unread).catch(error => notice(error.message)), undefined, "check"),
-    sessionMenuItem("Archive chat", () => threads.manage(item.id, "archive"), undefined, "archive"),
-  );
-  if (state.boot?.capabilities?.openWorkspaceFolder) {
-    body.append(sessionMenuItem("Open workspace folder", () => openWorkspaceFolder(item.id), undefined, "folder"));
-  }
-  const remove = sessionMenuItem("Delete chat", () => threads.manage(item.id, "delete"), undefined, "trash");
-  remove.dataset.deleteChat = item.id;
-  body.append(remove);
+  renderChatMenu(body, item);
   menu.append(summary, body);
+  menu.addEventListener("toggle", place);
+  trackDisclosure(menu);
   return menu;
+}
+
+function renderChatMenu(body, item, header = false) {
+  const focused = body.contains(document.activeElement) ? document.activeElement.dataset.chatAction : null;
+  const entries = [];
+  function add(id, label, action, symbol, runSafe = false, hint = "") {
+    const control = (header && body.querySelector("#" + id)) || button(label);
+    if (!control.querySelector("svg")) control.prepend(icon(symbol));
+    if (hint) control.title = hint;
+    control.dataset.chatAction = id;
+    control.dataset.sessionControl = "";
+    if (runSafe) control.dataset.runSafe = "";
+    if (id === "delete") {
+      control.dataset.deleteChat = item.id;
+      control.classList.add("danger");
+    }
+    control.onclick = () => {
+      const menu = body.closest("details");
+      menu.open = false;
+      menu.querySelector("summary").focus({ preventScroll: true });
+      action();
+    };
+    entries.push(control);
+  }
+  add("rename", "Rename chat", () => renameSession(item), "edit", true);
+  add("thread-manage", "Chat details", () => threads.manage(item.id), "chat", true, "Tags, usage and chat actions");
+  add("usage-open", "View usage", () => item.id === state.session?.id ? showUsage() : threads.usage(item.id), "usage", true);
+  add("pin-chat", item.pinned ? "Unpin chat" : "Pin chat", async () => {
+    try {
+      await threads.api("/api/threads/" + encodeURIComponent(item.id), "PATCH", { pinned: !item.pinned });
+      await refreshSessions();
+    } catch (error) { notice(error.message); }
+  }, "pin");
+  add("read-chat", item.unread ? "Mark read" : "Mark unread", () =>
+    threads.markRead(item.id, !item.unread).catch(error => notice(error.message)), "check");
+  if ((item.runtime ?? state.session?.runtime) === "penguin") add("fork-chat", "Fork chat", () => threads.manage(item.id, "fork"), "fork");
+  add("export", "Export Markdown", () => downloadSession(item.id), "download", true);
+  if (state.boot?.capabilities?.openWorkspaceFolder) {
+    add("workspace-folder", "Open workspace folder", () => openWorkspaceFolder(item.id), "folder");
+  }
+  add("archive-chat", "Archive chat", () => threads.manage(item.id, "archive"), "archive");
+  add("delete", "Delete chat", () => threads.manage(item.id, "delete"), "trash");
+  body.replaceChildren(...entries);
+  if (focused) entries.find(control => control.dataset.chatAction === focused)?.focus({ preventScroll: true });
 }
 
 function renameSession(item) {
@@ -1379,6 +1555,8 @@ function copyIcon(source, label) {
 
 const actionDefs = {
   edit: { icon: "edit", title: "Edit this message" },
+  quote: { icon: "quote", title: "Quote in reply" },
+  revert: { icon: "revert", title: "Revert from this message" },
   fork: { icon: "fork", title: "Start new session with this message" },
   regenerate: { icon: "regenerate", title: "Regenerate this response" },
 };
@@ -1389,12 +1567,27 @@ function actionButton(action, sessionId, item) {
   if (!def) return el("span");
   const control = el("button", undefined, "msg-action");
   control.type = "button";
-  control.title = def.title;
+  control.title = action === "fork" ? "Fork chat from this message" : def.title;
   control.setAttribute("aria-label", def.title);
-  control.dataset.branchAction = "";
-  control.disabled = state.busy;
+  control.dataset.messageAction = action;
+  if (action !== "quote") {
+    control.dataset.branchAction = "";
+    control.disabled = state.busy;
+    describeDisabled(control, "Wait for the current operation to finish.");
+  }
   control.append(icon(def.icon));
-  if (action === "edit") {
+  if (action === "quote") {
+    control.onclick = () => {
+      const input = $("prompt");
+      const quote = item.content.replace(/^/gm, "> ") + "\n\n";
+      if (quote.length + input.value.length > input.maxLength) return notice("This quote would exceed the message limit.", "warning");
+      input.setRangeText(quote, 0, 0, "end");
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+    };
+  } else if (action === "revert") {
+    control.onclick = () => revertMessage(sessionId, item.eventIndex);
+  } else if (action === "edit") {
     control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
   } else if (action === "regenerate") {
     control.onclick = () => runChat("", true, item.eventIndex);
@@ -1406,6 +1599,19 @@ function actionButton(action, sessionId, item) {
 
 const responseNode = (eventIndex) => $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
 const followingChat = (scroll) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
+
+function syncJump() {
+  $("jump-latest").hidden = followingChat($("scroll")) || !$("empty").hidden;
+}
+$("scroll").addEventListener("scroll", syncJump, { passive: true });
+const chatSize = new ResizeObserver(syncJump);
+chatSize.observe($("scroll"));
+chatSize.observe($("scroll").querySelector(".chat-inner"));
+$("jump-latest").onclick = () => {
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+  syncJump();
+  $("prompt").focus({ preventScroll: true });
+};
 
 function responseNavigation(sessionId, item) {
   const { selected, count } = item.variants;
@@ -1476,6 +1682,28 @@ function turnNotice(state, message) {
   const node = el("p", undefined, "turn-notice");
   node.dataset.state = state;
   node.append(icon("warning"), message);
+  return node;
+}
+
+function recoveryNotice(status, message, error) {
+  const node = turnNotice(status, message);
+  const sessionId = state.session?.id;
+  function action(label, callback) {
+    const control = button(label, () => {
+      if (!state.busy && state.session?.id === sessionId) callback();
+    }, "quiet-button");
+    control.dataset.branchAction = "";
+    control.disabled = state.busy;
+    node.append(control);
+  }
+  if (status === "failed" && runtimeInfo()?.features.regenerate) {
+    action("Retry", () => void runChat("", true));
+  } else {
+    action("Continue", () => runCommand("/continue"));
+  }
+  if (runtimeInfo()?.features.commands) action("Compact", () => runCommand("/compact"));
+  if (activeRuntime() === "penguin") action("Fork", () => threads.manage(sessionId, "fork"));
+  if (status !== "cancelled") node.append(copyButton(error || message, "Copy error"));
   return node;
 }
 
@@ -1573,12 +1801,16 @@ function messageNode(item, session = state.session, completed = false) {
       actions.append(actionButton(action, sessionId, item));
     }
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
-    if (completed) {
+    if (hasBody) actions.append(actionButton("quote", sessionId, item));
+    if (item.role === "user" && item.actions?.includes("edit")) actions.append(actionButton("revert", sessionId, item));
+    if (!item.toolCalls?.length) {
       for (const action of ["regenerate", "fork"]) {
         if (!item.actions?.includes(action) || (action === "regenerate" && !runtimeInfo().features.regenerate)) continue;
-        actions.classList.add("run-actions");
         const control = actionButton(action, sessionId, item);
-        control.dataset.runAction = action;
+        if (completed) {
+          actions.classList.add("run-actions");
+          control.dataset.runAction = action;
+        }
         actions.append(control);
       }
     }
@@ -1648,7 +1880,10 @@ function chatView(messages, status, timing, approval) {
   const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false };
   view.turns = conversationTurns(messages, el, assistantHeading);
   view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
-    notice: text => runNotice(view, text),
+    notice: (text, severity) => {
+      if (!severity) runNotice(view, text);
+      else if (view === currentView) notice(text, severity);
+    },
     announce: text => {
       if (view === currentView && state.view === "chat") $("action-announcement").textContent = text;
     } });
@@ -1683,6 +1918,7 @@ function runNotice(view, text) {
 function mountConversation(session) {
   let live = runFor(session?.id);
   const old = currentView;
+  const focusedAction = old.messages.querySelector(".send-failure button:focus");
   if (old.sessionId) {
     const auto = $("run-auto").value;
     if (auto) autoDrafts.set(old.sessionId, auto);
@@ -1735,11 +1971,11 @@ function mountConversation(session) {
       view.limit = outcome.limit;
       view.paused = outcome.paused;
       view.loopGuard = outcome.loopGuard;
+      view.error = outcome.error;
     }
     renderMessages();
     if (outcome) {
       view.status.textContent = outcome.status;
-      view.error = outcome.error;
       view.info = outcome.info;
       view.timing.textContent = outcome.timing;
     }
@@ -1752,6 +1988,8 @@ function mountConversation(session) {
   if (view.error) notice(view.error);
   $("empty").hidden = Boolean(live || view.messages.children.length);
   renderRunNote();
+  if (focusedAction?.isConnected) focusedAction.focus({ preventScroll: true });
+  syncJump();
 }
 
 function restoredStatus(view) {
@@ -1884,25 +2122,26 @@ function pausedStrip(paused, command) {
   return form;
 }
 
+function runCommand(text) {
+  if ($("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.", "warning");
+  void runChat(text);
+}
+
 function renderRunNote() {
   const box = $("run-note");
   const { limit, info, running, paused, loopGuard } = currentView;
-  const command = text => {
-    if ($("prompt").value.trim() || pendingAttachments().length) return notice("Save or send your current draft first.");
-    void runChat(text);
-  };
   const focusedPause = document.activeElement === $("safe-pause");
   box.replaceChildren();
   if (running && currentView.canPause) {
     box.append(activeStrip(currentView));
     if (focusedPause) $("safe-pause").focus({ preventScroll: true });
   } else if (!running && paused) {
-    box.append(pausedStrip(paused, command));
+    box.append(pausedStrip(paused, runCommand));
     syncReasoningControls(true);
     if (state.boot) syncDraft();
   } else if (!running && loopGuard) {
     box.append(el("span", "Stopped after repeated identical tool errors. Review the last action before continuing."),
-      button("Continue", () => command("/continue")));
+      button("Continue", () => runCommand("/continue")));
   }
   if (info) box.append(el("span", info));
   if (limit) {
@@ -1915,10 +2154,10 @@ function renderRunNote() {
       : limit.skippedToolCalls + " proposed actions were not run."));
     if (!running) {
       if (limit.kind === "context") {
-        if (runtimeInfo().features.commands) box.append(button("/compact", () => command("/compact")));
+        if (runtimeInfo().features.commands) box.append(button("Compact", () => runCommand("/compact")));
         if (activeRuntime() === "penguin") box.append(button("Fork", () => threads.manage(state.session.id, "fork")));
         box.append(button("New chat", () => newChat()));
-      } else if (limit.continuable) box.append(button("Continue", () => command("/continue")));
+      } else if (limit.continuable) box.append(button("Continue", () => runCommand("/continue")));
     }
   }
   box.hidden = !box.childElementCount;
@@ -1954,6 +2193,8 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     if (!activities.has(key)) activities.set(key, []);
     activities.get(key).push(row);
   }
+  const optimistic = currentView.messages.querySelector(":scope > .optimistic");
+  const focusedAction = currentView.messages.querySelector(".send-failure button:focus");
   turns.reset();
   guidance.reconcile(timeline);
   guidance.show();
@@ -2027,13 +2268,17 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     if (item.timestamp) previousTimestamp = item.timestamp;
   }
   restoreActivity();
+  for (const failure of failedSends.values()) {
+    if (failure.key === composerKey()) $("messages").append(failure.node);
+  }
+  if (optimistic) currentView.messages.append(optimistic);
   for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if ((!currentView.running || currentView.finished) && !currentView.limit &&
       !currentView.loopGuard && !currentView.paused && (terminal === "running" || terminal === "failed")) {
-    $("messages").append(turnNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
-      : "Connection interrupted. The runtime may have performed work before the disconnect."));
-  } else if (terminal === "cancelled") $("messages").append(turnNotice(terminal, "Turn cancelled."));
+    $("messages").append(recoveryNotice(terminal, terminal === "failed" ? "Turn failed. Check the last result before retrying."
+      : "Connection interrupted. The runtime may have performed work before the disconnect.", currentView.error));
+  } else if (terminal === "cancelled") $("messages").append(recoveryNotice(terminal, "Turn cancelled."));
   if (terminal && !state.busy) $("run-status").textContent = currentView.paused ? "Paused safely"
     : currentView.loopGuard ? "Repeated tool errors" : currentView.limit ? "Limit reached"
     : terminal === "running" ? "Interrupted" : formatModelName(terminal);
@@ -2048,6 +2293,8 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     if (current && position !== undefined) scroll.scrollTop += current.getBoundingClientRect().top - position;
     else scroll.scrollTop = scrollTop;
   }
+  if (focusedAction?.isConnected) focusedAction.focus({ preventScroll: true });
+  syncJump();
 }
 
 const slash = { open: false, active: 0, items: [] };
@@ -2102,18 +2349,38 @@ function closeMentions() {
   clearTimeout(mentions.timer);
   mentions.generation++;
   mentions.range = null;
+  mentions.preferred = null;
   mentions.rows = [];
   $("mention-palette").hidden = true;
   if (!slash.open) $("prompt").removeAttribute("aria-activedescendant");
 }
 
+// Rank exact and prefix matches before substrings, then loose subsequences.
+// Keep the original order for ties (including the workspace server's ranking).
+function rankedMatches(items, query, labels) {
+  if (!query) return items;
+  function score(value) {
+    const text = value?.toLowerCase() ?? "";
+    if (text === query) return 0;
+    if (text.startsWith(query)) return 1;
+    if (text.includes(query)) return 2;
+    let offset = 0;
+    for (const char of query) {
+      offset = text.indexOf(char, offset) + 1;
+      if (!offset) return Infinity;
+    }
+    return 3 + offset / (offset + 1);
+  }
+  return items.map(item => ({ item, rank: Math.min(...labels(item).map(score)) }))
+    .filter(match => Number.isFinite(match.rank)).sort((a, b) => a.rank - b.rank).map(match => match.item);
+}
+
 function matchingMentionPlugins(query) {
-  return (state.boot?.plugins ?? [])
-    .filter((plugin) => plugin.kind === "penguin" && plugin.enabled && !plugin.error &&
-      (!query || [plugin.id, plugin.name, plugin.displayName, plugin.description]
-        .filter(Boolean).join(" ").toLowerCase().includes(query)))
-    .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name))
-    .map((plugin) => ({ kind: "plugin", id: plugin.id, label: plugin.displayName || plugin.name,
+  const plugins = (state.boot?.plugins ?? [])
+    .filter(plugin => plugin.kind === "penguin" && plugin.enabled && !plugin.error)
+    .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name));
+  return rankedMatches(plugins, query, plugin => [plugin.id, plugin.name, plugin.displayName, plugin.description])
+    .map(plugin => ({ kind: "plugin", id: plugin.id, label: plugin.displayName || plugin.name,
       description: plugin.description, iconUrl: plugin.iconUrl }));
 }
 
@@ -2121,9 +2388,9 @@ function mentionKey(item) {
   return item ? `${item.kind}:${item.kind === "file" ? item.path : item.id}` : null;
 }
 
-function renderMentionPalette(plugins, files, chats, note) {
+function renderMentionPalette(plugins, files, chats, note, preferred) {
   const palette = $("mention-palette");
-  const prevKey = mentionKey(mentions.rows[mentions.active]);
+  const prevKey = preferred ?? mentionKey(mentions.rows[mentions.active]);
   mentions.rows = [...plugins, ...files, ...chats];
   const preservedIndex = prevKey ? mentions.rows.findIndex((item) => mentionKey(item) === prevKey) : -1;
   mentions.active = preservedIndex >= 0 ? preservedIndex : 0;
@@ -2145,24 +2412,28 @@ function renderMentionPalette(plugins, files, chats, note) {
         else row.prepend(icon("plugin"));
         row.append(el("small", "Plugin"), el("code", `@${item.id}`, "slash-name"), el("span", item.label));
       } else {
-        row.append(el("small", item.kind === "file" ? "File" : "Conversation excerpt"), el("span", item.label));
+        row.append(el("small", item.kind === "file" ? "File" : "Chat excerpt"), el("span", item.label));
       }
       nodes.push(row);
     }
   };
   appendGroup("Plugins", plugins);
   appendGroup("Files", files);
-  appendGroup("Conversations", chats);
+  appendGroup("Chats", chats);
   if (note) nodes.push(el("p", note, "slash-note"));
   palette.replaceChildren(...nodes);
   if (mentions.rows.length) $("prompt").setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
   else $("prompt").removeAttribute("aria-activedescendant");
+  palette.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
 }
 
 function updateMentions() {
   const range = mentionRange();
   const projectId = state.session?.projectId ?? activeProject()?.id;
   const features = runtimeInfo()?.features;
+  const sameMention = Boolean(range && mentions.range?.start === range.start);
+  const previous = sameMention ? mentions.preferred ?? mentions.rows[mentions.active] : null;
+  const previousFiles = sameMention ? mentions.rows.filter(item => item.kind === "file") : [];
   closeMentions();
   if ((!features?.localTools && !features?.commands) || !range || slash.open || state.picking) return;
   const query = range.query.toLowerCase();
@@ -2174,24 +2445,34 @@ function updateMentions() {
   const generation = ++mentions.generation;
   const session = state.session?.id;
   mentions.range = range;
+  mentions.active = 0;
+  if (previous) mentions.rows = [previous];
   palette.hidden = false;
   if (!searchFiles) {
     renderMentionPalette(initialPlugins, [], [], initialPlugins.length ? null : "No matching active plugins.");
     return;
   }
-  renderMentionPalette(initialPlugins, [], [], "Searching files and conversations…");
+  const localFiles = rankedMatches(previousFiles, query, item => [item.path, item.path.split("/").at(-1)]);
+  renderMentionPalette(initialPlugins, localFiles, [], "Searching files and chats…");
+  mentions.preferred = previous;
   mentions.timer = setTimeout(async () => {
     const params = new URLSearchParams({ projectId, q: range.query });
     if (session) params.set("session", session);
     const plugins = features?.commands ? matchingMentionPlugins(query) : [];
-    const chats = state.sessions.filter((item) => item.id !== session && (item.title ?? "").toLowerCase().includes(query))
+    const chats = rankedMatches(state.sessions.filter(item => item.id !== session), query, item => [item.title])
       .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: displayText(item.title || "Untitled chat") }));
     const { files, unavailable } = await request(`/api/mentions?${params}`).catch(() => ({ files: [], unavailable: true }));
     if (generation !== mentions.generation) return;
-    const emptyNote = !plugins.length && !files.length && !chats.length
+    const results = files.map(file => ({ kind: "file", path: file, label: file }));
+    if (!unavailable) {
+      for (const item of localFiles) if (!files.includes(item.path)) results.push(item);
+    }
+    const emptyNote = !plugins.length && !results.length && !chats.length
       ? (unavailable ? "Workspace search is unavailable." : "No matching plugins, files or conversations.")
       : null;
-    renderMentionPalette(plugins, files.map((file) => ({ kind: "file", path: file, label: file })), chats, emptyNote);
+    const preferred = mentionKey(mentions.preferred);
+    mentions.preferred = null;
+    renderMentionPalette(plugins, results.slice(0, Math.max(12, files.length)), chats, emptyNote, preferred);
   }, 100);
 }
 
@@ -2284,15 +2565,16 @@ function updateSlash() {
   }
   const query = match[1].toLowerCase();
   const palette = $("slash-palette");
+  const previous = slash.items[slash.active]?.name;
   slash.open = true;
-  slash.active = 0;
-  const filtered = state.commands.filter(({ name, label, pluginId }) =>
-    !pluginId &&
-    (runtimeInfo()?.features.commands || (name === "continue" && state.session)) &&
-    (!query || name.includes(query) || label.toLowerCase().includes(query)));
+  const filtered = rankedMatches(state.commands.filter(({ name, pluginId }) =>
+    !pluginId && (runtimeInfo()?.features.commands || (name === "continue" && state.session))),
+    query, command => [command.name, command.label]);
   const skills = filtered.filter((item) => item.kind === "skill");
   const commands = filtered.filter((item) => item.kind !== "skill");
-  slash.items = [...skills, ...commands];
+  const commandsFirst = query && filtered.length && filtered[0].kind !== "skill";
+  slash.items = commandsFirst ? [...commands, ...skills] : [...skills, ...commands];
+  slash.active = Math.max(0, slash.items.findIndex(item => item.name === previous));
   palette.replaceChildren();
   input.removeAttribute("aria-activedescendant");
   palette.hidden = false;
@@ -2329,9 +2611,11 @@ function updateSlash() {
         palette.append(row);
       }
     };
+    if (commandsFirst) appendSlashGroup("Commands", commands);
     appendSlashGroup("Skills", skills);
-    appendSlashGroup("Commands", commands);
-    input.setAttribute("aria-activedescendant", "slash-option-0");
+    if (!commandsFirst) appendSlashGroup("Commands", commands);
+    input.setAttribute("aria-activedescendant", "slash-option-" + slash.active);
+    palette.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
     palette.append(el("p", "Arrow keys to browse · Enter or Tab completes · Esc dismisses", "slash-note slash-foot"));
   }
 }
@@ -2481,6 +2765,7 @@ function renderChat() {
   renderModel();
   show("chat");
   $("scroll").scrollTop = $("scroll").scrollHeight;
+  syncJump();
 }
 
 function selectSession(session) {
@@ -2524,15 +2809,93 @@ async function openSession(id, eventIndex) {
   } catch (error) { notice(error.message); }
 }
 
-function editMessage(sessionId, eventIndex, content) {
-  const body = field("Message", "content", content, { multiline: true, rows: 6, required: true });
-  modal("Edit message", "Send edited message", (form) =>
-    saveEditedMessage(sessionId, eventIndex, form.get("content")), [body],
-  "Penguin will continue this conversation from the edited message and replace later messages.");
-  body.lastElementChild.focus();
+function messagePreview(item) {
+  const author = item.role === "user" ? "You" : "Assistant";
+  const text = item.content?.trim() || item.attachments?.map(file => file.name).join(", ") || "Attachment";
+  return author + " · " + displayText(text).replace(/\s+/g, " ").slice(0, 90);
 }
 
-async function saveEditedMessage(sessionId, eventIndex, content) {
+function revertMessage(sessionId, eventIndex) {
+  const timeline = state.session.timeline ?? timelineFallback(state.session.events);
+  const choices = timeline.filter(item => item.role === "user" && item.actions?.includes("edit"))
+    .map(item => [String(item.eventIndex), messagePreview(item)]);
+  const fields = [field("Hide starting at", "eventIndex", String(eventIndex), { choices })];
+  const draft = $("prompt").value;
+  if (draft) fields.push(field("Replace my existing draft with the reverted prompt", "replace", false, { type: "checkbox" }));
+  modal("Revert chat?", "Revert messages", async form => {
+    if (state.busy || state.session?.id !== sessionId) throw new Error("Reopen the message in its chat.");
+    const { prompt } = await threads.api("/api/threads/" + encodeURIComponent(sessionId) + "/revert", "POST",
+      { eventIndex: Number(form.get("eventIndex")) });
+    await openSession(sessionId);
+    if (state.session?.id === sessionId && $("prompt").value === draft && (!draft || form.has("replace"))) {
+      $("prompt").value = displayText(prompt);
+      $("prompt").dispatchEvent(new Event("input"));
+    }
+    await refreshSessions();
+  }, fields, "Hide this message and all later messages. Workspace files stay unchanged. Use /redo before sending another message to restore a turn.");
+}
+
+function editMessage(sessionId, eventIndex, content) {
+  const article = responseNode(eventIndex);
+  const existing = $("editing-message");
+  if (existing) {
+    existing.querySelector("textarea").focus();
+    return;
+  }
+  const timeline = state.session.timeline ?? timelineFallback(state.session.events);
+  const later = timeline.filter(item => item.eventIndex > eventIndex && ["user", "assistant"].includes(item.role)).length;
+  const form = el("form", undefined, "inline-edit");
+  form.id = "editing-message";
+  const body = field("Edit message", "content", content, { multiline: true, rows: 5, required: true });
+  const input = body.lastElementChild;
+  input.maxLength = $("prompt").maxLength;
+  const warning = later ? later + " later " + (later === 1 ? "message will" : "messages will") + " be replaced. Fork as a branch to keep them." : "";
+  const actions = el("div", undefined, "row-actions");
+  const error = el("small");
+  error.role = "alert";
+  const cancel = () => {
+    form.remove();
+    syncDraft();
+    article.querySelector('[data-message-action="edit"]').focus();
+  };
+  actions.append(button("Cancel", cancel));
+  if (later) {
+    const fork = button("Fork and send", null);
+    fork.type = "submit";
+    fork.value = "fork";
+    actions.append(fork);
+  }
+  const send = button("Send edited message", null, "primary");
+  send.type = "submit";
+  actions.append(send);
+  const description = el("small", [warning, "Sending starts a new model run."].filter(Boolean).join(" "));
+  form.append(body, description, error, actions);
+  form.onkeydown = event => {
+    if (event.key === "Escape" && !input.disabled) { event.preventDefault(); cancel(); }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!input.value.trim() || input.disabled) return;
+    for (const control of form.elements) control.disabled = true;
+    try {
+      await saveEditedMessage(sessionId, eventIndex, input.value, event.submitter?.value === "fork", form);
+    } catch (failure) {
+      error.textContent = failure.message;
+      if (form.dataset.branchId) {
+        actions.querySelector('[value="fork"]')?.remove();
+        description.textContent = "Branch created. Retrying will send the edit in that branch.";
+        send.textContent = "Retry in branch";
+      }
+      for (const control of form.elements) control.disabled = false;
+      input.focus();
+    }
+  };
+  article.append(form);
+  syncDraft();
+  input.focus();
+}
+
+async function saveEditedMessage(sessionId, eventIndex, content, fork, form) {
   if (state.busy || state.session?.id !== sessionId) throw new Error("Reopen the message in its conversation.");
   state.tracking++;
   state.busy = true;
@@ -2540,7 +2903,19 @@ async function saveEditedMessage(sessionId, eventIndex, content) {
   $("run-status").textContent = "Saving edited message…";
   let updated;
   try {
-    updated = await request(`/api/sessions/${sessionId}/edit`, "POST", { eventIndex, content });
+    if (fork && !form.dataset.branchId) {
+      // The thread fork is verbatim. The session fork would summarize the prefix.
+      const { thread } = await threads.api("/api/threads/" + encodeURIComponent(sessionId) + "/fork", "POST", { eventIndex });
+      form.dataset.branchId = thread.id;
+    }
+    if (form.dataset.branchId) {
+      sessionId = form.dataset.branchId;
+      const branch = await request("/api/sessions/" + sessionId);
+      const last = branch.timeline.at(-1);
+      if (last?.role !== "user") throw new Error("Open the new branch to edit this message.");
+      eventIndex = last.eventIndex;
+    }
+    updated = await request("/api/sessions/" + sessionId + "/edit", "POST", { eventIndex, content });
     selectSession(updated);
     await refreshSessions().catch((error) => notice(error.message));
   } finally {
@@ -2599,7 +2974,23 @@ function resetChat(previousKey = composerKey()) {
   syncControls();
 }
 
+let dialogReturn;
+$("dialog").addEventListener("close", () => {
+  if ($("dialog").open || !dialogReturn) return;
+  const { control, restore, view } = dialogReturn;
+  dialogReturn = null;
+  if (state.view !== view || document.activeElement !== document.body) return;
+  if (control.isConnected) control.focus({ preventScroll: true });
+  else restore();
+});
+
 function modal(title, action, submit, fields = [], description, closedBy = "closerequest") {
+  if (!$("dialog").open) {
+    const control = document.activeElement ?? document.body;
+    const attr = ["data-session-id", "data-skill", "data-provider-id", "data-server", "data-event-index", "data-plugin"]
+      .find(name => control.closest("[" + name + "]"));
+    dialogReturn = { control, view: state.view, restore: attr ? rowFocus(document.body, attr) : () => {} };
+  }
   const form = $("dialog-form");
   $("dialog").closedBy = closedBy;
   $("dialog-title").textContent = title;
@@ -2631,7 +3022,13 @@ function modal(title, action, submit, fields = [], description, closedBy = "clos
 function field(label, name, value = "", opts = {}) {
   const wrap = el("label", label);
   const control = el(opts.choices ? "select" : opts.multiline ? "textarea" : "input");
-  if (opts.choices) control.replaceChildren(...opts.choices.map(([key, text]) => new Option(text, key)));
+  if (opts.choices) control.replaceChildren(...opts.choices.map(([key, text], index) => {
+    // The thread picker only supplies excerpts for recent messages.
+    if (name === "eventIndex" && /^Event \d+/.test(text)) {
+      text = text.replace(/^Event \d+ · /, "").replace(/^Event \d+$/, "Earlier message " + (index + 1));
+    }
+    return new Option(text, key);
+  }));
   else if (opts.multiline) control.rows = opts.rows ?? 3;
   else control.type = opts.type ?? "text";
   control.name = name;
@@ -2709,6 +3106,7 @@ function projectEditor(project) {
 }
 
 function renderProjects(projects) {
+  const restore = rowFocus($("projects"), "data-project");
   $("projects").replaceChildren(...projects.map((project) => {
     const item = button(project.name, async () => {
       try {
@@ -2728,6 +3126,7 @@ function renderProjects(projects) {
     if (project.active) item.setAttribute("aria-current", "true");
     return item;
   }));
+  restore();
 }
 
 function composerKey() {
@@ -2919,7 +3318,7 @@ function sourceEditor(forProject) {
   }
   refresh();
   const fields = pathField ? [pathField, controls, list] : [controls, list];
-  modal(forProject ? "Project sources" : "Conversation sources", "Save sources", async () => {
+  modal(forProject ? "Project sources" : "Chat sources", "Save sources", async () => {
     if (activeProject()?.id !== project.id || (!forProject && state.session !== session)) {
       throw new Error("Reopen the source editor for the current conversation.");
     }
@@ -3421,17 +3820,17 @@ async function changePlugin(path, method, data) {
       } else if (method === "PATCH" && plugin) {
         notice(plugin.enabled && !plugin.error
           ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
-          : `Plugin disabled: ${label}`);
+          : `Plugin disabled: ${label}`, "success");
       } else if (method === "POST" && plugin) {
         notice(plugin.enabled && !plugin.error
           ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
-          : `Plugin installed: ${label}`);
+          : `Plugin installed: ${label}`, "success");
       } else if (method === "PUT" && plugin) {
         notice(plugin.enabled && !plugin.error
           ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
-          : `Permissions updated for ${label}.`);
+          : `Permissions updated for ${label}.`, "success");
       } else if (method === "DELETE") {
-        notice("Plugin uninstalled.");
+        notice("Plugin uninstalled.", "success");
       }
     }
     const restorePluginFocus = () => {
@@ -3739,6 +4138,7 @@ function pluginCard(entry, catalog) {
 }
 
 function renderProviders() {
+  const restore = rowFocus($("providers"), "data-provider-id");
   const container = $("providers");
   container.replaceChildren(...profiles().map((profile) => {
     const status = el("p", undefined, "provider-refresh-status");
@@ -3753,7 +4153,7 @@ function renderProviders() {
         const { models } = await request(`/api/providers/${encodeURIComponent(profile.id)}/models/refresh`, "POST");
         await reloadBoot();
         updated = true;
-        notice(`Refreshed ${profile.label}. ${models.length} model${models.length === 1 ? "" : "s"} available.`);
+        notice(`Refreshed ${profile.label}. ${models.length} model${models.length === 1 ? "" : "s"} available.`, "success");
       } catch (error) { status.textContent = error.message; }
       finally {
         state.operation = false;
@@ -3769,6 +4169,7 @@ function renderProviders() {
     row.firstElementChild.append(el("small", `${profile.models.join(", ")}${profile.hasKey ? " · Key saved" : ""}`), status);
     return row;
   }));
+  restore();
   if (!profiles().length) container.append(el("p", "Add the providers and models you want available in chat.", "empty-row"));
 }
 
@@ -4013,6 +4414,7 @@ function sharedMcpRuntimes(server) {
 }
 
 function renderServers() {
+  const restore = rowFocus($("servers"), "data-server");
   const container = $("servers");
   container.replaceChildren(...state.boot.mcp.map((server) => {
     const remote = server.transport === "http";
@@ -4040,6 +4442,7 @@ function renderServers() {
     const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
       server.disabled ? "Disabled" : server.projectOptIn ? "Opt-in required" : server.enabledInProject === false ? "Off here" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
     row.dataset.scope = scope;
+    row.dataset.server = server.name;
     row.classList.add("mcp-server-row");
     const copy = row.firstElementChild;
     const heading = copy.querySelector("h3");
@@ -4070,6 +4473,7 @@ function renderServers() {
     if (shared.length) copy.append(el("small", "Shared with " + shared.join(", ") + " · Manage project access in Runtime access above"));
     return row;
   }));
+  restore();
   if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
 }
 
@@ -4088,10 +4492,10 @@ async function oauthConnect({ name }) {
   const flow = {};
   oauthPolls.set(name, flow);
   const current = () => oauthPolls.get(name) === flow;
-  const finish = async (message) => {
+  const finish = async (message, severity = "warning") => {
     if (!current()) return;
     stopOAuth(name);
-    notice(message);
+    notice(message, severity);
     await reloadBoot().catch((error) => notice(error.message));
   };
   renderServers();
@@ -4100,9 +4504,9 @@ async function oauthConnect({ name }) {
     const result = await request("/api/mcp/oauth/start", "POST", { name });
     if (!current()) return;
     if (result.supported === false) {
-      return finish(`${name} did not advertise OAuth. It may allow anonymous access or require an API key or bearer token.`);
+      return finish(`${name} did not advertise OAuth. It may allow anonymous access or require an API key or bearer token.`, "info");
     }
-    if (result.connected) return finish(`${name} is connected.`);
+    if (result.connected) return finish(`${name} is connected.`, "success");
     if (!result.opened) {
       flow.address = el("code", result.authorizationUrl);
       modal(`Connect ${name}`, "Done", () => {}, [
@@ -4110,14 +4514,14 @@ async function oauthConnect({ name }) {
         flow.address, copyButton(result.authorizationUrl),
       ]);
       $("cancel").hidden = true;
-    } else notice("Complete sign-in in your browser. This list will update automatically.");
+    } else notice("Complete sign-in in your browser. This list will update automatically.", "info");
     const expires = Date.now() + 10 * 60_000;
     async function poll() {
       if (!current()) return;
       if (Date.now() >= expires) return finish(`Sign-in for ${name} timed out. Start again to retry.`);
       try {
         const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
-        if (status.connected) return finish(`${name} is connected.`);
+        if (status.connected) return finish(`${name} is connected.`, "success");
       } catch {
         return finish(`Could not check sign-in for ${name}. Try again.`);
       }
@@ -4136,7 +4540,7 @@ async function oauthDisconnect({ name }) {
   stopOAuth(name);
   try {
     await request(`/api/mcp/oauth?name=${encodeURIComponent(name)}`, "DELETE");
-    notice(`${name} was disconnected.`);
+    notice(`${name} was disconnected.`, "success");
     await reloadBoot();
   } catch (error) { notice(error.message); }
 }
@@ -4153,7 +4557,7 @@ function importSkill() {
     modal("Review skill", "Import and enable", async () => {
       await request("/api/skills/import", "POST", { path: selected, revision });
       await reloadBoot();
-      notice(`Imported ${skill.name}.`);
+      notice(`Imported ${skill.name}.`, "success");
     }, fields, "Enabled skills guide the agent on each run.");
     return false;
   }, [path, ...browsePath(path.lastElementChild, [["file", "Choose SKILL.md…"], ["folder", "Choose folder…"]])],
@@ -4677,18 +5081,14 @@ function renderPermission() {
     control.append(icon(symbol), label);
     return control;
   });
-  const configure = button("Open settings…", () => {
-    picker.open = false;
-    show("settings");
-    $("settings-search").value = "";
-    refreshSettingsSearch();
-    const security = document.querySelector('[data-settings="security"]');
-    security.click();
-    security.focus();
-  }, "quiet-button permission-configure");
+  const configure = button("Security settings…", openSecuritySettings, "quiet-button permission-configure");
   const note = el("p", permissionNote(active), "permission-note");
   if (permissionShell(active) === "off") note.classList.add("permission-danger");
-  $("permission-mode").replaceChildren(...controls, note, el("small", "Applies to this chat", "muted"), configure);
+  const summary = el("strong", "This chat · " + label);
+  const lock = el("small", "Wait for the current operation to finish to change permissions.", "muted permission-lock");
+  $("permission-mode").replaceChildren(summary, note, ...controls, lock, configure);
+  $("settings-permissions").textContent = "This chat · " + label + " · " + permissionNote(active);
+  for (const control of controls) describeDisabled(control, permissionSave ? "Saving permissions…" : "Wait for the current operation to finish.");
 }
 
 function switchRuntime(next) {
@@ -4742,11 +5142,20 @@ $("run-auto").onkeydown = event => {
     }
   }
 };
-$("picker-permission").onclick = () => {
+function openSecuritySettings() {
+  $("permission-picker").open = false;
   $("model-picker").open = false;
-  $("permission-picker").open = true;
-  $("permission-picker").scrollIntoView({ block: "nearest" });
-};
+  show("settings");
+  $("settings-search").value = "";
+  refreshSettingsSearch();
+  document.querySelector('[data-settings="security"]').click();
+  const select = $("default-permission-preset");
+  const target = select.disabled ? $("runtime-sandbox-summary") : select;
+  target.focus({ preventScroll: true });
+  select.closest(".section-block").scrollIntoView({ block: "nearest" });
+}
+
+$("picker-permission").onclick = openSecuritySettings;
 
 $("model-picker").addEventListener("toggle", () => {
   if ($("model-picker").open) {
@@ -4791,9 +5200,69 @@ for (const select of document.querySelectorAll('.picker-state select[id$="-model
   };
 }
 
+// Only committed messages enter conversationTurns. Pending sends and failures
+// have no event index and stay local to their composer, including new chats.
+const failedSends = new Map();
+
+function sameAttachments(left, right) {
+  return left.length === right.length && left.every((file, i) => file.id === right[i].id);
+}
+
+function removeFailure(failure) {
+  failedSends.delete(failure.id);
+  failure.node.remove();
+  $("empty").hidden = Boolean($("messages").childElementCount);
+}
+
+function failedSend(key, id, prompt, attachments, error) {
+  const node = el("article", undefined, "message user send-failure");
+  const failure = { key, id, prompt, attachments, node };
+  failedSends.set(id, failure);
+  function recover(action) {
+    const targetKey = failure.key;
+    if (composerKey() !== targetKey || state.busy || state.operation || state.picking) return;
+    const input = $("prompt");
+    const sameText = input.value.trim() === prompt;
+    const sameFiles = sameAttachments(pendingAttachments(), attachments);
+    if (action !== "discard" && ((!sameText && input.value) || (!sameFiles && pendingAttachments().length))) {
+      notice("Save or send your current draft before restoring this message.", "warning");
+      return;
+    }
+    if (action !== "discard" || (sameText && sameFiles)) {
+      input.value = action === "discard" ? "" : prompt;
+      if (action !== "discard" && attachments.length) state.attachmentDrafts.set(targetKey, attachments);
+      else state.attachmentDrafts.delete(targetKey);
+      renderAttachmentDraft();
+      input.dispatchEvent(new Event("input"));
+    }
+    removeFailure(failure);
+    if ($("alert").firstElementChild.textContent === error) $("alert").hidden = true;
+    input.focus();
+    if (action === "retry") submitDraft();
+  }
+  const actions = el("div", undefined, "row-actions");
+  for (const label of ["Retry", "Edit", "Discard"]) {
+    const control = button(label, () => recover(label.toLowerCase()), "quiet-button");
+    control.dataset.branchAction = "";
+    actions.append(control);
+  }
+  node.append(el("strong", "Message not sent"), el("p", [prompt, ...attachments.map(file => file.name)].filter(Boolean).join("\n")),
+    el("small", error), actions);
+  if (key === composerKey()) {
+    $("messages").append(node);
+    $("empty").hidden = true;
+    node.scrollIntoView({ block: "nearest" });
+  }
+}
+
 async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false, followUp = null) {
   // Wait for pending settings writes to release the session lease.
+  if ($("editing-message")) {
+    followUp?.restore?.();
+    return notice("Finish editing your message first.", "warning");
+  }
   const owner = currentView;
+  const initialDraft = $("prompt").value;
   const requestedPreset = activePermissionPreset();
   if (permissionSave) await permissionSave;
   await modelSave;
@@ -4802,6 +5271,9 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   if (owner !== currentView || requestedPreset !== activePermissionPreset()) {
     followUp?.restore?.();
     return;
+  }
+  if (!continueSession && !followUp && initialDraft !== $("prompt").value) {
+    return notice("The draft changed while settings were saving. Review it before sending.", "warning");
   }
   const projectId = state.session?.projectId ?? activeProject()?.id;
   if (state.busy || state.operation || state.picking || effort.saving || !projectId) {
@@ -4871,11 +5343,13 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     const draft = state.attachmentDrafts.get(draftKey);
     if (draft) state.attachmentDrafts.set(key, draft);
     state.attachmentDrafts.delete(draftKey);
+    for (const failure of failedSends.values()) if (failure.key === draftKey) failure.key = key;
     draftKey = key;
   };
   state.busy = true;
   state.tracking++;
   const previous = state.session;
+  const firstNewEvent = previous?.events?.length ?? 0;
   const regenerating = Number.isInteger(regenerateAt);
   const preview = regenerating ? el("div", undefined, "response-preview") : null;
   if (preview) {
@@ -4888,11 +5362,24 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     anchor.after(preview);
   }
   followUp?.commit?.();
+  let optimistic;
+  if (!continueSession) {
+    for (const failure of failedSends.values()) {
+      if (failure.key === draftKey && failure.prompt === prompt && sameAttachments(failure.attachments, attachments)) removeFailure(failure);
+    }
+    optimistic = el("article", undefined, "message user optimistic");
+    optimistic.dataset.requestId = requestId;
+    optimistic.append(el("div", [prompt, ...attachments.map(file => file.name)].filter(Boolean).join("\n"), "chat-text"),
+      el("small", "Sending…", "muted"));
+    view.messages.append(optimistic);
+    $("empty").hidden = true;
+    $("scroll").scrollTop = $("scroll").scrollHeight;
+  }
   if (continueSession) {
     const target = regenerating ? responseNode(regenerateAt) : view.messages.querySelector(".chat-turn:last-of-type");
     const footer = target?.querySelector(".run-actions");
     footer?.classList.remove("run-actions");
-    footer?.querySelectorAll("[data-run-action]").forEach(control => control.remove());
+    footer?.querySelectorAll("[data-run-action]").forEach(control => delete control.dataset.runAction);
   }
   const modelLabel = $("model-label").textContent;
   Object.assign(view, {
@@ -5195,6 +5682,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         renderSessions();
         projectControls();
       } else if (type === "command_result") {
+        optimistic?.remove();
         sent = true;
         if (data.settings && view.session) view.session.settings = { ...view.session.settings, ...data.settings };
         if (!visible()) return;
@@ -5222,7 +5710,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           $("model-picker").open = true;
           $("reasoning-mode").focus();
         }
-        notice(data.message);
+        notice(data.message, "info");
       } else if (type === "session") {
         view.sessionId = data;
         guidance.bind(data);
@@ -5346,8 +5834,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           view.info = "";
           if (visible()) renderRunNote();
         } else if (data.role === "user") {
-          sent = true;
-          acceptAttachments();
+          if (!data.guidance?.id) {
+            optimistic?.remove();
+            sent = true;
+            acceptAttachments();
+          }
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
           const follow = visible() && followingChat(scroll);
@@ -5590,8 +6081,12 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           effort.drafts.delete(reasoningKey);
           effort.drafts.delete(view.sessionId);
         }
-        if (!sent && attachments.length && view.session.timeline?.some((item) =>
-          item.role === "user" && item.attachments?.some(({ id }) => id === attachments[0].id))) {
+        // A dropped stream can miss the acknowledgement. Match only new events,
+        // never a previous identical prompt or an unrelated guidance message.
+        if (!sent && !continueSession && view.session.timeline?.some(item =>
+          item.eventIndex >= firstNewEvent && item.role === "user" && !item.guidance &&
+          (attachments.length ? sameAttachments(item.attachments ?? [], attachments) : item.content === prompt))) {
+          optimistic?.remove();
           sent = true;
           acceptAttachments();
         }
@@ -5618,7 +6113,9 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       status: status.textContent, limit: view.limit, error: view.error, info: view.info, timing: timing.textContent,
     });
     guidance.end(stopped);
-    if (!sent && !continueSession && !view.recover && !(finished && prompt === "/continue")) {
+    optimistic?.remove();
+    if (!sent && !continueSession && !view.recover && !deletingRun && !view.completed && !prompt.startsWith("/")) {
+      if (!stopped) failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.");
       if (visible() && !$("prompt").value) $("prompt").value = prompt;
       else if (!visible() && !state.drafts.has(draftKey)) state.drafts.set(draftKey, prompt);
     }
@@ -5638,6 +6135,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     state.liveModel = null;
     renderRunNote();
     preview?.remove();
+    if ((sent || continueSession) && !view.completed && !view.recover && !view.limit && !view.paused && !view.loopGuard &&
+        !deletingRun && view.sessionId && !view.messages.querySelector(":scope > .turn-notice")) {
+      view.messages.append(recoveryNotice(stopped ? "cancelled" : "failed",
+        stopped ? "Turn cancelled." : "Check the last result before retrying.", view.error));
+    }
     if (partial && !regenerating) append(activity("Partial reply / Interrupted", partial));
     if (partialReasoning && !regenerating) append(reasoningBlock(partialReasoning, { interrupted: true }));
     state.busy = false;
@@ -6001,7 +6503,7 @@ $("defaults").onsubmit = async (event) => {
     state.permissionConfirmedFullAccess = false;
     renderBoot();
     await loadRuntimeSettings();
-    notice("Run defaults saved.");
+    notice("Run defaults saved.", "success");
   } catch (error) { notice(error.message); }
 };
 $("composer-settings").onsubmit = async (event) => {
@@ -6014,7 +6516,7 @@ $("composer-settings").onsubmit = async (event) => {
       duringRunMode: form.elements.duringRunMode.value,
       queueAfterRun: String(form.elements.queueAfterRun.checked),
     });
-    notice("Chat input settings saved.");
+    notice("Chat input settings saved.", "success");
   } catch (error) { notice(error.message); }
 };
 $("dialog").addEventListener("close", () => {
@@ -6034,56 +6536,44 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin,
+const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus,
   changed() { state.commandsKey = ""; void loadCommands(); },
 });
 $("import-skill").onclick = importSkill;
 $("add-hook").onclick = () => hookDialog();
 $("discover").onclick = () => void discover();
-$("composer").onsubmit = (event) => {
+$("composer").onsubmit = event => {
   event.preventDefault();
+  submitDraft();
+};
+function submitDraft(override) {
+  syncDraft();
+  if ($("send").disabled) return false;
+  if (override === "after" && !canQueueAfterRun()) {
+    notice("Queue after run requires an active chat and follow-ups enabled in Settings.", "warning");
+    return true;
+  }
   closeSlash();
   closeMentions();
   resetCodeComposer();
   const prompt = $("prompt").value.trim();
-  syncDraft();
-  if (state.run && state.steer) {
-    if (prompt) void guidance.send(prompt, state.boot?.defaults?.duringRunMode ?? "queue");
-    return;
-  }
-  if (state.run && canQueueAfterRun()) {
-    if (prompt) guidance.queueAfterRun(state.session.id, prompt);
-    return;
-  }
-  if (!$("send").disabled && (prompt || pendingAttachments().length)) void runChat(prompt);
-};
+  const action = sendAction(override);
+  if (action === "Queue after run") guidance.queueAfterRun(state.session.id, prompt);
+  else if (action === "Send") void runChat(prompt);
+  else void guidance.send(prompt, action.toLowerCase());
+  return true;
+}
 $("stop").onclick = async () => {
-  $("stop").disabled = true;
   const view = currentView;
   view.stopping = true;
+  syncControls();
   try { await request("/api/stop", "POST", { id: view.id }); }
   catch (error) {
     view.stopping = false;
     runNotice(view, error.message);
-    if (currentView === view) $("stop").disabled = false;
+    if (currentView === view) syncControls();
   }
 };
-$("rename").onclick = () => {
-  const { title, id } = state.session;
-  const name = field("Chat name", "title", displayText(title), { required: true });
-  name.lastElementChild.maxLength = 100;
-  modal("Rename chat", "Rename chat", async (form) => {
-    const saved = await request(`/api/sessions/${id}`, "PATCH", { title: form.get("title") });
-    if (state.run && state.session?.id === id) {
-      // Keep the live transcript; only the title changes during a run.
-      state.session.title = saved.title;
-      $("breadcrumb").textContent = displayText(saved.title);
-    } else await openSession(id);
-    if (state.session?.id === id) state.session.renamed = true;
-    await refreshSessions();
-  }, [name]);
-};
-$("delete").onclick = () => threads.manage(state.session?.id, "delete");
 async function downloadSession(id) {
   try {
     const response = await request(`/api/sessions/${id}/export`, "GET", undefined, true);
@@ -6095,7 +6585,6 @@ async function downloadSession(id) {
     setTimeout(() => URL.revokeObjectURL(url), 1200);
   } catch (error) { notice(error.message); }
 }
-$("export").onclick = () => { if (state.session) void downloadSession(state.session.id); };
 function contextSnapshot() {
   const runtime = activeRuntime();
   const latest = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel);
@@ -6156,14 +6645,14 @@ $("context-indicator").onclick = () => {
   const fields = [el("div", undefined, "context-detail"), ring, usageTable(rows)];
   fields.push(button("View chat usage", () => {
     $("dialog").close();
-    $("usage-open").click();
+    showUsage();
   }, "quiet-button"));
   fields.push(button("Preview workspace context", threads.context, "quiet-button"));
   modal("Context usage", "Done", () => {}, fields);
   $("cancel").hidden = true;
 };
 
-$("usage-open").onclick = () => {
+function showUsage() {
   const events = transcript(state.session?.events);
   const usage = usageTable([["Messages", events.length], ["Tool calls", events.filter((item) => item.role === "tool").length]]);
   $("model-picker").open = false;
@@ -6175,7 +6664,8 @@ $("usage-open").onclick = () => {
   if (metadata?.durationMs !== undefined) details.push(el("p",
     `Run took ${formatDuration(metadata.durationMs)}${metadata.firstTokenMs !== undefined ? ` · first token after ${formatDuration(metadata.firstTokenMs)}` : ""}`, "muted"));
   threads.usage(state.session?.id, [usage, ...details]);
-};
+}
+$("usage-open").onclick = showUsage;
 // The welcome composer is centered, so a tall picker can extend past the titlebar.
 function fitComposerMenus() {
   const available = $("composer").getBoundingClientRect().top - $("chat").getBoundingClientRect().top - 12;
@@ -6184,9 +6674,22 @@ function fitComposerMenus() {
 const menuBounds = new ResizeObserver(fitComposerMenus);
 menuBounds.observe($("composer"));
 menuBounds.observe($("chat"));
+function trackDisclosure(menu) {
+  const summary = menu.querySelector("summary");
+  const sync = () => summary.setAttribute("aria-expanded", String(menu.open));
+  menu.addEventListener("toggle", sync);
+  sync();
+}
 const transientMenus = ["chat-actions", "project-picker", "model-picker", "permission-picker", "attachment-menu"].map($);
+transientMenus.forEach(trackDisclosure);
 document.addEventListener("keydown", (event) => {
-  if ($("dialog").open || $("quick-dialog").open || $("subagent-chat").open) return;
+  if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+  if (matchesKey(event, "shortcuts") && !event.target.isContentEditable &&
+      !event.target.closest?.("input,textarea,select,[role=textbox]")) {
+    event.preventDefault();
+    showShortcuts();
+    return;
+  }
   const openMenu = transientMenus.find((menu) => menu.open);
   if (event.key === "Escape" && openMenu) {
     openMenu.open = false;
@@ -6197,6 +6700,7 @@ document.addEventListener("keydown", (event) => {
     for (const menu of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
       menu.open = false;
       menu.querySelector("summary")?.focus();
+      return;
     }
     if (codeComposer.open) {
       closeCodeComposer(true);
@@ -6205,15 +6709,26 @@ document.addEventListener("keydown", (event) => {
     if (slash.open) {
       closeSlash();
       $("prompt").focus();
+      return;
+    }
+    if (mentions.range) {
+      closeMentions();
+      $("prompt").focus();
+      return;
     }
   }
   if (event.key === "Escape" && $("sidebar").classList.contains("open")) {
     $("menu").click();
     $("menu").focus();
+    return;
   }
-  if (!(event.ctrlKey || event.metaKey)) return;
-  if (event.key.toLowerCase() === "n") { event.preventDefault(); workbench.exitBrowserFullscreen(); if (!event.repeat) void newChat(true); }
-  if (event.key.toLowerCase() === "k") {
+  if (matchesKey(event, "escape") && !$("workbench").hidden) {
+    event.preventDefault();
+    $("workbench-close").click();
+    return;
+  }
+  if (matchesKey(event, "newChat")) { event.preventDefault(); workbench.exitBrowserFullscreen(); if (!event.repeat) void newChat(true); }
+  if (matchesKey(event, "search")) {
     event.preventDefault();
     workbench.exitBrowserFullscreen();
     if (getComputedStyle($("menu")).display !== "none" && !$("sidebar").classList.contains("open")) $("menu").click();
@@ -6226,6 +6741,7 @@ document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });
 $("prompt").addEventListener("keydown", (event) => {
   if (composing || event.isComposing || event.keyCode === 229 || (event.shiftKey && event.key === "Enter")) return;
+  if (event.key === "Enter" && (event.altKey || event.ctrlKey || event.metaKey)) return;
   if (mentions.range) {
     if (event.key === "Escape") { event.preventDefault(); closeMentions(); return; }
     if (event.key === "Enter" || event.key === "Tab") {
@@ -6239,6 +6755,7 @@ $("prompt").addEventListener("keydown", (event) => {
       const count = mentions.rows.length;
       event.preventDefault();
       if (!count) return;
+      mentions.preferred = null;
       mentions.active = (mentions.active + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
       $("prompt").setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
       [...$("mention-palette").querySelectorAll(".mention-item")].forEach((row, index) => {
@@ -6265,8 +6782,9 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || composing || event.keyCode === 229 ||
-      event.shiftKey || event.altKey || state.view !== "chat" || (state.busy && !state.steer && !canQueueAfterRun())) return;
-  if ((event.ctrlKey || event.metaKey) === Boolean(state.boot?.defaults.enterToSend)) return;
+      event.shiftKey || state.view !== "chat") return;
+  const override = matchesKey(event, "after") ? "after" : matchesKey(event, "alternate") ? "alternate" : null;
+  if (!override && (!matchesKey(event, "send") || !state.boot?.defaults.enterToSend)) return;
   const target = event.target instanceof Element ? event.target : document.activeElement;
   const inPrompt = target === $("prompt");
   if (document.querySelector("dialog[open], details.session-menu[open], details.artifact-menu[open], [role=dialog]:not([hidden])") ||
@@ -6276,10 +6794,8 @@ document.addEventListener("keydown", (event) => {
   ) || slash.open || mentions.range || $("approval").childElementCount ||
     (innerWidth <= 1024 && (!$("workbench").hidden || !$("activity-panel").hidden)))) return;
   if (event.repeat) { event.preventDefault(); return; }
-  syncDraft();
-  if ($("send").disabled || (!$("prompt").value.trim() && (state.steer || canQueueAfterRun() || !pendingAttachments().length))) return;
-  event.preventDefault();
-  $("composer").requestSubmit();
+  const action = override === "alternate" && !state.boot?.defaults.enterToSend ? null : override;
+  if (submitDraft(action)) event.preventDefault();
 });
 document.addEventListener("click", (event) => {
   for (const menu of transientMenus) {
@@ -6344,7 +6860,7 @@ const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transient
       input.dispatchEvent(new Event("input"));
       input.focus();
       input.setSelectionRange(input.value.length - prompt.length, input.value.length - prompt.length);
-      notice("Review the proposed fix prompt and any existing draft or attachments before sending.");
+      notice("Review the proposed fix prompt and any existing draft or attachments before sending.", "info");
     },
   },
 });

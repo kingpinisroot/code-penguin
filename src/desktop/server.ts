@@ -20,7 +20,8 @@ import path from "node:path";
 import {
   DEFAULT_SUBAGENTS, penguinHomeFromEnv, sessionHistory, workspaceFromFlags,
 } from "../cli.js";
-import { loadConfig, readUserSettings, saveProjectContext, saveUserConfig, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
+import { ConfigError, loadConfig, normalizeTrustFolder, projectTrust, readProjectSettings, readTrustedProjects, readUserSettings, saveProjectContext, saveUserConfig,
+  setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ToolApprovalRequest } from "../core/loop.js";
 import { configuredTarget, createProviderRoute } from "../llm/registry.js";
 import type { ProviderToolCall } from "../llm/provider.js";
@@ -29,7 +30,7 @@ import { modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningCapabilities, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
@@ -77,7 +78,7 @@ import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog
 import { desktopTools } from "./agent-tools.js";
 import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
 import type { ShadowedSkill } from "../skills/codex.js";
-import { isPermissionPreset, isShellMode, requiresFullAccessConfirmation, resolveEffectiveAccess,
+import { isPermissionPreset, isShellMode, PERMISSION_PRESETS, requiresFullAccessConfirmation, resolveEffectiveAccess,
   resolvePermissionPreset } from "./permissions.js";
 export { desktopMcpServers, grantMcpServers, mcpServerScope, migrateMcpPreferences, storedMcpOAuth } from "./mcp-preferences.js";
 export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
@@ -98,7 +99,8 @@ export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
 import { handleReviewRoute } from "./review-api.js";
-import { RUN_LIMITS, RunRegistry } from "./run-registry.js";
+import { approvalSummary, RUN_LIMITS, RunRegistry, type ApprovalKind, type PendingApproval, type RunEventSink, type RunPhase,
+  type RunSlot } from "./run-registry.js";
 import { grantMcpServers } from "./mcp-preferences.js";
 
 const assets = new Map([
@@ -330,10 +332,30 @@ function agentSources(project: SourceReference[], attachments: SourceReference[]
   ];
 }
 
+/** A desktop notification the host may show (Electron: only while the window is not focused). */
+export interface DesktopNotification {
+  kind: "approval" | "finished" | "failed";
+  runId: string;
+  sessionId: string | null;
+  projectId: string | null;
+  title: string;
+  /** Never contains request arguments: tool names and run labels only. */
+  body: string;
+}
+
 interface DesktopOptions {
   cwd?: string;
   profile?: string;
+  /** Trust every workspace, like PENGUIN_TRUST_PROJECT=1. Per-folder trust lives in PENGUIN_HOME/trusted-projects.json. */
   trustProject?: boolean;
+  /**
+   * How long a run continues after its last client stream closed, so a
+   * reloaded renderer can reattach (GET /api/runs/:id/events). 0 stops the run
+   * as soon as its stream closes. Default RUN_LIMITS.detachGraceMs.
+   */
+  detachGraceMs?: number;
+  /** Approval requests and finished runs, for OS notifications. Must not throw. */
+  notify?: (note: DesktopNotification) => void;
   openWorkspaceFolder?: (directory: string) => Promise<void>;
   /** Open an authorization URL in the user's browser. */
   openExternal?: (url: string) => Promise<void>;
@@ -397,6 +419,96 @@ function desktopChatSettings(events: Session["events"], prefs: DesktopPreference
 
 interface DesktopProject { id: string; name: string; workspace: string | null; sources: SourceReference[] }
 
+/** A trust folder from a request: absolute, no `..`, and (when granting) an existing folder. */
+async function normalizeTrustTarget(value: unknown, mustExist = true): Promise<string> {
+  if (mustExist) return normalizeTrustFolder(value, true);
+  return normalizeTrustFolder(value, true).catch(() => normalizeTrustFolder(value, false));
+}
+
+function trustError(error: unknown): unknown {
+  return error instanceof ConfigError ? new RequestError(400, error.message, "invalid_path") : error;
+}
+
+/** Server-side deadlines for host and runtime calls that can hang (desktop shell handlers, CLI probes). */
+const HOST_CALL_LIMITS = Object.freeze({ openExternalMs: 15_000, openFolderMs: 15_000, runtimeModelsMs: 45_000 });
+
+/**
+ * Reject with 504 `timeout` when `work` takes longer than `ms`, so a hanging
+ * host call cannot keep a request, and the control waiting for it, open
+ * indefinitely. The work itself is not cancelled; pass an AbortSignal to it
+ * where it accepts one.
+ */
+async function withDeadline<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new RequestError(504, message, "timeout", { timeoutMs: ms })), ms);
+    timer.unref?.();
+  });
+  try { return await Promise.race([work, deadline]); }
+  finally { clearTimeout(timer); }
+}
+
+/** An HTTP response as a run stream sink. */
+/**
+ * Bytes a stream may hold unsent for a slow or stalled client. Past it the
+ * stream is cut instead of buffering without bound; a run stream's client can
+ * reattach from its last sequence number (GET /api/runs/:id/events?after=).
+ */
+export const STREAM_BUFFER_LIMIT = 16 * 1024 * 1024;
+
+function responseSink(response: ServerResponse): RunEventSink {
+  return {
+    write: (line) => {
+      if (response.destroyed || response.writableEnded) return;
+      if (response.writableLength + Buffer.byteLength(line) > STREAM_BUFFER_LIMIT) {
+        response.destroy();
+        // The run's log drops a sink whose write throws.
+        throw new Error("The client is not reading its run stream.");
+      }
+      response.write(line);
+    },
+    end: () => { if (!response.destroyed && !response.writableEnded) response.end(); },
+  };
+}
+
+/** Longest approval tool name and reason kept for storage and re-delivery. */
+const APPROVAL_TEXT_LIMITS = { tool: 200, reason: 4096 } as const;
+
+function boundedApprovalText(text: string, limit: number): { text: string; truncated: boolean } {
+  return text.length <= limit ? { text, truncated: false } : { text: `${text.slice(0, limit)}${PAYLOAD_TRUNCATED_MARKER}`, truncated: true };
+}
+
+/** A run label or notification title: credentials redacted, then cut to `limit` characters. */
+function redactedLabel(text: string | null | undefined, limit: number): string | null {
+  if (!text) return null;
+  // Redact a bounded head only (prompts can be long), with room for a credential that straddles the cut.
+  const redacted = redactSecretsInString(text.slice(0, limit + 1024));
+  return redacted.length <= limit ? redacted : `${redacted.slice(0, limit - 1)}…`;
+}
+
+/** Coarse run phase for the cockpit, from the run's own stream events. */
+function trackPhase(slot: RunSlot, type: string, data: unknown): void {
+  const item = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
+  const name = typeof item.name === "string" ? item.name.slice(0, 120) : null;
+  const next: [RunPhase, string | null] | undefined =
+    type === "message_start" || type === "message_delta" || type === "delta" ? ["responding", null]
+      : type === "message_reasoning" ? ["thinking", null]
+        : type === "tool_start" ? ["tool", name]
+          : type === "tool_end" || type === "tool_error" || type === "turn_start" || type === "agent_finished" ? ["thinking", null]
+            : type === "agent_started" ? ["delegating", name]
+              : type === "result" || type === "finished" ? ["finishing", null]
+                : undefined;
+  if (next) [slot.phase, slot.phaseDetail] = next;
+}
+
+/** Keep the run's view of queued guidance in step with its queue. */
+function trackGuidance(slot: RunSlot, update: GuidanceUpdate): void {
+  if (update.status === "queued") {
+    slot.guidanceItems.set(update.id, { id: update.id, status: "queued", priority: update.priority === "steer" ? "steer" : "queue",
+      text: (update.text ?? "").slice(0, 2000), submittedAt: update.at });
+  } else slot.guidanceItems.delete(update.id);
+}
+
 export async function startDesktop(settings: DesktopOptions = {}) {
   const workspace = workspaceFromFlags(settings.cwd ? { cwd: settings.cwd } : {});
   if (!(await stat(workspace)).isDirectory()) throw new Error(`Workspace is not a directory: ${workspace}`);
@@ -407,9 +519,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const scope = { workspace, penguinHome };
   const sharedFlags = ["--json"];
   if (settings.profile) sharedFlags.push(`--profile=${settings.profile}`);
-  const trustProject = settings.trustProject ||
-    /^(?:1|true|yes)$/i.test(process.env.PENGUIN_TRUST_PROJECT ?? "");
-  if (trustProject) sharedFlags.push("--trust-project");
+  /** Trust forced for every workspace: the launcher option or PENGUIN_TRUST_PROJECT. */
+  const trustForced = () => Boolean(settings.trustProject) || trustFromEnvironment();
+  /** Effective trust of one workspace: forced, or its folder (or a parent) is on the persistent trust list. */
+  const trustState = (target: string) => projectTrust(penguinHome, target, { forced: Boolean(settings.trustProject) });
+  const trustFor = async (target: string) => (await trustState(target).catch(() => undefined))?.trusted ?? trustForced();
+  /** CLI flags of a native run in `target`; trust is decided per workspace. */
+  const runFlags = async (target: string) => (await trustFor(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;
+  const detachGraceMs = Math.max(0, Math.floor(settings.detachGraceMs ?? RUN_LIMITS.detachGraceMs));
+  const notify = (note: DesktopNotification) => { try { settings.notify?.(note); } catch { /* notifications never break a run */ } };
 
   const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]> }>();
   const token = randomBytes(32).toString("hex");
@@ -492,8 +610,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
   });
   /** Configuration before the desktop's own skills are merged in (built-ins or penguin.json). */
-  const baseConfig = (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
-    workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
+  const baseConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
+    workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject: await trustFor(runWorkspace), overrides: desktopOverrides(runPrefs),
   });
   const skillActivation = () => readSkillActivation(penguinHome).catch(() => undefined);
   /** Effective configuration: user skills hide same-ID configured ones; global choices set `enabled`. */
@@ -704,6 +822,78 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const runWorkspace = project.workspace || session?.workspace || workspace;
       return { project, projectId, runWorkspace, runPrefs: settings.preferences?.get(runWorkspace) ?? prefs };
     };
+    /**
+     * Trust of one workspace, the persistent trust list, and what trust would
+     * change in this project (the repository settings ignored while untrusted).
+     */
+    const trustView = async (target: string) => {
+      const [state, folders] = await Promise.all([
+        trustState(target).catch(() => ({ workspace: target, trusted: trustForced(), source: trustForced() ? "environment" as const : null,
+          folder: null, environment: trustForced(), canRevoke: false })),
+        readTrustedProjects(penguinHome),
+      ]);
+      let present = false;
+      let requiresTrust: string[] = [];
+      try {
+        const raw = await readProjectSettings(target);
+        present = raw !== undefined;
+        if (raw !== undefined) requiresTrust = untrustedProjectSettings(JSON.parse(raw) as Partial<PenguinConfig>);
+      } catch { /* an unreadable settings file grants nothing either way */ }
+      const realProjects = await Promise.all(projects.filter((item) => item.workspace).map(async (item) =>
+        ({ id: item.id, path: await realpath(item.workspace!).catch(() => item.workspace!) })));
+      return {
+        ...state,
+        projectId: projects.find((item) => item.workspace === target)?.id ??
+          realProjects.find((item) => item.path === state.workspace)?.id ?? null,
+        trustedFolders: folders.map((folder) => ({ ...folder,
+          projectIds: realProjects.filter((item) => item.path === folder.path).map((item) => item.id) })),
+        projectSettings: { present, requiresTrust },
+        /** What trust enables for a workspace (src/config/index.ts filterUntrustedProjectConfig). */
+        unlocks: ["hooks", "mcpServers", "permissions", "sandbox", "model", "profiles", "telemetry", "projectSkills"],
+      };
+    };
+    /** The effective permission policy of a conversation (or of new chats in a project). */
+    const permissionView = async (session: Session | undefined, requestedProject?: string) => {
+      const { projectId, runWorkspace, runPrefs } = chatContext(requestedProject, session);
+      const config = await chatConfig(runWorkspace, runPrefs);
+      const fallback = permissionFallback(runPrefs, config);
+      const defaultPreset = activePermissionPreset(runPrefs, config);
+      const saved = session ? chatSettings(session.events).permissionPreset : undefined;
+      const preset = isPermissionPreset(saved) ? saved : defaultPreset;
+      const access = resolveEffectiveAccess(preset, fallback);
+      const approval = access.approval ?? "default";
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, approval === "plan", access.shell);
+      const effectiveMode = sandbox.getMode();
+      const activeRun = session ? runs.bySession(session.id) : undefined;
+      const trust = await trustState(runWorkspace).catch(() => undefined);
+      return {
+        sessionId: session?.id ?? null, projectId: projectId || null, workspace: runWorkspace,
+        preset, presetSource: saved ? "session" : "default", defaultPreset,
+        effective: { policy: access.policy, approval, shell: access.shell, isFullAccess: access.isFullAccess },
+        approvals: {
+          mode: approval,
+          // When the user is asked: `ask` risky tools, `ask-except-edits`, `read-only` (plan), `never` (the sandbox is the boundary).
+          prompts: approval === "bypass" ? "never" : approval === "plan" ? "read-only" : approval === "accept-edits" ? "ask-except-edits" : "ask",
+          rememberScope: "run", timeoutMs: RUN_LIMITS.approvalTimeoutMs,
+        },
+        sandbox: {
+          mode: access.shell, effectiveMode, network: config.sandbox?.network ?? "blocked",
+          effectiveNetwork: effectiveMode === "off" ? "host" : sandbox.network,
+          allowExternalMcp: config.sandbox?.allowExternalMcp ?? false, externalMcpEnabled: sandbox.permitsExternalMcp(),
+          denyPaths: config.sandbox?.denyPaths ?? [], enforcement: sandbox.enforcement(),
+        },
+        rules: { default: config.permissions?.default ?? null, rules: config.permissions?.rules ?? [] },
+        presets: PERMISSION_PRESETS.map((id) => {
+          const next = resolveEffectiveAccess(id, fallback);
+          return { id, policy: next.policy, approval: next.approval ?? "default", shell: next.shell, isFullAccess: next.isFullAccess,
+            requiresConfirmation: requiresFullAccessConfirmation(next, access) };
+        }),
+        trust: trust ? { trusted: trust.trusted, source: trust.source } : null,
+        activeRunId: activeRun?.id ?? null,
+        /** A conversation with an active run cannot change its preset (409 session_busy); new settings apply from its next run. */
+        canChange: !activeRun,
+      };
+    };
     if (request.method === "GET" && pathname === "/api/workbench/events") {
       await openEventStream(request, response, searchParams.get("projectId"));
       return;
@@ -849,11 +1039,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       response.end(image.bytes);
       return;
     }
-    const projectSkills = (config: PenguinConfig, plugins: InstalledPlugin[], runWorkspace: string, shadowed?: ShadowedSkill[]) => {
+    const projectSkills = async (config: PenguinConfig, plugins: InstalledPlugin[], runWorkspace: string, shadowed?: ShadowedSkill[]) => {
       // Skill discovery is an application read with its own file-safety checks;
       // it must not inherit the shell sandbox deny list (which includes .codex).
       return discoverCodexSkills({
-        workspace: runWorkspace, trustProject, shadowed,
+        workspace: runWorkspace, trustProject: await trustFor(runWorkspace), shadowed,
       }, [...(config.skills ?? []).map(({ id }) => id), ...activePluginComponents(plugins).skills.map(({ id }) => id)]);
     };
     const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {
@@ -980,7 +1170,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
       let opened = false;
       if (settings.openExternal) {
-        try { await settings.openExternal(target); opened = true; } catch { opened = false; }
+        try {
+          await withDeadline(settings.openExternal(target), HOST_CALL_LIMITS.openExternalMs, "The browser did not open in time.");
+          opened = true;
+        } catch { opened = false; }
       }
       json(response, { authorizationUrl: target, opened });
       return;
@@ -1368,7 +1561,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
 
-    const configOptions = { workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject };
+    const configOptions = async () => ({ workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject: await trustFor(activeWorkspace) });
     if (pathname === "/api/skills/import" && request.method === "POST") {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to import skills.");
       const input = await bodyOf(request);
@@ -1527,7 +1720,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           if (update.name.trim().toLowerCase() === ORCHESTRATOR_MCP_NAME) {
             throw new RequestError(400, "This MCP server name is reserved by Code Penguin.");
           }
-          config = await loadConfig(configOptions);
+          config = await loadConfig(await configOptions());
           if (Object.hasOwn(config.mcpServers ?? {}, update.name.trim())) {
             throw new RequestError(409, "This name is already used by a harness MCP server.");
           }
@@ -1639,11 +1832,62 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const session = sessionId ? await sessionById(sessionId) : undefined;
       const { project, runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
       if (runtime.features.requiresWorkspace && !project.workspace) throw new RequestError(400, "Choose a workspace folder first.");
-      const models = await runtime.models(runWorkspace, {
+      const models = await withDeadline(runtime.models(runWorkspace, {
         configuration: session && chatSettings(session.events).runtimeConfiguration,
         providers: async () => providerModels(await chatConfig(runWorkspace, runPrefs), runPrefs),
-      });
+      }), HOST_CALL_LIMITS.runtimeModelsMs, `${runtime.label} did not list its models in time.`);
       json(response, { models, source: runtime.modelSource });
+      return;
+    }
+    if (pathname === "/api/trust" && (request.method === "GET" || request.method === "PATCH")) {
+      if (request.method === "GET") {
+        const requestedProject = searchParams.get("projectId");
+        const requestedPath = searchParams.get("path");
+        let target = activeWorkspace;
+        if (requestedProject !== null) {
+          const project = requireProject(requestedProject);
+          if (!project.workspace) throw new RequestError(400, "This project has no folder.", "no_workspace");
+          target = project.workspace;
+        } else if (requestedPath !== null) {
+          try { target = await normalizeTrustTarget(requestedPath); }
+          catch (error) { throw trustError(error); }
+        }
+        json(response, await trustView(target));
+        return;
+      }
+      const input = await bodyOf(request);
+      if (typeof input.trusted !== "boolean") throw new RequestError(400, "Set trusted to true or false.", "invalid_trust");
+      if ((input.projectId === undefined) === (input.path === undefined)) {
+        throw new RequestError(400, "Choose a project or a folder path.", "invalid_trust");
+      }
+      let folder: string;
+      if (input.projectId !== undefined) {
+        if (typeof input.projectId !== "string") throw new RequestError(400, "Invalid project ID.");
+        const project = requireProject(input.projectId);
+        if (!project.workspace) throw new RequestError(400, "This project has no folder.", "no_workspace");
+        folder = project.workspace;
+      } else folder = input.path as string;
+      // Trust runs repository hooks, MCP servers and provider routing: granting it is an explicit decision.
+      if (input.trusted && input.confirm !== true) {
+        throw new RequestError(400, "Confirm that you trust this folder before enabling project settings.", "trust_unconfirmed");
+      }
+      let target: string;
+      let changed: boolean;
+      try {
+        target = await normalizeTrustTarget(folder, input.trusted);
+        const before = (await readTrustedProjects(penguinHome)).map((item) => item.path);
+        const after = (await setProjectTrust(penguinHome, target, input.trusted)).map((item) => item.path);
+        changed = input.trusted ? !before.includes(target) : before.length !== after.length;
+      } catch (error) { throw trustError(error); }
+      // Runs read configuration when they start: the change applies from each conversation's next run.
+      // Revoking a folder that is trusted through a parent (`source: "parent"`) leaves it trusted.
+      json(response, { ...await trustView(target), changed, appliesFrom: "next_run", activeRuns: runs.size });
+      return;
+    }
+    if (pathname === "/api/permissions" && request.method === "GET") {
+      const sessionId = searchParams.get("session") ?? searchParams.get("sessionId");
+      const session = sessionId ? await sessionById(sessionId) : undefined;
+      json(response, await permissionView(session, searchParams.get("projectId") ?? undefined));
       return;
     }
     if (request.method === "GET" && pathname === "/api/runtimes") {
@@ -1653,6 +1897,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "GET" && pathname === "/api/bootstrap") {
       const config = await chatConfig(activeWorkspace, activePrefs);
+      const trust = await trustView(activeWorkspace);
       const installed = await pluginRegistry.list();
       const selectedModel = modelSelection(config, prefs);
       const permissionPreset = activePermissionPreset(activePrefs, config);
@@ -1678,7 +1923,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       const palette = normalizePalette(prefs.appearance?.palette);
       json(response, {
-        version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject,
+        version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject: trust.trusted,
+        trust,
         projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
         native: Boolean(settings.preferences),
         capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder), activeCount: activeByRuntime[defaultRuntime.id], activeByRuntime },
@@ -2137,7 +2383,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!directory || !(await stat(directory).catch(() => undefined))?.isDirectory()) {
         throw new RequestError(404, "The chat workspace folder is unavailable.");
       }
-      await settings.openWorkspaceFolder(directory);
+      await withDeadline(settings.openWorkspaceFolder(directory), HOST_CALL_LIMITS.openFolderMs,
+        "The file manager did not open the folder in time.");
       json(response, { opened: true });
       return;
     }
@@ -2333,7 +2580,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const plan = await planRuntimeTurn({ runtime, input: { permissionPreset: preset, confirmFullAccess: input.confirmFullAccess,
           runtimeSelection: input.runtimeSelection, reasoning: segmentSettings.reasoning },
           config, runPrefs, savedChat: segmentSettings, requestedSession: session, runWorkspace,
-          workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments: session.attachments,
+          workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags: await runFlags(runWorkspace), attachments: session.attachments,
           readOnlyCommand: false, isChatRun: true, key: settings.preferences?.key });
         if (plan.policy === "full-access" && (input.permissionPreset !== "full-access" || input.confirmFullAccess !== true)) {
           throw new RequestError(400, "Confirm Full Access for the new runtime or select a restricted preset.", "full_access_unconfirmed");
@@ -2381,7 +2628,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const release = await claimSession(session.id, randomUUID());
         try { await appendSessionEvent(session, { type: "meta", chatSettings: { permissionPreset: preset } }); }
         finally { await release(); }
-        json(response, { preset });
+        let permissions: Awaited<ReturnType<typeof permissionView>> | undefined;
+        try { permissions = await permissionView(await sessionById(session.id)); } catch { permissions = undefined; }
+        json(response, { preset, ...(permissions ? { permissions } : {}) });
       } finally { deleting = false; }
       return;
     }
@@ -2410,7 +2659,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           // locked writer, so it is safe while a run appends to the transcript.
           if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
           await renameSession(await sessionById(id), update.title.trim());
-          json(response, { id, title: update.title.trim() });
+          json(response, { id, title: redactSecretsInString(update.title.trim()) });
           return;
         }
         sessionGuard(id);
@@ -2447,7 +2696,51 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method === "GET" && pathname === "/api/runs") {
       // The window's active runs, so a reloaded renderer can reattach state.
-      json(response, { limit: runs.limit, runs: runs.list() });
+      json(response, { limit: runs.limit, runs: runs.list(), pendingApprovals: runs.pendingApprovals().length,
+        detachGraceMs, now: Date.now() });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/approvals") {
+      // Every open approval of the window, redacted, so any view can decide it with POST /api/approval.
+      const optional = (name: string) => searchParams.get(name) || undefined;
+      json(response, { approvals: runs.pendingApprovals({ sessionId: optional("session") ?? optional("sessionId"),
+        projectId: optional("projectId"), runId: optional("runId") }), timeoutMs: RUN_LIMITS.approvalTimeoutMs, now: Date.now() });
+      return;
+    }
+    const runRoute = pathname.match(/^\/api\/runs\/([A-Za-z0-9._:-]{1,128})(\/events)?$/);
+    if (request.method === "GET" && runRoute) {
+      const [, runId, events] = runRoute;
+      const slot = runs.get(runId);
+      const ended = slot ? undefined : runs.ended(runId);
+      const endedView = ended ? (({ log, ...rest }) => ({ ...rest, reattachable: Boolean(log && !log.closed) }))(ended) : undefined;
+      if (!slot && !endedView) throw new RequestError(404, "This run is unknown or ended too long ago.", "run_not_found");
+      if (!events) {
+        json(response, slot
+          ? { active: true, run: { ...runs.summary(slot), approvals: runs.pendingApprovals({ runId }), started: slot.info.started ?? null } }
+          : { active: false, run: endedView });
+        return;
+      }
+      const afterParam = searchParams.get("after") ?? "0";
+      if (!/^\d{1,15}$/.test(afterParam)) throw new RequestError(400, "after must be a sequence number.", "invalid_parameter", { parameter: "after" });
+      const after = Number(afterParam);
+      const log = slot?.events ?? ended?.log;
+      if (!log || log.closed) throw new RequestError(409, "This run has already ended.", "run_ended", { run: endedView ?? null });
+      if (log.subscribers > RUN_LIMITS.subscribers) {
+        throw new RequestError(429, "Too many streams are attached to this run.", "too_many_streams", { limit: RUN_LIMITS.subscribers });
+      }
+      response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
+      response.flushHeaders();
+      if (response.destroyed) return;
+      const sink = responseSink(response);
+      const line = (type: string, data: unknown) => JSON.stringify({ type, data, at: Date.now() }) + "\n";
+      log.attach(sink, after,
+        (replay) => [line("attached", { run: slot ? runs.summary(slot) : endedView, started: slot?.info.started ?? null, replay,
+          detachGraceMs })],
+        // Open approvals whose event is not part of the replay are delivered again (redacted).
+        () => slot ? runs.pendingApprovals({ runId }).filter((item) => item.eventSeq === null || item.eventSeq <= after ||
+          !log.retains(item.eventSeq)).map((item) => line("approval", { ...item, redelivered: true })) : []);
+      request.on("close", () => log.detach(sink));
+      response.on("close", () => log.detach(sink));
       return;
     }
     if (request.method === "POST" && pathname === "/api/stop") {
@@ -2721,7 +3014,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     ].map((source) => [source.path, source])).values()];
     const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval, persistModel } =
       await planRuntimeTurn({ runtime, input: planInput, config, runPrefs, savedChat, requestedSession, runWorkspace,
-        workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments, readOnlyCommand, isChatRun,
+        workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags: await runFlags(runWorkspace), attachments, readOnlyCommand, isChatRun,
         key: settings.preferences?.key });
     const handoffFullAccess = policy === "full-access" ||
       (permissionPreset !== undefined && resolveEffectiveAccess(permissionPreset, permissionFallback(runPrefs, config)).isFullAccess);
@@ -2759,10 +3052,39 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const { id, abort } = active;
     // Only native /api/run turns persist paused progress and poll pauseRequested.
     active.canPause = Boolean(pathname === "/api/run" && runtime.id === defaultRuntime.id);
-    const send = (type: string, data?: unknown) => {
-      if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify({ type, data, at: Date.now() }) + "\n");
+    // Labels come from the chat title or the prompt and are listed and notified: never with a credential.
+    active.info = { runtime: runtime.id, label: redactedLabel(requestedSession?.title || prompt || null, 120) };
+    // Every event goes through the run's log: it numbers events (`seq`), keeps
+    // a bounded copy for clients that reattach after losing this stream, and
+    // writes to each attached stream. See GET /api/runs/:id/events.
+    const log = active.events;
+    const send = (type: string, data?: unknown, stored?: unknown): number => {
+      trackPhase(active, type, data);
+      return log.push(type, data, stored === undefined ? data : stored);
     };
-    response.on("close", () => abort.abort());
+    let streaming = false;
+    let detachTimer: NodeJS.Timeout | undefined;
+    log.onSubscribers = (count) => {
+      if (count > 0) {
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        active.detachedAt = undefined;
+        active.abortAt = undefined;
+        return;
+      }
+      if (log.closed || abort.signal.aborted) return;
+      // Before `started` no client knows the run ID, so it cannot reattach.
+      if (!streaming || detachGraceMs === 0) { abort.abort(); return; }
+      active.detachedAt = Date.now();
+      active.abortAt = active.detachedAt + detachGraceMs;
+      clearTimeout(detachTimer);
+      detachTimer = setTimeout(() => { if (!log.subscribers && !log.closed) abort.abort(); }, detachGraceMs);
+      detachTimer.unref?.();
+    };
+    const originSink = responseSink(response);
+    log.attach(originSink, 0, () => []);
+    response.on("close", () => log.detach(originSink));
+    let heartbeat: NodeJS.Timeout | undefined;
     let release: (() => Promise<void>) | undefined;
     let terminal: RuntimeTerminal;
     // Only native chat runs may drive the workbench browser. A BrowserPool gives
@@ -2797,7 +3119,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     // Native chat runs accept queued guidance; regenerated responses do not.
     const guidance = pathname === "/api/run" && runtime.steeringMode === "queued" ? new GuidanceQueue({
-      onUpdate: (update) => send("guidance", guidanceEvent(update)),
+      onUpdate: (update) => {
+        trackGuidance(active, update);
+        send("guidance", guidanceEvent(update));
+      },
     }) : undefined;
     const guidanceEvent = (update: GuidanceUpdate) => {
       const sessionId = active.sessionId;
@@ -2900,7 +3225,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
-      send("started", { id, sessionId: active.sessionId ?? null, projectId: projectId ?? null, kind: active.kind,
+      streaming = true;
+      // A heartbeat (not numbered, not replayed) lets clients detect a dead stream and reattach.
+      heartbeat = setInterval(() => log.broadcast("ping", { id, seq: log.lastSeq }), RUN_LIMITS.pingMs);
+      heartbeat.unref?.();
+      const startedData = { id, sessionId: active.sessionId ?? null, projectId: projectId ?? null, kind: active.kind,
         command, regenerateAt, runtime: runtime.id, permissionPreset, policy,
         handoff: handoffFrom ? { from: handoffFrom, to: runtime.id } : null,
         browser: { available: Boolean(browser), reason: browser ? null : browserReason },
@@ -2911,27 +3240,73 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           ? providerTarget ? { provider: providerTarget.profileId ?? providerTarget.id, model: providerTarget.model ?? null,
             label: selected?.label ?? null } : selected ? { label: selected.label ?? null } : null
           : runtimeSelection?.model ? { model: runtimeSelection.model } : null,
-        reasoning: runtime.id === defaultRuntime.id ? runReasoning?.effective ?? null : runtimeSelection?.effort ?? null });
+        reasoning: runtime.id === defaultRuntime.id ? runReasoning?.effective ?? null : runtimeSelection?.effort ?? null,
+        // How long the run continues without a stream before it stops (0: never detaches).
+        detachGraceMs };
+      active.info = { ...active.info, started: startedData, model: startedData.model, reasoning: startedData.reasoning ?? null,
+        permissionPreset: permissionPreset ?? null, policy: policy ?? null };
+      send("started", startedData);
       if (guidance) send("steer_ready", { id, mode: "queued" });
       let accepting = true;
       let queue = Promise.resolve();
       const interact = (request: ToolApprovalRequest): Promise<InteractionResponse> => {
+        // A batch is every request queued while earlier ones are open: the UI shows "n of m".
+        if (active.batch.total === active.batch.done) active.batch = { total: 0, done: 0 };
+        active.batch.total++;
         const pending = queue.then(() => new Promise<InteractionResponse>((resolve) => {
-          if (!accepting || abort.signal.aborted) return resolve({ allow: false });
+          if (!accepting || abort.signal.aborted) {
+            active.batch.done++;
+            return resolve({ allow: false });
+          }
           const approvalId = randomUUID();
+          const createdAt = Date.now();
+          const expiresAt = createdAt + RUN_LIMITS.approvalTimeoutMs;
           const deny = () => decide({ allow: false }, "aborted");
-          const timeout = setTimeout(() => decide({ allow: false }, "expired"), 300_000);
+          const timeout = setTimeout(() => decide({ allow: false }, "expired"), RUN_LIMITS.approvalTimeoutMs);
           function decide(reply: InteractionResponse, reason?: "expired" | "aborted") {
             clearTimeout(timeout);
             abort.signal.removeEventListener("abort", deny);
             active.approvals.delete(approvalId);
+            active.pending.delete(approvalId);
+            active.batch.done++;
             send("approval_closed", { id: approvalId, allow: reply.allow, reason });
             resolve(reply);
           }
           active.approvals.set(approvalId, decide);
           abort.signal.addEventListener("abort", deny, { once: true });
           const { scope: _scope, ...publicRequest } = request;
-          send("approval", { id: approvalId, runId: id, ...publicRequest });
+          // The server keeps (and re-delivers) only a redacted copy: secrets, the
+          // run's own credentials and every environment or header value are removed.
+          const requestKind = (publicRequest as { kind?: unknown }).kind;
+          const kind: ApprovalKind = requestKind === "input" || requestKind === "elicitation" || requestKind === "permission"
+            ? requestKind : "tool";
+          // Tool and reason are bounded like args; every cut is marked so the UI can say so.
+          const tool = boundedApprovalText(scrubRunError(String(publicRequest.tool ?? "")), APPROVAL_TEXT_LIMITS.tool);
+          const reason = boundedApprovalText(scrubRunError(String(publicRequest.reason ?? "")), APPROVAL_TEXT_LIMITS.reason);
+          const redactedArgs = redactPayloadDetailed(publicRequest.args ?? {}, runSecrets);
+          const args = redactedArgs.value as Record<string, unknown>;
+          // Other request fields (questions, options, schemas) are redacted and bounded the same way.
+          const { tool: _tool, reason: _reason, args: _args, ...extraFields } = publicRequest;
+          const redactedExtra = redactPayloadDetailed(extraFields, runSecrets);
+          const extra = (redactedExtra.value && typeof redactedExtra.value === "object" && !Array.isArray(redactedExtra.value)
+            ? redactedExtra.value : {}) as Record<string, unknown>;
+          const truncated = tool.truncated || reason.truncated || redactedArgs.truncated || redactedExtra.truncated;
+          const summary = approvalSummary({ tool: tool.text, reason: reason.text, args });
+          const meta = { sessionId: active.sessionId ?? null, projectId: projectId ?? null, createdAt, expiresAt,
+            batchIndex: active.batch.done + 1, batchCount: active.batch.total };
+          const stored = { ...extra, id: approvalId, runId: id, tool: tool.text, reason: reason.text, args, ...meta, kind, summary,
+            redacted: true, ...(truncated ? { truncated: true } : {}) };
+          const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, summary }, stored);
+          const record: PendingApproval = { id: approvalId, runId: id, sessionId: meta.sessionId, projectId: meta.projectId, kind,
+            tool: tool.text, reason: reason.text, summary, args, ...(truncated ? { truncated: true } : {}), ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}),
+            ...(typeof publicRequest.callId === "string" ? { callId: publicRequest.callId } : {}),
+            canRemember: Boolean(publicRequest.canRemember), createdAt, expiresAt, batchIndex: meta.batchIndex,
+            batchCount: meta.batchCount, eventSeq, redacted: true };
+          active.pending.set(approvalId, record);
+          notify({ kind: "approval", runId: id, sessionId: meta.sessionId, projectId: meta.projectId,
+            title: kind === "input" || kind === "elicitation" ? "Input needed" : "Approval needed",
+            body: `${requestedSession?.title ? `${redactedLabel(requestedSession.title, 100)}: ` : ""}${kind === "input" || kind === "elicitation"
+              ? "a question is waiting for your answer." : "a request is waiting for your approval."}` });
         }));
         queue = pending.then(() => undefined);
         return pending;
@@ -3069,6 +3444,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       for (const decide of [...active.approvals.values()]) decide({ allow: false });
       browser?.end();
       if (browserOwner === id) browserOwner = undefined;
+      clearInterval(heartbeat);
+      clearTimeout(detachTimer);
       try { await release?.(); }
       finally { runs.end(id); }
     }
@@ -3080,9 +3457,19 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (terminal.error) send("error", scrubRunError(terminal.error));
     // A safe pause is a clean completion that /continue resumes.
-    send("finished", { code: terminal.code, stopped: terminal.state === "cancelled",
-      ...(terminal.stopReason === "paused" && terminal.state !== "cancelled" ? { paused: true, stopReason: "paused" } : {}) });
-    response.end();
+    const paused = terminal.stopReason === "paused" && terminal.state !== "cancelled";
+    const stopped = terminal.state === "cancelled";
+    send("finished", { code: terminal.code, stopped, ...(paused ? { paused: true, stopReason: "paused" } : {}) });
+    runs.setOutcome(id, { code: terminal.code, stopped, ...(paused ? { paused: true } : {}),
+      ...(terminal.error ? { error: scrubRunError(terminal.error).slice(0, 500) } : {}) });
+    // Ends this stream and every reattached one.
+    log.close();
+    runs.releaseLog(id);
+    if (isChatRun && !stopped) {
+      notify({ kind: terminal.code === 0 ? "finished" : "failed", runId: id, sessionId: active.sessionId ?? null,
+        projectId: projectId ?? null, title: terminal.code === 0 ? (paused ? "Run paused" : "Run finished") : "Run failed",
+        body: redactedLabel(requestedSession?.title || null, 100) || "A conversation finished its turn." });
+    }
   };
 
   let openingStreams = 0;
@@ -3114,7 +3501,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     let sequence = 0;
     let finished = false;
     const send = (event: object) => {
-      if (!finished && !response.writableEnded) response.write(`${JSON.stringify({ ...event, projectId, seq: ++sequence })}\n`);
+      if (finished || response.writableEnded || response.destroyed) return;
+      const line = `${JSON.stringify({ ...event, projectId, seq: ++sequence })}\n`;
+      // A client that stopped reading is cut off rather than buffered without bound.
+      if (response.writableLength + Buffer.byteLength(line) > STREAM_BUFFER_LIMIT) { end(); response.destroy(); return; }
+      response.write(line);
     };
     const end = (reason?: string) => {
       if (finished) return;
@@ -3180,8 +3571,32 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     void stdioMcpProxies.closeAll();
     return closeServer(callback);
   }) as typeof server.close;
+  let shuttingDown: Promise<{ runsStopped: boolean }> | undefined;
+  /**
+   * Stop everything this window started before the app quits: abort every run
+   * and wait (bounded) for its cleanup, which ends host commands and MCP
+   * servers, then stop proxied stdio MCP servers, side chats and the preview,
+   * and close the HTTP server. Idempotent; never rejects.
+   */
+  const shutdown = (timeoutMs = 10_000) => shuttingDown ??= (async () => {
+    for (const stream of [...streams]) stream.end("shutdown");
+    const bounded = <T>(work: Promise<T>, fallback: T) => Promise.race([work.catch(() => fallback),
+      new Promise<T>((resolve) => { setTimeout(() => resolve(fallback), timeoutMs).unref?.(); })]);
+    const [runsStopped] = await Promise.all([
+      runs.stopAll(timeoutMs),
+      bounded(stdioMcpProxies.closeAll(), undefined),
+      bounded(Promise.resolve().then(() => sidechats.shutdown()), undefined),
+      bounded(stopPreview(), undefined),
+      bounded(watchers.closeAll("shutdown"), undefined),
+    ]);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => { server.close(() => resolve()); });
+    return { runsStopped };
+  })();
   return {
     url: `http://${host}/#${token}`, server,
+    /** Main-process only: stop every run and child process before quitting (see shutdown above). */
+    shutdown,
     /** Main-process only: the window's active runs, for example to confirm quitting. */
     runs: { list: () => runs.list() },
     /** Main-process only: validated real paths for reveal/open. Never exposed over HTTP. */

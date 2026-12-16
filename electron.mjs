@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, session, shell, WebContentsView } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, safeStorage, session, shell, WebContentsView } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
@@ -330,6 +330,23 @@ else {
   async function main() {
     await app.whenReady();
     let desktop;
+    // Quitting stops every run first: abort, wait (bounded) for each run's
+    // cleanup to end its host commands and MCP servers, then quit for real.
+    // Without this, detached process groups and stdio MCP children outlive the app.
+    let quitState = "running";
+    app.on("before-quit", (event) => {
+      if (quitState === "ready") return;
+      event.preventDefault();
+      if (quitState === "stopping") return;
+      quitState = "stopping";
+      const current = desktop;
+      // Hard cap in case shutdown itself hangs: the app always quits.
+      const deadline = new Promise((resolve) => setTimeout(resolve, 15_000));
+      void Promise.race([current?.shutdown?.(10_000).catch(() => undefined), deadline]).finally(() => {
+        quitState = "ready";
+        app.quit();
+      });
+    });
     const store = join(app.getPath("userData"), "preferences.json");
     const penguinHome = penguinHomeFromEnv();
     let prefs;
@@ -872,6 +889,56 @@ else {
     window.webContents.session.setPermissionCheckHandler(() => false);
     window.once("ready-to-show", () => window.show());
 
+    // OS notifications for approvals and finished runs, only while the window
+    // is not focused. Bodies never contain request arguments (see
+    // DesktopNotification in src/desktop/server.ts). A click focuses the window
+    // and tells the renderer which run to show.
+    const shownNotifications = new Set();
+    const notifyRun = (note) => {
+      if (!Notification.isSupported() || window.isDestroyed() || window.isFocused()) return;
+      const item = new Notification({ title: String(note.title ?? "Code Penguin").slice(0, 120),
+        body: String(note.body ?? "").slice(0, 240), silent: note.kind !== "approval" });
+      // Keep a reference until the notification is gone, or a click may never arrive.
+      shownNotifications.add(item);
+      const forget = () => shownNotifications.delete(item);
+      item.on("close", forget);
+      item.on("click", () => {
+        forget();
+        if (window.isDestroyed()) return;
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.focus();
+        window.webContents.send("desktop:focus-run", { kind: note.kind, runId: note.runId,
+          sessionId: note.sessionId ?? null, projectId: note.projectId ?? null });
+      });
+      item.show();
+    };
+
+    // Closing the window stops every run. Ask first while conversations run.
+    let closeConfirmed = false;
+    window.on("close", (event) => {
+      // Once quitting has begun (or finished) the runs are already being stopped and the
+      // server may be closed: never offer "Keep running" then, or quit could be cancelled.
+      if (closeConfirmed || quitState !== "running") return;
+      let active = [];
+      try { active = desktop?.runs.list() ?? []; } catch { active = []; }
+      if (!active.length) return;
+      event.preventDefault();
+      const waiting = active.reduce((sum, run) => sum + (run.pendingApprovals ?? 0), 0);
+      const count = active.length;
+      void dialog.showMessageBox(window, {
+        type: "warning", buttons: ["Keep running", count === 1 ? "Stop run and close" : "Stop runs and close"],
+        defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
+        message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
+        detail: `Closing Code Penguin stops ${count === 1 ? "it" : "them"}. Finished work is kept in the chat history.` +
+          (waiting ? ` ${waiting === 1 ? "One request is" : `${waiting} requests are`} waiting for your decision.` : ""),
+      }).then(({ response }) => {
+        if (response !== 1 || window.isDestroyed()) return;
+        closeConfirmed = true;
+        window.close();
+      }).catch(() => undefined);
+    });
+
     let workbenchBrowser;
     const open = async (workspace, register = false) => {
       refreshProjectPrefs();
@@ -879,6 +946,7 @@ else {
       desktop = await startDesktop({
         cwd: workspace,
         preferences,
+        notify: (note) => notifyRun(note),
         // Native runs drive the workbench browser through this pool, one slot per concurrent run.
         browser: () => workbenchBrowser?.pool,
         async openWorkspaceFolder(directory) {
