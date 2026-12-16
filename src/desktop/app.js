@@ -302,6 +302,7 @@ async function loadCapabilities(runtime = activeRuntime()) {
 
 function show(name, { push = true } = {}) {
   if (!document.getElementById(name)) return;
+  hideSessionPreview();
   const changed = state.view !== name;
   state.view = name;
   if (changed && name === "chat" && !state.busy) void threads.shown();
@@ -454,7 +455,7 @@ function renderRuntime() {
   const info = runtimeInfo();
   $("handoff-hint").hidden = !pendingHandoff() || state.busy;
   $("handoff-hint").textContent = pendingHandoff() ? "Next message hands off to " + info.label : "";
-  $("prompt").placeholder = info.features.commands ? "Ask Code Penguin · / skills & commands · @ plugins, files & sessions · ``` code" : "Message " + info.label;
+  $("prompt").placeholder = info.features.commands ? "Ask Code Penguin · / skills & commands · @ plugins, files & sessions" : "Message " + info.label;
   const select = $("runtime");
   choices(select, state.runtimes.map(({ id, label }) => [id, label]), id);
   select.disabled = Boolean(state.busy || state.operation || !state.boot);
@@ -737,7 +738,69 @@ function syncDraft() {
     missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable." : "Wait for the current operation to finish.");
 }
 
+let sessionPreviewNode;
+let sessionPreviewAnchor;
+
+function positionSessionPreview() {
+  if (!sessionPreviewNode || !sessionPreviewAnchor?.isConnected) return;
+  const rect = sessionPreviewAnchor.getBoundingClientRect();
+  const left = Math.max(8, Math.min(rect.right + 10, window.innerWidth - sessionPreviewNode.offsetWidth - 8));
+  const top = Math.max(8, Math.min(rect.top - 4, window.innerHeight - sessionPreviewNode.offsetHeight - 8));
+  sessionPreviewNode.style.left = `${left}px`;
+  sessionPreviewNode.style.top = `${top}px`;
+}
+
+function hideSessionPreview() {
+  sessionPreviewNode?.remove();
+  sessionPreviewNode = undefined;
+  if (sessionPreviewAnchor?.isConnected) sessionPreviewAnchor.removeAttribute("aria-describedby");
+  sessionPreviewAnchor = undefined;
+}
+
+function showSessionPreview(target, item) {
+  hideSessionPreview();
+  const preview = item.preview;
+  const text = preview?.lastMessage || preview?.firstPrompt;
+  const meta = [];
+  if (item.tags?.length) meta.push(...item.tags.map(displayText));
+  if (item.attachmentCount) meta.push(`${item.attachmentCount} attachment${item.attachmentCount === 1 ? "" : "s"}`);
+  if (runFor(item.id)) meta.push("Running");
+  if (!text && !meta.length) return;
+  const card = el("div", undefined, "session-preview");
+  card.id = "session-preview";
+  card.setAttribute("role", "tooltip");
+  card.append(el("strong", displayText(item.title || "New chat")));
+  if (text && preview?.lastMessage && preview.lastRole) {
+    card.append(el("small", preview.lastRole === "user" ? "You" : "Assistant", "session-preview-role"));
+  }
+  if (text) card.append(el("p", displayText(text)));
+  if (meta.length) {
+    const list = el("div", undefined, "session-preview-meta");
+    list.append(...meta.map((label) => el("span", label)));
+    card.append(list);
+  }
+  document.body.append(card);
+  target.setAttribute("aria-describedby", "session-preview");
+  sessionPreviewNode = card;
+  sessionPreviewAnchor = target;
+  positionSessionPreview();
+}
+
+window.addEventListener("scroll", (event) => {
+  if (!sessionPreviewNode) return;
+  if (sessionPreviewAnchor && event.target instanceof Node && event.target.contains?.(sessionPreviewAnchor)) {
+    positionSessionPreview();
+    return;
+  }
+  hideSessionPreview();
+}, true);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") hideSessionPreview();
+});
+
 function renderSessions() {
+  hideSessionPreview();
   const term = $("search").value.trim().toLowerCase();
   const items = state.sessions.filter(item => [item.title, ...(item.tags ?? [])].join(" ").toLowerCase().includes(term))
     .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
@@ -746,26 +809,24 @@ function renderSessions() {
     row.dataset.sessionId = item.id;
     const open = button("", () => openSession(item.id), "session");
     open.append(el("span", displayText(item.title || "New chat")), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
-    row.title = displayText(item.title || "New chat");
-    if (item.tags?.length) row.title += " · " + item.tags.map(displayText).join(", ");
     if (item.pinned) open.prepend(icon("pin"));
     if (item.unread) {
       row.classList.add("unread");
-      open.setAttribute("aria-label", "Unread · " + row.title);
+      open.setAttribute("aria-label", "Unread · " + displayText(item.title || "New chat"));
     }
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) open.prepend(icon("fork"));
-    if (item.attachmentCount) row.title += ` (${item.attachmentCount} attachments)`;
+    open.addEventListener("mouseenter", () => showSessionPreview(open, item));
+    open.addEventListener("mouseleave", hideSessionPreview);
+    open.addEventListener("focus", () => showSessionPreview(open, item));
+    open.addEventListener("blur", hideSessionPreview);
     const running = runFor(item.id);
     open.disabled = navigationLocked();
     if (running?.pendingApprovals) {
       open.lastElementChild.textContent = "Approval needed";
       row.classList.add("awaiting");
     }
-    if (running) {
-      row.classList.add("running");
-      open.title = "Return to the running chat";
-    }
+    if (running) row.classList.add("running");
     row.append(open, sessionMenu(item));
     return row;
   }));
@@ -1269,8 +1330,18 @@ function modelIdentity(item, fallback) {
 
 function commandChip(command) {
   const chip = el("span", undefined, "command-chip");
-  chip.append(el("code", `/${command.name}`));
-  const known = state.commands.find(({ name }) => name === command.name);
+  const name = typeof command.name === "string" ? command.name : "";
+  const plugin = name ? (state.boot?.plugins ?? []).find((item) => item.kind === "penguin" &&
+    (name.startsWith(item.id + ":") || (name === item.id && command.skillId === `${item.id}:${item.id}`))) : undefined;
+  if (plugin) {
+    if (plugin.iconUrl) prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
+    else chip.prepend(icon("plugin"));
+    chip.append(el("code", `@${plugin.id}`),
+      el("span", `Plugin loaded · ${plugin.displayName || plugin.name}`, "chip-label"));
+    return chip;
+  }
+  if (name) chip.append(el("code", `/${name}`));
+  const known = state.commands.find(({ name: candidate }) => candidate === name);
   if (known?.label) chip.append(el("span", known.label, "chip-label"));
   return chip;
 }
@@ -2093,15 +2164,18 @@ function updateMentions() {
   const projectId = state.session?.projectId ?? activeProject()?.id;
   const features = runtimeInfo()?.features;
   closeMentions();
-  if ((!features?.localTools && !features?.commands) || !range || slash.open || !projectId || state.busy || state.picking) return;
+  if ((!features?.localTools && !features?.commands) || !range || slash.open || state.picking) return;
+  const query = range.query.toLowerCase();
+  const initialPlugins = features?.commands ? matchingMentionPlugins(query) : [];
+  // Workspace search needs a project and a settled run; plugins stay available while a turn runs.
+  const searchFiles = Boolean(projectId) && Boolean(features?.localTools) && !state.busy;
+  if (!searchFiles && !initialPlugins.length) return;
   const palette = $("mention-palette");
   const generation = ++mentions.generation;
   const session = state.session?.id;
-  const query = range.query.toLowerCase();
-  const initialPlugins = features?.commands ? matchingMentionPlugins(query) : [];
   mentions.range = range;
   palette.hidden = false;
-  if (!features?.localTools) {
+  if (!searchFiles) {
     renderMentionPalette(initialPlugins, [], [], initialPlugins.length ? null : "No matching active plugins.");
     return;
   }
@@ -2127,12 +2201,16 @@ async function selectMention(item) {
   const key = composerKey();
   const original = input.value;
   closeMentions();
-  if (!range || state.busy || state.picking) return;
+  if (!range || state.picking) return;
   if (item.kind === "plugin") {
     input.setRangeText(`@${item.id} `, range.start, range.end, "end");
     updateCommandHint();
     syncDraft();
     input.focus();
+    return;
+  }
+  if (state.busy) {
+    notice("Wait for the current turn to finish before mentioning files.");
     return;
   }
   state.picking = true;
@@ -2208,7 +2286,8 @@ function updateSlash() {
   const palette = $("slash-palette");
   slash.open = true;
   slash.active = 0;
-  const filtered = state.commands.filter(({ name, label }) =>
+  const filtered = state.commands.filter(({ name, label, pluginId }) =>
+    !pluginId &&
     (runtimeInfo()?.features.commands || (name === "continue" && state.session)) &&
     (!query || name.includes(query) || label.toLowerCase().includes(query)));
   const skills = filtered.filter((item) => item.kind === "skill");
@@ -2305,7 +2384,8 @@ function updateCommandHint() {
     prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
     chip.append(el("code", `@${plugin.id}`), el("span", plugin.displayName || plugin.name, "chip-label"));
     hint.replaceChildren(chip);
-    if (primary) hint.append(el("span", `Runs /${primary.name}`, "hint-desc"));
+    if (primary) hint.append(el("span", state.run && (state.steer || !canQueueAfterRun())
+      ? `Runs /${primary.name} when a new turn starts` : `Runs /${primary.name}`, "hint-desc"));
     else if (plugin.description) hint.append(el("span", plugin.description, "hint-desc"));
     hint.hidden = false;
     return;

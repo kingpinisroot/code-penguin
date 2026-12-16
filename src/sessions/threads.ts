@@ -63,6 +63,7 @@ export interface ThreadSummary {
   projectId?: string;
   model: string;
   messageCount: number;
+  attachmentCount: number;
   parentSessionId?: string;
   parentSessionDeleted?: boolean;
   branchType?: "fork" | "edit" | "regenerate";
@@ -107,6 +108,7 @@ export function summaryFromHeader(id: string, meta: Header, projects?: readonly 
     ...(projectId ? { projectId } : {}),
     model: str(meta.model) ?? "",
     messageCount: Number.isFinite(meta.messageCount) ? Number(meta.messageCount) : 0,
+    attachmentCount: Array.isArray(meta.attachments) ? meta.attachments.length : 0,
     ...(str(meta.parentSessionId) ? { parentSessionId: str(meta.parentSessionId) } : {}),
     ...(meta.parentSessionDeleted === true ? { parentSessionDeleted: true } : {}),
     ...(["fork", "edit", "regenerate"].includes(String(meta.branchType)) ? { branchType: meta.branchType as ThreadSummary["branchType"] } : {}),

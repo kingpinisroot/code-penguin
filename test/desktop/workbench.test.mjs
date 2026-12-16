@@ -13,6 +13,7 @@ import { contrastRatio } from "../../src/desktop/theme.ts";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { ORCHESTRATOR_HINT } from "../../src/runtime/orchestrator-tools.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
+import { updateThreadMetadata } from "../../src/sessions/threads.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
 
@@ -366,7 +367,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     for (let index = 0; index < 24; index++) {
       await createSession({ workspace, penguinHome: home, projectId, model: "fixture", title: `Saved conversation ${index}` });
     }
-    const session = await createSession({ workspace, penguinHome: home, projectId, model: "fixture", title: "Workbench fixture" });
+    const session = await createSession({ workspace, penguinHome: home, projectId, model: "fixture", title: "Workbench fixture",
+      attachments: [{ id: "fixture-note", name: "note.txt", path: join(workspace, "note.txt"), kind: "file" }] });
     await appendSessionEvent(session, { type: "user", role: "user", content: "Short user message." });
     await appendSessionEvent(session, {
       type: "assistant", role: "assistant",
@@ -375,6 +377,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       reasoning: "Original reasoning.",
       responseModel: { actualModel: "fixture-original", modelSource: "reported" },
     });
+    await updateThreadMetadata(session, { tags: ["release"] });
 
     let appearance;
     const profile = { id: "profile-fixture", label: "Fixture provider", adapter: "openai", baseUrl: endpoint + "/v1",
@@ -416,6 +419,40 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       search.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".session-row .session span")].map((node) => node.textContent)`), ["Workbench fixture"]);
+    await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseenter"))`);
+    await waitFor(() => evaluate(`document.querySelector(".session-preview")?.textContent.includes("Original answer.")`), "session hover preview");
+    const preview = await evaluate(`(() => {
+      const card = document.querySelector(".session-preview");
+      return {
+        role: card.getAttribute("role"),
+        title: card.querySelector("strong")?.textContent,
+        byline: card.querySelector(".session-preview-role")?.textContent,
+        body: card.querySelector("p")?.textContent,
+        meta: [...card.querySelectorAll(".session-preview-meta span")].map(node => node.textContent),
+      };
+    })()`);
+    assert.deepEqual({ ...preview, body: undefined }, {
+      role: "tooltip",
+      title: "Workbench fixture",
+      byline: "Assistant",
+      body: undefined,
+      meta: ["release", "1 attachment"],
+    });
+    assert.match(preview.body, /^Original answer\./);
+    await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseleave"))`);
+    assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
+    await evaluate(`document.querySelector(".session-row .session").focus()`);
+    await waitFor(() => evaluate(`!!document.querySelector(".session-preview")`), "session focus preview");
+    await evaluate(`document.querySelector(".session-row .session").blur()`);
+    assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
+    await evaluate(`document.querySelector(".session-row .session").focus();
+      document.querySelector("#scroll").dispatchEvent(new Event("scroll"))`);
+    assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
+    assert.ok(await evaluate(`(() => {
+      const prompt = document.querySelector("#prompt");
+      return !prompt.placeholder.includes(String.fromCharCode(96).repeat(3)) &&
+        prompt.placeholder.includes("@ plugins, files & sessions") && Boolean(document.querySelector("#insert-code"));
+    })()`));
     await evaluate(`document.querySelector("#search").value = "";
       document.querySelector("#search").dispatchEvent(new Event("input", { bubbles: true }));
       const prompt = document.querySelector("#prompt");
@@ -3220,9 +3257,9 @@ async function pluginPage(t) {
     await writeFile(join(root, "hooks/hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "true" }] }] } }));
     await writeFile(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { type: "http", url: "https://example.com/mcp" } } }));
   }
-  let folder, market;
+  let folder, market, session;
   const page = await threadPage(t, async (create, { workspace }) => {
-    await create("Plugins");
+    session = await create("Plugins");
     pluginInstaller.claudeHome = join(workspace, ".claude");
     market = join(pluginInstaller.claudeHome, "plugins/cache/official");
     folder = join(market, "egm");
@@ -3246,7 +3283,7 @@ async function pluginPage(t) {
     window.loaded = selector => q(selector)?.naturalWidth > 0 && q(selector).alt === "";
     window.pluginAction = label => [...document.querySelectorAll("#plugin-list button")].find(b => b.textContent === label);
     q("[data-view=plugins]").click()`);
-  return { ...page, folder, market };
+  return { ...page, folder, market, session };
 }
 
 test("Plugins catalog filters by category and search and installs EGM by catalog ID", threadBrowser, async t => {
@@ -3310,11 +3347,10 @@ test("Plugins enable refreshes helper, skill and slash icons and permissions wit
   await until('q("#dialog").open && loaded("#dialog-title img.skill-icon")');
   await evaluate('q("#confirm").click()');
   await until('!q("#dialog").open');
-  await evaluate(`q("[data-view=chat]").click(); q("#prompt").value = "/egm"; q("#prompt").dispatchEvent(new Event("input"))`);
-  await until('loaded("#slash-palette img.slash-icon")');
-  assert.ok(await evaluate(`[...document.querySelectorAll("#slash-palette .slash-row1")].some(row =>
-    row.querySelector("code").textContent === "/egm" && row.querySelector(".slash-hint")?.textContent === "<brief>" &&
-    row.querySelector("img.slash-icon")?.naturalWidth > 0)`));
+  await evaluate(`q("[data-view=chat]").click(); q("#prompt").value = "@egm"; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('loaded("#mention-palette img.slash-icon")');
+  assert.ok(await evaluate(`[...document.querySelectorAll("#mention-palette .mention-plugin")].some(row =>
+    row.querySelector("code").textContent === "@egm" && row.querySelector("img.slash-icon")?.naturalWidth > 0)`));
   await evaluate('q("[data-view=plugins]").click(); pluginAction("Disable").click()');
   await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Disabled"');
   assert.equal(await evaluate('q("#agent-roster img.agent-icon")'), null);
@@ -3376,6 +3412,14 @@ test("MCP catalog filters all categories and defaults to the hosted server's aut
     window.category = id => { q("#mcp-category").value = id; q("#mcp-category").dispatchEvent(new Event("change")); }; void 0`);
   const all = await evaluate("catalogNames()");
   assert.equal(all.length, 28);
+  assert.ok(await evaluate(`(() => {
+    const list = q("#mcp-catalog-list");
+    const cards = [...list.querySelectorAll(".catalog-entry")];
+    const first = cards[0].getBoundingClientRect(), second = cards[1].getBoundingClientRect();
+    return getComputedStyle(list).display === "grid" &&
+      getComputedStyle(list).gridTemplateColumns.split(" ").length === 2 &&
+      Math.abs(first.top - second.top) < 2 && second.left > first.left;
+  })()`), "MCP catalog should be a two-column grid");
   const filtered = await evaluate('Array.from(q("#mcp-category").options).slice(1).flatMap(option => { category(option.value); return catalogNames(); })');
   assert.deepEqual(filtered.sort(), all.sort());
   assert.deepEqual(await evaluate('category("media"); catalogNames()'), ["Higgsfield", "ElevenLabs"]);
@@ -3849,6 +3893,16 @@ test("Skills catalog distinguishes project activation, shadowed sources and prot
       return original(path,opts);
     };q("[data-view=skills]").click()`);
   await until('q("[data-skill=project]")');
+  assert.ok(await evaluate(`(() => {
+    const list = q("#skills-list");
+    const cards = [...list.querySelectorAll(".skill-row")];
+    const first = cards[0].getBoundingClientRect(), second = cards[1].getBoundingClientRect();
+    const style = getComputedStyle(cards[0]);
+    return getComputedStyle(list).display === "grid" &&
+      getComputedStyle(list).gridTemplateColumns.split(" ").length === 2 &&
+      Math.abs(first.top - second.top) < 2 && second.left > first.left &&
+      style.display === "flex" && style.borderTopWidth !== "0px" && style.borderRadius !== "0px";
+  })()`), "Skills should be two-column cards");
   assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 2);
   assert.match(await evaluate('q("[data-skill=project]").innerText'), /This project only[\s\S]*Also defined in: Other source/);
   assert.doesNotMatch(await evaluate('q("#skills-list").innerText'), /Edit|Remove/);
@@ -4425,7 +4479,7 @@ test("a newly used or attached slot switches automatically, then a manual tab ch
 });
 
 test("plugin loaded UI, / skills vs @ plugins separation, and backtick code composer", threadBrowser, async t => {
-  const { evaluate, until } = await pluginPage(t);
+  const { evaluate, until, session } = await pluginPage(t);
   await evaluate('q("#plugins-catalog-tab").click()');
   await until('q("#plugin-catalog-list button")');
   await evaluate('q("#plugin-catalog-list button").click()');
@@ -4440,15 +4494,28 @@ test("plugin loaded UI, / skills vs @ plugins separation, and backtick code comp
   assert.match(await evaluate('q("#alert span")?.textContent ?? ""'), /^Plugin loaded: Elephant-Goldfish Model/);
   assert.match(await evaluate('q("#plugin-list .plugin-meta-pills")?.textContent ?? ""'), /Plugin loaded/);
 
-  await evaluate('q("[data-view=chat]").click()');
-  await until('!q("#loaded-plugins").hidden');
+  // A stored user event whose command belongs to an enabled plugin renders the plugin chip.
+  await appendSessionEvent(session, { type: "user", role: "user", content: "Review the release",
+    command: { name: "egm:egm", skillId: "egm:egm" } });
+  await evaluate('q("[data-view=chat]").click(); q(".session").click()');
+  await until('!q("#loaded-plugins").hidden && loaded("#messages .message.user .command-chip img.slash-icon")');
   assert.match(await evaluate('q("#loaded-plugins")?.textContent ?? ""'), /Elephant-Goldfish Model/);
+  assert.deepEqual(await evaluate(`(() => {
+    const node = q("#messages .message.user .command-chip");
+    return {
+      code: node.querySelector("code")?.textContent,
+      label: node.querySelector(".chip-label")?.textContent,
+      icon: node.querySelector("img.slash-icon")?.naturalWidth > 0,
+    };
+  })()`), { code: "@egm", label: "Plugin loaded · Elephant-Goldfish Model", icon: true });
 
-  // "/" groups Skills before Commands.
+  // "/" no longer lists plugin commands; plugins are loaded from "@" only.
   await evaluate('q("#prompt").value = "/"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
-  await until('!q("#slash-palette").hidden && document.querySelectorAll("#slash-palette .palette-group").length >= 2');
-  assert.deepEqual(await evaluate('[...document.querySelectorAll("#slash-palette .palette-group")].map(n => n.textContent)'),
-    ["Skills", "Commands"]);
+  await until('!q("#slash-palette").hidden');
+  assert.ok(await evaluate(`![...document.querySelectorAll("#slash-palette .slash-item")].some(row =>
+    row.querySelector(".slash-name")?.textContent.startsWith("/egm") ||
+    row.querySelector(".slash-kind")?.textContent === "Plugin skill")`));
+  assert.ok(await evaluate(`[...document.querySelectorAll("#slash-palette .slash-name")].some(node => node.textContent === "/plan")`));
 
   // "@" shows Plugins above Files / Conversations and @egm inserts plugin mention with command hint.
   await evaluate('q("#prompt").value = "@egm"; q("#prompt").setSelectionRange(4, 4); q("#prompt").dispatchEvent(new Event("input"))');
@@ -4458,6 +4525,45 @@ test("plugin loaded UI, / skills vs @ plugins separation, and backtick code comp
   await evaluate('q("#mention-palette .mention-plugin").click()');
   assert.equal(await evaluate('q("#prompt").value'), "@egm ");
   assert.match(await evaluate('q("#command-hint")?.textContent ?? ""'), /@egm.*Runs \/egm/);
+
+  // During a running turn, "@" stays available for enabled plugins only (no file/session search), while "/" stays plugin-free.
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.mentionRequests = 0;
+    window.fetch = (path, opts) => {
+      if (path.startsWith("/api/mentions")) mentionRequests++;
+      if (path !== "/api/run") return original(path, opts);
+      const body = JSON.parse(opts.body);
+      return new Response(new ReadableStream({ start(c) {
+        window.runEmit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.runFinish = () => c.close();
+        runEmit("started", { id: "run-busy", sessionId: body.session, projectId: body.projectId });
+        runEmit("message", { role: "user", turnId: body.session + ":1", content: body.prompt });
+      } }));
+    };
+    q("#prompt").value = "Let me type while busy"; q("#prompt").dispatchEvent(new Event("input"));
+  })()`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('!q("#stop").hidden');
+  await evaluate('q("#prompt").value = "/"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#slash-palette").hidden');
+  assert.ok(await evaluate(`![...document.querySelectorAll("#slash-palette .slash-item")].some(row =>
+    row.querySelector(".slash-name")?.textContent.startsWith("/egm") ||
+    row.querySelector(".slash-kind")?.textContent === "Plugin skill")`));
+  await evaluate('q("#prompt").value = "@"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#mention-palette .palette-group")].map(node => node.textContent)'), ["Plugins"]);
+  assert.ok(await evaluate(`document.querySelectorAll("#mention-palette .mention-plugin").length === 1 &&
+    !q("#mention-palette .mention-item:not(.mention-plugin)") &&
+    !q("#mention-palette").textContent.includes("Searching files")`));
+  assert.equal(await evaluate("mentionRequests"), 0);
+  await evaluate('q("#mention-palette .mention-plugin").click()');
+  assert.equal(await evaluate('q("#prompt").value'), "@egm ");
+  await evaluate('q("#prompt").value = "@zzz"; q("#prompt").setSelectionRange(4, 4); q("#prompt").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('q("#mention-palette").hidden'), true);
+  await evaluate('runEmit("finished", { code: 0 }); runFinish()');
+  await until('!q(".session-row.running") && q("#stop").hidden');
 
   // Backticks open #code-composer; Escape leaves raw ``` without re-triggering; #insert-code indents and inserts fenced block.
   await evaluate('q("#prompt").value = "```"; q("#prompt").setSelectionRange(3, 3); q("#prompt").dispatchEvent(new Event("input"))');

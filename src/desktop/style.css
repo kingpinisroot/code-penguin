@@ -205,6 +205,40 @@ small, .muted { color: var(--muted); }
   border-radius: 8px;
 }
 .session-row .session { flex: 1; min-width: 0; }
+.session-preview {
+  position: fixed;
+  z-index: 80;
+  width: min(320px, calc(100vw - 16px));
+  max-height: min(50dvh, 320px);
+  overflow: hidden;
+  padding: 10px 12px;
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  background: var(--overlay);
+  box-shadow: var(--elevation);
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.session-preview strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12.5px;
+}
+.session-preview small { display: block; margin-top: 4px; color: var(--accent); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; }
+.session-preview p {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.session-preview-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.session-preview-meta span { padding: 1px 6px; border: 1px solid var(--stroke); border-radius: 99px; color: var(--muted); font-size: 10.5px; }
 .session-menu { position: relative; flex: none; display: flex; }
 .session-menu summary {
   display: grid;
@@ -753,6 +787,14 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .catalog-entry .row-actions button:last-child { margin-inline-start: auto; }
 [data-density="compact"] .catalog-entry { gap: 7px; padding: 12px; margin-top: 8px; }
 [data-density="compact"] .catalog-entry .usage { row-gap: 3px; }
+#mcp-catalog-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+  align-items: start;
+}
+#mcp-catalog-list .catalog-entry { margin-top: 0; }
 .provider-refresh-status:empty { display: none; }
 .connection-issue { color: var(--warn); }
 .mcp-auth-help { font-size: 12px; }
@@ -2059,18 +2101,35 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 #draft-body details > div { margin-bottom: 10px; }
 .tool-label button { color: var(--accent); }
 
-/* One catalog row per resolved skill. */
-.skill-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--stroke); }
-.skill-main { display: block; text-align: left; flex: 1; min-width: 0; padding: 6px; white-space: normal; overflow-wrap: anywhere; border-color: transparent; background: transparent; }
+/* Skill cards, laid out like the plugin and MCP catalogs. */
+#skills-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+  align-items: start;
+}
+.skill-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--stroke);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.skill-row:focus-within { border-color: var(--accent); }
+.skill-row .row-actions { justify-content: flex-end; padding-top: 10px; border-top: 1px solid var(--hairline); }
+.skill-row .row-actions:empty { display: none; }
+.skill-main { display: block; text-align: left; flex: 1; min-width: 0; padding: 0; white-space: normal; overflow-wrap: anywhere; border-color: transparent; background: transparent; }
 .skill-source { margin-left: 8px; }
 .skill-description, .skill-main small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .skill-main .skill-shadow { color: var(--warn); }
 .skill-instructions { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px; background: var(--canvas); border-radius: 8px; line-height: 1.6; }
 .skill-main[aria-busy] { cursor: progress; }
-@media (max-width: 760px) {
-  .skill-row { flex-wrap: wrap; gap: 3px; }
-  .skill-main { flex-basis: 100%; }
-  .skill-row .row-actions { padding: 0 6px 6px; }
+@media (max-width: 560px) {
+  .skill-row .row-actions { justify-content: flex-start; }
 }
 
 /* Ice Line separates the current location from keyboard focus and running jobs. */
