@@ -251,7 +251,10 @@ export function validatePageOptions(input: Record<string, string | null | undefi
   const limitText = input.limit;
   const limit = limitText == null || limitText === "" ? DEFAULT_PAGE_SIZE : Number(limitText);
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw bad("limit");
-  const archived = (input.archived ?? "exclude") as ArchivedFilter;
+  // `archived` also accepts booleans: true lists archived threads only, false excludes them.
+  const archivedText = input.archived == null || input.archived === "" ? "exclude"
+    : input.archived === "true" ? "only" : input.archived === "false" ? "exclude" : input.archived;
+  const archived = archivedText as ArchivedFilter;
   if (!["exclude", "include", "only"].includes(archived)) throw bad("archived");
   const sort = (input.sort ?? "updated") as ThreadSort;
   if (!["updated", "created"].includes(sort)) throw bad("sort");
@@ -261,10 +264,17 @@ export function validatePageOptions(input: Record<string, string | null | undefi
     if (value !== "true" && value !== "false") throw bad(name);
     return value === "true";
   };
-  const query = input.q ?? undefined;
-  if (query !== undefined && query.length > 200) throw bad("q");
-  const parent = input.parent ?? undefined;
-  if (parent !== undefined && !SESSION_ID.test(parent)) throw bad("parent");
+  // `query` and `parentSessionId` are accepted as aliases of `q` and `parent`; when both are sent they must agree.
+  const alias = (name: string, other: string) => {
+    const first = input[name] == null || input[name] === "" ? undefined : input[name]!;
+    const second = input[other] == null || input[other] === "" ? undefined : input[other]!;
+    if (first !== undefined && second !== undefined && first !== second) throw bad(other);
+    return first ?? second;
+  };
+  const query = alias("q", "query");
+  if (query !== undefined && query.length > 200) throw bad(input.q ? "q" : "query");
+  const parent = alias("parent", "parentSessionId");
+  if (parent !== undefined && !SESSION_ID.test(parent)) throw bad(input.parent ? "parent" : "parentSessionId");
   const projectId = input.projectId ?? undefined;
   if (projectId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(projectId)) throw bad("projectId");
   return { limit, archived, sort, pinned: flag("pinned"), unread: flag("unread"), query, parentSessionId: parent, projectId,

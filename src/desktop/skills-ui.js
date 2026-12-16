@@ -7,7 +7,7 @@ const reasons = {
   untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
 };
 
-export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus }) {
+export function mountSkills({ $, el, button, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus }) {
   const list = $("skills-list");
   const path = id => "/api/skills/" + encodeURIComponent(id);
   const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
@@ -97,6 +97,7 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     main.append(el("small", [scopeLabel, detail].filter(Boolean).join(" · ")));
     if (skill.shadows.length) main.append(el("small", "Also defined in: " + skill.shadows.map(s => s.path || s.label).join(", "), "skill-shadow"));
     const actions = el("div", undefined, "row-actions");
+    if (skill.reason === "untrusted" || skill.state === "untrusted") actions.append(button("Review trust", manageTrust));
     if (skill.editable && state.boot.native) actions.append(button("Edit", event => inspect(skill, true, event.currentTarget)));
     if (skill.removable && state.boot.native) actions.append(button("Remove", () =>
       modal("Remove skill?", "Remove skill", () => write(path(id) + "?" + new URLSearchParams({ revision: skill.revision }), "DELETE"),

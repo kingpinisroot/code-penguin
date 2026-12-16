@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4203,6 +4204,380 @@ test("lost submission retries with the same ID and attaches to the accepted run"
   await evaluate('q("#stop").click()');
   await until('window.stopped?.id==="accepted"');
   assert.equal(await evaluate('q("#prompt").value'), "");
+});
+
+test("approval inbox shows countdown, batch, risk and shortcuts with deny instructions", threadBrowser, async t => {
+  let first;
+  let second;
+  const initScript = `
+    window.inboxItems = [];
+    window.activeRuns = [];
+    window.decisions = [];
+    window.penguinDesktop = { onFocusRun(callback) { window.focusRunCallback = callback; return () => {}; } };
+    const originalFetch = window.fetch;
+    window.fetch = async (path, options = {}) => {
+      if (path === "/api/approvals") return Response.json({ approvals: window.inboxItems, timeoutMs: 300000, now: Date.now() });
+      if (path === "/api/approval") {
+        const decision = JSON.parse(options.body);
+        window.decisions.push(decision);
+        window.inboxItems = window.inboxItems.filter(item => item.id !== decision.id);
+        const instruction = window.nextInstruction;
+        delete window.nextInstruction;
+        return Response.json({ decided: true, id: decision.id, runId: decision.runId, allow: decision.allow,
+          ...(instruction ? { instruction } : {}) });
+      }
+      if (path === "/api/runs") {
+        const active = (window.activeRuns || []).map(run => ({ ...run,
+          pendingApprovals: window.inboxItems.filter(item => item.runId === run.id).length }));
+        return Response.json({ limit: 3, runs: active, pendingApprovals: window.inboxItems.length, now: Date.now() });
+      }
+      return originalFetch(path, options);
+    };`;
+  const { evaluate, until } = await threadPage(t, async create => {
+    first = await create("First chat");
+    second = await create("Second chat");
+  }, undefined, initScript);
+  const expiry = await evaluate("Date.now()") + 125000;
+  const approvals = [
+    { id: "approval-a", runId: "run-7", sessionId: first.id, kind: "approval", tool: "bash",
+      args: { command: "rm -rf build" }, summary: "Run rm -rf build", canRemember: true, redacted: true,
+      risk: { level: "high", action: "execute", summary: "Delete build directory", command: "rm -rf build",
+        cwd: "/workspace", signals: ["destructive-command"] },
+      createdAt: Date.now(), expiresAt: expiry, batchIndex: 1, batchCount: 3 },
+    { id: "approval-b", runId: "run-7", sessionId: first.id, kind: "approval", tool: "editFile",
+      args: { path: "src/a.ts" }, summary: "Edit two files", canRemember: true, redacted: true,
+      risk: { level: "medium", action: "edit", summary: "Edit 2 files", paths: ["src/a.ts", "src/b.ts"],
+        pathsTruncated: true, diffStat: { files: 2, additions: 5, deletions: 3 }, signals: ["outside-workspace"] },
+      createdAt: Date.now(), expiresAt: expiry, batchIndex: 2, batchCount: 3 },
+    { id: "approval-c", runId: "run-7", sessionId: first.id, kind: "approval", tool: "readFile",
+      args: { path: "note.txt" }, summary: "Read note.txt", canRemember: true, redacted: true, truncated: true,
+      createdAt: Date.now(), expiresAt: expiry, batchIndex: 3, batchCount: 3 },
+  ];
+  await evaluate(`window.activeRuns = [{ id: "run-7", kind: "chat", sessionId: ${JSON.stringify(first.id)},
+      steering: "queued", pendingApprovals: 3, canPause: true, pauseRequested: false, startedAt: Date.now() - 5000,
+      stopRequested: false, runtime: "penguin", model: { provider: "fixture", model: "deepseek-chat" },
+      permissionPreset: "workspace-write", phase: "approval", guidance: { mode: "queued", pending: 0, items: [] } }];
+    window.inboxItems = ${JSON.stringify(approvals)};
+    window.dispatchEvent(new Event("focus"));`);
+  await until('!q("#approval-inbox-open").hidden && q("#approval-count").textContent === "3"');
+  assert.equal(await evaluate('q("#approval-inbox-open").getAttribute("aria-label")'), "Approval inbox · 3 pending");
+  await evaluate('q("#approval-inbox-open").click()');
+  await until('q("#approval-inbox").open && q("#approval-list").querySelectorAll(".approval").length === 3');
+  assert.ok(await evaluate(`document.activeElement === document.querySelector('[data-request-id="approval-a"] [data-action="deny"]')`));
+  const firstPanel = await evaluate(`(() => {
+    const panel = document.querySelector('[data-request-id="approval-a"]');
+    return {
+      title: panel.querySelector("strong").textContent,
+      batch: panel.querySelector(".approval-batch").textContent,
+      countdown: panel.querySelector(".approval-countdown").textContent,
+      risk: panel.querySelector(".approval-risk").textContent,
+      level: panel.querySelector(".approval-risk").dataset.level,
+      command: panel.querySelector("pre").textContent,
+      small: [...panel.querySelectorAll(":scope > small.muted")].map(node => node.textContent),
+      instruction: panel.querySelector(".approval-instruction")?.placeholder,
+      shortcuts: [...panel.querySelectorAll("[aria-keyshortcuts]")].map(node => [node.textContent, node.getAttribute("aria-keyshortcuts")]),
+      links: [...panel.querySelectorAll(".approval-links button")].map(node => node.textContent),
+    };
+  })()`);
+  assert.equal(firstPanel.title, "First chat");
+  assert.equal(firstPanel.batch.trim(), "1 of 3");
+  assert.match(firstPanel.countdown, /^Auto-deny in \d+:\d{2}$/);
+  assert.equal(firstPanel.risk, "High risk · Delete build directory");
+  assert.equal(firstPanel.level, "high");
+  assert.equal(firstPanel.command, "/workspace\n$ rm -rf build");
+  assert.ok(firstPanel.small.includes("Sensitive values are redacted."));
+  assert.ok(firstPanel.small.some(text => text.includes("D · Deny") && text.includes("A · Allow once") && text.includes("Shift+A · Allow for this run")));
+  assert.equal(firstPanel.instruction, "Deny with instruction (optional)");
+  assert.deepEqual(firstPanel.shortcuts, [["Deny", "D"], ["Allow for this run", "Shift+A"], ["Allow once", "A"]]);
+  assert.deepEqual(firstPanel.links, ["Open chat", "Change permissions for this chat"]);
+  await waitFor(() => evaluate(`document.querySelector('[data-request-id="approval-a"] .approval-countdown').textContent !== ${JSON.stringify(firstPanel.countdown)}`),
+    "approval countdown to tick");
+  const richRisk = await evaluate(`document.querySelector('[data-request-id="approval-b"]').textContent`);
+  assert.match(richRisk, /Medium risk · Edit 2 files/);
+  assert.match(richRisk, /src\/a\.ts, src\/b\.ts …/);
+  assert.match(richRisk, /2 files · \+5 \/ −3/);
+  assert.match(await evaluate(`document.querySelector('[data-request-id="approval-c"]').textContent`), /Redacted · Some details were truncated\./);
+  assert.equal(await evaluate(`document.querySelector('[data-request-id="approval-c"] .approval-batch').textContent`), "3 of 3");
+  // Letters typed into the instruction field are not decisions.
+  await evaluate(`const input = document.querySelector('[data-request-id="approval-a"] .approval-instruction');
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true, cancelable: true }))`);
+  assert.equal(await evaluate("decisions.length"), 0);
+  // D denies with the instruction and warns when the run could not take it.
+  await evaluate(`document.querySelector('[data-request-id="approval-a"] .approval-instruction').value = "Use a temp directory instead";
+    window.nextInstruction = { status: "not_delivered", reason: "run_closed" };
+    const deny = document.querySelector('[data-request-id="approval-a"] [data-action="deny"]');
+    deny.focus();
+    deny.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true, cancelable: true }))`);
+  await until(`decisions.length === 1 && !document.querySelector('[data-request-id="approval-a"]')`);
+  assert.deepEqual(await evaluate("decisions[0]"), {
+    id: "approval-a", runId: "run-7", allow: false, remember: false, instruction: "Use a temp directory instead",
+  });
+  await until(`[...document.querySelectorAll("#toasts .toast")].some(node => node.dataset.severity === "warning" &&
+    node.textContent.includes("could not accept your instruction"))`);
+  assert.equal(await evaluate('q("#approval-count").textContent'), "2");
+  assert.ok(await evaluate(`document.activeElement === document.querySelector('[data-request-id="approval-b"] [data-action="deny"]')`));
+  // A allows once; Shift+A allows for this run (remember scoped to the run).
+  await evaluate(`const accept = document.querySelector('[data-request-id="approval-b"] [data-action="allow"]');
+    accept.focus();
+    accept.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true }))`);
+  await until(`decisions.length === 2 && !document.querySelector('[data-request-id="approval-b"]')`);
+  assert.deepEqual(await evaluate("decisions[1]"), { id: "approval-b", runId: "run-7", allow: true, remember: false });
+  await evaluate(`const always = document.querySelector('[data-request-id="approval-c"] [data-action="allow-run"]');
+    always.focus();
+    always.dispatchEvent(new KeyboardEvent("keydown", { key: "A", shiftKey: true, bubbles: true, cancelable: true }))`);
+  await until(`decisions.length === 3 && !document.querySelector('[data-request-id="approval-c"]')`);
+  assert.deepEqual(await evaluate("decisions[2]"), { id: "approval-c", runId: "run-7", allow: true, remember: true });
+  await until(`q("#approval-list").textContent.includes("No pending approvals.") && q("#approval-inbox-open").hidden &&
+    q("#approval-count").textContent === "0"`);
+  assert.ok(await evaluate('document.activeElement === q("#approval-inbox-close")'));
+  // An expired approval disables its decision buttons, but its chat links still work.
+  await evaluate(`window.activeRuns = [...window.activeRuns, { id: "run-8", kind: "chat", sessionId: ${JSON.stringify(second.id)},
+      steering: null, pendingApprovals: 0, canPause: false, pauseRequested: false, startedAt: Date.now() - 1000,
+      stopRequested: false, runtime: "penguin", model: { provider: "fixture", model: "deepseek-chat" },
+      permissionPreset: "read-only", phase: "responding", guidance: { mode: null, pending: 0, items: [] } }];
+    window.inboxItems = [{ id: "approval-d", runId: "run-8", sessionId: ${JSON.stringify(second.id)},
+      kind: "approval", tool: "readFile", args: { path: "note.txt" }, summary: "Read note.txt", createdAt: Date.now(),
+      expiresAt: Date.now() + 500, batchIndex: 1, batchCount: 1 }];
+    window.dispatchEvent(new Event("focus"));`);
+  await until(`document.querySelector('[data-request-id="approval-d"] .approval-countdown')?.textContent === "Expired"`);
+  assert.ok(await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .row-actions button')].every(node => node.disabled)`));
+  assert.equal(await evaluate('q("#approval-count").textContent'), "1");
+  await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .approval-links button')]
+    .find(node => node.textContent.includes("Change permissions")).click()`);
+  await until(`!q("#approval-inbox").open && q("#permission-picker").open && q("#breadcrumb").textContent === "Second chat"`);
+  await until(`q("#effective-policy")?.textContent.startsWith("Effective policy · ") && /\\d+ rules/.test(q("#effective-policy").textContent)`);
+  assert.match(await evaluate('q("#effective-policy").textContent'), /Default approvals[\s\S]*Untrusted workspace/);
+  await evaluate('q("#permission-picker").open = false');
+  await evaluate(`[...document.querySelectorAll(".session-row .session")].find(node => node.textContent.includes("First chat")).click()`);
+  await until('q("#breadcrumb").textContent === "First chat"');
+  await evaluate('q("#approval-inbox-open").click()');
+  await until(`q("#approval-inbox").open && document.querySelector('[data-request-id="approval-d"]')`);
+  await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .approval-links button')]
+    .find(node => node.textContent === "Open chat").click()`);
+  await until(`!q("#approval-inbox").open && q("#breadcrumb").textContent === "Second chat"`);
+});
+
+test("run cockpit lists telemetry and jumps, steers and stops runs", threadBrowser, async t => {
+  let first;
+  let second;
+  const initScript = `
+    window.activeRuns = [];
+    window.steerBodies = [];
+    window.stopBodies = [];
+    window.penguinDesktop = { onFocusRun(callback) { window.focusRunCallback = callback; return () => {}; } };
+    const originalFetch = window.fetch;
+    window.fetch = async (path, options = {}) => {
+      if (path === "/api/runs") return Response.json({ limit: 3, runs: window.activeRuns, pendingApprovals: 0, now: Date.now() });
+      if (path === "/api/approvals") return Response.json({ approvals: [], timeoutMs: 300000, now: Date.now() });
+      if (path === "/api/steer") {
+        window.steerBodies.push(JSON.parse(options.body));
+        return Response.json({ steered: true, delivery: "queued", guidanceId: "g", position: 1 });
+      }
+      if (path === "/api/stop") {
+        const body = JSON.parse(options.body);
+        window.stopBodies.push(body);
+        window.activeRuns = window.activeRuns.map(run => run.id === body.id ? { ...run, stopRequested: true } : run);
+        return Response.json({ stopping: true, id: body.id });
+      }
+      return originalFetch(path, options);
+    };`;
+  const { evaluate, until } = await threadPage(t, async create => {
+    first = await create("Alpha task");
+    second = await create("Beta task");
+  }, undefined, initScript);
+  await evaluate(`window.activeRuns = [
+    { id: "run-a", kind: "chat", sessionId: ${JSON.stringify(second.id)}, steering: "queued", pendingApprovals: 1,
+      canPause: true, pauseRequested: false, startedAt: Date.now() - 65000, stopRequested: false, runtime: "penguin",
+      model: { provider: "fixture", model: "deepseek-chat" }, permissionPreset: "workspace-write", phase: "approval",
+      guidance: { mode: "queued", pending: 2, items: [] },
+      telemetry: { responses: 1, tokens: { reported: { promptTokens: 100, completionTokens: 20 }, estimated: {} },
+        context: null, model: { provider: "fixture", model: "deepseek-chat" },
+        cost: { status: "partial", currency: "USD", amount: 0.42, pricedResponses: 1, unpricedResponses: 1,
+          reasons: ["no-price"], priceSource: "user-config" }, updatedAt: Date.now() } },
+    { id: "run-b", kind: "chat", sessionId: ${JSON.stringify(first.id)}, steering: null, pendingApprovals: 0,
+      canPause: false, pauseRequested: false, startedAt: Date.now() - 12000, stopRequested: true, runtime: "claude",
+      model: { model: "sonnet" }, permissionPreset: "read-only", phase: "responding",
+      guidance: { mode: null, pending: 0, items: [] } },
+    { id: "run-c", kind: "chat", sessionId: null, steering: "immediate", pendingApprovals: 0, canPause: false,
+      pauseRequested: false, startedAt: Date.now() - 1000, stopRequested: false, runtime: "codex",
+      model: { model: "gpt" }, permissionPreset: "full-access", phase: "starting",
+      guidance: { mode: "immediate", pending: 0, items: [] } },
+  ];
+  window.dispatchEvent(new Event("focus"));`);
+  await until('q("#run-count").textContent === "3" && q("#run-cockpit-open").getAttribute("aria-label") === "Running conversations · 3"');
+  await evaluate('q("#run-cockpit-open").click()');
+  await until('q("#run-cockpit").matches(":popover-open") && document.querySelectorAll("#run-list .run-card").length === 3');
+  const cards = await evaluate(`[...document.querySelectorAll("#run-list .run-card")].map(card => ({
+    id: card.dataset.runId,
+    title: card.querySelector("strong").textContent,
+    model: card.children[1].textContent,
+    phase: card.children[2].textContent,
+    duration: card.children[3].textContent,
+    actions: [...card.querySelectorAll(".row-actions button")].map(node => ({ label: node.textContent, disabled: node.disabled })),
+  }))`);
+  const byId = Object.fromEntries(cards.map(card => [card.id, card]));
+  assert.equal(byId["run-a"].title, "Beta task");
+  assert.equal(byId["run-a"].model, "Penguin · deepseek-chat · workspace-write · Partial cost 0.42 USD");
+  assert.equal(byId["run-a"].phase, "Approval · 1 approval · 2 queued");
+  assert.match(byId["run-a"].duration, /^1m \d+s$/);
+  assert.deepEqual(byId["run-a"].actions, [
+    { label: "Open chat", disabled: false }, { label: "Steer", disabled: false }, { label: "Stop", disabled: false },
+  ]);
+  assert.equal(byId["run-b"].title, "Alpha task");
+  assert.equal(byId["run-b"].model, "Claude Code · sonnet · read-only");
+  assert.equal(byId["run-b"].phase, "Stopping… · 0 approvals · 0 queued");
+  assert.deepEqual(byId["run-b"].actions, [
+    { label: "Open chat", disabled: false }, { label: "Steer", disabled: true }, { label: "Stop", disabled: true },
+  ]);
+  assert.equal(byId["run-c"].title, "Conversation");
+  assert.equal(byId["run-c"].model, "Codex · gpt · full-access");
+  assert.equal(byId["run-c"].phase, "Starting · 0 approvals · 0 queued");
+  assert.deepEqual(byId["run-c"].actions, [
+    { label: "Open chat", disabled: true }, { label: "Steer", disabled: false }, { label: "Stop", disabled: false },
+  ]);
+  // Steer opens a dialog, hides the popover and posts the instruction to the selected run.
+  await evaluate(`document.querySelector('[data-run-id="run-a"] .row-actions button:nth-child(2)').click()`);
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Steer run" && !q("#run-cockpit").matches(":popover-open")');
+  assert.match(await evaluate('q("#dialog-body").textContent'), /Beta task/);
+  await evaluate('q("#dialog-body textarea").value = "Keep tests focused"; q("#confirm").click()');
+  await until('steerBodies.length === 1 && !q("#dialog").open');
+  assert.deepEqual(await evaluate("steerBodies[0]"), { id: "run-a", text: "Keep tests focused", mode: "steer" });
+  // Stop posts the run ID and reflects the stopping state in the card.
+  await evaluate('q("#run-cockpit-open").click()');
+  await until('q("#run-cockpit").matches(":popover-open") && document.querySelectorAll("#run-list .run-card").length === 3');
+  await evaluate(`document.querySelector('[data-run-id="run-a"] .row-actions button:last-child').click()`);
+  await until('stopBodies.length === 1');
+  assert.deepEqual(await evaluate("stopBodies[0]"), { id: "run-a" });
+  await until(`document.querySelector('[data-run-id="run-a"] .run-phase').textContent.startsWith("Stopping…")`);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('[data-run-id="run-a"] .row-actions button')].map(node => node.disabled)`),
+    [false, true, true]);
+  // Jump opens the run's chat; notification focus uses the same run switch.
+  await evaluate(`document.querySelector('[data-run-id="run-a"] .row-actions button').click()`);
+  await until('!q("#run-cockpit").matches(":popover-open") && q("#breadcrumb").textContent === "Beta task"');
+  await until('typeof focusRunCallback === "function"');
+  await evaluate(`focusRunCallback({ kind: "approval", runId: "run-b", sessionId: ${JSON.stringify(first.id)}, projectId: null })`);
+  await until('q("#breadcrumb").textContent === "Alpha task" && !q("#run-cockpit").matches(":popover-open")');
+});
+
+test("reloaded run reconnects, streams uncommitted text and resumes after its last event", threadBrowser, async t => {
+  let saved;
+  const { send, evaluate, until } = await threadPage(t, async create => { saved = await create("Recovering"); });
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.q = selector => document.querySelector(selector);
+    window.active = true;
+    window.eventPaths = [];
+    window.reattachStreams = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options = {}) => {
+      if (path === "/api/runs") return Response.json({ limit: 3, now: Date.now(), pendingApprovals: 0, runs: window.active ? [{
+        id: "recovered-run", kind: "chat", sessionId: ${JSON.stringify(saved.id)}, steering: "queued", pendingApprovals: 0,
+        canPause: true, pauseRequested: false, startedAt: Date.now() - 5000, stopRequested: false, runtime: "penguin",
+        model: { provider: "fixture", model: "deepseek-chat" }, permissionPreset: "workspace-write", phase: "responding",
+        guidance: { mode: "queued", pending: 0, items: [] }, lastSeq: 4,
+      }] : [] });
+      if (path === "/api/runs/recovered-run") return Response.json({ active: true, run: {
+        id: "recovered-run", sessionId: ${JSON.stringify(saved.id)}, steering: "queued", pendingApprovals: 0,
+      } });
+      if (path.startsWith("/api/runs/recovered-run/events")) {
+        window.eventPaths.push(path);
+        window.reattachStreams++;
+        return new Response(new ReadableStream({ start(controller) {
+          window.emitRecovered = (type, data, seq) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, seq }) + "\\n"));
+          window.closeRecovered = () => controller.close();
+        } }));
+      }
+      if (path === "/api/run") {
+        window.reloadedRunPost = true;
+        return Response.json({ error: "Should not resubmit" }, { status: 409 });
+      }
+      if (path === "/api/stop") return Response.json({ stopping: true });
+      return originalFetch(path, options);
+    };` });
+  await send("Page.reload");
+  await until('q(".session-row.running")');
+  await evaluate('q(".session").click()');
+  await until('!q("#stop").hidden && q("#run-status").textContent === "Reconnecting…"');
+  assert.equal(await evaluate("eventPaths[0]"), "/api/runs/recovered-run/events?after=4");
+  await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
+    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 5, to: 4, gap: false } })`);
+  await until('q("#run-status").textContent === "Responding" && q("#run-status").dataset.state === "active"');
+  await evaluate('emitRecovered("message_delta", { delta: "Working" }, 5)');
+  await until('q(".restored-response")?.textContent === "Working"');
+  await evaluate('emitRecovered("message_delta", { delta: " on it" }, 6)');
+  await until('q(".restored-response")?.textContent === "Working on it"');
+  await appendSessionEvent(saved, { type: "assistant", role: "assistant", content: "Committed while reloaded" });
+  await evaluate('emitRecovered("message", { role: "assistant", content: "Committed while reloaded" }, 7)');
+  await until('!q(".restored-response") && q("#messages").innerText.includes("Committed while reloaded") && !q("#stop").hidden');
+  // A lost stream reconnects from the last cursor instead of submitting the prompt again.
+  await evaluate("closeRecovered()");
+  await until('eventPaths.length === 2 && q("#run-status").textContent === "Reconnecting…"');
+  assert.equal(await evaluate("eventPaths[1]"), "/api/runs/recovered-run/events?after=7");
+  assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
+  await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
+    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 8, to: 7, gap: false } })`);
+  await until('q("#run-status").textContent === "Responding"');
+  await evaluate(`window.active = false;
+    emitRecovered("finished", { code: 0, stopped: false }, 8);
+    closeRecovered();`);
+  await until('!q(".session-row.running") && q("#stop").hidden');
+  assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
+});
+
+test("trust banner and dialog grant, list and revoke folders while effective policy stays visible", threadBrowser, async t => {
+  let workspace;
+  let home;
+  const { evaluate, until } = await threadPage(t, async (create, context) => {
+    workspace = context.workspace;
+    home = context.home;
+    await create("Trusted chat");
+  });
+  const realWorkspace = await realpath(workspace);
+  assert.ok(await evaluate('!q("#trust-banner").hidden && q("#trust-banner").textContent.includes("Untrusted workspace")'));
+  assert.match(await evaluate('q("#settings-trust").textContent'), /^Untrusted workspace\. Project hooks/);
+  await evaluate('q("#review-trust").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust"');
+  assert.equal(await evaluate('q("#trust-workspace").textContent'), realWorkspace);
+  assert.match(await evaluate('q("#trusted-folders").textContent'), /No saved folders\./);
+  assert.equal(await evaluate('q("#dialog-body input[name=trust]")?.type'), "checkbox");
+  assert.equal(await evaluate('q("#confirm").textContent'), "Trust folder");
+  // Confirming without checking the required trust box does not send a request.
+  await evaluate('q("#confirm").click()');
+  await delay(150);
+  assert.ok(await evaluate('q("#dialog").open'));
+  assert.equal(existsSync(join(home, "trusted-projects.json")), false);
+  await evaluate('q("#dialog-body input[name=trust]").click(); q("#confirm").click()');
+  await until('!q("#dialog").open && q("#trust-banner").hidden');
+  assert.match(await evaluate('q("#settings-trust").textContent'), /^This folder is trusted\./);
+  const granted = JSON.parse(await readFile(join(home, "trusted-projects.json"), "utf8"));
+  assert.deepEqual(granted.folders.map(folder => folder.path), [realWorkspace]);
+  await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="security"]').click()`);
+  await until('!q("#settings").hidden && !q("#change-permission").disabled');
+  await evaluate('q("#manage-trust").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust" && q("#confirm").textContent === "Done"');
+  assert.equal(await evaluate('q("#cancel").hidden'), true);
+  assert.equal(await evaluate('q("#dialog-body input[name=trust]")'), null);
+  assert.ok((await evaluate('q("#trusted-folders").textContent')).includes(realWorkspace));
+  assert.equal(await evaluate('q("#trusted-folders .trusted-folder button").textContent'), "Revoke");
+  assert.equal(await evaluate('q("#trusted-folders .trusted-folder button").getAttribute("aria-label")'), "Revoke trust for " + realWorkspace);
+  await evaluate('q("#trusted-folders .trusted-folder button").click()');
+  await until('q("#dialog").open && q("#confirm").textContent === "Trust folder" && !q("#trust-banner").hidden');
+  assert.equal(await evaluate('q("#cancel").hidden'), false);
+  assert.match(await evaluate('q("#trusted-folders").textContent'), /No saved folders\./);
+  assert.ok(await evaluate('q("#dialog-body input[name=trust]")'));
+  assert.deepEqual(JSON.parse(await readFile(join(home, "trusted-projects.json"), "utf8")).folders, []);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+  // The effective policy summary combines preset, approval mode, sandbox, rules and trust.
+  await evaluate('q("#change-permission").click()');
+  await until('!q("#chat").hidden && q("#permission-picker").open');
+  await until(`q("#effective-policy")?.textContent.startsWith("Effective policy · ") && /\\d+ rules/.test(q("#effective-policy").textContent)`);
+  const summary = await evaluate('q("#effective-policy").textContent');
+  assert.match(summary, /Default approvals/);
+  assert.match(summary, /Shell /);
+  assert.match(summary, /Untrusted workspace/);
+  assert.match(await evaluate('q("#settings-permissions").textContent'), /^This chat · /);
 });
 
 test("Artifacts save assistant Markdown safely, retain edits on conflict and follow streamed revisions", threadBrowser, async t => {

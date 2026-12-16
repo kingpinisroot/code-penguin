@@ -104,7 +104,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   document.addEventListener("keydown", (event) => {
     if (!fullscreen || event.key !== "Escape" || document.activeElement === $("browser-url") ||
         $("sidebar").classList.contains("open") || transientMenus.some(menu => menu.open) ||
-        document.querySelector("dialog[open], details.session-menu[open], details.artifact-menu[open]")) return;
+        document.querySelector("dialog[open], :popover-open, details.session-menu[open], details.artifact-menu[open]")) return;
     event.preventDefault();
     setBrowserFullscreen(false);
     fullscreenButton.focus();
@@ -738,7 +738,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   }
   function covered() {
     return nativeMenu || document.hidden || $("workbench").hidden || $("panel-browser").hidden ||
-      $("workbench").classList.contains("resizing") || Boolean(document.querySelector("dialog[open]")) || $("sidebar").classList.contains("open") ||
+      $("workbench").classList.contains("resizing") || Boolean(document.querySelector("dialog[open], :popover-open")) || $("sidebar").classList.contains("open") ||
       menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], details.artifact-menu[open], #alert:not([hidden])") ||
       ((innerWidth <= 1024 || $("workbench").classList.contains("browser-fullscreen")) && ($("approval")?.childElementCount ?? 0) > 0);
   }
@@ -777,12 +777,13 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  for (const node of [...menus, $("dialog"), $("quick-dialog"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
+  for (const node of [...menus, $("dialog"), $("approval-inbox"), $("quick-dialog"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
     if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });
   observer.observe($("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
   observer.observe($("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
+  $("run-cockpit").addEventListener("toggle", layout);
   document.addEventListener("visibilitychange", layout);
   window.addEventListener("pagehide", () => {
     cancelAnimationFrame(frame);

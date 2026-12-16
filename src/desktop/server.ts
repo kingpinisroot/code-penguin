@@ -6,7 +6,8 @@ import { buildHandoff, openHandoff } from "./handoff.js";
 import { runRuntimeChat } from "./runtime-chat.js";
 import { createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type NativeChildSecurity, type RunOrchestrator } from "./orchestrator.js";
-import { createRunApprovalCache } from "./approval-cache.js";
+import { approvalRisk, createRunApprovalCache } from "./approval-cache.js";
+import { priceFor } from "../usage/cost.js";
 import { handleStdioMcpProxyRequest, MAX_PROXIED_STDIO_PER_RUN, STDIO_MCP_PROXY_PREFIX, StdioMcpProxyRegistry,
   type StdioMcpProxyRegistration } from "./stdio-mcp-proxy.js";
 import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
@@ -99,8 +100,8 @@ export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
 import { handleReviewRoute } from "./review-api.js";
-import { approvalSummary, RUN_LIMITS, RunRegistry, type ApprovalKind, type PendingApproval, type RunEventSink, type RunPhase,
-  type RunSlot } from "./run-registry.js";
+import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type ApprovalDecisionDetail, type ApprovalKind, type PendingApproval,
+  type RunEventSink, type RunPhase, type RunSlot } from "./run-registry.js";
 import { grantMcpServers } from "./mcp-preferences.js";
 
 const assets = new Map([
@@ -473,6 +474,8 @@ function responseSink(response: ServerResponse): RunEventSink {
 
 /** Longest approval tool name and reason kept for storage and re-delivery. */
 const APPROVAL_TEXT_LIMITS = { tool: 200, reason: 4096 } as const;
+/** How long POST /api/approval waits for an immediate-steering runtime to take a deny-with-instruction note. */
+const APPROVAL_STEER_TIMEOUT_MS = 10_000;
 
 function boundedApprovalText(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length <= limit ? { text, truncated: false } : { text: `${text.slice(0, limit)}${PAYLOAD_TRUNCATED_MARKER}`, truncated: true };
@@ -2680,7 +2683,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
 
     if (request.method === "POST" && pathname === "/api/approval") {
-      const { id, allow, answers, content, remember, runId } = await bodyOf(request);
+      const { id, allow, answers, content, remember, runId, instruction } = await bodyOf(request);
       // Approval IDs are unique across runs; `runId` is optional and, when sent, must match.
       const approval = runs.byApproval(id);
       if (!approval || (runId !== undefined && approval.slot.id !== runId)) throw new RequestError(409, "This approval has expired.", "approval_expired");
@@ -2689,9 +2692,56 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         !Array.isArray(values) || values.some((value) => typeof value !== "string"))) {
         throw new RequestError(400, "Answers must map question IDs to arrays of strings.");
       }
+      // Deny with instruction: the note reaches the run as steering guidance, so
+      // the agent learns what to do instead of retrying the denied action.
+      let note: string | undefined;
+      if (instruction !== undefined && instruction !== null && instruction !== "") {
+        if (allow) throw new RequestError(400, "An instruction can only accompany Deny.", "invalid_instruction");
+        if (typeof instruction !== "string" || !instruction.trim() || Buffer.byteLength(instruction) > GUIDANCE_LIMITS.textBytes) {
+          throw new RequestError(400, "Enter an instruction under 32 KiB.", "invalid_instruction");
+        }
+        note = instruction.trim();
+      }
+      const { slot } = approval;
+      // Delegates take no guidance and subagents read none of the lead's: a note on
+      // their request reaches the lead agent only, and the reply says so.
+      const requester = slot.pending.get(String(id))?.requester;
+      type Delivery = ({ status: "queued"; guidanceId: string; position: number } | { status: "immediate" } |
+        { status: "not_delivered"; reason: "run_closed" | "runtime_rejected" | "steering_unsupported" | "steer_timeout" }) &
+        { target: "lead"; requester?: "delegate" | "subagent" };
+      const routed = { target: "lead" as const, ...(requester ? { requester } : {}) };
+      let delivery: Delivery | undefined;
+      if (note && slot.kind === "chat" && slot.guidance) {
+        // Native runs: queued as steering before the denial is released, so the
+        // next model-turn boundary (right after the denied tool) delivers it.
+        const submitted = slot.guidance.submit(note, "steer");
+        if (submitted.accepted) delivery = { status: "queued", guidanceId: submitted.id, position: submitted.position, ...routed };
+        else if (submitted.reason === "full") {
+          // Nothing was decided: the approval stays open so the user can retry or deny without a note.
+          throw new RequestError(429, `At most ${GUIDANCE_LIMITS.pending} guidance messages can wait at once.`, "guidance_queue_full");
+        } else if (submitted.reason === "invalid") throw new RequestError(400, "Enter an instruction under 32 KiB.", "invalid_instruction");
+        else delivery = { status: "not_delivered", reason: "run_closed", ...routed };
+      }
       approval.decide({ allow, remember: remember === true, answers: answers as Record<string, string[]> | undefined,
-        content: content === undefined ? undefined : record(content) });
-      json(response, { decided: true });
+        content: content === undefined ? undefined : record(content) },
+      note ? { instruction: redactedLabel(note, 2000) ?? undefined } : undefined);
+      if (note && !delivery) {
+        // Immediate-steering runtimes take the note once the denial has been released.
+        // Bounded: the denial is already applied, so a stalled runtime must not hold the request open.
+        if (slot.kind === "chat" && slot.steer) {
+          let timer: NodeJS.Timeout | undefined;
+          const steered = await Promise.race([
+            slot.steer(note).then((accepted) => accepted ? "accepted" as const : "rejected" as const, () => "rejected" as const),
+            new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), APPROVAL_STEER_TIMEOUT_MS); }),
+          ]).finally(() => clearTimeout(timer));
+          delivery = steered === "accepted" ? { status: "immediate", ...routed }
+            : { status: "not_delivered", reason: steered === "timeout" ? "steer_timeout" : "runtime_rejected", ...routed };
+        } else delivery = { status: "not_delivered", reason: "steering_unsupported", ...routed };
+      }
+      const live = runs.get(slot.id);
+      json(response, { decided: true, id, runId: slot.id, sessionId: slot.sessionId ?? null, allow,
+        remember: allow && remember === true, ...(delivery ? { instruction: delivery } : {}),
+        run: live ? runs.summary(live) : null, approvals: live ? runs.pendingApprovals({ runId: slot.id }) : [] });
       return;
     }
     if (request.method === "GET" && pathname === "/api/runs") {
@@ -3060,6 +3110,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const log = active.events;
     const send = (type: string, data?: unknown, stored?: unknown): number => {
       trackPhase(active, type, data);
+      // Per-run token, context and cost figures for GET /api/runs (prices only from user configuration).
+      if (type === "model_usage") recordRunUsage(active, data, (provider, model) => priceFor(config.cost?.prices, provider, model));
       return log.push(type, data, stored === undefined ? data : stored);
     };
     let streaming = false;
@@ -3263,18 +3315,21 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           const expiresAt = createdAt + RUN_LIMITS.approvalTimeoutMs;
           const deny = () => decide({ allow: false }, "aborted");
           const timeout = setTimeout(() => decide({ allow: false }, "expired"), RUN_LIMITS.approvalTimeoutMs);
-          function decide(reply: InteractionResponse, reason?: "expired" | "aborted") {
+          function decide(reply: InteractionResponse, reason?: "expired" | "aborted", detail?: ApprovalDecisionDetail) {
             clearTimeout(timeout);
             abort.signal.removeEventListener("abort", deny);
             active.approvals.delete(approvalId);
             active.pending.delete(approvalId);
             active.batch.done++;
-            send("approval_closed", { id: approvalId, allow: reply.allow, reason });
+            send("approval_closed", { id: approvalId, allow: reply.allow, reason,
+              ...(detail?.instruction ? { instruction: detail.instruction } : {}) });
             resolve(reply);
           }
-          active.approvals.set(approvalId, decide);
+          active.approvals.set(approvalId, (reply, detail) => decide(reply, undefined, detail));
           abort.signal.addEventListener("abort", deny, { once: true });
-          const { scope: _scope, ...publicRequest } = request;
+          const { scope, ...publicRequest } = request;
+          const requester = typeof scope === "string" && scope.startsWith("delegate:") ? "delegate" as const
+            : typeof scope === "string" && scope.startsWith("subagent:") ? "subagent" as const : undefined;
           // The server keeps (and re-delivers) only a redacted copy: secrets, the
           // run's own credentials and every environment or header value are removed.
           const requestKind = (publicRequest as { kind?: unknown }).kind;
@@ -3292,16 +3347,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             ? redactedExtra.value : {}) as Record<string, unknown>;
           const truncated = tool.truncated || reason.truncated || redactedArgs.truncated || redactedExtra.truncated;
           const summary = approvalSummary({ tool: tool.text, reason: reason.text, args });
+          // Structured risk (level, action, command and cwd, paths, diff stat): strings from the redacted args only;
+          // the raw args feed line counts, rule signals and `hidden-content` (signal codes only, never raw text).
+          let risk: PendingApproval["risk"];
+          try { risk = approvalRisk({ kind, tool: tool.text, args, rawArgs: publicRequest.args, workspace: runWorkspace, truncated }); }
+          catch { risk = undefined; }
           const meta = { sessionId: active.sessionId ?? null, projectId: projectId ?? null, createdAt, expiresAt,
             batchIndex: active.batch.done + 1, batchCount: active.batch.total };
           const stored = { ...extra, id: approvalId, runId: id, tool: tool.text, reason: reason.text, args, ...meta, kind, summary,
-            redacted: true, ...(truncated ? { truncated: true } : {}) };
-          const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, summary }, stored);
+            ...(risk ? { risk } : {}), ...(requester ? { requester } : {}), redacted: true, ...(truncated ? { truncated: true } : {}) };
+          const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, summary, ...(risk ? { risk } : {}),
+            ...(requester ? { requester } : {}) }, stored);
           const record: PendingApproval = { id: approvalId, runId: id, sessionId: meta.sessionId, projectId: meta.projectId, kind,
-            tool: tool.text, reason: reason.text, summary, args, ...(truncated ? { truncated: true } : {}), ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}),
+            tool: tool.text, reason: reason.text, summary, args, ...(truncated ? { truncated: true } : {}), ...(risk ? { risk } : {}),
+            ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}),
             ...(typeof publicRequest.callId === "string" ? { callId: publicRequest.callId } : {}),
             canRemember: Boolean(publicRequest.canRemember), createdAt, expiresAt, batchIndex: meta.batchIndex,
-            batchCount: meta.batchCount, eventSeq, redacted: true };
+            batchCount: meta.batchCount, eventSeq, ...(requester ? { requester } : {}), redacted: true };
           active.pending.set(approvalId, record);
           notify({ kind: "approval", runId: id, sessionId: meta.sessionId, projectId: meta.projectId,
             title: kind === "input" || kind === "elicitation" ? "Input needed" : "Approval needed",
@@ -3598,7 +3660,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     /** Main-process only: stop every run and child process before quitting (see shutdown above). */
     shutdown,
     /** Main-process only: the window's active runs, for example to confirm quitting. */
-    runs: { list: () => runs.list() },
+    runs: {
+      list: () => runs.list(),
+      /** Open approvals of every run, oldest first (redacted), for tray counts and focus targets. */
+      pendingApprovals: () => runs.pendingApprovals(),
+      /** Ask every run to stop; each ends through its own cleanup. Returns how many were asked. */
+      stopAll: () => { const count = runs.size; runs.abortAll(); return count; },
+      /** Ask only the listed runs to stop (for example those a confirmation named). Returns how many were asked. */
+      stop: (ids: Iterable<unknown>) => runs.abortRuns(ids),
+    },
     /** Main-process only: validated real paths for reveal/open. Never exposed over HTTP. */
     workbench: { resolveFileAction, previewOrigin: () => preview.status().origin },
   };

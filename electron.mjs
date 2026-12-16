@@ -1,4 +1,6 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, safeStorage, session, shell, WebContentsView } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, safeStorage, session, shell, Tray,
+  WebContentsView } from "electron";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
@@ -324,7 +326,8 @@ app.commandLine.appendSwitch("class", "code-penguin");
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   let window;
-  app.on("second-instance", () => { if (window?.isMinimized()) window.restore(); window?.focus(); });
+  // A second launch also brings back a window hidden to the tray.
+  app.on("second-instance", () => { if (window?.isMinimized()) window.restore(); window?.show(); window?.focus(); });
   app.on("window-all-closed", () => app.quit());
 
   async function main() {
@@ -334,11 +337,14 @@ else {
     // cleanup to end its host commands and MCP servers, then quit for real.
     // Without this, detached process groups and stdio MCP children outlive the app.
     let quitState = "running";
+    // Set once the tray exists (see below); before-quit refreshes it to disable run actions.
+    let refreshTray;
     app.on("before-quit", (event) => {
       if (quitState === "ready") return;
       event.preventDefault();
       if (quitState === "stopping") return;
       quitState = "stopping";
+      refreshTray?.(true);
       const current = desktop;
       // Hard cap in case shutdown itself hangs: the app always quits.
       const deadline = new Promise((resolve) => setTimeout(resolve, 15_000));
@@ -904,14 +910,132 @@ else {
       item.on("close", forget);
       item.on("click", () => {
         forget();
-        if (window.isDestroyed()) return;
-        if (window.isMinimized()) window.restore();
-        window.show();
-        window.focus();
-        window.webContents.send("desktop:focus-run", { kind: note.kind, runId: note.runId,
-          sessionId: note.sessionId ?? null, projectId: note.projectId ?? null });
+        focusRun({ kind: note.kind, runId: note.runId, sessionId: note.sessionId ?? null, projectId: note.projectId ?? null });
       });
       item.show();
+      refreshTray?.();
+    };
+
+    const showWindow = () => {
+      if (window.isDestroyed()) return;
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+    };
+    // Bring the window back and tell the renderer which run to show (preload onFocusRun).
+    // `kind` is "approval", "finished" or "failed" from notifications, "run" from the tray.
+    const focusRun = (target) => {
+      showWindow();
+      if (window.isDestroyed()) return;
+      window.webContents.send("desktop:focus-run", { kind: String(target.kind ?? "run"), runId: String(target.runId ?? ""),
+        sessionId: target.sessionId ?? null, projectId: target.projectId ?? null });
+    };
+
+    // Tray: open the window, see running conversations and waiting approvals,
+    // stop every run, quit. Labels are run labels the server already redacted.
+    // A tray is optional: where the desktop has no status area it is skipped.
+    let tray;
+    const runState = () => {
+      try { return { active: desktop?.runs.list() ?? [], pending: desktop?.runs.pendingApprovals?.() ?? [] }; }
+      catch { return { active: [], pending: [] }; }
+    };
+    const confirmBox = async (options) => {
+      // A hidden window cannot host a modal dialog.
+      const parent = !window.isDestroyed() && window.isVisible() ? window : undefined;
+      const { response } = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options);
+      return response;
+    };
+    const stopAllRuns = async () => {
+      const { active } = runState();
+      if (!active.length || quitState !== "running") return;
+      // Stop exactly the runs the dialog names: a run started while it is open is not stopped unseen.
+      const ids = active.map((run) => run.id);
+      const count = active.length;
+      const response = await confirmBox({ type: "warning", buttons: ["Cancel", count === 1 ? "Stop run" : `Stop ${count} runs`],
+        defaultId: 0, cancelId: 0, noLink: true, title: "Stop conversations",
+        message: count === 1 ? "Stop the running conversation?" : `Stop all ${count} running conversations?`,
+        detail: "Finished work is kept in the chat history. Open requests are denied." }).catch(() => 0);
+      if (response === 1 && quitState === "running") {
+        try {
+          if (desktop?.runs.stop) desktop.runs.stop(ids);
+        } catch { /* the server is gone */ }
+      }
+      refreshTray?.(true);
+    };
+    const quitFromTray = async () => {
+      const { active } = runState();
+      if (active.length && quitState === "running") {
+        const count = active.length;
+        const response = await confirmBox({ type: "warning", buttons: ["Cancel", count === 1 ? "Stop run and quit" : "Stop runs and quit"],
+          defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
+          message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
+          detail: "Quitting stops them. Finished work is kept in the chat history." }).catch(() => 0);
+        if (response !== 1) return;
+      }
+      app.quit();
+    };
+    let trayKey = "";
+    refreshTray = (force = false) => {
+      if (!tray || tray.isDestroyed()) return;
+      const { active, pending } = runState();
+      const key = JSON.stringify([quitState, active.map((run) => [run.id, run.label, run.status, run.pendingApprovals]),
+        pending.map(({ id }) => id)]);
+      if (!force && key === trayKey) return;
+      trayKey = key;
+      const running = quitState === "running";
+      const oldest = pending[0];
+      const runItems = active.slice(0, 6).map((run) => ({
+        label: `${run.pendingApprovals ? "⏸ " : "• "}${String(run.label || "Untitled conversation").slice(0, 60)}`,
+        click: () => focusRun({ kind: run.pendingApprovals ? "approval" : "run", runId: run.id, sessionId: run.sessionId ?? null,
+          projectId: run.projectId ?? null }),
+      }));
+      tray.setContextMenu(Menu.buildFromTemplate([
+        { label: "Open Code Penguin", click: showWindow },
+        { type: "separator" },
+        { label: !running ? "Stopping conversations…" : active.length ? `${active.length} ${active.length === 1 ? "conversation" : "conversations"} running`
+          : "No conversations running", enabled: false },
+        ...(pending.length ? [{
+          label: `${pending.length} ${pending.length === 1 ? "request waits" : "requests wait"} for approval`,
+          click: () => focusRun({ kind: "approval", runId: oldest.runId, sessionId: oldest.sessionId ?? null, projectId: oldest.projectId ?? null }),
+        }] : []),
+        ...runItems,
+        ...(active.length > runItems.length ? [{ label: `+${active.length - runItems.length} more`, enabled: false }] : []),
+        { type: "separator" },
+        { label: active.length === 1 ? "Stop run" : "Stop all runs", enabled: running && active.length > 0, click: () => void stopAllRuns() },
+        { label: "Quit Code Penguin", enabled: running, click: () => void quitFromTray() },
+      ]));
+      tray.setToolTip(active.length ? `Code Penguin: ${active.length} running${pending.length ? `, ${pending.length} waiting for approval` : ""}`
+        : "Code Penguin");
+    };
+    try {
+      const image = existsSync(icon) ? nativeImage.createFromPath(icon) : undefined;
+      if (image && !image.isEmpty()) {
+        const size = process.platform === "darwin" ? 18 : 32;
+        tray = new Tray(image.resize({ width: size, height: size, quality: "best" }));
+        tray.on("click", showWindow);
+        refreshTray(true);
+        // Counts change with run events; a cheap poll keeps the menu current without hooks into every event.
+        const trayTimer = setInterval(() => refreshTray(), 2_000);
+        trayTimer.unref?.();
+        app.once("will-quit", () => { clearInterval(trayTimer); if (!tray.isDestroyed()) tray.destroy(); });
+      }
+    } catch {
+      tray = undefined;
+    }
+
+    // Whether the tray icon is actually on screen. macOS and Windows always show it; on Linux
+    // it appears only when a StatusNotifier host is registered (GNOME without an AppIndicator
+    // extension has none, and Electron's icon is then invisible). Unknown counts as hidden.
+    const trayShown = () => {
+      if (!tray || tray.isDestroyed()) return Promise.resolve(false);
+      if (process.platform !== "linux") return Promise.resolve(true);
+      return new Promise((resolveShown) => {
+        try {
+          execFile("gdbus", ["call", "--session", "--dest", "org.kde.StatusNotifierWatcher", "--object-path", "/StatusNotifierWatcher",
+            "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered"],
+          { timeout: 1_500, windowsHide: true }, (error, stdout) => resolveShown(!error && /<true>/.test(String(stdout))));
+        } catch { resolveShown(false); }
+      });
     };
 
     // Closing the window stops every run. Ask first while conversations run.
@@ -926,14 +1050,20 @@ else {
       event.preventDefault();
       const waiting = active.reduce((sum, run) => sum + (run.pendingApprovals ?? 0), 0);
       const count = active.length;
-      void dialog.showMessageBox(window, {
-        type: "warning", buttons: ["Keep running", count === 1 ? "Stop run and close" : "Stop runs and close"],
+      // With a visible tray icon, the window can hide while runs continue; the icon brings it back.
+      // Without one a hidden window could not be reached again, so it is never offered.
+      void trayShown().then((canHide) => window.isDestroyed() ? { response: 0, canHide } : dialog.showMessageBox(window, {
+        type: "warning", buttons: ["Keep running", count === 1 ? "Stop run and close" : "Stop runs and close",
+          ...(canHide ? ["Hide to tray"] : [])],
         defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
         message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
         detail: `Closing Code Penguin stops ${count === 1 ? "it" : "them"}. Finished work is kept in the chat history.` +
-          (waiting ? ` ${waiting === 1 ? "One request is" : `${waiting} requests are`} waiting for your decision.` : ""),
-      }).then(({ response }) => {
-        if (response !== 1 || window.isDestroyed()) return;
+          (waiting ? ` ${waiting === 1 ? "One request is" : `${waiting} requests are`} waiting for your decision.` : "") +
+          (canHide ? " Hide to tray keeps them running; notifications and the tray icon bring the window back." : ""),
+      }).then(({ response }) => ({ response, canHide }))).then(({ response, canHide }) => {
+        if (window.isDestroyed()) return;
+        if (response === 2 && canHide && tray && !tray.isDestroyed()) { window.hide(); refreshTray?.(true); return; }
+        if (response !== 1) return;
         closeConfirmed = true;
         window.close();
       }).catch(() => undefined);

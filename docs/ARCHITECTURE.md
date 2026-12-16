@@ -86,7 +86,28 @@ value are removed, and payloads are bounded (`redactPayload` in
 open when the request arrived carries the original arguments; the replay log,
 `GET /api/approvals` and re-delivery use the redacted copy. Nothing about a
 pending approval is written to disk. The 5-minute auto-deny is unchanged and
-every approval carries `createdAt`/`expiresAt`.
+every approval carries `createdAt`/`expiresAt`. Each approval also carries a
+redacted `risk` descriptor (`approvalRisk` in `src/desktop/approval-cache.ts`):
+a presentation heuristic built from the redacted arguments, never an input to
+the permission engine. `POST /api/approval` accepts `instruction` with a denial;
+the note becomes steering guidance for the same run (see docs/RUNTIMES.md).
+
+Run summaries (`GET /api/runs`, `GET /api/runs/:id`) carry `telemetry` once a
+model response reported usage: token counters summed from the run's
+`model_usage` events, the latest context occupancy, and a cost only when
+user-configured prices priced at least one response.
+
+The Electron shell adds a tray icon (where the desktop has a status area) with
+open-window, run and approval counts, per-run focus, stop-all and quit. With a
+tray, the close guard offers "Hide to tray" so runs continue; quitting from the
+tray asks first while runs are active and then stops them through the same
+bounded shutdown as any quit. Notification and tray clicks focus the window and
+send `desktop:focus-run` (`onFocusRun` in `preload.cjs`).
+
+`GET /api/threads` filters server-side: `q` (or `query`), `pinned`, `unread`,
+`parent` (or `parentSessionId`), `archived` (`exclude`, `include`, `only`, or
+`true`/`false`), `projectId`, `sort` (`updated`, `created`), `limit` and
+`cursor` (see `validatePageOptions` in `src/sessions/threads.ts`).
 
 Project trust is a persistent, revocable list of folders in
 `PENGUIN_HOME/trusted-projects.json` (owner-only, atomically replaced; see

@@ -3,8 +3,11 @@
 // guidance queue, steering handler and approvals. A conversation holds at most
 // one run; the window holds at most RUN_LIMITS.perWindow. See
 // src/desktop/CONCURRENT_RUNS_CONTRACT.md.
+import type { ModelPrice } from "../config/index.js";
 import type { GuidanceQueue } from "../core/guidance.js";
 import type { InteractionResponse } from "../runtime/agent.js";
+import { CostAccumulator, type CostEstimate } from "../usage/cost.js";
+import type { ApprovalRisk } from "./approval-cache.js";
 import { RequestError } from "./request.js";
 
 export const RUN_LIMITS = {
@@ -70,6 +73,51 @@ export interface PendingApproval {
   redacted: true;
   /** Set when redaction bounds cut the tool, reason, args or other fields; each cut is marked in place. */
   truncated?: true;
+  /** Redacted risk descriptor (level, action, command and cwd, paths, diff stat). See approvalRisk(). */
+  risk?: ApprovalRisk;
+  /**
+   * Who asked, when not the run's lead agent: a cross-runtime delegate or a
+   * native subagent. A deny-with-instruction note still reaches only the lead.
+   */
+  requester?: "delegate" | "subagent";
+}
+
+/** How a user decided an approval, beyond allow/deny. */
+export interface ApprovalDecisionDetail {
+  /** Deny with instruction: what the agent should do instead (already redacted and bounded for the stream). */
+  instruction?: string;
+}
+
+/** Decides an open approval. `detail` carries a deny-with-instruction note for the stream event. */
+export type ApprovalDecider = (reply: InteractionResponse, detail?: ApprovalDecisionDetail) => void;
+
+/** Token counters as providers report them; only counters that were reported appear. */
+export interface RunTokenCounts {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  reasoningOutputTokens?: number;
+}
+
+/**
+ * Per-run usage the server saw on the run's `model_usage` events. Present only
+ * once a model response reported something; nothing is estimated here beyond
+ * what the runtime itself labelled `estimated`.
+ */
+export interface RunTelemetry {
+  /** Model responses that reported token counts. */
+  responses: number;
+  /** Summed counters: `reported` by the provider, `estimated` by Penguin where the provider reported none. */
+  tokens: { reported: RunTokenCounts; estimated: RunTokenCounts };
+  /** Context occupancy of the latest response that reported it. */
+  context: { tokens: number; source: "reported" | "estimated"; window: number | null; percent: number | null } | null;
+  /** Latest provider and model that answered. */
+  model: { provider: string | null; model: string | null } | null;
+  /** Cost from user-configured prices (config `cost.prices`); present only when at least one response was priced. */
+  cost?: CostEstimate;
+  updatedAt: number;
 }
 
 export type RunPhase = "starting" | "responding" | "thinking" | "tool" | "approval" | "delegating" | "finishing";
@@ -216,6 +264,8 @@ export interface EndedRun {
   /** Set once the run's `finished` event was sent. */
   outcome: { code: number; stopped: boolean; paused?: boolean; error?: string } | null;
   lastSeq: number;
+  /** Token, context and cost figures, when the run reported any. */
+  telemetry?: RunTelemetry;
 }
 
 export interface RunSlot {
@@ -232,7 +282,7 @@ export interface RunSlot {
   /** Native runs: guidance queued for the next model-turn boundary. */
   guidance?: GuidanceQueue;
   /** Open approval requests of this run, by approval ID. */
-  approvals: Map<string, (reply: InteractionResponse) => void>;
+  approvals: Map<string, ApprovalDecider>;
   /** Native chat runs can stop at the next safe boundary (POST /api/pause). */
   canPause?: boolean;
   /** Set once a pause was requested; the loop polls it at safe boundaries. */
@@ -254,6 +304,12 @@ export interface RunSlot {
   detachedAt?: number;
   /** When a detached run will be stopped unless a client reattaches. */
   abortAt?: number;
+  /** Usage seen on `model_usage` events (see recordRunUsage). */
+  telemetry?: RunTelemetry;
+  /** Cost accumulator behind `telemetry.cost`. */
+  costs?: CostAccumulator;
+  /** Native runs: the last cumulative usage snapshot, to turn the next one into a per-response delta. */
+  usageSnapshot?: { reported: RunTokenCounts; estimated: RunTokenCounts };
 }
 
 export interface RunSummary {
@@ -291,6 +347,8 @@ export interface RunSummary {
   /** The oldest event sequence number a reattaching client can still replay. */
   firstSeq: number;
   lastEventAt: number;
+  /** Token, context and cost figures; absent until a model response reported usage. */
+  telemetry?: RunTelemetry;
 }
 
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -357,7 +415,7 @@ export class RunRegistry {
   }
 
   /** The run that owns an approval request. */
-  byApproval(approvalId: unknown): { slot: RunSlot; decide: (reply: InteractionResponse) => void } | undefined {
+  byApproval(approvalId: unknown): { slot: RunSlot; decide: ApprovalDecider } | undefined {
     if (typeof approvalId !== "string") return undefined;
     for (const slot of this.#runs.values()) {
       const decide = slot.approvals.get(approvalId);
@@ -391,6 +449,7 @@ export class RunRegistry {
       guidance: { mode: steering, pending: guidanceItems.length, items: guidanceItems },
       attached, detachedAt: attached ? null : slot.detachedAt ?? null, abortAt: attached ? null : slot.abortAt ?? null,
       stopRequested, lastSeq: slot.events.lastSeq, firstSeq: slot.events.firstSeq, lastEventAt: slot.events.lastEventAt,
+      ...(slot.telemetry ? { telemetry: telemetryView(slot.telemetry) } : {}),
     };
   }
 
@@ -462,6 +521,7 @@ export class RunRegistry {
     this.#ended.set(id, {
       id, kind: slot.kind, sessionId: slot.sessionId ?? null, projectId: slot.projectId ?? null, startedAt: slot.startedAt,
       endedAt: this.now(), status: "ended", runtime: slot.info.runtime ?? null, outcome: null, lastSeq: slot.events.lastSeq,
+      ...(slot.telemetry ? { telemetry: telemetryView(slot.telemetry) } : {}),
       // Keep the log while its stream is still open (the final events follow), so a client can still reattach.
       ...(slot.events.closed || !slot.events.lastSeq ? {} : { log: slot.events }),
     });
@@ -475,6 +535,18 @@ export class RunRegistry {
   /** Abort every run, for window shutdown. */
   abortAll(): void {
     for (const slot of this.#runs.values()) slot.abort.abort();
+  }
+
+  /** Abort only the listed runs that are still active (runs started since are untouched). Returns how many were asked. */
+  abortRuns(ids: Iterable<unknown>): number {
+    let count = 0;
+    for (const id of new Set(ids)) {
+      const slot = typeof id === "string" ? this.#runs.get(id) : undefined;
+      if (!slot) continue;
+      slot.abort.abort();
+      count++;
+    }
+    return count;
   }
 
   /**
@@ -566,4 +638,96 @@ export function approvalSummary(request: { tool: string; reason?: string; args: 
   const text = target ? `${request.tool}: ${target}` : request.reason?.trim() ? `${request.tool}: ${request.reason.trim()}` : request.tool;
   const line = text.replace(/\s+/g, " ");
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+}
+
+const TOKEN_KEYS = ["promptTokens", "completionTokens", "totalTokens", "cachedInputTokens", "cacheCreationInputTokens",
+  "reasoningOutputTokens"] as const;
+
+function counters(value: unknown): RunTokenCounts {
+  const source = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const out: RunTokenCounts = {};
+  for (const key of TOKEN_KEYS) {
+    const item = source[key];
+    if (typeof item === "number" && Number.isFinite(item) && item >= 0) out[key] = item;
+  }
+  return out;
+}
+
+function addCounters(target: RunTokenCounts, source: RunTokenCounts): void {
+  for (const key of TOKEN_KEYS) if (source[key] !== undefined) target[key] = (target[key] ?? 0) + source[key]!;
+}
+
+/** The native runtime's `model_usage` carries cumulative run usage; other runtimes report each response's own usage. */
+const CUMULATIVE_USAGE_RUNTIMES = new Set(["penguin"]);
+
+/**
+ * Per-response delta of a cumulative snapshot. A counter that went down means a
+ * new accumulation started (a fresh loop), so the snapshot itself is the delta.
+ */
+function usageDelta(previous: { reported: RunTokenCounts; estimated: RunTokenCounts } | undefined,
+  current: { reported: RunTokenCounts; estimated: RunTokenCounts }): { reported: RunTokenCounts; estimated: RunTokenCounts } {
+  if (!previous) return current;
+  const reset = (["reported", "estimated"] as const).some((kind) =>
+    TOKEN_KEYS.some((key) => (current[kind][key] ?? 0) < (previous[kind][key] ?? 0)));
+  if (reset) return current;
+  const diff = (now: RunTokenCounts, before: RunTokenCounts): RunTokenCounts => {
+    const out: RunTokenCounts = {};
+    for (const key of TOKEN_KEYS) if (now[key] !== undefined) out[key] = now[key]! - (before[key] ?? 0);
+    return out;
+  };
+  return { reported: diff(current.reported, previous.reported), estimated: diff(current.estimated, previous.estimated) };
+}
+
+function telemetryView(telemetry: RunTelemetry): RunTelemetry {
+  return { ...telemetry, tokens: { reported: { ...telemetry.tokens.reported }, estimated: { ...telemetry.tokens.estimated } },
+    context: telemetry.context ? { ...telemetry.context } : null, model: telemetry.model ? { ...telemetry.model } : null };
+}
+
+/**
+ * Fold one `model_usage` event (a ResponseMetadata) into the run's telemetry.
+ * Context-only updates (no token counters) move the context figure without
+ * counting a response. `price` looks up the user-configured price, if any.
+ */
+export function recordRunUsage(slot: RunSlot, metadata: unknown,
+  price: (provider: string | undefined, model: string | undefined) => ModelPrice | undefined = () => undefined,
+  now: number = Date.now()): void {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return;
+  const meta = metadata as Record<string, unknown>;
+  const usage = meta.usage && typeof meta.usage === "object" ? meta.usage as Record<string, unknown> : {};
+  let reported = counters(usage.reported);
+  let estimated = counters(usage.estimated);
+  const counted = Object.keys(reported).length > 0 || Object.keys(estimated).length > 0;
+  const contextTokens = typeof meta.contextTokens === "number" && Number.isFinite(meta.contextTokens) && meta.contextTokens >= 0
+    ? meta.contextTokens : undefined;
+  if (!counted && contextTokens === undefined) return;
+  const telemetry = slot.telemetry ??= { responses: 0, tokens: { reported: {}, estimated: {} }, context: null, model: null, updatedAt: now };
+  const provider = typeof meta.providerId === "string" ? meta.providerId : undefined;
+  const model = typeof meta.actualModel === "string" ? meta.actualModel : typeof meta.requestedModel === "string" ? meta.requestedModel : undefined;
+  // A context-only update without a model keeps the model and window an earlier response named.
+  if (model) telemetry.model = { provider: provider ?? null, model };
+  else if (provider && telemetry.model?.provider !== provider) telemetry.model = { provider, model: null };
+  if (contextTokens !== undefined && (contextTokens > 0 || counted)) {
+    const window = typeof meta.contextWindow === "number" && Number.isFinite(meta.contextWindow) && meta.contextWindow > 0
+      ? meta.contextWindow : telemetry.context?.window ?? null;
+    telemetry.context = { tokens: contextTokens, source: meta.contextTokensSource === "estimated" ? "estimated" : "reported", window,
+      percent: window ? Math.round((contextTokens / window) * 1000) / 10 : null };
+  }
+  if (counted) {
+    if (CUMULATIVE_USAGE_RUNTIMES.has(slot.info.runtime ?? "")) {
+      // Native snapshots are cumulative: count and price only what this response added.
+      const snapshot = { reported, estimated };
+      ({ reported, estimated } = usageDelta(slot.usageSnapshot, snapshot));
+      slot.usageSnapshot = snapshot;
+    }
+    telemetry.responses++;
+    addCounters(telemetry.tokens.reported, reported);
+    addCounters(telemetry.tokens.estimated, estimated);
+    const costs = slot.costs ??= new CostAccumulator();
+    const cache = meta.cache && typeof meta.cache === "object" ? meta.cache as Record<string, unknown> : undefined;
+    costs.add({ promptTokens: reported.promptTokens, completionTokens: reported.completionTokens,
+      cache: cache as Parameters<CostAccumulator["add"]>[0]["cache"] }, price(provider, model));
+    const estimate = costs.snapshot();
+    if (estimate.pricedResponses > 0) telemetry.cost = estimate;
+  }
+  telemetry.updatedAt = now;
 }

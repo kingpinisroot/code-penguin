@@ -424,6 +424,7 @@ function show(name, { push = true } = {}) {
   if (name === "memory") void refreshMemory();
   if (name === "files") renderSources();
   if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
+  if (name === "settings" && state.boot) void loadEffectivePolicy();
   if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
   if (name === "plugins" && !state.busy) {
     void refreshPlugins().catch((error) => notice(error.message));
@@ -1915,8 +1916,20 @@ function runNotice(view, text) {
   if (view === currentView) notice(text);
 }
 
+function newConversationView() {
+  const { messages, status, timing, approval } = currentView;
+  return chatView(messages.cloneNode(false), status.cloneNode(false), timing.cloneNode(false), approval.cloneNode(false));
+}
+
+function restoreTerminalState(view, session) {
+  const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
+  if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
+  view.loopGuard = last?.stopReason === "loop-guard";
+  if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
+}
+
 function mountConversation(session) {
-  let live = runFor(session?.id);
+  const live = runFor(session?.id);
   const old = currentView;
   const focusedAction = old.messages.querySelector(".send-failure button:focus");
   if (old.sessionId) {
@@ -1925,14 +1938,7 @@ function mountConversation(session) {
     else autoDrafts.delete(old.sessionId);
   }
   $("run-auto").value = autoDrafts.get(session?.id) ?? "";
-  const view = live?.messages ? live : chatView(old.messages.cloneNode(false), old.status.cloneNode(false),
-    old.timing.cloneNode(false), old.approval.cloneNode(false));
-  if (live?.restored && !live.messages) {
-    Object.assign(view, live);
-    runs.set(live.id, view);
-    live = view;
-    live.guidance.start(live.id, live.steering);
-  }
+  const view = live ?? newConversationView();
   if (old !== view) {
     clearTimeout(announcementTimer);
     $("response-announcement").textContent = "";
@@ -1961,12 +1967,7 @@ function mountConversation(session) {
     delete view.status.dataset.state;
     view.timing.title = "";
     const outcome = !live && outcomes.get(session?.id);
-    if (!live && !outcome) {
-      const last = session?.events?.slice(segmentStart()).findLast(event => event.runtimeState);
-      if (last?.stopReason === "paused") view.paused = { turns: last.turns, skippedToolCalls: 0 };
-      view.loopGuard = last?.stopReason === "loop-guard";
-      if (last?.stopReason === "max-turns" || last?.stopReason === "truncated") view.limit = resultLimit(last, activeRuntime());
-    }
+    if (!live && !outcome) restoreTerminalState(view, session);
     if (outcome) {
       view.limit = outcome.limit;
       view.paused = outcome.paused;
@@ -1993,60 +1994,285 @@ function mountConversation(session) {
 }
 
 function restoredStatus(view) {
-  if (view !== currentView) return;
-  view.status.textContent = view.pendingApprovals ? "Waiting for approval" : "Running…";
-  view.info = view.pendingApprovals ? "Approval details can’t be recovered after reload. Stop this run to retry."
-    : "Running in the background. Saved messages will refresh when it ends.";
-  renderRunNote();
+  view.status.textContent = view.reconnecting ? "Reconnecting…" : view.pendingApprovals ? "Waiting for approval"
+    : view.stopping ? "Stopping…" : view.phase || "Running…";
+  view.info = view.pendingApprovals ? "Approval details in the inbox." : "";
+  if (view === currentView) renderRunNote();
+}
+
+function runTitle(run) {
+  const title = state.sessions.find(item => item.id === run.sessionId)?.title || run.label || run.session?.title || "Conversation";
+  const project = state.boot.projects.find(item => item.id === run.projectId);
+  return [project?.name, title].filter(Boolean).join(" / ");
+}
+
+async function focusRun(target, permissions = false) {
+  if ($("approval-inbox").open) $("approval-inbox").close();
+  if ($("run-cockpit").matches(":popover-open")) $("run-cockpit").hidePopover();
+  workbench.exitBrowserFullscreen();
+  try {
+    const id = target.runId ?? target.id;
+    let run = runs.get(id) ?? target;
+    if (!run.sessionId && !target.sessionId && id) {
+      ({ run } = await request("/api/runs/" + encodeURIComponent(id)));
+    }
+    const projectId = run.projectId ?? target.projectId;
+    const sessionId = run.sessionId ?? target.sessionId;
+    if (!sessionId) return notice("This run has no chat yet.", "info");
+    if (projectId && projectId !== activeProject()?.id) {
+      await changeProject("/api/projects/active", "PUT", { id: projectId });
+      if (projectId !== activeProject()?.id) return notice("Could not switch to the run’s project.");
+    }
+    await openSession(sessionId);
+    if (state.session?.id !== sessionId) return;
+    if (permissions) return openChatPermissions();
+    workbench.activity.dismissOverlay();
+    if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
+    updateTimers();
+    const deny = target.approvalId && currentView.id === id &&
+      currentView.approvals.get(target.approvalId)?.panel.querySelector('[data-action="deny"]:enabled');
+    if (deny) {
+      deny.focus({ preventScroll: true });
+      deny.closest("form").scrollIntoView({ block: "nearest" });
+    } else $("prompt").focus();
+  } catch (error) { notice(error.message); }
+}
+
+let runSummaries = [];
+let clockOffset = 0;
+function runPhase(run) {
+  return run.stopRequested ? "Stopping…" : run.pauseRequested ? "Pausing…"
+    : [formatModelName(run.phase || "running"), run.phaseDetail].filter(Boolean).join(" · ");
+}
+
+function updateTimers() {
+  const now = Date.now() + clockOffset;
+  for (const timer of document.querySelectorAll(".run-duration")) {
+    timer.textContent = formatDuration(Math.max(0, now - Number(timer.dataset.startedAt)));
+  }
+  for (const timer of document.querySelectorAll(".approval-countdown")) {
+    const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
+    if (seconds) {
+      timer.textContent = "Auto-deny in " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    } else if (timer.textContent !== "Expired") {
+      const panel = timer.closest("form");
+      const actions = panel.querySelector(".row-actions");
+      if (actions.contains(document.activeElement)) panel.querySelector(".approval-links button")?.focus();
+      for (const control of actions.children) control.disabled = true;
+      timer.textContent = "Expired";
+      panel.querySelector(".approval-error").textContent = "This request expired.";
+    }
+  }
+}
+
+function updateRunCount(id, count) {
+  const counter = $(id);
+  if (counter.textContent === String(count)) return;
+  counter.textContent = count;
+  $("run-announcement").textContent = "Running conversations · " + $("run-count").textContent +
+    ". Pending approvals · " + $("approval-count").textContent + ".";
+}
+
+function renderCockpit() {
+  const list = $("run-list");
+  updateRunCount("run-count", runSummaries.length);
+  $("run-cockpit-open").setAttribute("aria-label", "Running conversations · " + runSummaries.length);
+  for (const card of list.querySelectorAll(".run-card")) {
+    if (runSummaries.some(run => run.id === card.dataset.runId)) continue;
+    if (card.contains(document.activeElement)) $("run-cockpit-close").focus();
+    card.remove();
+  }
+  if (!runSummaries.length) {
+    if (!list.childElementCount) list.append(el("p", "No active runs.", "muted"));
+    return;
+  }
+  list.querySelector(":scope > p")?.remove();
+  for (const run of runSummaries) {
+    let card = list.querySelector('[data-run-id="' + CSS.escape(run.id) + '"]');
+    if (!card) {
+      card = el("article", undefined, "run-card");
+      card.dataset.runId = run.id;
+      const controls = el("div", undefined, "row-actions");
+      const jump = button("Open chat", () => focusRun({ runId: run.id }));
+      const steer = button("Steer", () => {
+        $("run-cockpit").hidePopover();
+        const text = field("Instruction", "text", "", { required: true, multiline: true });
+        modal("Steer run", "Send instruction", async form => {
+          await request("/api/steer", "POST", { id: run.id, text: form.get("text"), mode: "steer" });
+          void restoreRuns();
+        }, [text], runTitle(runs.get(run.id) ?? run));
+      });
+      const stop = button("Stop", () => stopRun(runs.get(run.id) ?? run), "danger");
+      controls.append(jump, steer, stop);
+      card.append(el("strong"), el("span", undefined, "muted"), el("span", undefined, "run-phase"),
+        el("span", undefined, "run-duration"), controls);
+      list.append(card);
+    }
+    const [title, model, phase, timer, controls] = card.children;
+    title.textContent = runTitle(run);
+    card.setAttribute("aria-label", title.textContent);
+    for (const control of controls.children) control.setAttribute("aria-label", control.textContent + " · " + title.textContent);
+    const modelName = run.telemetry?.model?.model || (typeof run.model === "string" ? run.model : run.model?.model || run.model?.label);
+    const cost = run.telemetry?.cost;
+    const estimate = cost?.amount != null && (cost.status === "partial" ? "Partial cost " : "Est. cost ") +
+      cost.amount + (cost.currency ? " " + cost.currency : "");
+    model.textContent = [runtimeNames[run.runtime] || run.runtime, modelName, run.permissionPreset, estimate].filter(Boolean).join(" · ");
+    const view = runs.get(run.id);
+    phase.textContent = [view?.stopping ? "Stopping…" : view?.reconnecting ? "Reconnecting…" : runPhase(run),
+      run.pendingApprovals === 1 ? "1 approval" : (run.pendingApprovals ?? 0) + " approvals",
+      (run.guidance?.pending ?? 0) + " queued"].join(" · ");
+    timer.dataset.startedAt = run.startedAt;
+    const [jump, steer, stop] = controls.children;
+    const focused = document.activeElement;
+    jump.disabled = !run.sessionId;
+    stop.disabled = Boolean(run.stopRequested || view?.stopping);
+    steer.disabled = stop.disabled || !run.steering;
+    if (controls.contains(focused) && focused.disabled) (jump.disabled ? $("run-cockpit-close") : jump).focus();
+  }
+  updateTimers();
+}
+
+function restoredView(run) {
+  const view = newConversationView();
+  const after = reloadSequences.get(run.id);
+  Object.assign(view, { id: run.id, restored: true, running: true, runtime: run.runtime,
+    projectId: run.projectId, kind: run.kind, startedAt: run.startedAt,
+    lastSeq: Number.isSafeInteger(after) && after >= 0 && after <= run.lastSeq ? after : run.lastSeq ?? 0,
+    runModelLabel: run.model?.model || run.model?.label, runReasoning: run.reasoning });
+  view.guidance.start(run.id, run.steering);
+  view.guidance.bind(run.sessionId);
+  for (const item of run.guidance?.items ?? []) view.guidance.event(item);
+  runs.set(run.id, view);
+  return view;
+}
+
+async function finishRestored(view) {
+  if (runs.get(view.id) !== view) return;
+  runs.delete(view.id);
+  view.running = view.reconnecting = false;
+  clearTimeout(view.transcriptTimer);
+  const stopped = view.outcome?.stopped ?? view.stopping;
+  view.stopping = false;
+  view.guidance.end(stopped);
+  view.approvals.clear();
+  view.approval.replaceChildren();
+  view.pendingApprovals = 0;
+  view.preview?.remove();
+  view.preview = null;
+  const deleting = view.sessionId === state.stopDeleting;
+  const id = view.id;
+  if (view === currentView) {
+    state.busy = state.steer = false;
+    state.run = null;
+    view.status.textContent = view.info = "";
+    delete view.status.dataset.state;
+    renderRunNote();
+    syncControls();
+    // Refresh in place. The selected view owns the queue for the entire
+    // follow-up chain, even while another section (e.g. Settings) is open.
+    if (view.sessionId && !deleting) {
+      try {
+        const session = await request("/api/sessions/" + encodeURIComponent(view.sessionId));
+        if (view === currentView && view.id === id && !view.running && state.session?.id === session.id) {
+          const follow = followingChat($("scroll"));
+          state.session = session;
+          restoreTerminalState(view, session);
+          renderMessages();
+          renderRunNote();
+          renderModel();
+          renderSources();
+          if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
+          if (state.view === "chat") {
+            $("breadcrumb").textContent = displayText(session.title);
+            void threads.shown();
+          }
+        }
+      } catch (error) { runNotice(view, error.message); }
+    }
+  }
+  if (view.id !== id || !view.guidance.peekFollowUp(view.sessionId)) return;
+  // A registry poll can observe completion before the stream delivers its
+  // final event. Only launch queued work after a confirmed successful run.
+  let outcome = view.outcome;
+  if (!outcome && !stopped && !deleting && view === currentView) {
+    try {
+      const result = await request("/api/runs/" + encodeURIComponent(id), "GET", undefined, false, AbortSignal.timeout(8000));
+      outcome = result.run.outcome;
+    } catch (error) { runNotice(view, error.message); }
+  }
+  if (view.id !== id) return;
+  const selected = view === currentView && state.session?.id === view.sessionId;
+  if (selected && !deleting && outcome?.code === 0 && !outcome.stopped && !outcome.paused) {
+    runFollowUp(view);
+  } else view.guidance.failFollowUps(view.sessionId, outcome?.stopped ?? stopped, selected ? undefined : "Switched chats");
 }
 
 let registryTimer;
+let registryGeneration = 0;
 async function restoreRuns(recoverId) {
   clearTimeout(registryTimer);
+  const generation = ++registryGeneration;
   try {
-    const { runs: active, limit } = await request("/api/runs");
+    const { runs: active, limit, now, pendingApprovals } = await request("/api/runs", "GET", undefined, false, AbortSignal.timeout(8000));
+    if (generation !== registryGeneration) return;
+    if (now) clockOffset = now - Date.now();
     state.runLimit = limit;
+    runSummaries = active;
     let refreshList = false;
+    let changed = false;
     for (const info of active) {
       const known = runs.get(info.id);
       if (known && !known.restored) continue;
+      // A POST can be accepted before its first "started" event arrives.
+      if (!known && [...runs.values()].some(view => !view.id && view.projectId === info.projectId)) continue;
       if (known?.sessionId !== info.sessionId && info.sessionId) refreshList = true;
-      const view = Object.assign(known ?? {}, info, {
-        restored: true, running: true, steer: Boolean(info.steering),
-        canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || known?.pausePending),
+      const view = known ?? restoredView(info);
+      if (!known || view.pendingApprovals !== info.pendingApprovals || view.steer !== Boolean(info.steering)) changed = true;
+      if (view.sessionId !== info.sessionId) view.guidance.bind(info.sessionId);
+      Object.assign(view, {
+        sessionId: info.sessionId, pendingApprovals: info.pendingApprovals, steer: Boolean(info.steering),
+        phase: runPhase(info), canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || view.pausePending),
       });
-      runs.set(info.id, view);
+      if (!known && Number.isInteger(info.lastSeq) && ["chat", "tool"].includes(info.kind)) void watchRestored(view);
       if (recoverId === info.id && view.sessionId && !state.session && !state.run) {
         state.busy = false;
         await openSession(view.sessionId);
       }
       if (view.sessionId && view.sessionId === state.session?.id) {
-        if (runFor(view.sessionId) !== currentView) mountConversation(state.session);
+        if (view !== currentView) mountConversation(state.session);
         state.steer = view.steer;
-        restoredStatus(currentView);
+        restoredStatus(view);
       }
     }
     for (const [id, view] of runs) {
       if (!view.restored || active.some(run => run.id === id)) continue;
-      runs.delete(id);
-      refreshList = true;
-      view.guidance?.end(false);
-      if (view === currentView) {
-        state.busy = state.steer = false;
-        state.run = null;
-        view.running = false;
-        view.status.textContent = "";
-        view.info = "";
-        renderRunNote();
-        await openSession(view.sessionId);
-      }
+      await finishRestored(view);
+      refreshList = changed = true;
     }
+    renderCockpit();
+    if (pendingApprovals || active.some(run => run.pendingApprovals) || inbox.open || inboxItems.length) void refreshInbox();
     if (refreshList) await refreshSessions();
-    else renderSessions();
-    syncControls();
-  } catch (error) { notice("Could not check running conversations. " + error.message); }
-  if ([...runs.values()].some(view => view.restored)) registryTimer = setTimeout(restoreRuns, 1500);
+    else if (changed) renderSessions();
+    if (changed || recoverId) syncControls();
+    clearPollError("runs");
+  } catch (error) {
+    if (generation === registryGeneration) pollError("runs", "Could not check running conversations. " + error.message);
+  }
+  if (generation === registryGeneration && (runs.size || $("run-cockpit").matches(":popover-open") || $("approval-inbox").open)) {
+    registryTimer = setTimeout(restoreRuns, 2000);
+  }
 }
+
+$("run-cockpit").addEventListener("toggle", event => {
+  if (event.newState === "open") void restoreRuns();
+  else if (document.activeElement === document.body) $("run-cockpit-open").focus();
+});
+window.addEventListener("focus", () => {
+  if (state.boot) void restoreRuns();
+});
+setInterval(() => {
+  if (!document.hidden && (runs.size || inboxItems.length)) updateTimers();
+}, 1000);
 
 function resultLimit(result, runtime) {
   if (result.limit) return result.limit;
@@ -2143,6 +2369,7 @@ function renderRunNote() {
     box.append(el("span", "Stopped after repeated identical tool errors. Review the last action before continuing."),
       button("Continue", () => runCommand("/continue")));
   }
+  if (running && currentView.gap) box.append(el("span", "Some live updates were missed. The saved chat will refresh when this run ends."));
   if (info) box.append(el("span", info));
   if (limit) {
     const text = limit.kind === "context" ? "This conversation is too long for the model’s context window. Reduce the context before retrying."
@@ -2272,6 +2499,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     if (failure.key === composerKey()) $("messages").append(failure.node);
   }
   if (optimistic) currentView.messages.append(optimistic);
+  if (currentView.preview?.textContent) currentView.messages.append(currentView.preview);
   for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if ((!currentView.running || currentView.finished) && !currentView.limit &&
@@ -3691,9 +3919,7 @@ function renderBoot() {
   $("composer-settings").elements.duringRunMode.value = data.defaults.duringRunMode ?? "queue";
   $("composer-settings").elements.queueAfterRun.checked = data.defaults.queueAfterRun !== false;
   renderAppearance(data.appearance);
-  $("settings-trust").textContent = data.trustProject
-    ? "Project configuration is trusted for hooks, providers and policy."
-    : "Project configuration is restricted to presentation settings.";
+  renderTrust(data.trust);
   $("settings-runtimes").replaceChildren(...state.runtimes.map(runtime => {
     const row = record(runtime.label, runtime.installed ? "Installed" : "Unavailable");
     row.dataset.search = runtime.label + " runtime";
@@ -4823,14 +5049,163 @@ function schemaField(panel, key, field, required) {
   return () => control.value === "" ? undefined : control.type === "number" ? control.valueAsNumber : control.value;
 }
 
-function approve(data, view, expired) {
-  if (view === currentView) {
-    workbench.exitBrowserFullscreen();
-    if (state.view !== "chat") show("chat");
-    for (const menu of transientMenus) menu.open = false;
+let inboxItems = [];
+let inboxGeneration = 0;
+let inboxAllowAfter = 0;
+const inbox = $("approval-inbox");
+
+function updateApprovalMeta(panel, data) {
+  const batch = panel.querySelector(".approval-batch");
+  batch.textContent = data.batchCount > 1 ? data.batchIndex + " of " + data.batchCount : "";
+}
+
+const pollErrors = new Map();
+const deciding = new Set();
+
+function clearPollError(key) {
+  const message = pollErrors.get(key);
+  if (!message) return;
+  pollErrors.delete(key);
+  if ($("approval-feedback").textContent === message) $("approval-feedback").textContent = "";
+  if ($("alert").firstElementChild.textContent === message) $("alert").hidden = true;
+}
+
+function pollError(key, message) {
+  if (pollErrors.get(key) === message) return;
+  pollErrors.set(key, message);
+  if (inbox.open) $("approval-feedback").textContent = message;
+  else notice(message);
+}
+
+function renderInbox(advance = false) {
+  const count = inboxItems.length;
+  updateRunCount("approval-count", count);
+  $("approval-inbox-open").hidden = !count;
+  $("approval-inbox-open").setAttribute("aria-label", "Approval inbox · " + count + " pending");
+  const list = $("approval-list");
+  const focused = document.activeElement;
+  let panelsChanged = advance;
+  for (const panel of list.querySelectorAll(".approval")) {
+    if (!inboxItems.some(item => item.id === panel.dataset.requestId)) {
+      panel.remove();
+      panelsChanged = true;
+    }
   }
+  // Retain pending forms across Escape and reopen, including unsent answers.
+  if (!inbox.open) return;
+  if (!count) {
+    if (!list.childElementCount) list.append(el("p", "No pending approvals.", "muted"));
+    if (advance || !focused.isConnected || focused === document.body) $("approval-inbox-close").focus();
+    return;
+  }
+  list.querySelector(":scope > p")?.remove();
+  for (const data of inboxItems) {
+    const panel = list.querySelector('[data-request-id="' + CSS.escape(data.id) + '"]');
+    if (panel) updateApprovalMeta(panel, data);
+    else {
+      list.append(approve(data, runs.get(data.runId) ?? { id: data.runId }, removeInboxItem, true));
+      panelsChanged = true;
+    }
+  }
+  // The dialog can recenter every card under the pointer when the list changes.
+  if (panelsChanged) inboxAllowAfter = performance.now() + 500;
+  updateTimers();
+  if (advance) {
+    const panel = list.querySelector(".approval");
+    const control = panel.querySelector('[data-action="deny"]:enabled') ?? panel.querySelector(".approval-links button");
+    control.focus();
+    panel.scrollIntoView({ block: "nearest" });
+  } else if (!focused.isConnected) $("approval-inbox-close").focus();
+}
+
+function removeInboxItem(id) {
+  inboxGeneration++;
+  inboxItems = inboxItems.filter(item => item.id !== id);
+  const focused = document.activeElement;
+  renderInbox(deciding.has(id) && (focused === document.body || focused.closest(".approval")?.dataset.requestId === id));
+}
+
+function syncRestoredApprovals(view, items) {
+  const countChanged = view.pendingApprovals !== items.length;
+  for (const [id, entry] of view.approvals) {
+    if (!items.some(item => item.id === id)) {
+      entry.panel.remove();
+      view.approvals.delete(id);
+    }
+  }
+  for (const data of items) {
+    if (view.approvals.has(data.id)) continue;
+    const panel = approve(data, view, removeInboxItem);
+    view.approval.append(panel);
+    view.approvals.set(data.id, { panel });
+  }
+  view.pendingApprovals = items.length;
+  if (countChanged) {
+    restoredStatus(view);
+    renderSessions();
+  }
+}
+
+async function refreshInbox() {
+  const generation = ++inboxGeneration;
+  try {
+    const { approvals, now } = await request("/api/approvals", "GET", undefined, false, AbortSignal.timeout(8000));
+    if (generation !== inboxGeneration) return;
+    if (now) clockOffset = now - Date.now();
+    inboxItems = approvals;
+    for (const view of runs.values()) {
+      if (view.restored) {
+        const pending = approvals.filter(item => item.runId === view.id);
+        if (pending.length || view.approvals.size) syncRestoredApprovals(view, pending);
+      }
+      for (const data of approvals) {
+        const panel = view.approvals.get(data.id)?.panel;
+        if (panel) updateApprovalMeta(panel, data);
+      }
+    }
+    renderInbox();
+    updateTimers();
+    clearPollError("approvals");
+  } catch (error) {
+    if (generation === inboxGeneration) pollError("approvals", "Could not load approvals. " + error.message);
+  }
+}
+
+$("approval-inbox-open").onclick = () => {
+  workbench.exitBrowserFullscreen();
+  $("approval-feedback").textContent = pollErrors.get("approvals") ?? pollErrors.get("runs") ?? "";
+  inbox.showModal();
+  renderInbox(true);
+  void refreshInbox();
+};
+$("approval-inbox-close").onclick = () => inbox.close();
+inbox.addEventListener("close", () => {
+  // Native dialog focus restoration fails if the last decision hid the opener.
+  if (document.activeElement !== document.body) return;
+  if (!$("approval-inbox-open").hidden) $("approval-inbox-open").focus();
+  else (state.view === "chat" ? $("prompt") : $("run-cockpit-open")).focus();
+});
+
+function approvalPanels(view, id) {
+  return [runs.get(view.id)?.approvals.get(id)?.panel,
+    $("approval-list").querySelector('[data-request-id="' + CSS.escape(id) + '"]')].filter(Boolean);
+}
+
+function approve(data, view, expired, inInbox = false) {
+  if (!inInbox && view === currentView && state.view === "chat") workbench.exitBrowserFullscreen();
   const panel = el("form", undefined, "approval");
   panel.dataset.requestId = data.id;
+  panel.dataset.runId = view.id;
+  const meta = el("div", undefined, "approval-meta");
+  meta.append(el("span", undefined, "approval-batch"));
+  if (Number.isFinite(data.expiresAt)) {
+    const countdown = el("span", undefined, "approval-countdown");
+    countdown.dataset.expiresAt = data.expiresAt;
+    meta.append(countdown);
+  }
+  if (inInbox) panel.append(el("strong", runTitle(runSummaries.find(run => run.id === view.id) ?? data)));
+  panel.append(meta);
+  updateApprovalMeta(panel, data);
   panel.autocomplete = "off";
   panel.dataset.kind = data.kind ?? "approval";
   const fields = new Map();
@@ -4841,7 +5216,25 @@ function approve(data, view, expired) {
   const urlMode = elicitation && args.mode === "url";
   panel.append(el("h3", input ? data.tool : elicitation ? "Request from " + (args.serverName || data.tool) : `Allow ${data.tool}?`));
   if (data.reason) panel.append(el("p", data.reason));
-  let valid = true;
+  const risk = data.risk;
+  // Only the live chat can show the original arguments. Replayed cards are redacted too.
+  const hiddenContent = risk?.signals?.includes("hidden-content");
+  const denyOnly = hiddenContent && (inInbox || data.redacted || data.truncated);
+  if (risk) {
+    const badge = el("strong", formatModelName(risk.level) + " risk · " + risk.summary, "approval-risk");
+    badge.dataset.level = risk.level;
+    panel.append(badge);
+    if (risk.command) panel.append(el("pre", [risk.cwd, "$ " + risk.command].filter(Boolean).join("\n")));
+    if (risk.paths?.length) panel.append(el("p", risk.paths.join(", ") + (risk.pathsTruncated ? " …" : "")));
+    if (risk.diffStat) {
+      const { files, additions, deletions } = risk.diffStat;
+      panel.append(el("p", files + " files · +" + additions + (deletions == null ? "" : " / −" + deletions)));
+    }
+  } else if (data.summary) panel.append(el("p", data.summary));
+  if (data.truncated || risk?.pathsTruncated) {
+    panel.append(el("small", (data.redacted ? "Redacted · " : "") + "Some details were truncated.", "muted"));
+  } else if (data.redacted) panel.append(el("small", "Sensitive values are redacted.", "muted"));
+  let valid = !denyOnly;
   try {
     if (input) {
       if (!Array.isArray(args.questions) || !args.questions.length) throw new Error("Missing questions.");
@@ -4863,38 +5256,120 @@ function approve(data, view, expired) {
     panel.append(el("p", error.message));
   }
   const controls = el("div", undefined, "row-actions");
-  async function decide(allow, rememberChoice = remember) {
-    if (allow && (!valid || !panel.reportValidity())) return;
+  const instruction = el("input", undefined, "approval-instruction");
+  instruction.name = "instruction";
+  instruction.placeholder = data.requester
+    ? "Deny with instruction for the lead agent (optional)"
+    : "Deny with instruction (optional)";
+  instruction.setAttribute("aria-label", instruction.placeholder);
+  instruction.maxLength = 32768;
+  if (!input && !elicitation && !denyOnly) {
+    panel.append(instruction);
+    if (data.requester) {
+      panel.append(el("small", `The ${data.requester} requested approval. Your instruction goes only to the lead agent.`, "muted"));
+    }
+  }
+  if (hiddenContent) {
+    const warning = el("p", inInbox ? "Part of this command is hidden - review it in the chat."
+      : denyOnly ? "Part of this command is hidden. You can only deny this request."
+        : "The command preview is incomplete. Review the full arguments above before allowing it.", "approval-warning");
+    warning.setAttribute("role", "alert");
+    panel.append(warning);
+  }
+  const failure = el("p", undefined, "approval-error");
+  failure.setAttribute("role", "alert");
+  async function decide(allow, rememberChoice = remember, focusedShortcut = false) {
+    if (inInbox && allow && !focusedShortcut && performance.now() < inboxAllowAfter) return;
+    if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
     const payload = { id: data.id, runId: view.id, allow, remember: allow && Boolean(rememberChoice) };
     if (allow && (input || elicitation && !urlMode)) {
       payload[input ? "answers" : "content"] = Object.fromEntries(Array.from(fields, ([key, read]) => [key, read()]));
     }
-    for (const child of controls.children) child.disabled = true;
+    const returnToPrompt = !inInbox && controls.contains(document.activeElement);
+    deciding.add(data.id);
+    for (const copy of approvalPanels(view, data.id)) {
+      for (const control of copy.querySelectorAll(".row-actions button")) control.disabled = true;
+    }
     try {
-      await request("/api/approval", "POST", payload);
-      panel.reset();
-      panel.hidden = true;
+      if (!allow && instruction.value.trim()) payload.instruction = instruction.value.trim();
+      const decision = await request("/api/approval", "POST", payload);
+      if (decision?.instruction?.status === "not_delivered") {
+        const message = "Denied. This run could not accept your instruction.";
+        if (inbox.open) $("approval-feedback").textContent = message;
+        notice(message, "warning");
+      }
+      removeInboxItem(data.id);
+      for (const copy of approvalPanels(view, data.id)) {
+        copy.reset();
+        copy.hidden = true;
+      }
+      void refreshInbox();
     } catch (error) {
-      if (error.code === "approval_expired") expired(data.id);
-      runNotice(view, error.message);
-      for (const child of controls.children) child.disabled = false;
+      if (error.code === "approval_expired") {
+        expired(data.id);
+        if (inbox.open) $("approval-feedback").textContent = error.message;
+        else notice(error.message, "warning");
+        void refreshInbox();
+      } else {
+        for (const copy of approvalPanels(view, data.id)) {
+          copy.querySelector(".approval-error").textContent = error.message;
+          if (copy.querySelector(".approval-countdown")?.textContent === "Expired") continue;
+          for (const control of copy.querySelectorAll(".row-actions button")) control.disabled = false;
+        }
+      }
+    } finally {
+      deciding.delete(data.id);
+      if (returnToPrompt && view === currentView && state.view === "chat" && document.activeElement === document.body &&
+          !document.querySelector("dialog[open], :popover-open")) $("prompt").focus({ preventScroll: true });
     }
   }
-  controls.append(button(input || elicitation ? "Decline" : "Deny", () => decide(false, false)));
+  const deny = button(input || elicitation ? "Decline" : "Deny", () => decide(false, false));
+  deny.dataset.action = "deny";
+  deny.setAttribute("aria-keyshortcuts", "D");
+  controls.append(deny);
   if (valid && !input && !elicitation && !remember && data.canRemember === true) {
     const allowRun = button("Allow for this run", () => decide(true, true));
     allowRun.dataset.action = "allow-run";
     allowRun.title = "Remember this tool or command for this run only. Never saved to disk.";
     controls.append(allowRun);
   }
-  if (valid) controls.append(button(remember ? "Always allow" : input ? "Send answers" : urlMode ? "Confirm" :
-    elicitation ? "Submit" : "Allow once", () => decide(true), "primary"));
-  panel.onsubmit = (event) => { event.preventDefault(); };
-  panel.append(controls);
-  view.approval.append(panel);
+  if (valid) {
+    const accept = button(remember ? "Always allow" : input ? "Send answers" : urlMode ? "Confirm" :
+      elicitation ? "Submit" : "Allow once", () => decide(true), "primary");
+    accept.dataset.action = remember ? "always-allow" : "allow";
+    controls.append(accept);
+  }
+  const once = controls.querySelector('[data-action="allow"]');
+  const always = controls.querySelector('[data-action="always-allow"], [data-action="allow-run"]');
+  once?.setAttribute("aria-keyshortcuts", "A");
+  always?.setAttribute("aria-keyshortcuts", "Shift+A");
+  panel.onkeydown = event => {
+    if (event.isComposing || event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
+        !controls.contains(event.target)) return;
+    const key = event.key.toLowerCase();
+    const action = key === "a" ? (event.shiftKey ? always : once) : key === "d" && !event.shiftKey ? deny : null;
+    if (action && !action.disabled) {
+      event.preventDefault();
+      // An explicit move to the matching Allow button distinguishes a deliberate
+      // shortcut from a second A delivered to the automatically focused Deny.
+      void decide(action !== deny, action === always, document.activeElement === action);
+    }
+  };
+  panel.onsubmit = event => event.preventDefault();
+  const links = el("div", undefined, "approval-links");
+  const target = { approvalId: data.id, runId: view.id, sessionId: data.sessionId ?? view.sessionId, projectId: data.projectId ?? view.projectId };
+  if (inInbox) links.append(button("Open chat", () => focusRun(target), "quiet-button"));
+  if (!denyOnly) links.append(button("Change permissions for this chat", event => {
+    event.stopPropagation();
+    void focusRun(target, true);
+  }, "quiet-button"));
+  if (deciding.has(data.id)) for (const control of controls.children) control.disabled = true;
+  panel.append(failure, controls, el("small", "With a decision button focused · " + ["D · " + deny.textContent, once && "A · " + once.textContent,
+    always && "Shift+A · " + always.textContent].filter(Boolean).join("   /   "), "muted"), links);
   return panel;
 }
-async function stream(path, input, event) {
+
+async function stream(path, input, event, view) {
   let response;
   try { response = await request(path, "POST", input, true); }
   catch (error) {
@@ -4903,14 +5378,194 @@ async function stream(path, input, event) {
     if (!(error instanceof TypeError) || !input.clientRequestId) throw error;
     response = await request(path, "POST", input, true);
   }
+  if (!view) return readEvents(response, event);
+  try {
+    await readEvents(response, line => {
+      event(line);
+      if (Number.isInteger(line.seq)) view.lastSeq = line.seq;
+    });
+  } catch (error) {
+    if (!view.id || !(error instanceof TypeError || error instanceof SyntaxError || error.name === "AbortError")) throw error;
+  }
+  if (view.id && !view.finished) await reattachRun(view, event);
+}
+
+// Keep the text node across paints. A snapshot invalidates the entire
+// prefix even when more deltas arrive before the next paint, while a
+// bounded tail trim only replaces from `dirtyFrom` to the end.
+function applyStreamUpdate(current, data) {
+  if (typeof data.text === "string") return { value: data.text, replaced: true, dirtyFrom: undefined };
+  const delta = typeof data.delta === "string" ? data.delta : "";
+  const trim = Number.isInteger(data.trim) && data.trim > 0 ? data.trim : 0;
+  if (!trim) return { value: current + delta, replaced: false, dirtyFrom: undefined };
+  const cut = Math.max(0, current.length - trim);
+  return { value: current.slice(0, cut) + delta, replaced: false, dirtyFrom: cut };
+}
+
+async function readEvents(response, event) {
+  function deliver(line) {
+    const parsed = JSON.parse(line);
+    try { event(parsed); }
+    catch (error) {
+      // A rendering failure cannot be repaired by replaying the same line.
+      throw Object.assign(new Error(error.message, { cause: error }), { code: "render_failed" });
+    }
+  }
   let buffer = "";
   for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
     buffer += chunk;
     const lines = buffer.split("\n");
     buffer = lines.pop();
-    for (const line of lines) if (line) event(JSON.parse(line));
+    for (const line of lines) if (line) deliver(line);
   }
-  if (buffer.trim()) event(JSON.parse(buffer));
+  if (buffer.trim()) deliver(buffer);
+}
+
+// A lost transport must never resubmit a prompt. Resume from the last
+// processed sequence and use the server's outcome if it finished offline.
+async function reattachRun(view, event) {
+  const id = view.id;
+  const path = "/api/runs/" + encodeURIComponent(id);
+  const activeView = () => view.id === id && view.running && !view.finished;
+  let delay = 300;
+  while (activeView()) {
+    view.reconnecting = true;
+    view.status.textContent = "Reconnecting…";
+    view.status.dataset.state = "retry";
+    const controller = new AbortController();
+    // The registry sends a heartbeat every 15 seconds, even during long tools.
+    let watchdog;
+    function resetWatchdog() {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => controller.abort(), 45000);
+    }
+    try {
+      const { active, run } = await request(path, "GET", undefined, false, AbortSignal.timeout(8000));
+      if (!activeView()) return;
+      if (!active && !run.reattachable) {
+        if (run.outcome?.error) event({ type: "error", data: run.outcome.error });
+        if (run.outcome) event({ type: "finished", data: run.outcome, at: run.endedAt });
+        return;
+      }
+      if (!view.sessionId && run.sessionId) event({ type: "session", data: run.sessionId });
+      if (run.approvals?.length || view.pendingApprovals) void refreshInbox();
+      resetWatchdog();
+      const response = await request(path + "/events?after=" + view.lastSeq, "GET", undefined, true, controller.signal);
+      await readEvents(response, line => {
+        if (!activeView()) return controller.abort();
+        resetWatchdog();
+        if (line.type === "attached") {
+          view.reconnecting = false;
+          const { run, replay } = line.data;
+          if (replay?.gap && run.approvalIds && !view.restored) {
+            for (const id of view.approvals.keys()) {
+              if (!run.approvalIds.includes(id)) event({ type: "approval_closed", data: { id, allow: null } });
+            }
+          }
+          if (run.steering !== undefined) {
+            view.steer = Boolean(run.steering);
+            if (view === currentView) {
+              state.steer = view.steer;
+              syncControls();
+            }
+          }
+          view.status.textContent = run.pendingApprovals ? "Waiting for approval" : runPhase(run);
+          view.status.dataset.state = run.pendingApprovals ? "approval" : "active";
+          if (replay?.gap) {
+            view.gap = true;
+            if (view === currentView) renderRunNote();
+          }
+          return;
+        }
+        if (line.seq != null && line.seq <= view.lastSeq) return;
+        if (line.type !== "ping") event(line);
+        if (Number.isInteger(line.seq)) view.lastSeq = line.seq;
+      });
+    } catch (error) {
+      if (!activeView() || error.code === "run_not_found") return;
+      if (error.code === "run_ended" && error.details?.run?.outcome) {
+        event({ type: "finished", data: error.details.run.outcome, at: error.details.run.endedAt });
+        return;
+      }
+      const transient = error instanceof TypeError || ["AbortError", "TimeoutError"].includes(error.name) ||
+        ["run_ended", "too_many_streams"].includes(error.code);
+      if (!transient) throw error;
+    } finally {
+      clearTimeout(watchdog);
+    }
+    if (!activeView()) return;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(5000, delay * 2);
+  }
+}
+
+// On reload the saved conversation already contains committed messages.
+// Listen from the registry snapshot, keeping uncommitted text separate.
+async function watchRestored(view) {
+  const preview = el("div", undefined, "chat-text restored-response");
+  view.preview = preview;
+  let text = "";
+  let frame;
+  let transcriptGeneration = 0;
+  function refreshTranscript() {
+    if (view !== currentView || !view.sessionId || view.transcriptTimer) return;
+    view.transcriptTimer = setTimeout(async () => {
+      view.transcriptTimer = null;
+      const generation = ++transcriptGeneration;
+      try {
+        const session = await request("/api/sessions/" + encodeURIComponent(view.sessionId));
+        if (generation !== transcriptGeneration || view !== currentView || !view.running || view.finished || !view.restored) return;
+        const follow = followingChat($("scroll"));
+        state.session = session;
+        renderMessages();
+        if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
+      } catch (error) { runNotice(view, error.message); }
+    }, 350);
+  }
+  try {
+    await reattachRun(view, ({ type, data }) => {
+      if (type === "session") {
+        view.sessionId = data;
+        view.guidance.bind(data);
+        void restoreRuns();
+      } else if (type === "approval" || type === "approval_closed") {
+        void refreshInbox();
+        void restoreRuns();
+      } else if (type === "guidance") view.guidance.event(data);
+      else if (type === "steer_ready" || type === "steer_closed") {
+        view.steer = type === "steer_ready";
+        if (view === currentView) {
+          state.steer = view.steer;
+          syncControls();
+        }
+      } else if (type === "message_delta" || type === "delta") {
+        text = type === "delta" ? text + data : applyStreamUpdate(text, data).value;
+        if (!frame) frame = requestAnimationFrame(() => {
+          frame = null;
+          if (!text || !view.running || !view.restored) return;
+          preview.textContent = text;
+          if (view !== currentView) return;
+          const follow = followingChat($("scroll"));
+          if (!preview.isConnected) view.messages.append(preview);
+          if (follow) $("scroll").scrollTop = $("scroll").scrollHeight;
+        });
+      } else if (type === "message") {
+        if (data.role === "assistant") {
+          text = preview.textContent = "";
+          preview.remove();
+        }
+        if (data.guidance?.id) view.guidance.delivered(data.guidance.id);
+        refreshTranscript();
+      } else if (type === "finished") {
+        view.finished = true;
+        view.outcome = data;
+      }
+    });
+  } catch (error) { runNotice(view, error.message); }
+  finally {
+    cancelAnimationFrame(frame);
+    if (view.running) void restoreRuns();
+  }
 }
 
 const permissionPresets = [
@@ -5032,6 +5687,126 @@ function fullAccessWarning() {
     : `Penguin will run ${runtimeNames[activeRuntime()]} without sandbox or approval restrictions in this chat. ${permissionNote("full-access")}`;
 }
 
+function trustDescription(trust) {
+  if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled.";
+  const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
+    : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
+  return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";
+}
+
+function renderTrust(trust) {
+  $("trust-banner").hidden = !trust || trust.trusted;
+  $("settings-trust").textContent = trustDescription(trust);
+}
+
+async function manageTrust() {
+  const project = activeProject();
+  const scope = project?.workspace ? "?projectId=" + encodeURIComponent(project.id) : "";
+  try {
+    const trust = await request("/api/trust" + scope);
+    if (project?.id !== activeProject()?.id || $("dialog").open) return;
+    renderTrust(trust);
+    const workspace = el("strong", trust.workspace);
+    workspace.id = "trust-workspace";
+    const folders = el("div");
+    folders.id = "trusted-folders";
+    const fields = [workspace, el("p", trustDescription(trust))];
+    const keys = trust.projectSettings?.requiresTrust;
+    if (keys?.length) fields.push(el("p", "Project settings that require trust · " + keys.join(", ")));
+    if (!trust.trusted) {
+      fields.push(field("I trust this folder and its subfolders to run project code.", "trust", false,
+        { type: "checkbox", required: true }));
+    }
+    fields.push(el("h3", "Trusted folders"), folders);
+    for (const { path, projectIds } of trust.trustedFolders) {
+      const row = el("div", undefined, "trusted-folder");
+      row.append(el("span", path));
+      folders.append(row);
+      if (trust.environment || path === trust.folder && !trust.canRevoke) {
+        row.append(el("small", "Managed externally", "muted"));
+        continue;
+      }
+      // The current folder can be trusted again in the reopened dialog.
+      // Confirm changes that also affect other workspaces before saving.
+      const shared = path !== trust.workspace || projectIds?.length > 1;
+      const revoke = button("Revoke", async () => {
+        if (shared && !revoke.dataset.confirm) {
+          revoke.dataset.confirm = "true";
+          revoke.textContent = "Confirm revoke";
+          revoke.setAttribute("aria-label", "Confirm revoking trust for " + path + " and all subfolders");
+          return;
+        }
+        for (const control of folders.querySelectorAll("button")) control.disabled = true;
+        $("confirm").disabled = true;
+        try {
+          await request("/api/trust", "PATCH", { path, trusted: false, confirm: true });
+          await reloadBoot();
+          if (folders.isConnected && $("dialog").open) {
+            $("dialog").close();
+            await manageTrust();
+          }
+        } catch (error) {
+          $("dialog-error").textContent = error.message;
+          $("dialog-error").hidden = false;
+        } finally {
+          $("confirm").disabled = false;
+          for (const control of folders.querySelectorAll("button")) control.disabled = false;
+        }
+      }, "danger");
+      revoke.setAttribute("aria-label", "Revoke trust for " + path);
+      row.append(revoke);
+    }
+    if (!folders.childElementCount) folders.append(el("p", "No saved folders.", "muted"));
+    modal("Workspace trust", trust.trusted ? "Done" : "Trust folder", async () => {
+      if (trust.trusted) return;
+      await request("/api/trust", "PATCH", { path: trust.workspace, trusted: true, confirm: true });
+      await reloadBoot();
+    }, fields, "Changes apply from the next run. Trusted folders include all their subfolders.");
+    $("cancel").hidden = trust.trusted;
+  } catch (error) { notice(error.message); }
+}
+
+$("review-trust").onclick = $("manage-trust").onclick = manageTrust;
+
+function openChatPermissions() {
+  show("chat");
+  const picker = $("permission-picker");
+  picker.open = true;
+  picker.firstElementChild.focus();
+}
+$("change-permission").onclick = event => {
+  event.stopPropagation();
+  openChatPermissions();
+};
+
+async function loadEffectivePolicy() {
+  const summary = $("effective-policy");
+  if (!summary || !state.boot) return;
+  const params = new URLSearchParams();
+  if (state.session?.id) params.set("session", state.session.id);
+  if (activeProject()?.id) params.set("projectId", activeProject().id);
+  try {
+    const policy = await request("/api/permissions?" + params);
+    if (!summary.isConnected) return;
+    const { effective, sandbox, rules, trust } = policy;
+    const mode = modeOptions.find(([value]) => value === effective.approval)?.[1] ?? effective.approval;
+    const policyLabel = value => permissionPresets.find(([id]) => id === value)?.[1] ?? formatModelName(value);
+    const text = [policyLabel(policy.preset), effective.policy && effective.policy !== policy.preset && policyLabel(effective.policy), mode, "Shell " + sandbox.effectiveMode,
+      "Shell network " + sandbox.effectiveNetwork,
+      sandbox.externalMcpEnabled ? "External MCP enabled" : "External MCP blocked",
+      rules.rules.length + " rules", trust?.trusted ? "Trusted workspace" : "Untrusted workspace"].filter(Boolean).join(" · ");
+    summary.textContent = (policy.preset === activePermissionPreset() ? "Effective policy · " : "Saved policy · ") + text;
+    $("settings-permissions").textContent = "This chat · " + text;
+  } catch (error) {
+    if (!summary.isConnected) return;
+    summary.textContent = "Could not read the effective policy. " + error.message;
+    $("settings-permissions").textContent = summary.textContent;
+  }
+}
+$("permission-picker").addEventListener("toggle", () => {
+  if ($("permission-picker").open) void loadEffectivePolicy();
+});
+
 function renderPermission() {
   const active = activePermissionPreset();
   const picker = $("permission-picker");
@@ -5085,9 +5860,11 @@ function renderPermission() {
   const note = el("p", permissionNote(active), "permission-note");
   if (permissionShell(active) === "off") note.classList.add("permission-danger");
   const summary = el("strong", "This chat · " + label);
-  const lock = el("small", "Wait for the current operation to finish to change permissions.", "muted permission-lock");
-  $("permission-mode").replaceChildren(summary, note, ...controls, lock, configure);
-  $("settings-permissions").textContent = "This chat · " + label + " · " + permissionNote(active);
+  const lock = el("small", "Change permissions when this run ends or stop it first.", "muted permission-lock");
+  const effective = el("p", undefined, "muted");
+  effective.id = "effective-policy";
+  $("permission-mode").replaceChildren(summary, note, effective, ...controls, lock, configure);
+  if (picker.open || state.view === "settings") void loadEffectivePolicy();
   for (const control of controls) describeDisabled(control, permissionSave ? "Saving permissions…" : "Wait for the current operation to finish.");
 }
 
@@ -5383,7 +6160,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   }
   const modelLabel = $("model-label").textContent;
   Object.assign(view, {
-    running: true, options, session: previous, sessionId: previous?.id, projectId, runtime,
+    running: true, restored: false, reconnecting: false, gap: false, lastSeq: 0,
+    options, session: previous, sessionId: previous?.id, projectId, runtime,
     canPause: false, paused: null, loopGuard: false, id: null, finished: false, completed: false,
     recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null,
   });
@@ -5411,9 +6189,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   function clearApproval(id, allow) {
     const entry = view.approvals.get(id);
     if (!entry) return;
-    if (entry.tool && !entry.tool.finished) entry.tool.set(allow ? "Running" : "Denied");
+    if (typeof allow === "boolean" && entry.tool && !entry.tool.finished) entry.tool.set(allow ? "Running" : "Denied");
     entry.panel.remove();
     view.approvals.delete(id);
+    removeInboxItem(id);
     view.pendingApprovals = view.approvals.size;
     if (!view.pendingApprovals) {
       if (!finished && status.dataset.state === "approval") {
@@ -5491,17 +6270,6 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const RENDER_INTERVAL_MS = 80;
   const PLAIN_REASONING_LIMIT = 12_000;
   const PLAIN_ANSWER_LIMIT = 40_000;
-  // Keep the text node across paints. A snapshot invalidates the entire
-  // prefix even when more deltas arrive before the next paint, while a
-  // bounded tail trim only replaces from `dirtyFrom` to the end.
-  function applyStreamUpdate(current, data) {
-    if (typeof data.text === "string") return { value: data.text, replaced: true, dirtyFrom: undefined };
-    const delta = typeof data.delta === "string" ? data.delta : "";
-    const trim = Number.isInteger(data.trim) && data.trim > 0 ? data.trim : 0;
-    if (!trim) return { value: current + delta, replaced: false, dirtyFrom: undefined };
-    const cut = Math.max(0, current.length - trim);
-    return { value: current.slice(0, cut) + delta, replaced: false, dirtyFrom: cut };
-  }
   function renderPlainStream(container, text, node, renderedLen, replaced, dirtyFrom) {
     if (!replaced && node && dirtyFrom !== undefined && dirtyFrom <= renderedLen) {
       const cut = Math.max(0, Math.min(dirtyFrom, node.length));
@@ -5666,6 +6434,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         view.projectId = data.projectId ?? projectId;
         view.kind = data.kind ?? "chat";
         runs.set(data.id, view);
+        void restoreRuns();
         guidance.start(data.id, data.guidance ? data.guidance.mode : info.steeringMode);
         if (data.browser?.available === false && data.browser.reason?.includes("Another conversation")) view.info = data.browser.reason;
         if (visible()) {
@@ -5895,23 +6664,23 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         finishTool(tool, type === "tool_end" ? data.result : { error: data.error || "Tool failed", details: data.details }, undefined, data.display);
         status.textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
       } else if (type === "approval") {
-        if (data.runId && data.runId !== view.id) return;
+        if ((data.runId && data.runId !== view.id) || view.approvals.has(data.id)) return;
         status.textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
         status.dataset.state = "approval";
         const tool = data.callId ? toolCalls.get(data.callId) : undefined;
         tool?.set("Waiting for approval");
         const panel = approve(data, view, clearApproval);
+        view.approval.append(panel);
+        void refreshInbox();
         view.approvals.set(data.id, { panel, tool });
         view.pendingApprovals = view.approvals.size;
         announceResponse(view, status.textContent, true);
         append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
         renderSessions();
         syncControls();
-        if (visible()) {
-          workbench.activity.dismissOverlay();
-          if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
-          panel.scrollIntoView({ block: "nearest" });
-        }
+        // Only explicit navigation from the inbox should dismiss overlays
+        // or move focus. A newly arrived request must never arm shortcuts.
+        if (visible()) updateTimers();
       } else if (type === "approval_closed") {
         clearApproval(data.id, data.allow);
         if (data.reason === "expired") report("The approval request expired after five minutes and was denied.");
@@ -6020,7 +6789,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
             : "Total run time";
         }
       }
-    });
+    }, view);
     if (!finished) throw new Error("The connection closed before the run ended.");
   } catch (error) {
     if (["duplicate_request", "session_busy"].includes(error.code) && error.details?.runId) {
@@ -6104,7 +6873,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       if (state.view === "agents") await refreshAgents();
     } catch (error) { report(error.message); }
     runs.delete(view.id ?? requestId);
-    view.running = false;
+    view.running = view.reconnecting = false;
+    if (!view.recover) void restoreRuns();
     view.stopping = false;
     if (visible()) state.run = null;
     if (finished) view.info = "";
@@ -6152,19 +6922,21 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     void refreshMemory();
     if (view.sessionId && state.session?.id === view.sessionId && !deletingRun && !view.recover) {
       if (view.completed) {
-        const nextFollowUp = view.guidance.peekFollowUp(view.sessionId);
-        if (nextFollowUp) {
-          void runChat(nextFollowUp.text, false, undefined, false, {
-            id: nextFollowUp.id,
-            commit: () => view.guidance.commitFollowUp(nextFollowUp.id),
-            restore: () => view.guidance.restoreFollowUp(nextFollowUp.id),
-          });
-        }
+        runFollowUp(view);
       } else {
         view.guidance.failFollowUps(view.sessionId, stopped);
       }
     }
   }
+}
+
+function runFollowUp(view) {
+  const next = view.guidance.peekFollowUp(view.sessionId);
+  if (next) void runChat(next.text, false, undefined, false, {
+    id: next.id,
+    commit: () => view.guidance.commitFollowUp(next.id),
+    restore: () => view.guidance.failFollowUps(view.sessionId, false, "Could not start follow-up"),
+  });
 }
 
 async function discover(server) {
@@ -6536,7 +7308,7 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-const skills = mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus,
+const skills = mountSkills({ $, el, button, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus,
   changed() { state.commandsKey = ""; void loadCommands(); },
 });
 $("import-skill").onclick = importSkill;
@@ -6563,17 +7335,20 @@ function submitDraft(override) {
   else void guidance.send(prompt, action.toLowerCase());
   return true;
 }
-$("stop").onclick = async () => {
-  const view = currentView;
+$("stop").onclick = () => stopRun(currentView);
+async function stopRun(view) {
   view.stopping = true;
-  syncControls();
+  renderCockpit();
+  if (currentView === view) syncControls();
   try { await request("/api/stop", "POST", { id: view.id }); }
   catch (error) {
     view.stopping = false;
-    runNotice(view, error.message);
+    renderCockpit();
+    notice(error.message);
     if (currentView === view) syncControls();
   }
-};
+  void restoreRuns();
+}
 async function downloadSession(id) {
   try {
     const response = await request(`/api/sessions/${id}/export`, "GET", undefined, true);
@@ -6684,6 +7459,7 @@ const transientMenus = ["chat-actions", "project-picker", "model-picker", "permi
 transientMenus.forEach(trackDisclosure);
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+  if (event.key === "Escape" && $("run-cockpit").matches(":popover-open")) return;
   if (matchesKey(event, "shortcuts") && !event.target.isContentEditable &&
       !event.target.closest?.("input,textarea,select,[role=textbox]")) {
     event.preventDefault();
@@ -6885,8 +7661,32 @@ document.addEventListener("contextmenu", (event) => {
   void workbench.withMenu(() => showMenu({ x, y, actions })).catch((error) => notice(error.message));
 });
 
-void reloadBoot().then(async () => {
+// Keep only cursors and the focused run across a reload. Approval arguments,
+// typed answers and uncommitted text remain in memory.
+const reloadSequences = new Map();
+let focusedRunId;
+try {
+  const saved = JSON.parse(sessionStorage.getItem("penguin-run-cursors") ?? "{}");
+  for (const [id, seq] of saved.sequences ?? []) reloadSequences.set(id, seq);
+  focusedRunId = saved.focus;
+} catch { /* The registry snapshot also works without a saved cursor. */ }
+sessionStorage.removeItem("penguin-run-cursors");
+window.addEventListener("pagehide", () => {
+  const sequences = [...runs.values()].filter(view => view.id).map(view => [view.id, view.lastSeq]);
+  if (sequences.length) sessionStorage.setItem("penguin-run-cursors", JSON.stringify({
+    sequences, focus: state.view === "chat" && currentView.running ? currentView.id : null,
+  }));
+});
+
+const desktopReady = reloadBoot().then(async () => {
   await Promise.all([refreshSessions(), refreshMemory(), restoreRuns()]);
+  reloadSequences.clear();
   const initial = location.hash.slice(1);
+  const focused = runs.get(focusedRunId);
   if (initial && initial !== "chat") show(initial, { push: false });
+  else if (focused?.sessionId && focused.projectId === activeProject()?.id && !state.session) await openSession(focused.sessionId);
 }).catch((error) => notice(error.message));
+window.penguinDesktop?.onFocusRun?.(async target => {
+  await desktopReady;
+  await focusRun(target);
+});
