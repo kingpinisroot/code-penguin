@@ -39,7 +39,7 @@ if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
 const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
   boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0, stopDeleting: null,
-  selected: null, agents: new Map(), agentHistory: [],
+  draftModel: null, agents: new Map(), agentHistory: [],
   permissionConfirmedFullAccess: false,
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
@@ -312,6 +312,8 @@ const pendingHandoff = () => handoffs.get(state.session?.id);
 const activeRuntime = () => pendingHandoff()?.runtime || state.session?.runtime || state.draftRuntime || "penguin";
 const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
 const vendorDrafts = new Map();
+let modelSave = Promise.resolve();
+let providerModelOps = 0;
 const segmentStart = () => state.session?.runtimeSegments?.at(-1)?.startEventIndex ?? 0;
 const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key + ":" + segmentStart();
 const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id, segmentStart()]);
@@ -527,7 +529,7 @@ function renderModelPicker() {
   $("effort-title").textContent = `${providerRuntime() ? "" : `${runtimeNames[runtime]} `}Reasoning`;
   $("effort-choices").replaceChildren(...(efforts.length ? efforts.map((row) => {
     const control = button(row.name, row.apply, "picker-row effort-row");
-    control.disabled = state.busy;
+    control.disabled = state.busy || state.operation;
     control.setAttribute("role", "option");
     control.dataset.effort = row.key;
     control.setAttribute("aria-selected", String(Boolean(row.selected)));
@@ -1571,6 +1573,7 @@ function mountConversation(session) {
     old.status.replaceWith(view.status);
     old.timing.replaceWith(view.timing);
     if (!view.messages.contains(view.approval)) $("guidance").before(view.approval);
+    if (view.approval.childElementCount > 0) workbench?.exitBrowserFullscreen();
     $("alert").hidden = true;
     currentView = view;
     ({ turns, guidance } = view);
@@ -2210,6 +2213,7 @@ async function newChat(create = false) {
 function resetChat(previousKey = composerKey()) {
   const openingFreshChat = previousKey === composerKey() && !state.session?.id;
   if (openingFreshChat) {
+    state.draftModel = null;
     state.attachmentDrafts.delete(previousKey);
     state.drafts.delete(previousKey);
     effort.drafts.delete(previousKey);
@@ -2818,6 +2822,17 @@ function tokenUsageTable(totals) {
   return table;
 }
 
+function savedChatModel(session) {
+  const saved = session?.settings?.model;
+  if (saved !== undefined) return saved;
+  // Legacy chats only recorded the requested model in their usage events.
+  const latest = latestModel(session?.events?.slice(segmentStart()));
+  if (!latest?.providerProfileId || !latest.requestedModel) return null;
+  const profile = profiles().find(({ id }) => id === latest.providerProfileId);
+  return profile?.models.includes(latest.requestedModel)
+    ? { provider: profile.id, model: latest.requestedModel } : null;
+}
+
 function renderModel() {
   if (!state.boot) return;
   renderRuntime();
@@ -2825,7 +2840,8 @@ function renderModel() {
   const runtime = activeRuntime();
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
-    const model = !pendingHandoff() && latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
+    const model = vendorSelection()?.model ||
+      (!pendingHandoff() && latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel);
     $("provider-label").textContent = runtimeNames[runtime];
     $("model-label").textContent = selected?.name || (model ? formatModelName(model) : "Runtime default");
     $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(selected?.id || model, selected?.name));
@@ -2839,24 +2855,27 @@ function renderModel() {
     syncDraft();
     return;
   }
-  const chatModel = pendingHandoff()?.model ?? state.session?.settings?.model;
-  const profile = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value));
-  const provider = chatModel
-    ? profiles().find(({ id }) => id === chatModel.provider)?.label || chatModel.provider
-    : profile?.label || runtimeInfo().label;
-  const modelId = chatModel?.model || $("model").value;
-  const model = modelId ? desktopModelName(profile, modelId) : "Provider default";
+  const chatModel = pendingHandoff()?.model ?? (state.session?.id ? savedChatModel(state.session) : state.draftModel);
+  const defaults = state.boot.preferences.defaults;
+  const providerId = chatModel?.provider ?? defaults?.provider;
+  const profile = profiles().find(({ id }) => id === providerId) ?? profiles()[0];
+  const modelId = (chatModel && profile?.id === chatModel.provider ? chatModel.model : undefined)
+    ?? (profile?.id === defaults?.provider ? defaults?.model : undefined) ?? profile?.models[0] ?? "";
+  if (profile) {
+    $("provider").value = profile.id;
+    choices($("model"), modelOptions(profile.id), modelId);
+  }
+  const retired = chatModel && profile?.id !== chatModel.provider;
+  const provider = retired ? chatModel.provider : profile?.label || runtimeInfo().label;
+  const model = retired ? chatModel.model : modelId ? desktopModelName(profile, modelId) : "Provider default";
+  const displayId = retired ? chatModel.model : modelId;
   $("provider-label").textContent = provider === model ? "" : provider;
   $("model-label").textContent = model;
-  $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(modelId, model));
+  $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(displayId, model));
   summaryEffort();
   const summary = $("model-picker").firstElementChild;
-  summary.title = `${provider} / ${model}${modelId && modelId !== model ? ` (${modelId})` : ""}`;
+  summary.title = `${provider} / ${model}${displayId && displayId !== model ? ` (${displayId})` : ""}`;
   summary.setAttribute("aria-label", `Provider and model: ${provider} / ${model}`);
-  if (chatModel && profile) {
-    $("provider").value = profile.id;
-    choices($("model"), modelOptions(profile.id), chatModel.model);
-  }
   renderContextUsage();
   renderModelPicker();
   void loadReasoning();
@@ -2879,9 +2898,9 @@ function renderBoot() {
   $("send-hint").hidden = !project;
   renderProjects(data.projects ?? []);
   $("version").textContent = `Code Penguin ${data.version}`;
-  choices($("provider"), providerOptions(), state.selected?.provider ?? data.preferences.defaults?.provider);
+  choices($("provider"), providerOptions(), state.draftModel?.provider ?? data.preferences.defaults?.provider);
   $("provider").options[0].disabled = true;
-  choices($("model"), modelOptions($("provider").value), state.selected?.model ?? data.preferences.defaults?.model);
+  choices($("model"), modelOptions($("provider").value), state.draftModel?.model ?? data.preferences.defaults?.model);
   renderPermission();
   choices($("default-provider"), providerOptions(true), data.preferences.defaults?.provider ?? "");
   $("default-provider").options[0].disabled = true;
@@ -3714,6 +3733,7 @@ function schemaField(panel, key, field, required) {
 
 function approve(data, view, expired) {
   if (view === currentView) {
+    workbench.exitBrowserFullscreen();
     if (state.view !== "chat") show("chat");
     for (const menu of transientMenus) menu.open = false;
   }
@@ -4046,24 +4066,49 @@ $("model-picker").addEventListener("toggle", () => {
     void loadRuntimeModels();
   }
 });
+
+// Each write takes a session lease. Keep rapid model and effort changes in order.
+function saveModelSelection(session, selection, draftKey) {
+  modelSave = modelSave.then(async () => {
+    const saved = await request(`/api/sessions/${session.id}/model-selection`, "PATCH", selection);
+    session.settings = { ...session.settings, ...saved };
+    if (session.runtimeSegments?.length > 1) {
+      const segment = session.runtimeSegments.at(-1);
+      segment.settings = { ...segment.settings, ...saved };
+    }
+    if (draftKey && vendorDrafts.get(draftKey) === selection.runtimeSelection) vendorDrafts.delete(draftKey);
+  }).catch(error => {
+    if (draftKey && vendorDrafts.get(draftKey) === selection.runtimeSelection) {
+      vendorDrafts.delete(draftKey);
+      if (state.session === session) renderModel();
+    }
+    notice(error.message);
+  });
+  return modelSave;
+}
+
 for (const select of document.querySelectorAll('.picker-state select[id$="-model"], .picker-state select[id$="-effort"]')) {
   select.onchange = () => {
-    if (state.busy || providerRuntime() || (sessionRuntime() && !state.session)) return;
+    if (state.busy || state.operation || providerRuntime() || (sessionRuntime() && !state.session)) return;
     const runtime = activeRuntime();
-    vendorDrafts.set(vendorKey(), {
+    const key = vendorKey();
+    const session = state.session;
+    const next = {
       model: $(runtime + "-model").value,
       effort: select.id === runtime + "-model" ? "default" : $(runtime + "-effort").value,
-    });
+    };
+    vendorDrafts.set(key, next);
     renderModel();
+    if (session?.id && !pendingHandoff()) void saveModelSelection(session, { runtimeSelection: next }, key);
   };
 }
 
 async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false) {
-  // A pending permission change holds the session lease briefly; wait for it
-  // instead of racing the run and receiving a 409.
+  // Wait for pending settings writes to release the session lease.
   const owner = currentView;
   const requestedPreset = activePermissionPreset();
   if (permissionSave) await permissionSave;
+  await modelSave;
   // A rejected change may have restored a more permissive preset.
   if (owner !== currentView || requestedPreset !== activePermissionPreset()) return;
   const projectId = state.session?.projectId ?? activeProject()?.id;
@@ -4088,8 +4133,12 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const report = text => runNotice(view, text);
   const automatic = $("run-auto").value;
   if (providerRuntime() && !$("run-auto").checkValidity()) return notice("Choose 0–10 automatic continuations.");
-  const options = providerRuntime() ? { provider: $("provider").value, model: $("model").value,
-    ...(automatic ? { "auto-continue": automatic } : {}) } : {};
+  const chatModel = pendingHandoff()?.model ?? (state.session?.id ? savedChatModel(state.session) : state.draftModel);
+  const nonProfileSaved = Boolean(chatModel && !profiles().some(({ id }) => id === chatModel.provider));
+  const options = providerRuntime() ? {
+    ...(nonProfileSaved ? {} : { provider: $("provider").value, model: $("model").value }),
+    ...(automatic ? { "auto-continue": automatic } : {}),
+  } : {};
   const requestId = crypto.randomUUID();
   const selection = !providerRuntime() && vendorSelection();
   let runtimeSelection = selection ? {
@@ -4427,6 +4476,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         projectControls();
       } else if (type === "command_result") {
         sent = true;
+        if (data.settings && view.session) view.session.settings = { ...view.session.settings, ...data.settings };
         if (!visible()) return;
         if (data.session) {
           view.session = data.session;
@@ -4438,6 +4488,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           $("chat-actions").hidden = state.view !== "chat";
           void loadCommands();
         }
+        if (data.settings) renderModel();
         if (data.exportSessionId) void downloadSession(data.exportSessionId);
         if (data.name === "mcp") {
           ++catalogRequest;
@@ -4457,9 +4508,14 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         guidance.bind(data);
         if (view.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
-        if (runtimeSelection && info.session === "vendor") vendorDrafts.set(runtime + ":" + data + ":0", runtimeSelection);
         view.session = { id: data, projectId, runtime, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
-          settings: permission ? { permissionPreset: permission } : {} };
+          settings: {
+            ...(permission ? { permissionPreset: permission } : {}),
+            ...(info.modelSource === "provider" && options.provider && options.model
+              ? { model: { provider: options.provider, model: options.model } } : {}),
+            ...(runtimeSelection && info.session === "vendor" ? { runtimeSelection } : {}),
+          } };
+        state.draftModel = null;
         inheritDraft();
         if (projectId === activeProject()?.id && !state.sessions.some(item => item.id === data))
           state.sessions.unshift({ id: data, title: view.session.title, updatedAt: Date.now() });
@@ -4942,27 +4998,23 @@ async function selectChatModel() {
     renderModel();
     return;
   }
-  const segmented = session?.runtimeSegments?.length > 1;
-  if (segmented || session?.settings?.model) {
+  if (!session?.id) {
+    state.draftModel = selected;
+  } else if (selected.provider && selected.model) {
+    providerModelOps++;
     state.operation = true;
     syncControls();
     try {
-      const save = segmented && selected.provider && selected.model;
-      const { model } = await request(`/api/sessions/${session.id}/model-selection`, save ? "PATCH" : "DELETE", save ? selected : undefined);
-      if (state.session !== session) return;
-      session.settings.model = model;
-      if (segmented) session.runtimeSegments.at(-1).settings.model = model;
-    } catch (error) {
-      notice(error.message);
-      renderModel();
-      return;
+      await saveModelSelection(session, selected);
     } finally {
-      state.operation = false;
-      syncControls();
+      providerModelOps--;
+      if (providerModelOps === 0) {
+        state.operation = false;
+        syncControls();
+      }
     }
   }
-  state.selected = selected;
-  renderModel();
+  if (state.session === session && providerModelOps === 0) renderModel();
 }
 
 $("provider").onchange = () => {
@@ -5028,7 +5080,7 @@ $("defaults").onsubmit = async (event) => {
   event.preventDefault();
   try {
     await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
-    state.selected = null;
+    state.draftModel = null;
     state.permission = undefined;
     state.permissionConfirmedFullAccess = false;
     renderBoot();
@@ -5223,9 +5275,10 @@ document.addEventListener("keydown", (event) => {
     $("menu").focus();
   }
   if (!(event.ctrlKey || event.metaKey)) return;
-  if (event.key.toLowerCase() === "n") { event.preventDefault(); if (!event.repeat) void newChat(true); }
+  if (event.key.toLowerCase() === "n") { event.preventDefault(); workbench.exitBrowserFullscreen(); if (!event.repeat) void newChat(true); }
   if (event.key.toLowerCase() === "k") {
     event.preventDefault();
+    workbench.exitBrowserFullscreen();
     if (getComputedStyle($("menu")).display !== "none" && !$("sidebar").classList.contains("open")) $("menu").click();
     $("search").focus();
     $("search").select();

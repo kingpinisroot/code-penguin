@@ -500,10 +500,12 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     assert.match(await evaluate(`document.querySelector("#reasoning-status").textContent`), /Extra High.*Switched to Auto/);
     await pickProvider(profile.id);
     await evaluate(`document.querySelector("#model").value = "manual-model"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
-    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === "default"`), "unsupported model effort");
+    await waitFor(() => evaluate(`!document.querySelector("#model").disabled && document.querySelector("#effort-choices").ariaBusy === "false" &&
+      [...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === "default"`), "unsupported model effort");
     await evaluate(`document.querySelector("#model").value = "o3-mini"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
-    await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");
+    await waitFor(() => evaluate(`innerWidth === 420 && !document.querySelector("#model").disabled &&
+      document.querySelector("#effort-choices").ariaBusy === "false"`), "narrow viewport and saved model");
     assert.ok(await evaluate(`document.documentElement.scrollHeight === innerHeight &&
       document.querySelector(".composer-wrap").getBoundingClientRect().bottom <= innerHeight`));
 
@@ -1233,6 +1235,22 @@ test("right workbench previews files and both Git columns and keeps native brows
         ["x", "y", "width", "height"].every(key => box[key] === rect[key]);
     })()`;
     await until(exactBounds("show"));
+    assert.deepEqual(await evaluate(`[getComputedStyle(q("#browser-go svg")).transform !== "none",
+      getComputedStyle(q("#browser-fullscreen svg")).transform]`), [true, "none"]);
+    await click("#browser-fullscreen");
+    await until(exactBounds("bounds"));
+    assert.ok(await evaluate(`q("#workbench").offsetWidth === innerWidth && !q("#workbench-splitter").offsetWidth &&
+      q("#browser-fullscreen").ariaPressed === "true" && q("#browser-fullscreen").ariaLabel === "Exit full screen" &&
+      q("#browser-fullscreen use").getAttribute("href") === "#i-minimize" &&
+      getComputedStyle(q("#browser-fullscreen svg")).transform === "none" &&
+      getComputedStyle(q("#browser-go svg")).transform !== "none"`));
+    await evaluate(`window.escapeKey = () => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      q("#browser-url").focus(); escapeKey(); q("#model-picker").open = true; escapeKey()`);
+    assert.ok(await evaluate('!q("#model-picker").open && q("#workbench").classList.contains("browser-fullscreen")'));
+    await evaluate("escapeKey()");
+    await until(exactBounds("bounds"));
+    assert.ok(await evaluate(`document.activeElement === q("#browser-fullscreen") && q("#browser-fullscreen").ariaPressed === "false" &&
+      q("#workbench").offsetWidth < innerWidth && q("#browser-fullscreen use").getAttribute("href") === "#i-maximize"`));
     await evaluate(`q("#prompt").focus(); q("#prompt").value="/"; q("#prompt").dispatchEvent(new Event("input"))`);
     await until('!q("#slash-palette").hidden');
     assert.equal(await evaluate("snapshot.visible"), true);
@@ -1266,13 +1284,28 @@ test("right workbench previews files and both Git columns and keeps native brows
     assert.equal(await evaluate("snapshot.visible"), false);
     await evaluate(`q('#dialog').close()`);
     await until("snapshot.visible");
+    await click("#browser-fullscreen");
     await click("#tab-files");
     await until("!snapshot.visible");
+    assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
     assert.ok(await evaluate(`q('#panel-files .wb-error')?.textContent.includes('Binary')`));
     await click("#tab-browser");
     await until("snapshot.visible");
+    await click("#browser-fullscreen");
+    await until('q("#workbench").classList.contains("browser-fullscreen")');
+    await evaluate(`const form = document.createElement("form"); form.className = "approval"; q("#approval").append(form)`);
+    await until('!q("#workbench").classList.contains("browser-fullscreen")');
+    assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
+    await evaluate('q("#approval").replaceChildren()');
+    await until("snapshot.visible");
+    await evaluate('q("#subagent-chat").showModal()');
+    await until("!snapshot.visible");
+    await evaluate('q("#subagent-chat").close()');
+    await until("snapshot.visible");
+    await click("#browser-fullscreen");
     await click("#workbench-close");
     await until("!snapshot.visible && q('#workbench').hidden");
+    assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
   });
 
 test("Quick Open, read-only previews, live refresh, changeset review, history, blame and saved tool diffs",
@@ -1672,6 +1705,12 @@ test("browser sessions follow chat selection, keep background agents hidden and 
   await evaluate('q("#prompt").value = "keep slot"; q("#prompt").dispatchEvent(new Event("input"))');
   assert.equal(await evaluate('snapshot.activeSlotId'), "run:c");
   assert.deepEqual(await evaluate('calls.at(-1)'), ["select", "run:c"]);
+  await evaluate('snapshot.slots[0].title = "Renamed"; emitState(snapshot)');
+  assert.equal(await evaluate("snapshot.activeSlotId"), "run:c");
+  await evaluate('Object.assign(snapshot.slots[0], { used: false, runId: "new" }); emitState(snapshot)');
+  assert.equal(await evaluate("snapshot.activeSlotId"), "run:c");
+  await evaluate('snapshot.slots[0].agentActive = true; emitState(snapshot)');
+  await until('snapshot.activeSlotId === "primary"');
   await evaluate('snapshot.slots[1].runId = null; snapshot.agent = null; emitState(snapshot)');
   assert.ok(await evaluate('Boolean(q(".browser-slot-close"))'));
   await evaluate(`q("#workbench-close").click();
@@ -1732,7 +1771,7 @@ test("Full Access confirmation belongs to the draft or saved chat that requested
   assert.ok(await evaluate('submissions[1].permissionPreset === "custom" && submissions[1].confirmFullAccess === true'));
   assert.deepEqual(await evaluate("patches"), []);
   await evaluate('q(".session").click()');
-  await until('q("#breadcrumb").textContent === "Saved chat"');
+  await until('q("#breadcrumb").textContent === "Saved chat" && q("#effort-choices").ariaBusy === "false"');
   await run(3);
   assert.ok(await evaluate('submissions[2].permissionPreset === "read-only" && !("confirmFullAccess" in submissions[2])'));
   await evaluate('q("[data-permission=full-access]").click()');
@@ -2582,7 +2621,7 @@ test("Sidechat streams, stops and clears independently of a running chat across 
     await create("Parallel chat");
   });
   await evaluate('q(".session").click()');
-  await until('q(".session-row[aria-current]")');
+  await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
   await evaluate(`window.paths=[]; const original = window.fetch;
     window.fetch=(url,init)=>{paths.push(url);return original(url,init)};
     q("#prompt").value="Main task"; q("#composer").requestSubmit();
@@ -2605,7 +2644,7 @@ test("Sidechat streams, stops and clears independently of a running chat across 
   await until('q("#sidechat-stop").getBoundingClientRect().right <= innerWidth && !q("#sidechat-stop").disabled');
   assert.ok(await evaluate('q("#sidechat-history").clientHeight>80 && q("#panel-sidechat").scrollWidth<=q("#workbench").clientWidth'));
   await evaluate('q("#sidechat-stop").click()');
-  await until('q(".sc-assistant")?.innerText.includes("Reply stopped") && !q("#sidechat-input").disabled');
+  await until('q(".sc-assistant")?.innerText.includes("Reply stopped") && !q("#sidechat-input").disabled && !q("#sidechat-clear").disabled');
   await evaluate('ask("Separate question")');
   await until('q("#sidechat-history").innerText.includes("Separate answer") && !q("#sidechat-clear").disabled');
   assert.ok(await evaluate('q(".pending") && !q("#messages").textContent.includes("Separate") && paths.some(p=>p.endsWith("/sidechat/stop")) && !paths.includes("/api/stop") && !paths.includes("/api/steer")'));
@@ -2857,6 +2896,102 @@ test("per-model output token limits can be saved, switched and cleared", threadB
   await until('!q("#dialog").open');
   assert.equal(updates[1].maxTokens, "");
   assert.equal(profile.modelPreferences.first?.maxTokens, undefined);
+});
+
+test("saved chats restore their own model, legacy usage and explicit model reset", threadBrowser, async t => {
+  const providers = [
+    { id: "profile-one", label: "North", models: ["alpha", "beta"] },
+    { id: "profile-two", label: "South", models: ["gamma", "delta"] },
+  ].map(profile => ({ ...profile, adapter: "openai", baseUrl: "https://example.com/v1" }));
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("Unpinned");
+    const legacy = await create("Legacy");
+    await appendSessionEvent(legacy, { type: "meta", providerProfileId: "profile-two", model: "gamma",
+      runUsageDetails: { reported: { promptTokens: 10 }, estimated: {} } });
+  }, {
+    get: () => ({ providers, defaults: { provider: "profile-one", model: "beta" } }),
+    keyStorage: () => false, key: async () => undefined,
+  });
+  const open = async title => {
+    await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === "${title}").click()`);
+    await until(`q("#breadcrumb").textContent === "${title}"`);
+  };
+  const selection = () => evaluate('[q("#provider").value, q("#model").value, q("#model-label").textContent]');
+  await open("Legacy");
+  assert.deepEqual(await selection(), ["profile-two", "gamma", "Gamma"]);
+  await evaluate(`q("#model-picker summary").click(); q('[data-model="profile-two:delta"]').click()`);
+  await until('!q("#new").disabled && q("#model-label").textContent === "Delta"');
+  await open("Unpinned");
+  assert.deepEqual(await selection(), ["profile-one", "beta", "Beta"]);
+  await open("Legacy");
+  assert.deepEqual(await selection(), ["profile-two", "delta", "Delta"]);
+  await until('q("#effort-choices").ariaBusy === "false"');
+  await evaluate('q("#prompt").value = "/model default"; q("#composer").requestSubmit()');
+  await until('!q("#runtime").disabled && q("#model").value === "beta"');
+  await open("Unpinned");
+  await open("Legacy");
+  assert.deepEqual(await selection(), ["profile-one", "beta", "Beta"]);
+});
+
+test("vendor model and effort changes persist together and long lists stay above the picker footer", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const chat = await create("Vendor");
+    const options = Array.from({ length: 30 }, (_, i) => ({ id: "option-" + i, name: "Option " + i }));
+    await appendSessionEvent(chat, { type: "meta", runtimeLink: { runtime: "codex", threadId: "fixture" },
+      chatSettings: { runtimeConfiguration: { model: "option-1", models: options, efforts: options },
+        runtimeSelection: { model: "option-0", effort: "default" } } });
+  }, undefined, `
+    const original = window.fetch;
+    window.saves = [];
+    window.fetch = async (path, options) => {
+      if (path.startsWith("/api/runtimes/codex/models?")) return Response.json({});
+      const response = await original(path, options);
+      if (path.endsWith("/model-selection")) saves.push(await response.clone().json());
+      return response;
+    };
+  `);
+  await evaluate('q(".session").click()');
+  await until('q("#codex-model").value === "option-0"');
+  await evaluate(`q("#model-picker").open = true;
+    q('#model-choices [data-model="option-1"]').click();
+    q('#effort-choices [data-effort="option-20"]').click()`);
+  await until("saves.length === 2");
+  assert.deepEqual(await evaluate("saves.at(-1)"), { runtimeSelection: { model: "option-1", effort: "option-20" } });
+  assert.ok(await evaluate(`["#model-choices", ".picker-effort"].every(selector => {
+    const list = q(selector);
+    return list.scrollHeight > list.clientHeight && list.getBoundingClientRect().bottom <= q(".picker-foot").getBoundingClientRect().top;
+  }) && q(".picker-foot").getBoundingClientRect().bottom <= q(".runtime-picker").getBoundingClientRect().bottom`));
+  await evaluate(`q("#codex-model-note").textContent =
+      "Reasoning choices update after the model changes on the next turn. ".repeat(12);
+    q("#model-search").dispatchEvent(new Event("input"))`);
+  assert.ok(await evaluate(`(() => {
+    const effort = q(".picker-effort");
+    effort.scrollTop = effort.scrollHeight;
+    const columns = q(".picker-columns").getBoundingClientRect();
+    const foot = q(".picker-foot").getBoundingClientRect();
+    const button = q("#picker-permission").getBoundingClientRect();
+    const note = q("#picker-note");
+    return !note.hidden && note.textContent.length > 300 && note.getBoundingClientRect().height > 20 &&
+      columns.bottom <= foot.top && button.top >= columns.bottom &&
+      note.getBoundingClientRect().bottom <= foot.top &&
+      foot.bottom <= q(".runtime-picker").getBoundingClientRect().bottom;
+  })()`));
+  await evaluate(`q("#codex-model-note").textContent = "";
+    q("#model-search").dispatchEvent(new Event("input"))`);
+  await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 240, deviceScaleFactor: 1, mobile: false });
+  await until('q(".runtime-picker").getBoundingClientRect().height <= 240');
+  assert.ok(await evaluate(`(() => {
+    const picker = q(".runtime-picker").getBoundingClientRect();
+    const columns = q(".picker-columns").getBoundingClientRect();
+    const foot = q(".picker-foot").getBoundingClientRect();
+    return foot.top >= columns.bottom && foot.bottom <= picker.bottom + 1;
+  })()`));
+  await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 640, deviceScaleFactor: 1, mobile: false });
+  await until('q(".picker-effort").getBoundingClientRect().top >= q(".picker-models").getBoundingClientRect().bottom');
+  assert.equal(await evaluate('getComputedStyle(q("#effort-choices")).overflowY'), "auto");
+  await evaluate('q("#new").click(); q(".session").click()');
+  await until('q("#runtime").value === "codex"');
+  assert.deepEqual(await evaluate('[q("#codex-model").value, q("#codex-effort").value]'), ["option-1", "option-20"]);
 });
 
 test("Penguin groups models by provider and identifies families across hosts", threadBrowser, async t => {
@@ -3711,4 +3846,155 @@ test("the response menu skips agent artifacts and saves only the chosen Markdown
   assert.ok(await evaluate('!q(".save-artifact") && !q("#artifact-body").textContent.includes("First")'));
   await evaluate('q("#artifact-body .document-actions button").click()');
   await until('document.querySelectorAll(".document-row").length === 2');
+});
+
+test("New Chat sends the chosen draft model and keeps it pinned on the created session", threadBrowser, async t => {
+  const providerRequests = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (request.url === "/v1/chat/completions") {
+      providerRequests.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Draft reply." }, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 4, completion_tokens: 2 } })}\n\n`);
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ data: [{ id: "alpha" }, { id: "beta" }, { id: "gamma" }, { id: "delta" }] }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => new Promise(resolve => { provider.close(resolve); provider.closeAllConnections(); }));
+  const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`;
+  const profiles = [
+    { id: "profile-one", label: "North", models: ["alpha", "beta"] },
+    { id: "profile-two", label: "South", models: ["gamma", "delta"] },
+  ].map(profile => ({ ...profile, adapter: "openai", baseUrl }));
+  const { evaluate, until } = await threadPage(t, create => create("Existing chat"), {
+    get: () => ({ providers: profiles, defaults: { provider: "profile-one", model: "alpha" } }),
+    keyStorage: () => false, key: async () => "fixture-key", save: async () => {},
+  }, `
+    const original = window.fetch;
+    window.runRequests = [];
+    window.fetch = (path, options) => {
+      if (path === "/api/run") runRequests.push(JSON.parse(options.body));
+      return original(path, options);
+    };
+  `);
+  await until('!q("#provider").disabled && q("#provider").value === "profile-one" && q("#model").value === "alpha"');
+  await evaluate('q("#new").click()');
+  await until('!q("#new").disabled && q("#provider").value === "profile-one" && q("#model").value === "alpha"');
+  await evaluate(`const provider = q("#provider"); provider.value = "profile-two"; provider.dispatchEvent(new Event("change"));
+    const model = q("#model"); model.value = "delta"; model.dispatchEvent(new Event("change"));`);
+  await until('q("#provider").value === "profile-two" && q("#model").value === "delta" && q("#model-label").textContent === "Delta"');
+  await evaluate('q("#prompt").value = "Use the draft model"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('q("#send").disabled === false');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('runRequests.length === 1 && q("#messages").textContent.includes("Draft reply.") && !q("#runtime").disabled');
+  assert.deepEqual(await evaluate('runRequests[0].options'), { provider: "profile-two", model: "delta" });
+  assert.equal(providerRequests.length, 1);
+  assert.equal(providerRequests[0].model, "delta");
+  await until('q(".session-row[aria-current]") && q(".session-row[aria-current]").dataset.sessionId');
+  const createdId = await evaluate('q(".session-row[aria-current]").dataset.sessionId');
+  await evaluate('q("#new").click()');
+  await until('q("#provider").value === "profile-one" && q("#model").value === "alpha"');
+  await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === "Existing chat").click()`);
+  await until(`q("#breadcrumb").textContent === "Existing chat" && !q("#provider").disabled &&
+    q("#provider").value === "profile-one" && q("#model").value === "alpha"`);
+  await evaluate(`document.querySelector('.session-row[data-session-id="${createdId}"] .session').click()`);
+  await until(`q("#breadcrumb").textContent !== "" && !q("#provider").disabled &&
+    q("#provider").value === "profile-two" && q("#model").value === "delta" && q("#model-label").textContent === "Delta"`);
+  assert.deepEqual(await evaluate('runRequests[0].options'), { provider: "profile-two", model: "delta" });
+});
+
+test("a newly used or attached slot switches automatically, then a manual tab choice stays sticky", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First chat");
+    await create("Second chat");
+  }, undefined, `
+    window.calls = [];
+    window.snapshot = { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false,
+      activeSlotId: "run:manual", slots: [] };
+    window.penguinDesktop = { browser: {
+      onState(callback) { window.emitState = callback; return () => {}; },
+      async show() { snapshot.visible = true; return snapshot; },
+      async hide() { snapshot.visible = false; return snapshot; },
+      async setBounds() {},
+      async getState() { return snapshot; },
+      async select(id) { calls.push(["select", id]); snapshot.activeSlotId = id; return snapshot; },
+      async closeSlot(id) { calls.push(["closeSlot", id]); return snapshot; }
+    } };
+  `);
+  await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === "Second chat").click()`);
+  await until('q(".session-row[aria-current]") && q("#breadcrumb").textContent === "Second chat"');
+  const ids = await evaluate(`(() => {
+    const current = q(".session-row[aria-current]");
+    const other = [...document.querySelectorAll(".session-row")].find(row => row !== current);
+    return { active: current.dataset.sessionId, other: other.dataset.sessionId };
+  })()`);
+  await evaluate(`snapshot.slots = [
+      { id: "primary", kind: "primary", label: "Current", sessionId: ${JSON.stringify(ids.active)}, runId: null,
+        used: false, agentActive: false, url: "", loading: false },
+      { id: "run:manual", kind: "run", label: "Manual", sessionId: ${JSON.stringify(ids.other)}, runId: null,
+        used: true, agentActive: false, url: "https://manual.example/", loading: false },
+    ];
+    snapshot.activeSlotId = "run:manual";
+    snapshot.agent = null;
+    calls.length = 0;
+    emitState(snapshot)`);
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual");
+  assert.deepEqual(await evaluate('calls'), []);
+
+  // Part A: the active chat's slot becoming used auto-switches to it.
+  await evaluate('snapshot.slots[0].used = true; emitState(snapshot)');
+  await until('snapshot.activeSlotId === "primary"');
+  assert.deepEqual(await evaluate('calls'), [["select", "primary"]]);
+
+  // Part A: an already-used slot attaching to the active chat auto-switches too.
+  await evaluate(`snapshot.slots[0] = { ...snapshot.slots[0], used: true, sessionId: null };
+    snapshot.activeSlotId = "run:manual";
+    snapshot.agent = null;
+    calls.length = 0;
+    emitState(snapshot)`);
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual");
+  assert.deepEqual(await evaluate('calls'), []);
+  await evaluate(`snapshot.slots[0].sessionId = ${JSON.stringify(ids.active)}; emitState(snapshot)`);
+  await until('snapshot.activeSlotId === "primary"');
+  assert.deepEqual(await evaluate('calls'), [["select", "primary"]]);
+
+  // Part B: once the active chat already owns that slot (same id and runId),
+  // manually selecting another tab stays sticky across state updates and typing.
+  await evaluate(`snapshot.slots[0] = { ...snapshot.slots[0], used: true, sessionId: ${JSON.stringify(ids.active)},
+      runId: "run-1", url: "https://primary.example/", loading: false };
+    Object.assign(snapshot, { activeSlotId: "primary", url: "https://primary.example/", title: "Primary", loading: false });
+    snapshot.agent = null;
+    calls.length = 0;
+    emitState(snapshot)`);
+  await until('document.querySelectorAll("#browser-slots [role=tab]").length === 2');
+  await evaluate(`[...document.querySelectorAll("#browser-slots [role=tab]")]
+    .find(tab => tab.closest("[data-slot-id]").dataset.slotId === "run:manual").click()`);
+  await until('snapshot.activeSlotId === "run:manual"');
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+
+  await evaluate(`Object.assign(snapshot, { url: "https://primary.example/next", title: "Updated", loading: true });
+    snapshot.slots[0].url = snapshot.url;
+    snapshot.slots[0].title = snapshot.title;
+    snapshot.slots[0].loading = true;
+    emitState(snapshot)`);
+  await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "state updates on the chat slot must not hijack a manual tab");
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+
+  await evaluate('q("#prompt").value = "keep manual tab"; q("#prompt").dispatchEvent(new Event("input"))');
+  await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "typing must not hijack a manual tab");
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+
+  await evaluate('snapshot.slots[0].runId = null; emitState(snapshot)');
+  await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "finishing a run must not hijack a manual tab");
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
 });

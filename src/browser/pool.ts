@@ -21,6 +21,10 @@ export interface BrowserSlotSummary {
   loading: boolean;
   /** True for the slot the Browser tab shows. */
   active: boolean;
+  /** True once a run used the slot's browser tools, the user navigated it, or it has a page. */
+  used: boolean;
+  /** True while a run's browser agent controls the slot. */
+  agentActive: boolean;
 }
 
 /**
@@ -123,6 +127,12 @@ interface Slot {
   agent: BrowserAgent;
   /** When the slot last became idle, for reaping. */
   idleSince: number;
+  /** Set once a browser tool ran, the user navigated, or the page had a URL. */
+  used: boolean;
+  /** Set once the currently bound run executed a browser tool or user navigation occurred during it. */
+  runUsed: boolean;
+  /** Saved primary owner before an unrelated run borrows it without using the browser. */
+  priorOwner?: { sessionId: string | null; label: string; used: boolean };
   destroyed: boolean;
 }
 
@@ -187,7 +197,7 @@ export class BrowserPool {
     });
     const agent = new BrowserAgent({ page: adapter.page, onChange: () => { if (slot && !slot.destroyed) pool.changed(); },
       now: this.options.now, pollMs: this.options.pollMs, navigateTimeoutMs: this.options.navigateTimeoutMs });
-    slot = { id, kind, label, sessionId: null, runId: null, adapter, agent, idleSince: this.now(), destroyed: false };
+    slot = { id, kind, label, sessionId: null, runId: null, adapter, agent, idleSince: this.now(), used: false, runUsed: false, destroyed: false };
     this.slots.set(id, slot);
     return slot;
   }
@@ -202,6 +212,17 @@ export class BrowserPool {
     if (slot) return slot;
     this.activeSlotId = PRIMARY_SLOT_ID;
     return this.primary();
+  }
+
+  private hasPageUrl(slot: Slot): boolean {
+    const url = slot.adapter.getState().url;
+    return Boolean(url && url !== "about:blank");
+  }
+
+  /** Whether the slot shows something worth keeping: tool use, a navigation or a page. */
+  private hasContent(slot: Slot): boolean {
+    if (!slot.used && this.hasPageUrl(slot)) slot.used = true;
+    return slot.used;
   }
 
   private destroySlot(slot: Slot) {
@@ -237,58 +258,83 @@ export class BrowserPool {
   }
 
   /**
-   * Give a run its own slot: the primary while no run holds it, otherwise a
-   * new `run:<runId>` slot. Returns undefined when every slot belongs to a
-   * running conversation.
+   * Give a run a slot. A conversation's idle slot comes first, so follow-up
+   * runs stay on that chat's page; then the primary while it is free and holds
+   * no other chat's page; otherwise a new `run:<runId>` slot. Returns
+   * undefined when every slot belongs to a running conversation.
    */
   bind(runId: string, options: BrowserPoolBindOptions = {}): BrowserPoolRunHost | undefined {
     if (this.destroyed || typeof runId !== "string" || !runId || runId.length > BROWSER_POOL_LIMITS.slotId - 4) return undefined;
     const primary = this.primary();
-    let slot: Slot;
-    if (primary.runId === null) slot = primary;
-    else {
-      const id = `run:${runId}`;
-      if (this.slots.has(id) || primary.runId === runId) return undefined;
-      if (this.slots.size >= this.maxSlots && !this.reapIdle()) return undefined;
-      slot = this.createSlot(id, "run", RUN_LABEL);
+    const sid = sessionIdOf(options.sessionId);
+    for (const existing of this.slots.values()) {
+      if (existing.runId === runId) return undefined;
     }
+    let slot: Slot | undefined;
+    if (sid) {
+      for (const candidate of this.slots.values()) {
+        if (candidate.runId === null && candidate.sessionId === sid) { slot = candidate; break; }
+      }
+    }
+    if (!slot && primary.runId === null && (!primary.sessionId || !this.hasContent(primary))) slot = primary;
+    if (!slot && this.maxSlots === 1 && primary.runId === null) slot = primary;
+    if (!slot) {
+      const id = `run:${runId}`;
+      if (this.slots.has(id)) return undefined;
+      if (this.slots.size < this.maxSlots || this.reapIdle()) slot = this.createSlot(id, "run", RUN_LABEL);
+      else if (primary.runId === null) slot = primary;
+      else return undefined;
+    }
+    const sameChat = sid !== null && slot.sessionId === sid;
+    const hasPage = this.hasPageUrl(slot);
+    slot.priorOwner = !sameChat && slot.kind === "primary"
+      ? { sessionId: slot.sessionId, label: slot.label, used: slot.used || hasPage }
+      : undefined;
+    slot.used = sameChat ? slot.used || hasPage : false;
+    slot.runUsed = false;
     slot.runId = runId;
-    slot.sessionId = sessionIdOf(options.sessionId);
+    slot.sessionId = sid;
     slot.label = browserSlotLabel(options.label, slot.kind === "primary" ? PRIMARY_LABEL : RUN_LABEL);
     const pool = this;
+    const bound = slot;
     // Screenshots need this run's slot to be the one the Browser tab shows;
     // the page's own `visible` state covers the tab being hidden.
-    const inner = slot.agent.bind(runId, {
+    const inner = bound.agent.bind(runId, {
       ...(options.preview ? { preview: options.preview } : {}),
-      isCurrent: () => (options.isCurrent ? options.isCurrent() : true) && !slot.destroyed && pool.activeSlotId === slot.id,
+      isCurrent: () => (options.isCurrent ? options.isCurrent() : true) && !bound.destroyed && pool.activeSlotId === bound.id,
     });
     let ended = false;
-    slot.endRun = () => {
+    bound.endRun = () => {
       if (ended) return;
       ended = true;
       inner.end();
     };
     const host: BrowserPoolRunHost = {
       runId,
-      slotId: slot.id,
+      slotId: bound.id,
       execute(name, args, context) {
-        if (ended || slot.destroyed || slot.runId !== runId) {
+        if (ended || bound.destroyed || bound.runId !== runId) {
           return Promise.reject(new Error("This run no longer controls the workbench browser."));
         }
+        // Mark the slot used before acting, so the session switcher sees it at once.
+        bound.runUsed = true;
+        const newlyUsed = !bound.used;
+        bound.used = true;
+        if (newlyUsed) pool.changed();
         return inner.execute(name, args, context);
       },
       setSession(sessionId, label) {
-        if (ended || slot.destroyed || slot.runId !== runId) return;
-        slot.sessionId = sessionIdOf(sessionId);
-        if (label !== undefined) slot.label = browserSlotLabel(label, slot.kind === "primary" ? PRIMARY_LABEL : RUN_LABEL);
+        if (ended || bound.destroyed || bound.runId !== runId) return;
+        bound.sessionId = sessionIdOf(sessionId);
+        if (label !== undefined) bound.label = browserSlotLabel(label, bound.kind === "primary" ? PRIMARY_LABEL : RUN_LABEL);
         pool.changed();
       },
       end() {
         if (ended) return;
         ended = true;
-        slot.endRun = undefined;
+        bound.endRun = undefined;
         inner.end();
-        pool.release(slot, runId);
+        pool.release(bound, runId);
       },
     };
     this.changed();
@@ -299,19 +345,31 @@ export class BrowserPool {
     if (slot.destroyed || slot.runId !== runId) return;
     slot.runId = null;
     slot.idleSince = this.now();
+    const runUsed = slot.runUsed;
+    const priorOwner = slot.priorOwner;
+    slot.runUsed = false;
+    slot.priorOwner = undefined;
     if (slot.kind === "primary") {
-      // The page stays open for the user; the tab is the plain browser again.
-      slot.label = PRIMARY_LABEL;
-      slot.sessionId = null;
-    } else if (slot.id !== this.activeSlotId) {
+      // An unrelated run that never used the browser restores the prior owner/page
+      // instead of claiming a manually loaded or previous chat's primary slot.
+      if (!runUsed && priorOwner) {
+        slot.sessionId = priorOwner.sessionId;
+        slot.label = priorOwner.label;
+        slot.used = priorOwner.used || this.hasPageUrl(slot);
+      } else if (!this.hasContent(slot)) {
+        slot.label = PRIMARY_LABEL;
+        slot.sessionId = null;
+      }
+    } else if (!this.hasContent(slot) && slot.id !== this.activeSlotId) {
+      // A run that never used its browser leaves no empty background tab.
       this.destroySlot(slot);
     }
-    // An active run slot stays as an idle, inspectable tab until the user
-    // switches away, closes it, or a new run needs the room.
+    // A run slot with a page stays as its chat's idle, inspectable tab until
+    // the user closes it or a new run needs the room.
     this.changed();
   }
 
-  /** Show another slot in the Browser tab. Leaving an idle run slot closes it. */
+  /** Show another slot in the Browser tab. Leaving an idle, unused run slot closes it. */
   selectSlot(slotId: string): BrowserPoolState {
     this.alive();
     if (typeof slotId !== "string" || !slotId.length || slotId.length > BROWSER_POOL_LIMITS.slotId) {
@@ -322,7 +380,7 @@ export class BrowserPool {
     const previous = this.active();
     if (previous.id !== next.id) {
       this.activeSlotId = next.id;
-      if (previous.kind === "run" && previous.runId === null) this.destroySlot(previous);
+      if (previous.kind === "run" && previous.runId === null && !this.hasContent(previous)) this.destroySlot(previous);
       else {
         previous.adapter.setVisible(false);
         previous.adapter.layout();
@@ -386,8 +444,11 @@ export class BrowserPool {
 
   async navigate(url: string): Promise<BrowserPoolState> {
     this.alive();
-    await this.active().adapter.navigate(url);
-    if (this.destroyed) return this.getState();
+    const target = this.active();
+    await target.adapter.navigate(url);
+    if (this.destroyed || target.destroyed) return this.getState();
+    target.used = true;
+    if (target.runId !== null) target.runUsed = true;
     this.changed();
     return this.getState();
   }
@@ -419,8 +480,12 @@ export class BrowserPool {
     const page = active.adapter.getState();
     const slots = [...this.slots.values()].map((slot): BrowserSlotSummary => {
       const state = slot === active ? page : slot.adapter.getState();
+      const pageHasUrl = Boolean(state.url && state.url !== "about:blank");
+      if (slot.runId === null && pageHasUrl) slot.used = true;
+      const used = slot.runId !== null ? slot.used : (slot.used || pageHasUrl);
       return { id: slot.id, kind: slot.kind, label: slot.label, sessionId: slot.sessionId, runId: slot.runId,
-        url: clip(state.url, 2048), title: clip(state.title, 300), loading: Boolean(state.loading), active: slot === active };
+        url: clip(state.url, 2048), title: clip(state.title, 300), loading: Boolean(state.loading), active: slot === active,
+        used, agentActive: slot.agent.agentState() !== null };
     });
     return {
       visible: this.visible,

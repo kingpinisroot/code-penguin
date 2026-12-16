@@ -245,12 +245,21 @@ The user can still use the toolbar. A user navigation invalidates the agent's re
 
 | Slot | `id` | Lifetime |
 | --- | --- | --- |
-| Primary | `"primary"` | The user's browser. Created on first use and kept until the window closes. A run that starts while no run holds it uses it, so the first run can inspect the page the user opened. When that run ends, the page stays open and the slot's label returns to `"Browser"`. |
-| Run | `"run:<runId>"` | Created for a native run that starts while the primary belongs to another run. When the run ends, a background slot closes at once. The slot the Browser tab shows stays open, idle, until the user switches away (which closes it), closes it, or a new run needs the room. |
+| Primary | `"primary"` | The user's browser. Created on first use and kept until the window closes. A run that starts while the primary is idle and holds no other chat's page uses it, so the first run can inspect the page the user opened. When that run ends, the page stays open. If the slot was used (see below), it keeps the run's conversation and label, so the chat's next run returns to it; otherwise its label returns to `"Browser"` and its `sessionId` to `null`. |
+| Run | `"run:<runId>"` | Created for a native run that cannot use the primary (it is running, or holds another chat's page). When the run ends, an unused slot that is not shown closes at once, so chats that never use the browser leave no empty tabs. A used slot stays open, idle, as its chat's tab: the chat's next run reuses it, and switching away keeps it. It closes when the user closes it, when a new run needs the room, or, if it was never used, when the user switches away from it. |
+
+**Slot choice.** `bind(runId, { sessionId })` picks, in order:
+
+1. an idle slot whose `sessionId` is the run's conversation, so follow-up runs stay on that chat's page;
+2. the primary, when it is idle and holds no conversation, or holds one but was never used;
+3. the primary, when it is idle and the pool allows a single slot;
+4. a new `run:<runId>` slot. At capacity an idle run slot is reaped first; if none can be, an idle primary is taken over; if every slot is running, the run gets no browser.
+
+A slot is **used** once a run executed one of its browser tools, the user navigated it from the address bar, or its page has a URL. Reusing a slot for the same conversation keeps that flag; taking over a slot from another conversation resets it to whether the page has a URL.
 
 - **Visibility.** Only the active slot (`activeSlotId`) is ever visible, and only while the Browser tab is shown. Background slots stay hidden with a 1280×800 viewport, so their runs navigate, read, click, fill and wait in the background. A click on a hidden page uses the page-script click instead of an input event.
 - **Screenshots** need the run's own slot to be the active slot of the window and its project to be the one shown: otherwise `page_changed`. A hidden Browser tab still reports `hidden`. Both are checked again after the capture.
-- **Capacity.** At 8 slots, a new run first closes the oldest idle run slot (a background one before the shown one; the Browser tab then shows the primary). When every slot belongs to a running conversation, the run gets `BROWSER_BUSY_REASON`.
+- **Capacity.** At 8 slots, a new run first closes the oldest idle run slot (a background one before the shown one; the Browser tab then shows the primary), even one that holds a chat's page. If no run slot is idle but the primary is, the run takes over the primary. When every slot belongs to a running conversation, the run gets `BROWSER_BUSY_REASON`.
 - **Blocked pages** are reported to the slot whose page made the request, never to the shown one.
 - **Labels and conversations.** A slot shows its conversation's title (or the prompt) as a single-line label of at most 80 characters, and its `sessionId` once the run has one.
 
@@ -270,6 +279,8 @@ interface BrowserState {
     title: string;
     loading: boolean;
     active: boolean;
+    used: boolean;                 // a browser tool ran, the user navigated, or the page has a URL
+    agentActive: boolean;          // a run's browser agent currently controls the slot
   }>;
 }
 ```

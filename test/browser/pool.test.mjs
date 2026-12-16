@@ -169,10 +169,10 @@ test("ending runs: the primary stays, background slots close, the shown slot sta
   assert.equal(pool.getState().slots[1].runId, null);
   assert.equal(pool.getState().slots[1].label, "B");
 
-  // Leaving the idle slot closes it.
+  // Leaving an idle slot that holds a page keeps it as that chat's tab.
   pool.selectSlot("primary");
-  assert.ok(adapters.get("run:run-b").destroyed);
-  assert.deepEqual(pool.getState().slots.map(({ id }) => id), ["primary"]);
+  assert.ok(!adapters.get("run:run-b").destroyed);
+  assert.deepEqual(pool.getState().slots.map(({ id }) => id), ["primary", "run:run-b"]);
 
   // The next run gets the primary again.
   assert.equal(pool.bind("run-d").slotId, "primary");
@@ -298,4 +298,169 @@ test("audit regressions: destroyAll ends active binding, createSlot callbacks av
   const afterDestroy = await navigating;
   assert.deepEqual(afterDestroy.slots, []);
   await assert.rejects(run.execute("browserState", {}, allow), /no longer controls/);
+});
+
+test("slots report used only after tool, navigation or page content and agentActive while bound", async () => {
+  const nav = harness();
+  assert.deepEqual(nav.pool.getState().slots.map(({ id, used, agentActive }) => ({ id, used, agentActive })),
+    [{ id: "primary", used: false, agentActive: false }]);
+  await nav.pool.navigate("");
+  assert.equal(nav.pool.getState().slots[0].used, true, "navigation marks the active slot used");
+
+  const url = harness();
+  assert.equal(url.pool.getState().slots[0].used, false);
+  url.adapters.get("primary").current.url = "https://direct.example/";
+  assert.equal(url.pool.getState().slots[0].used, true, "non-empty page state marks the slot used");
+
+  const { pool } = harness();
+  pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const run = pool.bind("run-a", { sessionId: "sa", label: "A" });
+  let slot = pool.getState().slots.find(({ id }) => id === "primary");
+  assert.deepEqual([slot.used, slot.agentActive], [false, false]);
+  await run.execute("browserState", {}, allow);
+  slot = pool.getState().slots.find(({ id }) => id === "primary");
+  assert.deepEqual([slot.used, slot.agentActive], [true, true]);
+  run.end();
+  slot = pool.getState().slots.find(({ id }) => id === "primary");
+  assert.deepEqual([slot.used, slot.agentActive], [true, false]);
+});
+
+test("used primary and run slots keep their chat identity and idle slots are reused or reaped", async () => {
+  const { pool, adapters } = harness();
+  pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const a = pool.bind("run-a", { sessionId: "sa", label: "Chat A" });
+  await a.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  a.end();
+  let slots = pool.getState().slots;
+  assert.deepEqual(slots.find(({ id }) => id === "primary").label, "Chat A");
+  assert.equal(slots.find(({ id }) => id === "primary").sessionId, "sa");
+
+  const b = pool.bind("run-b", { sessionId: "sb", label: "Chat B" });
+  assert.equal(b.slotId, "run:run-b", "a different chat does not steal the used idle primary");
+  await b.execute("browserNavigate", { url: "https://b.example/" }, allow);
+  b.end();
+  assert.ok(!adapters.get("run:run-b").destroyed, "a used idle background run stays open");
+
+  pool.selectSlot("run:run-b");
+  assert.deepEqual(
+    (({ label, sessionId, used }) => [label, sessionId, used])(pool.getState().slots.find(({ id }) => id === "primary")),
+    ["Chat A", "sa", true]);
+  pool.selectSlot("primary");
+  assert.deepEqual(
+    (({ label, sessionId, used }) => [label, sessionId, used])(pool.getState().slots.find(({ id }) => id === "run:run-b")),
+    ["Chat B", "sb", true]);
+
+  const followPrimary = pool.bind("run-a2", { sessionId: "sa", label: "Chat A again" });
+  assert.equal(followPrimary.slotId, "primary", "a follow-up run reuses its chat's idle primary");
+  assert.equal(adapters.get("primary").current.url, "https://a.example/");
+  followPrimary.end();
+  const followRun = pool.bind("run-b2", { sessionId: "sb", label: "Chat B again" });
+  assert.equal(followRun.slotId, "run:run-b", "a follow-up run reuses its chat's idle run slot");
+  followRun.end();
+  const other = pool.bind("run-c", { sessionId: "sc" });
+  assert.equal(other.slotId, "run:run-c");
+  other.end();
+});
+
+test("closeSlot closes an idle used run slot and maxSlots 1 or full capacity can share the primary", async () => {
+  const close = harness();
+  close.pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const a = close.pool.bind("run-a", { sessionId: "sa" });
+  await a.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  a.end();
+  const b = close.pool.bind("run-b", { sessionId: "sb" });
+  await b.execute("browserNavigate", { url: "https://b.example/" }, allow);
+  b.end();
+  assert.ok(!close.adapters.get("run:run-b").destroyed);
+  const state = close.pool.closeSlot("run:run-b");
+  assert.ok(close.adapters.get("run:run-b").destroyed, "an idle used run slot can be closed");
+  assert.deepEqual(state.slots.map(({ id }) => id), ["primary"]);
+  assert.equal(state.activeSlotId, "primary");
+
+  const single = harness({ maxSlots: 1 });
+  single.pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const one = single.pool.bind("run-one", { sessionId: "s-one" });
+  await one.execute("browserNavigate", { url: "https://one.example/" }, allow);
+  one.end();
+  assert.equal(single.pool.bind("run-two", { sessionId: "s-two" }).slotId, "primary", "maxSlots 1 shares the primary");
+
+  const full = harness({ maxSlots: 2 });
+  full.pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const first = full.pool.bind("run-first", { sessionId: "s-first" });
+  await first.execute("browserNavigate", { url: "https://first.example/" }, allow);
+  first.end();
+  const running = full.pool.bind("run-running", { sessionId: "s-running" });
+  const fallback = full.pool.bind("run-fallback", { sessionId: "s-fallback" });
+  assert.equal(fallback.slotId, "primary", "at full capacity an idle primary is the fallback");
+  assert.equal(full.pool.size, 2);
+  running.end();
+  fallback.end();
+});
+
+test("reapIdle reclaims the oldest background idle run slot at maxSlots", async () => {
+  let now = 1000;
+  const { pool, adapters } = harness({ maxSlots: 3, now: () => now });
+  pool.show({ x: 0, y: 0, width: 800, height: 600 });
+  const a = pool.bind("run-a", { sessionId: "sa" });
+  await a.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  a.end();
+  now = 2000;
+  const b = pool.bind("run-b", { sessionId: "sb" });
+  await b.execute("browserNavigate", { url: "https://b.example/" }, allow);
+  now = 3000;
+  b.end();
+  now = 4000;
+  const c = pool.bind("run-c", { sessionId: "sc" });
+  await c.execute("browserNavigate", { url: "https://c.example/" }, allow);
+  now = 5000;
+  c.end();
+  now = 6000;
+  const d = pool.bind("run-d", { sessionId: "sd" });
+  assert.equal(d.slotId, "run:run-d");
+  assert.ok(adapters.get("run:run-b").destroyed, "the oldest background idle run slot is reaped");
+  assert.ok(!adapters.get("run:run-c").destroyed);
+  assert.deepEqual(pool.getState().slots.map(({ id }) => id), ["primary", "run:run-c", "run:run-d"]);
+  d.end();
+});
+
+test("non-browser runs restore a pre-loaded primary owner, ignore about:blank and guard destroyed navigate", async () => {
+  const manual = harness();
+  await manual.pool.navigate("https://manual.example/");
+  const idleChat = manual.pool.bind("run-idle", { sessionId: "s-idle", label: "2+2?" });
+  assert.equal(idleChat.slotId, "primary");
+  assert.equal(manual.pool.getState().slots[0].used, false, "unowned pre-loaded primary is not marked used by an unrelated non-browser run");
+  idleChat.end();
+  let primary = manual.pool.getState().slots[0];
+  assert.deepEqual([primary.sessionId, primary.label, primary.used], [null, "Browser", true]);
+
+  const capped = harness({ maxSlots: 1 });
+  const chatA = capped.pool.bind("run-a", { sessionId: "sa", label: "Chat A" });
+  await chatA.execute("browserNavigate", { url: "https://a.example/" }, allow);
+  chatA.end();
+  const chatB = capped.pool.bind("run-b", { sessionId: "sb", label: "Chat B" });
+  assert.equal(chatB.slotId, "primary");
+  chatB.end();
+  primary = capped.pool.getState().slots[0];
+  assert.deepEqual([primary.sessionId, primary.label, primary.used], ["sa", "Chat A", true]);
+
+  const blank = harness();
+  blank.pool.getState();
+  blank.adapters.get("primary").current.url = "about:blank";
+  assert.equal(blank.pool.getState().slots[0].used, false, "about:blank does not count as page content");
+
+  let finishNav;
+  const asyncNav = harness();
+  const slotA = asyncNav.pool.bind("run-a", { sessionId: "sa" });
+  const slotB = asyncNav.pool.bind("run-b", { sessionId: "sb" });
+  await slotB.execute("browserState", {}, allow);
+  asyncNav.pool.selectSlot(slotB.slotId);
+  asyncNav.adapters.get(slotB.slotId).navigate = () => new Promise((resolve) => { finishNav = resolve; });
+  const navPromise = asyncNav.pool.navigate("https://slow.example/");
+  slotB.end();
+  asyncNav.pool.closeSlot(slotB.slotId);
+  finishNav();
+  const after = await navPromise;
+  assert.equal(after.activeSlotId, "primary");
+  assert.equal(asyncNav.adapters.get(slotB.slotId).destroyed, true);
+  slotA.end();
 });

@@ -615,11 +615,15 @@ All methods return Promises. A rejection carries an `Error` whose message is sui
 | `back()` / `forward()` | `BrowserState` | Does nothing when not possible. |
 | `reload()` | `BrowserState` | Does nothing before the first navigation. |
 | `getState()` | `BrowserState` | Current snapshot. |
-| `select(slotId)` | `BrowserState` | Show another slot from `state.slots` (`slotId`: string, 1–128 characters). Leaving an idle run slot (`runId: null`) closes it. Rejects with "Browser session not found." for an unknown slot. |
+| `select(slotId)` | `BrowserState` | Show another slot from `state.slots` (`slotId`: string, 1–128 characters). Leaving an unused idle run slot closes it. Rejects with "Browser session not found." for an unknown slot. |
 | `closeSlot(slotId)` | `BrowserState` | Close an idle run slot. Rejects for `"primary"` and for a slot whose conversation is still running. If it was shown, the primary is shown instead. |
 | `onState(callback)` | unsubscribe function | `callback(state: BrowserState)` on every change: loading, navigation, title, errors, show/hide. Call the returned function to remove the listener. |
 
 Navigation, history and reload act on the active slot.
+
+The **Full screen browser** button expands the workbench to fill the app window and hides the splitter. Toggle it again, press Escape, switch tabs or close the workbench to restore the previous width. The address field, dialogs, menus and open sidebar handle Escape first.
+
+Opening a saved chat selects its browser once the slot has been used, is loading a page or has an active agent. A manual browser tab choice survives page updates until the chat, slot or run changes. New Chat leaves the selected browser alone.
 
 IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`.
 
@@ -651,6 +655,8 @@ interface BrowserSlot {
   title: string;
   loading: boolean;
   active: boolean;
+  used: boolean;
+  agentActive: boolean;
 }
 interface BrowserBounds { x: number; y: number; width: number; height: number }
 ```

@@ -14,6 +14,8 @@
     <defs>
       <!-- Semantic icon map. Tabler Icons v3.58.0 (MIT), docs/tabler-icons-LICENSE.
            data-tabler identifies the upstream file. Invisible bounds omitted. -->
+      <symbol id="i-maximize" data-tabler="outline/arrows-maximize" viewBox="0 0 24 24"><path d="M16 4l4 0l0 4" /><path d="M14 10l6 -6" /><path d="M8 20l-4 0l0 -4" /><path d="M4 20l6 -6" /><path d="M16 20l4 0l0 -4" /><path d="M14 14l6 6" /><path d="M8 4l-4 0l0 4" /><path d="M4 4l6 6" /></symbol>
+      <symbol id="i-minimize" data-tabler="outline/arrows-minimize" viewBox="0 0 24 24"><path d="M5 9l4 0l0 -4" /><path d="M3 3l6 6" /><path d="M5 15l4 0l0 4" /><path d="M3 21l6 -6" /><path d="M19 9l-4 0l0 -4" /><path d="M15 9l6 -6" /><path d="M19 15l-4 0l0 4" /><path d="M15 15l6 6" /></symbol>
       <symbol id="i-copy" data-tabler="outline/copy" viewBox="0 0 24 24"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667l0 -8.666" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol>
       <symbol id="i-edit" data-tabler="outline/pencil" viewBox="0 0 24 24"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" /><path d="M13.5 6.5l4 4" /></symbol>
       <symbol id="i-fork" data-tabler="outline/git-branch" viewBox="0 0 24 24"><path d="M5 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M5 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M15 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M7 8l0 8" /><path d="M9 18h6a2 2 0 0 0 2 -2v-5" /><path d="M14 14l3 -3l3 3" /></symbol>
@@ -534,7 +536,7 @@ SOFTWARE.</pre>
                 <div class="fields">
                   <label>Default provider<select name="provider" id="default-provider"></select></label>
                   <label>Default model<select name="model" id="default-model"></select></label>
-                  <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="50"></label>
+                  <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="Unlimited"></label>
                   <label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label>
                 </div>
                 <div class="row-actions">
@@ -717,7 +719,8 @@ SOFTWARE.</pre>
           <button type="button" class="icon" id="browser-forward" title="Forward" aria-label="Forward"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
           <button type="button" class="icon" id="browser-reload" title="Reload" aria-label="Reload"><svg class="icon-svg" aria-hidden="true"><use href="#i-regenerate"></use></svg></button>
           <input id="browser-url" aria-label="Address" placeholder="Enter a URL or localhost:port" maxlength="8192" autocomplete="off" spellcheck="false" required>
-          <button class="icon" aria-label="Go" title="Go"><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
+          <button type="submit" class="icon" id="browser-go" aria-label="Go" title="Go"><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
+          <button type="button" class="icon" id="browser-fullscreen" title="Full screen browser" aria-label="Full screen browser" aria-pressed="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-maximize"></use></svg></button>
         </form>
         <div id="browser-status" role="status"></div>
         <div id="browser-agent" class="browser-agent" hidden>

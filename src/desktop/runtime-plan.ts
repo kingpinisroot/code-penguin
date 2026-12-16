@@ -111,6 +111,19 @@ export function providerModels(config: PenguinConfig, prefs: DesktopPreferences)
   return models;
 }
 
+export function parseRuntimeSelection(value: unknown): RuntimeSelection {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new RequestError(400, "Choose a valid runtime model and reasoning effort.");
+  }
+  const { model, effort } = value as Record<string, unknown>;
+  if (typeof model !== "string" || model.length > 200 ||
+      /[\x00-\x1f\x7f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(model) ||
+      typeof effort !== "string" || !/^[a-zA-Z0-9_.-]{1,80}$/.test(effort)) {
+    throw new RequestError(400, "Choose a valid runtime model and reasoning effort.");
+  }
+  return { model, effort };
+}
+
 export async function planRuntimeTurn(context: {
   runtime: AgentRuntime; input: Record<string, unknown>; config: PenguinConfig; runPrefs: DesktopPreferences;
   savedChat: ChatSettings; requestedSession?: Session; runWorkspace: string; workspaceSelected: boolean;
@@ -121,14 +134,9 @@ export async function planRuntimeTurn(context: {
     penguinHome, sharedFlags, attachments, readOnlyCommand, isChatRun, key } = context;
   let runtimeSelection: RuntimeSelection | undefined;
   if (runtime.session === "vendor") {
-    runtimeSelection = savedChat.runtimeSelection;
+    runtimeSelection = savedChat.runtimeSelection ?? undefined;
     if (input.runtimeSelection !== undefined) {
-      const selection = record(input.runtimeSelection);
-      if (typeof selection.model !== "string" || selection.model.length > 200 ||
-          typeof selection.effort !== "string" || !/^[a-zA-Z0-9_.-]{1,80}$/.test(selection.effort)) {
-        throw new RequestError(400, "Choose a valid runtime model and reasoning effort.");
-      }
-      runtimeSelection = { model: selection.model, effort: selection.effort };
+      runtimeSelection = parseRuntimeSelection(input.runtimeSelection);
     }
     if (!workspaceSelected || (requestedSession && requestedSession.workspace !== runWorkspace)) {
       throw new RequestError(400, "Choose the original workspace folder for this runtime conversation.");
@@ -200,9 +208,19 @@ export async function planRuntimeTurn(context: {
   const approvalFor = (current: RuntimePolicy): ApprovalMode | undefined => current === "read-only" ? "plan"
     : isApprovalMode(overrides["permission-mode"]) ? overrides["permission-mode"] : presetApproval;
   if (runtime.modelSource !== "provider") return { runtimeSelection, permissionPreset, policy, approval: approvalFor(policy) };
+  // A chat run that names both provider and model chooses them over the
+  // chat's saved model, and the choice is saved on the chat.
+  const client = isChatRun ? record(input.options ?? {}) : {};
+  const explicit = typeof client.provider === "string" && client.provider && typeof client.model === "string" && client.model
+    ? { provider: client.provider, model: client.model } : undefined;
+  if (explicit) assertModelSelection(runPrefs, explicit.provider, explicit.model);
+  // Naming the saved model again keeps its saved connection.
+  const keepsSaved = !explicit || (savedChat.model?.provider === explicit.provider && savedChat.model.model === explicit.model);
+  const savedModel = keepsSaved ? savedChat.model : undefined;
+  const persistModel = explicit ? { provider: explicit.provider, model: explicit.model } : undefined;
   let runReasoning: ReturnType<typeof reasoningStatus> | undefined;
   if (isChatRun) {
-    const selection = modelSelection(config, runPrefs, savedChat.model,
+    const selection = modelSelection(config, runPrefs, savedModel,
       typeof overrides.provider === "string" ? overrides.provider : undefined,
       typeof overrides.model === "string" ? overrides.model : undefined);
     runReasoning = reasoningStatus(selection.kind, selection.model,
@@ -211,14 +229,14 @@ export async function planRuntimeTurn(context: {
       throw new RequestError(400, `${selection.displayName} does not support ${runReasoning.selected} reasoning effort.`);
     }
   }
-  if (savedChat.model) {
-    assertModelSelection(runPrefs, savedChat.model.provider, savedChat.model.model);
-    Object.assign(overrides, savedChat.model);
+  if (savedModel) {
+    assertModelSelection(runPrefs, savedModel.provider, savedModel.model);
+    Object.assign(overrides, savedModel);
     delete overrides["base-url"];
   }
   let providerTarget: ProviderTarget | undefined;
-  if (savedChat.model?.connection) {
-    providerTarget = new ApplicationProviders(penguinHome, process.env).target(config, savedChat.model);
+  if (savedModel?.connection) {
+    providerTarget = new ApplicationProviders(penguinHome, process.env).target(config, savedModel);
   }
   const selection = overrides.provider ?? runPrefs.defaults?.provider;
   const selected = runPrefs.providers?.find((item) => item.id === selection);
@@ -239,5 +257,6 @@ export async function planRuntimeTurn(context: {
     argv.push(`--${flag}=${value}`);
   }
 
-  return { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval: approvalFor(policy) };
+  return { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval: approvalFor(policy),
+    persistModel };
 }

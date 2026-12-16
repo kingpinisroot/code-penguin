@@ -79,7 +79,12 @@ export interface AgentLoopOptions {
   model?: string;
   sources?: AgentSource[];
   memoryDirectory?: string;
-  /** Model turns per segment, an application safety bound (default 50). */
+  /**
+   * Model turns per segment, an optional application safety bound. When
+   * omitted, no artificial turn limit applies: the run continues until the
+   * model finishes, the response is truncated, an error occurs or the signal
+   * aborts it.
+   */
   maxTurns?: number;
   /**
    * Automatic continuation when a segment reaches `maxTurns` (default 0: stop).
@@ -362,13 +367,16 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   if (!opts.prompt.trim() && !opts.attachments?.length && history.length === 0) {
     throw new Error("AgentLoop: a prompt or prior history is required");
   }
-  const requestedTurns = opts.maxTurns ?? 50;
-  if (!Number.isFinite(requestedTurns)) throw new Error("AgentLoop: maxTurns must be finite");
-  const maxTurns = Math.max(1, Math.floor(requestedTurns));
+  let maxTurns = 0;
+  let turnLimit = Infinity;
+  if (opts.maxTurns !== undefined) {
+    if (!Number.isFinite(opts.maxTurns)) throw new Error("AgentLoop: maxTurns must be finite");
+    maxTurns = Math.max(1, Math.floor(opts.maxTurns));
+    turnLimit = maxTurns;
+  }
   const requestedContinue = opts.autoContinue ?? 0;
   if (!Number.isFinite(requestedContinue)) throw new Error("AgentLoop: autoContinue must be finite");
   const autoContinueLimit = Math.min(MAX_AUTO_CONTINUE, Math.max(0, Math.floor(requestedContinue)));
-  let turnLimit = maxTurns;
   let autoContinued = 0;
   let skippedToolCalls = 0;
   const permissionMode = opts.permissionMode ?? "default";
@@ -554,21 +562,21 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       queue.delivered(item.id, { turn: turns + 1, eventIndex });
     }
   };
-  const turnLimitState = () => ({ turns, maxTurns: turnLimit, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
+  const turnLimitState = () => ({ turns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
   /**
    * Grant another segment at the turn limit when automatic continuation allows
    * it. Runs at a safe boundary: the proposed calls have not started yet and
    * run normally afterwards, so nothing is repeated or dropped.
    */
   const continueSegment = async (): Promise<boolean> => {
-    if (autoContinued >= autoContinueLimit || opts.signal?.aborted) return false;
+    if (!Number.isFinite(turnLimit) || autoContinued >= autoContinueLimit || opts.signal?.aborted) return false;
     autoContinued++;
     turnLimit += maxTurns;
     await emit(opts.ui, { type: "turn_limit", data: { action: "continued", ...turnLimitState() } });
     return true;
   };
   let loopFailed = false;
-  const compactionOptions = {
+  const compactionOptions: CompactionOptions = {
     prompt: opts.prompt, compactionThreshold: opts.compactionThreshold, compactionKeep: opts.compactionKeep,
     compactionTokenThreshold: opts.compactionTokenThreshold, compactionFocus: opts.compactionFocus, priorCompaction: opts.priorCompaction,
   };
@@ -596,15 +604,24 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         break;
       }
       let planned = planCompaction(messages, compactionOptions);
-      if (planned.compactedNow > compaction.droppedMessages) {
+      if (planned.compactedNow > 0) {
         // Compaction is lossy; invariant instructions are re-read from their
         // current sources instead of trusting whatever survived the window.
         const compactionSpan = telemetry.startSpan("penguin.compaction", { "penguin.turn": turns }, runSpan);
         compaction.passes++;
-        compaction.droppedMessages = planned.compactedNow;
         const reloaded = await reloadInvariants().catch(() => [] as string[]);
         compaction.reloads++;
         planned = planCompaction(messages, compactionOptions);
+        compaction.droppedMessages += planned.compactedNow;
+        // Shrink messages in place so long unlimited runs neither re-compact every
+        // turn nor retain dropped tool outputs and inline images in memory.
+        const system = messages.filter((message) => message.role === "system");
+        const keptNonSystem = planned.messages.filter((message) => message.role !== "system");
+        messages.splice(0, messages.length, ...system, ...keptNonSystem);
+        compactionOptions.priorCompaction = {
+          droppedMessages: planned.dropped,
+          focus: compactionOptions.compactionFocus ?? compactionOptions.priorCompaction?.focus,
+        };
         compactionSpan.setAttributes({ "penguin.compaction.dropped": planned.dropped, "penguin.compaction.kept": planned.kept,
           "penguin.compaction.reloaded": reloaded.length });
         compactionSpan.end();
@@ -818,7 +835,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     compaction,
     ...(lastRateLimits ? { rateLimits: lastRateLimits } : {}),
     activeRules: selectedRules.inline.map((rule) => rule.id),
-    turnLimit: { segmentTurns: maxTurns, maxTurns: turnLimit, autoContinued, autoContinueLimit,
+    turnLimit: { segmentTurns: maxTurns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, autoContinued, autoContinueLimit,
       reached: stopReason === "max-turns", skippedToolCalls },
     durationMs: Date.now() - startedAt,
     ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };

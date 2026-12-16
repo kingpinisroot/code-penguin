@@ -6,14 +6,36 @@ The renderer shows this notice for `result.stopReason === "max-turns"`. Two sour
 
 | Source | Limit | Kind |
 | --- | --- | --- |
-| Penguin (native runtime) | `maxTurns` model requests per run: `--max-turns`, `penguin.json` `maxTurns`, or desktop `defaults.maxTurns`. Default 50, allowed 1–500. | **Application safety bound** in `src/core/loop.ts`. Its only job is to stop runaway tool loops. |
+| Penguin (native runtime) | Optional `maxTurns` model requests per run: `--max-turns`, `penguin.json` `maxTurns`, or desktop `defaults.maxTurns`. **Unlimited by default**; an explicit limit is 1–500. | **Opt-in application safety bound** in `src/core/loop.ts`. Its only job is to stop runaway tool loops. |
 | Antigravity runtime | ACP stop reason `max_turn_requests` | **Vendor (provider) limit**. Penguin cannot change it. |
 
 Neither source is a model context limit. A context overflow is a provider
 rejection of the request. It appears as a failed run with `limit.kind: "context"`
 (see below).
 
-## Behaviour at the native limit
+## Default: no native limit
+
+Unless a limit is configured, a native run has no artificial turn limit. It
+runs until the model gives a final answer, the response is truncated, an error
+occurs or the run is stopped (abort signal). It never ends with
+`stopReason: "max-turns"`, emits no `turn_limit` events, and its result reports
+`turnLimit: { segmentTurns: 0, maxTurns: 0, autoContinued: 0, … reached: false }`
+(`0` means "no limit"). `autoContinue` has no effect without a limit.
+
+A limit applies only when one of these sets it, the first one present winning:
+
+- a per-run `options: { "max-turns": "n" }` on `POST /api/run`,
+- desktop `defaults.maxTurns` (a string; empty means unset),
+- `--max-turns <n>` on the CLI (1–500),
+- `"maxTurns": n` in `penguin.json` (1–500).
+
+`bootstrap.defaults.maxTurns` is the saved desktop value, else the configured
+`penguin.json` value, else `""` (unlimited). The desktop omits `--max-turns`
+when the value is empty. Helper agents keep their own bounded budgets
+(built-in helpers, the orchestrator and reviews set explicit limits; the
+`task` tool caps a helper at 20 turns).
+
+## Behaviour at a configured native limit
 
 The limit is checked after the model has proposed tool calls and before they
 run. That point is a safe boundary: no provider call or tool is in progress.

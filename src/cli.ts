@@ -226,6 +226,8 @@ export interface MainOptions {
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
     persistReasoning?: boolean;
+    /** The chat's explicitly chosen model, saved on the session when it changes. */
+    persistModel?: { provider: string; model: string };
     /** Desktop permission preset to record on this chat. */
     permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
     initialTool?: ProviderToolCall;
@@ -371,7 +373,7 @@ export const HELP_TEXT = [
   "  --base-url <url>            OpenAI-compatible/Anthropic endpoint",
   "  --permission-mode <mode>    default | plan | accept-edits | bypass",
   "  --sandbox <mode>            off | read-only | workspace-write",
-  "  --max-turns <n>             Maximum model requests per run (default 50)",
+  "  --max-turns <n>             Maximum model requests per run (1-500; default: unlimited)",
   "  --auto-continue <n>         Continue automatically up to n times at the turn limit (0-10, default 0)",
   "  --max-tokens <n>            Completion budget per model request (1-1000000; default: model.maxTokens, else provider default)",
   "  --allowed-tools <list>      Comma-separated tool allowlist",
@@ -942,7 +944,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     await ctx.desktop?.onSession?.(sessionCtx.session.id);
     const reasoning = ctx.desktop?.reasoning;
     const preset = ctx.desktop?.permissionPreset;
+    const persistModel = ctx.desktop?.persistModel;
     const chatSettingsUpdate = {
+      ...(persistModel && (persistModel.provider !== savedChat.model?.provider || persistModel.model !== savedChat.model?.model)
+        ? { model: { provider: persistModel.provider, model: persistModel.model } } : {}),
       ...(ctx.desktop?.persistReasoning && reasoning && reasoning !== savedChat.reasoning ? { reasoning } : {}),
       ...(preset && preset !== savedChat.permissionPreset ? { permissionPreset: preset } : {}),
     };
@@ -950,7 +955,14 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       await appendSessionEvent(sessionCtx.session, { type: "meta", chatSettings: chatSettingsUpdate });
     }
   }
-  const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", config.maxTurns ?? 50, 1, 500);
+  // No turn limit unless --max-turns or penguin.json "maxTurns" sets one.
+  let maxTurns: number | undefined = config.maxTurns;
+  if (ctx.flags["max-turns"] !== undefined) {
+    if (typeof ctx.flags["max-turns"] !== "string") {
+      throw new Error("--max-turns must be an integer between 1 and 500");
+    }
+    maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 0, 1, 500);
+  }
   const autoContinue = parseIntegerFlag(ctx.flags, "auto-continue", config.autoContinue ?? 0, 0, 10);
   // An explicit flag applies to every route; configured budgets travel with their provider targets.
   const maxTokens = maxTokensFlag(ctx.flags);

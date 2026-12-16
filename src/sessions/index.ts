@@ -39,7 +39,8 @@ export interface ChatSettings {
   /** Desktop permission preset chosen for this chat. */
   permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
   compact?: boolean;
-  runtimeSelection?: RuntimeSelection;
+  /** The external runtime's model and effort; `null` clears an earlier choice. */
+  runtimeSelection?: RuntimeSelection | null;
   runtimeConfiguration?: RuntimeConfiguration;
   /** Focus instructions recorded in compaction markers for this chat. */
   compactFocus?: string | null;

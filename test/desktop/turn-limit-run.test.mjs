@@ -119,3 +119,19 @@ test("a provider context rejection is reported as a non-continuable limit", { ti
   assert.deepEqual(result.limit, { kind: "context", source: "provider", continuable: false });
   assert.match(events.find(({ type }) => type === "error").data, /maximum context length/);
 });
+
+test("no configured turn limit bootstraps empty and a run past 50 turns completes", { timeout: 60_000 }, async (t) => {
+  const { fake, run, get } = await desktop(t);
+  const boot = await get("/api/bootstrap");
+  assert.equal(boot.defaults.maxTurns, "");
+
+  for (let turn = 1; turn <= 51; turn++) fake.script.push({ toolCalls: [[`c${turn}`, "listFiles", { path: "." }]] });
+  fake.script.push({ content: "Finished after 51 tool turns." });
+  const events = await run({ prompt: "long unlimited run" });
+  assert.equal(fake.requests.length, 52);
+  const result = finalResult(events);
+  assert.equal(result.stopReason, "complete");
+  assert.equal(result.limit, undefined);
+  assert.deepEqual(events.filter(({ type }) => type === "turn_limit"), []);
+  assert.ok(events.some(({ type, data }) => type === "message" && data.role === "assistant" && data.content === "Finished after 51 tool turns."));
+});

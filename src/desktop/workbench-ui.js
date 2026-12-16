@@ -54,6 +54,8 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   const docs = mountDocuments({ $, el, button, icon, request, markdown, notice, reveal, ...documents });
   const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
   let active = "files";
+  let fullscreen = false;
+  const fullscreenButton = $("browser-fullscreen");
   let project, stopWatch;
   const closeQuickOpen = quickOpen({ $, el, request, choose: openFile, currentProject: () => project });
   function openFile(path, deleted = false) {
@@ -83,8 +85,34 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   }
   window.addEventListener("pagehide", () => { stopWatch?.(); views.files.reset(); });
 
+  function setBrowserFullscreen(on) {
+    fullscreen = Boolean(on);
+    panel.classList.toggle("browser-fullscreen", fullscreen);
+    fullscreenButton.ariaPressed = String(fullscreen);
+    fullscreenButton.title = fullscreenButton.ariaLabel = fullscreen ? "Exit full screen" : "Full screen browser";
+    fullscreenButton.querySelector("use").setAttribute("href", fullscreen ? "#i-minimize" : "#i-maximize");
+    if (fullscreen && active !== "browser") activate("browser");
+    else browser.layout();
+  }
+  fullscreenButton.onclick = () => setBrowserFullscreen(!fullscreen);
+  if ($("composer")?.parentElement) {
+    new MutationObserver(() => {
+      if (fullscreen && ($("approval")?.childElementCount ?? 0) > 0) setBrowserFullscreen(false);
+    }).observe($("composer").parentElement, { subtree: true, childList: true });
+  }
+  // Check before the address field blurs or the app dismisses an open menu.
+  document.addEventListener("keydown", (event) => {
+    if (!fullscreen || event.key !== "Escape" || document.activeElement === $("browser-url") ||
+        $("sidebar").classList.contains("open") || transientMenus.some(menu => menu.open) ||
+        document.querySelector("dialog[open], details.session-menu[open], details.artifact-menu[open]")) return;
+    event.preventDefault();
+    setBrowserFullscreen(false);
+    fullscreenButton.focus();
+  }, true);
+
   function activate(name) {
     active = name;
+    if (fullscreen && name !== "browser") setBrowserFullscreen(false);
     for (const tab of tabs) {
       const selected = tab.id === `tab-${name}`;
       tab.ariaSelected = String(selected);
@@ -109,6 +137,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     toggle.ariaExpanded = String(open);
     if (open) activate(active);
     else {
+      if (fullscreen) setBrowserFullscreen(false);
       sidechat.visible(false);
       views.files.release();
       browser.layout();
@@ -458,6 +487,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     artifact: review.artifact,
     withMenu: browser.withMenu,
     browserRun: browser.runStarted,
+    exitBrowserFullscreen() { if (fullscreen) setBrowserFullscreen(false); },
   };
 }
 
@@ -523,6 +553,9 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
     return { layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {} };
   }
   let lastState, currentSessionId;
+  const slotEligible = (slot) => Boolean(slot && (slot.used !== false || slot.agentActive || slot.url || slot.loading));
+  const chatSlot = (state) => currentSessionId && Array.isArray(state?.slots)
+    ? state.slots.find(slot => slot.sessionId === currentSessionId && slotEligible(slot)) : undefined;
   function renderSlots(state) {
     const hadFocus = slots.contains(document.activeElement);
     slots.hidden = !Array.isArray(state.slots) || state.slots.length <= 1;
@@ -573,7 +606,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
     if (hadFocus && !slots.contains(document.activeElement)) selected?.focus();
     if (state.activeSlotId !== lastState?.activeSlotId) selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
-  // Move focus only. Activating a different tab can close an idle session.
+  // Move focus only. Activating a different tab can close an unused idle session.
   slots.onkeydown = (event) => {
     const tabs = [...slots.querySelectorAll(".browser-slot")];
     const index = tabs.indexOf(event.target);
@@ -635,7 +668,15 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   }
   function update(state) {
     renderSlots(state);
-    lastState = state;
+    const match = chatSlot(state);
+    const prevMatch = chatSlot(lastState);
+    // Keep an explicit tab choice until this chat gains a browser or changes runs.
+    lastState = { activeSlotId: state.activeSlotId,
+      slots: Array.isArray(state.slots) ? state.slots.map(slot => ({ ...slot })) : [] };
+    if (match && match.id !== state.activeSlotId && bridge.select &&
+        (!prevMatch || prevMatch.id !== match.id || (Boolean(match.runId) && prevMatch.runId !== match.runId))) {
+      void invoke("select", match.id);
+    }
     if (document.activeElement !== url && (state.url !== currentUrl || state.loading)) url.value = state.url;
     currentUrl = state.url;
     $("browser-back").disabled = !state.canGoBack;
@@ -688,8 +729,9 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   }
   function covered() {
     return nativeMenu || document.hidden || $("workbench").hidden || $("panel-browser").hidden ||
-      $("workbench").classList.contains("resizing") || $("dialog").open || $("quick-dialog").open || $("sidebar").classList.contains("open") ||
-      menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], #alert:not([hidden])");
+      $("workbench").classList.contains("resizing") || Boolean(document.querySelector("dialog[open]")) || $("sidebar").classList.contains("open") ||
+      menus.some((menu) => menu.open) || paletteOverlapsBrowser() || document.querySelector("details.session-menu[open], #alert:not([hidden])") ||
+      ((innerWidth <= 1024 || $("workbench").classList.contains("browser-fullscreen")) && ($("approval")?.childElementCount ?? 0) > 0);
   }
   function hide() {
     if (!showing) return;
@@ -726,9 +768,10 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  for (const node of [...menus, $("dialog"), $("quick-dialog"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("alert")]) {
-    observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
+  for (const node of [...menus, $("dialog"), $("quick-dialog"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("alert")]) {
+    if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
+  if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });
   observer.observe($("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
   document.addEventListener("visibilitychange", layout);
   window.addEventListener("pagehide", () => {
@@ -742,7 +785,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
       const changed = sessionId !== currentSessionId;
       currentSessionId = sessionId;
       if (!changed || !sessionId || !bridge.select || !Array.isArray(lastState?.slots)) return;
-      const match = lastState.slots.find(slot => slot.sessionId === sessionId);
+      const match = chatSlot(lastState);
       if (match && match.id !== lastState.activeSlotId) void invoke("select", match.id);
     },
     /** Say when a run cannot use this browser (the `started` event's `browser` field). */

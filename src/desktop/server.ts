@@ -58,7 +58,7 @@ import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, git
   resolveWorkspaceEntry, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
-  providerModels, planRuntimeTurn } from "./runtime-plan.js";
+  parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
 import { desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
 import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
@@ -1630,7 +1630,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           permission: resolvedPermission.approval,
           sandbox: resolvedPermission.shell,
           customSandbox: permissionFallbackShell.shell,
-          maxTurns: prefs.defaults?.maxTurns || String(config.maxTurns ?? 50),
+          maxTurns: prefs.defaults?.maxTurns || (config.maxTurns !== undefined ? String(config.maxTurns) : ""),
           autoContinue: prefs.defaults?.autoContinue || String(config.autoContinue ?? 0),
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
         },
@@ -2036,27 +2036,45 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if ((request.method === "DELETE" || request.method === "PATCH") && modelSelectionRoute) {
       const selection = request.method === "PATCH" ? await bodyOf(request) : undefined;
       sessionGuard(modelSelectionRoute[1]);
+      let payload: { model: ChatSettings["model"] } | { runtimeSelection: ChatSettings["runtimeSelection"] };
       deleting = true;
       try {
         const release = await claimSession(modelSelectionRoute[1], randomUUID());
         try {
           const session = await sessionById(modelSelectionRoute[1]);
-          if (session.runtimeSegments.at(-1)?.runtime !== defaultRuntime.id) {
+          const activeRuntimeId = session.runtimeSegments.at(-1)?.runtime ?? defaultRuntime.id;
+          const activeRuntime = runtimeFor(activeRuntimeId);
+          if (activeRuntimeId === defaultRuntime.id) {
+            // Penguin chats save a provider model; a vendor selection belongs to another runtime.
+            if (selection && "runtimeSelection" in selection) {
+              throw new RequestError(400, "Choose a model from the active runtime.");
+            }
+            let model: ChatSettings["model"] = null;
+            if (selection) {
+              if (typeof selection.provider !== "string" || typeof selection.model !== "string") {
+                throw new RequestError(400, "Choose a provider and model.");
+              }
+              const { runPrefs } = chatContext(undefined, session);
+              assertModelSelection(runPrefs, selection.provider, selection.model);
+              model = { provider: selection.provider, model: selection.model };
+            }
+            await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
+            payload = { model };
+          } else if (activeRuntime?.session === "vendor") {
+            // External runtimes save their own model and reasoning effort.
+            let runtimeSelection: ChatSettings["runtimeSelection"] = null;
+            if (selection) {
+              if (!("runtimeSelection" in selection)) throw new RequestError(400, "Choose a model from the active runtime.");
+              runtimeSelection = parseRuntimeSelection(selection.runtimeSelection);
+            }
+            await appendSessionEvent(session, { type: "meta", chatSettings: { runtimeSelection } });
+            payload = { runtimeSelection };
+          } else {
             throw new RequestError(400, "Choose a model from the active runtime.");
           }
-          let model: ChatSettings["model"] = null;
-          if (selection) {
-            if (typeof selection.provider !== "string" || typeof selection.model !== "string") {
-              throw new RequestError(400, "Choose a provider and model.");
-            }
-            const { runPrefs } = chatContext(undefined, session);
-            assertModelSelection(runPrefs, selection.provider, selection.model);
-            model = { provider: selection.provider, model: selection.model };
-          }
-          await appendSessionEvent(session, { type: "meta", chatSettings: { model } });
-          json(response, { model });
         } finally { await release(); }
       } finally { deleting = false; }
+      json(response, payload);
       return;
     }
     const subagentRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/subagents\/([^/]{1,1024})$/i);
@@ -2496,7 +2514,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const attachments = [...new Map([
       ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
     ].map((source) => [source.path, source])).values()];
-    const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval } =
+    const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval, persistModel } =
       await planRuntimeTurn({ runtime, input: planInput, config, runPrefs, savedChat, requestedSession, runWorkspace,
         workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags, attachments, readOnlyCommand, isChatRun,
         key: settings.preferences?.key });
@@ -2818,7 +2836,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         canEdit, interact, approve,
         native: argv && { argv, desktop: {
           capabilityIds, agents, tool, continueSession, command, regenerateAt, initialTool, permissionPreset,
-          reasoning: runReasoning?.effective, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
+          reasoning: runReasoning?.effective, persistModel, persistReasoning: input.persistReasoning === true && input.reasoning !== undefined,
           requireReasoningEffort: runReasoning?.effective !== "default", listTools: pathname === "/api/tools", mcpProbe,
           providerTarget, fallbackTargets: desktopFallbacks(runPrefs, providerTarget, settings.preferences?.key),
           providerName: selected?.label, overrides: { ...runOverrides, skills: config.skills, mcpServers: mcp.local },
