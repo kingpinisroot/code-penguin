@@ -13,6 +13,7 @@ export const GUIDANCE_LIMITS = Object.freeze({
 });
 
 export type GuidanceStatus = "queued" | "delivered" | "cancelled" | "not_delivered";
+export type GuidancePriority = "queue" | "steer";
 
 /** Why the run stopped accepting guidance. */
 export type GuidanceCloseReason = "completed" | "max_turns" | "truncated" | "failed" | "stopped";
@@ -25,6 +26,8 @@ export interface GuidanceUpdate {
   text?: string;
   /** Queued: 1-based position among pending items. */
   position?: number;
+  /** Present when submitted in active-turn steering mode. */
+  priority?: GuidancePriority;
   /** Delivered: the model turn (1-based, within this run) that receives it first. */
   turn?: number;
   /** Delivered: index of the persisted user event, when the run has a session. */
@@ -33,7 +36,7 @@ export interface GuidanceUpdate {
   reason?: "user" | "run_stopped" | "run_completed" | "max_turns" | "truncated" | "run_failed";
 }
 
-export interface GuidanceItem { id: string; text: string; submittedAt: number }
+export interface GuidanceItem { id: string; text: string; submittedAt: number; priority?: GuidancePriority }
 
 export type GuidanceSubmission =
   | { accepted: true; id: string; position: number }
@@ -45,6 +48,8 @@ export type GuidanceCancellation = "cancelled" | "unknown" | "delivering" | "del
 export interface GuidanceSource {
   /** True when undelivered guidance is waiting. */
   hasPending(): boolean;
+  /** True when urgent steering guidance asks to redirect before remaining tool calls start. */
+  hasSteerPending?(): boolean;
   /** Remove and return waiting guidance in submission order. */
   take(): GuidanceItem[];
   /** Report an item from take() as committed to the conversation. */
@@ -69,16 +74,16 @@ export class GuidanceQueue implements GuidanceSource {
 
   get closed(): boolean { return this.closedReason !== undefined; }
 
-  submit(input: unknown): GuidanceSubmission {
+  submit(input: unknown, priority: GuidancePriority = "queue"): GuidanceSubmission {
     if (this.closedReason) return { accepted: false, reason: "closed" };
     if (typeof input !== "string") return { accepted: false, reason: "invalid" };
     const text = input.trim();
     if (!text || Buffer.byteLength(text) > GUIDANCE_LIMITS.textBytes) return { accepted: false, reason: "invalid" };
     if (this.waiting.length >= GUIDANCE_LIMITS.pending) return { accepted: false, reason: "full" };
-    const item = { id: this.makeId(), text, submittedAt: this.now() };
+    const item: GuidanceItem = { id: this.makeId(), text, submittedAt: this.now(), ...(priority === "steer" ? { priority } : {}) };
     this.waiting.push(item);
     const position = this.waiting.length;
-    this.emit({ id: item.id, status: "queued", text, position });
+    this.emit({ id: item.id, status: "queued", text, position, ...(priority === "steer" ? { priority } : {}) });
     return { accepted: true, id: item.id, position };
   }
 
@@ -98,6 +103,8 @@ export class GuidanceQueue implements GuidanceSource {
   }
 
   hasPending(): boolean { return !this.closedReason && this.waiting.length > 0; }
+
+  hasSteerPending(): boolean { return !this.closedReason && this.waiting.some((item) => item.priority === "steer"); }
 
   take(): GuidanceItem[] {
     if (this.closedReason) return [];

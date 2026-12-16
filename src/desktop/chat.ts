@@ -99,6 +99,12 @@ export function parseSlashPrompt(prompt: string) {
   return match && { name: match[1].toLowerCase(), args: text.slice(match[0].length).trim() };
 }
 
+export function parsePluginMention(prompt: string) {
+  const text = prompt.trimStart();
+  const match = /^@([a-z0-9][a-z0-9-]{0,62})(?=\s|$)/i.exec(text);
+  return match && { id: match[1].toLowerCase(), args: text.slice(match[0].length).trim() };
+}
+
 export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: number, hasPreviousUser: boolean) {
   if (event.type === "system" && event.runtimeHandoff) {
     return { id: `${sessionId}:${eventIndex}`, sessionId, eventIndex, role: "system" as const,

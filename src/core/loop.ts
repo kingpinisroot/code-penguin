@@ -13,7 +13,7 @@ import {
   type ProviderStatus,
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
-import type { GuidanceSource } from "./guidance.js";
+import type { GuidanceItem, GuidanceSource } from "./guidance.js";
 import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
 import { redactSecretsInString, redactUnknown } from "../sessions/index.js";
 import { attachInlineImages, type InlineImage } from "../llm/images.js";
@@ -382,6 +382,14 @@ export const LOOP_GUARD_SKIPPED_RESULT = JSON.stringify({
   guidance: "This call had no effect. Change the approach before retrying.",
 });
 
+/** Tool result recorded when urgent steering redirects before unstarted calls start. */
+export const TURN_STEERED_SKIPPED_RESULT = JSON.stringify({
+  error: "not run: user sent steering guidance before this call started",
+  notRun: true,
+  reason: "steered",
+  guidance: "This call had no effect. Follow the user's new instruction.",
+});
+
 /** Guidance the model receives after a truncated response when recovery continues the run. */
 export const TRUNCATION_RECOVERY_GUIDANCE =
   "[Recovery] Your previous response was cut off by the output token limit, so any tool calls in it were not run. " +
@@ -672,11 +680,14 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     messages.push(message);
     await opts.onMessage?.(message, { turn: turns, ...(toolResult.changes ? { changes: toolResult.changes } : {}) });
   };
+  let preTakenGuidance: GuidanceItem[] = [];
   /** Commit waiting guidance as user messages for the next model turn. */
   const deliverGuidance = async () => {
     const queue = opts.guidance;
-    if (!queue) return;
-    for (const item of queue.take()) {
+    const pendingItems = [...preTakenGuidance, ...(queue ? queue.take() : [])];
+    preTakenGuidance = [];
+    if (!queue || !pendingItems.length) return;
+    for (const item of pendingItems) {
       const message: ChatMessage = { role: "user", content: item.text };
       messages.push(message);
       const saved = await opts.onMessage?.(message, { turn: turns + 1, guidance: { id: item.id } });
@@ -828,7 +839,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         break;
       }
       // Safe boundary: no provider call or tool is running.
-      if (opts.guidance?.hasPending()) await deliverGuidance();
+      if (preTakenGuidance.length || opts.guidance?.hasPending()) await deliverGuidance();
       turns++;
       if (turns > 1 && opts.mcpManager) ({ tools, toolSpecs } = await availableTools());
       // Run compact hook before compaction
@@ -1010,7 +1021,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       }
       if (!calls.size) {
         // Guidance that arrived during the final answer gets its own model turn.
-        if (opts.guidance?.hasPending() && !opts.signal?.aborted && (turns < turnLimit || await continueSegment())) continue;
+        if ((preTakenGuidance.length || opts.guidance?.hasPending()) && !opts.signal?.aborted && (turns < turnLimit || await continueSegment())) continue;
         break;
       }
 
@@ -1037,6 +1048,15 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
           await closeCalls(skipped, TURN_PAUSED_SKIPPED_RESULT);
           stopReason = "paused";
           await emit(opts.ui, { type: "run_paused", data: { turns, skippedToolCalls: skipped.length } });
+          break;
+        }
+        // Steering guidance: take first so it cannot be cancelled after skipping, then skip unstarted calls.
+        if (opts.guidance?.hasSteerPending?.() && !opts.signal?.aborted) {
+          preTakenGuidance.push(...opts.guidance.take());
+          const skipped = pending.slice(index);
+          skippedToolCalls += skipped.length;
+          await emit(opts.ui, { type: "recovery", data: { kind: "steered", skippedToolCalls: skipped.length } });
+          await closeCalls(skipped, TURN_STEERED_SKIPPED_RESULT);
           break;
         }
         await runCall(call);
@@ -1562,7 +1582,7 @@ function helperEvent(event: UiEvent): UiEvent {
 }
 
 /** Bounds for helper-agent lifecycle events; the tool result keeps its own limits. */
-export const SUBAGENT_EVENT_LIMITS = Object.freeze({ task: 2000, summary: 4000 });
+export const SUBAGENT_EVENT_LIMITS = Object.freeze({ task: 16_000, summary: 32_000 });
 
 async function checkPermission(
   tool: string,

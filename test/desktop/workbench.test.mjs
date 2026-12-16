@@ -4423,3 +4423,177 @@ test("a newly used or attached slot switches automatically, then a manual tab ch
   assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "finishing a run must not hijack a manual tab");
   assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
 });
+
+test("plugin loaded UI, / skills vs @ plugins separation, and backtick code composer", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate('q("#plugins-catalog-tab").click()');
+  await until('q("#plugin-catalog-list button")');
+  await evaluate('q("#plugin-catalog-list button").click()');
+  await until('q("#plugin-catalog-list button")?.textContent === "View installed" && !q("#plugin-controls").disabled');
+  await evaluate('q("#plugin-catalog-list button").click()');
+  await evaluate('pluginAction("Permissions…").click()');
+  await until('q("#dialog").open');
+  await evaluate('document.querySelectorAll("#dialog [name=granted]").forEach(box => box.click()); q("#confirm").click()');
+  await until('!q("#dialog").open && !pluginAction("Enable").disabled');
+  await evaluate('pluginAction("Enable").click()');
+  await until('q("#plugin-list .status")?.textContent === "Enabled"');
+  assert.match(await evaluate('q("#alert span")?.textContent ?? ""'), /^Plugin loaded: Elephant-Goldfish Model/);
+  assert.match(await evaluate('q("#plugin-list .plugin-meta-pills")?.textContent ?? ""'), /Plugin loaded/);
+
+  await evaluate('q("[data-view=chat]").click()');
+  await until('!q("#loaded-plugins").hidden');
+  assert.match(await evaluate('q("#loaded-plugins")?.textContent ?? ""'), /Elephant-Goldfish Model/);
+
+  // "/" groups Skills before Commands.
+  await evaluate('q("#prompt").value = "/"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#slash-palette").hidden && document.querySelectorAll("#slash-palette .palette-group").length >= 2');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#slash-palette .palette-group")].map(n => n.textContent)'),
+    ["Skills", "Commands"]);
+
+  // "@" shows Plugins above Files / Conversations and @egm inserts plugin mention with command hint.
+  await evaluate('q("#prompt").value = "@egm"; q("#prompt").setSelectionRange(4, 4); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  const firstGroup = await evaluate('q("#mention-palette .palette-group")?.textContent');
+  assert.equal(firstGroup, "Plugins");
+  await evaluate('q("#mention-palette .mention-plugin").click()');
+  assert.equal(await evaluate('q("#prompt").value'), "@egm ");
+  assert.match(await evaluate('q("#command-hint")?.textContent ?? ""'), /@egm.*Runs \/egm/);
+
+  // Backticks open #code-composer; Escape leaves raw ``` without re-triggering; #insert-code indents and inserts fenced block.
+  await evaluate('q("#prompt").value = "```"; q("#prompt").setSelectionRange(3, 3); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#code-composer").hidden');
+  await evaluate('q("#code-composer-input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  assert.equal(await evaluate('q("#code-composer").hidden'), true);
+  assert.equal(await evaluate('q("#prompt").value'), "```");
+  await evaluate('q("#prompt").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('q("#code-composer").hidden'), true, "dismissed raw ``` must not immediately reopen");
+
+  await evaluate('q("#prompt").value = ""; q("#prompt").setSelectionRange(0, 0); q("#insert-code").click()');
+  await until('!q("#code-composer").hidden');
+  await evaluate(`(() => {
+    q("#code-composer-lang").value = "ts";
+    const area = q("#code-composer-input");
+    area.value = "const n = 1;";
+    area.setSelectionRange(0, 0);
+    area.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+  })()`);
+  assert.equal(await evaluate('q("#code-composer-input").value'), "  const n = 1;");
+  await evaluate('q("#code-composer-insert").click()');
+  assert.equal(await evaluate('q("#code-composer").hidden'), true);
+  assert.equal(await evaluate('q("#prompt").value'), "```ts\n  const n = 1;\n```\n");
+});
+
+test("steer mode settings, configured MCP icons, and full collapsible subagent chat", threadBrowser, async t => {
+  const saved = [];
+  let steerPayload = null;
+  let workspaceDir;
+  let defaults = { provider: "p1", model: "m1", enterToSend: true, duringRunMode: "queue", queueAfterRun: true };
+  const mcp = { supabase: { transport: "http", url: "https://mcp.supabase.com/mcp", catalogId: "supabase" } };
+  const providers = [{ id: "p1", label: "Fixture", adapter: "openai", baseUrl: "http://127.0.0.1:1/v1", models: ["m1"] }];
+  const { evaluate, until } = await threadPage(t, async (create, { workspace }) => {
+    workspaceDir = workspace;
+    await create("Autonomy & Subagents");
+  }, {
+    get: () => ({
+      projects: [{ id: "p", name: "Proj", workspace: workspaceDir, sources: [] }],
+      activeProjectId: "p",
+      providers,
+      defaults,
+      mcp,
+    }),
+    key: async () => undefined,
+    keyStorage: () => false,
+    save: async (patch) => {
+      saved.push(patch);
+      if (patch.kind === "composer") {
+        defaults = {
+          ...defaults,
+          enterToSend: patch.enterToSend === true || patch.enterToSend === "true",
+          duringRunMode: patch.duringRunMode,
+          queueAfterRun: patch.queueAfterRun === true || patch.queueAfterRun === "true",
+        };
+      }
+    },
+  });
+
+  // Check MCP configured server icon loaded cleanly.
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('q("#servers .mcp-server-logo img")?.naturalWidth > 0');
+
+  // Check Steer & Queue settings persist via #composer-settings.
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#composer-settings").hidden');
+  await evaluate(`(() => {
+    const form = q("#composer-settings");
+    form.elements.duringRunMode.value = "steer";
+    form.elements.queueAfterRun.checked = true;
+    form.requestSubmit();
+  })()`);
+  await until('q("#alert span")?.textContent === "Chat input settings saved."');
+  assert.equal(saved.some((p) => p.kind === "composer" && p.duringRunMode === "steer" &&
+    (p.queueAfterRun === true || p.queueAfterRun === "true")), true);
+
+  // Switch back to chat, start a mocked run with steer + long full subagent prompt/reply.
+  const longTask = "TASK_START " + "T".repeat(650) + " TASK_TAIL";
+  const longReply = "REPLY_START " + "R".repeat(2200) + " REPLY_TAIL";
+  await evaluate(`const origFetch = window.fetch;
+    window.__steerCalls = [];
+    const subagentDisplay = {
+      category: "agent",
+      title: "explore",
+      status: "completed",
+      subagent: { name: "explore", status: "completed", task: ${JSON.stringify(longTask)}, summary: ${JSON.stringify(longReply)}, durationMs: 400 },
+    };
+    window.fetch = (path, opts) => {
+      if (path === "/api/steer") {
+        const body = JSON.parse(opts.body);
+        window.__steerCalls.push(body);
+        return Promise.resolve(Response.json({ id: "g-steer", status: "queued", text: body.text, position: 1 }));
+      }
+      if (path === "/api/run") {
+        return Promise.resolve(new Response(new ReadableStream({ start(c) {
+          window.__emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+          window.__finish = () => c.close();
+          __emit("started", { id: "run-steer", guidance: { mode: "queued" } });
+          __emit("steer_ready", {});
+          __emit("turn_start", { turnId: "t1", cause: "prompt" });
+          __emit("message", { turnId: "t1", role: "user", content: "Go" });
+          __emit("tool_start", { turnId: "t1", id: "sub-1", name: "task", args: { agent: "explore" }, display: subagentDisplay });
+          __emit("agent_started", { id: "sub-1", turnId: "t1", name: "explore", task: ${JSON.stringify(longTask)} });
+          __emit("agent_finished", { id: "sub-1", turnId: "t1", name: "explore", status: "completed", summary: ${JSON.stringify(longReply)}, durationMs: 400 });
+          __emit("tool_end", { turnId: "t1", id: "sub-1", name: "task", result: { durationMs: 400 }, display: subagentDisplay });
+        } })));
+      }
+      if (path.includes("/subagents/sub-1")) {
+        return Promise.resolve(Response.json({ subagent: {
+          id: "sub-1", name: "explore", status: "completed", hasTranscript: false,
+          task: ${JSON.stringify(longTask)}, summary: ${JSON.stringify(longReply)}, entries: [],
+        } }));
+      }
+      return origFetch(path, opts);
+    };
+    q(".session").click();`);
+  await until('q("#breadcrumb").textContent === "Autonomy & Subagents"');
+  await evaluate('q("#prompt").value = "Go"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q(".helper-detail .helper-open-chat") && q("#send-hint").textContent.includes("steer this turn")');
+
+  // Steer guidance submits with mode: "steer".
+  await evaluate('q("#prompt").value = "Pivot now"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('window.__steerCalls.length === 1');
+  steerPayload = await evaluate('window.__steerCalls[0]');
+  assert.deepEqual(steerPayload, { id: "run-steer", text: "Pivot now", mode: "steer" });
+
+  // Subagent inline detail shows collapsible + opens full #subagent-chat without truncation.
+  assert.ok(await evaluate('q(".helper-detail details.helper-collapsible") !== null'));
+  await evaluate('q(".helper-detail .helper-open-chat").click()');
+  await until('q("#subagent-chat").open && q("#subagent-entries details.helper-collapsible")');
+  const fullText = await evaluate('q("#subagent-entries").textContent');
+  assert.ok(fullText.includes("TASK_START") && fullText.includes("TASK_TAIL"), "full task must render without truncation");
+  assert.ok(fullText.includes("REPLY_START") && fullText.includes("REPLY_TAIL"), "full reply must render without truncation");
+  await evaluate('q("#subagent-chat button").click()');
+  await evaluate('__emit("finished", { code: 0, stopped: false }); __finish()');
+});

@@ -30,7 +30,7 @@ import { isReasoningMode, reasoningCapabilities, reasoningStatus } from "../llm/
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
 import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
-import { mcpCatalog } from "../mcp/catalog.js";
+import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
 import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
@@ -50,7 +50,7 @@ import { parseSkillMarkdown } from "../plugins/markdown.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
-import { chatTimeline, commandCatalog, parseSlashPrompt, segmentMessage } from "./chat.js";
+import { chatTimeline, commandCatalog, parsePluginMention, parseSlashPrompt, segmentMessage } from "./chat.js";
 import { conversationActivity } from "./activity.js";
 import { SubagentTranscriptStore, validSubagentId } from "../subagents/transcript.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
@@ -114,13 +114,43 @@ const assets = new Map([
   ["/provider-logos/notion.svg", ["provider-logos/notion.svg", "image/svg+xml"]],
   ["/provider-logos/sentry.svg", ["provider-logos/sentry.svg", "image/svg+xml"]],
   ["/provider-logos/googlechrome.svg", ["provider-logos/googlechrome.svg", "image/svg+xml"]],
+  ["/provider-logos/filesystem.svg", ["provider-logos/filesystem.svg", "image/svg+xml"]],
+  ["/provider-logos/playwright.svg", ["provider-logos/playwright.svg", "image/svg+xml"]],
+  ["/provider-logos/slack.svg", ["provider-logos/slack.svg", "image/svg+xml"]],
+  ["/provider-logos/memory.svg", ["provider-logos/memory.svg", "image/svg+xml"]],
+  ["/provider-logos/sequential-thinking.svg", ["provider-logos/sequential-thinking.svg", "image/svg+xml"]],
+  ["/provider-logos/higgsfield.svg", ["provider-logos/higgsfield.svg", "image/svg+xml"]],
+  ["/provider-logos/elevenlabs.svg", ["provider-logos/elevenlabs.svg", "image/svg+xml"]],
+  ["/provider-logos/figma.svg", ["provider-logos/figma.svg", "image/svg+xml"]],
+  ["/provider-logos/cloudflare.svg", ["provider-logos/cloudflare.svg", "image/svg+xml"]],
+  ["/provider-logos/vercel.svg", ["provider-logos/vercel.svg", "image/svg+xml"]],
+  ["/provider-logos/firecrawl.svg", ["provider-logos/firecrawl.svg", "image/svg+xml"]],
+  ["/provider-logos/exa.svg", ["provider-logos/exa.svg", "image/svg+xml"]],
+  ["/provider-logos/tavily.svg", ["provider-logos/tavily.svg", "image/svg+xml"]],
+  ["/provider-logos/context7.svg", ["provider-logos/context7.svg", "image/svg+xml"]],
+  ["/provider-logos/stripe.svg", ["provider-logos/stripe.svg", "image/svg+xml"]],
+  ["/provider-logos/posthog.svg", ["provider-logos/posthog.svg", "image/svg+xml"]],
+  ["/provider-logos/supabase.svg", ["provider-logos/supabase.svg", "image/svg+xml"]],
+  ["/provider-logos/neon.svg", ["provider-logos/neon.svg", "image/svg+xml"]],
+  ["/provider-logos/huggingface.svg", ["provider-logos/huggingface.svg", "image/svg+xml"]],
+  ["/provider-logos/atlassian.svg", ["provider-logos/atlassian.svg", "image/svg+xml"]],
   ["/plugin-logos/egm.svg", ["plugin-logos/egm.svg", "image/svg+xml"]],
+  ["/plugin-logos/superpowers.svg", ["plugin-logos/superpowers.svg", "image/svg+xml"]],
   ["/plugin-logos/git-commit.svg", ["plugin-logos/git-commit.svg", "image/svg+xml"]],
   ["/plugin-logos/code-review.svg", ["plugin-logos/code-review.svg", "image/svg+xml"]],
   ["/plugin-logos/pr-review.svg", ["plugin-logos/pr-review.svg", "image/svg+xml"]],
   ["/plugin-logos/feature-dev.svg", ["plugin-logos/feature-dev.svg", "image/svg+xml"]],
   ["/plugin-logos/security.svg", ["plugin-logos/security.svg", "image/svg+xml"]],
+  ["/plugin-logos/claude-security.svg", ["plugin-logos/claude-security.svg", "image/svg+xml"]],
+  ["/plugin-logos/code-simplifier.svg", ["plugin-logos/code-simplifier.svg", "image/svg+xml"]],
+  ["/plugin-logos/claude-md.svg", ["plugin-logos/claude-md.svg", "image/svg+xml"]],
+  ["/plugin-logos/code-setup.svg", ["plugin-logos/code-setup.svg", "image/svg+xml"]],
+  ["/plugin-logos/hookify.svg", ["plugin-logos/hookify.svg", "image/svg+xml"]],
+  ["/plugin-logos/mcp-dev.svg", ["plugin-logos/mcp-dev.svg", "image/svg+xml"]],
   ["/plugin-logos/frontend-design.svg", ["plugin-logos/frontend-design.svg", "image/svg+xml"]],
+  ["/plugin-logos/playground.svg", ["plugin-logos/playground.svg", "image/svg+xml"]],
+  ["/plugin-logos/ralph-loop.svg", ["plugin-logos/ralph-loop.svg", "image/svg+xml"]],
+  ["/plugin-logos/modernize.svg", ["plugin-logos/modernize.svg", "image/svg+xml"]],
   ["/plugin-logos/plugin-dev.svg", ["plugin-logos/plugin-dev.svg", "image/svg+xml"]],
   ["/plugin-logos/claude-plugin.svg", ["plugin-logos/claude-plugin.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
@@ -340,7 +370,7 @@ export type DesktopBrowser =
 
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
-  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean };
+  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
   /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
@@ -1682,6 +1712,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           maxTurns: prefs.defaults?.maxTurns || (config.maxTurns !== undefined ? String(config.maxTurns) : ""),
           autoContinue: prefs.defaults?.autoContinue || String(config.autoContinue ?? 0),
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
+          duringRunMode: (prefs.defaults?.duringRunMode ?? config.ui?.duringRunMode) === "steer" ? "steer" : "queue",
+          queueAfterRun: typeof (prefs.defaults?.queueAfterRun ?? config.ui?.queueAfterRun) === "boolean"
+            ? (prefs.defaults?.queueAfterRun ?? config.ui?.queueAfterRun)
+            : true,
         },
         permissions: { default: config.permissions?.default, rules: config.permissions?.rules ?? [] },
         model: {
@@ -1704,8 +1738,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         plugins: pluginInventory(config, installed),
         mcp: Object.entries(config.mcpServers ?? {}).map(([name, value]) => {
           const custom = Object.hasOwn(activePrefs.mcp ?? {}, name) ? activePrefs.mcp?.[name] : undefined;
+          const logoUrl = value.catalogId ? findMcpCatalogEntry(value.catalogId)?.provider.logoUrl : undefined;
           return {
             name, transport: value.transport, disabled: Boolean(value.disabled), custom: Boolean(custom), catalogId: value.catalogId,
+            ...(logoUrl ? { logoUrl } : {}),
             // `global`: user profile; `project`: legacy desktop entry bound to this workspace; `config`: penguin.json.
             scope: custom ? activePrefs.mcpScopes?.[name] ?? "project" : "config",
             enabledInProject: mcpStates.get(name)?.state === "active",
@@ -2432,7 +2468,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     if (request.method === "POST" && pathname === "/api/steer") {
-      const { id, text } = await bodyOf(request);
+      const { id, text, mode } = await bodyOf(request);
+      if (mode !== undefined && mode !== "queue" && mode !== "steer") {
+        throw new RequestError(400, "Choose queue or steer mode.", "invalid_guidance");
+      }
+      const priority = mode === "steer" ? "steer" : "queue";
       // Guidance only reaches the run it names, never another conversation's run.
       const active = runs.get(id);
       if (!active || active.kind !== "chat") throw new RequestError(409, "This run has already ended.", "run_ended");
@@ -2443,7 +2483,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (active.guidance) {
         // Native runs: queued for the next model-turn boundary, never injected
         // into an active provider call or tool.
-        const submitted = active.guidance.submit(text);
+        const submitted = active.guidance.submit(text, priority);
         if (!submitted.accepted) {
           if (submitted.reason === "full") {
             throw new RequestError(429, `At most ${GUIDANCE_LIMITS.pending} guidance messages can wait at once.`, "guidance_queue_full");
@@ -2451,7 +2491,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           if (submitted.reason === "invalid") throw new RequestError(400, "Enter guidance under 32 KiB.", "invalid_guidance");
           throw new RequestError(409, "The run no longer accepts guidance.", "run_ended");
         }
-        json(response, { steered: true, delivery: "queued", guidanceId: submitted.id, position: submitted.position });
+        json(response, { steered: true, delivery: "queued", mode: priority, guidanceId: submitted.id, position: submitted.position });
         return;
       }
       if (!await active.steer!(text.trim())) throw new RequestError(409, "The runtime no longer accepts input for this turn.", "run_ended");
@@ -2624,6 +2664,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }
         } else if (prompt.startsWith("//") && parseSlashPrompt(prompt.slice(1))) {
           prompt = prompt.slice(1);
+        } else if (runtime.features.commands) {
+          const mention = parsePluginMention(prompt);
+          if (mention) {
+            const available = await commandsFor(runWorkspace, runPrefs);
+            const fromPlugin = available.filter((item) => item.pluginId?.toLowerCase() === mention.id);
+            const pluginCommand = fromPlugin.find((item) => item.name === `${mention.id}:${mention.id}`)
+              ?? fromPlugin.find((item) => item.name === mention.id)
+              ?? (fromPlugin.length === 1 ? fromPlugin[0] : undefined);
+            if (pluginCommand) {
+              command = { name: pluginCommand.name, skillId: pluginCommand.skillId };
+              if (mention.args) commandArgs = mention.args;
+              prompt = mention.args || `Apply the ${pluginCommand.label} skill to the current conversation and workspace.`;
+            }
+          }
         }
       }
       if (!continueSession && input.attachments !== undefined) {

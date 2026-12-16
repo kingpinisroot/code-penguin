@@ -222,6 +222,7 @@
         </div>
         <div class="composer-wrap">
           <div id="handoff-hint" class="muted" role="status" hidden></div>
+          <div id="loaded-plugins" class="loaded-plugins" role="status" hidden></div>
           <div id="run-note" role="status" hidden></div>
           <template id="resume-controls">
             <form class="autonomy-strip paused">
@@ -237,10 +238,36 @@
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
-            <textarea aria-label="Message Code Penguin" id="prompt" placeholder="Message or run a task, / commands, @ files and sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <textarea aria-label="Message Code Penguin" id="prompt" placeholder="Message or run a task · / skills &amp; commands · @ plugins, files &amp; sessions · ``` code" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
-            <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Slash commands" hidden></div>
-            <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Files and sessions" hidden></div>
+            <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
+            <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Plugins, files and sessions" hidden></div>
+            <div id="code-composer" class="code-composer" role="dialog" aria-label="Insert code block" hidden>
+              <div class="code-composer-head">
+                <label class="sr-only" for="code-composer-lang">Language</label>
+                <input id="code-composer-lang" type="text" list="code-composer-langs" placeholder="Language (e.g. ts, py, bash)" autocomplete="off" spellcheck="false">
+                <datalist id="code-composer-langs">
+                  <option value="typescript"></option>
+                  <option value="javascript"></option>
+                  <option value="python"></option>
+                  <option value="bash"></option>
+                  <option value="json"></option>
+                  <option value="html"></option>
+                  <option value="css"></option>
+                  <option value="sql"></option>
+                  <option value="rust"></option>
+                  <option value="go"></option>
+                  <option value="yaml"></option>
+                  <option value="markdown"></option>
+                  <option value="diff"></option>
+                </datalist>
+                <div class="code-composer-actions">
+                  <button id="code-composer-cancel" type="button">Cancel</button>
+                  <button id="code-composer-insert" type="button" class="primary">Insert block</button>
+                </div>
+              </div>
+              <textarea id="code-composer-input" aria-label="Code block content" placeholder="Paste or type code… (Tab indents · Ctrl+Enter inserts · Esc keeps raw ```)" rows="7" spellcheck="false"></textarea>
+            </div>
             <div class="composer-controls">
               <details id="permission-picker">
                 <summary aria-label="Permissions for this chat" title="Permissions for this chat"><svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-adjustments"></use></svg><span id="permission-label">Custom</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
@@ -253,6 +280,7 @@
                   <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button></div>
                 </details>
               </div>
+              <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
               <button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span></button>
               <details id="model-picker">
                 <summary title="Provider and model"><svg class="icon-svg runtime-logo" aria-hidden="true"><use id="runtime-logo" href="#i-penguin"></use></svg><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
@@ -495,8 +523,11 @@
                 <h2>Chat input <span class="scope">Global</span></h2>
                 <div class="fields">
                   <label>Send message with<select name="enterToSend"><option value="false">Ctrl + Enter</option><option value="true">Enter</option></select></label>
+                  <label>While a run is active<select name="duringRunMode"><option value="queue">Queue — next step or after run</option><option value="steer">Steer — redirect active turn</option></select></label>
                 </div>
-                <button type="submit" class="primary" disabled>Save shortcut</button>
+                <label class="runtime-check"><input type="checkbox" name="queueAfterRun" checked> Queue follow-up messages when a runtime cannot steer mid-run</label>
+                <p class="muted">Queue waits for the next safe step or sends after the run completes. Steer redirects unstarted steps at the earliest safe boundary.</p>
+                <button type="submit" class="primary" disabled>Save input settings</button>
               </form>
               <details class="section-block">
                 <summary>Icon license</summary>

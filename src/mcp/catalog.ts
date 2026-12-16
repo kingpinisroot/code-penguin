@@ -68,7 +68,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "filesystem", category: "data", name: "Filesystem",
     description: "List, search, read, and edit files in explicitly configured directories.",
-    provider: { name: "Model Context Protocol", type: "reference" },
+    provider: { name: "Model Context Protocol", logoUrl: "/provider-logos/filesystem.svg", type: "reference" },
     documentationUrl: filesystemDocs,
     installation: { kind: "npm", packageName: "@modelcontextprotocol/server-filesystem", instructionsUrl: filesystemDocs },
     authentication: { type: "none", detail: "Local process with explicit directory arguments" },
@@ -88,7 +88,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "playwright", category: "development", name: "Playwright",
     description: "Drive a browser and inspect pages using Playwright.",
-    provider: { name: "Microsoft", type: "official" },
+    provider: { name: "Microsoft", logoUrl: "/provider-logos/playwright.svg", type: "official" },
     documentationUrl: playwrightDocs,
     installation: { kind: "npm", packageName: "@playwright/mcp", instructionsUrl: playwrightDocs },
     authentication: { type: "none", detail: "Local process" },
@@ -98,7 +98,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "slack", category: "collaboration", name: "Slack",
     description: "Find messages, files, people, and conversations in authorized Slack workspaces.",
-    provider: { name: "Slack", type: "official" },
+    provider: { name: "Slack", logoUrl: "/provider-logos/slack.svg", type: "official" },
     documentationUrl: slackDocs,
     installation: { kind: "hosted", url: "https://mcp.slack.com/mcp", instructionsUrl: slackDocs },
     authentication: { type: "oauth", detail: "OAuth 2.0 with a registered Slack app" },
@@ -158,7 +158,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "memory", category: "data", name: "Memory",
     description: "A persistent knowledge-graph memory for facts and relationships across sessions.",
-    provider: { name: "Model Context Protocol", type: "reference" },
+    provider: { name: "Model Context Protocol", logoUrl: "/provider-logos/memory.svg", type: "reference" },
     documentationUrl: memoryDocs,
     installation: { kind: "npm", packageName: "@modelcontextprotocol/server-memory", instructionsUrl: memoryDocs },
     authentication: { type: "none", detail: "Local process with a memory file" },
@@ -168,7 +168,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "sequential-thinking", category: "development", name: "Sequential Thinking",
     description: "Break a problem into an explicit, revisable sequence of reasoning steps.",
-    provider: { name: "Model Context Protocol", type: "reference" },
+    provider: { name: "Model Context Protocol", logoUrl: "/provider-logos/sequential-thinking.svg", type: "reference" },
     documentationUrl: sequentialDocs,
     installation: { kind: "npm", packageName: "@modelcontextprotocol/server-sequential-thinking", instructionsUrl: sequentialDocs },
     authentication: { type: "none", detail: "Local process" },
@@ -178,7 +178,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "higgsfield", category: "media", name: "Higgsfield",
     description: "Generate, upscale and edit images and videos with Higgsfield creative workflows.",
-    provider: { name: "Higgsfield", type: "official" },
+    provider: { name: "Higgsfield", logoUrl: "/provider-logos/higgsfield.svg", type: "official" },
     documentationUrl: "https://higgsfield.ai/mcp",
     installation: { kind: "hosted", url: "https://mcp.higgsfield.ai/mcp", instructionsUrl: "https://higgsfield.ai/mcp" },
     authentication: { type: "oauth", detail: "Higgsfield account OAuth; active paid subscription and workspace credits required" },
@@ -188,7 +188,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "elevenlabs", category: "media", name: "ElevenLabs",
     description: "Generate speech, voices, sound effects and transcriptions with ElevenLabs.",
-    provider: { name: "ElevenLabs", type: "official" },
+    provider: { name: "ElevenLabs", logoUrl: "/provider-logos/elevenlabs.svg", type: "official" },
     documentationUrl: "https://elevenlabs.io/docs/eleven-api/resources/mcp-server",
     installation: { kind: "hosted", url: "https://api.elevenlabs.io/v1/mcp", instructionsUrl: "https://elevenlabs.io/docs/eleven-api/resources/mcp-server" },
     authentication: { type: "oauth", detail: "ElevenLabs workspace OAuth sign-in; regional residency endpoints available" },
@@ -198,7 +198,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "figma", category: "design", name: "Figma",
     description: "Read Figma designs, components, variables and layout context for implementation.",
-    provider: { name: "Figma", type: "official" },
+    provider: { name: "Figma", logoUrl: "/provider-logos/figma.svg", type: "official" },
     documentationUrl: "https://developers.figma.com/docs/figma-mcp-server/",
     installation: { kind: "hosted", url: "https://mcp.figma.com/mcp", instructionsUrl: "https://developers.figma.com/docs/figma-mcp-server/" },
     authentication: { type: "oauth", detail: "Figma OAuth sign-in; subject to Figma client catalog approval and plan seat permissions" },
@@ -208,7 +208,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "cloudflare", category: "cloud", name: "Cloudflare",
     description: "Search Cloudflare documentation and manage Workers, storage and account resources.",
-    provider: { name: "Cloudflare", type: "official" },
+    provider: { name: "Cloudflare", logoUrl: "/provider-logos/cloudflare.svg", type: "official" },
     documentationUrl: "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
     installation: { kind: "hosted", url: "https://mcp.cloudflare.com/mcp", instructionsUrl: "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/" },
     authentication: { type: "oauth", detail: "OAuth sign-in or a Cloudflare API token as a bearer token" },
@@ -218,7 +218,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "vercel", category: "cloud", name: "Vercel",
     description: "Search Vercel documentation and inspect projects, deployments and build logs.",
-    provider: { name: "Vercel", type: "official" },
+    provider: { name: "Vercel", logoUrl: "/provider-logos/vercel.svg", type: "official" },
     documentationUrl: "https://vercel.com/docs/agent-resources/vercel-mcp",
     installation: { kind: "hosted", url: "https://mcp.vercel.com", instructionsUrl: "https://vercel.com/docs/agent-resources/vercel-mcp" },
     authentication: { type: "oauth", detail: "Vercel OAuth for project and deployment tools (approved clients; docs search works without auth)" },
@@ -228,7 +228,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "firecrawl", category: "search", name: "Firecrawl",
     description: "Search the web and scrape, crawl and extract structured content from pages.",
-    provider: { name: "Firecrawl", type: "official" },
+    provider: { name: "Firecrawl", logoUrl: "/provider-logos/firecrawl.svg", type: "official" },
     documentationUrl: "https://docs.firecrawl.dev/mcp-server",
     installation: { kind: "hosted", url: "https://mcp.firecrawl.dev/v2/mcp", instructionsUrl: "https://docs.firecrawl.dev/mcp-server" },
     authentication: { type: "bearer", environmentVariable: "FIRECRAWL_API_KEY", detail: "FIRECRAWL_API_KEY as a bearer token, OAuth at /v2/mcp-oauth, or limited keyless search and scrape" },
@@ -238,7 +238,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "exa", category: "search", name: "Exa",
     description: "Search the web and fetch page contents and code context with Exa.",
-    provider: { name: "Exa", type: "official" },
+    provider: { name: "Exa", logoUrl: "/provider-logos/exa.svg", type: "official" },
     documentationUrl: "https://exa.ai/docs/get-started/exa-mcp",
     installation: { kind: "hosted", url: "https://mcp.exa.ai/mcp", instructionsUrl: "https://exa.ai/docs/get-started/exa-mcp" },
     authentication: { type: "api-key", environmentVariable: "EXA_API_KEY", detail: "x-api-key header, OAuth via ?login, or limited keyless search and fetch" },
@@ -248,7 +248,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "tavily", category: "search", name: "Tavily",
     description: "Search, extract, map and crawl the web with Tavily.",
-    provider: { name: "Tavily", type: "official" },
+    provider: { name: "Tavily", logoUrl: "/provider-logos/tavily.svg", type: "official" },
     documentationUrl: "https://docs.tavily.com/documentation/mcp",
     installation: { kind: "hosted", url: "https://mcp.tavily.com/mcp/", instructionsUrl: "https://docs.tavily.com/documentation/mcp" },
     authentication: { type: "oauth", environmentVariable: "TAVILY_API_KEY", detail: "OAuth sign-in or TAVILY_API_KEY as a bearer token (limited keyless mode via header)" },
@@ -258,7 +258,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "context7", category: "development", name: "Context7",
     description: "Fetch up-to-date, version-specific library documentation and code examples.",
-    provider: { name: "Upstash", type: "official" },
+    provider: { name: "Upstash", logoUrl: "/provider-logos/context7.svg", type: "official" },
     documentationUrl: "https://github.com/upstash/context7",
     installation: { kind: "hosted", url: "https://mcp.context7.com/mcp", instructionsUrl: "https://context7.com/docs/resources/all-clients" },
     authentication: { type: "oauth", environmentVariable: "CONTEXT7_API_KEY", detail: "OAuth at /mcp/oauth or CONTEXT7_API_KEY as a bearer token for higher rate limits" },
@@ -268,7 +268,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "stripe", category: "development", name: "Stripe",
     description: "Search Stripe documentation and manage customers, payments, products and invoices.",
-    provider: { name: "Stripe", type: "official" },
+    provider: { name: "Stripe", logoUrl: "/provider-logos/stripe.svg", type: "official" },
     documentationUrl: "https://docs.stripe.com/mcp",
     installation: { kind: "hosted", url: "https://mcp.stripe.com", instructionsUrl: "https://docs.stripe.com/mcp" },
     authentication: { type: "oauth", detail: "OAuth sign-in or a Stripe agent API key as a bearer token" },
@@ -278,7 +278,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "posthog", category: "development", name: "PostHog",
     description: "Query product analytics, feature flags, experiments and error tracking in PostHog.",
-    provider: { name: "PostHog", type: "official" },
+    provider: { name: "PostHog", logoUrl: "/provider-logos/posthog.svg", type: "official" },
     documentationUrl: "https://posthog.com/docs/model-context-protocol",
     installation: { kind: "hosted", url: "https://mcp.posthog.com/mcp", instructionsUrl: "https://posthog.com/docs/model-context-protocol" },
     authentication: { type: "oauth", detail: "OAuth sign-in or personal API key with MCP Server preset as bearer (EU endpoint: mcp-eu.posthog.com/mcp)" },
@@ -288,7 +288,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "supabase", category: "data", name: "Supabase",
     description: "Manage Supabase projects, run SQL, inspect schemas and read logs.",
-    provider: { name: "Supabase", type: "official" },
+    provider: { name: "Supabase", logoUrl: "/provider-logos/supabase.svg", type: "official" },
     documentationUrl: "https://supabase.com/docs/guides/ai-tools/mcp",
     installation: { kind: "hosted", url: "https://mcp.supabase.com/mcp", instructionsUrl: "https://supabase.com/docs/guides/ai-tools/mcp" },
     authentication: { type: "oauth", detail: "OAuth 2.1 sign-in or personal access token as bearer; supports ?project_ref= and ?read_only=true scoping" },
@@ -298,7 +298,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "neon", category: "data", name: "Neon",
     description: "Manage Neon Postgres projects and branches, run SQL and plan migrations.",
-    provider: { name: "Neon", type: "official" },
+    provider: { name: "Neon", logoUrl: "/provider-logos/neon.svg", type: "official" },
     documentationUrl: "https://neon.com/docs/ai/neon-mcp-server",
     installation: { kind: "hosted", url: "https://mcp.neon.tech/mcp", instructionsUrl: "https://neon.com/docs/ai/neon-mcp-server" },
     authentication: { type: "oauth", detail: "OAuth sign-in or a Neon API key as a bearer token; intended for development and testing" },
@@ -308,7 +308,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "huggingface", category: "data", name: "Hugging Face",
     description: "Search Hugging Face models, datasets, Spaces and papers, and use community tools.",
-    provider: { name: "Hugging Face", type: "official" },
+    provider: { name: "Hugging Face", logoUrl: "/provider-logos/huggingface.svg", type: "official" },
     documentationUrl: "https://huggingface.co/docs/hub/hf-mcp-server",
     installation: { kind: "hosted", url: "https://huggingface.co/mcp", instructionsUrl: "https://huggingface.co/docs/hub/hf-mcp-server" },
     authentication: { type: "oauth", detail: "OAuth sign-in via ?login or a Hugging Face token as a bearer token" },
@@ -318,7 +318,7 @@ const entries: McpCatalogEntry[] = [
   {
     id: "atlassian", category: "collaboration", name: "Atlassian",
     description: "Search and update Jira issues, Confluence pages and Bitbucket work in Atlassian Cloud.",
-    provider: { name: "Atlassian", type: "official" },
+    provider: { name: "Atlassian", logoUrl: "/provider-logos/atlassian.svg", type: "official" },
     documentationUrl: "https://developer.atlassian.com/cloud/rovo-mcp",
     installation: { kind: "hosted", url: "https://mcp.atlassian.com/v2/mcp", instructionsUrl: "https://developer.atlassian.com/cloud/rovo-mcp" },
     authentication: { type: "oauth", detail: "OAuth 2.1 for Atlassian Cloud (Jira, Confluence, Bitbucket) or API token for headless use" },
@@ -326,6 +326,10 @@ const entries: McpCatalogEntry[] = [
     compatibility: { transports: ["http"] },
   },
 ];
+
+export function findMcpCatalogEntry(id: string): McpCatalogEntry | undefined {
+  return entries.find((entry) => entry.id === id);
+}
 
 export function mcpCatalog(servers: Record<string, McpServerConfig>) {
   return {

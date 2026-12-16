@@ -77,7 +77,13 @@ export function refreshActivity(row, el, icon) {
 // runtime item IDs can repeat in later runs.
 export function activityDisclosures(root) {
   const entries = function* () {
-    for (const node of root.querySelectorAll(".tool-group, .tool-batch, .tool-status")) {
+    for (const node of root.querySelectorAll(".tool-group, .tool-batch, .tool-status, .helper-collapsible[data-collapse-key]")) {
+      if (node.dataset.collapseKey) {
+        const turnId = node.closest(".chat-turn")?.dataset.turnId ?? "";
+        const callId = node.closest("[data-call-id]")?.dataset.callId ?? "";
+        yield [JSON.stringify([turnId, callId, "helper", node.dataset.collapseKey]), node];
+        continue;
+      }
       const id = node.dataset.callId || node.querySelector("[data-call-id]")?.dataset.callId;
       if (id) yield [JSON.stringify([node.closest(".chat-turn")?.dataset.turnId, id, node.classList[0]]), node];
     }
@@ -119,15 +125,39 @@ export function helperMetadata(el, agent, formatDuration, status) {
   return [helperTarget(el, agent), metadata].filter(Boolean);
 }
 
-export function helperDetail(el, agent, formatDuration) {
+function collapsiblePreview(text) {
+  return text.replace(/\s+/g, " ").trim().slice(0, 100);
+}
+
+export function helperDetail(el, agent, formatDuration, onOpenChat) {
   const body = el("div", undefined, "helper-detail");
   const meta = el("small", undefined, "helper-meta");
   meta.append(...helperMetadata(el, agent, formatDuration, agent.status));
   body.append(meta);
   for (const [key, label] of [["task", "Task"], ["summary", "Result"], ["error", "Error"]]) {
-    if (!agent[key] || (key === "summary" && agent.summary === agent.error)) continue;
-    body.append(el("h3", label), el("p", agent[key], key === "error" ? "danger" : undefined));
+    const value = agent[key];
+    if (!value || (key === "summary" && agent.summary === agent.error)) continue;
+    const isLong = key !== "error" && (value.length > 400 || value.split("\n").length > 6);
+    if (isLong) {
+      const details = el("details", undefined, "helper-collapsible");
+      details.dataset.collapseKey = `${agent.id || agent.name || "helper"}:${key}`;
+      const summary = el("summary");
+      summary.append(
+        el("strong", `${label} (${value.length.toLocaleString()} chars)`),
+        el("span", collapsiblePreview(value), "helper-preview"),
+      );
+      details.append(summary, el("p", value));
+      body.append(details);
+    } else {
+      body.append(el("h3", label), el("p", value, key === "error" ? "danger" : undefined));
+    }
     if (agent[key + "Truncated"]) body.append(el("small", label + " shortened"));
+  }
+  if (typeof onOpenChat === "function") {
+    const open = el("button", "Open subagent chat", "quiet-button helper-open-chat");
+    open.type = "button";
+    open.onclick = onOpenChat;
+    body.append(open);
   }
   return body;
 }
@@ -145,8 +175,8 @@ export function conversationActivity(saved) {
         if (entries.at(-1)?.kind !== "assistant") entries.push({ kind: "assistant", text: "" });
         const entry = entries.at(-1);
         entry.text += data.text;
-        if (entry.text.length > 20000) {
-          entry.text = entry.text.slice(-20000);
+        if (entry.text.length > 100000) {
+          entry.text = entry.text.slice(-100000);
           agent.truncated = true;
         }
       } else {
@@ -175,8 +205,8 @@ export function conversationActivity(saved) {
       }
       const task = data.task ?? agent.task ?? data.prompt;
       if (task != null) {
-        agent.task = task.slice(0, 2000);
-        if (task.length > 2000) agent.taskTruncated = true;
+        agent.task = task.slice(0, 16000);
+        if (task.length > 16000) agent.taskTruncated = true;
       }
       if (starting) agent.entries = [{ kind: "task", text: agent.task }];
       else agent.status = data.status ?? (agent.error || data.success === false ? "failed" : "completed");

@@ -721,7 +721,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   };
 
   function paletteOverlapsBrowser() {
-    const palette = document.querySelector(".slash-palette:not([hidden])");
+    const palette = document.querySelector(".slash-palette:not([hidden]), #code-composer:not([hidden])");
     if (!palette) return false;
     const a = palette.getBoundingClientRect();
     const b = viewport.getBoundingClientRect();
@@ -768,7 +768,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  for (const node of [...menus, $("dialog"), $("quick-dialog"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("alert")]) {
+  for (const node of [...menus, $("dialog"), $("quick-dialog"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
     if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });

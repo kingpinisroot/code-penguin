@@ -21,6 +21,19 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
   dialog.querySelector("button").onclick = close;
   dialog.oncancel = event => { event.preventDefault(); close(); };
 
+  function renderCollapsible(label, text, contentNode, key, extraClass) {
+    const details = el("details", undefined, `helper-collapsible ${extraClass}`);
+    details.open = true;
+    details.dataset.collapseKey = key;
+    const summary = el("summary");
+    summary.append(
+      el("strong", `${label} · ${text.length.toLocaleString()} chars`),
+      el("span", text.replace(/\s+/g, " ").trim().slice(0, 90), "helper-preview"),
+    );
+    details.append(summary, contentNode);
+    return details;
+  }
+
   function render(agent) {
     const running = agent.status === "running";
     const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
@@ -39,7 +52,7 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     body.replaceChildren();
     if (agent.error) body.append(el("p", agent.error, "danger"));
     const entries = agent.entries?.length ? agent.entries : [{ kind: "task", text: agent.task }];
-    for (const entry of entries) {
+    entries.forEach((entry, index) => {
       if (entry.kind === "tool") {
         const tool = toolActivity({ id: entry.toolCallId, name: entry.name, display: entry.display });
         appendActivity(body, tool.row, el, icon, running);
@@ -51,11 +64,22 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
           selected.tools = agent.toolRevision;
           selected.bubble = el("div", entry.text, "helper-stream");
           body.append(selected.bubble);
-        } else if (entry.text) body.append(markdown(entry.text));
-      } else if (entry.text) body.append(el("p", entry.text, "helper-prompt"));
+        } else if (entry.text) {
+          const isLong = entry.text.length > 1200 || entry.text.split("\n").length > 18;
+          const rendered = markdown(entry.text);
+          body.append(isLong ? renderCollapsible("Response", entry.text, rendered, `reply-${index}`, "helper-reply-block") : rendered);
+        }
+      } else if (entry.text) {
+        const isLong = entry.text.length > 500 || entry.text.split("\n").length > 8;
+        const promptNode = el("p", entry.text, "helper-prompt");
+        body.append(isLong ? renderCollapsible(entry.kind === "task" ? "Task" : "User note", entry.text, promptNode, `prompt-${index}`, "helper-prompt-block") : promptNode);
+      }
+    });
+    if (agent.summary && agent.summary !== agent.error && !entries.some(entry => entry.kind === "assistant" && entry.text)) {
+      const isLong = agent.summary.length > 1200 || agent.summary.split("\n").length > 18;
+      const rendered = markdown(agent.summary);
+      body.append(isLong ? renderCollapsible("Result", agent.summary, rendered, "summary", "helper-reply-block") : rendered);
     }
-    if (agent.summary && agent.summary !== agent.error && !entries.some(entry => entry.kind === "assistant" && entry.text))
-      body.append(markdown(agent.summary));
     if (agent.truncated || agent.taskTruncated && running || (!agent.entries?.length && (agent.taskTruncated || agent.summaryTruncated)))
       body.append(el("small", "Transcript shortened"));
     restore();
@@ -264,6 +288,16 @@ export function mountActivityPanel(options) {
 
   return {
     sync, git, dismissOverlay,
+    openAgent(id) {
+      if (!owner || !current?.agents?.size) return false;
+      const targetId = current.agents.has(id)
+        ? id
+        : [...current.agents.values()].find(agent => agent.parentToolCallId === id)?.id;
+      if (!targetId) return false;
+      if (!panel.hidden) show(false);
+      chat.open(owner, targetId, current.agents);
+      return true;
+    },
     progress: chat.update,
     context(usage) {
       context.hidden = !usage;

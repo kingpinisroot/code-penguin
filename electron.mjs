@@ -604,7 +604,18 @@ else {
           next.defaults = { ...next.defaults, sandbox };
         } else if (update.kind === "composer") {
           if (!["true", "false"].includes(update.enterToSend)) throw new Error("Choose a send shortcut.");
-          next.defaults = { ...next.defaults, enterToSend: update.enterToSend === "true" };
+          const patch = { enterToSend: update.enterToSend === "true" };
+          if (update.duringRunMode !== undefined) {
+            if (!["queue", "steer"].includes(update.duringRunMode)) throw new Error("Choose queue or steer mode.");
+            patch.duringRunMode = update.duringRunMode;
+          }
+          if (update.queueAfterRun !== undefined) {
+            if (!["true", "false", true, false].includes(update.queueAfterRun)) {
+              throw new Error("Invalid after-run queue setting.");
+            }
+            patch.queueAfterRun = update.queueAfterRun === true || update.queueAfterRun === "true";
+          }
+          next.defaults = { ...next.defaults, ...patch };
         } else if (update.kind === "providerFallbacks") {
           if (!Array.isArray(update.fallbacks) || update.fallbacks.length > 10) throw new Error("Choose up to 10 fallback models.");
           const seen = new Set();

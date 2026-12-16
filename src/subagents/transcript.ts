@@ -18,19 +18,19 @@ export const SUBAGENT_TRANSCRIPT_LIMITS = Object.freeze({
   /** Entries kept per helper; the task entry is always first. */
   entries: 100,
   /** Serialized JSON size of one transcript record. */
-  bytes: 256 * 1024,
+  bytes: 1024 * 1024,
   /** Characters of one task, user or assistant text. */
-  text: 8000,
+  text: 50_000,
   /** Characters of one assistant reasoning block. */
-  reasoning: 4000,
+  reasoning: 24_000,
   /** Characters of each tool display output stream inside a transcript. */
   output: 4096,
   /** Saved helper transcripts per conversation; later helpers are not recorded. */
   perConversation: 500,
-  task: 2000,
-  summary: 4000,
-  error: 1000,
-  tools: 20,
+  task: 16_000,
+  summary: 32_000,
+  error: 2000,
+  tools: 30,
 });
 
 export type SubagentTranscriptEntry =

@@ -8,6 +8,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
   // message belongs in the transcript.
   const tray = $("guidance");
   let active;
+  const followUps = [];
   function show() {
     for (const card of cards.values()) {
       card.node.hidden = card.session !== state.session?.id;
@@ -20,6 +21,8 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
   }
   function remove(card) {
     cards.delete(card.id);
+    const index = followUps.indexOf(card);
+    if (index >= 0) followUps.splice(index, 1);
     card.node.remove();
     show();
   }
@@ -33,6 +36,21 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     remove(card);
   }
   async function cancel(card) {
+    if (card.afterRun) {
+      card.status = "cancelled";
+      card.node.dataset.status = "cancelled";
+      const index = followUps.indexOf(card);
+      if (index >= 0) followUps.splice(index, 1);
+      const line = el("div", undefined, "guidance-state");
+      line.append(el("small", "Cancelled"));
+      card.retry = button("Use as message", () => restore(card), "quiet-button");
+      card.retry.title = "Return this text to the composer after the run ends";
+      line.append(card.retry, button("Dismiss", () => remove(card), "quiet-button"));
+      card.node.replaceChildren(el("p", card.text), line);
+      show();
+      if (!card.node.hidden) announce("Follow-up cancelled");
+      return;
+    }
     card.action.disabled = true;
     card.action.textContent = "Cancelling…";
     try {
@@ -62,14 +80,17 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     if (!card) {
       const node = el("article", undefined, "guidance-message");
       node.dataset.guidanceId = id;
-      card = { node, id, run, session: run.session, text: event.text ?? run.submission };
+      card = { node, id, run, session: run.session, text: event.text ?? run.submission, priority: event.priority };
       cards.set(id, card);
       tray.append(node);
+    } else if (event.priority) {
+      card.priority = event.priority;
     }
     if (status === "queued" && card.status === "queued") return;
     card.status = status;
     card.node.dataset.status = status;
-    const label = status === "queued" ? "Queued for the next step"
+    const label = status === "queued"
+      ? (card.priority === "steer" ? "Steering next step" : "Queued for the next step")
       : status === "cancelled" ? "Cancelled" : "Not delivered";
     const line = el("div", undefined, "guidance-state");
     line.append(el("small", [label, reasons[reason]].filter(Boolean).join(" · ")));
@@ -89,25 +110,28 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
       announce("Guidance · " + label);
     }
   }
-  async function send(text) {
+  async function send(text, mode = "queue") {
     const run = active;
     if (!run || run.submission || !state.steer) return;
+    const priority = mode === "steer" ? "steer" : "queue";
     run.submission = text;
     if (run.mode === "queued") {
       // The cancellation ID arrives in either the stream or the POST reply.
       run.sendingNode = el("article", undefined, "guidance-message");
       run.sendingNode.dataset.status = "sending";
       run.sendingNode.dataset.session = run.session ?? "";
-      run.sendingNode.append(el("p", text), el("small", "Submitting guidance…"));
+      run.sendingNode.append(el("p", text), el("small", priority === "steer" ? "Submitting steer…" : "Submitting guidance…"));
       tray.append(run.sendingNode);
       show();
       tray.scrollTop = tray.scrollHeight;
     }
     syncDraft();
     try {
-      const result = await request("/api/steer", "POST", { id: run.id, text });
+      const payload = priority === "steer" ? { id: run.id, text, mode: "steer" } : { id: run.id, text };
+      const result = await request("/api/steer", "POST", payload);
       if (result.delivery === "queued") {
-        update(run, { id: result.guidanceId, text, status: run.closed ? "not_delivered" : "queued",
+        update(run, { id: result.guidanceId, text, priority: result.mode ?? priority,
+          status: run.closed ? "not_delivered" : "queued",
           reason: run.closed ? "run_completed" : undefined });
       } else notice("Sent to the running turn");
       if (state.session?.id === run.session && $("prompt").value.trim() === text) $("prompt").value = "";
@@ -122,8 +146,69 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
       syncDraft();
     }
   }
+  function queueAfterRun(sessionId, text) {
+    if (!sessionId || !text.trim()) return;
+    if (followUps.filter((item) => item.session === sessionId && item.status === "queued").length >= 5) {
+      notice("Follow-up queue is full (up to 5 messages).");
+      return;
+    }
+    const id = `after-${crypto.randomUUID()}`;
+    const node = el("article", undefined, "guidance-message");
+    node.dataset.guidanceId = id;
+    node.dataset.status = "queued";
+    const card = { node, id, session: sessionId, text: text.trim(), status: "queued", afterRun: true };
+    const line = el("div", undefined, "guidance-state");
+    line.append(el("small", "Queued for after this run"));
+    card.action = button("Cancel", () => cancel(card), "quiet-button");
+    line.append(card.action);
+    node.replaceChildren(el("p", card.text), line);
+    cards.set(id, card);
+    followUps.push(card);
+    tray.append(node);
+    if (state.session?.id === sessionId && $("prompt").value.trim() === text.trim()) $("prompt").value = "";
+    else if (state.drafts.get(sessionId)?.trim() === text.trim()) state.drafts.delete(sessionId);
+    show();
+    if (!card.node.hidden) {
+      tray.scrollTop = tray.scrollHeight;
+      announce("Queued follow-up for after this run");
+    }
+    syncDraft();
+  }
+  function peekFollowUp(sessionId) {
+    const card = followUps.find((item) => item.session === sessionId && item.status === "queued");
+    return card ? { id: card.id, text: card.text } : null;
+  }
+  function commitFollowUp(id) {
+    const card = cards.get(id);
+    if (card?.afterRun) remove(card);
+  }
+  function renderFailedFollowUp(card, stopped, customReason) {
+    card.status = stopped ? "cancelled" : "not_delivered";
+    card.node.dataset.status = card.status;
+    const idx = followUps.indexOf(card);
+    if (idx >= 0) followUps.splice(idx, 1);
+    const line = el("div", undefined, "guidance-state");
+    const detail = customReason ?? (stopped ? reasons.run_stopped : reasons.run_failed);
+    line.append(el("small", [stopped ? "Cancelled" : "Not delivered", detail].filter(Boolean).join(" · ")));
+    card.retry = button("Use as message", () => restore(card), "quiet-button");
+    line.append(card.retry, button("Dismiss", () => remove(card), "quiet-button"));
+    card.node.replaceChildren(el("p", card.text), line);
+  }
+  function restoreFollowUp(id, reason = "Could not start follow-up") {
+    const card = cards.get(id);
+    if (!card?.afterRun || card.status !== "queued") return;
+    renderFailedFollowUp(card, false, reason);
+    show();
+  }
+  function failFollowUps(sessionId, stopped, customReason) {
+    for (const card of [...followUps]) {
+      if (card.session !== sessionId || card.status !== "queued") continue;
+      renderFailedFollowUp(card, stopped, customReason);
+    }
+    show();
+  }
   return {
-    show, send,
+    show, send, queueAfterRun, peekFollowUp, commitFollowUp, restoreFollowUp, failFollowUps,
     get sending() { return Boolean(active?.submission); },
     get mode() { return active?.mode; },
     start(id, mode) { active = { id, mode, session: state.session?.id, final: new Set() }; },

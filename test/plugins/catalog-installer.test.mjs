@@ -98,8 +98,34 @@ test("the curated catalog lists EGM and Anthropic plugins and tracks not-install
   const official = {
     "commit-commands": ["productivity", "git-commit"], "code-review": ["review", "code-review"], "pr-review-toolkit": ["review", "pr-review"],
     "feature-dev": ["development", "feature-dev"], "security-guidance": ["security", "security"],
-    "frontend-design": ["design", "frontend-design"], "plugin-dev": ["development", "plugin-dev"],
+    "claude-security": ["security", "claude-security"], "code-simplifier": ["review", "code-simplifier"],
+    "claude-md-management": ["productivity", "claude-md"], "claude-code-setup": ["productivity", "code-setup"],
+    hookify: ["productivity", "hookify"], "mcp-server-dev": ["development", "mcp-dev"],
+    "frontend-design": ["design", "frontend-design"], playground: ["design", "playground"],
+    "ralph-loop": ["development", "ralph-loop"], "code-modernization": ["development", "modernize"],
+    "plugin-dev": ["development", "plugin-dev"],
   };
+  assert.equal(catalog.entries.length, 18);
+  assert.equal(new Set(catalog.entries.map(({ id }) => id)).size, 18);
+  const superpowers = catalog.entries.find(({ id }) => id === "superpowers");
+  assert.deepEqual(superpowers.provider, { name: "Obra", type: "community" });
+  assert.equal(superpowers.featured, true);
+  assert.equal(superpowers.logoUrl, "/plugin-logos/superpowers.svg");
+  assert.deepEqual(superpowers.install, { kind: "github", repo: "obra/superpowers", pluginName: "superpowers" });
+  const serverSource = await readFile(path.resolve("src/desktop/server.ts"), "utf8");
+  const buildSource = await readFile(path.resolve("build.js"), "utf8");
+  const diskLogos = new Set((await readdir(path.resolve("src/desktop/plugin-logos"))).filter((name) => name.endsWith(".svg")));
+  const catalogLogoFiles = new Set(catalog.entries.map((entry) => entry.logoUrl.slice("/plugin-logos/".length)));
+  catalogLogoFiles.add("claude-plugin.svg");
+  assert.deepEqual([...diskLogos].sort(), [...catalogLogoFiles].sort(), "plugin-logos/ SVGs match catalog + claude-plugin.svg 1:1");
+  for (const entry of catalog.entries) {
+    assert.match(entry.logoUrl, /^\/plugin-logos\/[a-z0-9-]+\.svg$/);
+    const fileName = entry.logoUrl.slice("/plugin-logos/".length);
+    const svg = await readFile(path.resolve("src/desktop/plugin-logos", fileName));
+    assert.equal(isSafeSvgIcon(svg), true, `plugin catalog logo ${fileName}`);
+    assert.ok(serverSource.includes(`["${entry.logoUrl}", ["plugin-logos/${fileName}", "image/svg+xml"]]`), `${entry.logoUrl} in server assets`);
+    assert.ok(buildSource.includes(`"src/desktop/plugin-logos/${fileName}"`), `${fileName} in build.js`);
+  }
   for (const [id, [category, logo]] of Object.entries(official)) {
     const entry = catalog.entries.find((item) => item.id === id);
     assert.equal(entry.provider.name, "Anthropic", id);

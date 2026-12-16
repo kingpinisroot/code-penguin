@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
-import { chatTimeline } from "../../src/desktop/chat.ts";
+import { chatTimeline, parsePluginMention } from "../../src/desktop/chat.ts";
 import { appendSessionEvent, createSession, loadSession } from "../../src/sessions/index.ts";
 import { sessionHistory } from "../../src/cli.ts";
 
@@ -817,4 +817,91 @@ test("desktop plugin hooks and MCP servers require all grants and block then all
   assert.doesNotMatch(allowedTool.content, /Blocked by plugin/);
   assert.equal(JSON.parse(allowedTool.content).path, "allowed.txt");
   assert.equal(await readFile(join(workspace, "allowed.txt"), "utf8"), "content for allowed.txt");
+});
+
+test("leading @plugin mentions activate the plugin primary skill while inline or unknown mentions stay plain text", async (t) => {
+  assert.deepEqual(parsePluginMention("@egm check this"), { id: "egm", args: "check this" });
+  assert.deepEqual(parsePluginMention("  @Code-Review  "), { id: "code-review", args: "" });
+  assert.deepEqual(parsePluginMention("@123 ok"), { id: "123", args: "ok" });
+  assert.equal(parsePluginMention("@"), null);
+  assert.equal(parsePluginMention("@-x"), null);
+  assert.equal(parsePluginMention("   "), null);
+  assert.equal(parsePluginMention("@note.txt check"), null);
+  assert.equal(parsePluginMention("please ask @egm later"), null);
+
+  const root = await mkdtemp(join(tmpdir(), "penguin-plugin-mention-"));
+  const previous = process.env.PENGUIN_HOME;
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const pluginSrc = join(root, "plugin-src");
+  const soloPluginSrc = join(root, "solo-plugin");
+  process.env.PENGUIN_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    return rm(root, { force: true, recursive: true });
+  });
+  await writeFiles(pluginSrc, {
+    ".claude-plugin/plugin.json": { name: "egm", version: "1.0.0" },
+    "skills/egm/SKILL.md": "---\nname: egm\ndescription: Primary plugin skill\n---\nAlways verify carefully.\n",
+  });
+  await writeFiles(soloPluginSrc, {
+    ".claude-plugin/plugin.json": { name: "solo", version: "1.0.0" },
+    "skills/helper/SKILL.md": "---\nname: helper\ndescription: Sole plugin skill\n---\nUse solo helper mode.\n",
+  });
+  await mkdir(home, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const requests = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+    response.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "Handled." }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`);
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  const profile = { id: "p1", label: "Fixture", adapter: "openai", baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["m1"] };
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects: [{ id: "one", workspace, name: "Mention project", sources: [] }], activeProjectId: "one",
+        providers: [profile], defaults: { provider: profile.id, model: "m1", permissionPreset: "read-only" } }),
+      key: async () => "k", keyStorage: () => false, save: async () => {},
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
+
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (route, method = "GET", data) => fetch(origin + route, { method, headers,
+    body: data === undefined ? undefined : JSON.stringify(data) });
+
+  const installed = (await (await send("/api/plugins/install", "POST", { path: pluginSrc })).json()).plugin;
+  assert.equal((await send("/api/plugins/egm/permissions", "PUT", { granted: installed.permissions })).status, 200);
+  assert.equal((await send("/api/plugins/egm", "PATCH", { enabled: true })).status, 200);
+  const soloInstalled = (await (await send("/api/plugins/install", "POST", { path: soloPluginSrc })).json()).plugin;
+  assert.equal((await send("/api/plugins/solo/permissions", "PUT", { granted: soloInstalled.permissions })).status, 200);
+  assert.equal((await send("/api/plugins/solo", "PATCH", { enabled: true })).status, 200);
+  const session = await (await send("/api/sessions", "POST", { projectId: "one", title: "Mentions" })).json();
+
+  const resPlugin = await send("/api/run", "POST", { session: session.id, prompt: "@egm focus on edge cases" });
+  assert.equal(resPlugin.status, 200);
+  const pluginEvents = (await resPlugin.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(pluginEvents.at(-1).type, "finished");
+  assert.match(JSON.stringify(requests.at(-1).messages), /Always verify carefully/);
+  assert.equal(requests.at(-1).messages.at(-1).content, "focus on edge cases");
+
+  const resSolo = await send("/api/run", "POST", { session: session.id, prompt: "@solo inspect" });
+  assert.equal(resSolo.status, 200);
+  await resSolo.text();
+  assert.match(JSON.stringify(requests.at(-1).messages), /Use solo helper mode/);
+  assert.equal(requests.at(-1).messages.at(-1).content, "inspect");
+
+  const resPlain = await send("/api/run", "POST", { session: session.id, prompt: "@nobody hello" });
+  assert.equal(resPlain.status, 200);
+  await resPlain.text();
+  assert.equal(requests.at(-1).messages.at(-1).content, "@nobody hello");
 });

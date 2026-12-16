@@ -172,6 +172,10 @@ export interface UiConfig {
   verbose?: boolean;
   /** Whether Enter sends the message (false = Ctrl+Enter required) */
   enterToSend?: boolean;
+  /** Default handling when submitting while a run is active ("queue" or "steer"). */
+  duringRunMode?: "queue" | "steer";
+  /** Automatically queue follow-ups after run end for runtimes without mid-run steering. */
+  queueAfterRun?: boolean;
 }
 
 export interface PenguinConfig {

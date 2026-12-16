@@ -189,7 +189,8 @@ test("task calls carry helper details for live events and saved history", () => 
     { name: "explore", status: "failed", task: "Map the CLI", error: "Unknown subagent" });
   // Older transcripts with a plain-text helper result.
   assert.equal(historyToolDisplay("task", args, "legacy answer").subagent.summary, "legacy answer");
-  const long = toolEndDisplay("task", { agent: "general", prompt: "p".repeat(5000) }, { ...detail, output: "o".repeat(10_000) });
+  const long = toolEndDisplay("task", { agent: "general", prompt: "p".repeat(TOOL_DISPLAY_LIMITS.subagentTask + 500) },
+    { ...detail, output: "o".repeat(TOOL_DISPLAY_LIMITS.subagentSummary + 500) });
   assert.equal(long.subagent.task.length, TOOL_DISPLAY_LIMITS.subagentTask);
   assert.equal(long.subagent.taskTruncated, true);
   assert.equal(long.subagent.summary.length, TOOL_DISPLAY_LIMITS.subagentSummary);

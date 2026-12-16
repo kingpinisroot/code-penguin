@@ -454,7 +454,7 @@ function renderRuntime() {
   const info = runtimeInfo();
   $("handoff-hint").hidden = !pendingHandoff() || state.busy;
   $("handoff-hint").textContent = pendingHandoff() ? "Next message hands off to " + info.label : "";
-  $("prompt").placeholder = info.features.commands ? "Ask Code Penguin, / for commands, @ for context" : "Message " + info.label;
+  $("prompt").placeholder = info.features.commands ? "Ask Code Penguin · / skills & commands · @ plugins, files & sessions · ``` code" : "Message " + info.label;
   const select = $("runtime");
   choices(select, state.runtimes.map(({ id, label }) => [id, label]), id);
   select.disabled = Boolean(state.busy || state.operation || !state.boot);
@@ -647,6 +647,8 @@ function syncControls() {
   const picker = window.penguinDesktop?.chooseSources;
   $("attach").disabled = $("attach-folder").disabled = runLocked || !project || !picker || state.picking;
   $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
+  $("insert-code").disabled = !project || state.picking;
+  describeDisabled($("insert-code"), "Select a project first.");
   for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = runLocked || state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
   $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
@@ -703,9 +705,13 @@ function syncSessionControls(runLocked, runSafeLocked) {
   }
 }
 
+const canQueueAfterRun = () => Boolean(state.run && !state.steer && state.boot?.defaults?.queueAfterRun !== false && state.session?.id);
+
 function syncDraft() {
   const project = activeProject();
   const steering = Boolean(state.run && state.steer);
+  const queueAfter = canQueueAfterRun();
+  const duringRunMode = state.boot?.defaults?.duringRunMode ?? "queue";
   const info = runtimeInfo();
   const missingModel = !providerRuntime() && vendorSelection()?.model && vendorModels().length && !$(activeRuntime() + "-model").value;
   const runtimeReady = !missingModel && info?.installed && (!info.features.requiresWorkspace || project?.workspace)
@@ -713,13 +719,18 @@ function syncDraft() {
   const shortcut = state.boot?.defaults.enterToSend ? "Enter" : "Ctrl + Enter";
   const queued = guidance.mode === "queued";
   $("send-hint").textContent = guidance.sending ? "Sending guidance…" : steering
-    ? queued ? `${shortcut} to queue guidance for the next step` : `${shortcut} to guide this turn`
+    ? queued
+      ? (duringRunMode === "steer" ? `${shortcut} to steer this turn` : `${shortcut} to queue guidance for the next step`)
+      : `${shortcut} to guide this turn`
+    : queueAfter ? `${shortcut} to queue follow-up after run`
     : `${shortcut} to send` + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "");
-  const ready = project && !state.operation && (steering || (!state.busy && runtimeReady)) && !state.picking;
+  const ready = project && !state.operation && (steering || queueAfter || (!state.busy && runtimeReady)) && !state.picking;
   if ($("resume-run")) $("resume-run").disabled = !ready;
   const drafted = Boolean($("prompt").value.trim() || pendingAttachments().length);
   $("send").disabled = !ready || !drafted || guidance.sending;
-  $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
+  $("send").title = steering
+    ? queued ? (duringRunMode === "steer" ? "Steer at earliest safe boundary" : "Queue for the next step") : "Send guidance to the running turn"
+    : queueAfter ? "Queue follow-up for after this run"
     : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
   $("send").ariaLabel = $("send").title;
   describeDisabled($("send"), !project ? "Select a project first." : !drafted ? "Enter a message or attach a file." :
@@ -1196,7 +1207,11 @@ function toolActivity(call = {}) {
       output.append(el("h3", key), toolResult(stream.text));
       if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
     }
-    if (agent) output.append(helperDetail(el, { ...agent, status: state }, formatDuration));
+    if (agent) {
+      const targetId = agent.id || call.id;
+      output.append(helperDetail(el, { ...agent, status: state }, formatDuration,
+        targetId && workbench?.activity ? () => workbench.activity.openAgent(targetId) : undefined));
+    }
     for (const source of display.sources ?? []) output.append(sourceLink(el, source));
     if (!screenshot && display.error && display.error !== agent?.error) field("Error", display.error);
     if (display.durationMs != null && display.durationMs !== agent?.durationMs) output.append(el("small", formatDuration(display.durationMs)));
@@ -2021,38 +2036,88 @@ function closeMentions() {
   if (!slash.open) $("prompt").removeAttribute("aria-activedescendant");
 }
 
+function matchingMentionPlugins(query) {
+  return (state.boot?.plugins ?? [])
+    .filter((plugin) => plugin.kind === "penguin" && plugin.enabled && !plugin.error &&
+      (!query || [plugin.id, plugin.name, plugin.displayName, plugin.description]
+        .filter(Boolean).join(" ").toLowerCase().includes(query)))
+    .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name))
+    .map((plugin) => ({ kind: "plugin", id: plugin.id, label: plugin.displayName || plugin.name,
+      description: plugin.description, iconUrl: plugin.iconUrl }));
+}
+
+function mentionKey(item) {
+  return item ? `${item.kind}:${item.kind === "file" ? item.path : item.id}` : null;
+}
+
+function renderMentionPalette(plugins, files, chats, note) {
+  const palette = $("mention-palette");
+  const prevKey = mentionKey(mentions.rows[mentions.active]);
+  mentions.rows = [...plugins, ...files, ...chats];
+  const preservedIndex = prevKey ? mentions.rows.findIndex((item) => mentionKey(item) === prevKey) : -1;
+  mentions.active = preservedIndex >= 0 ? preservedIndex : 0;
+  const nodes = [];
+  let index = 0;
+  const appendGroup = (heading, items) => {
+    if (!items.length) return;
+    nodes.push(el("p", heading, "palette-group"));
+    for (const item of items) {
+      const rowIndex = index++;
+      const row = button("", () => void selectMention(item),
+        item.kind === "plugin" ? "slash-item mention-item mention-plugin" : "slash-item mention-item");
+      row.id = `mention-option-${rowIndex}`;
+      row.tabIndex = -1;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(rowIndex === mentions.active));
+      if (item.kind === "plugin") {
+        if (item.iconUrl) prependPluginIcon(row, item.iconUrl, "slash-icon");
+        else row.prepend(icon("plugin"));
+        row.append(el("small", "Plugin"), el("code", `@${item.id}`, "slash-name"), el("span", item.label));
+      } else {
+        row.append(el("small", item.kind === "file" ? "File" : "Conversation excerpt"), el("span", item.label));
+      }
+      nodes.push(row);
+    }
+  };
+  appendGroup("Plugins", plugins);
+  appendGroup("Files", files);
+  appendGroup("Conversations", chats);
+  if (note) nodes.push(el("p", note, "slash-note"));
+  palette.replaceChildren(...nodes);
+  if (mentions.rows.length) $("prompt").setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
+  else $("prompt").removeAttribute("aria-activedescendant");
+}
+
 function updateMentions() {
   const range = mentionRange();
   const projectId = state.session?.projectId ?? activeProject()?.id;
+  const features = runtimeInfo()?.features;
   closeMentions();
-  if (!runtimeInfo()?.features.localTools || !range || slash.open || !projectId || state.busy || state.picking) return;
+  if ((!features?.localTools && !features?.commands) || !range || slash.open || !projectId || state.busy || state.picking) return;
   const palette = $("mention-palette");
   const generation = ++mentions.generation;
   const session = state.session?.id;
+  const query = range.query.toLowerCase();
+  const initialPlugins = features?.commands ? matchingMentionPlugins(query) : [];
   mentions.range = range;
   palette.hidden = false;
-  palette.replaceChildren(el("p", "Searching files and conversations…", "slash-note"));
+  if (!features?.localTools) {
+    renderMentionPalette(initialPlugins, [], [], initialPlugins.length ? null : "No matching active plugins.");
+    return;
+  }
+  renderMentionPalette(initialPlugins, [], [], "Searching files and conversations…");
   mentions.timer = setTimeout(async () => {
-    const query = range.query.toLowerCase();
     const params = new URLSearchParams({ projectId, q: range.query });
     if (session) params.set("session", session);
+    const plugins = features?.commands ? matchingMentionPlugins(query) : [];
     const chats = state.sessions.filter((item) => item.id !== session && (item.title ?? "").toLowerCase().includes(query))
       .slice(0, 5).map((item) => ({ kind: "session", id: item.id, label: displayText(item.title || "Untitled chat") }));
     const { files, unavailable } = await request(`/api/mentions?${params}`).catch(() => ({ files: [], unavailable: true }));
     if (generation !== mentions.generation) return;
-    mentions.active = 0;
-    mentions.rows = [...files.map((file) => ({ kind: "file", path: file, label: file })), ...chats];
-    palette.replaceChildren(...mentions.rows.map((item, index) => {
-      const row = button("", () => void selectMention(item), "slash-item mention-item");
-      row.id = `mention-option-${index}`;
-      row.tabIndex = -1;
-      row.setAttribute("role", "option");
-      row.setAttribute("aria-selected", String(index === 0));
-      row.append(el("small", item.kind === "file" ? "File" : "Conversation excerpt"), el("span", item.label));
-      return row;
-    }));
-    if (mentions.rows.length) $("prompt").setAttribute("aria-activedescendant", "mention-option-0");
-    else palette.append(el("p", unavailable ? "Workspace search is unavailable." : "No matching files or conversations.", "slash-note"));
+    const emptyNote = !plugins.length && !files.length && !chats.length
+      ? (unavailable ? "Workspace search is unavailable." : "No matching plugins, files or conversations.")
+      : null;
+    renderMentionPalette(plugins, files.map((file) => ({ kind: "file", path: file, label: file })), chats, emptyNote);
   }, 100);
 }
 
@@ -2063,6 +2128,13 @@ async function selectMention(item) {
   const original = input.value;
   closeMentions();
   if (!range || state.busy || state.picking) return;
+  if (item.kind === "plugin") {
+    input.setRangeText(`@${item.id} `, range.start, range.end, "end");
+    updateCommandHint();
+    syncDraft();
+    input.focus();
+    return;
+  }
   state.picking = true;
   syncControls();
   try {
@@ -2136,39 +2208,50 @@ function updateSlash() {
   const palette = $("slash-palette");
   slash.open = true;
   slash.active = 0;
-  slash.items = state.commands.filter(({ name, label }) =>
+  const filtered = state.commands.filter(({ name, label }) =>
     (runtimeInfo()?.features.commands || (name === "continue" && state.session)) &&
     (!query || name.includes(query) || label.toLowerCase().includes(query)));
+  const skills = filtered.filter((item) => item.kind === "skill");
+  const commands = filtered.filter((item) => item.kind !== "skill");
+  slash.items = [...skills, ...commands];
   palette.replaceChildren();
   input.removeAttribute("aria-activedescendant");
   palette.hidden = false;
   if (!state.commands.length && state.commandsLoading) {
     palette.append(el("p", "Loading commands…", "slash-note"));
   } else if (!slash.items.length) {
-    palette.append(el("p", "No matching command.", "slash-empty"));
+    palette.append(el("p", "No matching skills or commands.", "slash-empty"));
     palette.append(el("p", "Prefix with // to send a leading slash as plain text.", "slash-note"));
   } else {
-    slash.items.forEach((command, index) => {
-      const row = button("", () => completeSlash(command), "slash-item");
-      row.id = `slash-option-${index}`;
-      row.tabIndex = -1;
-      row.setAttribute("role", "option");
-      row.setAttribute("aria-selected", index === slash.active ? "true" : "false");
-      row.addEventListener("mousedown", (event) => event.preventDefault());
-      const first = el("span", undefined, "slash-row1");
-      const kind = command.pluginId ? "Plugin" : command.kind === "skill" ? "Skill" : "Built-in";
-      prependPluginIcon(first, command.iconUrl, "slash-icon");
-      first.append(el("code", `/${command.name}`, "slash-name"));
-      if (command.argumentHint) first.append(el("span", command.argumentHint, "slash-hint"));
-      first.append(
-        el("span", kind, "slash-kind"),
-        el("span", command.label, "slash-label"),
-      );
-      if (command.requiresSession && !state.session?.id) first.append(el("span", "needs a chat", "slash-req"));
-      row.append(first);
-      if (command.description) row.append(el("span", command.description, "slash-desc"));
-      palette.append(row);
-    });
+    let index = 0;
+    const appendSlashGroup = (heading, items) => {
+      if (!items.length) return;
+      palette.append(el("p", heading, "palette-group"));
+      for (const command of items) {
+        const rowIndex = index++;
+        const row = button("", () => completeSlash(command), "slash-item");
+        row.id = `slash-option-${rowIndex}`;
+        row.tabIndex = -1;
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", rowIndex === slash.active ? "true" : "false");
+        row.addEventListener("mousedown", (event) => event.preventDefault());
+        const first = el("span", undefined, "slash-row1");
+        const kind = command.pluginId ? "Plugin skill" : command.kind === "skill" ? "Skill" : "Built-in";
+        prependPluginIcon(first, command.iconUrl, "slash-icon");
+        first.append(el("code", `/${command.name}`, "slash-name"));
+        if (command.argumentHint) first.append(el("span", command.argumentHint, "slash-hint"));
+        first.append(
+          el("span", kind, "slash-kind"),
+          el("span", command.label, "slash-label"),
+        );
+        if (command.requiresSession && !state.session?.id) first.append(el("span", "needs a chat", "slash-req"));
+        row.append(first);
+        if (command.description) row.append(el("span", command.description, "slash-desc"));
+        palette.append(row);
+      }
+    };
+    appendSlashGroup("Skills", skills);
+    appendSlashGroup("Commands", commands);
     input.setAttribute("aria-activedescendant", "slash-option-0");
     palette.append(el("p", "Arrow keys to browse · Enter or Tab completes · Esc dismisses", "slash-note slash-foot"));
   }
@@ -2203,7 +2286,31 @@ function updateCommandHint() {
   const text = $("prompt").value;
   const match = /^\s*\/([a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)?)(?=\s|$)/i.exec(text);
   const settled = !match || /\s/.test(text.trimStart().slice(1 + match[1].length));
-  if (!match || (!settled && slash.open) || (!runtimeInfo()?.features.commands && match[1] !== "continue")) {
+  if (!match) {
+    const pluginMatch = runtimeInfo()?.features.commands && /^\s*@([a-z0-9][a-z0-9-]{0,62})(?=\s|$)/i.exec(text);
+    const pluginSettled = !pluginMatch || /\s/.test(text.trimStart().slice(1 + pluginMatch[1].length));
+    const plugin = pluginMatch && (!mentions.range || pluginSettled)
+      ? (state.boot?.plugins ?? []).find((item) => item.kind === "penguin" && item.enabled && !item.error && item.id === pluginMatch[1].toLowerCase())
+      : undefined;
+    if (!plugin) {
+      hint.hidden = true;
+      hint.replaceChildren();
+      return;
+    }
+    const pluginCommands = state.commands.filter((item) => item.pluginId === plugin.id);
+    const primary = pluginCommands.find((item) => item.name === `${plugin.id}:${plugin.id}`)
+      ?? pluginCommands.find((item) => item.name === plugin.id)
+      ?? (pluginCommands.length === 1 ? pluginCommands[0] : undefined);
+    const chip = el("span", undefined, "command-chip");
+    prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
+    chip.append(el("code", `@${plugin.id}`), el("span", plugin.displayName || plugin.name, "chip-label"));
+    hint.replaceChildren(chip);
+    if (primary) hint.append(el("span", `Runs /${primary.name}`, "hint-desc"));
+    else if (plugin.description) hint.append(el("span", plugin.description, "hint-desc"));
+    hint.hidden = false;
+    return;
+  }
+  if ((!settled && slash.open) || (!runtimeInfo()?.features.commands && match[1] !== "continue")) {
     hint.hidden = true;
     hint.replaceChildren();
     return;
@@ -2250,6 +2357,39 @@ function renderBranchOrigin() {
   }
 }
 
+function renderLoadedPlugins() {
+  const host = $("loaded-plugins");
+  if (!host) return;
+  const project = activeProject();
+  const loaded = project
+    ? (state.boot?.plugins ?? [])
+      .filter((plugin) => plugin.kind === "penguin" && plugin.enabled && !plugin.error)
+      .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name))
+    : [];
+  if (!loaded.length) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  const label = el("span", "Loaded:", "loaded-plugins-label");
+  const pills = loaded.map((plugin) => {
+    const chip = el("button", undefined, "loaded-plugin-pill");
+    chip.type = "button";
+    chip.dataset.pluginId = plugin.id;
+    chip.title = plugin.description || `${plugin.displayName || plugin.name} is active`;
+    if (plugin.iconUrl) prependPluginIcon(chip, plugin.iconUrl, "plugin-icon");
+    else chip.prepend(icon("plugin"));
+    chip.append(el("span", plugin.displayName || plugin.name));
+    chip.onclick = () => {
+      show("plugins");
+      viewInstalledPlugin(plugin.id);
+    };
+    return chip;
+  });
+  host.replaceChildren(label, ...pills);
+  host.hidden = false;
+}
+
 function renderChat() {
   mountConversation(state.session);
   syncControls();
@@ -2257,6 +2397,7 @@ function renderChat() {
   renderSessions();
   renderSources();
   renderAttachmentDraft();
+  renderLoadedPlugins();
   renderModel();
   show("chat");
   $("scroll").scrollTop = $("scroll").scrollHeight;
@@ -2273,6 +2414,7 @@ function selectSession(session) {
     state.drafts.delete(session.id);
   }
   closeMentions();
+  resetCodeComposer();
   state.session = session;
   if (pendingHandoff()) state.catalog = pendingHandoff().catalog;
   renderChat();
@@ -2361,6 +2503,7 @@ function resetChat(previousKey = composerKey()) {
   }
   state.tracking++;
   closeMentions();
+  resetCodeComposer();
   state.session = null;
   state.permission = undefined;
   state.permissionConfirmedFullAccess = false;
@@ -3066,6 +3209,8 @@ function renderBoot() {
   $("defaults").elements.autoContinue.value = data.defaults.autoContinue ?? "0";
   $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
   $("composer-settings").elements.enterToSend.value = String(data.defaults.enterToSend);
+  $("composer-settings").elements.duringRunMode.value = data.defaults.duringRunMode ?? "queue";
+  $("composer-settings").elements.queueAfterRun.checked = data.defaults.queueAfterRun !== false;
   renderAppearance(data.appearance);
   $("settings-trust").textContent = data.trustProject
     ? "Project configuration is trusted for hooks, providers and policy."
@@ -3092,6 +3237,7 @@ function renderBoot() {
   renderProviders();
   refreshSettingsSearch();
   renderPlugins();
+  renderLoadedPlugins();
   renderServers();
   void skills.load();
   renderHooks();
@@ -3159,6 +3305,17 @@ function viewInstalledPlugin(id) {
   row?.focus({ preventScroll: true });
 }
 
+function describePluginCapabilities(plugin) {
+  const parts = [];
+  for (const [list, noun] of [
+    [plugin?.skills, "skill"], [plugin?.agents, "agent"],
+    [plugin?.hooks, "hook"], [plugin?.mcpServers, "MCP server"],
+  ]) {
+    if (list?.length) parts.push(`${list.length} ${noun}${list.length === 1 ? "" : "s"}`);
+  }
+  return parts.length ? ` (${parts.join(", ")})` : "";
+}
+
 async function changePlugin(path, method, data) {
   if (state.operation) throw new Error("Wait for the current operation to finish.");
   state.operation = true;
@@ -3168,12 +3325,34 @@ async function changePlugin(path, method, data) {
     // A successful write can change commands, helpers and permissions together.
     // Keep the dialog locked through refresh, but don't resubmit a saved change
     // if refreshing the inventory fails.
+    let refreshed = false;
     try {
       await reloadBoot();
       if (!$("plugins-catalog").hidden) await loadPluginView("catalog");
       if (!$("plugins-claude").hidden) await loadPluginView("claude");
+      refreshed = true;
     } catch (error) {
       notice(`Plugin change saved. Could not refresh plugins: ${error.message}`);
+    }
+    if (refreshed) {
+      const label = plugin?.displayName || plugin?.name;
+      if (plugin?.error && method !== "DELETE") {
+        notice(`Plugin error (${label}): ${plugin.error}`);
+      } else if (method === "PATCH" && plugin) {
+        notice(plugin.enabled && !plugin.error
+          ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
+          : `Plugin disabled: ${label}`);
+      } else if (method === "POST" && plugin) {
+        notice(plugin.enabled && !plugin.error
+          ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
+          : `Plugin installed: ${label}`);
+      } else if (method === "PUT" && plugin) {
+        notice(plugin.enabled && !plugin.error
+          ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
+          : `Permissions updated for ${label}.`);
+      } else if (method === "DELETE") {
+        notice("Plugin uninstalled.");
+      }
     }
     const restorePluginFocus = () => {
       if (state.view !== "plugins" || $("dialog").open) return;
@@ -3202,6 +3381,7 @@ async function refreshPlugins() {
   state.boot.plugins = inventory;
   const focused = document.activeElement?.closest("[data-plugin]")?.dataset.plugin;
   renderPlugins();
+  renderLoadedPlugins();
   if (focused) installedRow(focused)?.focus({ preventScroll: true });
 }
 
@@ -3360,7 +3540,7 @@ function renderPlugins() {
       const meta = el("p", [plugin.author?.name, pluginOrigin(plugin.installOrigin)].filter(Boolean).join(" · "), "plugin-meta");
       pluginLink(meta, "Homepage", plugin.homepage);
       pluginLink(meta, "Repository", plugin.repository);
-      details.append(meta, pluginPills(plugin, [plugin.format === "claude-code" && "Claude Code"]));
+      details.append(meta, pluginPills(plugin, [plugin.enabled && !plugin.error && "Plugin loaded", plugin.format === "claude-code" && "Claude Code"]));
       if (plugin.ignored?.length) {
         const ignored = el("details", undefined, "plugin-ignored");
         ignored.append(el("summary", `Ignored (${plugin.ignored.length})`));
@@ -3780,8 +3960,19 @@ function renderServers() {
     const row = record(server.name, endpoint ? `${transport} / ${endpoint.host}` : transport, actions,
       server.disabled ? "Disabled" : server.projectOptIn ? "Opt-in required" : server.enabledInProject === false ? "Off here" : connectionLabel[mcpConnections.get(server.name)] ?? "Connection not checked");
     row.dataset.scope = scope;
+    row.classList.add("mcp-server-row");
     const copy = row.firstElementChild;
-    copy.querySelector("h3").append(el("span", global ? "All projects" : scope === "project" ? "This project only" : "penguin.json", "mcp-scope"));
+    const heading = copy.querySelector("h3");
+    if (/^\/provider-logos\/[a-z0-9-]+\.svg$/.test(server.logoUrl ?? "")) {
+      const logo = el("span", undefined, "catalog-logo mcp-server-logo");
+      logo.setAttribute("aria-hidden", "true");
+      const image = el("img");
+      image.alt = "";
+      image.src = server.logoUrl;
+      logo.append(image);
+      heading.prepend(logo);
+    }
+    heading.append(el("span", global ? "All projects" : scope === "project" ? "This project only" : "penguin.json", "mcp-scope"));
     if (global) {
       if (!server.disabled) copy.append(projectMcpSwitch(server));
       copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
@@ -4520,7 +4711,7 @@ for (const select of document.querySelectorAll('.picker-state select[id$="-model
   };
 }
 
-async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false) {
+async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false, followUp = null) {
   // Wait for pending settings writes to release the session lease.
   const owner = currentView;
   const requestedPreset = activePermissionPreset();
@@ -4528,18 +4719,30 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   await modelSave;
   await effort.savePromise;
   // A rejected change may have restored a more permissive preset.
-  if (owner !== currentView || requestedPreset !== activePermissionPreset()) return;
+  if (owner !== currentView || requestedPreset !== activePermissionPreset()) {
+    followUp?.restore?.();
+    return;
+  }
   const projectId = state.session?.projectId ?? activeProject()?.id;
-  if (state.busy || state.operation || state.picking || effort.saving || !projectId) return;
+  if (state.busy || state.operation || state.picking || effort.saving || !projectId) {
+    followUp?.restore?.();
+    return;
+  }
   const runtime = activeRuntime();
   const info = runtimeInfo();
   const handoff = pendingHandoff();
-  if (handoff && (continueSession || Number.isInteger(regenerateAt)))
+  if (handoff && (continueSession || Number.isInteger(regenerateAt))) {
+    followUp?.restore?.();
     return notice("Send a new message to hand off, or switch back to continue this chat.");
+  }
   const full = handoff && permissionShell(requestedPreset) === "off";
   const needsDraftConfirm = !state.session && !handoff && permissionShell(requestedPreset) === "off"
     && !state.permissionConfirmedFullAccess && permissionShell(defaultPermissionPreset()) !== "off";
   if ((full || needsDraftConfirm) && !confirmed) {
+    if (followUp) {
+      followUp.restore();
+      return;
+    }
     modal("Enable Full Access?", "Enable Full Access", () => {
       if (currentView === owner && activeRuntime() === runtime) void runChat(prompt, false, undefined, true);
     }, [], fullAccessWarning(), "any");
@@ -4550,7 +4753,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const visible = () => currentView === view;
   const report = text => runNotice(view, text);
   const automatic = $("run-auto").value;
-  if (providerRuntime() && !$("run-auto").checkValidity()) return notice("Choose 0–10 automatic continuations.");
+  if (providerRuntime() && !$("run-auto").checkValidity()) {
+    followUp?.restore?.();
+    return notice("Choose 0–10 automatic continuations.");
+  }
   const chatModel = pendingHandoff()?.model ?? (state.session?.id ? savedChatModel(state.session) : state.draftModel);
   const nonProfileSaved = Boolean(chatModel && !profiles().some(({ id }) => id === chatModel.provider));
   const options = providerRuntime() ? {
@@ -4572,7 +4778,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     runtimeSelection = { provider: options.provider, model: options.model, effort: reasoning };
   const permission = full ? "full-access" : requestedPreset;
   const confirmFullAccess = confirmed === true || state.permissionConfirmedFullAccess === true;
-  const attachments = continueSession ? [] : pendingAttachments();
+  const attachments = continueSession || followUp ? [] : pendingAttachments();
   let draftKey = composerKey();
   const acceptAttachments = () => {
     if (!attachments.length) return;
@@ -4594,9 +4800,14 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const preview = regenerating ? el("div", undefined, "response-preview") : null;
   if (preview) {
     const anchor = responseNode(regenerateAt);
-    if (!anchor) { state.busy = false; return; }
+    if (!anchor) {
+      followUp?.restore?.();
+      state.busy = false;
+      return;
+    }
     anchor.after(preview);
   }
+  followUp?.commit?.();
   if (continueSession) {
     const target = regenerating ? responseNode(regenerateAt) : view.messages.querySelector(".chat-turn:last-of-type");
     const footer = target?.querySelector(".run-actions");
@@ -4660,7 +4871,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   renderModel();
   status.textContent = regenerating ? "Regenerating…" : "Starting…";
   status.dataset.state = "active";
-  if (!continueSession) {
+  if (!continueSession && !followUp) {
     $("prompt").value = "";
     closeSlash();
     updateCommandHint();
@@ -5174,6 +5385,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           provider_backoff: "Retrying provider",
           loop_guard: "Repeated tool errors",
           loop_guard_stop: "Stopping after repeated tool errors",
+          steered: "Steering to next step",
         }[data.kind] ?? "";
         if (visible()) renderRunNote();
       } else if (type === "turn_limit") {
@@ -5336,7 +5548,13 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       if (visible()) status.textContent = "Already submitted";
     }
     renderSessions();
-    if (!visible()) { syncControls(); return; }
+    if (!visible()) {
+      if (view.sessionId && !deletingRun && !view.recover) {
+        view.guidance.failFollowUps(view.sessionId, stopped, stopped ? undefined : "Switched chats");
+      }
+      syncControls();
+      return;
+    }
     state.liveModel = null;
     renderRunNote();
     preview?.remove();
@@ -5350,6 +5568,20 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     renderModel();
     renderSources();
     void refreshMemory();
+    if (view.sessionId && state.session?.id === view.sessionId && !deletingRun && !view.recover) {
+      if (view.completed) {
+        const nextFollowUp = view.guidance.peekFollowUp(view.sessionId);
+        if (nextFollowUp) {
+          void runChat(nextFollowUp.text, false, undefined, false, {
+            id: nextFollowUp.id,
+            commit: () => view.guidance.commitFollowUp(nextFollowUp.id),
+            restore: () => view.guidance.restoreFollowUp(nextFollowUp.id),
+          });
+        }
+      } else {
+        view.guidance.failFollowUps(view.sessionId, stopped);
+      }
+    }
   }
 }
 
@@ -5431,11 +5663,152 @@ $("reasoning-mode").onchange = async () => {
 $("refresh-memory").onclick = refreshMemory;
 $("add-note").onclick = () => noteEditor();
 $("import-note").onclick = importNote;
+const codeComposer = { open: false, replaceStart: null, replaceEnd: null, dismissedAt: null, fromBackticks: false };
+
+function detectBacktickFence(input) {
+  const caret = input.selectionStart ?? input.value.length;
+  if (caret !== input.selectionEnd || caret < 3) return null;
+  const before = input.value.slice(0, caret);
+  if (!before.endsWith("```")) return null;
+  const start = caret - 3;
+  if (start > 0 && before[start - 1] !== "\n") return null;
+  let openFence = 0;
+  for (const line of before.slice(0, start).split("\n")) {
+    const match = /^(`{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    const len = match[1].length;
+    const info = match[2].trim();
+    if (!openFence) openFence = len;
+    else if (len >= openFence && !info) openFence = 0;
+  }
+  return openFence ? null : { start, end: caret };
+}
+
+function resetCodeComposer() {
+  codeComposer.open = false;
+  codeComposer.replaceStart = null;
+  codeComposer.replaceEnd = null;
+  codeComposer.fromBackticks = false;
+  codeComposer.dismissedAt = null;
+  $("code-composer").hidden = true;
+  $("insert-code")?.setAttribute("aria-expanded", "false");
+}
+
+function openCodeComposer({ start, end, initialCode = "", lang = "", fromBackticks = false } = {}) {
+  const input = $("prompt");
+  const selStart = Number.isInteger(start) ? start : (input.selectionStart ?? input.value.length);
+  const selEnd = Number.isInteger(end) ? end : (input.selectionEnd ?? selStart);
+  closeSlash();
+  closeMentions();
+  codeComposer.open = true;
+  codeComposer.replaceStart = selStart;
+  codeComposer.replaceEnd = selEnd;
+  codeComposer.fromBackticks = Boolean(fromBackticks);
+  $("code-composer-lang").value = lang;
+  $("code-composer-input").value = initialCode;
+  $("code-composer").hidden = false;
+  $("insert-code").setAttribute("aria-expanded", "true");
+  $("code-composer-input").focus();
+}
+
+function closeCodeComposer(keepRaw = true, focusPrompt = true) {
+  if (!codeComposer.open) return;
+  const dismissedAt = keepRaw && codeComposer.fromBackticks ? codeComposer.replaceStart : null;
+  resetCodeComposer();
+  codeComposer.dismissedAt = dismissedAt;
+  if (focusPrompt) $("prompt").focus();
+}
+
+function safeFenceFor(code) {
+  const longest = [...code.matchAll(/`{3,}/g)].reduce((max, match) => Math.max(max, match[0].length), 0);
+  return "`".repeat(longest >= 3 ? longest + 1 : 3);
+}
+
+function insertCodeBlock() {
+  if (!codeComposer.open) return;
+  const input = $("prompt");
+  const lang = $("code-composer-lang").value.trim().replace(/\s+/g, "");
+  const rawCode = $("code-composer-input").value.replace(/\r\n?/g, "\n");
+  const start = codeComposer.replaceStart ?? (input.selectionStart ?? input.value.length);
+  const end = codeComposer.replaceEnd ?? start;
+  const fence = safeFenceFor(rawCode);
+  const prefix = start > 0 && input.value[start - 1] !== "\n" ? "\n" : "";
+  const after = input.value.slice(end);
+  const suffix = after && !after.startsWith("\n") ? "\n" : after ? "" : "\n";
+  const body = rawCode.endsWith("\n") ? rawCode.slice(0, -1) : rawCode;
+  const snippet = `${prefix}${fence}${lang}\n${body}\n${fence}${suffix}`;
+  resetCodeComposer();
+  input.setRangeText(snippet, start, end, "end");
+  syncDraft();
+  updateCommandHint();
+  input.focus();
+}
+
 $("prompt").oninput = () => {
+  if (codeComposer.dismissedAt !== null && $("prompt").value.slice(codeComposer.dismissedAt, codeComposer.dismissedAt + 3) !== "```") {
+    codeComposer.dismissedAt = null;
+  }
+  const fence = !state.picking ? detectBacktickFence($("prompt")) : null;
   syncDraft();
   updateSlash();
   updateMentions();
   updateCommandHint();
+  if (fence && codeComposer.dismissedAt !== fence.start) {
+    openCodeComposer({ start: fence.start, end: fence.end, fromBackticks: true });
+  }
+};
+$("code-composer-input").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") { event.preventDefault(); closeCodeComposer(true); return; }
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); insertCodeBlock(); return; }
+  if (event.key !== "Tab") return;
+  const area = $("code-composer-input");
+  const start = area.selectionStart ?? 0;
+  const end = area.selectionEnd ?? start;
+  const value = area.value;
+  if (!event.shiftKey && start === end) {
+    event.preventDefault();
+    area.setRangeText("  ", start, end, "end");
+    return;
+  }
+  const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  const blockEnd = end > lineStart && value[end - 1] === "\n" ? end - 1 : end;
+  const segment = value.slice(lineStart, blockEnd);
+  const lines = segment.split("\n");
+  if (event.shiftKey) {
+    const hasIndent = lines.some((line) => /^(?: {1,2}|\t)/.test(line));
+    if (!hasIndent) return;
+    event.preventDefault();
+    let removedBeforeStart = 0;
+    const updated = lines.map((line, index) => {
+      const strip = /^ {1,2}/.exec(line)?.[0].length ?? (line.startsWith("\t") ? 1 : 0);
+      if (index === 0) removedBeforeStart = Math.min(strip, Math.max(0, start - lineStart));
+      return line.slice(strip);
+    }).join("\n");
+    area.setRangeText(updated, lineStart, blockEnd, "select");
+    area.setSelectionRange(Math.max(lineStart, start - removedBeforeStart), lineStart + updated.length);
+  } else {
+    event.preventDefault();
+    const updated = lines.map((line) => "  " + line).join("\n");
+    area.setRangeText(updated, lineStart, blockEnd, "select");
+    area.setSelectionRange(start + 2, lineStart + updated.length);
+  }
+});
+$("code-composer-lang").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") { event.preventDefault(); closeCodeComposer(true); return; }
+  if (event.key === "Enter") {
+    event.preventDefault();
+    if (event.ctrlKey || event.metaKey) insertCodeBlock();
+    else $("code-composer-input").focus();
+  }
+});
+$("code-composer-cancel").onclick = () => closeCodeComposer(true);
+$("code-composer-insert").onclick = insertCodeBlock;
+$("insert-code").onclick = () => {
+  if (codeComposer.open) { closeCodeComposer(true); return; }
+  const input = $("prompt");
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? start;
+  openCodeComposer({ start, end, initialCode: input.value.slice(start, end) });
 };
 $("alert").lastElementChild.onclick = () => { $("alert").hidden = true; };
 $("dialog-x").onclick = $("cancel").onclick = () => $("dialog").close();
@@ -5553,9 +5926,15 @@ $("defaults").onsubmit = async (event) => {
 };
 $("composer-settings").onsubmit = async (event) => {
   event.preventDefault();
+  const form = event.currentTarget;
   try {
-    await save({ kind: "composer", enterToSend: event.currentTarget.elements.enterToSend.value });
-    notice("Send shortcut saved.");
+    await save({
+      kind: "composer",
+      enterToSend: form.elements.enterToSend.value,
+      duringRunMode: form.elements.duringRunMode.value,
+      queueAfterRun: String(form.elements.queueAfterRun.checked),
+    });
+    notice("Chat input settings saved.");
   } catch (error) { notice(error.message); }
 };
 $("dialog").addEventListener("close", () => {
@@ -5585,10 +5964,15 @@ $("composer").onsubmit = (event) => {
   event.preventDefault();
   closeSlash();
   closeMentions();
+  resetCodeComposer();
   const prompt = $("prompt").value.trim();
   syncDraft();
   if (state.run && state.steer) {
-    if (prompt) void guidance.send(prompt);
+    if (prompt) void guidance.send(prompt, state.boot?.defaults?.duringRunMode ?? "queue");
+    return;
+  }
+  if (state.run && canQueueAfterRun()) {
+    if (prompt) guidance.queueAfterRun(state.session.id, prompt);
     return;
   }
   if (!$("send").disabled && (prompt || pendingAttachments().length)) void runChat(prompt);
@@ -5734,6 +6118,10 @@ document.addEventListener("keydown", (event) => {
       menu.open = false;
       menu.querySelector("summary")?.focus();
     }
+    if (codeComposer.open) {
+      closeCodeComposer(true);
+      return;
+    }
     if (slash.open) {
       closeSlash();
       $("prompt").focus();
@@ -5773,7 +6161,7 @@ $("prompt").addEventListener("keydown", (event) => {
       if (!count) return;
       mentions.active = (mentions.active + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
       $("prompt").setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
-      [...$("mention-palette").children].forEach((row, index) => {
+      [...$("mention-palette").querySelectorAll(".mention-item")].forEach((row, index) => {
         row.setAttribute("aria-selected", String(index === mentions.active));
         if (index === mentions.active) row.scrollIntoView({ block: "nearest" });
       });
@@ -5797,7 +6185,7 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || composing || event.keyCode === 229 ||
-      event.shiftKey || event.altKey || state.view !== "chat" || (state.busy && !state.steer)) return;
+      event.shiftKey || event.altKey || state.view !== "chat" || (state.busy && !state.steer && !canQueueAfterRun())) return;
   if ((event.ctrlKey || event.metaKey) === Boolean(state.boot?.defaults.enterToSend)) return;
   const target = event.target instanceof Element ? event.target : document.activeElement;
   const inPrompt = target === $("prompt");
@@ -5809,7 +6197,7 @@ document.addEventListener("keydown", (event) => {
     (innerWidth <= 1024 && (!$("workbench").hidden || !$("activity-panel").hidden)))) return;
   if (event.repeat) { event.preventDefault(); return; }
   syncDraft();
-  if ($("send").disabled || (!$("prompt").value.trim() && (state.steer || !pendingAttachments().length))) return;
+  if ($("send").disabled || (!$("prompt").value.trim() && (state.steer || canQueueAfterRun() || !pendingAttachments().length))) return;
   event.preventDefault();
   $("composer").requestSubmit();
 });
@@ -5819,6 +6207,10 @@ document.addEventListener("click", (event) => {
   }
   for (const menu of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
     if (!event.composedPath().includes(menu)) menu.open = false;
+  }
+  if (codeComposer.open && event.target instanceof Element && !event.target.closest("#code-composer, #insert-code") &&
+      !$("code-composer-input").value.trim()) {
+    closeCodeComposer(true, false);
   }
   if (!$("composer").contains(event.target)) {
     if (slash.open) closeSlash();
