@@ -24,13 +24,133 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration }) {
+export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
   const panel = $("workbench");
   const toggle = $("workbench-toggle");
   const tabs = [...panel.querySelectorAll('.wb-top [role="tab"]')];
+  const tabList = tabs[0].parentElement;
+  const tabMenu = $("workbench-tabs");
+  const overflowButton = $("workbench-overflow");
+  const names = tabs.map(tab => tab.id.slice(4));
+  const tabLabel = tab => tab.getAttribute("aria-label") ?? tab.textContent.trim();
+  let pinned = [], recent = [];
+  const storageKey = () => "penguin-tabs:" + (project?.id ?? "");
+  function rememberTabs() {
+    if (!project) return;
+    try { localStorage.setItem(storageKey(), JSON.stringify({ active, pinned, recent })); }
+    catch { /* Keep this window's choices when storage is disabled. */ }
+  }
+  function syncOverflow() {
+    if (!overflowButton) return;
+    // All seven tabs stay in the DOM and focus order; the menu and the
+    // horizontal tab scroller cover the narrow widths where labels collapse.
+    const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
+    overflowButton.classList.toggle("overflowing", overflowing);
+    overflowButton.dataset.overflow = String(overflowing);
+  }
+  function arrangeTabs() {
+    // Keep every tab in the focus order, even when only the icons fit.
+    for (const name of [...pinned, ...names.filter(name => !pinned.includes(name))]) {
+      const tab = $("tab-" + name);
+      tab.classList.toggle("pinned", pinned.includes(name));
+      tabList.append(tab);
+    }
+    syncOverflow();
+  }
+  function restoreTabs() {
+    let saved;
+    try { if (project) saved = JSON.parse(localStorage.getItem(storageKey())); } catch { /* Use defaults. */ }
+    const valid = values => Array.isArray(values) ? [...new Set(values.filter(name => names.includes(name)))] : [];
+    active = names.includes(saved?.active) ? saved.active : "files";
+    pinned = valid(saved?.pinned);
+    recent = valid(saved?.recent);
+    arrangeTabs();
+  }
+  function renderTabMenu() {
+    tabMenu.replaceChildren();
+    const previous = recent.filter(name => name !== active).slice(0, 3);
+    if (previous.length) {
+      tabMenu.append(el("small", "Recent tabs"));
+      for (const name of previous) {
+        const row = button(tabLabel($("tab-" + name)), () => reveal(name), "quiet-button");
+        row.dataset.recentTab = name;
+        tabMenu.append(row);
+      }
+    }
+    tabMenu.append(el("small", "All tabs"));
+    for (const tab of tabList.children) {
+      const name = tab.id.slice(4);
+      const row = el("div");
+      const open = button(tabLabel(tab), () => reveal(name), "quiet-button");
+      open.dataset.tab = name;
+      if (name === active) open.setAttribute("aria-current", "true");
+      const pin = button("", () => {
+        pinned = pinned.includes(name) ? pinned.filter(item => item !== name) : [...pinned, name];
+        arrangeTabs();
+        rememberTabs();
+        renderTabMenu();
+        tabMenu.querySelector('[data-pin="' + name + '"]')?.focus();
+      }, "icon");
+      pin.dataset.pin = name;
+      pin.ariaPressed = String(pinned.includes(name));
+      pin.title = pin.ariaLabel = "Pin " + tabLabel(tab);
+      pin.append(icon("pin"));
+      row.append(open, pin);
+      tabMenu.append(row);
+    }
+  }
+  function positionTabMenu() {
+    if (!overflowButton) return;
+    const rect = overflowButton.getBoundingClientRect();
+    const width = Math.min(240, innerWidth - 16);
+    const left = Math.max(8, Math.min(innerWidth - width - 8, rect.right - width));
+    const top = Math.max(8, Math.min(innerHeight - 80, rect.bottom + 4));
+    tabMenu.style.width = width + "px";
+    tabMenu.style.left = left + "px";
+    tabMenu.style.top = top + "px";
+    tabMenu.style.right = "auto";
+    tabMenu.style.bottom = "auto";
+    tabMenu.style.maxHeight = Math.max(80, innerHeight - top - 8) + "px";
+  }
+  tabMenu.onbeforetoggle = event => {
+    if (event.newState === "open") {
+      positionTabMenu();
+      renderTabMenu();
+      requestAnimationFrame(() => tabMenu.querySelector("button")?.focus());
+    }
+  };
+  tabMenu.onkeydown = event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      tabMenu.hidePopover();
+      overflowButton?.focus();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const items = [...tabMenu.querySelectorAll("button")];
+    if (!items.length) return;
+    const index = items.indexOf(event.target);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+      : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    items[next].focus();
+  };
+  tabMenu.addEventListener("toggle", () => {
+    const open = tabMenu.matches(":popover-open");
+    if (overflowButton) overflowButton.ariaExpanded = String(open);
+    if (open) positionTabMenu();
+    if (open && !tabMenu.childElementCount) {
+      renderTabMenu();
+      requestAnimationFrame(() => tabMenu.querySelector("button")?.focus());
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (tabMenu.matches(":popover-open")) positionTabMenu();
+  });
+  if (typeof ResizeObserver === "function") new ResizeObserver(syncOverflow).observe(tabList);
   // Agent control reveals the Browser tab (src/desktop/BROWSER_AGENT_CONTRACT.md).
   const browser = mountBrowser($, transientMenus, {
     el, button, request,
@@ -83,7 +203,21 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       });
     }
   }
-  window.addEventListener("pagehide", () => { stopWatch?.(); views.files.reset(); });
+  let suppressNavigation = false;
+  const notifyNavigation = (push = false) => {
+    if (!suppressNavigation) onNavigate(push);
+  };
+  window.addEventListener("pagehide", () => {
+    // Unloading releases the file preview without writing the reset state back
+    // to the URL or durable view state.
+    suppressNavigation = true;
+    try {
+      stopWatch?.();
+      views.files.reset();
+    } finally {
+      suppressNavigation = false;
+    }
+  });
 
   function setBrowserFullscreen(on) {
     fullscreen = Boolean(on);
@@ -110,8 +244,11 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     fullscreenButton.focus();
   }, true);
 
-  function activate(name) {
+  function activate(name, explicit = true) {
+    if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
     active = name;
+    recent = [name, ...recent.filter(item => item !== name)].slice(0, 4);
+    rememberTabs();
     if (fullscreen && name !== "browser") setBrowserFullscreen(false);
     for (const tab of tabs) {
       const selected = tab.id === `tab-${name}`;
@@ -124,9 +261,11 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     views[name]?.load();
     docs.activate(name);
     browser.layout();
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(syncOverflow);
+    notifyNavigation(explicit);
   }
 
-  function setOpen(open) {
+  function setOpen(open, explicit = true) {
     const changed = panel.hidden === open;
     panel.hidden = !open;
     if (changed) {
@@ -135,26 +274,30 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       if (!open) for (const view of Object.values(views)) view.invalidate();
     }
     toggle.ariaExpanded = String(open);
-    if (open) activate(active);
+    if (open) activate(active, explicit);
     else {
+      if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
       if (fullscreen) setBrowserFullscreen(false);
       sidechat.visible(false);
       views.files.release();
       browser.layout();
       toggle.focus();
+      notifyNavigation(false);
     }
   }
-  toggle.onclick = () => setOpen(panel.hidden);
+  toggle.onclick = () => setOpen(panel.hidden, false);
   $("workbench-collapse").onclick = $("workbench-close").onclick = () => setOpen(false);
-  tabs.forEach((tab, index) => {
+  tabs.forEach(tab => {
     tab.onclick = () => activate(tab.id.slice(4));
     tab.onkeydown = (event) => {
+      const ordered = [...tabList.children];
+      const index = ordered.indexOf(tab);
       const count = tabs.length;
       const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key];
       if (next === undefined) return;
       event.preventDefault();
-      tabs[next].focus();
-      tabs[next].click();
+      ordered[next].focus();
+      ordered[next].click();
     };
   });
   installSplitter(panel, $("workbench-splitter"), browser.layout);
@@ -226,6 +369,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     function navigate(view) {
       const { path, kind, staged } = view;
       current = view;
+      if (name === active && !panel.hidden) notifyNavigation(false);
       if (files) {
         for (const row of list.querySelectorAll(".wb-row")) {
           if (row.title === path) row.setAttribute("aria-current", "true");
@@ -287,6 +431,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     expand.onclick = () => showList(list.hidden);
     function close() {
       current = undefined;
+      if (name === active && !panel.hidden) notifyNavigation(false);
       release();
       actions.replaceChildren();
       list.querySelector("[aria-current]")?.removeAttribute("aria-current");
@@ -409,7 +554,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       navigate(current);
     }
     $(`${name}-refresh`).onclick = () => refresh();
-    return { load, reset, navigate, refresh, release, invalidate() { dirty = true; } };
+    return { load, reset, navigate, refresh, release, close, get path() { return current?.path; }, invalidate() { dirty = true; } };
   }
 
   function source({ language, content, lineCount, size, eol }) {
@@ -462,16 +607,41 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   }
 
   return {
+    reveal, openFile,
+    get route() {
+      return panel.hidden ? {} : { workbenchTab: active, filePath: views[active]?.path };
+    },
+    restore(name, path) {
+      suppressNavigation = true;
+      try {
+        if (!names.includes(name)) {
+          if (!panel.hidden) setOpen(false);
+          return;
+        }
+        active = name;
+        setOpen(true);
+        if (name === "files" || name === "diffs") {
+          if (path) views[name].navigate({ path, kind: name === "files" ? "file" : "diff", staged: false });
+          else views[name].close();
+        }
+      } finally {
+        suppressNavigation = false;
+      }
+    },
     setProject(next) {
       const changed = next?.id !== project?.id || next?.workspace !== project?.workspace;
       project = next;
       if (!changed) return;
       closeQuickOpen();
+      restoreTabs();
       docs.project(next);
       review.reset();
       for (const view of Object.values(views)) view.reset();
       watch();
-      if (!panel.hidden) activate(active);
+      if (!panel.hidden) {
+        suppressNavigation = true;
+        try { activate(active, false); } finally { suppressNavigation = false; }
+      }
     },
     activity,
     syncChat(id, locked, conversation) {
@@ -777,13 +947,14 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  for (const node of [...menus, $("dialog"), $("approval-inbox"), $("quick-dialog"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
+  for (const node of [...menus, $("dialog"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
     if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });
   observer.observe($("scroll"), { subtree: true, attributes: true, attributeFilter: ["open"] });
   observer.observe($("sessions"), { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
   $("run-cockpit").addEventListener("toggle", layout);
+  $("workbench-tabs").addEventListener("toggle", layout);
   document.addEventListener("visibilitychange", layout);
   window.addEventListener("pagehide", () => {
     cancelAnimationFrame(frame);

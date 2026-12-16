@@ -6,8 +6,8 @@ import path from "node:path";
 import { appendSessionEvent, createSession, loadSession, messagesFromEvents } from "../../src/sessions/index.ts";
 import {
   archiveThread, compactedMessages, compactThreadIdle, decodeCursor, deleteThread, forkThread, injectThreadMessage, isTurnBoundary,
-  listThreadPage, readThreadSummaries, revertThread, threadPickerDetail, threadUsageBreakdown, updateThreadMetadata, validateMetadataPatch,
-  validatePageOptions, childThreadIds,
+  listThreadPage, readThreadSummaries, revertThread, searchThreads, threadPickerDetail, threadUsageBreakdown, updateThreadMetadata,
+  validateMetadataPatch, validatePageOptions, childThreadIds,
 } from "../../src/sessions/threads.ts";
 import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
 import { startDesktop } from "../../dist/desktop/server.mjs";
@@ -238,6 +238,64 @@ test("thread API query/parentSessionId aliases, conflicts and archived booleans"
   assert.deepEqual((await get("/api/threads?archived=false")).items.map((item) => item.id).sort(), expected);
   assert.deepEqual((await get("/api/threads?archived=true")).items.map((item) => item.id), [archived.id]);
   assert.equal((await get("/api/threads?archived=true")).items[0].archived, true);
+});
+
+test("ranked thread search uses header fields, favors pinned and recent threads and redacts snippets", async (t) => {
+  const penguinHome = await home(t);
+  const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+  const titleHit = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Penguin release", projectId: "alpha" });
+  await appendSessionEvent(titleHit, { type: "user", role: "user", content: "ship it" });
+  const pinned = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Penguin pinned", projectId: "alpha" });
+  await appendSessionEvent(pinned, { type: "user", role: "user", content: "pinned" });
+  await updateThreadMetadata(pinned, { pinned: true });
+  const archived = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Penguin archived", projectId: "alpha" });
+  await appendSessionEvent(archived, { type: "user", role: "user", content: "old" });
+  await archiveThread({ id: archived.id, archived: true, penguinHome });
+  const previewHit = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Deploy notes", projectId: "alpha" });
+  await appendSessionEvent(previewHit, { type: "user", role: "user", content: "placeholder" });
+  await appendSessionEvent(previewHit, { type: "assistant", role: "assistant", content: "done" });
+  // A stored header preview can be stale or unredacted; the search excerpt must still redact it.
+  const lines = (await fs.readFile(previewHit.filePath, "utf8")).split("\n");
+  const header = JSON.parse(lines[0]);
+  header.preview = { firstPrompt: `Use token ${secret} during needle rollout`, lastMessage: "done" };
+  lines[0] = JSON.stringify(header);
+  await fs.writeFile(previewHit.filePath, lines.join("\n"));
+  const beta = await createSession({ workspace: "/tmp/beta", model: "m", penguinHome, title: "Penguin beta", projectId: "beta" });
+  await appendSessionEvent(beta, { type: "user", role: "user", content: "beta" });
+
+  const result = await searchThreads({ penguinHome, projectId: "alpha", query: "penguin", limit: 10 });
+  assert.equal(result.total, 3);
+  assert.ok(result.hits.every((hit) => hit.summary.projectId === "alpha"));
+  assert.deepEqual(result.hits.map((hit) => hit.summary.id), [pinned.id, titleHit.id, archived.id]);
+  assert.ok(result.hits.find((hit) => hit.summary.id === titleHit.id).score >
+    result.hits.find((hit) => hit.summary.id === archived.id).score);
+  const titleEntry = result.hits.find((hit) => hit.summary.id === titleHit.id);
+  assert.equal(titleEntry.field, "title");
+  assert.equal(titleEntry.snippet, undefined);
+  assert.equal(result.hits.find((hit) => hit.summary.id === pinned.id).summary.pinned, true);
+  assert.equal(result.hits.find((hit) => hit.summary.id === archived.id).summary.archived, true);
+
+  const needle = await searchThreads({ penguinHome, projectId: "alpha", query: "needle", limit: 5 });
+  assert.equal(needle.total, 1);
+  const previewResult = needle.hits[0];
+  assert.equal(previewResult.summary.id, previewHit.id);
+  assert.equal(previewResult.field, "firstPrompt");
+  assert.match(previewResult.snippet, /needle/);
+  assert.match(previewResult.snippet, /\[redacted\]/);
+  assert.ok(!previewResult.snippet.includes(secret));
+  assert.equal((await searchThreads({ penguinHome, projectId: "alpha", query: "penguin zzz" })).total, 0);
+
+  // An empty query lists recent non-archived threads with pinned ones first.
+  const recent = await searchThreads({ penguinHome, projectId: "alpha", query: "", limit: 10 });
+  assert.equal(recent.hits[0].summary.id, pinned.id);
+  assert.ok(recent.hits.every((hit) => !hit.summary.archived));
+  assert.ok(!recent.hits.some((hit) => hit.summary.id === archived.id));
+
+  // Limits are clamped and total still counts every match.
+  assert.equal((await searchThreads({ penguinHome, projectId: "alpha", query: "penguin", limit: 1 })).hits.length, 1);
+  assert.equal((await searchThreads({ penguinHome, projectId: "alpha", query: "penguin", limit: 0 })).hits.length, 1);
+  const scoped = await searchThreads({ penguinHome, projectId: "beta", query: "penguin" });
+  assert.deepEqual(scoped.hits.map((hit) => hit.summary.id), [beta.id]);
 });
 
 test("usage breakdown keeps reported, estimated, cache, cost and attribution separate", () => {

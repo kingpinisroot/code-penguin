@@ -103,6 +103,10 @@ import { handleReviewRoute } from "./review-api.js";
 import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type ApprovalDecisionDetail, type ApprovalKind, type PendingApproval,
   type RunEventSink, type RunPhase, type RunSlot } from "./run-registry.js";
 import { grantMcpServers } from "./mcp-preferences.js";
+import { integrationsModel, type IntegrationReason } from "./integrations.js";
+import { isEnvironmentFile, isTraversalQuery, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
+import { ONBOARDING_STEPS, UiStateStore } from "./ui-state.js";
+import { searchThreads } from "../sessions/threads.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -476,6 +480,8 @@ function responseSink(response: ServerResponse): RunEventSink {
 const APPROVAL_TEXT_LIMITS = { tool: 200, reason: 4096 } as const;
 /** How long POST /api/approval waits for an immediate-steering runtime to take a deny-with-instruction note. */
 const APPROVAL_STEER_TIMEOUT_MS = 10_000;
+/** Time budget of each unified search source; a source that runs longer reports `unavailable`. */
+const SEARCH_BUDGET_MS = 4_000;
 
 function boundedApprovalText(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length <= limit ? { text, truncated: false } : { text: `${text.slice(0, limit)}${PAYLOAD_TRUNCATED_MARKER}`, truncated: true };
@@ -532,7 +538,26 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const detachGraceMs = Math.max(0, Math.floor(settings.detachGraceMs ?? RUN_LIMITS.detachGraceMs));
   const notify = (note: DesktopNotification) => { try { settings.notify?.(note); } catch { /* notifications never break a run */ } };
 
-  const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]> }>();
+  const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]>; ready?: string[] }>();
+  /**
+   * Short-lived results shared by consecutive search requests (configuration,
+   * command catalog, integration inventory), so typing in the palette does not
+   * re-resolve them on every keystroke. Failed loads are not cached.
+   */
+  const briefCache = new Map<string, { expires: number; value: Promise<unknown> }>();
+  const cachedBriefly = <T>(key: string, load: () => Promise<T>, ttlMs = 5_000): Promise<T> => {
+    const now = Date.now();
+    const hit = briefCache.get(key);
+    if (hit && hit.expires > now) return hit.value as Promise<T>;
+    if (!hit && briefCache.size >= 32) {
+      for (const [stale, entry] of briefCache) if (entry.expires <= now) briefCache.delete(stale);
+      if (briefCache.size >= 32) briefCache.delete(briefCache.keys().next().value!);
+    }
+    const entry = { expires: now + ttlMs, value: load() as Promise<unknown> };
+    entry.value.catch(() => { if (briefCache.get(key) === entry) briefCache.delete(key); });
+    briefCache.set(key, entry);
+    return entry.value as Promise<T>;
+  };
   const token = randomBytes(32).toString("hex");
   let host = "";
   /**
@@ -649,6 +674,37 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     return { projectId, selectedProjectId, scope: { workspace: runWorkspace, isDenied: (file: string) => sandbox.isPathDenied(file) },
       denyKey: JSON.stringify(config.sandbox?.denyPaths ?? []) };
   };
+  /**
+   * Workspace-relative file paths of a run workspace (up to 8,000), without
+   * folders and sandbox-denied paths. Cached briefly; shared by file mentions
+   * and the unified search.
+   */
+  const projectFilePaths = async (runWorkspace: string, runPrefs: DesktopPreferences, loadedConfig?: PenguinConfig) => {
+    const config = loadedConfig ?? await chatConfig(runWorkspace, runPrefs);
+    const key = JSON.stringify([runWorkspace, config.sandbox?.denyPaths]);
+    let entry = mentionFiles.get(key);
+    if (!entry || entry.expires <= Date.now()) {
+      if (!entry && mentionFiles.size >= 8) mentionFiles.delete(mentionFiles.keys().next().value!);
+      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
+      // Callers keep the previous listing while one refresh walks the workspace.
+      const previous = entry?.ready;
+      const next: { expires: number; paths: Promise<string[]>; ready?: string[] } = {
+        expires: Date.now() + 15_000, ...(previous ? { ready: previous } : {}),
+        paths: listFiles({ maxEntries: 8000 }, {
+          workspace: runWorkspace, isPathDenied: (file) => sandbox.isToolPathDenied(file),
+        }).then(({ entries }) => entries.filter((file) => !file.endsWith("/") && !/[\x00-\x1f\x7f]/.test(file))),
+      };
+      next.paths.then((paths) => { next.ready = paths; }, () => {
+        // A failed listing is not cached: the next caller retries (keeping any previous listing meanwhile).
+        if (mentionFiles.get(key) !== next) return;
+        if (next.ready) next.expires = 0;
+        else mentionFiles.delete(key);
+      });
+      mentionFiles.set(key, next);
+      entry = next;
+    }
+    return entry.ready ?? entry.paths;
+  };
   const watchers = new WatcherRegistry();
   interface EventStream { projectId: string; workspace: string; activeProjectId?: string; send(event: object): void; end(reason?: string): void }
   const streams = new Set<EventStream>();
@@ -668,6 +724,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // Per-run slots of the loopback proxy that serves shared local MCP servers to ACP runtimes.
   const stdioMcpProxies = new StdioMcpProxyRegistry();
   const memoryDrafts = new MemoryDraftStore(penguinHome);
+  // View state per project and the onboarding checklist (PENGUIN_HOME/desktop-ui-state.json).
+  const uiState = new UiStateStore(penguinHome);
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
     if (!projectId) return;
@@ -940,18 +998,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const { project, runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
       if (!project.workspace) { json(response, { files: [] }); return; }
       const query = (searchParams.get("q") ?? "").slice(0, 256).toLowerCase();
-      const config = await chatConfig(runWorkspace, runPrefs);
-      const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
-      const key = JSON.stringify([runWorkspace, config.sandbox?.denyPaths]);
-      let entry = mentionFiles.get(key);
-      if (!entry || entry.expires <= Date.now()) {
-        if (mentionFiles.size >= 8) mentionFiles.delete(mentionFiles.keys().next().value!);
-        entry = { expires: Date.now() + 15_000, paths: listFiles({ maxEntries: 8000 }, {
-          workspace: runWorkspace, isPathDenied: (file) => sandbox.isToolPathDenied(file),
-        }).then(({ entries }) => entries.filter((file) => !file.endsWith("/") && !/[\x00-\x1f\x7f]/.test(file))) };
-        mentionFiles.set(key, entry);
-      }
-      const paths = await entry.paths;
+      const paths = await projectFilePaths(runWorkspace, runPrefs);
       const files = paths.filter((file) => file.toLowerCase().includes(query)).slice(0, 8);
       json(response, { files });
       return;
@@ -1075,6 +1122,46 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const activeIds = async (runtime: AgentRuntime) => new Set((await resolve(runtime))
         .filter((entry) => entry.state === "active").map(({ id }) => id));
       return { entries, discovered, shadowed, activation, resolve, store, activeIds, isGlobalSkill };
+    };
+    /**
+     * OAuth status of each HTTP MCP server (as reported by the bootstrap) and
+     * the credential setup an otherwise active server still needs: an
+     * explicitly OAuth-configured server without a usable sign-in, or a server
+     * with an authentication type but no credential source.
+     */
+    const mcpCredentialState = async (config: PenguinConfig, runWorkspace: string, runPrefs: DesktopPreferences) => {
+      const oauthInfo = new Map<string, string>();
+      const setup = new Map<string, IntegrationReason>();
+      for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
+        const custom = Object.hasOwn(runPrefs.mcp ?? {}, name) ? runPrefs.mcp?.[name] : undefined;
+        if (server.authType && !custom?.authToken && !server.authEnv && !server.authTokenEnv) setup.set(name, "credentials-missing");
+        if (server.transport !== "http") continue;
+        let status = "disconnected";
+        let refreshable = false;
+        try {
+          const stored = await settings.preferences?.mcpOAuth?.(name, runWorkspace);
+          if (stored && matchesResource(stored, server.url)) {
+            status = validAccessToken(stored) ? "connected" : "expired";
+            refreshable = Boolean(stored.refreshToken);
+          }
+        } catch { status = "unavailable"; }
+        oauthInfo.set(name, status);
+        // Only servers configured for OAuth need a sign-in; an expired token with a refresh token renews on use.
+        if (server.oauth !== undefined && !server.authType && !setup.has(name)) {
+          if (status === "disconnected") setup.set(name, "oauth-disconnected");
+          else if (status === "expired" && !refreshable) setup.set(name, "oauth-expired");
+          else if (status === "unavailable") setup.set(name, "credential-store-unavailable");
+        }
+      }
+      return { oauthInfo, setup };
+    };
+    /** The shared integration status model, resolved once per runtime. */
+    const integrationsFor = async (inventory: Awaited<ReturnType<typeof inventoryFor>>, setup: ReadonlyMap<string, IntegrationReason>) => {
+      const resolvedByRuntime = await Promise.all(Object.values(runtimes).map(async (runtime) =>
+        ({ runtime: runtime.id, entries: await inventory.resolve(runtime) })));
+      const activeByRuntime = Object.fromEntries(resolvedByRuntime.map(({ runtime, entries }) =>
+        [runtime, entries.filter((entry) => entry.state === "active").length]));
+      return { model: integrationsModel(defaultRuntime.id, resolvedByRuntime, setup), resolvedByRuntime, activeByRuntime };
     };
     /** The global skill catalog as seen from a project. */
     const skillCatalogFor = async (projectId: string | null) => {
@@ -1898,6 +1985,123 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { runtimes: descriptors.filter((entry) => entry.session === "vendor"), descriptors });
       return;
     }
+    if (request.method === "GET" && pathname === "/api/search") {
+      const search = parseSearchRequest(searchParams);
+      const projectId = search.projectId ?? selectedProjectId ?? "";
+      const project = requireProject(projectId);
+      const { runWorkspace, runPrefs } = chatContext(projectId);
+      const { terms, limit } = search;
+      const empty = (kind: SearchGroup["kind"]): SearchGroup => ({ kind, items: [], total: 0, truncated: false });
+      // A closed response (the palette moved on to the next keystroke) stops the search; each source also has a time budget.
+      const closed = new AbortController();
+      const onClose = () => { if (!response.writableEnded) closed.abort(); };
+      response.on("close", onClose);
+      const stop = new AbortController();
+      const stopSearch = () => stop.abort(closed.signal.reason);
+      closed.signal.addEventListener("abort", stopSearch, { once: true });
+      const budget = setTimeout(() => stop.abort(new Error("Search time budget exceeded.")), SEARCH_BUDGET_MS);
+      budget.unref?.();
+      const { signal } = stop;
+      /** Stop waiting for shared work (cached listings, inventories) once the search stops. */
+      const bounded = <T>(work: Promise<T>) => new Promise<T>((resolve, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      });
+      // Configuration and inventories are shared by consecutive searches of one workspace for a few seconds.
+      const cacheKey = (kind: string) => `${kind}:${createHash("sha256").update(JSON.stringify([runWorkspace, runPrefs])).digest("hex")}`;
+      const searchConfig = () => cachedBriefly(cacheKey("config"), () => chatConfig(runWorkspace, runPrefs));
+      const sources: Record<SearchGroup["kind"], () => Promise<SearchGroup>> = {
+        threads: async () => {
+          const { hits, total } = await searchThreads({ penguinHome, projects, projectId, query: search.query, limit, signal });
+          return { kind: "threads", total, truncated: total > hits.length, items: hits.map(({ summary, field, snippet }) => ({
+            id: `thread:${summary.id}`,
+            // Titles default to the start of the first prompt: redact before trimming so no secret fragment survives.
+            label: redactSecretsInString(summary.title ?? "").trim() ||
+              redactSecretsInString(summary.preview.firstPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "New chat",
+            ...(summary.archived ? { sublabel: "Archived" } : summary.pinned ? { sublabel: "Pinned" } : {}),
+            icon: summary.archived ? "i-archive" : summary.pinned ? "i-pin" : "i-chat",
+            ...(snippet ? { snippet } : {}),
+            payload: { view: "chat", chatId: summary.id, projectId, updatedAt: summary.updatedAt, archived: summary.archived,
+              pinned: summary.pinned, unread: summary.unread, runtime: summary.runtime, matchField: field },
+          })) };
+        },
+        files: async () => {
+          // Names inside the project only: no listing without a query, nothing for paths that leave the project.
+          if (!project.workspace || !terms.length || isTraversalQuery(search.query)) return empty("files");
+          const paths = await bounded(searchConfig().then((config) => projectFilePaths(runWorkspace, runPrefs, config)));
+          return rankGroup("files", paths.filter((file) => !isEnvironmentFile(file)).map((file) => ({ score: scoreFile(terms, file), item: {
+            id: `file:${file}`, label: file.slice(file.lastIndexOf("/") + 1),
+            ...(file.includes("/") ? { sublabel: file.slice(0, file.lastIndexOf("/")) } : {}),
+            icon: "i-file", payload: { workbenchTab: "files", filePath: file, projectId },
+          } })), limit);
+        },
+        commands: async () => rankGroup("commands", (await bounded(cachedBriefly(cacheKey("commands"),
+          () => commandsFor(runWorkspace, runPrefs)))).map((command) => ({
+          score: scoreMatch(terms, command.name, [command.label, command.description]),
+          item: {
+            id: `command:${command.name}`, label: `/${command.name}`, sublabel: command.label,
+            icon: command.iconUrl ?? "i-terminal",
+            payload: { command: command.name, kind: command.kind, requiresSession: command.requiresSession,
+              ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+              ...(command.pluginId ? { pluginId: command.pluginId } : {}) },
+          },
+        })), limit),
+        settings: async () => searchSettings(terms, limit),
+        integrations: async () => {
+          const model = await bounded(cachedBriefly(cacheKey("integrations"), async () => {
+            const [config, installed] = await Promise.all([searchConfig(), pluginRegistry.list()]);
+            const inventory = await inventoryFor(config, installed, runWorkspace, runPrefs);
+            const { setup } = await mcpCredentialState(config, runWorkspace, runPrefs);
+            return integrationsModel(defaultRuntime.id, [{ runtime: defaultRuntime.id, entries: await inventory.resolve(defaultRuntime) }], setup);
+          }));
+          const kinds = [["mcp", "MCP server", "i-mcp"], ["skills", "Skill", "i-skills"], ["hooks", "Hook", "i-hook"], ["plugins", "Plugin", "i-plugin"]] as const;
+          return rankGroup("integrations", kinds.flatMap(([view, kindLabel, icon]) => model[view].items.map((item): { score: number; item: SearchItem } => ({
+            score: scoreMatch(terms, item.name, [kindLabel, view, model.statusLabels[item.status]]),
+            item: {
+              id: `integration:${item.id}`, label: item.name, sublabel: `${kindLabel} · ${model.statusLabels[item.status]}`, icon,
+              payload: { view, integrationId: item.id, status: item.status, ...(item.reason ? { reason: item.reason } : {}) },
+            },
+          }))), limit);
+        },
+      };
+      let groups: SearchGroup[];
+      try {
+        groups = await Promise.all(search.kinds.map(async (kind) => {
+          try { return await sources[kind](); }
+          catch (error) {
+            if (error instanceof RequestError) throw error;
+            return { ...empty(kind), error: "unavailable" as const };
+          }
+        }));
+      } finally {
+        clearTimeout(budget);
+        closed.signal.removeEventListener("abort", stopSearch);
+        response.off("close", onClose);
+      }
+      // Nobody is waiting for this answer any more.
+      if (closed.signal.aborted) return;
+      json(response, { query: search.query, projectId, groups, truncated: groups.some((group) => group.truncated) });
+      return;
+    }
+    if (pathname === "/api/view-state" && (request.method === "GET" || request.method === "PUT")) {
+      const input = request.method === "PUT" ? await bodyOf(request) : undefined;
+      const requested = searchParams.get("projectId") ?? (typeof input?.projectId === "string" ? input.projectId : undefined);
+      if (input?.projectId !== undefined && requested !== input.projectId) {
+        throw new RequestError(400, "The project IDs in the address and body differ.", "invalid_parameter", { parameter: "projectId" });
+      }
+      const projectId = requested ?? selectedProjectId ?? "";
+      requireProject(projectId);
+      const state = input ? await uiState.saveViewState(projectId, input) : await uiState.viewState(projectId);
+      json(response, { projectId, ...state });
+      return;
+    }
+    if (pathname === "/api/onboarding" && (request.method === "GET" || request.method === "PATCH")) {
+      const state = request.method === "PATCH" ? await uiState.patchOnboarding(await bodyOf(request)) : await uiState.onboarding();
+      json(response, { ...state, steps: ONBOARDING_STEPS });
+      return;
+    }
     if (request.method === "GET" && pathname === "/api/bootstrap") {
       const config = await chatConfig(activeWorkspace, activePrefs);
       const trust = await trustView(activeWorkspace);
@@ -1910,20 +2114,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const selectedPreference = modelPreference(selectedProfile, selectedModel.model);
       const inventory = await inventoryFor(config, installed, activeWorkspace, activePrefs);
       const discoveredSkills = inventory.discovered;
-      const activeByRuntime = Object.fromEntries(await Promise.all(Object.values(runtimes).map(async (runtime) =>
-        [runtime.id, (await inventory.activeIds(runtime)).size])));
-      const mcpStates = new Map((await inventory.resolve(defaultRuntime))
+      const { oauthInfo, setup } = await mcpCredentialState(config, activeWorkspace, activePrefs);
+      const integrations = await integrationsFor(inventory, setup);
+      const activeByRuntime = integrations.activeByRuntime;
+      const mcpStates = new Map((integrations.resolvedByRuntime.find(({ runtime }) => runtime === defaultRuntime.id)?.entries ?? [])
         .filter(({ type }) => type === "mcp").map(({ name, state, reason }) => [name, { state, reason }]));
-      const oauthInfo = new Map<string, string>();
-      for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
-        if (server.transport !== "http") continue;
-        let status = "disconnected";
-        try {
-          const stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace);
-          if (stored && matchesResource(stored, server.url)) status = validAccessToken(stored) ? "connected" : "expired";
-        } catch { status = "unavailable"; }
-        oauthInfo.set(name, status);
-      }
+      const [viewState, onboarding] = selectedProjectId
+        ? await Promise.all([uiState.viewState(selectedProjectId), uiState.onboarding()])
+        : [undefined, await uiState.onboarding()];
       const palette = normalizePalette(prefs.appearance?.palette);
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject: trust.trusted,
@@ -2011,6 +2209,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }),
         skills: [...(config.skills ?? []), ...discoveredSkills.map(({ instructions: _instructions, ...skill }) => skill)],
         hooks: config.hooks ?? [],
+        integrations: integrations.model,
+        viewState: viewState ? { projectId: selectedProjectId, ...viewState } : null,
+        onboarding: { ...onboarding, steps: ONBOARDING_STEPS },
       });
       return;
     }

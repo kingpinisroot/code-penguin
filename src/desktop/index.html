@@ -160,10 +160,17 @@
         </nav>
         <div class="history">
           <div class="rail-label thread-rail">Chats<button id="thread-picker-open" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse chats</button></div>
-          <label class="chat-search">
+          <div class="chat-search">
             <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
-            <span class="sr-only">Search chats</span><input id="search" type="search" placeholder="Search chats" aria-controls="sessions"><kbd aria-hidden="true"></kbd>
-          </label>
+            <input id="search" type="search" aria-label="Search chats" placeholder="Search chats" aria-controls="sessions" maxlength="200" autocomplete="off" list="recent-searches">
+            <button type="button" class="quiet-button" id="command-open" aria-label="Command palette" aria-haspopup="dialog" aria-controls="command-palette"><kbd aria-hidden="true"></kbd></button>
+          </div>
+          <datalist id="recent-searches"></datalist>
+          <div id="chat-filters" role="group" aria-label="Filter chats">
+            <button type="button" data-filter="pinned" aria-pressed="false">Pinned</button>
+            <button type="button" data-filter="unread" aria-pressed="false">Unread</button>
+            <button type="button" data-filter="archived" aria-pressed="false" title="Show only archived chats">Archived</button>
+          </div>
           <div id="sessions" role="region" aria-label="Saved conversations" tabindex="0"></div>
         </div>
       </div>
@@ -178,7 +185,13 @@
     <main>
       <header class="titlebar">
         <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-panel"></use></svg></button>
-        <div class="trail"><button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg> Chat</button><span id="area" role="heading" aria-level="1">Chat</span><span id="breadcrumb"></span></div>
+        <nav class="trail" aria-label="Breadcrumb">
+          <button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg> Chat</button>
+          <button type="button" id="breadcrumb-project" class="quiet-button" aria-controls="project-picker"></button>
+          <span id="area" role="heading" aria-level="1"><button type="button" id="breadcrumb-area" class="quiet-button">Chat</button></span>
+          <button type="button" id="breadcrumb" class="quiet-button"></button>
+          <button type="button" id="breadcrumb-tab" class="quiet-button" hidden></button>
+        </nav>
         <div class="titlebar-actions">
           <button type="button" class="quiet-button run-counter" id="run-cockpit-open" popovertarget="run-cockpit" title="Running conversations" aria-label="Running conversations">
             <svg class="icon-svg" aria-hidden="true"><use href="#i-usage"></use></svg><span id="run-count">0</span>
@@ -708,6 +721,8 @@ SOFTWARE.</pre>
           <button role="tab" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span></button>
           <button role="tab" id="tab-drafts" aria-describedby="draft-count" aria-controls="panel-drafts" aria-selected="false" tabindex="-1" aria-label="Memory Drafts" title="Memory Drafts"><svg class="icon-svg" aria-hidden="true"><use href="#i-drafts"></use></svg><span class="tab-label">Memory Drafts</span><span id="draft-count"></span></button>
         </div>
+        <button type="button" class="icon" id="workbench-overflow" title="All tabs, recent tabs and pins" aria-label="Manage workbench tabs" aria-expanded="false" aria-controls="workbench-tabs" popovertarget="workbench-tabs"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></button>
+        <div id="workbench-tabs" popover role="group" aria-label="Workbench tabs"></div>
         <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
       </div>
       <div id="wb-watch" role="status" hidden></div>
@@ -832,6 +847,22 @@ SOFTWARE.</pre>
     </div>
     <div id="approval-feedback" role="alert"></div>
     <div id="approval-list"></div>
+  </dialog>
+  <dialog id="command-palette" aria-label="Command palette">
+    <div class="command-bar">
+      <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
+      <input id="command-query" role="combobox" aria-label="Search commands, files and chats" aria-controls="command-results" aria-expanded="false" aria-autocomplete="list" aria-describedby="command-status" placeholder="Search commands, files and chats…" maxlength="200" autocomplete="off" spellcheck="false" autofocus>
+      <button type="button" class="icon" id="command-close" aria-label="Close command palette"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div id="command-modes" role="group" aria-label="Search mode">
+      <button type="button" data-prefix=">"><kbd>&gt;</kbd> Commands</button>
+      <button type="button" data-prefix="@"><kbd>@</kbd> Files</button>
+      <button type="button" data-prefix="#"><kbd>#</kbd> Chats</button>
+      <button type="button" data-prefix="?"><kbd>?</kbd> Help</button>
+    </div>
+    <div id="command-results" role="listbox" aria-label="Search results"></div>
+    <p id="command-empty" class="command-empty" hidden></p>
+    <div class="command-footer"><span id="command-status" role="status"></span><span>↑ ↓ Navigate · Enter Open · Esc Back</span></div>
   </dialog>
   <dialog id="quick-dialog" aria-label="Quick Open">
     <input id="quick-query" role="combobox" aria-label="Find workspace file" aria-controls="quick-results" aria-expanded="true" aria-autocomplete="list" placeholder="Find a file by name or path…" autocomplete="off" spellcheck="false">

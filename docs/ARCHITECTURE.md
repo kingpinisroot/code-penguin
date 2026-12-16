@@ -109,6 +109,44 @@ send `desktop:focus-run` (`onFocusRun` in `preload.cjs`).
 `true`/`false`), `projectId`, `sort` (`updated`, `created`), `limit` and
 `cursor` (see `validatePageOptions` in `src/sessions/threads.ts`).
 
+`GET /api/search?q=&projectId=&kinds=&limit=` is the unified search of one
+project (`src/desktop/search.ts`). `kinds` is a comma list of `threads`,
+`files`, `commands`, `settings` and `integrations` (default: all, in that
+order); `limit` (1-50, default 8) bounds each group; `q` holds at most 200
+characters without control characters. The response is
+`{ query, projectId, groups: [{ kind, items: [{ id, label, sublabel?, icon?, snippet?, payload }], total, truncated, error? }], truncated }`.
+Threads are ranked from header fields only (title, tags, stored previews, ID;
+`searchThreads` in `src/sessions/threads.ts`), archived ones lower, with a
+redacted `snippet` when a preview matched; an empty query lists recent threads.
+Files are workspace-relative names from the same sandbox-filtered listing as
+file mentions; a query that leaves the project (absolute, `~` or `..`) and an
+empty query return no files, and no file content is read. Commands come from
+the command catalog, settings from a static catalog of sections and field
+anchors, integrations from the status model (see docs/RUNTIMES.md). A source
+that fails returns its group with `error: "unavailable"`. Icons are
+`index.html` symbol IDs (`i-…`) or served `/api/plugins/icon` URLs. Payloads
+use the view-state field names (`view`, `chatId`, `settingsSection`,
+`workbenchTab`, `filePath`) where they navigate.
+
+`GET`/`PUT /api/view-state?projectId=` reads and replaces the remembered view
+of a project (default: the active one; unknown project 404):
+`{ projectId, view, chatId, settingsSection, workbenchTab, filePath, updatedAt }`.
+`view`, `settingsSection` and `workbenchTab` are lower-case tokens
+(`[a-z][a-z0-9-]{0,47}`), `chatId` a session ID, `filePath` a
+workspace-relative path (absolute paths and `.`/`..` segments are 400
+`invalid_parameter`); every field may be `null`, unknown fields are dropped and
+the server sets `updatedAt`. `GET`/`PATCH /api/onboarding` reads and updates
+the global first-run checklist `{ completedSteps, dismissed, completedAt?, updatedAt?, steps }`;
+`PATCH` accepts `completedSteps` (replace), `addSteps`, `removeSteps` (up to 32
+step IDs, same token format), `dismissed` and `completed` (true records
+`completedAt` once, false clears it). `steps` lists the suggested IDs
+(`project`, `model`, `trust`, `permissions`, `first-message`).
+`GET /api/bootstrap` includes `viewState` (the active project's, or `null`)
+and `onboarding`. Both live in `PENGUIN_HOME/desktop-ui-state.json`
+(owner-only, replaced atomically under a file lock, at most 256 projects with
+the least recently updated dropped first); a missing or damaged file reads as
+empty.
+
 Project trust is a persistent, revocable list of folders in
 `PENGUIN_HOME/trusted-projects.json` (owner-only, atomically replaced; see
 `projectTrust` and `setProjectTrust` in `src/config/index.ts`). A workspace is

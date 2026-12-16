@@ -91,6 +91,18 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     const badge = el("span", sources[source.kind] ?? source.label, "skill-source");
     badge.title = source.path || source.label;
     main.append(el("strong", skill.name + (skill.sameName?.length ? " · " + id : "")), badge);
+    const statusKey = !skill.enabled ? "off"
+      : skill.reason === "untrusted" || skill.state === "untrusted" ? "needs-trust"
+      : skill.reason === "missing-permission" ? "permission-required"
+      : skill.reason === "opt-in" ? "opt-in"
+      : skill.state === "active" ? "active" : "unavailable";
+    const statusLabels = state.boot?.integrations?.statusLabels ?? {};
+    const reasonLabels = state.boot?.integrations?.reasonLabels ?? {};
+    const chip = el("span", statusLabels[statusKey] ?? (statusKey === "active" ? "Active" : skill.state),
+      "skill-status status-chip");
+    chip.dataset.status = statusKey;
+    chip.title = reasonLabels[skill.reason] ?? reasons[skill.reason] ?? "";
+    badge.after(chip);
     if (skill.description) main.append(el("span", skill.description, "skill-description"));
     const scopeLabel = skill.scope === "project" ? "This project only" : "Applies to all projects";
     const detail = reasons[skill.reason] || reasons[skill.state] || (skill.invocation === "explicit" ? "Slash command" : "");

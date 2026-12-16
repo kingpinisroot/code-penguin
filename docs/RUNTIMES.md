@@ -58,7 +58,7 @@ Use the existing desktop token and same-origin mutation checks. The optional `pr
 | --- | --- |
 | `GET /api/runtimes` | `descriptors` includes all runtimes, their session and model sources, policies, features, MCP routing, installation and steering support. The legacy `runtimes` list still contains the external choices. |
 | `GET /api/runtimes/<runtime>/models` | `models` and `source`. Codex, Antigravity, OpenCode and Claude Code are all `catalog`. OpenCode probes `opencode acp` the same way as Antigravity, then deletes the probe session with `session/delete` (20 s timeout; RPC -32000 or a `provider.auth` error means "Sign in with opencode auth login."); its Automatic (`default`) effort row is not listed. Claude Code sends one `initialize` control request and no prompt (20 s timeout, cached 60 s per workspace, single-flight, failures not cached); the `default` pseudo-model marks the model it resolves to as `defaultModel`, efforts come from `supportedEffortLevels`, and account details are never returned. A missing sign-in means "Sign in with claude auth login.". Antigravity probes `agy acp --sandbox` (initialize, `session/new` with no MCP servers, close; 15 s timeout; cached 60 s per workspace; concurrent requests share one probe; failures are not cached, and RPC -32000 means "Sign in with the official Antigravity CLI using agy acp --login."). With `session=<id>`, the chat's saved session configuration marks its current model as default with its efforts, and is returned alone if the probe fails. ACP lists efforts only for the current model; other models report `efforts: []` (use `default`). |
-| `GET /api/bootstrap` | `capabilities.activeByRuntime` gives active counts. `activeCount` remains the Penguin count. |
+| `GET /api/bootstrap` | `capabilities.activeByRuntime` gives active counts. `activeCount` remains the Penguin count. `integrations` is the shared status model (see "Integration status" below). |
 | `GET /api/capabilities` | Inventory metadata. Add `runtime=codex` for active entries, or `runtime=codex&includeInactive=true` to inspect every decision. |
 | `PATCH /api/capabilities` | Send `{"runtime":"codex","id":"skill:guide","enabled":true}`. Returns `saved` and the resolved `entry`. A blocked change returns HTTP 409. Refresh the list after changes because dependent entries may change too. |
 | `POST /api/sessions/:id/runtime` | Send `runtime`, optionally `runtimeSelection` (model and effort, plus an optional native provider) and `permissionPreset`. Full Access requires both `permissionPreset: "full-access"` and `confirmFullAccess: true`. Returns the updated session. HTTP 409 `session_busy` means this chat has an active run; 429 `run_limit` means the window is full. |
@@ -75,6 +75,23 @@ Use the existing desktop token and same-origin mutation checks. The optional `pr
 | `PATCH /api/sessions/:id/permission` | `{ preset, confirmFullAccess? }` as before (Full Access needs `confirmFullAccess: true`, an active run returns 409 `session_busy`). The response adds `permissions`, the `GET /api/permissions` shape for the chat. |
 
 The capability `status` describes its owner configuration. The resolved `state` is `active`, `disabled`, `unsupported` or `vendor-managed`. Use `toggleable` and `reason` to explain choices. Reasons include `user`, `opt-in`, `dependency`, `conflict`, `untrusted`, `disabled`, `incompatible`, `missing-permission`, `vendor` and `runtime`. Antigravity and OpenCode only receive servers already approved for sharing with that runtime. `GET /api/bootstrap` `mcp[]` entries carry `shareWithRuntimes` alongside the legacy `shareWithAntigravity` boolean. The desktop MCP form accepts `shareWithRuntimes` (array or comma-separated list), or the `shareWithAntigravity` / `shareWithOpenCode` checkbox fields; an edit without `shareWithOpenCode` keeps an earlier OpenCode share for the same URL. A vendor-managed entry does not imply that the vendor has installed it.
+
+### Integration status
+
+`GET /api/bootstrap` `integrations` gives MCP servers, skills, hooks and plugins one status vocabulary (`src/desktop/integrations.ts`), derived from the resolved inventory above and, for MCP, the stored credential state:
+
+| Status | Derived from |
+| --- | --- |
+| `active` | resolved `state: "active"` |
+| `off` | reason `user` (turned off for the project) or `disabled` (off in its configuration) |
+| `opt-in` | reason `opt-in` |
+| `needs-trust` | reason `untrusted` |
+| `permission-required` | reason `missing-permission` |
+| `unavailable` | `state: "unsupported"` (reason `runtime`), or reason `incompatible`, `conflict` or `dependency` |
+| `needs-setup` | an otherwise active MCP server with reason `credentials-missing` (an `authType` without any credential source), `oauth-disconnected` (configured `oauth` without a sign-in), `oauth-expired` (expired without a refresh token) or `credential-store-unavailable` |
+| `vendor-managed` | `state: "vendor-managed"` (reason `vendor`) |
+
+Shape: `{ defaultRuntime, statuses, statusLabels, reasonLabels, mcp, skills, hooks, plugins }`. Each group is `{ items, total, truncated, counts, byRuntime }`: `items` (at most 200) are `{ id, name, status, reason?, reasonLabel?, runtime, toggleable, runtimes: { <runtimeId>: { status, reason? } } }` with `status` for the default runtime; `counts` and `byRuntime[<runtimeId>]` count every status (zeros included). `statusLabels` and `reasonLabels` are the central chip and tooltip texts. The model only names decisions; it never changes what runs.
 
 ## Events and interactions
 
