@@ -7,7 +7,7 @@
 
 import { anthropicCacheUsage, parseRateLimitHeaders, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
-import { appendReasoning } from "./provider.js";
+import { appendReasoning, validateMaxTokens } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -27,8 +27,9 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
-import { readProviderEvents, requestDeadline } from "./stream.js";
+import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { listModelMetadata } from "./models.js";
+import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
 import { retryProviderRequest } from "./routing.js";
 
@@ -76,9 +77,11 @@ export class AnthropicProvider implements LlmProvider {
 
   constructor(opts: AnthropicOptions) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    // Checked before the key is stored: requests send it to this endpoint.
+    assertProviderEndpoint(this.baseUrl);
     this.apiKey = opts.apiKey;
     this.defaultModel = opts.defaultModel ?? "claude-sonnet-4-5";
-    this.maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
+    this.maxTokens = validateMaxTokens(opts.maxTokens) ?? DEFAULT_MAX_TOKENS;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
@@ -123,7 +126,7 @@ export class AnthropicProvider implements LlmProvider {
 
     const body: Record<string, unknown> = {
       model,
-      max_tokens: this.maxTokens,
+      max_tokens: validateMaxTokens(req.maxTokens) ?? this.maxTokens,
       messages,
     };
     if (system) body.system = system;
@@ -135,16 +138,18 @@ export class AnthropicProvider implements LlmProvider {
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
-    if (req.onDelta || req.onReasoning) body.stream = true;
+    if (req.onDelta || req.onReasoning || req.onReasoningDelta) body.stream = true;
 
-    return retryProviderRequest((markVisible) => this.postOnce(headers, body, {
+    return retryProviderRequest((markVisible, attempt, maxAttempts) => this.postOnce(headers, body, {
       ...req,
       onDelta: req.onDelta && ((text) => { if (text) markVisible(); req.onDelta!(text); }),
       onReasoning: req.onReasoning && ((text) => { if (text) markVisible(); req.onReasoning!(text); }),
-    }), this.maxRetries, this.retryDelayMs, req.signal, undefined, req.onStatus);
+      onReasoningDelta: req.onReasoningDelta && ((delta) => { if (delta) markVisible(); req.onReasoningDelta!(delta); }),
+    }, attempt, maxAttempts), this.maxRetries, this.retryDelayMs, req.signal, undefined, req.onStatus);
   }
 
-  private async postOnce(headers: Record<string, string>, body: Record<string, unknown>, req: ChatRequest): Promise<ProviderResponse> {
+  private async postOnce(headers: Record<string, string>, body: Record<string, unknown>, req: ChatRequest,
+    attempt = 1, maxAttempts = 1): Promise<ProviderResponse> {
     const deadline = requestDeadline({
       connectTimeoutMs: this.connectTimeoutMs,
       idleTimeoutMs: this.timeoutMs,
@@ -176,13 +181,24 @@ export class AnthropicProvider implements LlmProvider {
       }
 
       const rateLimits = parseRateLimitHeaders(res.headers);
-      if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
+      if ((req.onDelta || req.onReasoning || req.onReasoningDelta) && res.headers.get("content-type")?.includes("text/event-stream")) {
       const content: Array<Record<string, unknown>> = [];
-      const args = new Map<number, string>();
+      // Chunks are joined once at the end: no repeated copies of large answers or arguments.
+      const args = new Map<number, string[]>();
+      const texts = new Map<number, string[]>();
       const usage: Record<string, unknown> = {};
       let finish: string | undefined;
       let stopped = false;
-      let reasoning = "";
+      const reasoningChunks: string[] = [];
+      // Cumulative snapshots are built only for the legacy onReasoning listener.
+      let snapshot = "";
+      const thought = (text: string) => {
+        if (!text) return;
+        reasoningChunks.push(text);
+        if (req.onReasoning) snapshot = appendReasoning(snapshot, text, req.onReasoning);
+        req.onReasoningDelta?.(text);
+      };
+      const progress = new ToolCallProgressTracker({ onStatus: req.onStatus, attempt, maxAttempts });
       let actualModel: string | undefined;
       let contextWindow: number | undefined;
       for await (const event of readProviderEvents(res, () => deadline.touch())) {
@@ -196,23 +212,33 @@ export class AnthropicProvider implements LlmProvider {
           if (isRecord(block)) {
             content[event.index] = block;
             if (block.type === "thinking" && typeof block.thinking === "string") {
-              reasoning = appendReasoning(reasoning, block.thinking, req.onReasoning);
+              thought(block.thinking);
               delete block.thinking;
             }
-            if (block.type === "text" && typeof block.text === "string" && block.text) req.onDelta?.(block.text);
+            if (block.type === "text") {
+              const initial = typeof block.text === "string" ? block.text : "";
+              texts.set(event.index, [initial]);
+              if (initial) req.onDelta?.(initial);
+            }
           }
         }
         if (event.type === "content_block_delta" && content[event.index]) {
           const delta = event.delta;
           if (typeof delta?.text === "string") {
-            content[event.index].text += delta.text;
+            const parts = texts.get(event.index);
+            if (parts) parts.push(delta.text);
+            else content[event.index].text += delta.text;
             req.onDelta?.(delta.text);
           }
           if (content[event.index].type === "thinking" && typeof delta?.thinking === "string") {
-            reasoning = appendReasoning(reasoning, delta.thinking, req.onReasoning);
+            thought(delta.thinking);
           }
           if (typeof delta?.partial_json === "string") {
-            args.set(event.index, (args.get(event.index) ?? "") + delta.partial_json);
+            const parts = args.get(event.index);
+            if (parts) parts.push(delta.partial_json);
+            else args.set(event.index, [delta.partial_json]);
+            const name = content[event.index].name;
+            progress.track(event.index, typeof name === "string" ? name : undefined, delta.partial_json);
           }
         }
         if (event.type === "message_delta") {
@@ -222,11 +248,13 @@ export class AnthropicProvider implements LlmProvider {
         if (event.type === "message_stop") stopped = true;
       }
       if (!stopped) throw new ProviderResponseError("Anthropic stream ended before the turn finished.", undefined, true);
-      for (const [index, raw] of args) {
-        try { content[index].input = JSON.parse(raw); } catch {
+      for (const [index, parts] of texts) content[index].text = parts.join("");
+      for (const [index, parts] of args) {
+        try { content[index].input = JSON.parse(parts.join("")); } catch {
           throw new ProviderResponseError("Anthropic returned invalid tool arguments.");
         }
       }
+      const reasoning = reasoningChunks.join("");
       if (reasoning) content.push({ type: "thinking", thinking: reasoning });
       return withRateLimits(normalizeAnthropicResponse({ content, usage, stop_reason: finish, model: actualModel, context_window: contextWindow }, res.status), rateLimits);
     }

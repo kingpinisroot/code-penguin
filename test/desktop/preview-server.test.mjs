@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { PreviewError, WorkspacePreview } from "../../src/desktop/preview-server.ts";
+import { PREVIEW_LIMITS, PreviewError, WorkspacePreview } from "../../src/desktop/preview-server.ts";
 
 async function fixture(t) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "penguin-preview-")));
@@ -61,6 +61,25 @@ test("the preview serves workspace files read-only on loopback with safe headers
   assert.equal(page.headers["cache-control"], "no-store");
   assert.equal(page.headers["cross-origin-resource-policy"], "same-origin");
   assert.equal(page.headers["access-control-allow-origin"], undefined);
+  // Preview scripts keep HTTPS network access but cannot reach plain-HTTP
+  // origins such as the desktop API or other loopback services, and no other
+  // page may frame them.
+  const csp = Object.fromEntries(page.headers["content-security-policy"].split("; ").map((directive) => {
+    const [name, ...sources] = directive.split(" ");
+    return [name, sources];
+  }));
+  for (const name of ["default-src", "script-src", "style-src", "img-src", "font-src", "media-src", "connect-src", "frame-src", "worker-src", "form-action"]) {
+    assert.ok(csp[name], name);
+    assert.ok(!csp[name].some((source) => source === "http:" || source === "ws:" || source === "*" || source.startsWith("http://")), name);
+  }
+  assert.deepEqual(csp["frame-ancestors"], ["'none'"]);
+  assert.deepEqual(csp["object-src"], ["'none'"]);
+  assert.ok(csp["script-src"].includes("'self'") && csp["connect-src"].includes("'self'"));
+  assert.equal(page.headers["x-frame-options"], "DENY");
+  // Error responses carry the same policy.
+  const missing = await raw(url.replace("index.html", "missing.html"));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers["content-security-policy"], page.headers["content-security-policy"]);
   const head = await raw(url, { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal(head.body, "");
@@ -145,4 +164,62 @@ test("stopping the preview closes the server; restarts and workspace switches ro
   assert.equal(new URL(switched).origin, new URL(second).origin);
   assert.equal((await raw(second)).status, 404);
   assert.equal((await raw(switched)).body, "<h1>Other</h1>");
+});
+
+test("preview streams sparse files within byte and slot budgets and releases both after disconnect", { timeout: 15000 }, async t => {
+  const { root, preview, scope } = await fixture(t);
+  const { truncate } = await import("node:fs/promises");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const { fileMaxBytes, maxInFlightBytes, maxRequests, chunkBytes } = PREVIEW_LIMITS;
+  const file = join(root, "large.bin");
+  await writeFile(file, "");
+  await truncate(file, fileMaxBytes);
+  const url = await preview.urlFor(scope, "large.bin");
+  const small = url.replace("large.bin", "app.js");
+  const head = await raw(url, { method: "HEAD" });
+  assert.equal(Number(head.headers["content-length"]), fileMaxBytes);
+  assert.equal(head.body, "");
+  // Leave the reader paused after headers, so TCP backpressure keeps the
+  // stream alive. Allocating a full per-request buffer would break this check.
+  const allocate = Buffer.alloc;
+  let largest = 0;
+  t.mock.method(Buffer, "alloc", (n, ...args) => { largest = Math.max(largest, n); return allocate(n, ...args); });
+  const hold = () => new Promise((resolve, reject) => {
+    const req = httpRequest(url, { agent: false }, res => { res.pause(); resolve(res); });
+    req.on("error", reject);
+    req.end();
+  });
+  async function release(responses) {
+    for (const res of responses) res.destroy();
+    for (let i = 0; i < 100; i++) {
+      if (!preview.active && !preview.reserved) return;
+      await delay(10);
+    }
+    assert.fail("preview resources were not released after disconnect");
+  }
+  const large = await Promise.all(Array.from({ length: maxInFlightBytes / fileMaxBytes }, hold));
+  assert.ok(large.every(res => res.statusCode === 200));
+  assert.equal(preview.reserved, maxInFlightBytes);
+  const busy = await raw(small);
+  assert.equal(busy.status, 503);
+  assert.equal(busy.headers.connection, "close");
+  assert.equal((await raw(small, { method: "HEAD" })).status, 200);
+  await release(large);
+  await truncate(file, maxInFlightBytes / maxRequests);
+  const active = await Promise.all(Array.from({ length: maxRequests }, hold));
+  assert.ok(active.every(res => res.statusCode === 200));
+  assert.equal((await raw(small, { method: "HEAD" })).status, 503);
+  await release(active);
+  assert.ok(largest <= chunkBytes, "no full-size preview allocation");
+  assert.equal((await raw(small)).body, "console.log(1)");
+  await truncate(file, fileMaxBytes + 1);
+  assert.equal((await raw(url)).status, 413);
+  assert.equal((await raw(url, { method: "HEAD" })).status, 413);
+});
+
+test("preview refuses symlink aliases of hidden files", async t => {
+  const { root, preview, scope } = await fixture(t);
+  await symlink(join(root, ".env"), join(root, "visible.txt"));
+  const home = await preview.urlFor(scope, "index.html");
+  assert.equal((await raw(home.replace("index.html", "visible.txt"))).status, 404);
 });

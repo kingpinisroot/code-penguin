@@ -12,49 +12,113 @@
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
     <defs>
-      <symbol id="i-copy" viewBox="0 0 16 16"><rect x="6" y="6" width="8.6" height="8.6" rx="1.7"/><path d="M3.3 10h-.5A1.5 1.5 0 0 1 1.3 8.5v-5a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 9.3 3.5V4"/></symbol>
-      <symbol id="i-edit" viewBox="0 0 16 16"><path d="M2.5 13.5l.9-3.2 8.1-8.1a1.8 1.8 0 0 1 2.6 2.6l-8.1 8.1-3.5.6z"/></symbol>
-      <symbol id="i-fork" viewBox="0 0 16 16"><circle cx="4.2" cy="4" r="1.9"/><circle cx="4.2" cy="12" r="1.9"/><circle cx="11.8" cy="6.8" r="1.9"/><path d="M4.2 5.9v4.2M11.8 8.7a4.3 4.3 0 0 1-4.3 4.3H6.1"/></symbol>
-      <symbol id="i-regenerate" viewBox="0 0 16 16"><path d="M13.6 8A5.6 5.6 0 1 1 8 2.4c1.7 0 3.2.7 4.3 1.8l1.2 1.2"/><path d="M13.8 1.9v3.6h-3.6"/></symbol>
-      <symbol id="i-reason" viewBox="0 0 16 16"><path d="M8 1.8l1.5 4.2 4.2 1.5-4.2 1.5L8 13.2 6.5 9 2.3 7.5 6.5 6z"/></symbol>
-      <symbol id="i-kebab" viewBox="0 0 16 16"><g fill="currentColor" stroke="none"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></g></symbol>
-      <symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13.2V3.2M3.8 7.4L8 3.2l4.2 4.2"/></symbol>
-      <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.2 8.6l3.1 3.1 6.5-6.9"/></symbol>
-      <symbol id="i-new-chat" viewBox="0 0 16 16"><path d="M12.7 2.6H3.3A1.7 1.7 0 0 0 1.6 4.3v6a1.7 1.7 0 0 0 1.7 1.7h1v2.1l3.1-2.1h5.3a1.7 1.7 0 0 0 1.7-1.7v-6a1.7 1.7 0 0 0-1.7-1.7zM8 5v4.4M5.8 7.2h4.4"/></symbol>
-      <symbol id="i-attach" viewBox="0 0 16 16"><path d="m6 9.8 4.7-4.7a1.4 1.4 0 0 1 2 2L6.9 13a2.8 2.8 0 0 1-4-4l5.5-5.5"/></symbol>
-      <symbol id="i-file" viewBox="0 0 16 16"><path d="M3.3 13.3V2.7h5.9l3.5 3.5v7.1zM9.2 2.8v3.5h3.4M5.7 9h4.6M5.7 11h3.5"/></symbol>
-      <symbol id="i-pin" viewBox="0 0 16 16"><path d="m8 2 6 6-2 1-2 3-2-2-5 4 3-6-2-2 3-2z"/></symbol>
-      <symbol id="i-archive" viewBox="0 0 16 16"><path d="M2.5 3h11v3h-11zm1 3v7h9V6M6.5 8.6h3"/></symbol>
-      <symbol id="i-hand" viewBox="0 0 16 16"><path d="M5 8V4a1 1 0 0 1 2 0v3-4a1 1 0 0 1 2 0v4-3a1 1 0 0 1 2 0v4-2a1 1 0 0 1 2 0v4a4 4 0 0 1-4 4H8c-2 0-3-1-4-3L2.7 9a1 1 0 0 1 1.5-1.2L5 9"/></symbol>
-      <symbol id="i-warning" viewBox="0 0 16 16"><path d="M8 2 14 13H2zM8 6v3m0 2v.1"/></symbol>
-      <symbol id="i-gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2"/><path d="m6.6 2-.4 1.7-1 .6-1.7-.5L2 6.3l1.2 1.2v1L2 9.7l1.5 2.5 1.7-.5 1 .6.4 1.7h2.8l.4-1.7 1-.6 1.7.5L14 9.7l-1.2-1.2v-1L14 6.3l-1.5-2.5-1.7.5-1-.6L9.4 2z"/></symbol>
-      <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.8 13 4v3.6c0 3-2.2 5.2-5 6.6-2.8-1.4-5-3.6-5-6.6V4z"/></symbol>
-      <symbol id="i-close" viewBox="0 0 16 16"><path d="m4.5 4.5 7 7m0-7-7 7"/></symbol>
-      <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 12.8V4.3A1.3 1.3 0 0 1 3.3 3h3l1.5 1.9h4.9A1.3 1.3 0 0 1 14 6.2v1.6"/><path d="M2 12.8l1.9-3.9a1.2 1.2 0 0 1 1.1-.7h8.4a.8.8 0 0 1 .7 1.1l-1.6 3.5z"/></symbol>
-      <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/></symbol>
-      <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v7m-3-3 3 3 3-3M3 10v3h10v-3"/></symbol>
-      <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.5 4h11m-9.5 0 .6 9h6.8l.6-9M6 4V2.5h4V4M6.5 6.5v4m3-4v4"/></symbol>
-      <symbol id="i-memory" viewBox="0 0 16 16"><path d="M3 2h10v12H3a2 2 0 0 1 0-4h10M3 2a2 2 0 0 0-2 2v8M5 5h5M5 7h3"/></symbol>
-      <symbol id="i-mcp" viewBox="0 0 16 16"><path d="M2 9l6-6a2 2 0 0 1 3 3l-5 5m-2-1 6-6a2.1 2.1 0 1 1 3 3l-5 5 2 2"/></symbol>
-      <symbol id="i-hook" viewBox="0 0 16 16"><path d="M3 2v6a3 3 0 0 0 3 3h7m-3-3 3 3-3 3M1 2h4"/></symbol>
-      <symbol id="i-plugin" viewBox="0 0 16 16"><path d="M2 3h4a2 2 0 1 1 4 0h3v3a2 2 0 1 1 0 4v4H9a2 2 0 1 0-4 0H2v-4a2 2 0 1 0 0-4Z"/></symbol>
-      <symbol id="i-chat" viewBox="0 0 16 16"><path d="M3 2.5h10a1.5 1.5 0 0 1 1.5 1.5v6a2 2 0 0 1-2 2H7l-4 2v-2a1.5 1.5 0 0 1-1.5-1.5V4A1.5 1.5 0 0 1 3 2.5Z"/></symbol>
-      <symbol id="i-down" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></symbol>
-      <symbol id="i-up" viewBox="0 0 16 16"><path d="M4 10l4-4 4 4"/></symbol>
-      <symbol id="i-left" viewBox="0 0 16 16"><path d="M10 4 6 8l4 4"/></symbol>
-      <symbol id="i-right" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></symbol>
-      <symbol id="i-workbench" viewBox="0 0 16 16"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M9.5 2v12"/></symbol>
-      <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.4"/><ellipse cx="8" cy="8" rx="2.7" ry="6.4"/><path d="M2 8h12"/></symbol>
-      <symbol id="i-diff" viewBox="0 0 16 16"><rect x="2" y="1.5" width="12" height="13" rx="2"/><path d="M6 5.5h4M8 3.5v4M6 11h4"/></symbol>
-      <symbol id="i-panel" viewBox="0 0 16 16"><path d="M2 2h12v12H2zM6 2v12"/></symbol>
-      <symbol id="i-terminal" viewBox="0 0 16 16"><path d="M2 4l4 4-4 4m6 0h6"/></symbol>
-      <symbol id="i-stop" viewBox="0 0 16 16"><path d="M4 4h8v8H4z"/></symbol>
+      <!-- Semantic icon map. Tabler Icons v3.58.0 (MIT), docs/tabler-icons-LICENSE.
+           data-tabler identifies the upstream file. Invisible bounds omitted. -->
+      <symbol id="i-maximize" data-tabler="outline/arrows-maximize" viewBox="0 0 24 24"><path d="M16 4l4 0l0 4" /><path d="M14 10l6 -6" /><path d="M8 20l-4 0l0 -4" /><path d="M4 20l6 -6" /><path d="M16 20l4 0l0 -4" /><path d="M14 14l6 6" /><path d="M8 4l-4 0l0 4" /><path d="M4 4l6 6" /></symbol>
+      <symbol id="i-minimize" data-tabler="outline/arrows-minimize" viewBox="0 0 24 24"><path d="M5 9l4 0l0 -4" /><path d="M3 3l6 6" /><path d="M5 15l4 0l0 4" /><path d="M3 21l6 -6" /><path d="M19 9l-4 0l0 -4" /><path d="M15 9l6 -6" /><path d="M19 15l-4 0l0 4" /><path d="M15 15l6 6" /></symbol>
+      <symbol id="i-copy" data-tabler="outline/copy" viewBox="0 0 24 24"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667l0 -8.666" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol>
+      <symbol id="i-edit" data-tabler="outline/pencil" viewBox="0 0 24 24"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" /><path d="M13.5 6.5l4 4" /></symbol>
+      <symbol id="i-fork" data-tabler="outline/git-branch" viewBox="0 0 24 24"><path d="M5 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M5 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M15 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M7 8l0 8" /><path d="M9 18h6a2 2 0 0 0 2 -2v-5" /><path d="M14 14l3 -3l3 3" /></symbol>
+      <symbol id="i-regenerate" data-tabler="outline/refresh" viewBox="0 0 24 24"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></symbol>
+      <symbol id="i-reason" data-tabler="outline/brain" viewBox="0 0 24 24"><path d="M15.5 13a3.5 3.5 0 0 0 -3.5 3.5v1a3.5 3.5 0 0 0 7 0v-1.8" /><path d="M8.5 13a3.5 3.5 0 0 1 3.5 3.5v1a3.5 3.5 0 0 1 -7 0v-1.8" /><path d="M17.5 16a3.5 3.5 0 0 0 0 -7h-.5" /><path d="M19 9.3v-2.8a3.5 3.5 0 0 0 -7 0" /><path d="M6.5 16a3.5 3.5 0 0 1 0 -7h.5" /><path d="M5 9.3v-2.8a3.5 3.5 0 0 1 7 0v10" /></symbol>
+      <symbol id="i-kebab" data-tabler="outline/dots" viewBox="0 0 24 24"><path d="M4 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /><path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /><path d="M18 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /></symbol>
+      <symbol id="i-send" data-tabler="outline/arrow-up" viewBox="0 0 24 24"><path d="M12 5l0 14" /><path d="M18 11l-6 -6" /><path d="M6 11l6 -6" /></symbol>
+      <symbol id="i-check" data-tabler="outline/check" viewBox="0 0 24 24"><path d="M5 12l5 5l10 -10" /></symbol>
+      <symbol id="i-new-chat" data-tabler="outline/message-plus" viewBox="0 0 24 24"><path d="M8 9h8" /><path d="M8 13h6" /><path d="M12.01 18.594l-4.01 2.406v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v5.5" /><path d="M16 19h6" /><path d="M19 16v6" /></symbol>
+      <symbol id="i-attach" data-tabler="outline/paperclip" viewBox="0 0 24 24"><path d="M15 7l-6.5 6.5a1.5 1.5 0 0 0 3 3l6.5 -6.5a3 3 0 0 0 -6 -6l-6.5 6.5a4.5 4.5 0 0 0 9 9l6.5 -6.5" /></symbol>
+      <symbol id="i-file" data-tabler="outline/file-text" viewBox="0 0 24 24"><path d="M14 3v4a1 1 0 0 0 1 1h4" /><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2" /><path d="M9 9l1 0" /><path d="M9 13l6 0" /><path d="M9 17l6 0" /></symbol>
+      <symbol id="i-pin" data-tabler="outline/pin" viewBox="0 0 24 24"><path d="M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4" /><path d="M9 15l-4.5 4.5" /><path d="M14.5 4l5.5 5.5" /></symbol>
+      <symbol id="i-archive" data-tabler="outline/archive" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-10" /><path d="M10 12l4 0" /></symbol>
+      <symbol id="i-hand" data-tabler="outline/hand-stop" viewBox="0 0 24 24"><path d="M8 13v-7.5a1.5 1.5 0 0 1 3 0v6.5" /><path d="M11 5.5v-2a1.5 1.5 0 1 1 3 0v8.5" /><path d="M14 5.5a1.5 1.5 0 0 1 3 0v6.5" /><path d="M17 7.5a1.5 1.5 0 0 1 3 0v8.5a6 6 0 0 1 -6 6h-2h.208a6 6 0 0 1 -5.012 -2.7a69.74 69.74 0 0 1 -.196 -.3c-.312 -.479 -1.407 -2.388 -3.286 -5.728a1.5 1.5 0 0 1 .536 -2.022a1.867 1.867 0 0 1 2.28 .28l1.47 1.47" /></symbol>
+      <symbol id="i-warning" data-tabler="outline/alert-triangle" viewBox="0 0 24 24"><path d="M12 9v4" /><path d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0" /><path d="M12 16h.01" /></symbol>
+      <symbol id="i-gear" data-tabler="outline/settings" viewBox="0 0 24 24"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065" /><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0" /></symbol>
+      <symbol id="i-shield" data-tabler="outline/shield-check" viewBox="0 0 24 24"><path d="M11.46 20.846a12 12 0 0 1 -7.96 -14.846a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 -.09 7.06" /><path d="M15 19l2 2l4 -4" /></symbol>
+      <symbol id="i-close" data-tabler="outline/x" viewBox="0 0 24 24"><path d="M18 6l-12 12" /><path d="M6 6l12 12" /></symbol>
+      <symbol id="i-folder" data-tabler="outline/folder" viewBox="0 0 24 24"><path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2" /></symbol>
+      <symbol id="i-search" data-tabler="outline/search" viewBox="0 0 24 24"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0" /><path d="M21 21l-6 -6" /></symbol>
+      <symbol id="i-download" data-tabler="outline/download" viewBox="0 0 24 24"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" /><path d="M7 11l5 5l5 -5" /><path d="M12 4l0 12" /></symbol>
+      <symbol id="i-trash" data-tabler="outline/trash" viewBox="0 0 24 24"><path d="M4 7l16 0" /><path d="M10 11l0 6" /><path d="M14 11l0 6" /><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12" /><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3" /></symbol>
+      <symbol id="i-memory" data-tabler="outline/database" viewBox="0 0 24 24"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0" /><path d="M4 6v6a8 3 0 0 0 16 0v-6" /><path d="M4 12v6a8 3 0 0 0 16 0v-6" /></symbol>
+      <symbol id="i-mcp" data-tabler="outline/plug" viewBox="0 0 24 24"><path d="M9.785 6l8.215 8.215l-2.054 2.054a5.81 5.81 0 1 1 -8.215 -8.215l2.054 -2.054" /><path d="M4 20l3.5 -3.5" /><path d="M15 4l-3.5 3.5" /><path d="M20 9l-3.5 3.5" /></symbol>
+      <symbol id="i-hook" data-tabler="outline/webhook" viewBox="0 0 24 24"><path d="M4.876 13.61a4 4 0 1 0 6.124 3.39h6" /><path d="M15.066 20.502a4 4 0 1 0 1.934 -7.502c-.706 0 -1.424 .179 -2 .5l-3 -5.5" /><path d="M16 8a4 4 0 1 0 -8 0c0 1.506 .77 2.818 2 3.5l-3 5.5" /></symbol>
+      <symbol id="i-plugin" data-tabler="outline/puzzle" viewBox="0 0 24 24"><path d="M4 7h3a1 1 0 0 0 1 -1v-1a2 2 0 0 1 4 0v1a1 1 0 0 0 1 1h3a1 1 0 0 1 1 1v3a1 1 0 0 0 1 1h1a2 2 0 0 1 0 4h-1a1 1 0 0 0 -1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-1a2 2 0 0 0 -4 0v1a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h1a2 2 0 0 0 0 -4h-1a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1" /></symbol>
+      <symbol id="i-chat" data-tabler="outline/message-circle" viewBox="0 0 24 24"><path d="M3 20l1.3 -3.9c-2.324 -3.437 -1.426 -7.872 2.1 -10.374c3.526 -2.501 8.59 -2.296 11.845 .48c3.255 2.777 3.695 7.266 1.029 10.501c-2.666 3.235 -7.615 4.215 -11.574 2.293l-4.7 1" /></symbol>
+      <symbol id="i-down" data-tabler="outline/chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6l6 -6" /></symbol>
+      <symbol id="i-up" data-tabler="outline/chevron-up" viewBox="0 0 24 24"><path d="M6 15l6 -6l6 6" /></symbol>
+      <symbol id="i-left" data-tabler="outline/chevron-left" viewBox="0 0 24 24"><path d="M15 6l-6 6l6 6" /></symbol>
+      <symbol id="i-right" data-tabler="outline/chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6l-6 6" /></symbol>
+      <symbol id="i-workbench" data-tabler="outline/layout-sidebar-right" viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2l0 -12" /><path d="M15 4l0 16" /></symbol>
+      <symbol id="i-globe" data-tabler="outline/world" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /><path d="M3.6 9h16.8" /><path d="M3.6 15h16.8" /><path d="M11.5 3a17 17 0 0 0 0 18" /><path d="M12.5 3a17 17 0 0 1 0 18" /></symbol>
+      <symbol id="i-diff" data-tabler="outline/git-compare" viewBox="0 0 24 24"><path d="M4 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M16 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M11 6h5a2 2 0 0 1 2 2v8" /><path d="M14 9l-3 -3l3 -3" /><path d="M13 18h-5a2 2 0 0 1 -2 -2v-8" /><path d="M10 15l3 3l-3 3" /></symbol>
+      <symbol id="i-panel" data-tabler="outline/layout-sidebar" viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2l0 -12" /><path d="M9 4l0 16" /></symbol>
+      <symbol id="i-terminal" data-tabler="outline/terminal-2" viewBox="0 0 24 24"><path d="M8 9l3 3l-3 3" /><path d="M13 15l3 0" /><path d="M3 6a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2l0 -12" /></symbol>
+      <symbol id="i-stop" data-tabler="filled/square" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M19 2h-14a3 3 0 0 0 -3 3v14a3 3 0 0 0 3 3h14a3 3 0 0 0 3 -3v-14a3 3 0 0 0 -3 -3z" /></symbol>
+      <symbol id="i-skills" data-tabler="outline/books" viewBox="0 0 24 24"><path d="M5 5a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -14" /><path d="M9 5a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -14" /><path d="M5 8h4" /><path d="M9 16h4" /><path d="M13.803 4.56l2.184 -.53c.562 -.135 1.133 .19 1.282 .732l3.695 13.418a1.02 1.02 0 0 1 -.634 1.219l-.133 .041l-2.184 .53c-.562 .135 -1.133 -.19 -1.282 -.732l-3.695 -13.418a1.02 1.02 0 0 1 .634 -1.219l.133 -.041" /><path d="M14 9l4 -1" /><path d="M16 16l3.923 -.98" /></symbol>
+      <symbol id="i-usage" data-tabler="outline/chart-histogram" viewBox="0 0 24 24"><path d="M3 3v18h18" /><path d="M20 18v3" /><path d="M16 16v5" /><path d="M12 13v8" /><path d="M8 16v5" /><path d="M3 11c6 0 5 -5 9 -5s3 5 9 5" /></symbol>
+      <symbol id="i-review" data-tabler="outline/file-search" viewBox="0 0 24 24"><path d="M14 3v4a1 1 0 0 0 1 1h4" /><path d="M12 21h-5a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v4.5" /><path d="M14 17.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0" /><path d="M18.5 19.5l2.5 2.5" /></symbol>
+      <symbol id="i-drafts" data-tabler="outline/notes" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2l0 -14" /><path d="M9 7l6 0" /><path d="M9 11l6 0" /><path d="M9 15l4 0" /></symbol>
+      <symbol id="i-artifacts" data-tabler="outline/files" viewBox="0 0 24 24"><path d="M15 3v4a1 1 0 0 0 1 1h4" /><path d="M18 17h-7a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2h4l5 5v7a2 2 0 0 1 -2 2" /><path d="M16 17v2a2 2 0 0 1 -2 2h-7a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2h2" /></symbol>
+      <symbol id="i-interface" data-tabler="outline/palette" viewBox="0 0 24 24"><path d="M12 21a9 9 0 0 1 0 -18c4.97 0 9 3.582 9 8c0 1.06 -.474 2.078 -1.318 2.828c-.844 .75 -1.989 1.172 -3.182 1.172h-2.5a2 2 0 0 0 -1 3.75a1.3 1.3 0 0 1 -1 2.25" /><path d="M7.5 10.5a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /><path d="M11.5 7.5a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /><path d="M15.5 10.5a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /></symbol>
+      <symbol id="i-models" data-tabler="outline/cpu" viewBox="0 0 24 24"><path d="M5 6a1 1 0 0 1 1 -1h12a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-12a1 1 0 0 1 -1 -1l0 -12" /><path d="M9 9h6v6h-6l0 -6" /><path d="M3 10h2" /><path d="M3 14h2" /><path d="M10 3v2" /><path d="M14 3v2" /><path d="M21 10h-2" /><path d="M21 14h-2" /><path d="M14 21v-2" /><path d="M10 21v-2" /></symbol>
+      <symbol id="i-workspace" data-tabler="outline/briefcase" viewBox="0 0 24 24"><path d="M3 9a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2l0 -9" /><path d="M8 7v-2a2 2 0 0 1 2 -2h4a2 2 0 0 1 2 2v2" /><path d="M12 12l0 .01" /><path d="M3 13a20 20 0 0 0 18 0" /></symbol>
+      <symbol id="i-adjustments" data-tabler="outline/adjustments-horizontal" viewBox="0 0 24 24"><path d="M12 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M4 6l8 0" /><path d="M16 6l4 0" /><path d="M6 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M4 12l2 0" /><path d="M10 12l10 0" /><path d="M15 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M4 18l11 0" /><path d="M19 18l1 0" /></symbol>
+      <symbol id="i-chat-active" data-tabler="filled/message-circle" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M5.821 4.91c3.899 -2.765 9.468 -2.539 13.073 .535c3.667 3.129 4.168 8.238 1.152 11.898c-2.841 3.447 -7.965 4.583 -12.231 2.805l-.233 -.101l-4.374 .931l-.04 .006l-.035 .007h-.018l-.022 .005h-.038l-.033 .004l-.021 -.001l-.023 .001l-.033 -.003h-.035l-.022 -.004l-.022 -.002l-.035 -.007l-.034 -.005l-.016 -.004l-.024 -.005l-.049 -.016l-.024 -.005l-.011 -.005l-.022 -.007l-.045 -.02l-.03 -.012l-.011 -.006l-.014 -.006l-.031 -.018l-.045 -.024l-.016 -.011l-.037 -.026l-.04 -.027l-.002 -.004l-.013 -.009l-.043 -.04l-.025 -.02l-.006 -.007l-.056 -.062l-.013 -.014l-.011 -.014l-.039 -.056l-.014 -.019l-.005 -.01l-.042 -.073l-.007 -.012l-.004 -.008l-.007 -.012l-.014 -.038l-.02 -.042l-.004 -.016l-.004 -.01l-.017 -.061l-.007 -.018l-.002 -.015l-.005 -.019l-.005 -.033l-.008 -.042l-.002 -.031l-.003 -.01v-.016l-.004 -.054l.001 -.036l.001 -.023l.002 -.053l.004 -.025v-.019l.008 -.035l.005 -.034l.005 -.02l.004 -.02l.018 -.06l.003 -.013l1.15 -3.45l-.022 -.037c-2.21 -3.747 -1.209 -8.391 2.413 -11.119z" /></symbol>
+      <symbol id="i-gear-active" data-tabler="filled/settings" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M14.647 4.081a.724 .724 0 0 0 1.08 .448c2.439 -1.485 5.23 1.305 3.745 3.744a.724 .724 0 0 0 .447 1.08c2.775 .673 2.775 4.62 0 5.294a.724 .724 0 0 0 -.448 1.08c1.485 2.439 -1.305 5.23 -3.744 3.745a.724 .724 0 0 0 -1.08 .447c-.673 2.775 -4.62 2.775 -5.294 0a.724 .724 0 0 0 -1.08 -.448c-2.439 1.485 -5.23 -1.305 -3.745 -3.744a.724 .724 0 0 0 -.447 -1.08c-2.775 -.673 -2.775 -4.62 0 -5.294a.724 .724 0 0 0 .448 -1.08c-1.485 -2.439 1.305 -5.23 3.744 -3.745a.722 .722 0 0 0 1.08 -.447c.673 -2.775 4.62 -2.775 5.294 0zm-2.647 4.919a3 3 0 1 0 0 6a3 3 0 0 0 0 -6" /></symbol>
+      <symbol id="i-folder-active" data-tabler="filled/folder" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M9 3a1 1 0 0 1 .608 .206l.1 .087l2.706 2.707h6.586a3 3 0 0 1 2.995 2.824l.005 .176v8a3 3 0 0 1 -2.824 2.995l-.176 .005h-14a3 3 0 0 1 -2.995 -2.824l-.005 -.176v-11a3 3 0 0 1 2.824 -2.995l.176 -.005h4z" /></symbol>
+      <!-- Language and runtime marks are independent of the action sprite. -->
+      <symbol id="i-javascript" viewBox="0 0 16 16"><path d="M6 4v6a2 2 0 0 1-4 0m12-5c-1-2-5-1.6-5 .7s5 2 5 4.5-4 2.7-5 .8"/></symbol>
+      <symbol id="i-typescript" viewBox="0 0 16 16"><path d="M1 4h6m-3 0v8m10-7c-1-2-5-1.6-5 .7s5 2 5 4.5-4 2.7-5 .8"/></symbol>
+      <symbol id="i-python" viewBox="0 0 16 16" stroke="none"><path fill="#4385ba" fill-rule="evenodd" d="M4.5 4V3Q4.5 1 8 1t3.5 2v2.5q0 2-2 2H6q-2.5 0-2.5 3V12Q1 12 1 8.5T3 5h5V4ZM6 3a.7.7 0 1 0 1.4 0A.7.7 0 1 0 6 3"/><path fill="#ffd343" fill-rule="evenodd" transform="rotate(180 8 8)" d="M4.5 4V3Q4.5 1 8 1t3.5 2v2.5q0 2-2 2H6q-2.5 0-2.5 3V12Q1 12 1 8.5T3 5h5V4ZM6 3a.7.7 0 1 0 1.4 0A.7.7 0 1 0 6 3"/></symbol>
+      <symbol id="i-rust" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.1" stroke-width="1.2"/><circle cx="8" cy="8" r="7" stroke-dasharray="1 1.75" stroke-linecap="butt"/><path d="M5 11h2m-1 0V5H5m1 0h3a1.6 1.6 0 0 1 0 3.2H6m2.5 0 2 2.8h1"/></symbol>
+      <symbol id="i-json" viewBox="0 0 16 16"><path d="M6 2C2 2 6 8 2 8c4 0 0 6 4 6m4-12c4 0 0 6 4 6-4 0 0 6-4 6"/></symbol>
+      <symbol id="i-details" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></symbol>
+      <symbol id="i-raw" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+      <symbol id="i-markdown" viewBox="0 0 16 16"><path d="M1 12V4l3.5 5L8 4v8m4-8v8m-2.5-3 2.5 3 2.5-3"/></symbol>
       <symbol id="i-penguin" viewBox="0 0 24 24">
         <path stroke-width="1.7" d="M7 8 8 4l4-2 4 2 1 4-5 4ZM7 8l-3 5-1 6 3-3 2 5 4 1 4-1 2-5 3 3-1-6-3-5M6 16l2-6m10 6-2-6"/>
         <path fill="currentColor" stroke="none" d="m9.5 7 2.5 3 2.5-3Z"/>
       </symbol>
       <symbol id="i-codex" viewBox="0 0 24 24">
         <path stroke-width="2.1" d="M6 20a5 5 0 0 1-2-9 8 8 0 0 1 15-2 5.7 5.7 0 0 1-2 11Z M8 10l3 3-3 3m5 0h3"/>
+      </symbol>
+      <symbol id="i-opencode" viewBox="0 0 24 24">
+        <path stroke-width="2" d="M3 2h18v20H3zM9 8h6v8H9z"/><path fill="currentColor" opacity=".35" d="M9 12h6v4H9z"/>
+      </symbol>
+      <symbol id="i-claude" viewBox="0 0 24 24">
+        <path stroke-width="2.3" d="M12 2v20M2 12h20M3.3 7l17.4 10M7 3.3l10 17.4M3.3 17 20.7 7M7 20.7 17 3.3"/>
+      </symbol>
+      <symbol id="i-brand-moonshot" viewBox="0 0 24 24">
+        <path stroke-width="3" d="M4 4v16m0-7h4l5-6m-5 6 6 7m6-10v10"/><circle cx="20" cy="4" r="1.5" fill="currentColor"/>
+      </symbol>
+      <symbol id="i-brand-openai" viewBox="0 0 24 24">
+        <path id="openai-loop" d="M12 16 8.5 14V7a5 5 0 0 1 9.3-2.5"/>
+        <use href="#openai-loop" transform="rotate(60 12 12)"/><use href="#openai-loop" transform="rotate(120 12 12)"/>
+        <use href="#openai-loop" transform="rotate(180 12 12)"/><use href="#openai-loop" transform="rotate(240 12 12)"/>
+        <use href="#openai-loop" transform="rotate(300 12 12)"/>
+      </symbol>
+      <symbol id="i-brand-gemini" viewBox="0 0 24 24">
+        <path fill="currentColor" d="M12 2Q13 11 22 12 13 13 12 22 11 13 2 12 11 11 12 2Z"/>
+      </symbol>
+      <symbol id="i-brand-deepseek" viewBox="0 0 24 24">
+        <path d="M2 9q4-5 10 1l4 4q2-2 2-5-4-1-4-5 4 0 5 3 1-3 4-3 0 4-3 5-1 12-10 10Q3 18 2 9Zm5 3h.1M9 9l-2-4 5 3"/>
+      </symbol>
+      <symbol id="i-brand-qwen" viewBox="0 0 24 24">
+        <path d="m12 2 4 6h6l-4 6 3 6h-7l-2-4-3 4H2l4-6-4-6h7zM8 11h8l-4 5z"/>
+      </symbol>
+      <symbol id="i-brand-meta" viewBox="0 0 24 24">
+        <path stroke-width="2.6" d="M12 12C8 5 7 4 5 6S0 18 5 18c5 0 8-13 12-13s8 13 2 13q-3 0-7-6Z"/>
+      </symbol>
+      <symbol id="i-brand-mistral" viewBox="0 0 24 24">
+        <path fill="currentColor" stroke="none" d="M2 4h4v4h4v4h4V8h4V4h4v16h-4v-8h-4v4h-4v-4H6v8H2z"/>
+      </symbol>
+      <symbol id="i-brand-xai" viewBox="0 0 24 24">
+        <path stroke-width="2.5" d="m3 5 11 15M3 20 21 2v18"/>
+      </symbol>
+      <symbol id="i-brand-glm" viewBox="0 0 24 24">
+        <path stroke-width="2.5" d="M3 5h14L3 19h14m4-8v8m0-14v1"/>
+      </symbol>
+      <symbol id="i-brand-subq" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="8"/><path stroke-width="2.4" d="m14 14 7 7M7 11h8"/>
       </symbol>
       <symbol id="i-antigravity" viewBox="0 0 24 24">
         <g stroke="none"><path fill="#4285ff" d="M1 20C6 15 6 3 12 3s6 12 11 17c-7-1-8-12-11-12S8 19 1 20Z"/>
@@ -88,7 +152,7 @@
         </div>
         <nav class="workspace-integrations" aria-label="Integrations">
           <button data-view="mcp"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg></span><span>MCP servers</span></button>
-          <button data-view="skills"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg></span><span>Skills</span></button>
+          <button data-view="skills"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg></span><span>Skills</span></button>
           <button data-view="hooks"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg></span><span>Hooks</span></button>
           <button data-view="plugins"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Plugins</span></button>
         </nav>
@@ -103,8 +167,8 @@
       </div>
       <footer class="workspace-footer">
         <nav aria-label="Workspace views">
-          <button data-view="chat" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg></span><span>Chat</span></button>
-          <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use></svg></span><span>Settings</span></button>
+          <button data-view="chat" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use><use class="active-icon" href="#i-chat-active"></use></svg></span><span>Chat</span></button>
+          <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use><use class="active-icon" href="#i-gear-active"></use></svg></span><span>Settings</span></button>
         </nav>
         <div id="version"></div>
       </footer>
@@ -114,18 +178,21 @@
         <button id="menu" class="icon" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-panel"></use></svg></button>
         <div class="trail"><button id="back-to-chat" class="quiet-button back-to-chat" type="button" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg> Chat</button><span id="area">Chat</span><span id="breadcrumb"></span></div>
         <div class="titlebar-actions">
-          <span id="run-timing" class="run-timing" role="status"></span>
-          <span id="run-status" role="status"></span>
+          <span id="run-timing" class="run-timing"></span>
+          <span id="run-status"></span>
+          <span id="action-announcement" class="sr-only" role="status" aria-atomic="true"></span>
+          <span id="response-announcement" class="sr-only" role="status" aria-atomic="true"></span>
           <details id="chat-actions" hidden>
             <summary class="icon" aria-label="Conversation actions" title="Conversation actions"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></summary>
             <div class="action-menu">
               <button id="thread-manage" data-session-control data-run-safe class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Chat details</button>
-              <button id="usage-open" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>View usage</button>
+              <button id="usage-open" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-usage"></use></svg>View usage</button>
               <button id="rename" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-edit"></use></svg>Rename chat</button>
               <button id="export" class="quiet-button"><svg class="icon-svg" aria-hidden="true"><use href="#i-download"></use></svg>Export Markdown</button>
               <button id="delete" class="quiet-button danger"><svg class="icon-svg" aria-hidden="true"><use href="#i-trash"></use></svg>Delete chat</button>
             </div>
           </details>
+          <button type="button" class="icon" id="activity-toggle" title="Toggle chat details" aria-label="Toggle chat details" aria-controls="activity-panel" aria-expanded="false" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg></button>
           <button type="button" class="icon" id="workbench-toggle" title="Toggle workbench" aria-label="Toggle workbench" aria-controls="workbench" aria-expanded="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-workbench"></use></svg></button>
         </div>
       </header>
@@ -150,24 +217,25 @@
                 <button id="empty-add-project" type="button" data-edit hidden>New project…</button>
               </div>
             </div>
-            <div id="messages" role="log" aria-label="Conversation"></div>
+            <div id="messages" role="region" aria-label="Conversation"></div>
           </div>
         </div>
         <div class="composer-wrap">
+          <div id="handoff-hint" class="muted" role="status" hidden></div>
           <div id="run-note" role="status" hidden></div>
-          <div id="approval" aria-live="polite"></div>
-          <div id="guidance" aria-live="polite" aria-label="Run guidance" hidden></div>
+          <div id="approval"></div>
+          <div id="guidance" role="region" aria-label="Run guidance" hidden></div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
-            <textarea id="prompt" placeholder="Message or run a task, / commands, @ files and sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <textarea aria-label="Message Code Penguin" id="prompt" placeholder="Message or run a task, / commands, @ files and sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Slash commands" hidden></div>
             <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Files and sessions" hidden></div>
             <div class="composer-controls">
               <details id="permission-picker">
-                <summary title="Permissions for the next run"><svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-gear"></use></svg><span id="permission-label">Custom</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
-                <div class="model-popover permission-popover" id="permission-mode" aria-label="Permissions for the next run"></div>
+                <summary aria-label="Permissions for this chat" title="Permissions for this chat"><svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-adjustments"></use></svg><span id="permission-label">Custom</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
+                <div class="model-popover permission-popover" id="permission-mode" aria-label="Permissions for this chat"></div>
               </details>
               <div class="attach-actions">
                 <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
@@ -181,7 +249,7 @@
                 <summary title="Provider and model"><svg class="icon-svg runtime-logo" aria-hidden="true"><use id="runtime-logo" href="#i-penguin"></use></svg><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
                 <div class="model-popover runtime-picker">
                   <div class="picker-head">
-                    <span class="picker-star" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg></span>
+                    <span class="picker-star" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg></span>
                     <label class="sr-only" for="model-search">Search models</label>
                     <input id="model-search" type="search" placeholder="Search models…" autocomplete="off" spellcheck="false">
                   </div>
@@ -212,6 +280,14 @@
                     <div id="antigravity-selection" class="penguin-selection" hidden>
                       <select id="antigravity-model"></select><select id="antigravity-effort"></select>
                       <p id="antigravity-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="opencode-selection" class="penguin-selection" hidden>
+                      <select id="opencode-model"></select><select id="opencode-effort"></select>
+                      <p id="opencode-model-note" class="runtime-note" role="status"></p>
+                    </div>
+                    <div id="claude-selection" class="penguin-selection" hidden>
+                      <select id="claude-model"></select><select id="claude-effort"></select>
+                      <p id="claude-model-note" class="runtime-note" role="status"></p>
                     </div>
                     <div id="penguin-selection" class="penguin-selection">
                       <select id="provider" disabled></select><select id="model" disabled></select>
@@ -291,7 +367,7 @@
           </nav>
           <div id="mcp-configured">
             <div id="servers"></div>
-            <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result" aria-live="polite"></div></div>
+            <div class="section-block"><button id="discover" disabled>Check connections</button><div id="mcp-result"></div></div>
           </div>
           <div id="mcp-catalog" hidden>
             <div class="row-actions"><label>Search <input id="mcp-search" type="search" placeholder="Find an MCP server"></label><label>Category <select id="mcp-category" disabled></select></label></div>
@@ -319,153 +395,234 @@
         </div>
       </section>
       <section id="settings" class="view sheet" aria-labelledby="settings-title" hidden>
-        <div class="sheet-inner">
-          <div class="section-title"><h1 id="settings-title">Settings</h1><p>Customize Penguin, connect models, and choose how the agent runs.</p></div>
-          <nav id="settings-categories" class="row-actions" aria-label="Settings categories">
-            <button type="button" data-settings="general" aria-pressed="true">General</button>
-            <button type="button" data-settings="providers" aria-pressed="false">Providers &amp; Models</button>
-            <button type="button" data-settings="behavior" aria-pressed="false">Behavior</button>
-            <button type="button" data-settings="prompt" aria-pressed="false">System Prompt</button>
-          </nav>
-          <div data-settings-panel="general">
-          <form id="appearance" class="section-block">
-            <h2>Appearance</h2>
-            <div class="appearance-layout">
-              <div>
-                <fieldset class="theme-options">
-                  <legend>Theme</legend>
-                  <label><input type="radio" name="theme" value="system" checked><span>System</span></label>
-                  <label><input type="radio" name="theme" value="light"><span>Light</span></label>
-                  <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
-                </fieldset>
-                <fieldset class="accent-options">
-                  <legend>Accent color</legend>
-                  <label data-accent="green" title="Glacier cyan"><input type="radio" name="accent" value="green" aria-label="Glacier cyan" checked><span></span></label>
-                  <label data-accent="blue" title="Blue"><input type="radio" name="accent" value="blue" aria-label="Blue"><span></span></label>
-                  <label data-accent="purple" title="Purple"><input type="radio" name="accent" value="purple" aria-label="Purple"><span></span></label>
-                  <label data-accent="orange" title="Orange"><input type="radio" name="accent" value="orange" aria-label="Orange"><span></span></label>
-                  <label data-accent="rose" title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose"><span></span></label>
-                </fieldset>
-                <fieldset class="theme-options">
-                  <legend>System color</legend>
-                  <label><input type="radio" name="systemColor" value="penguin" checked><span>Penguin</span></label>
-                  <label><input type="radio" name="systemColor" value="slate"><span>Slate</span></label>
-                  <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
-                  <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
-                </fieldset>
-                <fieldset class="palette-editor">
-                  <legend>Custom colors</legend>
-                  <label>Color role<select id="palette-role"><option value="background">Background</option><option value="surface">Surface</option><option value="text">Text</option><option value="accent">Accent</option></select></label>
-                  <div class="palette-inputs">
-                    <label>Color<input id="palette-color" type="color" value="#17262c"></label>
-                    <label>Hex (optional)<input id="palette-hex" placeholder="#17262c" maxlength="7" spellcheck="false"></label>
+        <div class="settings-layout">
+          <div class="settings-navigation">
+            <h1 id="settings-title">Settings</h1>
+            <label class="settings-search"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><input id="settings-search" type="search" aria-label="Search settings" placeholder="Search settings" autocomplete="off"></label>
+            <div id="settings-count" role="status"></div>
+            <nav id="settings-categories" aria-label="Settings categories">
+              <button type="button" data-settings="interface" aria-current="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-interface"></use></svg>Interface</button>
+              <button type="button" data-settings="agent"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>Agent</button>
+              <button type="button" data-settings="models"><svg class="icon-svg" aria-hidden="true"><use href="#i-models"></use></svg>Models</button>
+              <button type="button" data-settings="integrations"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Integrations</button>
+              <button type="button" data-settings="workspace"><svg class="icon-svg" aria-hidden="true"><use href="#i-workspace"></use></svg>Workspace</button>
+              <button type="button" data-settings="security"><svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg>Security</button>
+            </nav>
+            <div id="settings-results" hidden></div>
+          </div>
+          <div class="settings-detail">
+            <div data-settings-panel="interface">
+              <form id="appearance" class="section-block">
+                <div class="section-actions"><h2>Appearance <span class="scope">Global</span></h2><span id="appearance-status">Saves automatically</span><span id="appearance-announcement" class="sr-only" role="status"></span></div>
+                <div class="appearance-layout">
+                  <div>
+                    <fieldset class="theme-options">
+                      <legend>Theme</legend>
+                      <label><input type="radio" name="theme" value="system" checked><span>System</span></label>
+                      <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+                      <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+                    </fieldset>
+                    <p id="theme-override" hidden>Custom background overrides the theme. Choose Background and use the preset color to follow the theme.</p>
+                    <fieldset class="accent-options">
+                      <legend>Accent color</legend>
+                      <label data-accent="green" title="Glacier cyan"><input type="radio" name="accent" value="green" aria-label="Glacier cyan" checked><span></span></label>
+                      <label data-accent="blue" title="Blue"><input type="radio" name="accent" value="blue" aria-label="Blue"><span></span></label>
+                      <label data-accent="purple" title="Purple"><input type="radio" name="accent" value="purple" aria-label="Purple"><span></span></label>
+                      <label data-accent="orange" title="Orange"><input type="radio" name="accent" value="orange" aria-label="Orange"><span></span></label>
+                      <label data-accent="rose" title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose"><span></span></label>
+                    </fieldset>
+                    <fieldset class="theme-options">
+                      <legend>System color</legend>
+                      <label><input type="radio" name="systemColor" value="penguin" checked><span>Penguin</span></label>
+                      <label><input type="radio" name="systemColor" value="slate"><span>Slate</span></label>
+                      <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
+                      <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
+                    </fieldset>
+                    <fieldset class="palette-editor">
+                      <legend>Custom colors</legend>
+                      <label>Color role<select id="palette-role"><option value="background">Background</option><option value="surface">Surface</option><option value="text">Text</option><option value="accent">Accent</option></select></label>
+                      <div class="palette-inputs">
+                        <label>Color<input id="palette-color" type="color" value="#17262c"></label>
+                        <label>Hex (optional)<input id="palette-hex" aria-describedby="palette-error palette-contrast" maxlength="7" spellcheck="false"></label>
+                      </div>
+                      <div id="palette-error" role="status"></div>
+                      <details><summary>HSB values</summary>
+                        <div class="palette-hsb">
+                          <label>Hue<input id="palette-hue" type="number" required min="0" max="359" step="1"></label>
+                          <label>Saturation %<input id="palette-saturation" type="number" required min="0" max="100" step="1"></label>
+                          <label>Brightness %<input id="palette-brightness" type="number" required min="0" max="100" step="1"></label>
+                        </div>
+                      </details>
+                      <button type="button" id="palette-reset">Use preset color</button>
+                    </fieldset>
                   </div>
-                  <details><summary>HSB values</summary>
-                    <div class="palette-hsb">
-                      <label>Hue<input id="palette-hue" type="number" min="0" max="359" step="1"></label>
-                      <label>Saturation %<input id="palette-saturation" type="number" min="0" max="100" step="1"></label>
-                      <label>Brightness %<input id="palette-brightness" type="number" min="0" max="100" step="1"></label>
-                    </div>
-                  </details>
-                  <button type="button" id="palette-reset">Use preset color</button>
+                  <div id="appearance-preview" data-theme="system" data-accent="green" data-system-color="penguin" aria-hidden="true">
+                    <div class="preview-rail"><img src="/code-penguin.png" width="23" height="23" alt=""><i></i><i></i></div>
+                    <div class="preview-main"><strong>Chat</strong><div class="preview-composer"><span>Ask Code Penguin…</span><b><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></b></div></div>
+                  </div>
+                </div>
+                <p id="palette-contrast" class="muted"></p>
+                <label class="density-label">Density<select name="density"><option value="normal">Comfortable</option><option value="compact">Compact</option></select></label>
+              </form>
+              <form id="composer-settings" class="section-block">
+                <h2>Chat input <span class="scope">Global</span></h2>
+                <div class="fields">
+                  <label>Send message with<select name="enterToSend"><option value="false">Ctrl + Enter</option><option value="true">Enter</option></select></label>
+                </div>
+                <button type="submit" class="primary" disabled>Save shortcut</button>
+              </form>
+              <details class="section-block">
+                <summary>Icon license</summary>
+                <p>Tabler Icons v3.58.0 · MIT</p>
+                <pre>MIT License
+
+Copyright (c) 2020-2026 Paweł Kuna
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+              </details>
+            </div>
+            <div data-settings-panel="agent" hidden>
+              <form id="agent-settings" class="section-block">
+                <h2>Agent-wide behavior <span class="scope">Global</span></h2>
+                <fieldset disabled>
+                  <label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label>
+                  <input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50">
+                  <p id="autonomy-description" class="muted"></p>
+                  <label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label>
+                  <div class="runtime-checks">
+                    <label class="runtime-check"><input type="checkbox" name="alwaysPlan"> Always plan first</label>
+                    <label class="runtime-check"><input type="checkbox" name="planComplex" checked> Automatically plan complex tasks</label>
+                    <label class="runtime-check"><input type="checkbox" name="clarifyEarly" checked> Ask early when essential requirements are ambiguous</label>
+                    <label class="runtime-check"><input type="checkbox" name="implementAfterConfirmation" checked> Implement after confirmation</label>
+                    <label class="runtime-check"><input type="checkbox" name="confirmApproach" checked> Ask before choosing between materially different approaches</label>
+                  </div>
+                  <button class="primary" type="submit">Save behavior</button>
                 </fieldset>
-              </div>
-              <div id="appearance-preview" data-theme="system" data-accent="green" data-system-color="penguin" aria-hidden="true">
-                <div class="preview-rail"><img src="/code-penguin.png" width="23" height="23" alt=""><i></i><i></i></div>
-                <div class="preview-main"><strong>Chat</strong><div class="preview-composer"><span>Ask Code Penguin…</span><b><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></b></div></div>
+              </form>
+              <form id="prompt-settings" class="section-block">
+                <h2>System Prompt <span class="scope">Global</span></h2>
+                <details><summary id="core-prompt-version">Protected core prompt</summary><pre id="core-prompt"></pre></details>
+                <fieldset disabled>
+                  <label>Mode<select name="promptMode"><option value="standard">Standard</option><option value="customize">Customize</option><option value="advanced">Advanced</option></select></label>
+                  <label id="custom-instructions">Custom instructions<textarea name="customInstructions" rows="5" maxlength="12000"></textarea></label>
+                  <label id="workflow-instructions">Workflow instructions<textarea name="workflowInstructions" rows="5" maxlength="12000"></textarea></label>
+                  <div class="row-actions"><button class="primary" type="submit">Save instructions</button><button type="button" id="reset-prompt">Reset to default</button></div>
+                </fieldset>
+              </form>
+            </div>
+            <div data-settings-panel="models" hidden>
+              <section class="section-block">
+                <div class="section-actions"><h2>Providers &amp; Models <span class="scope">Global</span></h2><button id="add-provider" class="primary" disabled>Add provider</button></div>
+                <div id="providers"></div>
+              </section>
+              <form id="defaults" class="section-block">
+                <h2>Run defaults <span class="scope">Global</span></h2>
+                <div class="fields">
+                  <label>Default provider<select name="provider" id="default-provider"></select></label>
+                  <label>Default model<select name="model" id="default-model"></select></label>
+                  <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="Unlimited"></label>
+                  <label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label>
+                </div>
+                <div class="row-actions">
+                  <button type="submit" class="primary" disabled>Save defaults</button>
+                  <button type="button" id="edit-fallbacks" data-edit disabled>Fallback order…</button>
+                </div>
+              </form>
+              <section class="section-block">
+                <h2>Runtimes <span class="scope">Global</span></h2>
+                <div id="settings-runtimes"></div>
+              </section>
+            </div>
+            <div data-settings-panel="integrations" hidden>
+              <h2>Integrations</h2>
+              <div class="settings-links">
+                <button type="button" data-open-view="mcp"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg>MCP servers<span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="skills"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Skills<span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="hooks"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg>Hooks<span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="plugins"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins<span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
               </div>
             </div>
-            <div class="appearance-actions"><button type="submit" class="primary" disabled>Save appearance</button><span id="appearance-status" role="status"></span></div>
-          </form>
-            <form id="composer-settings" class="section-block">
-              <h2>Chat input</h2>
-              <div class="fields">
-                <label>Send message with<select name="enterToSend"><option value="false">Ctrl + Enter</option><option value="true">Enter</option></select></label>
+            <div data-settings-panel="workspace" hidden>
+              <form id="project-behavior" class="section-block">
+                <h2>Project-specific behavior <span class="scope">Project</span></h2>
+                <p id="runtime-project-folder" class="muted"></p>
+                <fieldset disabled>
+                  <label>Project instructions<textarea name="instructions" rows="7" maxlength="12000"></textarea></label>
+                  <label class="runtime-check"><input type="checkbox" name="loadInstructionFiles" checked> Read project AGENTS.md and PENGUIN.md</label>
+                  <button class="primary" type="submit">Save project context</button>
+                </fieldset>
+              </form>
+              <div class="settings-links">
+                <button type="button" data-open-view="memory"><svg class="icon-svg" aria-hidden="true"><use href="#i-memory"></use></svg>Project memory<span class="scope">Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Files and sources<span class="scope">Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
               </div>
-              <button type="submit" class="primary" disabled>Save shortcut</button>
-            </form>
-            <details class="section-block" id="runtime-diagnostics">
-              <summary>Runtime diagnostics</summary>
-              <p id="runtime-sandbox-summary"></p>
-              <p id="legacy-sandbox-policy" class="muted" hidden>Using the desktop isolation mode saved by an earlier release.</p>
-              <div class="sandbox-test"><p id="sandbox-diagnostic" role="status"></p><button id="probe-sandbox" type="button">Test shell isolation</button></div>
-              <p id="sandbox-mcp-status" class="muted"></p>
-            </details>
+            </div>
+            <div data-settings-panel="security" hidden>
+              <section class="section-block">
+                <h2>Permissions and sandbox <span class="scope">Global</span></h2>
+                <label class="field-row" for="default-permission-preset">
+                  <span>Default for new chats</span>
+                  <select id="default-permission-preset" data-search="Default for new chats" aria-describedby="default-permission-note" disabled>
+                    <option value="read-only">Read Only</option>
+                    <option value="workspace-write">Workspace Write</option>
+                    <option value="full-access">Full Access</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </label>
+                <p id="default-permission-note" class="muted">New chats inherit this default. You can override permissions for each chat in the composer.</p>
+                <p id="runtime-sandbox-summary" data-search="Saved sandbox policy" tabindex="-1"></p>
+                <p id="legacy-sandbox-policy" class="muted" hidden>Using the desktop isolation mode saved by an earlier release.</p>
+                <button id="settings-permissions" type="button">Open permissions for this chat</button>
+              </section>
+              <section class="section-block">
+                <h2>Project trust <span class="scope">Project</span></h2>
+                <p id="settings-trust" data-search="Project trust" tabindex="-1"></p>
+              </section>
+              <details class="section-block" id="runtime-diagnostics">
+                <summary>Runtime diagnostics</summary>
+                <div class="sandbox-test"><p id="sandbox-diagnostic" role="status"></p><button id="probe-sandbox" type="button">Test shell isolation</button></div>
+                <p id="sandbox-mcp-status" class="muted"></p>
+              </details>
+            </div>
           </div>
-          <div data-settings-panel="providers" hidden>
-            <section class="section-block">
-              <div class="section-actions"><h2>Providers &amp; Models</h2><button id="add-provider" class="primary" disabled>Add provider</button></div>
-              <div id="providers"></div>
-            </section>
-            <form id="defaults" class="section-block">
-              <h2>Run defaults</h2>
-              <div class="fields">
-                <label>Default provider<select name="provider" id="default-provider"></select></label>
-                <label>Default model<select name="model" id="default-model"></select></label>
-                <label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="50"></label>
-                <label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label>
-              </div>
-              <div class="row-actions">
-                <button type="submit" class="primary" disabled>Save defaults</button>
-                <button type="button" id="edit-fallbacks" data-edit disabled>Fallback order…</button>
-              </div>
-            </form>
-          </div>
-          <div data-settings-panel="behavior" hidden>
-            <form id="agent-settings" class="section-block">
-              <h2>Agent-wide behavior</h2>
-              <fieldset disabled>
-                <label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label>
-                <input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50">
-                <p id="autonomy-description" class="muted"></p>
-                <label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label>
-                <div class="runtime-checks">
-                  <label class="runtime-check"><input type="checkbox" name="alwaysPlan"> Always plan first</label>
-                  <label class="runtime-check"><input type="checkbox" name="planComplex" checked> Automatically plan complex tasks</label>
-                  <label class="runtime-check"><input type="checkbox" name="clarifyEarly" checked> Ask early when essential requirements are ambiguous</label>
-                  <label class="runtime-check"><input type="checkbox" name="implementAfterConfirmation" checked> Implement after confirmation</label>
-                  <label class="runtime-check"><input type="checkbox" name="confirmApproach" checked> Ask before choosing between materially different approaches</label>
-                </div>
-                <button class="primary" type="submit">Save behavior</button>
-              </fieldset>
-            </form>
-            <form id="project-behavior" class="section-block">
-              <h2>Project-specific behavior</h2>
-              <p id="runtime-project-folder" class="muted"></p>
-              <fieldset disabled>
-                <label>Project instructions<textarea name="instructions" rows="7" maxlength="12000"></textarea></label>
-                <label class="runtime-check"><input type="checkbox" name="loadInstructionFiles" checked> Read project AGENTS.md and PENGUIN.md</label>
-                <button class="primary" type="submit">Save project context</button>
-              </fieldset>
-            </form>
-          </div>
-          <div data-settings-panel="prompt" hidden>
-            <form id="prompt-settings" class="section-block">
-              <h2>System Prompt</h2>
-              <details><summary id="core-prompt-version">Protected core prompt</summary><pre id="core-prompt"></pre></details>
-              <fieldset disabled>
-                <label>Mode<select name="promptMode"><option value="standard">Standard</option><option value="customize">Customize</option><option value="advanced">Advanced</option></select></label>
-                <label id="custom-instructions">Custom instructions<textarea name="customInstructions" rows="5" maxlength="12000"></textarea></label>
-                <label id="workflow-instructions">Workflow instructions<textarea name="workflowInstructions" rows="5" maxlength="12000"></textarea></label>
-                <div class="row-actions"><button class="primary" type="submit">Save instructions</button><button type="button" id="reset-prompt">Reset to default</button></div>
-              </fieldset>
-            </form>
-          </div>
-
         </div>
       </section>
     </main>
+    <dialog id="subagent-chat" aria-labelledby="subagent-name">
+      <header><h2 id="subagent-name"></h2><span id="subagent-status"></span><button type="button" class="quiet-button" autofocus>Back</button></header>
+      <small id="subagent-meta"></small>
+      <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
+    </dialog>
+    <aside id="activity-panel" aria-label="Chat details" hidden>
+      <header><h2>Thread details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
+    </aside>
     <aside id="workbench" aria-label="Workbench" hidden>
       <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" tabindex="0"></div>
       <div class="wb-top">
         <div role="tablist" aria-label="Workbench">
-          <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Files</button>
-          <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg>Diffs</button>
-          <button role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg>Browser</button>
-          <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-reason"></use></svg>AI Review</button>
-          <button role="tab" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg>Sidechat</button>
-          <button role="tab" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1"><svg class="icon-svg" aria-hidden="true"><use href="#i-file"></use></svg>Artifacts</button>
-          <button role="tab" id="tab-drafts" aria-controls="panel-drafts" aria-selected="false" tabindex="-1">Memory Drafts <span id="draft-count" aria-live="polite"></span></button>
+          <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0" aria-label="Files" title="Files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use><use class="active-icon" href="#i-folder-active"></use></svg><span class="tab-label">Files</span></button>
+          <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1" aria-label="Diffs" title="Diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg><span class="tab-label">Diffs</span></button>
+          <button role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1" aria-label="Browser" title="Browser"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg><span class="tab-label">Browser</span></button>
+          <button role="tab" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1" aria-label="AI Review" title="AI Review"><svg class="icon-svg" aria-hidden="true"><use href="#i-review"></use></svg><span class="tab-label">AI Review</span></button>
+          <button role="tab" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1" aria-label="Sidechat" title="Sidechat"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span class="tab-label">Sidechat</span></button>
+          <button role="tab" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span></button>
+          <button role="tab" id="tab-drafts" aria-describedby="draft-count" aria-controls="panel-drafts" aria-selected="false" tabindex="-1" aria-label="Memory Drafts" title="Memory Drafts"><svg class="icon-svg" aria-hidden="true"><use href="#i-drafts"></use></svg><span class="tab-label">Memory Drafts</span><span id="draft-count"></span></button>
         </div>
         <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
       </div>
@@ -556,12 +713,14 @@
         </div>
       </section>
       <section id="panel-browser" role="tabpanel" aria-labelledby="tab-browser" hidden>
+        <div id="browser-slots" class="browser-slots" role="tablist" aria-label="Browser sessions" hidden></div>
         <form id="browser-toolbar">
           <button type="button" class="icon" id="browser-back" title="Back" aria-label="Back"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg></button>
           <button type="button" class="icon" id="browser-forward" title="Forward" aria-label="Forward"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
           <button type="button" class="icon" id="browser-reload" title="Reload" aria-label="Reload"><svg class="icon-svg" aria-hidden="true"><use href="#i-regenerate"></use></svg></button>
           <input id="browser-url" aria-label="Address" placeholder="Enter a URL or localhost:port" maxlength="8192" autocomplete="off" spellcheck="false" required>
-          <button class="icon" aria-label="Go" title="Go"><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
+          <button type="submit" class="icon" id="browser-go" aria-label="Go" title="Go"><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></button>
+          <button type="button" class="icon" id="browser-fullscreen" title="Full screen browser" aria-label="Full screen browser" aria-pressed="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-maximize"></use></svg></button>
         </form>
         <div id="browser-status" role="status"></div>
         <div id="browser-agent" class="browser-agent" hidden>

@@ -199,3 +199,37 @@ test("saved history after the limit continues without an interrupted-call warnin
   assert.deepEqual(seen[0], ["user", "assistant", "tool"]);
   assertWellFormed(next.messages);
 });
+
+test("omitting maxTurns leaves the loop unlimited across more than 50 turns", async (t) => {
+  const dir = await workspace(t);
+  const script = scripted({ answerAt: 56 });
+  const record = recorder();
+  const result = await runAgentLoop({ prompt: "go", workspace: dir, permissionMode: "bypass",
+    provider: script.provider, ui: record.ui, onMessage: record.onMessage });
+
+  assert.equal(result.stopReason, "complete");
+  assert.equal(result.turns, 56);
+  assert.equal(script.turns, 56);
+  assert.equal(result.finalContent, "done");
+  assert.deepEqual(result.turnLimit, { segmentTurns: 0, maxTurns: 0, autoContinued: 0, autoContinueLimit: 0, reached: false, skippedToolCalls: 0 });
+  assert.deepEqual(record.limits(), []);
+  assert.equal(record.events.filter(({ type }) => type === "tool_start").length, 55);
+  assertWellFormed(result.messages);
+});
+
+test("long unlimited run compacts periodically in place without per-turn thrashing", async (t) => {
+  const dir = await workspace(t);
+  const script = scripted({ answerAt: 56 });
+  const record = recorder();
+  const result = await runAgentLoop({
+    prompt: "go", workspace: dir, permissionMode: "bypass", compactionThreshold: 14, compactionKeep: 4,
+    provider: script.provider, ui: record.ui, onMessage: record.onMessage,
+  });
+
+  assert.equal(result.stopReason, "complete");
+  assert.equal(result.turns, 56);
+  assert.ok(result.compaction.passes >= 4 && result.compaction.passes < 20, `expected periodic compaction, got ${result.compaction.passes}`);
+  assert.equal(result.compaction.reloads, result.compaction.passes);
+  assert.ok(result.messages.length <= 20, `expected bounded messages[], got ${result.messages.length}`);
+  assertWellFormed(result.messages);
+});

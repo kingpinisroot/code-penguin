@@ -1,12 +1,13 @@
 # Browser agent contract
 
-A native Penguin run can control the workbench's embedded browser: the same Electron `WebContentsView` the user sees in the workbench's Browser tab. No other browser is started, and Chromium, Playwright and similar binaries are not needed. This contract covers the agent tools, the main-process host, the renderer's control indicator and the run stream. The browser itself (isolation, URL rules, preload bridge) is described in `WORKBENCH_CONTRACT.md` under "Embedded browser".
+A native Penguin run can control the workbench's embedded browser: an Electron `WebContentsView` of the browser the user sees in the workbench's Browser tab. Concurrent native runs each get their own view (a slot of the `BrowserPool`, see "Concurrent browser sessions"); no other browser is started, and Chromium, Playwright and similar binaries are not needed. This contract covers the agent tools, the main-process host, the renderer's control indicator and the run stream. The browser itself (isolation, URL rules, preload bridge) is described in `WORKBENCH_CONTRACT.md` under "Embedded browser".
 
 Implementation:
 - `src/browser/agent.ts`: tool specs, validation, action policy, page scripts and the controller. It has no Electron imports.
-- `electron.mjs` (`createWorkbenchBrowser`): the page driver.
+- `src/browser/pool.ts`: `BrowserPool`, one slot (view and `BrowserAgent`) per concurrent run. It has no Electron imports.
+- `electron.mjs` (`createWorkbenchBrowser`): the slot adapters and page drivers.
 - `src/core/loop.ts`: the `browser` tool source.
-- `src/desktop/server.ts`: binds the browser to one run at a time and owns the preview server's lifecycle. With concurrent conversations, the first native run that receives the browser keeps it until it ends. Runs started meanwhile get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools.
+- `src/desktop/server.ts`: binds each native run to a browser slot and owns the preview server's lifecycle. With the desktop's `BrowserPool`, every concurrent native run gets its own slot; only when all slots (8) belong to running conversations does a new run get `started.browser = { available: false, reason: BROWSER_BUSY_REASON }` and no browser tools. A single `BrowserAgent` host (tests, embedders) keeps the old rule: the first native run that receives it keeps it until it ends.
 - `src/desktop/preview-server.ts`: the managed, read-only workspace preview server.
 - `src/runtime/prompt.ts`: `BROWSER_PROMPT_GUIDANCE`, added to the system prompt only when the browser tools are available.
 - `src/desktop/workbench-ui.js`: the indicator.
@@ -17,11 +18,13 @@ Implementation:
 model ─ tool call ─▶ runAgentLoop (main process)
                        │ permission check, confirmation for consequential actions
                        ▼
-                     BrowserRunHost (one per run, from server.ts)
+                     BrowserRunHost (one per run, from server.ts via BrowserPool.bind)
+                       ▼
+                     BrowserPool slot (src/browser/pool.ts): primary or run:<runId>
                        ▼
                      BrowserAgent controller (src/browser/agent.ts): validation, refs, policy, queue, activity
                        ▼
-                     BrowserPage driver (electron.mjs): WebContentsView, fixed scripts in an isolated world
+                     BrowserPage driver (electron.mjs): the slot's WebContentsView, fixed scripts in an isolated world
                        ▼
                      workbench-browser:state ─▶ renderer (indicator, activity)
 ```
@@ -176,6 +179,10 @@ The driver's `load()` rejects with Electron's error (`errno`, `code`); `did-fail
 
 **URLs.** `file://` is not supported; workspace files are opened with `browserPreview`. Agent navigation uses the address-bar rules: `normalizeBrowserUrl` and `isAllowedBrowserUrl`. Only http and https are allowed, with no embedded credentials and never the desktop's own API origin. The existing session request filter, popup handling, download refusal and permission denial apply to every page the agent opens. The agent cannot open files, grant permissions, download or create windows.
 
+**Network access.** The whole browser partition uses the same policy, including user and agent pages, redirects, frames, workers, fetches and WebSockets. The session checks requests and uses a loopback SOCKS5 proxy with Chromium’s implicit local bypass removed. At each new connection the proxy resolves the destination, rejects mixed public/private answers and connects to the checked numeric address. Existing browser storage and cookies stay in the partition. The proxy does not terminate TLS. Non-proxied WebRTC UDP is disabled. See [Chromium proxy behavior](https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md) and [Electron session configuration](https://www.electronjs.org/docs/latest/api/session#sessetproxyconfig).
+
+**Local development.** Type the exact server URL in the Browser address bar. Check the hostname, IP and TCP port in the native dialog and choose **Allow for this window** only for a trusted service. The grant applies to pages and agent actions until the window closes. A different hostname, address or port requires separate authorization. A changed address on a pinned hostname is blocked until the window is reopened. An agent, page or redirect cannot create a grant. Loopback and private development addresses require this approval even in Full Access. Link-local addresses, known metadata addresses and the desktop API stay blocked. The active managed preview is allowed only at its literal loopback endpoint and still requires its secret path.
+
 **Permissions.** Browser tools go through the normal permission engine, so permission rules can deny them by name:
 - `browserSnapshot`, `browserState` and `browserWait` are read-only and allowed by default.
 - `browserNavigate`, `browserPreview`, `browserClick` and `browserFill` are treated like other non-read tools: they ask in the Ask approval mode, and are allowed under the desktop presets.
@@ -196,9 +203,9 @@ The checks run in the main process on element properties read from the isolated 
 
 ## Run binding, control indicator and activity
 
-The server binds the browser to the active run only:
+The server binds each slot to one run only:
 - Actions from a run that has ended are refused.
-- Actions are queued, so only one runs at a time.
+- Actions are queued per slot, so only one runs at a time on a page. Different slots act concurrently.
 - Control starts with the run's first browser action and ends when the run finishes.
 
 `BrowserState` (the `workbench-browser:state` event and every bridge result) gains one field:
@@ -223,7 +230,7 @@ interface BrowserActivity {
 }
 ```
 
-`agent` is `null` when no run controls the browser. When `agent` first becomes non-null, the renderer opens the workbench on the Browser tab. While `agent` is non-null, it shows:
+`agent` describes the active slot (see below) and is `null` when no run controls it. When `agent` first becomes non-null, the renderer opens the workbench on the Browser tab. While `agent` is non-null, it shows:
 - a "Penguin is controlling this browser" banner with the current action;
 - the activity list;
 - a Stop button that calls `POST /api/stop` for the run.
@@ -231,6 +238,54 @@ interface BrowserActivity {
 The user can still use the toolbar. A user navigation invalidates the agent's refs.
 
 **Run stream.** The `started` event of `/api/run` includes `browser: { available: boolean; reason: string | null }`. `reason` explains why the run cannot use the browser, for example "Codex uses its own tools and cannot control the workbench browser." Browser tool calls appear in the transcript as normal `tool_start`, `tool_end` and `tool_error` activity; `tool_error.details` is the `BrowserFailure`.
+
+## Concurrent browser sessions
+
+`BrowserPool` (`src/browser/pool.ts`) holds up to 8 slots, all in the one in-memory browser session and behind the one proxy of the window:
+
+| Slot | `id` | Lifetime |
+| --- | --- | --- |
+| Primary | `"primary"` | The user's browser. Created on first use and kept until the window closes. A run that starts while the primary is idle and holds no other chat's page uses it, so the first run can inspect the page the user opened. When that run ends, the page stays open. If the slot was used (see below), it keeps the run's conversation and label, so the chat's next run returns to it; otherwise its label returns to `"Browser"` and its `sessionId` to `null`. |
+| Run | `"run:<runId>"` | Created for a native run that cannot use the primary (it is running, or holds another chat's page). When the run ends, an unused slot that is not shown closes at once, so chats that never use the browser leave no empty tabs. A used slot stays open, idle, as its chat's tab: the chat's next run reuses it, and switching away keeps it. It closes when the user closes it, when a new run needs the room, or, if it was never used, when the user switches away from it. |
+
+**Slot choice.** `bind(runId, { sessionId })` picks, in order:
+
+1. an idle slot whose `sessionId` is the run's conversation, so follow-up runs stay on that chat's page;
+2. the primary, when it is idle and holds no conversation, or holds one but was never used;
+3. the primary, when it is idle and the pool allows a single slot;
+4. a new `run:<runId>` slot. At capacity an idle run slot is reaped first; if none can be, an idle primary is taken over; if every slot is running, the run gets no browser.
+
+A slot is **used** once a run executed one of its browser tools, the user navigated it from the address bar, or its page has a URL. Reusing a slot for the same conversation keeps that flag; taking over a slot from another conversation resets it to whether the page has a URL.
+
+- **Visibility.** Only the active slot (`activeSlotId`) is ever visible, and only while the Browser tab is shown. Background slots stay hidden with a 1280×800 viewport, so their runs navigate, read, click, fill and wait in the background. A click on a hidden page uses the page-script click instead of an input event.
+- **Screenshots** need the run's own slot to be the active slot of the window and its project to be the one shown: otherwise `page_changed`. A hidden Browser tab still reports `hidden`. Both are checked again after the capture.
+- **Capacity.** At 8 slots, a new run first closes the oldest idle run slot (a background one before the shown one; the Browser tab then shows the primary), even one that holds a chat's page. If no run slot is idle but the primary is, the run takes over the primary. When every slot belongs to a running conversation, the run gets `BROWSER_BUSY_REASON`.
+- **Blocked pages** are reported to the slot whose page made the request, never to the shown one.
+- **Labels and conversations.** A slot shows its conversation's title (or the prompt) as a single-line label of at most 80 characters, and its `sessionId` once the run has one.
+
+`BrowserState` gains two fields; the existing top-level fields, including `agent`, describe the active slot:
+
+```ts
+interface BrowserState {
+  // ...existing fields
+  activeSlotId: string;            // "primary" or "run:<runId>"
+  slots: Array<{
+    id: string;
+    kind: "primary" | "run";
+    label: string;                 // at most 80 characters, single line
+    sessionId: string | null;      // the conversation that uses (or last used) the slot
+    runId: string | null;          // null when idle
+    url: string;
+    title: string;
+    loading: boolean;
+    active: boolean;
+    used: boolean;                 // a browser tool ran, the user navigated, or the page has a URL
+    agentActive: boolean;          // a run's browser agent currently controls the slot
+  }>;
+}
+```
+
+The renderer switches with `workbench-browser:select` and closes an idle run slot with `workbench-browser:close-slot` (see `WORKBENCH_CONTRACT.md`). The toolbar (navigate, back, forward, reload) always acts on the active slot.
 
 ## Local preview
 
@@ -241,9 +296,11 @@ The user can still use the toolbar. A user navigation invalidates the agent's re
 - serves only the active project's workspace, under a random path prefix (`http://127.0.0.1:<port>/<token>/<path>`); requests without the prefix get 404;
 - accepts only `GET` and `HEAD` (others get 405 with `Allow: GET, HEAD`) and only the exact `Host: 127.0.0.1:<port>` (others get 421, against DNS rebinding);
 - serves regular files of at most 32 MiB through the workbench's file reader: `..` segments, symlinks that resolve outside the workspace, the sandbox deny list, hard-linked files, hidden segments (`.git`, `.env`, …) and non-regular files are all refused, with a 404 that does not reveal why;
+- streams up to eight file requests at once in 64 KiB chunks, reserving at most 64 MiB total declared response bytes. HEAD sends no body. Oversize files return 413. When admission fails the server returns 503 with a one-second retry hint and closes the connection. The transport caps simultaneous connections at 64 and drops idle sockets after 30 seconds.
 - never lists folders: a folder serves its `index.html` (and redirects to add the trailing slash), otherwise 404;
-- sends `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin` and no CORS headers;
-- never proxies, executes or writes anything, and has no route into the desktop API. The browser's request filter still blocks the API origin for every page, preview pages included.
+- sends `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY` and no CORS headers;
+- sends a Content Security Policy (`PREVIEW_CSP`) on every response: scripts, styles and other resources may come from the preview itself, `data:`/`blob:` and HTTPS origins; fetches and WebSockets may reach the preview and HTTPS/WSS origins; plain-HTTP origins other than the preview (the desktop API, local dev servers, link-local metadata services) are refused; plugins are disabled and no page may frame a preview;
+- never proxies, executes or writes anything, and has no route into the desktop API. The browser's request filter still blocks the API origin for every page, preview pages included, under every loopback name (`localhost`, `127.x.y.z`, `[::1]`, `0.0.0.0`, IPv4-mapped forms) on its port.
 
 **Lifecycle.**
 - Started on demand by the first `browserPreview` call or `POST /api/preview/start`.
@@ -258,7 +315,7 @@ The user can still use the toolbar. A user navigation invalidates the agent's re
 | `POST /api/preview/start` | `{ projectId?, path? }` | The status, plus `url` when `path` is given. Errors: 400/403/404/413 with codes `preview_invalid_path`, `preview_denied`, `preview_not_found`, `preview_too_large`; 409 `not_active_project`. |
 | `POST /api/preview/stop` | `{}` | `{ running: false }` |
 
-**Dev servers are out of scope.** The preview serves files exactly as they are on disk. It does not run build tools, bundlers or `npm run dev`. The desktop never launches project commands for the browser, and it does not daemonize anything (`tmux`, `systemd-run`, detached shells). A dev server the user or the agent starts in a normal foreground command can be opened with `browserNavigate` while it runs; when it is not running, navigation reports `connection_refused`. Managed dev-server processes would need their own process-management design (ownership, ports, logs, stop on run end) and are not part of this contract.
+**Dev servers are out of scope.** The preview serves files exactly as they are on disk. It does not run build tools, bundlers or `npm run dev`. The desktop never launches project commands for the browser, and it does not daemonize anything (`tmux`, `systemd-run`, detached shells). A dev server the user or the agent starts in a normal foreground command can be opened with `browserNavigate` after the address-bar approval above. Proxy transport failures can surface as `load_failed`. Managed dev-server processes would need their own process-management design (ownership, ports, logs, stop on run end) and are not part of this contract.
 
 ## Model guidance
 
@@ -286,7 +343,7 @@ Queued actions of the stopped run are refused and never reach the page.
 
 | Runtime | Browser tools |
 | --- | --- |
-| Penguin (native), Electron desktop | Available, using the chat's selected provider and model |
+| Penguin (native), Electron desktop | Available, using the chat's selected provider and model; one browser slot per concurrent run |
 | Penguin (native), CLI, TUI or a server without Electron | Not available (`reason`: the browser is only available in the desktop app) |
 | External runtimes (Codex, Antigravity, …) | Not available. They run their own tool loops in separate processes that cannot be given this view safely. `started.browser.reason` says so, no other browser is launched for them, and they do not receive the browser prompt guidance or the preview tool. |
 
@@ -297,6 +354,7 @@ Queued actions of the stopped run are refused and never reach the page.
 - Elements inside iframes and shadow roots are not included in snapshots.
 - File uploads, drag and drop, keyboard shortcuts and hover menus that need pointer movement are not supported.
 - The browser session is shared with the user's browsing in the Browser tab, so the agent sees the user's sign-ins in this in-memory partition.
-- The preview serves static files only. Pages that need a build step or a server-side API do not work there, and scripts on a preview page run with network access like any other page in the browser.
+- The preview serves static files only. Pages that need a build step or a server-side API do not work there. Scripts on a preview page have HTTPS network access like any other page in the browser (so a page can still send what it can read to an HTTPS server), but cannot load from or connect to plain-HTTP origins other than the preview.
 - A server that accepts the connection but never responds is reported as `timeout` after 15 s, not as `connection_refused`.
-- Screenshots show the visible viewport only; there is no full-page capture. They need the Browser tab visible, because a hidden view is not drawn.
+- Screenshots show the visible viewport only; there is no full-page capture. They need the Browser tab visible and showing the run's own slot, because a hidden view is not drawn.
+- All slots share one browser session, so sign-ins and cookies are shared between concurrent runs and the user's browsing.

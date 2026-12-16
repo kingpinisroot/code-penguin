@@ -11,6 +11,8 @@ import {
   buildSidechatSnapshot, runSidechatResponse, SIDECHAT_LIMITS, SIDECHAT_SYSTEM_PROMPT, sidechatContext, sidechatError,
   SidechatManager, SidechatStore,
 } from "../../src/desktop/sidechat.ts";
+import { handleSidechatRoute } from "../../src/desktop/sidechat-api.ts";
+import { Readable } from "node:stream";
 
 const at = "2026-12-13T00:00:00.000Z";
 const session = (events, title = "Fix the login page") => ({ id: "s1", title, events });
@@ -222,4 +224,44 @@ test("responses are text only, use earlier answered exchanges and report failure
   const context = sidechatContext(many);
   assert.equal(context.length, SIDECHAT_LIMITS.contextHistoryMessages);
   assert.equal(context.at(-1).content, "a29");
+});
+
+test("sidechat_status emits request and retry only and ignores tool_args progress", async (t) => {
+  const penguinHome = await home(t);
+  const store = new SidechatStore(penguinHome);
+  const manager = new SidechatManager();
+  const chat = await createSession({ workspace: penguinHome, penguinHome, title: "Sidechat status" });
+  let output = "";
+  const request = Readable.from([]);
+  request.method = "POST";
+  const response = {
+    destroyed: false, writableEnded: false,
+    on() {},
+    writeHead() {},
+    write(chunk) { output += chunk; },
+    end() {},
+  };
+  await handleSidechatRoute(request, response, new URL(`http://127.0.0.1/api/sessions/${chat.id}/sidechat/messages`), {
+    store, manager,
+    sessionById: async () => chat,
+    body: async () => ({ text: "Hello?" }),
+    json() {},
+    projectName: () => "Shop",
+    mainRunActive: async () => false,
+    describeModel: async () => ({ provider: "p", providerLabel: "P", model: "m", displayName: "M" }),
+    resolveModel: async () => ({
+      model: "m",
+      provider: {
+        id: "p",
+        async chat(req) {
+          req.onStatus?.({ phase: "request", attempt: 1, maxAttempts: 2 });
+          req.onStatus?.({ phase: "tool_args", attempt: 1, maxAttempts: 2, toolName: "writeFile", bytes: 1024 });
+          req.onStatus?.({ phase: "retry", attempt: 1, maxAttempts: 2, delayMs: 10 });
+          return { content: "Ok", toolCalls: [] };
+        },
+      },
+    }),
+  });
+  const events = output.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(events.filter(({ type }) => type === "sidechat_status").map(({ data }) => data.phase), ["request", "retry"]);
 });

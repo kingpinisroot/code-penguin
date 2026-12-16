@@ -7,8 +7,9 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
-  normalizeRelativePath, readWorkspaceBytes, resolveInside, workspaceRoot, WorkbenchError, type WorkbenchScope,
+  normalizeRelativePath, openWorkspaceFile, resolveInside, workspaceRoot, WorkbenchError, type WorkbenchScope,
 } from "./workbench.js";
 
 export const PREVIEW_LIMITS = Object.freeze({
@@ -18,6 +19,9 @@ export const PREVIEW_LIMITS = Object.freeze({
   urlMaxLength: 8192,
   /** Concurrent connections; further ones are refused. */
   maxConnections: 64,
+  maxRequests: 8,
+  maxInFlightBytes: 64 * 1024 * 1024,
+  chunkBytes: 64 * 1024,
 });
 
 const TYPES: Record<string, string> = {
@@ -33,7 +37,32 @@ const TYPES: Record<string, string> = {
   ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".mp4": "video/mp4", ".webm": "video/webm",
 };
 
+/**
+ * Preview pages are workspace content and may run scripts. They keep the
+ * documented network access of any page, but only over HTTPS: plain-HTTP
+ * origins other than the preview itself, which include the desktop API, local
+ * dev servers and link-local metadata services, are refused, and no other
+ * page may frame a preview.
+ */
+export const PREVIEW_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https:",
+  "style-src 'self' 'unsafe-inline' https:",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https:",
+  "media-src 'self' data: blob: https:",
+  "connect-src 'self' https: wss:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self' https:",
+  "frame-ancestors 'none'",
+].join("; ");
+
 const BASE_HEADERS = Object.freeze({
+  "Content-Security-Policy": PREVIEW_CSP,
+  "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
   "Cache-Control": "no-store",
   "Referrer-Policy": "no-referrer",
@@ -64,6 +93,8 @@ export class PreviewError extends Error {
 export class WorkspacePreview {
   private server: Server | undefined;
   private starting: Promise<void> | undefined;
+  private active = 0;
+  private reserved = 0;
   private port = 0;
   private token = "";
   private scope: WorkbenchScope | undefined;
@@ -117,12 +148,15 @@ export class WorkspacePreview {
 
   private async listen() {
     const server = createServer((request, response) => {
+      if (this.active >= PREVIEW_LIMITS.maxRequests) return busy(response);
+      this.active++;
       void this.handle(request, response).catch(() => {
         if (!response.headersSent) send(response, 500, "Preview failed.");
         else response.destroy();
-      });
+      }).finally(() => { this.active--; });
     });
     server.maxConnections = PREVIEW_LIMITS.maxConnections;
+    server.setTimeout(30_000, socket => socket.destroy());
     server.headersTimeout = 10_000;
     server.requestTimeout = 30_000;
     await new Promise<void>((resolve, reject) => {
@@ -192,20 +226,42 @@ export class WorkspacePreview {
     let file: string;
     try { file = await this.locate(relative, false); }
     catch (error) { return send(response, error instanceof PreviewError && error.status === 413 ? 413 : 404, "Not found."); }
+    if (this.scope !== scope || token !== this.token) return send(response, 404, "Not found.");
     // A folder requested without a trailing slash: redirect so relative links resolve.
     if (file !== relative && rest && !rest.endsWith("/")) {
       return send(response, 308, "", { Location: `/${this.token}/${rest}/` });
     }
-    if (this.scope !== scope) return send(response, 404, "Not found.");
-    let bytes: Buffer;
-    try { ({ bytes } = await readWorkspaceBytes(scope, file, PREVIEW_LIMITS.fileMaxBytes)); }
+    if (response.destroyed) return;
+    let opened;
+    try { opened = await openWorkspaceFile(scope, file, PREVIEW_LIMITS.fileMaxBytes); }
     catch (error) { return send(response, error instanceof WorkbenchError && error.status === 413 ? 413 : 404, "Not found."); }
-    response.writeHead(200, {
-      ...BASE_HEADERS,
-      "Content-Type": TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream",
-      "Content-Length": bytes.length,
-    });
-    response.end(request.method === "HEAD" ? undefined : bytes);
+    const { handle, info, real, root } = opened;
+    let reservation = 0;
+    try {
+      if (response.destroyed) return;
+      if (scope !== this.scope || root !== this.root || token !== this.token ||
+          path.relative(root, real).split(path.sep).some(part => part.startsWith("."))) {
+        return send(response, 404, "Not found.");
+      }
+      const bytes = request.method === "HEAD" ? 0 : info.size;
+      if (this.reserved + bytes > PREVIEW_LIMITS.maxInFlightBytes) return busy(response);
+      reservation = bytes;
+      this.reserved += bytes;
+      response.writeHead(200, {
+        ...BASE_HEADERS,
+        "Content-Type": TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream",
+        "Content-Length": info.size,
+      });
+      if (!bytes) { response.end(); return; }
+      // Fixed end bounds growth. A truncated source must close the connection
+      // rather than leave a keep-alive client waiting for missing bytes.
+      const source = handle.createReadStream({ autoClose: false, end: bytes - 1, highWaterMark: PREVIEW_LIMITS.chunkBytes });
+      source.once("end", () => { if (source.bytesRead !== bytes) response.destroy(); });
+      await pipeline(source, response);
+    } finally {
+      this.reserved -= reservation;
+      await handle.close();
+    }
   }
 }
 
@@ -235,11 +291,15 @@ function previewError(error: unknown, relative: string): PreviewError {
 }
 
 function sameToken(candidate: string, token: string) {
-  if (!token || candidate.length !== token.length) return false;
+  if (!token || Buffer.byteLength(candidate) !== Buffer.byteLength(token)) return false;
   return timingSafeEqual(Buffer.from(candidate), Buffer.from(token));
 }
 
 function send(response: ServerResponse, status: number, body: string, headers: Record<string, string> = {}) {
   response.writeHead(status, { ...BASE_HEADERS, "Content-Type": "text/plain; charset=utf-8", ...headers });
   response.end(body);
+}
+
+function busy(response: ServerResponse) {
+  send(response, 503, "Preview busy. Retry shortly.", { Connection: "close", "Retry-After": "1" });
 }

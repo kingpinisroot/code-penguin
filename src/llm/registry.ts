@@ -16,6 +16,7 @@ import {
 } from "./provider.js";
 import { OpenAICompatibleProvider } from "./openaiCompatible.js";
 import { AnthropicProvider } from "./anthropic.js";
+import { assertProviderEndpoint } from "./endpoint.js";
 import { routeProviders, type ProviderTarget } from "./routing.js";
 
 export { ConfigError };
@@ -106,6 +107,7 @@ function openAICompatibleFactory(defaults: OpenAICompatibleDefaults) {
       apiKey,
       defaultModel: model,
       ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
+      ...(spec.maxTokens === undefined ? {} : { maxTokens: spec.maxTokens }),
     });
     return { provider, model, baseUrl };
   };
@@ -171,7 +173,8 @@ PROVIDER_REGISTRY["anthropic"] = async (
   ]);
   const model = modelName(spec, env, "PENGUIN_ANTHROPIC_MODEL", "claude-sonnet-4-5");
   const provider = new AnthropicProvider({ baseUrl, apiKey, defaultModel: model,
-    ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }) });
+    ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
+    ...(spec.maxTokens === undefined ? {} : { maxTokens: spec.maxTokens }) });
   return { provider, model, baseUrl };
 };
 
@@ -182,6 +185,7 @@ export function normalizeProviderEndpoint(value: string): string {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
     throw new ConfigError("Use an HTTP or HTTPS provider URL without credentials, query, or fragment.");
   }
+  assertProviderEndpoint(url.href);
   return url.href.replace(/\/+$/, "");
 }
 
@@ -198,14 +202,14 @@ export function endpointAdapter(baseUrl: string): typeof PROVIDER_ALIASES[number
 }
 
 export function endpointProvider(baseUrl: string, model: string, apiKey?: string, adapter = endpointAdapter(baseUrl),
-  timeoutMs?: number): LlmProvider {
+  timeoutMs?: number, maxTokens?: number): LlmProvider {
   if (adapter === "anthropic") {
     if (!apiKey) throw new ConfigError("This Messages API endpoint requires an API key.");
     return new AnthropicProvider({ baseUrl, defaultModel: model, apiKey,
-      ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+      ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(maxTokens === undefined ? {} : { maxTokens }) });
   }
   return new OpenAICompatibleProvider({ id: adapter, baseUrl, defaultModel: model, apiKey,
-    ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(maxTokens === undefined ? {} : { maxTokens }) });
 }
 
 /**

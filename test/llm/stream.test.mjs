@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { OpenAICompatibleProvider } from "../../src/llm/openaiCompatible.ts";
-import { requestDeadline } from "../../src/llm/stream.ts";
+import { requestDeadline, sanitizeToolName, ToolCallProgressTracker } from "../../src/llm/stream.ts";
 
 function sse(events) {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\r\n\r\n`).join(""), {
@@ -222,4 +222,184 @@ test("non-streaming providers normalize only explicitly returned readable reason
     assert.equal(result.reasoning, "review");
     assert.doesNotMatch(JSON.stringify(result), /opaque/);
   }
+});
+
+test("onReasoningDelta streams appended reasoning without cumulative snapshots", async () => {
+  const openai = new OpenAICompatibleProvider({
+    baseUrl: "http://localhost",
+    fetchImpl: async (_url, init) => {
+      assert.equal(JSON.parse(init.body).stream, true);
+      return sse([
+        { choices: [{ delta: { reasoning_content: "First " } }] },
+        { choices: [{ delta: { reasoning_content: "check" } }] },
+        { choices: [{ delta: { content: "Done" }, finish_reason: "stop" }] },
+      ]);
+    },
+  });
+  const deltas = [];
+  const result = await openai.chat({ messages: [], onReasoningDelta: (delta) => deltas.push(delta) });
+  assert.deepEqual(deltas, ["First ", "check"]);
+  assert.equal(result.reasoning, "First check");
+  assert.equal(result.content, "Done");
+
+  const anthropic = new AnthropicProvider({
+    apiKey: "fixture",
+    fetchImpl: async () => sse([
+      { type: "message_start", message: { usage: { input_tokens: 1 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "One " } },
+      { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "step" } },
+      { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 1, delta: { text: "An" } },
+      { type: "content_block_delta", index: 1, delta: { text: "swer" } },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } },
+      { type: "message_stop" },
+    ]),
+  });
+  const thoughts = [];
+  const snapshots = [];
+  const both = await anthropic.chat({ messages: [{ role: "user", content: "Hi" }],
+    onReasoningDelta: (delta) => thoughts.push(delta), onReasoning: (text) => snapshots.push(text) });
+  assert.deepEqual(thoughts, ["One ", "step"]);
+  assert.deepEqual(snapshots, ["One ", "One step"]);
+  assert.equal(both.reasoning, "One step");
+  assert.equal(both.content, "Answer");
+});
+
+test("tool argument streaming reports throttled, redacted tool_args progress", async () => {
+  const content = "z".repeat(4096);
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "http://localhost",
+    fetchImpl: async () => sse([
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: "w", function: { name: "writeFile", arguments: '{"path":"keys/sk-abcdefghijklmnop.txt","content":"' } }] } }] },
+      ...Array.from({ length: 20 }, () => ({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: content } }] } }] })),
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"}' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 1, id: "b", function: { name: "bash", arguments: '{"command":"echo sk-abcdefghijklmnop"}' } }] } }] },
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ]),
+  });
+  const statuses = [];
+  const result = await provider.chat({ messages: [], onDelta: () => {}, onStatus: (status) => statuses.push(status) });
+  assert.equal(result.toolCalls[0].args.content.length, content.length * 20);
+  const progress = statuses.filter(({ phase }) => phase === "tool_args");
+  assert.ok(progress.length >= 2 && progress.length < 10, `expected throttled progress, got ${progress.length}`);
+  assert.deepEqual(progress[0], { phase: "tool_args", attempt: 1, maxAttempts: 6, toolName: "writeFile",
+    target: "keys/[redacted].txt", bytes: progress[0].bytes, elapsedMs: progress[0].elapsedMs });
+  assert.ok(progress[0].bytes > 0);
+  const bash = progress.at(-1);
+  assert.equal(bash.toolName, "bash");
+  assert.equal(bash.target, undefined);
+  assert.doesNotMatch(JSON.stringify(statuses), /sk-abcdefghijklmnop|echo/);
+});
+
+test("tool_args progress does not count as visible output, so a dropped stream is retried", async () => {
+  let attempts = 0;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "http://localhost",
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      attempts++;
+      const call = { index: 0, id: "w", function: { name: "writeFile", arguments: '{"path":"a.txt","content":"partial' } };
+      return attempts === 1
+        ? sse([{ choices: [{ delta: { tool_calls: [call] } }] }])
+        : sse([
+          { choices: [{ delta: { tool_calls: [{ ...call, function: { ...call.function, arguments: '{"path":"a.txt","content":"full"}' } }] } }] },
+          { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+        ]);
+    },
+  });
+  const statuses = [];
+  const result = await provider.chat({ messages: [], onDelta: () => {}, onStatus: (status) => statuses.push(status) });
+  assert.equal(attempts, 2);
+  assert.deepEqual(result.toolCalls[0].args, { path: "a.txt", content: "full" });
+  assert.deepEqual(statuses.map(({ phase, attempt }) => [phase, attempt]),
+    [["request", 1], ["tool_args", 1], ["retry", 1], ["request", 2], ["tool_args", 2]]);
+});
+
+test("Anthropic tool_use input streams report tool_args progress", async () => {
+  const provider = new AnthropicProvider({
+    apiKey: "fixture",
+    fetchImpl: async () => sse([
+      { type: "message_start", message: { usage: { input_tokens: 1 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t", name: "editFile", input: {} } },
+      { type: "content_block_delta", index: 0, delta: { partial_json: '{"path":"src/\\u0007a.ts",' } },
+      { type: "content_block_delta", index: 0, delta: { partial_json: '"old":"x","new":"y"}' } },
+      { type: "message_delta", delta: { stop_reason: "tool_use" } },
+      { type: "message_stop" },
+    ]),
+  });
+  const statuses = [];
+  const result = await provider.chat({ messages: [{ role: "user", content: "Edit" }], onDelta: () => {},
+    onStatus: (status) => statuses.push(status) });
+  assert.deepEqual(result.toolCalls[0].args, { path: "src/\u0007a.ts", old: "x", new: "y" });
+  const [first] = statuses.filter(({ phase }) => phase === "tool_args");
+  assert.equal(first.toolName, "editFile");
+  assert.equal(first.target, "src/a.ts");
+});
+
+test("ToolCallProgressTracker throttles by time, bursts and call switches and sanitizes names", () => {
+  let now = 1000;
+  const statuses = [];
+  const tracker = new ToolCallProgressTracker({ onStatus: (status) => statuses.push(status), attempt: 2, maxAttempts: 3, now: () => now });
+  tracker.track(0, "", "{");
+  assert.equal(statuses.length, 0, "no name yet");
+  tracker.track(0, "write\u0000File", '"path":"a.txt"');
+  assert.equal(statuses.length, 1);
+  now += 50;
+  tracker.track(0, undefined, "x".repeat(100));
+  assert.equal(statuses.length, 1, "throttled");
+  now += 60;
+  tracker.track(0, undefined, "é".repeat(5000));
+  assert.equal(statuses.length, 2, "8 KiB burst after 100 ms");
+  assert.equal(statuses[1].bytes, 1 + 14 + 100 + 10000);
+  now += 10;
+  tracker.track(1, "n".repeat(200), "{}");
+  assert.equal(statuses.length, 3, "a new call reports at once");
+  assert.equal(statuses[2].toolName.length, 80);
+  now += 10;
+  tracker.track(0, undefined, "y");
+  assert.equal(statuses.length, 4, "switching back reports too");
+  now += 300;
+  tracker.track(0, undefined, "y");
+  assert.equal(statuses.length, 5, "250 ms elapsed");
+  assert.deepEqual(statuses[0], { phase: "tool_args", attempt: 2, maxAttempts: 3, toolName: "writeFile", bytes: 15, elapsedMs: 0 });
+  assert.equal(statuses[4].elapsedMs, 430);
+});
+
+test("ToolCallProgressTracker rate-limits alternating switches, caps tracked keys, redacts names and handles split names", async () => {
+  const now = 1000;
+  const flooded = [];
+  const flood = new ToolCallProgressTracker({ onStatus: (status) => flooded.push(status), attempt: 1, maxAttempts: 1, now: () => now });
+  for (let i = 0; i < 1000; i++) flood.track(i % 2, i < 2 ? "bash" : undefined, "a");
+  assert.ok(flooded.length <= 5, `expected bounded switches in same ms, got ${flooded.length}`);
+
+  const manyKeys = [];
+  const many = new ToolCallProgressTracker({ onStatus: (status) => manyKeys.push(status), attempt: 1, maxAttempts: 1, now: () => now });
+  for (let i = 0; i < 100; i++) many.track(i, "bash", "{}");
+  assert.ok(manyKeys.length <= 5, `expected bounded new-key burst in same ms, got ${manyKeys.length}`);
+
+  // Split tool name still extracts target once completed, and toolName redacts static secrets.
+  let splitNow = 1000;
+  const split = [];
+  const splitTracker = new ToolCallProgressTracker({ onStatus: (status) => split.push(status), attempt: 1, maxAttempts: 1, now: () => splitNow });
+  splitTracker.track(0, "write", '{"path":"src/index.ts",');
+  splitNow += 300;
+  splitTracker.track(0, "writeFile", '"content":"ok"}');
+  assert.equal(split.at(-1).toolName, "writeFile");
+  assert.equal(split.at(-1).target, "src/index.ts");
+  assert.doesNotMatch(sanitizeToolName("tool sk-abcdefghijklmnop token=secretvalue"), /sk-abcdefgh|secretvalue/);
+
+  // Anthropic content_block_start with type:"text" omitting initial text field does not prepend "undefined".
+  const anthropic = new AnthropicProvider({
+    apiKey: "fixture",
+    fetchImpl: async () => sse([
+      { type: "message_start", message: { usage: { input_tokens: 1 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "text" } },
+      { type: "content_block_delta", index: 0, delta: { text: "Clean" } },
+      { type: "content_block_delta", index: 0, delta: { text: " output" } },
+      { type: "message_delta", delta: { stop_reason: "end_turn" } },
+      { type: "message_stop" },
+    ]),
+  });
+  const result = await anthropic.chat({ messages: [{ role: "user", content: "Hi" }], onDelta: () => {} });
+  assert.equal(result.content, "Clean output");
 });

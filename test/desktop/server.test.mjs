@@ -274,7 +274,14 @@ test("desktop plugin APIs install, grant, enable, and uninstall local plugins", 
   const contributed = (await commands()).find(({ name }) => name === "small-change");
   assert.equal(contributed.skillId, "ponytail");
   assert.equal(contributed.pluginId, "local-sample");
-  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible", "base-url": await testProvider(t) } });
+  // The provider endpoint receives credentials, so a run cannot redirect it.
+  const redirected = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible", "base-url": "http://127.0.0.1:9/v1" } });
+  assert.equal(redirected.status, 400);
+  assert.equal((await redirected.json()).code, "forbidden_option");
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
+  }));
+  const run = await send("/api/run", "POST", { prompt: "/small-change say hello", options: { provider: "openai-compatible" } });
   assert.equal(run.status, 200);
   const messages = (await run.text()).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(messages.find(({ type, data }) => type === "message" && data.role === "user").data.command,
@@ -370,13 +377,154 @@ test("permission presets persist per chat and are projected into bootstrap", asy
   const boot = await (await send("/api/bootstrap")).json();
   assert.equal(boot.preferences.defaults.permissionPreset, "custom");
   const created = await (await send("/api/sessions", "POST", { title: "Permissions", model: "fixture", projectId: boot.projectId })).json();
-  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" })).status, 200);
+  // Full Access needs an explicit confirmation on every route that enables it.
+  const unconfirmed = await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" });
+  assert.equal(unconfirmed.status, 400);
+  assert.equal((await unconfirmed.json()).code, "full_access_unconfirmed");
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, undefined);
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access", confirmFullAccess: true })).status, 200);
   assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "full-access");
+  // Re-saving a chat that already uses Full Access needs no new confirmation.
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "full-access" })).status, 200);
+  assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "workspace-write" })).status, 200);
   assert.equal((await send(`/api/sessions/${created.id}/permission`, "PATCH", { preset: "nope" })).status, 400);
 
-  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
+  const unconfirmedDefault = await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" });
+  assert.equal(unconfirmedDefault.status, 400);
+  assert.equal((await unconfirmedDefault.json()).code, "full_access_unconfirmed");
+  assert.equal((await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "off" })).status, 400);
+  assert.ok(!saved.some((update) => update.preset === "full-access" || update.sandbox === "off"));
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access", confirmFullAccess: true })).status, 200);
   assert.ok(saved.some((update) => update.kind === "permissionPreset" && update.preset === "full-access"));
   assert.equal((await (await send("/api/bootstrap")).json()).preferences.defaults.permissionPreset, "full-access");
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
+});
+
+test("custom over a sandbox-off fallback is Full Access and needs confirmation on every route", { timeout: 15_000 }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-custom-off-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(temp, "state");
+  const workspace = join(temp, "project");
+  await mkdir(workspace);
+  await mkdir(process.env.PENGUIN_HOME);
+  await writeFile(join(process.env.PENGUIN_HOME, "penguin.json"), JSON.stringify({
+    version: 1, model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await testProvider(t) },
+  }));
+  // The explicit preset is sandboxed, but the desktop sandbox default is off:
+  // choosing `custom` would silently drop the sandbox.
+  const prefs = { defaults: { permission: "default", sandbox: "off", permissionPreset: "workspace-write" } };
+  const saved = [];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => structuredClone(prefs),
+      async save(update) {
+        saved.push(update);
+        if (update.kind === "permissionPreset") prefs.defaults.permissionPreset = update.preset;
+        if (update.kind === "desktopSandbox") prefs.defaults.sandbox = update.sandbox;
+      },
+      key: async () => undefined,
+      keyStorage: () => false,
+      mcpAuthToken: async () => undefined,
+    },
+  });
+  t.after(async () => {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", body) => fetch(origin + path, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const rejected = async (response) => {
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "full_access_unconfirmed");
+  };
+  const drain = async (response) => {
+    assert.equal(response.status, 200);
+    return (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+  };
+
+  const settingsSandbox = async () => (await (await send("/api/runtime/settings")).json()).sandbox;
+  assert.equal((await settingsSandbox()).isFullAccess, false);
+  assert.equal((await settingsSandbox()).permissionPreset, "workspace-write");
+  assert.equal((await settingsSandbox()).customSandbox, "off");
+
+  const boot = await (await send("/api/bootstrap")).json();
+  assert.deepEqual([boot.defaults.sandbox, boot.defaults.customSandbox], ["workspace-write", "off"]);
+  const created = await (await send("/api/sessions", "POST", { title: "Custom", projectId: boot.projectId })).json();
+  const permission = `/api/sessions/${created.id}/permission`;
+  await rejected(await send(permission, "PATCH", { preset: "custom" }));
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, undefined);
+
+  // POST /api/run: any requested preset resolving to Full Access (even narrowed by
+  // /plan, which would otherwise persist `custom`) is rejected unless confirmed;
+  // an already-restricted preset still runs `/plan` without confirmation.
+  await rejected(await send("/api/run", "POST", { prompt: "Go", session: created.id, projectId: boot.projectId, permissionPreset: "custom" }));
+  await rejected(await send("/api/run", "POST", { prompt: "/plan Go", session: created.id, projectId: boot.projectId,
+    permissionPreset: "custom" }));
+  const planned = await drain(await send("/api/run", "POST", { prompt: "/plan Go", session: created.id, projectId: boot.projectId,
+    permissionPreset: "workspace-write" }));
+  assert.ok(!planned.some(({ type }) => type === "error"), JSON.stringify(planned));
+  const confirmedRun = await drain(await send("/api/run", "POST", { prompt: "Go", session: created.id, projectId: boot.projectId,
+    permissionPreset: "custom", confirmFullAccess: true }));
+  assert.ok(!confirmedRun.some(({ type }) => type === "error"), JSON.stringify(confirmedRun));
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "custom");
+  // The chat already runs without a sandbox: staying there needs no new confirmation.
+  assert.equal((await send(permission, "PATCH", { preset: "full-access" })).status, 200);
+  assert.equal((await send(permission, "PATCH", { preset: "workspace-write" })).status, 200);
+  await rejected(await send(permission, "PATCH", { preset: "custom" }));
+  assert.equal((await send(permission, "PATCH", { preset: "custom", confirmFullAccess: true })).status, 200);
+  assert.equal((await (await send(`/api/sessions/${created.id}`)).json()).settings.permissionPreset, "custom");
+
+  // Saved defaults: `custom` with the desktop sandbox off is Full Access too.
+  await rejected(await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "custom" }));
+  assert.ok(!saved.some(({ kind }) => kind === "permissionPreset"));
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "read-only" })).status, 200);
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "custom", confirmFullAccess: true })).status, 200);
+  assert.equal(prefs.defaults.permissionPreset, "custom");
+  assert.equal((await settingsSandbox()).isFullAccess, true);
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "full-access" })).status, 200);
+  assert.equal((await send("/api/preferences", "PUT", { kind: "permissionPreset", preset: "custom" })).status, 200);
+  // Restoring the sandbox needs nothing; removing it again from `custom` does.
+  assert.equal((await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "workspace-write" })).status, 200);
+  assert.equal((await settingsSandbox()).isFullAccess, false);
+  await rejected(await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "off" }));
+  assert.equal(prefs.defaults.sandbox, "workspace-write");
+  assert.equal((await send("/api/preferences", "PUT", { kind: "desktopSandbox", sandbox: "off", confirmFullAccess: true })).status, 200);
+  assert.equal((await settingsSandbox()).isFullAccess, true);
+
+  // Legacy defaults.sandbox: "off" never overrides a restricted preset when
+  // permissionPreset is omitted on /api/run or /api/tool.
+  prefs.defaults.permissionPreset = "read-only";
+  prefs.defaults.sandbox = "off";
+  const roRun = await drain(await send("/api/run", "POST", { prompt: "Hi", projectId: boot.projectId }));
+  assert.equal(roRun.find(({ type }) => type === "started").data.policy, "read-only");
+  const roTool = await drain(await send("/api/tool", "POST", {
+    projectId: boot.projectId, name: "writeFile", args: { path: "blocked.txt", content: "x" },
+  }));
+  assert.match(roTool.find(({ type }) => type === "tool_result").data.content, /read-only/i);
+
+  // PATCH /api/runtime/settings rejects sandbox.mode: "off" unless confirmed.
+  await rejected(await send("/api/runtime/settings", "PATCH", { sandbox: { mode: "off" } }));
+  assert.equal((await settingsSandbox()).effectiveMode, "read-only");
+  assert.equal((await send("/api/runtime/settings", "PATCH", { sandbox: { mode: "off" }, confirmFullAccess: true })).status, 200);
+  const diskConfig = JSON.parse(await readFile(join(process.env.PENGUIN_HOME, "penguin.json"), "utf8"));
+  assert.equal(diskConfig.sandbox.mode, "off");
+
+  // Legacy PUT /api/preferences kind: "defaults" cannot silently drop plan protection over sandbox: "off".
+  delete prefs.defaults.permissionPreset;
+  prefs.defaults.permission = "plan";
+  await rejected(await send("/api/preferences", "PUT", { kind: "defaults", permission: "bypass", maxTurns: "25", autoContinue: "0" }));
+  assert.equal((await send("/api/preferences", "PUT", {
+    kind: "defaults", permission: "bypass", maxTurns: "25", autoContinue: "0", confirmFullAccess: true,
+  })).status, 200);
 });
 
 test("desktop bootstrap exposes MCP credential metadata without the stored value", async (t) => {
@@ -408,7 +556,7 @@ test("desktop bootstrap exposes MCP credential metadata without the stored value
     assert.deepEqual(boot.mcp.find((server) => server.name === "testRemote"), {
       name: "testRemote", transport: "http", url: "https://example.test/mcp", authType: "bearer",
       oauth: true, oauthStatus: "disconnected", oauthScopes: [],
-      hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, credentialSource: "keyring",
+      hasAuth: true, disabled: false, custom: true, shareWithAntigravity: false, shareWithRuntimes: [], credentialSource: "keyring",
       // A store without mcpScopes keeps the legacy, workspace-bound default.
       scope: "project", enabledInProject: true,
     });
@@ -643,3 +791,200 @@ test("projects keep sources and chats while metadata can be renamed and deleted"
   assert.equal((await (await send(`/api/sessions?projectId=${project.id}`)).json()).length, 1);
   assert.equal((await (await send(`/api/sessions/${session.id}`)).json()).attachments.length, 1);
 });
+
+/** An OpenAI-compatible provider that answers with `respond(messages)` ({ content } or { call: [name, args] }). */
+async function scriptedProvider(t, respond) {
+  const { createServer } = await import("node:http");
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+    const reply = respond(messages);
+    const message = reply.call
+      ? { content: "", tool_calls: [{ id: `call-${++calls}`, type: "function", function: { name: reply.call[0], arguments: JSON.stringify(reply.call[1]) } }] }
+      : { content: reply.content };
+    response.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ choices: [{ message, finish_reason: reply.call ? "tool_calls" : "stop" }] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  return `http://127.0.0.1:${server.address().port}/v1`;
+}
+
+/** Tool results after the latest user message. */
+function toolResults(messages) {
+  const last = messages.findLastIndex((message) => message.role === "user");
+  return messages.slice(last + 1).filter((message) => message.role === "tool");
+}
+
+async function desktopFixture(t, { config, peer, preferences } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "penguin-desktop-run-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const bin = join(root, "bin");
+  await Promise.all([mkdir(home), mkdir(workspace), mkdir(bin)]);
+  const old = { PATH: process.env.PATH, PENGUIN_HOME: process.env.PENGUIN_HOME };
+  Object.assign(process.env, { PATH: `${bin}:${old.PATH}`, PENGUIN_HOME: home });
+  t.after(async () => {
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { force: true, recursive: true });
+  });
+  if (peer) {
+    await writeFile(join(root, "peer.mjs"), peer);
+    await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${join(root, "codex.log")}" "$@"\n`,
+      { mode: 0o700 });
+  }
+  // `mcp` entries are desktop-stored servers (their credentials live in the desktop store).
+  const { mcp, ...saved } = await config(workspace);
+  await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, ...saved }));
+  const projects = [{ id: "fixture", workspace, name: "Fixture", sources: [] }];
+  const { url, server } = await startDesktop({ cwd: workspace,
+    preferences: { get: () => ({ projects, activeProjectId: "fixture", ...(mcp ? { mcp } : {}) }), ...preferences } });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const send = (path, body) => fetch(origin + path, { method: "POST", body: JSON.stringify(body),
+    headers: { Origin: origin, "Content-Type": "application/json", "X-Penguin-Token": hash.slice(1) } });
+  const run = async (input, onEvent = async () => {}) => {
+    const response = await send("/api/run", input);
+    assert.equal(response.status, 200, response.status === 200 ? undefined : await response.text());
+    const events = [];
+    let buffer = "";
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines.filter(Boolean)) {
+        const event = JSON.parse(line);
+        events.push(event);
+        await onEvent(event);
+      }
+    }
+    assert.equal(events.at(-1).type, "finished", JSON.stringify(events));
+    return events;
+  };
+  return { root, workspace, send, run };
+}
+
+test("\"allow for this run\" approvals are remembered in memory for the run only", { timeout: 20_000 }, async (t) => {
+  const { workspace, send, run } = await desktopFixture(t, { config: async () => ({
+    model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await scriptedProvider(t, (messages) => {
+      const done = toolResults(messages).length;
+      if (done === 0) return { call: ["writeFile", { path: "one.txt", content: "1" }] };
+      if (done === 1) return { call: ["writeFile", { path: "two.txt", content: "2" }] };
+      return { content: "written" };
+    }) },
+  }) });
+  const approvals = [];
+  await run({ projectId: "fixture", prompt: "write twice" }, async (event) => {
+    if (event.type !== "approval") return;
+    approvals.push(event.data);
+    assert.equal((await send("/api/approval", { id: event.data.id, allow: true, remember: true })).status, 200);
+  });
+  assert.deepEqual(approvals.map(({ tool, canRemember }) => [tool, canRemember]), [["writeFile", true]]);
+  assert.equal(await readFile(join(workspace, "one.txt"), "utf8"), "1");
+  assert.equal(await readFile(join(workspace, "two.txt"), "utf8"), "2");
+
+  // A new run starts without remembered approvals; a plain "allow" is not remembered.
+  approvals.length = 0;
+  await run({ projectId: "fixture", prompt: "write twice" }, async (event) => {
+    if (event.type !== "approval") return;
+    approvals.push(event.data);
+    await send("/api/approval", { id: event.data.id, allow: true });
+  });
+  assert.equal(approvals.length, 2);
+});
+
+// A Codex App Server that delegates to a Penguin model when the prompt asks for it.
+const delegatingCodex = `import process from "node:process";
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const log = process.argv.find((arg) => arg.startsWith("--log=")).slice(6);
+const emit = (message) => console.log(JSON.stringify(message));
+const threadId = "codex-thread";
+const done = () => emit({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", status: "completed" } } });
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === "initialize") emit({ id, result: {} });
+  else if (method === "account/read") emit({ id, result: { account: { type: "chatgpt" } } });
+  else if (method === "model/list") emit({ id, result: { data: [{ model: "fixture-codex", displayName: "Fixture", isDefault: true,
+    supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
+  else if (method === "thread/start") emit({ id, result: { thread: { id: threadId }, model: "fixture-codex", sandbox: { type: "workspaceWrite" } } });
+  else if (method === "turn/start") {
+    emit({ id, result: { turn: { id: "turn-1" } } });
+    emit({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+    if (params.input[0].text.includes("delegate")) {
+      emit({ id: "delegate-1", method: "item/tool/call", params: { threadId, turnId: "turn-1", callId: "call-1", tool: "delegate_task",
+        arguments: { task: "Echo the token", target: { runtime: "penguin", provider: "openai-compatible", model: "fixture-model" } } } });
+    } else done();
+  } else if (id === "delegate-1" && !method) {
+    appendFileSync(log, JSON.stringify(result) + "\\n");
+    done();
+  } else if (id !== undefined && method) emit({ id, result: {} });
+}
+`;
+
+test("Penguin delegates of an external lead connect the run's local MCP servers lazily, redact them and close them with the run",
+  { timeout: 30_000 }, async (t) => {
+    const secret = "fixture-mcp-token-4f1d2c";
+    // The MCP server holds a socket open while it lives (it may run in a sandbox with its own PIDs).
+    const { createServer: createTcpServer } = await import("node:net");
+    const lifecycle = [];
+    const watcher = createTcpServer((socket) => {
+      lifecycle.push("start");
+      socket.on("close", () => lifecycle.push("exit"));
+      socket.resume();
+    });
+    watcher.listen(0, "127.0.0.1");
+    await once(watcher, "listening");
+    t.after(() => new Promise((resolve) => { watcher.close(resolve); }));
+    const { root, run } = await desktopFixture(t, {
+      peer: delegatingCodex,
+      preferences: { mcpAuthToken: async (name) => name === "fixture" ? secret : undefined },
+      config: async (workspace) => {
+        await copyFile(fileURLToPath(new URL("../mcp/fakeServer.mjs", import.meta.url)), join(workspace, "mcp-fixture.mjs"));
+        await writeFile(join(workspace, "mcp-wrapper.mjs"), `import { connect } from "node:net";
+connect(${watcher.address().port}, "127.0.0.1").on("error", () => {});
+await import("./mcp-fixture.mjs");
+`);
+        return {
+          model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await scriptedProvider(t, (messages) => {
+            const [result] = toolResults(messages);
+            return result ? { content: `echo: ${result.content}` } : { call: ["mcp__fixture__echo", {}] };
+          }) },
+          mcp: { fixture: { transport: "stdio", command: process.execPath,
+            args: [join(workspace, "mcp-wrapper.mjs"), "--echo-env=FIXTURE_TOKEN"], authEnv: "FIXTURE_TOKEN", authToken: "stored" } },
+        };
+      },
+    });
+    const turn = { projectId: "fixture", runtime: "codex", permissionPreset: "workspace-write",
+      runtimeSelection: { model: "fixture-codex", effort: "low" } };
+
+    const plain = await run({ ...turn, prompt: "Just answer" });
+    assert.equal(plain.at(-1).data.code, 0, JSON.stringify(plain));
+    assert.deepEqual(lifecycle, [], "no delegation, no MCP connection");
+
+    const events = await run({ ...turn, prompt: "Please delegate this" });
+    assert.equal(events.at(-1).data.code, 0, JSON.stringify(events));
+    assert.ok(!events.some(({ type }) => type === "approval"), "the Workspace Write preset needs no prompt inside its sandbox");
+    const [delegated] = (await readFile(join(root, "codex.log"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(delegated.success, true, JSON.stringify(delegated));
+    const output = JSON.parse(delegated.contentItems[0].text);
+    assert.equal(output.status, "completed", JSON.stringify(output));
+    assert.match(output.output, /^echo: .*\[redacted\]/);
+    assert.ok(!JSON.stringify({ events, delegated }).includes(secret), "the MCP credential never leaves the server");
+    // The run closed the delegate MCP connection when it ended.
+    for (let attempt = 0; attempt < 60 && !lifecycle.includes("exit"); attempt++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(lifecycle, ["start", "exit"]);
+
+    // Narrowing an external run via options.sandbox narrows its policy and blocks delegate MCP connections.
+    lifecycle.length = 0;
+    const { permissionPreset: _preset, ...baseTurn } = turn;
+    const narrowed = await run({ ...baseTurn, options: { sandbox: "read-only" }, prompt: "Please delegate this" });
+    assert.equal(narrowed.find(({ type }) => type === "started").data.policy, "read-only");
+    assert.deepEqual(lifecycle, [], "read-only sandbox prevents delegate MCP connection");
+  });

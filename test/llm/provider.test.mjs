@@ -716,3 +716,80 @@ test("Anthropic sends attachment images as vision blocks and leaves other source
     { type: "image", source: { type: "base64", media_type: "image/png", data: png } },
   ] }]);
 });
+
+test("maxTokens is omitted by default, configurable, overridable per request and range-checked", async () => {
+  const bodies = [];
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify(completion("ok")), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const messages = [{ role: "user", content: "hi" }];
+  await new OpenAICompatibleProvider({ baseUrl: "http://127.0.0.1:9/v1", fetchImpl }).chat({ messages });
+  assert.ok(!Object.hasOwn(bodies.at(-1), "max_tokens"));
+  assert.ok(!Object.hasOwn(bodies.at(-1), "max_completion_tokens"));
+
+  const gateway = new OpenAICompatibleProvider({ baseUrl: "http://127.0.0.1:9/v1", fetchImpl, maxTokens: 2048 });
+  await gateway.chat({ messages });
+  assert.equal(bodies.at(-1).max_tokens, 2048);
+  await gateway.chat({ messages, maxTokens: 64 });
+  assert.equal(bodies.at(-1).max_tokens, 64);
+  // Only OpenAI reasoning-era models take max_completion_tokens.
+  await gateway.chat({ messages, model: "gpt-5-mini" });
+  assert.equal(bodies.at(-1).max_tokens, 2048);
+
+  const openai = new OpenAICompatibleProvider({ id: "openai", baseUrl: "http://127.0.0.1:9/v1", fetchImpl, maxTokens: 4096 });
+  await openai.chat({ messages, model: "gpt-5-mini" });
+  assert.equal(bodies.at(-1).max_completion_tokens, 4096);
+  assert.ok(!Object.hasOwn(bodies.at(-1), "max_tokens"));
+  await openai.chat({ messages, model: "o3" });
+  assert.equal(bodies.at(-1).max_completion_tokens, 4096);
+  await openai.chat({ messages, model: "gpt-4o-mini" });
+  assert.equal(bodies.at(-1).max_tokens, 4096);
+  assert.ok(!Object.hasOwn(bodies.at(-1), "max_completion_tokens"));
+  await openai.chat({ messages, model: "gpt-4o-mini", maxTokens: 1_000_000 });
+  assert.equal(bodies.at(-1).max_tokens, 1_000_000);
+
+  for (const invalid of [0, -1, 1.5, 1_000_001, Number.NaN, Number.POSITIVE_INFINITY, "100"]) {
+    assert.throws(() => new OpenAICompatibleProvider({ baseUrl: "http://127.0.0.1:9/v1", fetchImpl, maxTokens: invalid }), /maxTokens/);
+    assert.throws(() => new AnthropicProvider({ apiKey: "k", fetchImpl, maxTokens: invalid }), /maxTokens/);
+    await assert.rejects(gateway.chat({ messages, maxTokens: invalid }), /maxTokens/);
+  }
+  await assert.rejects(gateway.chat({ messages, maxTokens: null }), /maxTokens/);
+
+  const anthropicFetch = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }], stop_reason: "end_turn" }),
+      { status: 200, headers: { "content-type": "application/json" } });
+  };
+  await new AnthropicProvider({ apiKey: "k", fetchImpl: anthropicFetch }).chat({ messages });
+  assert.equal(bodies.at(-1).max_tokens, 16_384);
+  const anthropic = new AnthropicProvider({ apiKey: "k", fetchImpl: anthropicFetch, maxTokens: 32_000 });
+  await anthropic.chat({ messages });
+  assert.equal(bodies.at(-1).max_tokens, 32_000);
+  await anthropic.chat({ messages, maxTokens: 500 });
+  assert.equal(bodies.at(-1).max_tokens, 500);
+  await assert.rejects(anthropic.chat({ messages, maxTokens: 0 }), /maxTokens/);
+});
+
+test("registry forwards a configured maxTokens to the provider", async () => {
+  const { provider } = await createConfiguredProvider({ provider: "ollama", baseUrl: "http://127.0.0.1:9/v1", maxTokens: 777 }, {});
+  let body;
+  provider.fetchImpl = async (_url, init) => {
+    body = JSON.parse(init.body);
+    return new Response(JSON.stringify(completion("ok")), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  await provider.chat({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(body.max_tokens, 777);
+});
+
+test("onStatus alone does not switch a request to streaming", async () => {
+  let body;
+  const provider = new OpenAICompatibleProvider({ baseUrl: "http://127.0.0.1:9/v1", fetchImpl: async (_url, init) => {
+    body = JSON.parse(init.body);
+    return new Response(JSON.stringify(completion("ok")), { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  await provider.chat({ messages: [{ role: "user", content: "hi" }], onStatus: () => {} });
+  assert.ok(!Object.hasOwn(body, "stream"));
+  await provider.chat({ messages: [{ role: "user", content: "hi" }], onReasoningDelta: () => {} });
+  assert.equal(body.stream, true);
+});

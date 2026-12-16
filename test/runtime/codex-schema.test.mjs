@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { codexRuntime } from "../../src/runtime/codex.ts";
 import { codexRequest } from "../../src/runtime/codex-interactions.ts";
+import { ORCHESTRATOR_TOOL_SPECS } from "../../src/runtime/orchestrator-tools.ts";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -19,6 +20,8 @@ test("the Codex adapter uses methods and fields present in the official App Serv
     const directory = await mkdtemp(join(tmpdir(), "penguin-codex-schema-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
     await execFileAsync("codex", ["app-server", "generate-ts", "--out", directory]);
+    const experimental = join(directory, "experimental");
+    await execFileAsync("codex", ["app-server", "generate-ts", "--experimental", "--out", experimental]);
     const read = (file) => readFile(join(directory, file), "utf8");
 
     // Check serialized adapter messages against generated vendor types, including
@@ -90,4 +93,117 @@ test("the Codex adapter uses methods and fields present in the official App Serv
     }
     assert.match(await read("v2/FileChangeRequestApprovalParams.ts"), /grantRoot/);
     assert.match(await read("v2/Model.ts"), /supportedReasoningEfforts/);
+
+    // Delegation uses experimental dynamic tools; check them against the experimental schema.
+    const readExperimental = (file) => readFile(join(experimental, file), "utf8");
+    assert.match(await readExperimental("v2/ThreadStartParams.ts"), /\bdynamicTools\b/);
+    assert.match(await readExperimental("InitializeCapabilities.ts"), /\bexperimentalApi\b/);
+    assert.ok((await readExperimental("ServerRequest.ts")).includes("item/tool/call"));
+    for (const field of ["callId", "threadId", "turnId", "tool", "arguments", "namespace"]) {
+      assert.match(await readExperimental("v2/DynamicToolCallParams.ts"), new RegExp(`\\b${field}\\b`), `DynamicToolCallParams.${field}`);
+    }
+    const dynamicCheck = [
+      `const spec: import("./v2/DynamicToolSpec").DynamicToolSpec = ${JSON.stringify({ type: "function",
+        name: ORCHESTRATOR_TOOL_SPECS[1].name, description: ORCHESTRATOR_TOOL_SPECS[1].description,
+        inputSchema: ORCHESTRATOR_TOOL_SPECS[1].inputSchema })};`,
+      `const response: import("./v2/DynamicToolCallResponse").DynamicToolCallResponse = ${JSON.stringify(
+        await codexRequest({ ...turn, orchestrator: { capabilities: async () => ({ runtimes: [] }), delegate: async () => ({}) } },
+          "item/tool/call", { tool: "orchestrator_capabilities", arguments: {} }, true, new Map()))};`,
+    ].join("\n");
+    await writeFile(join(experimental, "check.ts"), dynamicCheck);
+    await execFileAsync(process.execPath, [compiler, "--strict", "--noEmit", "--skipLibCheck", "--target", "es2022",
+      "--moduleResolution", "bundler", "check.ts"], { cwd: experimental }).catch((error) => assert.fail(error.stdout || error.message));
   });
+
+async function codexFixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), "penguin-codex-tools-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const peer = fileURLToPath(new URL("./peer.mjs", import.meta.url));
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o700 });
+  const old = process.env.PATH;
+  process.env.PATH = bin + ":" + old;
+  t.after(() => { process.env.PATH = old; });
+  return directory;
+}
+
+const codexTurn = (cwd, prompt, extra = {}) => ({ cwd, policy: "read-only", prompt, attachments: [], signal: AbortSignal.timeout(8000),
+  onThread: async () => {}, onSteer() {}, onEvent() {}, canEdit: async () => true, approve: async () => false, ...extra });
+
+test("delegation reaches Codex as dynamic tools that only run for the active turn", async (t) => {
+  const cwd = await codexFixture(t);
+  const calls = [];
+  const orchestrator = {
+    async capabilities(args) { calls.push(["capabilities", args]); return { runtimes: [{ id: "codex" }], note: "token=secret-capability" }; },
+    async delegate(args, callId) {
+      calls.push(["delegate", args, callId]);
+      if (args.task === "fail") throw new Error("delegate broke password=secret-delegate");
+      return { subagentId: "sub-1", status: "completed", output: "done" };
+    },
+  };
+  const result = await codexRuntime.run(codexTurn(cwd, "orchestrator", { orchestrator }));
+  assert.equal(result.state, "completed", result.error);
+  const [initialize] = (await readFile(join(cwd, "initialize.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(initialize.capabilities, { experimentalApi: true });
+  const [start] = (await readFile(join(cwd, "thread-start.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(start.dynamicTools.map(({ type, name }) => [type, name]),
+    [["function", "orchestrator_capabilities"], ["function", "delegate_task"]]);
+  assert.equal(start.sandbox, "read-only", "delegation does not change the session policy");
+  assert.equal(start.dynamicTools[1].inputSchema.additionalProperties, false);
+  const [input] = (await readFile(join(cwd, "orchestrator-input.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(input[0].text, "orchestrator");
+  assert.match(input.at(-1).text, /delegate_task/);
+
+  const responses = JSON.parse(await readFile(join(cwd, "tool-calls.json"), "utf8"));
+  assert.equal(responses.capabilities.success, true);
+  assert.deepEqual(JSON.parse(responses.capabilities.contentItems[0].text).runtimes, [{ id: "codex" }]);
+  assert.doesNotMatch(responses.capabilities.contentItems[0].text, /secret-capability/);
+  assert.equal(responses.delegate.success, true);
+  assert.equal(JSON.parse(responses.delegate.contentItems[0].text).output, "done");
+  assert.equal(responses.failed.success, false);
+  assert.doesNotMatch(responses.failed.contentItems[0].text, /secret-delegate/);
+  for (const name of ["namespaced", "unknown", "stale"]) {
+    assert.deepEqual(responses[name], { success: false, contentItems: [{ type: "inputText", text: "This tool is not available in this turn." }] }, name);
+  }
+  assert.deepEqual(calls.map(([kind, args, callId]) => [kind, args, callId]), [
+    ["capabilities", { search: "fixture" }, undefined],
+    ["delegate", { task: "Summarize a.txt" }, "call-delegate"],
+    ["delegate", { task: "fail" }, "call-failed"],
+  ]);
+});
+
+test("Codex turns without an orchestrator keep the stable API and refuse dynamic tool calls", async (t) => {
+  const cwd = await codexFixture(t);
+  const result = await codexRuntime.run(codexTurn(cwd, "orchestrator"));
+  assert.equal(result.state, "completed", result.error);
+  await assert.rejects(readFile(join(cwd, "initialize.jsonl")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(cwd, "thread-start.jsonl")), { code: "ENOENT" });
+  const responses = JSON.parse(await readFile(join(cwd, "tool-calls.json"), "utf8"));
+  for (const response of Object.values(responses)) assert.equal(response.success, false);
+  // A resumed thread keeps the tools it started with; resume cannot add them.
+  const resumed = await codexRuntime.run(codexTurn(cwd, "start", { threadId: "thread",
+    orchestrator: { capabilities: async () => ({}), delegate: async () => ({}) } }));
+  assert.equal(resumed.state, "completed", resumed.error);
+  await assert.rejects(readFile(join(cwd, "thread-start.jsonl")), { code: "ENOENT" });
+});
+
+test("Codex item/tool/call fails closed on non-object arguments and inactive turns", async () => {
+  let called = false;
+  const turn = codexTurn("/work", "x", {
+    orchestrator: {
+      capabilities: async () => { called = true; return { targets: [] }; },
+      delegate: async () => { called = true; return { status: "completed" }; },
+    },
+  });
+  for (const badArgs of [[], "bad", 42, true]) {
+    const cap = await codexRequest(turn, "item/tool/call", { tool: "orchestrator_capabilities", arguments: badArgs }, true, new Map());
+    assert.equal(cap.success, false);
+    assert.match(cap.contentItems[0].text, /must be an object/);
+    const del = await codexRequest(turn, "item/tool/call", { tool: "delegate_task", arguments: badArgs }, true, new Map());
+    assert.equal(del.success, false);
+  }
+  assert.equal(called, false, "invalid arguments never reach orchestrator handlers");
+  const inactive = await codexRequest(turn, "item/tool/call", { tool: "orchestrator_capabilities", arguments: {} }, false, new Map());
+  assert.equal(inactive.success, false);
+});

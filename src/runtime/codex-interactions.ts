@@ -1,6 +1,37 @@
 import path from "node:path";
 import type { RuntimeTurn } from "./agent.js";
+import { redactSecretsInString } from "../sessions/index.js";
+import { isOrchestratorTool } from "./orchestrator-tools.js";
 import { array, object, string, type RpcObject } from "./rpc.js";
+
+const TOOL_OUTPUT_LIMIT = 60_000;
+
+/**
+ * Runs a Codex dynamic tool call. Only the two orchestrator tools exist, only
+ * for the active turn, and only without a namespace; anything else fails closed.
+ */
+async function dynamicToolCall(turn: RuntimeTurn, params: RpcObject, active: boolean): Promise<RpcObject> {
+  const failure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
+  const tool = params.tool;
+  if (!active || !turn.orchestrator || params.namespace != null || !isOrchestratorTool(tool)) {
+    return failure("This tool is not available in this turn.");
+  }
+  if (params.arguments !== undefined && params.arguments !== null
+      && (typeof params.arguments !== "object" || Array.isArray(params.arguments))) {
+    return failure("Tool arguments must be an object.");
+  }
+  const args = (params.arguments ?? {}) as Record<string, unknown>;
+  try {
+    const result = tool === "delegate_task"
+      ? await turn.orchestrator.delegate(args, string(params.callId) || undefined)
+      : await turn.orchestrator.capabilities(args);
+    const text = redactSecretsInString(JSON.stringify(result) ?? "null").slice(0, TOOL_OUTPUT_LIMIT);
+    const failed = tool === "delegate_task" && object(result).status !== "completed";
+    return { success: !failed, contentItems: [{ type: "inputText", text }] };
+  } catch (error) {
+    return failure(redactSecretsInString(error instanceof Error ? error.message : String(error)).slice(0, 1000));
+  }
+}
 
 async function scopedPermissions(turn: RuntimeTurn, params: RpcObject) {
   const requested = object(params.permissions);
@@ -55,24 +86,26 @@ export async function codexRequest(turn: RuntimeTurn, method: string, params: Rp
           status: "declined", output: "This command requires execution outside the selected sandbox." });
         return decision(false);
       }
-      return decision(await approve("Codex command", { command: params.command, cwd: params.cwd, kind: params.kind,
-        network: params.networkApprovalContext }, string(params.reason) || "Allow this command outside the sandbox?"));
+      // Full Access has no sandbox to step outside of, so the user already chose this.
+      return decision(true);
     }
     case "item/fileChange/requestApproval": {
       const targets = files.get(string(params.itemId));
       if (!active || params.grantRoot != null || turn.policy === "read-only" || !targets?.length) return decision(false);
-      if (turn.policy !== "full-access") {
-        for (const target of targets) {
-          const relative = path.relative(turn.cwd, path.resolve(turn.cwd, target));
-          if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !await turn.canEdit(target)) {
-            return decision(false);
-          }
+      // Full Access chose no file boundary: accept without a second prompt.
+      if (turn.policy === "full-access") return decision(true);
+      for (const target of targets) {
+        const relative = path.relative(turn.cwd, path.resolve(turn.cwd, target));
+        if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !await turn.canEdit(target)) {
+          return decision(false);
         }
       }
       return decision(await approve("Codex file changes", { paths: targets }, "Codex requested approval for file changes."));
     }
     case "item/permissions/requestApproval": {
       const permissions = active && await scopedPermissions(turn, params);
+      // Still scoped and validated above; Full Access only skips the prompt.
+      if (permissions && turn.policy === "full-access") return { permissions, scope: "turn" };
       const allowed = permissions && await approve("Codex permissions", permissions, string(params.reason) || "Grant for this turn only?");
       return { permissions: allowed ? permissions : {}, scope: "turn" };
     }
@@ -92,7 +125,7 @@ export async function codexRequest(turn: RuntimeTurn, method: string, params: Rp
       return { action: accepted ? "accept" : turn.signal.aborted ? "cancel" : "decline",
         content: accepted && params.mode !== "url" ? reply.content : null, _meta: null };
     }
-    case "item/tool/call": return { success: false, contentItems: [] };
+    case "item/tool/call": return dynamicToolCall(turn, params, active);
     case "applyPatchApproval":
     case "execCommandApproval": return { decision: "denied" };
     default:

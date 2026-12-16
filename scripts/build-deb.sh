@@ -33,6 +33,7 @@ done
 install -m 644 LICENSE "$stage/usr/share/doc/code-penguin/copyright"
 install -m 644 node_modules/@fontsource-variable/geist/LICENSE "$stage/usr/share/doc/code-penguin/geist-license"
 install -m 644 node_modules/@fontsource-variable/geist-mono/LICENSE "$stage/usr/share/doc/code-penguin/geist-mono-license"
+install -m 644 docs/tabler-icons-LICENSE "$stage/usr/share/doc/code-penguin/tabler-icons-license"
 install -m 644 node_modules/marked/LICENSE "$stage/usr/share/doc/code-penguin/marked-license"
 install -m 644 node_modules/highlight.js/LICENSE "$stage/usr/share/doc/code-penguin/highlight-license"
 printf '{"name":"code-penguin","version":"%s","type":"module","main":"electron.mjs"}\n' "$version" > "$app/resources/app/package.json"

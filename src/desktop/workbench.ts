@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { tmpdir } from "node:os";
+import { readBoundedFile } from "../util/fsx.js";
 import { IGNORE_DIRS } from "../tools/fsutil.js";
 import { RequestError } from "./request.js";
 
@@ -37,6 +39,10 @@ export const WORKBENCH_LIMITS = Object.freeze({
   changesetMaxPatchBytes: 64 * 1024,
   /** Patch text across one changeset page (at least one file is always returned). */
   changesetMaxPageBytes: 1024 * 1024,
+  /** Untracked files whose lines `/api/git/status` counts (`stats`). */
+  gitStatsMaxUntrackedFiles: 200,
+  /** Bytes of untracked files read for `stats`, in total. */
+  gitStatsMaxUntrackedBytes: 2 * 1024 * 1024,
   logDefaultPageSize: 50,
   logMaxPageSize: 100,
   logMaxBodyBytes: 4096,
@@ -316,7 +322,7 @@ export interface WorkspaceBytes { relative: string; name: string; bytes: Buffer;
  * the text viewer and previews: path validation, symlink resolution, deny
  * list, hard-link refusal and a post-open location check.
  */
-export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
+export async function openWorkspaceFile(scope: WorkbenchScope, requestedPath: unknown, limit: number) {
   const relative = normalizeRelativePath(requestedPath, true);
   if (gitSegment(relative)) throw new WorkbenchError(403, "denied", "Git internals are not readable here.");
   const root = await workspaceRoot(scope);
@@ -343,13 +349,23 @@ export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: u
     // Re-check the opened file's real location to close the window between
     // resolution and open (an intermediate directory replaced by a symlink).
     const opened = await fs.readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined);
-    if (opened !== undefined && (!isInside(root, opened) || scope.isDenied(opened))) {
+    if ((process.platform === "linux" && opened !== real) || (opened !== undefined && (!isInside(root, opened) || scope.isDenied(opened)))) {
       throw new WorkbenchError(403, "outside_workspace", "The path resolves outside the workspace.");
     }
     if (info.size > limit) {
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${limit} bytes.`, { size: info.size, limit });
     }
-    const buffer = Buffer.alloc(limit + 1);
+    return { handle, info, relative, real, root };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: unknown, limit: number): Promise<WorkspaceBytes> {
+  const { handle, info, relative } = await openWorkspaceFile(scope, requestedPath, limit);
+  try {
+    const buffer = Buffer.alloc(info.size + 1);
     let length = 0;
     while (length < buffer.length) {
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
@@ -359,6 +375,7 @@ export async function readWorkspaceBytes(scope: WorkbenchScope, requestedPath: u
     if (length > limit) {
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${limit} bytes.`, { size: length, limit });
     }
+    if (length !== info.size) throw new WorkbenchError(409, "not_found", "File changed during the read. Refresh and retry.");
     return { relative, name: relative.slice(relative.lastIndexOf("/") + 1), bytes: buffer.subarray(0, length),
       modifiedAt: info.mtime.toISOString() };
   } finally {
@@ -481,6 +498,10 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_")) env[key] = value;
   return {
     ...env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_NO_LAZY_FETCH: "1",
     GIT_OPTIONAL_LOCKS: "0", // never refresh/write the index from a read
     GIT_TERMINAL_PROMPT: "0",
     GIT_LITERAL_PATHSPECS: "1", // user paths are never pathspec magic or globs
@@ -493,14 +514,14 @@ function gitEnvironment(): NodeJS.ProcessEnv {
 // (fsmonitor hooks, external diff drivers, textconv filters). Disable them.
 // `git diff` calls additionally pass --no-ext-diff and --no-textconv.
 const GIT_SAFETY = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false",
-  "-c", "color.ui=false", "-c", "log.showSignature=false"];
+  "-c", "color.ui=false", "-c", "log.showSignature=false", "-c", "core.hooksPath=/dev/null",
+  "-c", "submodule.recurse=false", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false"];
 
 /** Run git with an argument array (no shell), bounded in time and output. */
-export function runGit(cwd: string, args: string[], maxBytes: number,
-  timeoutMs: number = WORKBENCH_LIMITS.gitTimeoutMs): Promise<GitResult> {
+function spawnGit(cwd: string, args: string[], maxBytes: number, timeoutMs: number, env = gitEnvironment()): Promise<GitResult> {
   return new Promise((resolve, reject) => {
     const child = spawn("git", [...GIT_SAFETY, ...args], {
-      cwd, env: gitEnvironment(), stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true,
+      cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true,
     });
     const chunks: Buffer[] = [];
     let size = 0;
@@ -539,6 +560,48 @@ export function runGit(cwd: string, args: string[], maxBytes: number,
   });
 }
 
+// A deny list of driver names cannot cover arbitrary filter.<name>.clean
+// or process commands selected by .gitattributes. Discover metadata using
+// plumbing only, then give commands that read files a config-free Git dir.
+// Never fall back to the real config if construction fails.
+export async function runGit(cwd: string, args: string[], maxBytes: number,
+  timeoutMs: number = WORKBENCH_LIMITS.gitTimeoutMs): Promise<GitResult> {
+  if (args[0] === "rev-parse") return spawnGit(cwd, args, maxBytes, timeoutMs);
+  const discovery = await spawnGit(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel",
+    "--absolute-git-dir", "--git-common-dir", "--show-object-format"], 65536, timeoutMs);
+  const [tree, local, common, format, extra] = discovery.stdout.toString().split("\n");
+  if (discovery.code || discovery.truncated || extra !== "" || ![tree, local, common].every(p => p && path.isAbsolute(p)) ||
+      !isInside(tree, cwd) || !["sha1", "sha256"].includes(format)) throw gitFailure(discovery);
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "penguin-git-"));
+  try {
+    const env = { ...gitEnvironment(), GIT_DIR: dir, GIT_WORK_TREE: tree, GIT_INDEX_FILE: path.join(local, "index") };
+    const settings: string[] = [];
+    if (format === "sha256") await fs.writeFile(path.join(dir, "config"),
+      "[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n", { flag: "wx" });
+    // Preserve tracking branch information and common working-tree settings.
+    const options = await spawnGit(cwd, ["config", "--null", "--get-regexp",
+      "^(branch\\..*\\.(remote|merge)|remote\\..*\\.fetch|core\\.(filemode|ignorecase|autocrlf|eol))$"], 65536, timeoutMs);
+    if (!options.truncated && options.code === 0) for (const pair of options.stdout.toString().split("\0")) {
+      const split = pair.indexOf("\n");
+      if (split > 0 && /^[a-zA-Z0-9._/-]+$/.test(pair.slice(0, split))) {
+        settings.push("-c", pair.slice(0, split) + "=" + pair.slice(split + 1));
+      }
+    }
+    const head = await readBoundedFile(path.join(local, "HEAD"), { strictPath: true, maxBytes: 8192 });
+    await fs.writeFile(path.join(dir, "HEAD"), head.data, { flag: "wx" });
+    for (const entry of ["refs", "objects", "packed-refs", "shallow", "info"]) {
+      const source = path.join(common, entry);
+      if (await fs.lstat(source).catch(() => undefined)) {
+        await fs.symlink(source, path.join(dir, entry), ["objects", "refs", "info"].includes(entry) ? "junction" : "file");
+      }
+    }
+    return await spawnGit(cwd, [...settings, ...args], maxBytes, timeoutMs, env);
+  } catch (error) {
+    if (error instanceof WorkbenchError) throw error;
+    throw new WorkbenchError(500, "git_failed", "Git metadata could not be opened safely.");
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+}
+
 function gitFailure(result: GitResult): WorkbenchError {
   // stderr can contain absolute paths, so only a classified message is returned.
   if (/dubious ownership/i.test(result.stderr)) {
@@ -548,7 +611,11 @@ function gitFailure(result: GitResult): WorkbenchError {
   return new WorkbenchError(500, "git_failed", "Git could not read this repository.");
 }
 
-interface Repository { prefix: string }
+interface Repository {
+  prefix: string;
+  /** Absolute repository root (working tree top level). */
+  toplevel: string;
+}
 
 /** Absolute Git directory for the workspace (for change notifications), or null. */
 export async function gitDirectoryFor(workspace: string): Promise<string | null> {
@@ -564,14 +631,14 @@ export async function gitDirectoryFor(workspace: string): Promise<string | null>
 
 /** Detect the repository containing the workspace; undefined if there is none. */
 async function repositoryFor(root: string): Promise<Repository | undefined> {
-  const result = await runGit(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix"], 64 * 1024);
+  const result = await runGit(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--show-toplevel"], 64 * 1024);
   if (result.code !== 0) {
     if (/not a git repository/i.test(result.stderr)) return undefined;
     throw gitFailure(result);
   }
-  const [inside, prefix = ""] = result.stdout.toString("utf8").split("\n");
+  const [inside, prefix = "", ...toplevel] = result.stdout.toString("utf8").split("\n");
   if (inside.trim() !== "true") return undefined;
-  return { prefix: prefix.trim() };
+  return { prefix: prefix.trim(), toplevel: toplevel.join("\n").replace(/\n+$/, "") };
 }
 
 /** Porcelain v2 status letters: "." unmodified, "M", "T", "A", "D", "R", "C", "U", "?" untracked. */
@@ -601,11 +668,31 @@ export interface GitBranch {
   behind: number | null;
 }
 
+/**
+ * Aggregate line changes of the workspace's visible changes: tracked files
+ * against HEAD (index and working tree together; before the first commit,
+ * staged plus unstaged changes) and the lines of untracked text files.
+ */
+export interface GitLineStats {
+  additions: number;
+  deletions: number;
+  /**
+   * True when the counts are a lower bound: the status listing or the diff
+   * output was cut off, an untracked-file cap was reached, or a changed file
+   * was not counted because it is binary, a symlink or unreadable.
+   */
+  truncated: boolean;
+}
+
 export interface GitStatusResponse {
   repository: boolean;
+  /** Basename of the repository root; null outside a repository. */
+  repoName: string | null;
   branch: GitBranch | null;
   files: GitStatusEntry[];
   counts: { staged: number; unstaged: number; untracked: number; conflicted: number };
+  /** Line totals (see GitLineStats); null outside a repository. Only `GET /api/git/status` computes them. */
+  stats: GitLineStats | null;
   truncated: boolean;
   limits: { maxFiles: number };
 }
@@ -714,18 +801,94 @@ async function runStatus(root: string, repository: Repository, pathspec: string,
 
 const zeroCounts = () => ({ staged: 0, unstaged: 0, untracked: 0, conflicted: 0 });
 
-/** Changed, staged and untracked files under the workspace. */
+/** Changed, staged and untracked files under the workspace, with aggregate line counts. */
 export async function gitStatus(scope: WorkbenchScope): Promise<GitStatusResponse> {
-  return (await statusSnapshot(scope)).status;
+  const { root, status, repository } = await statusSnapshot(scope);
+  if (!repository) return status;
+  return { ...status, stats: await lineStats(root, repository, status, scope.isDenied) };
 }
 
-async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; status: GitStatusResponse; objects: Map<string, string> }> {
+/** Parse `git diff --numstat -z --no-renames` records into visible line totals. */
+export function parseNumstat(output: string, prefix: string, truncated: boolean, visible: (relative: string) => boolean): GitLineStats {
+  const stats: GitLineStats = { additions: 0, deletions: 0, truncated };
+  const records = output.split("\0");
+  // A complete listing ends with an empty element; a cut-off one with a partial record.
+  records.pop();
+  for (const record of records) {
+    const match = /^(-|\d+)\t(-|\d+)\t([\s\S]+)$/.exec(record);
+    if (!match) { stats.truncated = true; continue; }
+    const [, added, deleted, repoPath] = match;
+    if (prefix && !repoPath.startsWith(prefix)) continue;
+    const relative = repoPath.slice(prefix.length);
+    if (!relative || !visible(relative)) continue;
+    if (added === "-" || deleted === "-") { stats.truncated = true; continue; }
+    stats.additions += Number(added);
+    stats.deletions += Number(deleted);
+  }
+  return stats;
+}
+
+/** Lines in a text buffer the way `git diff --numstat` counts an added file; null when it is binary. */
+export function countTextLines(data: Buffer): number | null {
+  if (data.includes(0)) return null;
+  let lines = 0;
+  for (const byte of data) if (byte === 0x0a) lines++;
+  return data.length && data[data.length - 1] !== 0x0a ? lines + 1 : lines;
+}
+
+async function lineStats(root: string, repository: Repository, status: GitStatusResponse, isDenied: PathDenied): Promise<GitLineStats> {
+  const visible = (relative: string) => !gitSegment(relative) && !isDenied(path.join(root, relative));
+  const maxBytes = WORKBENCH_LIMITS.gitStatusMaxBytes;
+  // Config-free Git (runGit): no external diff drivers or textconv filters run.
+  const diff = (extra: string[]) => runGit(root, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=dirty", ...extra, "--", "."], maxBytes);
+  // Before the first commit there is no HEAD: count staged and unstaged changes separately.
+  const runs = status.branch?.oid ? [await diff(["HEAD"])] : [await diff(["--cached"]), await diff([])];
+  const stats: GitLineStats = { additions: 0, deletions: 0, truncated: status.truncated };
+  for (const result of runs) {
+    if (result.code !== 0 && !result.truncated) throw gitFailure(result);
+    const part = parseNumstat(result.stdout.toString("utf8"), repository.prefix, result.truncated, visible);
+    stats.additions += part.additions;
+    stats.deletions += part.deletions;
+    stats.truncated ||= part.truncated;
+  }
+  const untracked = status.files.filter((entry) => entry.untracked);
+  if (untracked.length > WORKBENCH_LIMITS.gitStatsMaxUntrackedFiles) stats.truncated = true;
+  let budget = WORKBENCH_LIMITS.gitStatsMaxUntrackedBytes;
+  for (const entry of untracked.slice(0, WORKBENCH_LIMITS.gitStatsMaxUntrackedFiles)) {
+    const lines = await untrackedLines(root, entry.path, isDenied, budget);
+    if (lines === undefined) { stats.truncated = true; continue; }
+    budget -= lines.bytes;
+    stats.additions += lines.lines;
+  }
+  return stats;
+}
+
+/** Lines of one untracked regular text file; undefined when it is skipped (symlink, binary, unreadable, over budget). */
+async function untrackedLines(root: string, relative: string, isDenied: PathDenied, budget: number) {
+  try {
+    const real = await resolveInside(root, relative, isDenied);
+    // resolveInside follows links; neither the file nor a folder above it may be one.
+    if (real !== path.join(root, relative)) return undefined;
+    // Non-blocking, O_NOFOLLOW, regular files only, bounded; re-checked by descriptor path.
+    const { data } = await readBoundedFile(real, { maxBytes: budget, verify: (opened) => {
+      if (!isInside(root, opened) || isDenied(opened)) throw new Error("denied");
+    } });
+    const lines = countTextLines(data);
+    return lines === null ? undefined : { lines, bytes: data.length };
+  } catch {
+    return undefined;
+  }
+}
+
+async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; repository?: Repository; status: GitStatusResponse; objects: Map<string, string> }> {
   const root = await workspaceRoot(scope);
   const maxFiles = WORKBENCH_LIMITS.gitStatusMaxFiles;
   const repository = await repositoryFor(root);
   if (!repository) {
     return { root, objects: new Map(),
-      status: { repository: false, branch: null, files: [], counts: zeroCounts(), truncated: false, limits: { maxFiles } } };
+      status: { repository: false, repoName: null, branch: null, files: [], counts: zeroCounts(), stats: null, truncated: false,
+        limits: { maxFiles } } };
   }
   const status = await runStatus(root, repository, ".", WORKBENCH_LIMITS.gitStatusMaxBytes);
   const visible = status.files.filter((entry) => !gitSegment(entry.path) && !scope.isDenied(path.join(root, entry.path)))
@@ -738,7 +901,8 @@ async function statusSnapshot(scope: WorkbenchScope): Promise<{ root: string; st
     if (entry.untracked) counts.untracked++;
     if (entry.conflicted) counts.conflicted++;
   }
-  return { root, objects: status.objects, status: { repository: true, branch: status.branch, files, counts,
+  return { root, repository, objects: status.objects, status: { repository: true,
+    repoName: path.basename(repository.toplevel) || null, branch: status.branch, files, counts, stats: null,
     truncated: !status.complete || visible.length > maxFiles, limits: { maxFiles } } };
 }
 
@@ -951,7 +1115,7 @@ export async function gitChangeset(scope: WorkbenchScope, query: { cursor: strin
   if (query.fingerprint !== null && !/^[0-9a-f]{64}$/.test(query.fingerprint)) {
     throw new WorkbenchError(400, "invalid_parameter", "fingerprint must come from a previous page.", { parameter: "fingerprint" });
   }
-  const status = await gitStatus(scope);
+  const { status } = await statusSnapshot(scope);
   if (!status.repository) {
     return { repository: false, branch: null, counts: status.counts, totalFiles: 0, fingerprint: null, offset: 0,
       files: [], nextCursor: null, statusTruncated: false, limits };
@@ -1071,7 +1235,7 @@ export async function gitLog(scope: WorkbenchScope, query: { path: string | null
   if (!oid) return { path: pathFilter, revision: null, commits: [], nextCursor: null, limits };
   const format = ["%H", "%P", "%an", "%ae", "%aI", "%cn", "%ce", "%cI", "%s", "%b"].join("%x00");
   const follow = target && !target.directory ? ["--follow"] : [];
-  const result = await runGit(root, ["log", "--no-color", "--no-show-signature", "--no-decorate", "--no-mailmap", `--format=${format}`, "-z",
+  const result = await runGit(root, ["log", "--no-ext-diff", "--no-textconv", "--no-color", "--no-show-signature", "--no-decorate", "--no-mailmap", `--format=${format}`, "-z",
     `--max-count=${limit + 1}`, `--skip=${skip}`, ...follow, oid, "--", target?.relative ?? "."], WORKBENCH_LIMITS.logMaxOutputBytes);
   if (result.code !== 0 && !result.truncated) throw gitFailure(result);
   const fields = result.stdout.toString("utf8").split("\0");
@@ -1153,7 +1317,7 @@ export async function gitBlame(scope: WorkbenchScope, query: { path: string | nu
       throw new WorkbenchError(413, "file_too_large", `The file is larger than ${WORKBENCH_LIMITS.blameMaxFileBytes} bytes.`,
         { size: info.size, limit: WORKBENCH_LIMITS.blameMaxFileBytes });
     }
-    const handle = await fs.open(path.join(root, target.relative), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const { handle } = await openWorkspaceFile(scope, target.relative, WORKBENCH_LIMITS.blameMaxFileBytes);
     try {
       const head = Buffer.alloc(8000);
       const { bytesRead } = await handle.read(head, 0, head.length, 0);
@@ -1161,7 +1325,7 @@ export async function gitBlame(scope: WorkbenchScope, query: { path: string | nu
     } finally { await handle.close(); }
   }
   // Ask for one extra line to learn whether another page exists; -L clamps at the end of the file.
-  const result = await runGit(root, ["blame", "--porcelain", "--no-progress", "-L", `${startLine},+${lineCount + 1}`,
+  const result = await runGit(root, ["blame", "--no-ext-diff", "--no-textconv", "--porcelain", "--no-progress", "-L", `${startLine},+${lineCount + 1}`,
     ...(oid ? [oid] : []), "--", target.relative], WORKBENCH_LIMITS.blameMaxOutputBytes);
   if (result.code !== 0 && !result.truncated) {
     const stderr = result.stderr;

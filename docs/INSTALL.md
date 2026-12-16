@@ -1,7 +1,8 @@
 # Installing Code Penguin
 
-Code Penguin is distributed as a single dependency-free Node.js CLI. The
-installer is offline-friendly: it builds and packs the local checkout and
+Code Penguin's CLI is a single dependency-free Node.js bundle. The desktop app
+is a separate Ubuntu amd64 package (see [Desktop package](#desktop-package)).
+The CLI installer is offline-friendly: it builds and packs the local checkout and
 installs the result into a user-owned prefix. It never uses `sudo` or changes
 your global npm configuration. The default prefix is user-owned; if you choose
 a custom system prefix, that is your responsibility.
@@ -55,8 +56,8 @@ If `dist/penguin.mjs` is already built (for example from a release tarball):
 PENGUIN_SKIP_BUILD=1 ./install.sh
 ```
 
-If `dist/penguin.mjs` is missing, run `npm install` once in the checkout and
-let the installer build it.
+If `dist/penguin.mjs` is missing, run `npm ci` once in the checkout and let
+the installer build it.
 
 ## PATH setup
 
@@ -77,12 +78,28 @@ penguin doctor
 Expected version output:
 
 ```text
-penguin version 0.3.5
+penguin version 0.4.4
 ```
 
 `penguin doctor` prints the environment report. It exits with status 1 only when
 a required check fails; optional warnings (for example an optional tool or an
 unconfigured API key) do not invalidate the installation.
+
+## Desktop package
+
+The Debian package bundles Electron, the CLI and the terminal UI. Building it
+needs Node.js 22.12 or newer and Bun 1.4.5 or newer:
+
+```sh
+npm ci
+npm run package:deb
+sudo apt install ./dist/packages/code-penguin-desktop_<version>_amd64.deb
+```
+
+Open **Code Penguin** from Applications. The package also provides
+`code-penguin-tui`, which needs Node.js 20+ and Bun 1.4.5+ on `PATH`. Remove the
+package with `sudo apt remove code-penguin-desktop`; saved sessions and settings
+in `~/.penguin` are kept.
 
 ## npm global route
 
@@ -167,7 +184,7 @@ instead, use `npm uninstall -g penguin-agent-harness`, or point
 ## Troubleshooting
 
 - `Node.js >= 20 is required`: install Node.js 20 or newer and retry.
-- `dependencies are not installed`: run `npm install` in the checkout.
+- `dependencies are not installed`: run `npm ci` in the checkout.
 - `npm pack failed`: make sure the checkout is complete and writable.
 - `command not found: penguin`: update `PATH` as shown above.
 - Permission denied: choose a writable `PENGUIN_PREFIX`; the scripts never

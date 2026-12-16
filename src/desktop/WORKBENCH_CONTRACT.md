@@ -190,6 +190,7 @@ image.src = url;            // the app CSP allows img-src blob:
 interface GitStatusResponse {
   projectId: string;
   repository: boolean;         // false: not a Git workspace; branch null, files []
+  repoName: string | null;     // basename of the repository root (not the workspace); null when repository is false
   branch: null | {
     head: string | null;       // branch name; null when detached
     oid: string | null;        // commit id; null before the first commit
@@ -199,6 +200,11 @@ interface GitStatusResponse {
   };
   files: GitStatusEntry[];     // Git's order: tracked changes by path, then untracked by path
   counts: { staged: number; unstaged: number; untracked: number; conflicted: number };
+  stats: null | {              // null when repository is false
+    additions: number;         // lines added, for the "+N" badge
+    deletions: number;         // lines removed, for the "−N" badge
+    truncated: boolean;        // the totals are a lower bound (see below); show e.g. "+120+"
+  };
   truncated: boolean;          // more than 2000 files, or output over 4 MiB
   limits: { maxFiles: 2000 };
 }
@@ -218,6 +224,14 @@ interface GitStatusEntry {
 ```
 
 The `index` and `worktree` letters work directly as badges. Use the booleans for the Staged, Changes and Untracked filters. A file can be both `staged` and `unstaged`; show it in both lists. `counts` are computed from the returned `files`.
+
+**Line totals (`stats`).** Additive; only this endpoint computes them (`/api/git/changes` and review signatures do not).
+
+- Tracked files: `git diff --numstat -z --no-renames HEAD -- .` from the workspace, i.e. staged and unstaged changes together against `HEAD`. Before the first commit (`branch.oid === null`) there is no `HEAD`; staged (`--cached`) and unstaged changes are summed instead. Git runs with the same config-free setup as every workbench Git call (no external diff, textconv or filter drivers) and the same 4 MiB / 10 s bounds.
+- Untracked files: the lines of each listed untracked file, counted like `--numstat` counts a new file (a final line without a newline counts). At most 200 files and 2 MiB read in total; files are opened without following symlinks, must be regular files inside the workspace, and are re-checked against the deny list by their opened path.
+- Same scope as `files`: only paths inside the workspace (repository paths are mapped through the workspace prefix), never `.git` internals or protected paths. A rename counts as a deletion plus an addition.
+- `truncated: true` means some changes were not counted, for any of these reasons: the status listing was truncated (`truncated` above), the diff output hit its byte limit, more than 200 untracked files or 2 MiB of untracked content, or a changed file was skipped because it is binary (`-` in numstat, or a NUL byte in an untracked file), an untracked symlink, or unreadable. The response does not say which; treat the numbers as "at least".
+- `deletions` never includes untracked files. Submodule working trees are not counted.
 
 Untracked files are listed one by one; folders are not collapsed. Ignored files and protected paths are left out. If the workspace is a subfolder of a larger repository, only changes inside the workspace are reported, with workspace-relative paths. Submodule working trees are not scanned, so only submodule commit changes appear.
 
@@ -402,7 +416,9 @@ Git runs via `spawn("git", args)` with no shell. User input is passed only as a 
 
 - `LC_ALL=C`, so error messages can be recognized.
 
-Repository settings that could run programs or change output are disabled: `-c core.fsmonitor=false`, `core.untrackedCache=false`, `core.quotePath=false`, `color.ui=false` and `log.showSignature=false`, plus `--no-ext-diff` and `--no-textconv` on diffs and `--no-show-signature` on logs. Each command is killed after 10 s or when it passes its output limit. Git's stderr is never returned, because it can contain absolute paths.
+Automatic Git operations use a temporary Git directory with a bounded HEAD snapshot, the original index, object store and refs. Only tracking branch, fetch refspec and basic file-mode, case and line-ending settings are carried over. Metadata discovery uses Git plumbing in the original repository. The workbench ignores global and system Git configuration and disables lazy fetching. Repository filter drivers, hooks and signature programs are unavailable to worktree commands. This can change how filtered files, including LFS files, appear. Shell Git commands retain their normal configuration and may run configured helpers.
+
+Additional flags include `-c core.fsmonitor=false`, `core.untrackedCache=false`, `core.quotePath=false`, `color.ui=false` and `log.showSignature=false`, plus `--no-ext-diff` and `--no-textconv` on diffs, log and blame, and `--no-show-signature` on logs. Each command is killed after 10 s or when it passes its output limit. Git's stderr is never returned, because it can contain absolute paths.
 
 ## Live refresh: `GET /api/workbench/events`
 
@@ -573,11 +589,12 @@ IPC channels, for reference: `workbench:reveal-file` and `workbench:open-file` (
 
 ## Embedded browser (Electron)
 
-The browser is an Electron `WebContentsView` layered over the renderer. The main process owns it, and the renderer controls it through `window.penguinDesktop.browser`. `webviewTag` stays disabled.
+The browser is a pool of Electron `WebContentsView`s layered over the renderer: the primary slot, plus one slot per concurrent native run that uses the browser (`BrowserPool`, `src/browser/pool.ts`). Only the active slot is ever visible. The main process owns the views, and the renderer controls them through `window.penguinDesktop.browser`. `webviewTag` stays disabled.
 
 ### Isolation
 
-- It uses its own session, partition `penguin-workbench-browser`. The partition is in memory, so cookies and storage do not survive a restart and are never shared with the app.
+- It uses its own session, partition `penguin-workbench-browser`, shared by every slot of the window behind one proxy. The partition is in memory, so cookies and storage do not survive a restart and are never shared with the app.
+- Every slot's view has the same web preferences, request rules and navigation guards listed here.
 - Pages run with `sandbox`, `contextIsolation` and `webSecurity` enabled, Node integration disabled everywhere, and no preload. Pages cannot see `penguinDesktop`.
 - Only `http:` and `https:` top-level pages are allowed. Subresources may also use `ws:`, `wss:`, `data:` and `blob:`.
 - These are blocked: URLs with embedded credentials, every other scheme, and every request to the desktop's own server (`127.0.0.1`, `localhost` or `[::1]` on its port).
@@ -591,16 +608,24 @@ All methods return Promises. A rejection carries an `Error` whose message is sui
 
 | Method | Resolves | Notes |
 | --- | --- | --- |
-| `show(bounds?)` | `BrowserState` | Creates the view on first use and shows it. Rejects if no bounds were ever supplied. |
-| `hide()` | `BrowserState` | Hides the view and keeps the page loaded. |
+| `show(bounds?)` | `BrowserState` | Creates the active slot's view on first use and shows it. Rejects if no bounds were ever supplied. |
+| `hide()` | `BrowserState` | Hides the view and keeps every page loaded. |
 | `setBounds(bounds)` | `undefined` | Repositions the view. Call it whenever the container moves or resizes. |
 | `navigate(url)` | `BrowserState` | Address-bar input; see URL rules below. Resolves once navigation starts. Load progress and failures arrive as state events. |
 | `back()` / `forward()` | `BrowserState` | Does nothing when not possible. |
 | `reload()` | `BrowserState` | Does nothing before the first navigation. |
 | `getState()` | `BrowserState` | Current snapshot. |
+| `select(slotId)` | `BrowserState` | Show another slot from `state.slots` (`slotId`: string, 1–128 characters). Leaving an unused idle run slot closes it. Rejects with "Browser session not found." for an unknown slot. |
+| `closeSlot(slotId)` | `BrowserState` | Close an idle run slot. Rejects for `"primary"` and for a slot whose conversation is still running. If it was shown, the primary is shown instead. |
 | `onState(callback)` | unsubscribe function | `callback(state: BrowserState)` on every change: loading, navigation, title, errors, show/hide. Call the returned function to remove the listener. |
 
-IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin.
+Navigation, history and reload act on the active slot.
+
+The **Full screen browser** button expands the workbench to fill the app window and hides the splitter. Toggle it again, press Escape, switch tabs or close the workbench to restore the previous width. The address field, dialogs, menus and open sidebar handle Escape first.
+
+Opening a saved chat selects its browser once the slot has been used, is loading a page or has an active agent. A manual browser tab choice survives page updates until the chat, slot or run changes. New Chat leaves the selected browser alone.
+
+IPC channels, for reference: `workbench-browser:{show,hide,set-bounds,navigate,back,forward,reload,get-state,select,close-slot}` for invokes and `workbench-browser:state` for events. The main process rejects calls that do not come from the app's top frame and origin. `select` and `close-slot` take one string argument, the slot ID; the bridge exposes them as `select(slotId)` and `closeSlot(slotId)`.
 
 ```ts
 interface BrowserState {
@@ -616,18 +641,34 @@ interface BrowserState {
     description: string;  // e.g. "ERR_NAME_NOT_RESOLVED"
     url: string;
   };                      // cleared when a new main-frame navigation starts
+  httpStatus: number | null;
+  activeSlotId: string;   // "primary" or "run:<runId>"; the fields above describe this slot
+  slots: BrowserSlot[];   // every open slot, primary first
+}
+interface BrowserSlot {
+  id: string;
+  kind: "primary" | "run";
+  label: string;          // single line, at most 80 characters: the conversation title, prompt or "Browser"
+  sessionId: string | null;
+  runId: string | null;   // null when idle
+  url: string;
+  title: string;
+  loading: boolean;
+  active: boolean;
+  used: boolean;
+  agentActive: boolean;
 }
 interface BrowserBounds { x: number; y: number; width: number; height: number }
 ```
 
-`BrowserState` also has `agent`: `null`, or the run that controls the browser with its current action and recent activity. Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`. Screenshots of this view (`browserScreenshot`) are described in `BROWSER_AGENT_CONTRACT.md` under "Screenshots". The sidechat is in `SIDECHAT_CONTRACT.md`, and the compact tool-call `display` in `TOOL_EVENTS_CONTRACT.md`.
+`BrowserState` also has `agent`: `null`, or the run that controls the active slot with its current action and recent activity. Slot lifetimes and capacity are in `BROWSER_AGENT_CONTRACT.md` under "Concurrent browser sessions". Native Penguin runs can drive this view through browser tools, including the managed read-only workspace preview (`browserPreview`, `/api/preview*`); see `BROWSER_AGENT_CONTRACT.md`. Run-turn grouping and queued guidance are in `RUN_TURNS_CONTRACT.md`. Screenshots of this view (`browserScreenshot`) are described in `BROWSER_AGENT_CONTRACT.md` under "Screenshots". The sidechat is in `SIDECHAT_CONTRACT.md`, and the compact tool-call `display` in `TOOL_EVENTS_CONTRACT.md`.
 
 **URL rules for `navigate`.** Input is trimmed and may not contain whitespace or be longer than 8192 characters. The scheme is added when missing:
 
 - `localhost`, `127.x.x.x`, `0.0.0.0` and `[::1]` get `http://`.
 - Anything else gets `https://`.
 
-For example, `localhost:5173` becomes `http://localhost:5173/` and `example.com` becomes `https://example.com/`. Explicit `http(s)://` input is kept as written. Other schemes reject, including `javascript:`, `file:`, `data:`, `about:`, `chrome:`, `view-source:`, `ws:` and `mailto:`. Embedded credentials and the desktop's own origin also reject.
+Local development addresses require explicit [window approval](BROWSER_AGENT_CONTRACT.md#action-policy) after normalization. For example, `localhost:5173` becomes `http://localhost:5173/` and `example.com` becomes `https://example.com/`. Explicit `http(s)://` input is kept as written. Other schemes reject, including `javascript:`, `file:`, `data:`, `about:`, `chrome:`, `view-source:`, `ws:` and `mailto:`. Embedded credentials and the desktop's own origin also reject.
 
 ### Bounds and layout
 
@@ -646,4 +687,5 @@ The renderer is responsible for keeping the view aligned:
 - The view is a native layer drawn above all renderer content, so DOM menus, popovers and modals cannot appear over it. Call `hide()`, or set zero-size bounds, while an overlay covers the browser area, and `show()` afterwards. Also call `hide()` when the Browser tab is not active.
 - When the window is resized, the main process re-clamps the last bounds to the new content size, so the view never extends past the window before the renderer's next `setBounds`.
 - A renderer reload or project switch hides the view automatically, because the old container no longer exists. The page stays loaded. After remounting, call `show(bounds)` and then `getState()` to restore the toolbar.
-- When the window closes, the view, its WebContents and all IPC handlers are destroyed.
+- Background slots keep a 1280×800 viewport; the active slot follows `setBounds`. Switching slots applies the bounds to the newly shown view.
+- When the window closes, every slot's view, its WebContents and all IPC handlers are destroyed.

@@ -7,7 +7,7 @@ const artifactErrors = {
 const staleFolder = "Proposed for this project's previous folder.";
 const size = text => new TextEncoder().encode(text).length;
 
-export function mountDocuments({ $, el, button, request, markdown, notice, reveal, field, modal,
+export function mountDocuments({ $, el, button, icon, request, markdown, notice, reveal, field, modal,
   native, openSession, openNote, codeLabel, copyButton }) {
   const body = $("artifact-body");
   const status = $("artifact-status");
@@ -16,6 +16,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
   const path = id => base() + "/" + encodeURIComponent(id);
 
   function preview(artifact) {
+    remember(artifact);
     current = artifact;
     selected = artifact.id;
     status.textContent = "";
@@ -73,6 +74,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
     try {
       const { artifacts } = await request(base());
       if (key !== generation) return;
+      indexArtifacts(artifacts);
       const match = artifacts.find(item => item.id === selected);
       if (match && match.revision !== current?.revision) return open(selected);
       status.textContent = message;
@@ -80,7 +82,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
       if (selected) status.textContent = "This artifact was removed.";
       selected = current = undefined;
       body.replaceChildren(el("p", artifacts.length ? "Stored with this conversation, outside the workspace."
-        : "No artifacts yet. Save an assistant message or create a document here.", "wb-note"));
+        : "No artifacts yet. Save a Markdown document from chat or create one here.", "wb-note"));
       for (const item of artifacts.slice().reverse()) {
         const row = button("", () => open(item.id), "document-row");
         row.append(el("strong", item.title), el("small",
@@ -147,30 +149,106 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
   $("artifact-refresh").onclick = () => list();
   $("artifact-new").onclick = () => edit();
 
-  function saveMessage(owner, messageId) {
-    const save = button("Save as artifact", async () => {
-      if (owner !== sessionId) return;
-      save.disabled = true;
-      save.textContent = "Saving…";
-      try {
-        const { artifact } = await request(base(), "POST", { messageId });
-        if (owner !== sessionId) return;
-        reveal("artifacts");
-        generation++;
-        raw = false;
-        preview(artifact);
-      } catch (error) {
-        if (error.code === "invalid_message") save.remove();
-        if (sessionId === owner) notice(artifactErrors[error.code] ?? error.message);
-      } finally { save.disabled = false; save.textContent = "Save as artifact"; }
-    }, "quiet-button save-artifact");
-    return save;
+  // Block-only saves use the content API. It stores no message origin, so
+  // match existing documents by content, including ones written by an agent.
+  let catalog;
+  const contents = new Map();
+  const saving = new Set();
+
+  function indexArtifacts(artifacts) {
+    catalog = new Map(artifacts.map(item => [item.id, item]));
+    for (const [id, entry] of contents) {
+      if (catalog.get(id)?.revision !== entry.revision) contents.delete(id);
+    }
+    refreshMenus();
+  }
+
+  function remember(artifact) {
+    if (!catalog || catalog.get(artifact.id)?.revision > artifact.revision) return;
+    catalog.set(artifact.id, artifact);
+    contents.set(artifact.id, { revision: artifact.revision, content: artifact.content });
+    refreshMenus();
+  }
+
+  function refreshMenus() {
+    for (const menu of $("messages").querySelectorAll(".artifact-menu")) updateMenu(menu);
+  }
+
+  function updateMenu(menu) {
+    if (!catalog || menu.dataset.owner !== sessionId || !menu.isConnected) return;
+    const message = menu.dataset.message;
+    const cards = menu.closest(".assistant-response").querySelectorAll(":scope > .markdown-card > .markdown-source");
+    const choices = [];
+    for (const [index, card] of cards.entries()) {
+      const source = card.textContent;
+      const bytes = size(source);
+      if (!source.trim() || bytes > 262144 || source.includes("\0")) continue;
+      const key = "artifact:" + message + ":" + index;
+      const linked = localStorage.getItem(key);
+      if (catalog.has(linked)) continue;
+      if (linked) localStorage.removeItem(key);
+      let eligible = true;
+      for (const item of catalog.values()) {
+        if (item.origin?.messageId === message) { eligible = false; break; }
+        if (item.format !== "markdown" || item.bytes !== bytes) continue;
+        let entry = contents.get(item.id);
+        if (!entry) {
+          entry = { revision: item.revision };
+          contents.set(item.id, entry);
+          request(path(item.id)).then(({ artifact }) => {
+            if (contents.get(item.id) === entry) remember(artifact);
+          }).catch(() => {
+            if (contents.get(item.id) === entry) contents.delete(item.id);
+          });
+        }
+        if (entry.content === undefined || entry.content === source) { eligible = false; break; }
+      }
+      if (!eligible) continue;
+      const title = (source.match(/^#{1,6}\s+(.+)$/m)?.[1]?.trim() || "Markdown").slice(0, 120);
+      const label = cards.length > 1 ? "Save as artifact · " + (index + 1) + ". " + title : "Save as artifact";
+      const save = button(label, async () => {
+        const owner = menu.dataset.owner;
+        if (owner !== sessionId || saving.has(source)) return;
+        saving.add(source);
+        menu.open = false;
+        menu.firstElementChild.focus();
+        try {
+          const { artifact } = await request(base(), "POST", { title, content: source, format: "markdown" });
+          localStorage.setItem(key, artifact.id);
+          if (owner !== sessionId) return;
+          reveal("artifacts");
+          generation++;
+          raw = false;
+          preview(artifact);
+        } catch (error) {
+          if (sessionId === owner) notice(artifactErrors[error.code] ?? error.message);
+        } finally { saving.delete(source); }
+      }, "quiet-button save-artifact");
+      choices.push(save);
+    }
+    menu.lastElementChild.replaceChildren(...choices);
+    menu.hidden = !choices.length;
+    if (menu.hidden) menu.open = false;
+  }
+
+  function saveMenu(owner, messageId) {
+    const menu = el("details", undefined, "artifact-menu");
+    menu.hidden = true;
+    menu.dataset.owner = owner;
+    menu.dataset.message = messageId;
+    const toggle = el("summary", undefined, "msg-action");
+    toggle.title = "More response actions";
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.append(icon("kebab"));
+    menu.append(toggle, el("div", undefined, "action-menu"));
+    queueMicrotask(() => updateMenu(menu));
+    return menu;
   }
 
   const drafts = $("draft-body");
   const feedback = $("draft-status");
   const badge = $("draft-count");
-  let project, epoch = 0, installed;
+  let project, epoch = 0, installed, lastPending;
   const stale = new Set();
   const draftPath = (id, action) => `/api/memory/drafts/${encodeURIComponent(id)}/${action}`;
   const query = status => "/api/memory/drafts?" + new URLSearchParams({ projectId: project.id, status });
@@ -272,7 +350,13 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
     try {
       const data = await request(query("pending"));
       if (key !== epoch || data.projectId !== project.id) return;
-      badge.textContent = data.pending || "";
+      if (data.pending !== lastPending) {
+        badge.textContent = data.pending || "";
+        if (lastPending !== undefined && !$("workbench").hidden) {
+          $("action-announcement").textContent = "Pending memory drafts: " + data.pending;
+        }
+        lastPending = data.pending;
+      }
       // Accepted and Dismissed appear only once they hold a draft.
       const history = ["accepted", "dismissed"].filter(status => data.counts?.[status] > 0).map(status =>
         historySection(status, Boolean(drafts.querySelector(`[data-status="${status}"][open]`)), data.counts[status]));
@@ -280,6 +364,7 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
         ...data.drafts.map(card), ...history);
     } catch (error) {
       if (key !== epoch) return;
+      lastPending = undefined;
       badge.textContent = "";
       drafts.replaceChildren(el("p", error.message, "wb-error"));
     }
@@ -291,12 +376,15 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
       project = next;
       installed = native();
       stale.clear();
+      lastPending = undefined;
       badge.textContent = feedback.textContent = drafts.textContent = "";
       void loadDrafts();
     },
     session(id) {
       if (id === sessionId && generation) return;
       sessionId = id;
+      catalog = undefined;
+      contents.clear();
       void list(true);
     },
     activate(name) {
@@ -312,15 +400,17 @@ export function mountDocuments({ $, el, button, request, markdown, notice, revea
         return;
       }
       if (!sessionId || data.sessionId !== sessionId) return;
+
       if (type === "artifact" && (!selected || selected === data.artifact.id)) {
         if (current && current.revision > data.artifact.revision) return;
         generation++;
         preview({ ...data.artifact, content: data.content });
+        if (!catalog) void list();
       } else if (data.action === "removed" && selected === data.artifactId) {
         void list(true, "This artifact was removed.");
-      } else if (!current || (current.id === data.artifactId && current.revision !== data.revision)) void list();
+      } else if (!current || current.id !== data.artifactId || current.revision !== data.revision) void list();
     },
-    saveMessage,
+    saveMenu,
     navigate(id) {
       reveal(id ? "artifacts" : "drafts");
       if (id) void open(id);

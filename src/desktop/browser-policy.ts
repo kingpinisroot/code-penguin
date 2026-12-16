@@ -49,7 +49,28 @@ export function isAllowedBrowserUrl(url: string, blockedOrigins: readonly string
   catch { return false; }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
   if (parsed.username || parsed.password) return false;
-  return !blockedOrigins.includes(parsed.origin);
+  return !blockedOrigins.some((origin) => sameLocalOrigin(parsed, origin));
+}
+
+/**
+ * Whether `url` reaches `blocked`. Loopback servers answer on every loopback
+ * name, so `localhost`, `127.x.y.z`, `[::1]`, `0.0.0.0` and IPv4-mapped forms
+ * of a blocked loopback origin are blocked too, not only its exact spelling.
+ */
+function sameLocalOrigin(url: URL, blocked: string): boolean {
+  if (url.origin === blocked) return true;
+  let target: URL;
+  try { target = new URL(blocked); }
+  catch { return false; }
+  const port = (value: URL) => value.port || (value.protocol === "https:" ? "443" : "80");
+  return isLoopbackAlias(target.hostname) && isLoopbackAlias(url.hostname) && port(url) === port(target);
+}
+
+function isLoopbackAlias(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || host === "[::]" ||
+    host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\]$/.test(host);
 }
 
 /**
@@ -63,8 +84,8 @@ export function isAllowedBrowserRequest(url: string, blockedOrigins: readonly st
   catch { return false; }
   if (parsed.protocol === "data:" || parsed.protocol === "blob:") return true;
   if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
-    const origin = `${parsed.protocol === "ws:" ? "http:" : "https:"}//${parsed.host}`;
-    return !blockedOrigins.includes(origin);
+    const origin = new URL(`${parsed.protocol === "ws:" ? "http:" : "https:"}//${parsed.host}`);
+    return !blockedOrigins.some((blocked) => sameLocalOrigin(origin, blocked));
   }
   return isAllowedBrowserUrl(url, blockedOrigins);
 }

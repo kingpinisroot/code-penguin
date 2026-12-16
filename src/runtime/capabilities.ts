@@ -36,14 +36,32 @@ export interface Capability {
   projectOptIn?: boolean;
 }
 
-/** Build an inventory over existing configuration owners without loading instructions or credentials. */
-export function capabilityInventory(config: PenguinConfig, discovered: readonly CodexSkill[], installed: readonly InstalledPlugin[], sharedMcp: ReadonlySet<string> = new Set(),
+/** Runtimes that can receive a desktop HTTPS MCP server over their own protocol. */
+export const SHARED_MCP_RUNTIMES = ["antigravity", "opencode"] as const;
+export type SharedMcpRuntimeId = typeof SHARED_MCP_RUNTIMES[number];
+
+function isShareableHttpsUrl(url: unknown): boolean {
+  if (typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password;
+  } catch { return false; }
+}
+
+/**
+ * Build an inventory over existing configuration owners without loading instructions or credentials.
+ * `sharedMcp` maps a server name to the runtimes it is shared with; a plain set of names
+ * means the legacy Antigravity-only sharing.
+ */
+export function capabilityInventory(config: PenguinConfig, discovered: readonly CodexSkill[], installed: readonly InstalledPlugin[],
+  sharedMcp: ReadonlySet<string> | ReadonlyMap<string, readonly SharedMcpRuntimeId[]> = new Set(),
   mcpScopes: Readonly<Record<string, "global" | "project">> = {}): Capability[] {
   const skill = (entry: SkillConfig, source: string, configured = false): Capability => ({
     id: `skill:${entry.id}`, type: "skill", name: entry.name, description: entry.description, source,
     origin: configured ? "configured" : "discovered",
     revision: configured ? createHash("sha256").update(JSON.stringify([entry.name, entry.instructions])).digest("hex") : undefined,
-    supportedRuntimes: configured ? ["penguin", "codex"] : ["penguin"], permissions: [], status: entry.enabled === false ? "disabled" : "available",
+    supportedRuntimes: configured ? ["penguin", "codex", "opencode", "claude"] : ["penguin"], permissions: [],
+    status: entry.enabled === false ? "disabled" : "available",
   });
   const result: Capability[] = [
     ...(config.skills ?? []).map((entry) => skill(entry, "Penguin configuration", true)),
@@ -64,8 +82,10 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
     ...Object.entries(config.mcpServers ?? {}).map(([name, server]): Capability => ({
       id: `mcp:${name}`, type: "mcp", name, description: server.transport === "http" ? "Remote MCP server" : "Local MCP process",
       source: server.catalogId ?? "Penguin configuration",
-      supportedRuntimes: sharedMcp.has(name) && server.transport === "http" && server.url?.startsWith("https:")
-        ? ["penguin", "antigravity"] : ["penguin"],
+      // Shared runtimes reach HTTPS servers directly and local servers through the desktop's loopback proxy.
+      supportedRuntimes: (server.transport === "http" && isShareableHttpsUrl(server.url)) ||
+        (server.transport === "stdio" && Boolean(server.command?.trim()))
+        ? ["penguin", ...sharedWith(sharedMcp, name)] : ["penguin"],
       permissions: ["external-mcp"],
       authentication: server.authType ?? (server.authEnv ? "environment" : "none"),
       status: server.disabled ? "disabled" : "available",
@@ -85,13 +105,39 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
   return [...entries.values()];
 }
 
+function sharedWith(shared: ReadonlySet<string> | ReadonlyMap<string, readonly SharedMcpRuntimeId[]>, name: string): SharedMcpRuntimeId[] {
+  if (shared instanceof Map) return SHARED_MCP_RUNTIMES.filter((runtime) => shared.get(name)?.includes(runtime));
+  return (shared as ReadonlySet<string>).has(name) ? ["antigravity"] : [];
+}
+
 export type CapabilityAdapter = (entry: Capability) => "default" | "opt-in" | "unsupported" | "vendor-managed";
 
 export const nativeCapabilities: CapabilityAdapter = () => "default";
 export const codexCapabilities: CapabilityAdapter = (entry) =>
   entry.type === "skill" && entry.origin === "configured" ? "opt-in" : "vendor-managed";
-export const acpCapabilities: CapabilityAdapter = (entry) =>
-  entry.type === "mcp" && entry.supportedRuntimes.includes("antigravity") ? "default" : "unsupported";
+
+/**
+ * ACP runtimes receive only MCP servers shared with that runtime: HTTPS
+ * servers directly and local (stdio) servers through the desktop's loopback proxy.
+ * OpenCode can also receive configured Penguin skills as prompt text (opt-in);
+ * Antigravity receives none.
+ */
+export function acpCapabilitiesFor(runtime: SharedMcpRuntimeId): CapabilityAdapter {
+  return (entry) => {
+    if (entry.type === "mcp") return entry.supportedRuntimes.includes(runtime) ? "default" : "unsupported";
+    if (runtime === "opencode" && entry.type === "skill" && entry.origin === "configured") return "opt-in";
+    return "unsupported";
+  };
+}
+/** Legacy name: the Antigravity adapter. */
+export const acpCapabilities: CapabilityAdapter = acpCapabilitiesFor("antigravity");
+export const opencodeCapabilities: CapabilityAdapter = acpCapabilitiesFor("opencode");
+/**
+ * Claude Code keeps its own MCP servers, plugins, hooks and skills. Configured
+ * Penguin skills can be opted in; they are sent as additional prompt text.
+ */
+export const claudeCapabilities: CapabilityAdapter = (entry) =>
+  entry.type === "skill" && entry.origin === "configured" ? "opt-in" : "vendor-managed";
 
 type Choices = Record<string, boolean | string>;
 export interface ResolvedCapability extends Capability {

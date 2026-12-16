@@ -1,6 +1,7 @@
 import path from "node:path";
 import fsp from "node:fs/promises";
 import type { ToolSpec } from "./types.js";
+import { compileGlob } from "../util/glob.js";
 import { TOOL_REGISTRY } from "./types.js";
 import { displayToolPath, resolveReadableToolPath, getPathDenyPredicate, IGNORE_DIRS, type WorkspaceArg, type PathDenyPredicate, resolveWorkspace } from "./fsutil.js";
 
@@ -32,46 +33,6 @@ export const globSpec: ToolSpec = {
   },
 };
 
-/** Convert a simple glob to a RegExp supporting *, **, ?, and [abc]/[a-z]. */
-function globToRegExp(glob: string): RegExp {
-  let re = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === "*") {
-      if (glob[i + 1] === "*") {
-        if (glob[i + 2] === "/") {
-          re += "(?:.*/)?";
-          i += 2;
-        } else {
-          re += ".*";
-          i += 1;
-        }
-      } else {
-        re += "[^/]*";
-      }
-    } else if (c === "?") {
-      re += "[^/]";
-    } else if (c === "[") {
-      let j = i + 1;
-      if (glob[j] === "!" || glob[j] === "^") j += 1;
-      if (glob[j] === "]") j += 1;
-      while (j < glob.length && glob[j] !== "]") j += 1;
-      if (j >= glob.length) {
-        re += "\\[";
-      } else {
-        const inner = glob.slice(i + 1, j);
-        re += "[" + (inner.startsWith("!") || inner.startsWith("^") ? "^" + inner.slice(1) : inner) + "]";
-        i = j;
-      }
-    } else if ("\\^$.|+()[]{}".includes(c)) {
-      re += "\\" + c;
-    } else {
-      re += c;
-    }
-  }
-  return new RegExp("^" + re + "$");
-}
-
 function hasIgnoredSegment(p: string): boolean {
   return p.split("/").some((seg) => IGNORE_DIRS.has(seg));
 }
@@ -94,7 +55,9 @@ function fallbackGlob(
   cap: number,
   isPathDenied?: PathDenyPredicate,
 ): Promise<string[]> {
-  const matcher = globToRegExp(pattern);
+  // The shared matcher has no backtracking regular expressions, so a
+  // pathological pattern cannot stall the walk.
+  const matcher = compileGlob(pattern, { full: true });
   const out: string[] = [];
   const walk = async (abs: string): Promise<void> => {
     if (out.length >= cap) return;

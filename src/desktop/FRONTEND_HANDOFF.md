@@ -56,13 +56,15 @@ The NDJSON `model_usage` event is emitted for each provider response:
 
 ## Appearance and plugins
 
-Appearance preferences are persisted in Electron user data and returned by `/api/bootstrap` as `{ theme, accent, systemColor }`. `PUT /api/preferences` accepts partial updates such as `{ kind: "appearance", systemColor: "ocean" }`; fields remain independent.
+Appearance preferences are persisted in Electron user data and returned by `/api/bootstrap` as `{ theme, accent, systemColor, density?, palette? }`. `PUT /api/preferences` accepts partial updates such as `{ kind: "appearance", systemColor: "ocean" }`; fields remain independent.
 
 - `theme`: `system`, `light`, `dark`
 - `accent`: `green`, `blue`, `purple`, `orange`, `rose`
 - `systemColor`: `penguin`, `slate`, `ocean`, `sand`
+- `density` defaults to `normal`. The `compact` preset reduces row heights and chat spacing.
+- `palette` contains optional six-digit HEX overrides for background, surface, text and accent.
 
-Apply these in the renderer independently (for example `data-theme`, `data-accent`, and `data-system-color`). Existing preferences without `systemColor` default to `penguin`.
+Interface autosaves appearance through the existing preferences API. The renderer derives contrast-safe display colors without overwriting the saved seeds. Invalid stored roles are ignored independently. Missing `systemColor` defaults to `penguin`.
 
 `GET /api/plugins` and `bootstrap.plugins` retain the existing built-in, MCP, skill and agent entries, and append Penguin plugins with `kind: "penguin"`. MCP server entries remain a separate integration type.
 
@@ -176,8 +178,8 @@ payload from `data`.
 | `started` | `{ id, command? }`. The ID addresses Stop and the optional command confirms the resolved submission. |
 | `session` | The chat ID as a string. |
 | `message_start` | `{ responseId, sessionId, role: "assistant" }`. Create a pending assistant item keyed by `responseId`. |
-| `message_reasoning` | `{ responseId, text }` replaces the pending reasoning text. `{ responseId, delta }` appends text to that same panel. The committed message carries its final reasoning. |
-| `message_delta` | `{ responseId, delta }`. Append the text to that pending item. |
+| `message_reasoning` | `{ responseId, text }` replaces the pending reasoning text. `{ responseId, delta, trim? }` optionally trims `trim` trailing characters before appending `delta`. The committed message carries its final reasoning. |
+| `message_delta` | `{ responseId, delta, trim? }` (or `{ responseId, text }`). Append `delta` (after trimming `trim` trailing characters when present) to that pending item, or replace it with `text`. |
 | `message` | A committed timeline item, with `responseId` when associated with a provider response. Replace the pending assistant using that ID. A saved index is available immediately for the message actions. |
 | `finished` | `{ code, stopped }`. Clear any pending uncommitted item on stop or error. |
 

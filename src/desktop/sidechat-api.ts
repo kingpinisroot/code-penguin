@@ -125,8 +125,12 @@ async function sendMessage(request: IncomingMessage, response: ServerResponse, c
       provider: resolved.provider, model: resolved.model, snapshot: snapshot.text, history: sidechat.messages, text,
       signal: run.signal,
       onText: (value) => send("sidechat_delta", { runId: run.runId, text: value }),
-      onStatus: (status) => send("sidechat_status", { runId: run.runId, phase: status.phase, attempt: status.attempt,
-        maxAttempts: status.maxAttempts, ...(status.delayMs !== undefined ? { delayMs: status.delayMs } : {}) }),
+      // The sidechat contract reports request and retry progress only.
+      onStatus: (status) => {
+        if (status.phase !== "request" && status.phase !== "retry") return;
+        send("sidechat_status", { runId: run.runId, phase: status.phase, attempt: status.attempt,
+          maxAttempts: status.maxAttempts, ...(status.delayMs !== undefined ? { delayMs: status.delayMs } : {}) });
+      },
     });
     const reason = outcome.status === "cancelled" ? run.reason() ?? "user" : undefined;
     const answer: SidechatMessage = {

@@ -1,5 +1,6 @@
 import { hookId } from "./runtime/capabilities.js";
 import { runtimeLink } from "./sessions/index.js";
+import { SubagentTranscriptStore, type SubagentTranscript } from "./subagents/transcript.js";
 // Code Penguin: command-line interface.
 //
 // The CLI is intentionally thin: it loads layered configuration, constructs the
@@ -39,7 +40,7 @@ import {
   type LlmProvider,
   type ProviderSpec,
 } from "./llm/registry.js";
-import type { ChatMessage, ProviderStatus, ProviderToolCall } from "./llm/provider.js";
+import { isValidMaxTokens, MAX_OUTPUT_TOKENS_LIMIT, type ChatMessage, type ProviderStatus, type ProviderToolCall } from "./llm/provider.js";
 import { isContextLimitError } from "./llm/errors.js";
 import type { ReasoningMode } from "./llm/reasoning.js";
 import type { ProviderTarget } from "./llm/routing.js";
@@ -61,6 +62,7 @@ import {
   listSessions,
   loadSession,
   messagesFromEvents,
+  redactSecretsInString,
   type Session,
   type SessionEvent,
 } from "./sessions/index.js";
@@ -72,6 +74,7 @@ import { McpManager, type McpResource } from "./mcp/client.js";
 import type { McpServerDef } from "./mcp/index.js";
 import { NullUI, type Ui } from "./ui/index.js";
 import { TTYUI } from "./ui/tty.js";
+import { sanitizeTerminalText } from "./ui/terminalText.js";
 import type { ToolApprover, PermissionMode } from "./core/loop.js";
 import { SubagentManager } from "./subagents/manager.js";
 import { DEFAULT_SUBAGENTS } from "./subagents/index.js";
@@ -208,6 +211,8 @@ export interface MainOptions {
     onMessage?: (message: { event: SessionEvent; eventIndex: number; hasPreviousUser: boolean; turn?: number }) => void;
     onAssistantStart?: (turn: number) => void;
     onReasoning?: (turn: number, text: string) => void;
+    /** Readable reasoning as appended deltas; preferred over cumulative onReasoning snapshots. */
+    onReasoningDelta?: (turn: number, delta: string) => void;
     onVariant?: (eventIndex: number) => void;
     onPreviewMessage?: (event: SessionEvent, turn: number) => void;
     command?: SessionEvent["command"];
@@ -221,6 +226,8 @@ export interface MainOptions {
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
     persistReasoning?: boolean;
+    /** The chat's explicitly chosen model, saved on the session when it changes. */
+    persistModel?: { provider: string; model: string };
     /** Desktop permission preset to record on this chat. */
     permissionPreset?: "read-only" | "workspace-write" | "full-access" | "custom";
     initialTool?: ProviderToolCall;
@@ -266,12 +273,24 @@ function stringFlag(flags: Record<string, string | boolean>, name: string): stri
   return typeof value === "string" ? value : undefined;
 }
 
+/** The explicit `--max-tokens` value: a whole number of tokens in 1..MAX_OUTPUT_TOKENS_LIMIT. */
+function maxTokensFlag(flags: Record<string, string | boolean>): number | undefined {
+  const raw = flags["max-tokens"];
+  if (raw === undefined) return undefined;
+  const text = typeof raw === "string" ? raw.trim() : "";
+  const value = /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!isValidMaxTokens(value)) throw new Error(`--max-tokens must be an integer between 1 and ${MAX_OUTPUT_TOKENS_LIMIT}`);
+  return value;
+}
+
 function boolFlag(flags: Record<string, string | boolean>, ...names: string[]): boolean {
   return names.some((name) => flags[name] === true);
 }
 
 function write(stream: CliOutput, text: string): void {
-  stream.write(text);
+  // Text written to a terminal may include model, tool or workspace content;
+  // pipes and files receive it unchanged.
+  stream.write(stream.isTTY ? sanitizeTerminalText(text) : text);
 }
 
 function line(stream: CliOutput, text = ""): void {
@@ -354,8 +373,9 @@ export const HELP_TEXT = [
   "  --base-url <url>            OpenAI-compatible/Anthropic endpoint",
   "  --permission-mode <mode>    default | plan | accept-edits | bypass",
   "  --sandbox <mode>            off | read-only | workspace-write",
-  "  --max-turns <n>             Maximum model requests per run (default 50)",
+  "  --max-turns <n>             Maximum model requests per run (1-500; default: unlimited)",
   "  --auto-continue <n>         Continue automatically up to n times at the turn limit (0-10, default 0)",
+  "  --max-tokens <n>            Completion budget per model request (1-1000000; default: model.maxTokens, else provider default)",
   "  --allowed-tools <list>      Comma-separated tool allowlist",
   "  --file <path>               Read the prompt from a file",
   "  --profile <name>            Named configuration profile",
@@ -447,6 +467,7 @@ function providerSpec(
     name: sameProvider ? config.model?.name : undefined,
     apiKeyEnv: sameProvider ? config.model?.apiKeyEnv : undefined,
     timeoutMs: sameProvider ? config.model?.timeoutMs : undefined,
+    maxTokens: maxTokensFlag(ctx.flags) ?? (sameProvider ? config.model?.maxTokens : undefined),
   };
 }
 
@@ -923,7 +944,10 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
     await ctx.desktop?.onSession?.(sessionCtx.session.id);
     const reasoning = ctx.desktop?.reasoning;
     const preset = ctx.desktop?.permissionPreset;
+    const persistModel = ctx.desktop?.persistModel;
     const chatSettingsUpdate = {
+      ...(persistModel && (persistModel.provider !== savedChat.model?.provider || persistModel.model !== savedChat.model?.model)
+        ? { model: { provider: persistModel.provider, model: persistModel.model } } : {}),
       ...(ctx.desktop?.persistReasoning && reasoning && reasoning !== savedChat.reasoning ? { reasoning } : {}),
       ...(preset && preset !== savedChat.permissionPreset ? { permissionPreset: preset } : {}),
     };
@@ -931,8 +955,17 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
       await appendSessionEvent(sessionCtx.session, { type: "meta", chatSettings: chatSettingsUpdate });
     }
   }
-  const maxTurns = parseIntegerFlag(ctx.flags, "max-turns", config.maxTurns ?? 50, 1, 500);
+  // No turn limit unless --max-turns or penguin.json "maxTurns" sets one.
+  let maxTurns: number | undefined = config.maxTurns;
+  if (ctx.flags["max-turns"] !== undefined) {
+    if (typeof ctx.flags["max-turns"] !== "string") {
+      throw new Error("--max-turns must be an integer between 1 and 500");
+    }
+    maxTurns = parseIntegerFlag(ctx.flags, "max-turns", 0, 1, 500);
+  }
   const autoContinue = parseIntegerFlag(ctx.flags, "auto-continue", config.autoContinue ?? 0, 0, 10);
+  // An explicit flag applies to every route; configured budgets travel with their provider targets.
+  const maxTokens = maxTokensFlag(ctx.flags);
   const temperature = stringFlag(ctx.flags, "temperature")
     ? Number(stringFlag(ctx.flags, "temperature"))
     : config.model?.temperature;
@@ -1018,8 +1051,17 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return;
         }
         const saved = await appendSessionEvent(sessionCtx.session, event);
+        // Only storage is bounded: a truncated assistant answer or reasoning stays complete live, as in runtime-chat.
+        const restoreLive = event.type === "assistant";
+        const liveContent = restoreLive && typeof event.content === "string" ? redactSecretsInString(event.content) : undefined;
+        const liveReasoning = restoreLive && typeof event.reasoning === "string" ? redactSecretsInString(event.reasoning) : undefined;
+        const truncated = (liveContent !== undefined && saved.event.content !== liveContent) ||
+          (liveReasoning !== undefined && saved.event.reasoning !== liveReasoning);
+        const live = truncated ? { ...saved, event: { ...saved.event,
+          ...(liveContent !== undefined ? { content: liveContent } : {}),
+          ...(liveReasoning !== undefined ? { reasoning: liveReasoning } : {}) } } : saved;
         desktop?.onMessage?.({
-          ...saved, turn: response?.guidance ? undefined : response?.turn,
+          ...live, turn: response?.guidance ? undefined : response?.turn,
           hasPreviousUser: sessionCtx.session.messages.some((item) => item.role === "user"),
         });
         return { eventIndex: saved.eventIndex };
@@ -1039,6 +1081,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         maxTurns,
         autoContinue,
         temperature,
+        maxTokens,
         reasoning: desktop?.reasoning ?? savedChat.reasoning ?? config.model?.reasoning,
         requireReasoningEffort: desktop?.requireReasoningEffort,
         goal: savedChat.goal ?? undefined,
@@ -1075,6 +1118,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         onAssistantStart: desktop?.onAssistantStart,
         onDelta: desktop?.onDelta,
         onReasoning: desktop?.onReasoning,
+        onReasoningDelta: desktop?.onReasoningDelta,
         onStatus: desktop?.onStatus,
         onResponse: (metadata) => {
           const { providerId, providerProfileId, requestedModel, actualModel, modelSource } = metadata;
@@ -1082,6 +1126,12 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
         },
         trackAgents: Boolean(desktop),
+        // Helper transcripts belong to the desktop conversation and are deleted with it.
+        onSubagentTranscript: desktop && sessionCtx.session ? (() => {
+          const store = new SubagentTranscriptStore(ctx.penguinHome);
+          const sessionId = sessionCtx.session.id;
+          return (transcript: SubagentTranscript) => store.save(sessionId, transcript);
+        })() : undefined,
         selectedSkill,
         skills: enabledSkills,
       });

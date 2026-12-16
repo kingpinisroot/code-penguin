@@ -17,6 +17,8 @@ export interface McpServerDef {
   authHeaderName?: string;
   /** Stdio credential variable passed only to this server; desktop values are encrypted at rest. */
   authEnv?: string;
+  /** Explicit opt-in to unauthenticated plain HTTP to a non-loopback host. */
+  allowCleartextHttp?: boolean;
   disabled?: boolean;
 }
 

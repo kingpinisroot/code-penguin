@@ -1,6 +1,7 @@
 // PENGUIN: Terminal UI renderer with ANSI diffs, spinners, timestamps.
 import { Ui, UiEvent } from "./index.js";
 import { stderr, stdout } from "node:process";
+import { sanitizeTerminalText } from "./terminalText.js";
 
 const SPINNERS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 let spinIndex = 0;
@@ -18,9 +19,11 @@ export class TTYUI implements Ui {
     const ts = new Date(now).toISOString();
     // Status and tool output belong on stderr. stdout is reserved for the one
     // final answer so `penguin run ... | jq` and normal shell pipelines remain
-    // usable even when a TTY is present.
-    const out = (s: string) => this.err.write(s);
-    const err = (s: string) => this.err.write(s);
+    // usable even when a TTY is present. Event text comes from the model,
+    // tools, MCP servers and the workspace, so every line is sanitized; this
+    // renderer adds no escape sequences of its own here.
+    const out = (s: string) => this.err.write(sanitizeTerminalText(s));
+    const err = out;
 
     switch (ev.type) {
       case "log":
@@ -35,7 +38,8 @@ export class TTYUI implements Ui {
         const t = ev.data as { tool: string; result: unknown };
         err(`\n${ts} ✅ ${t.tool}\n`);
         if (t.result !== undefined && t.result !== null) {
-          const pretty = typeof t.result === "string" ? t.result : JSON.stringify(t.result, null, 2);
+          // Sanitize before truncating so the cut cannot split a sequence.
+          const pretty = sanitizeTerminalText(typeof t.result === "string" ? t.result : JSON.stringify(t.result, null, 2));
           err(pretty.length > 4000 ? pretty.slice(0, 4000) + "\n... (truncated)\n" : pretty + "\n");
         }
         break;
@@ -67,7 +71,9 @@ export class TTYUI implements Ui {
         if (now - this.lastSpinTime > 80) {
           spinIndex = (spinIndex + 1) % SPINNERS.length;
           this.lastSpinTime = now;
-          err(`\r${SPINNERS[spinIndex]} ${typeof ev.data === "string" ? ev.data : ""}`);
+          // The carriage return is the renderer's own; the label is untrusted.
+          const label = sanitizeTerminalText(typeof ev.data === "string" ? ev.data : "").replace(/\n/g, " ");
+          this.err.write(`\r${SPINNERS[spinIndex]} ${label}`);
         }
         break;
       case "context": {
@@ -97,9 +103,10 @@ export class TTYUI implements Ui {
     const linesBefore = before.split("\n");
     const linesAfter = after.split("\n");
     let output = "";
-    if (path) output += `\x1b[1m\x1b[34m${path}\x1b[0m\n`;
-    for (const b of linesBefore) output += `\x1b[90m  ${b}\x1b[0m\n`;
-    for (const a of linesAfter) output += `\x1b[32m+ ${a}\x1b[0m\n`;
+    // Only the colors are trusted; file names and contents are sanitized.
+    if (path) output += `\x1b[1m\x1b[34m${sanitizeTerminalText(path).replace(/\n/g, " ")}\x1b[0m\n`;
+    for (const b of linesBefore) output += `\x1b[90m  ${sanitizeTerminalText(b)}\x1b[0m\n`;
+    for (const a of linesAfter) output += `\x1b[32m+ ${sanitizeTerminalText(a)}\x1b[0m\n`;
     return output;
   }
 }

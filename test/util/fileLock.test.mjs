@@ -164,3 +164,113 @@ test("competing stale-lock reapers do not delete a replacement live lock", async
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+const DEAD_PID = 2147483647;
+
+async function lockFixture(t, prefix) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const lockPath = path.join(directory, "state.lock");
+  const { withFileLock, processIdentity } = await import(fileLockModule);
+  const identity = await processIdentity(process.pid);
+  const liveOwner = (token) => ({ pid: process.pid, token, ...(identity ?? {}) });
+  const install = async (target, owner, raw = JSON.stringify(owner)) => {
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "owner.json"), raw);
+  };
+  const tokenAt = async (target) => {
+    try { return JSON.parse(await fs.readFile(path.join(target, "owner.json"), "utf8"))?.token; }
+    catch { return undefined; }
+  };
+  return { directory, lockPath, withFileLock, liveOwner, install, tokenAt };
+}
+
+test("a reaper gives a lock back when its owner changed after the stale check", async (t) => {
+  const { lockPath, withFileLock, liveOwner, install, tokenAt } = await lockFixture(t, "penguin-reap-race-");
+  await install(lockPath, { pid: DEAD_PID, token: "dead" });
+  const original = fs.rename;
+  let swapped = false;
+  t.mock.method(fs, "rename", async (source, destination) => {
+    // Between the reaper's stale check and its rename, the dead owner's lock
+    // is released and a live process acquires the lock.
+    if (!swapped && source === lockPath && destination.includes(".stale-")) {
+      swapped = true;
+      await fs.rm(lockPath, { recursive: true, force: true });
+      await install(lockPath, liveOwner("live"));
+    }
+    return original(source, destination);
+  });
+  await assert.rejects(withFileLock(lockPath, async () => assert.fail("acquired a live lock"), 150), { code: "LOCKED" });
+  assert.equal(swapped, true);
+  assert.equal(await tokenAt(lockPath), "live");
+});
+
+test("release never removes a lock that another owner installed", async (t) => {
+  const { directory, lockPath, withFileLock, liveOwner, install, tokenAt } = await lockFixture(t, "penguin-release-race-");
+  const original = fs.rename;
+  let swapped = false;
+  await withFileLock(lockPath, async () => {
+    t.mock.method(fs, "rename", async (source, destination) => {
+      // Between release reading its token and moving the lock, the lock
+      // directory is replaced by another owner's.
+      if (!swapped && source === lockPath && destination.includes(".stale-")) {
+        swapped = true;
+        await original(lockPath, `${lockPath}.stale-displaced`);
+        await install(lockPath, liveOwner("other"));
+      }
+      return original(source, destination);
+    });
+  });
+  assert.equal(swapped, true);
+  assert.equal(await tokenAt(lockPath), "other");
+  // The releasing owner's own lock, wherever it went, is cleaned up.
+  assert.deepEqual((await fs.readdir(directory)).filter((name) => name.includes(".stale-")), []);
+});
+
+test("a live lock is never reclaimed and acquisition times out", async (t) => {
+  const { directory, lockPath, withFileLock, liveOwner, install, tokenAt } = await lockFixture(t, "penguin-live-lock-");
+  await install(lockPath, liveOwner("holder"));
+  const started = Date.now();
+  await assert.rejects(withFileLock(lockPath, async () => assert.fail("entered"), 120), { code: "LOCKED" });
+  assert.ok(Date.now() - started >= 100);
+  assert.equal(await tokenAt(lockPath), "holder");
+  assert.deepEqual((await fs.readdir(directory)).sort(), ["state.lock"]);
+});
+
+test("the lock is released when the action throws", async (t) => {
+  const { directory, lockPath, withFileLock } = await lockFixture(t, "penguin-release-error-");
+  await assert.rejects(withFileLock(lockPath, async () => { throw new Error("boom"); }), /boom/);
+  assert.deepEqual(await fs.readdir(directory), []);
+  assert.equal(await withFileLock(lockPath, async () => "again", 200), "again");
+});
+
+test("malformed owner records are recovered after the grace period without crashing", async (t) => {
+  const { directory, lockPath, withFileLock, install } = await lockFixture(t, "penguin-malformed-owner-");
+  const old = new Date(Date.now() - 60_000);
+  for (const raw of ["null", "[]", "42", "{\"pid\":\"1\",\"token\":5}", "{", ""]) {
+    await install(lockPath, undefined, raw);
+    await fs.utimes(lockPath, old, old);
+    await fs.writeFile(`${lockPath}.stale-junk`, "not a directory");
+    assert.equal(await withFileLock(lockPath, async () => "ok", 1_000), "ok", JSON.stringify(raw));
+    await fs.rm(`${lockPath}.stale-junk`, { force: true });
+  }
+  // A malformed record that is still fresh may be a lock being installed.
+  await install(lockPath, undefined, "null");
+  await assert.rejects(withFileLock(lockPath, async () => "entered", 100), { code: "LOCKED" });
+  await fs.rm(lockPath, { recursive: true, force: true });
+  // Malformed reaper markers and quarantines do not break acquisition or release.
+  await fs.writeFile(`${lockPath}.reap-old`, "null");
+  await fs.utimes(`${lockPath}.reap-old`, old, old);
+  await install(`${lockPath}.stale-old`, undefined, "{");
+  await fs.utimes(`${lockPath}.stale-old`, old, old);
+  assert.equal(await withFileLock(lockPath, async () => "clean", 1_000), "clean");
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
+test("abandoned pending directories of dead acquirers are removed during recovery", async (t) => {
+  const { directory, lockPath, withFileLock, install } = await lockFixture(t, "penguin-pending-");
+  await install(lockPath, { pid: DEAD_PID, token: "dead" });
+  await install(`${lockPath}.pending-abandoned`, { pid: DEAD_PID, token: "pending" });
+  assert.equal(await withFileLock(lockPath, async () => "ok", 1_000), "ok");
+  assert.deepEqual(await fs.readdir(directory), []);
+});

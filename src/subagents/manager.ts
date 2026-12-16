@@ -2,6 +2,7 @@
 // Subagents return structured results and never share mutable chat state.
 import { runAgentLoop, type AgentLoopOptions } from "../core/loop.js";
 import { subagentPolicy, type SubagentDef } from "./index.js";
+import { transcriptEntries, type CollectedMessage, type SubagentTranscriptEntry } from "./transcript.js";
 
 export interface SubagentResult {
   name: string;
@@ -11,6 +12,8 @@ export interface SubagentResult {
   success: boolean;
   turns: number;
   error?: string;
+  /** Bounded, redacted conversation of the helper (task, replies, tool displays). */
+  transcript: { entries: SubagentTranscriptEntry[]; truncated: boolean };
 }
 
 export type SubagentLoopOptions = Partial<Omit<AgentLoopOptions, "prompt">> & {
@@ -38,15 +41,24 @@ export class SubagentManager {
       .filter(Boolean)
       .join("\n");
 
+    // Collected as the loop reports them, so a helper that throws still has a transcript.
+    const collected: CollectedMessage[] = [];
+    const onMessage: SubagentLoopOptions["onMessage"] = async (message, response) => {
+      collected.push({ message, ...(response?.reasoning ? { reasoning: response.reasoning } : {}) });
+      return opts.onMessage?.(message, response);
+    };
+    const transcript = () => transcriptEntries(task, collected);
     try {
       const result = await runAgentLoop({
         ...opts,
+        onMessage,
         workspace,
         model: def.model ?? opts.model,
         maxTurns: Math.min(def.maxTurns ?? Infinity, opts.maxTurns ?? 20),
         ...subagentPolicy(def, opts.permissionMode ?? "default", opts.allowedTools),
         prompt: task,
         // Helpers must not recursively delegate; depth is bounded to one level.
+        hostTools: undefined,
         subagentManager: undefined,
         subagents: undefined,
         systemPrompt: [opts.systemPrompt, system].filter(Boolean).join("\n\n"),
@@ -69,6 +81,7 @@ export class SubagentManager {
         success: result.stopReason !== "aborted",
         turns: result.turns,
         ...(result.stopReason === "aborted" ? { error: "Run stopped" } : {}),
+        transcript: transcript(),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -80,6 +93,7 @@ export class SubagentManager {
         success: false,
         turns: 0,
         error: message,
+        transcript: transcript(),
       };
     }
   }

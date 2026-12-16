@@ -9,9 +9,21 @@ const turnId = "current";
 const emit = (method, params) => send({ method, params: { threadId, turnId, ...params } });
 const update = (sessionUpdate, data) => emit("session/update", { sessionId: threadId, update: { sessionUpdate, ...data } });
 let promptId;
+const toolCalls = {};
+// Delegation tool calls: the active turn, a namespaced call, an unknown tool and a stale turn.
+const TOOL_CALLS = {
+  capabilities: { tool: "orchestrator_capabilities", arguments: { search: "fixture" } },
+  delegate: { tool: "delegate_task", arguments: { task: "Summarize a.txt" } },
+  failed: { tool: "delegate_task", arguments: { task: "fail" } },
+  namespaced: { tool: "delegate_task", namespace: "other", arguments: { task: "x" } },
+  unknown: { tool: "run_shell", arguments: { command: "true" } },
+  stale: { tool: "delegate_task", turnId: "stale", arguments: { task: "x" } },
+};
 for await (const line of createInterface({ input: process.stdin })) {
   const { method, params, id, result } = JSON.parse(line);
   const reply = (result) => send({ id, result });
+  if (!acp && method === "initialize" && params.capabilities) appendFileSync("initialize.jsonl", JSON.stringify(params) + "\n");
+  if (!acp && method === "thread/start" && params.dynamicTools) appendFileSync("thread-start.jsonl", JSON.stringify(params) + "\n");
   if (method === "initialize") reply(acp ? { protocolVersion: 1, agentCapabilities: {
     sessionCapabilities: { resume: {}, close: {} }, mcpCapabilities: { http: true },
   } } : {});
@@ -57,6 +69,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.exit(2);
     }
     if (prompt === "wait") continue;
+    if (!acp && prompt === "orchestrator") {
+      appendFileSync("orchestrator-input.jsonl", JSON.stringify(input) + "\n");
+      for (const [name, call] of Object.entries(TOOL_CALLS)) {
+        send({ id: `tool:${name}`, method: "item/tool/call", params: { threadId, turnId, callId: `call-${name}`, ...call } });
+      }
+      continue;
+    }
     if (prompt === "interactive") {
       send({ id: "ask", method: "item/tool/requestUserInput", params: { threadId, turnId,
         questions: [{ id: "q", question: "Which?", header: "Choice", options: null }] } });
@@ -80,6 +99,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (id === "always" || id === "remember") {
     assert.equal(result.outcome.optionId, id === "remember" ? "allow" : "deny");
     send({ id: promptId, result: { stopReason: "end_turn" } });
+  } else if (typeof id === "string" && id.startsWith("tool:")) {
+    toolCalls[id.slice(5)] = result;
+    if (Object.keys(toolCalls).length === Object.keys(TOOL_CALLS).length) {
+      appendFileSync("tool-calls.json", JSON.stringify(toolCalls));
+      emit("turn/completed", { turn: { id: turnId, status: "completed" } });
+    }
   } else if (id === "ask") assert.deepEqual(result, { answers: { q: { answers: ["blue"] } } });
   else if (id === "form") {
     assert.deepEqual(result, { action: "accept", content: { yes: true }, _meta: null });

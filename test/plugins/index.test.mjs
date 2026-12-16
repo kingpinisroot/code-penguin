@@ -108,3 +108,19 @@ test("plugin installation rejects symbolic links instead of copying outside file
   await assert.rejects(registry.install(source), /cannot contain symbolic links/);
   assert.deepEqual(await registry.list(), []);
 });
+
+test("plugin installation revalidates the copied definition before publication", async t => {
+  const { source, registry } = await fixture();
+  const fs = (await import("node:fs/promises")).default;
+  const readdir = fs.readdir;
+  t.mock.method(fs, "readdir", async (dir, options) => {
+    if (dir === source) {
+      const file = path.join(source, "penguin-plugin.json");
+      const manifest = JSON.parse(await readFile(file, "utf8"));
+      await writeFile(file, JSON.stringify({ ...manifest, name: "Changed after validation" }));
+    }
+    return readdir(dir, options);
+  });
+  await assert.rejects(registry.install(source), /changed during installation/);
+  assert.deepEqual(await registry.list(), []);
+});

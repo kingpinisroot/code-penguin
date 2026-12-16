@@ -1,3 +1,4 @@
+import { readTextFile } from "../util/fsx.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseSkillMarkdown } from "./markdown.js";
@@ -26,7 +27,7 @@ export async function claudeComponents(directory: string, id: string, manifest: 
   const read = async (file: string, name: string, requireFrontmatter = false) => {
     const info = await fs.lstat(file);
     if (!info.isFile() || info.nlink > 1 || info.size > 256 * 1024) throw new Error("Claude plugin Markdown must be a regular, singly linked file.");
-    return parseSkillMarkdown(await fs.readFile(file, "utf8"), name, requireFrontmatter);
+    return parseSkillMarkdown(await readTextFile(file, { strictPath: true, maxBytes: 256 * 1024 }), name, requireFrontmatter);
   };
   const append = (name: string, item: Omit<SkillConfig, "id">) => {
     if (skills.some((skill) => skill.id === name)) return;

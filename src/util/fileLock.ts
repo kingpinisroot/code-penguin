@@ -47,23 +47,47 @@ export async function ownerIsAlive(owner: ProcessOwner): Promise<boolean> {
   }
 }
 
-async function isStalePath(lockPath: string): Promise<boolean> {
+/** Parses an owner record; anything but an object with an integer pid and a string token is malformed. */
+function parseOwner(raw: string): Owner | undefined {
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch { return undefined; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const owner = value as Partial<Owner>;
+  if (!Number.isInteger(owner.pid) || typeof owner.token !== "string") return undefined;
+  return owner as Owner;
+}
+
+async function readOwnerRecord(lockPath: string): Promise<string | undefined> {
+  return fs.readFile(path.join(lockPath, "owner.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
+}
+
+type StaleCheck = { stale: boolean; record?: string };
+
+/**
+ * Whether the lock at `lockPath` may be reclaimed, with the owner record that
+ * decision was based on. A missing or malformed record is stale only after a
+ * grace period, so a lock that is being installed is never reclaimed.
+ */
+async function inspectLock(lockPath: string): Promise<StaleCheck> {
   let info: Awaited<ReturnType<typeof fs.stat>>;
   try {
     info = await fs.stat(lockPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { stale: true };
     throw error;
   }
-  const raw = await fs.readFile(path.join(lockPath, "owner.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (!raw) return Date.now() - info.mtimeMs > STALE_GRACE_MS;
-  let owner: Owner;
-  try { owner = JSON.parse(raw) as Owner; }
-  catch { return Date.now() - info.mtimeMs > STALE_GRACE_MS; }
-  return !Number.isInteger(owner.pid) || typeof owner.token !== "string" || !await ownerIsAlive(owner);
+  const record = await readOwnerRecord(lockPath);
+  const owner = record === undefined ? undefined : parseOwner(record);
+  if (!owner) return { stale: Date.now() - info.mtimeMs > STALE_GRACE_MS, record };
+  return { stale: !await ownerIsAlive(owner), record };
+}
+
+async function isStalePath(lockPath: string): Promise<boolean> {
+  return (await inspectLock(lockPath)).stale;
 }
 
 async function hasRecoveryBlocker(lockPath: string): Promise<boolean> {
@@ -85,14 +109,13 @@ async function hasRecoveryBlocker(lockPath: string): Promise<boolean> {
         const [raw, info] = await Promise.all([
           fs.readFile(entryPath, "utf8"), fs.stat(entryPath),
         ]);
-        let owner: Owner;
-        try { owner = JSON.parse(raw) as Owner; }
-        catch {
+        const owner = parseOwner(raw);
+        if (!owner) {
           if (Date.now() - info.mtimeMs <= STALE_GRACE_MS) return true;
           await fs.rm(entryPath, { force: true });
           continue;
         }
-        if (Number.isInteger(owner.pid) && typeof owner.token === "string" && await ownerIsAlive(owner)) return true;
+        if (await ownerIsAlive(owner)) return true;
         await fs.rm(entryPath, { force: true });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -111,16 +134,51 @@ async function tryRemoveStaleLock(lockPath: string): Promise<void> {
   const markerPath = recoveryPath(lockPath, "reap");
   await fs.writeFile(markerPath, JSON.stringify(reaper), { mode: 0o600, flag: "wx" });
   try {
-    if (!await isStalePath(lockPath)) return;
+    const checked = await inspectLock(lockPath);
+    if (!checked.stale) return;
     const quarantinePath = recoveryPath(lockPath, "stale");
     try { await fs.rename(lockPath, quarantinePath); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    if (await isStalePath(quarantinePath)) await fs.rm(quarantinePath, { recursive: true, force: true });
+    // The lock may have been released and acquired again between the check
+    // and the rename. Only the exact record judged stale may be reclaimed; a
+    // different or live owner gets its lock back.
+    const moved = await inspectLock(quarantinePath);
+    if (moved.record !== checked.record || !moved.stale) {
+      await restoreLock(quarantinePath, lockPath);
+      return;
+    }
+    await fs.rm(quarantinePath, { recursive: true, force: true });
+    await removeAbandonedPending(lockPath);
   } finally {
     await fs.rm(markerPath, { force: true });
+  }
+}
+
+/**
+ * Moves a lock that was taken away by mistake back into place. If another
+ * lock was installed meanwhile, the moved lock stays in quarantine, where it
+ * blocks every acquirer until its live owner releases it.
+ */
+async function restoreLock(quarantinePath: string, lockPath: string): Promise<void> {
+  try { await fs.rename(quarantinePath, lockPath); }
+  catch (error) {
+    if (!["EEXIST", "ENOTEMPTY", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+}
+
+/** Removes `.pending-*` directories left behind by acquirers that died. */
+async function removeAbandonedPending(lockPath: string): Promise<void> {
+  const parent = path.dirname(lockPath);
+  const prefix = `${path.basename(lockPath)}.pending-`;
+  for (const entry of await fs.readdir(parent).catch(() => [] as string[])) {
+    if (!entry.startsWith(prefix)) continue;
+    const pendingPath = path.join(parent, entry);
+    if (await isStalePath(pendingPath).catch(() => false)) {
+      await fs.rm(pendingPath, { recursive: true, force: true });
+    }
   }
 }
 
@@ -163,23 +221,36 @@ async function acquire(lockPath: string, timeoutMs: number): Promise<Owner> {
   }
 }
 
+/**
+ * Releases only this owner's lock. The lock is first moved to a private
+ * quarantine name and its token checked there, where nobody else can change
+ * it; a lock that turns out to belong to someone else is moved back.
+ */
 async function release(lockPath: string, owner: Owner): Promise<void> {
-  try {
-    const current = JSON.parse(await fs.readFile(path.join(lockPath, "owner.json"), "utf8")) as Owner;
-    if (current.token === owner.token) await fs.rename(lockPath, recoveryPath(lockPath, "stale"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  const record = await readOwnerRecord(lockPath);
+  if (record !== undefined && parseOwner(record)?.token === owner.token) {
+    const quarantinePath = recoveryPath(lockPath, "stale");
+    let moved = false;
+    try {
+      await fs.rename(lockPath, quarantinePath);
+      moved = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (moved) {
+      const current = await readOwnerRecord(quarantinePath);
+      if (current === undefined || parseOwner(current)?.token !== owner.token) await restoreLock(quarantinePath, lockPath);
+    }
   }
   const parent = path.dirname(lockPath);
   const name = `${path.basename(lockPath)}.stale-`;
   for (const entry of await fs.readdir(parent)) {
     if (!entry.startsWith(name)) continue;
     const quarantinePath = path.join(parent, entry);
-    try {
-      const current = JSON.parse(await fs.readFile(path.join(quarantinePath, "owner.json"), "utf8")) as Owner;
-      if (current.token === owner.token) await fs.rm(quarantinePath, { recursive: true, force: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const current = await readOwnerRecord(quarantinePath).catch(() => undefined);
+    // Malformed quarantines belong to nobody here; recovery reclaims them.
+    if (current !== undefined && parseOwner(current)?.token === owner.token) {
+      await fs.rm(quarantinePath, { recursive: true, force: true });
     }
   }
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { startDesktop } from "../../dist/desktop/server.mjs";
 
 const peer = `import process from "node:process";
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const acp = process.argv[2] === "acp";
 const wire = { jsonrpc: "2.0" };
@@ -52,8 +53,15 @@ for await (const { id, method, params, result } of (async function*() {
     if (resumed && params.threadId !== threadId) process.exit(4);
     emit({id,result:{thread:{id:threadId},model:"fixture-codex",sandbox:{type:params.sandbox === "read-only" ? "readOnly" : "workspaceWrite"}}});
   } else if (method === "session/new" || method === "session/resume") {
-    const [server] = params.mcpServers;
-    if (params.mcpServers.length !== 1 || server.name !== "selected" || server.type !== "http" ||
+    // A chat run's delegation server is a loopback endpoint with its own bearer token.
+    const delegation = params.mcpServers.filter(({ name }) => name === "penguin_orchestrator");
+    if (delegation.length) appendFileSync(".delegation-servers", method + "\\n");
+    if (delegation.length > 1 || (delegation.length &&
+        (!/^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/api\\/internal\\/orchestrator-mcp$/.test(delegation[0].url) ||
+        !/^Bearer [a-f0-9]{64}$/.test(delegation[0].headers[0]?.value)))) process.exit(12);
+    const servers = params.mcpServers.filter(({ name }) => name !== "penguin_orchestrator");
+    const [server] = servers;
+    if (servers.length !== 1 || server.name !== "selected" || server.type !== "http" ||
         server.url !== "https://example.test/selected" || server.headers[0]?.name !== "Authorization" ||
         server.headers[0]?.value !== "Bearer fixture-mcp-secret") process.exit(5);
     resumed = method === "session/resume";
@@ -181,7 +189,12 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
   };
   const idOf = (events) => events.find(({ type }) => type === "session")?.data;
   const runtimes = await (await request("/api/runtimes")).json();
-  assert.deepEqual(runtimes.runtimes.map(({ id, installed }) => [id, installed]), [["codex", true], ["antigravity", true]]);
+  assert.deepEqual(runtimes.runtimes.map(({ id }) => id), ["codex", "antigravity", "opencode", "claude"]);
+  assert.deepEqual(runtimes.runtimes.slice(0, 2).map(({ installed }) => installed), [true, true]);
+  assert.deepEqual(runtimes.descriptors.map(({ id, label, modelSource, mcp }) => [id, label, modelSource, mcp]), [
+    ["penguin", "Penguin", "provider", "local"], ["codex", "Codex", "catalog", "vendor"],
+    ["antigravity", "Antigravity", "catalog", "shared-https"], ["opencode", "OpenCode", "catalog", "shared-https"],
+    ["claude", "Claude Code", "catalog", "vendor"]]);
   const inventory = await (await request("/api/capabilities?runtime=antigravity&projectId=fixture")).text();
   assert.doesNotMatch(inventory, /encrypted-fixture|fixture-mcp-secret|unassigned|disabled/);
   assert.deepEqual(JSON.parse(inventory).entries.map(({ id }) => id), ["mcp:selected"]);
@@ -255,7 +268,12 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       });
       assert.equal(redacted.at(-1).data.code, 0);
       assert.doesNotMatch(JSON.stringify(redacted), /fixture-mcp-/);
-      assert.match(redacted.findLast(({ type }) => type === "message_reasoning").data.text, /\[redacted\]/);
+      // Streamed reasoning: `text` replaces what is shown, `delta` trims optional tail and appends.
+      const streamedReasoning = redacted.filter(({ type }) => type === "message_reasoning")
+        .reduce((shown, { data }) => typeof data.text === "string" ? data.text
+          : (data.trim ? shown.slice(0, Math.max(0, shown.length - data.trim)) : shown) + (data.delta ?? ""), "");
+      assert.match(streamedReasoning, /\[redacted\]/);
+      assert.doesNotMatch(streamedReasoning, /fixture-mcp-secret/);
     }
     const stopped = await run({ prompt: "Stop", session }, async ({ type }, events) => {
       if (type === "message_delta") {
@@ -268,7 +286,8 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
     assert.equal(stopped.filter(({ type }) => type === "finished").length, 1);
     assert.ok(!stopped.some(({ type }) => type === "error"));
     assert.ok(stopped.some(({ type, data }) => type === "message" && data.reasoning === "Summary only."));
-    assert.equal((await request("/api/run", { runtime: "penguin", session, prompt: "Switch runtime" })).status, 400);
+    // Continuing cannot change runtimes; a normal prompt would hand off (tested in test/desktop/handoff-run.test.mjs).
+    assert.equal((await request("/api/run", { runtime: "penguin", session, continueSession: true })).status, 400);
     if (runtime === "codex") {
       const crashed = await run({ prompt: "Disconnect", session });
       assert.equal(crashed.at(-1).data.code, 1);
@@ -278,6 +297,15 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       assert.equal(repeat.at(-1).data.stopped, true);
       assert.ok(repeat.some(({ type, data }) => type === "approval" && data.tool === "Repeat interrupted request"));
       assert.equal(idOf(repeat), undefined);
+      // Full Access repeats without the prompt but still shows the notice.
+      const permission = `/api/sessions/${session}/permission`;
+      assert.equal((await request(permission, { preset: "full-access", confirmFullAccess: true })).status, 200);
+      const repeatFull = await run({ prompt: "Disconnect", session }, async ({ type, data }) => {
+        assert.ok(type !== "approval", `unexpected approval: ${data?.tool}`);
+      });
+      assert.ok(repeatFull.some(({ type, data }) => type === "log" && /may have run before disconnecting/.test(data)));
+      assert.equal(repeatFull.at(-1).data.code, 1);
+      assert.equal((await request(permission, { preset: "read-only" })).status, 200);
       const recovered = await run({ prompt: "Recover", session });
       assert.equal(recovered.at(-1).data.code, 0);
       const route = `/api/sessions/${session}/runtime`;
@@ -300,6 +328,8 @@ test("desktop creates, resumes, approves and cancels independent Codex and Antig
       assert.equal(next.find(({ type }) => type === "started").data.runtime, "antigravity");
       assert.equal(next.at(-1).data.code, 0);
       assert.ok(next.some(({ type, data }) => type === "message" && data.content === "Resumed existing thread."));
+      // Antigravity chat runs reach delegation through the run's loopback MCP server.
+      assert.match(await readFile(join(workspace, ".delegation-servers"), "utf8"), /session\/(new|resume)/);
     }
   }
 });

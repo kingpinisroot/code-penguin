@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildRepoMap, RepoMapCache, extractDefinitions, identifiersFromText, rankFiles } from "../../src/context/repomap.ts";
-import { globToRegExp, matchesAnyGlob } from "../../src/util/glob.ts";
+import { compileGlob, matchesAnyGlob } from "../../src/util/glob.ts";
 
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-repomap-"));
@@ -83,12 +83,12 @@ test("definition extraction, ranking and glob helpers", () => {
   const ranks = rankFiles(["a", "b"], new Map([["a", new Map([["b", 1]])]]), new Map());
   assert.ok(ranks.get("b") > ranks.get("a"));
   assert.deepEqual(identifiersFromText("fix runAgentLoop and the repo_map in RepoMapCache please"), ["runAgentLoop", "repo_map", "RepoMapCache"]);
-  assert.equal(globToRegExp("src/**/*.ts").test("src/a/b/c.ts"), true);
-  assert.equal(globToRegExp("src/**/*.ts").test("src/c.ts"), true);
-  assert.equal(globToRegExp("*.md").test("docs/a.md"), true);
-  assert.equal(globToRegExp("/docs/*.md").test("x/docs/a.md"), false);
+  assert.equal(compileGlob("src/**/*.ts").test("src/a/b/c.ts"), true);
+  assert.equal(compileGlob("src/**/*.ts").test("src/c.ts"), true);
+  assert.equal(compileGlob("*.md").test("docs/a.md"), true);
+  assert.equal(compileGlob("/docs/*.md").test("x/docs/a.md"), false);
   assert.equal(matchesAnyGlob("./test/{a,b}.mjs".replace("{a,b}", "b"), ["test/{a,b}.mjs"]), true);
-  assert.equal(globToRegExp("build/").test("build/x/y.js"), true);
+  assert.equal(compileGlob("build/").test("build/x/y.js"), true);
 });
 
 test("--repo-map is a boolean flag that never swallows the prompt", async () => {

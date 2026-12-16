@@ -15,6 +15,7 @@ import {
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { GuidanceSource } from "./guidance.js";
 import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
+import { redactSecretsInString } from "../sessions/index.js";
 import { attachInlineImages, type InlineImage } from "../llm/images.js";
 import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
@@ -30,6 +31,7 @@ import type { Ui, UiEvent } from "../ui/index.js";
 import type { McpManager } from "../mcp/client.js";
 import { subagentPolicy, type SubagentDef } from "../subagents/index.js";
 import type { SubagentManager } from "../subagents/manager.js";
+import type { SubagentTranscript } from "../subagents/transcript.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import "../llm/registry.js";
 import { captureAfter, captureBefore, CHANGE_TOOLS, newChangeBudget, type ChangeArtifact, type ChangeBudget } from "./changes.js";
@@ -54,6 +56,10 @@ export interface ToolApprovalRequest {
   turn: number;
   /** The tool call waiting for this decision (matches tool_start.id), when there is one. */
   callId?: string;
+  /** Internal caller identity for run-scoped approval caching (stripped before UI delivery). */
+  scope?: string;
+  /** Set by the desktop when the user may allow this request for the rest of the run. */
+  canRemember?: boolean;
 }
 
 export type ToolApprover = (request: ToolApprovalRequest) => Promise<boolean>;
@@ -73,7 +79,12 @@ export interface AgentLoopOptions {
   model?: string;
   sources?: AgentSource[];
   memoryDirectory?: string;
-  /** Model turns per segment, an application safety bound (default 50). */
+  /**
+   * Model turns per segment, an optional application safety bound. When
+   * omitted, no artificial turn limit applies: the run continues until the
+   * model finishes, the response is truncated, an error occurs or the signal
+   * aborts it.
+   */
   maxTurns?: number;
   /**
    * Automatic continuation when a segment reaches `maxTurns` (default 0: stop).
@@ -87,6 +98,8 @@ export interface AgentLoopOptions {
   projectContext?: ProjectContext;
   penguinHome?: string;
   temperature?: number;
+  /** Completion budget per provider request; unset leaves the provider's own setting. */
+  maxTokens?: number;
   reasoning?: ChatRequest["reasoning"];
   requireReasoningEffort?: boolean;
   goal?: string;
@@ -141,10 +154,18 @@ export interface AgentLoopOptions {
   onAssistantStart?: (turn: number) => void;
   onDelta?: (content: string, turn: number) => void;
   onReasoning?: (turn: number, text: string) => void;
+  /** Readable reasoning as appended deltas (O(1) per chunk). */
+  onReasoningDelta?: (turn: number, delta: string) => void;
   /** Provider attempt/retry progress. */
   onStatus?: (status: ProviderStatus) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
   trackAgents?: boolean;
+  /**
+   * Persists a finished helper's bounded transcript (desktop runs with a
+   * session). Resolves true when it was saved; agent_finished reports that as
+   * `hasTranscript`.
+   */
+  onSubagentTranscript?: (transcript: SubagentTranscript) => Promise<boolean>;
   /** Keep only the most recent N non-system messages once the conversation grows. */
   compactionThreshold?: number;
   compactionKeep?: number;
@@ -306,8 +327,32 @@ export interface ResponseMetadata {
 /** Desktop-supplied tools; see AgentLoopOptions.hostTools. */
 export interface HostToolProvider {
   specs: readonly ToolSpec[];
-  execute(name: string, args: Record<string, unknown>, context: { signal?: AbortSignal; callId: string }): Promise<unknown>;
+  execute(name: string, args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
 }
+
+/**
+ * The run a host tool was called from. `parent` is this run's own permission
+ * engine, sandbox, hooks, approver, provider and MCP connections, so a host
+ * tool that starts a helper (delegate_task) reuses them and cannot widen
+ * them. `emit` reports helper lifecycle events on the run's event stream.
+ */
+export interface HostToolContext {
+  signal?: AbortSignal;
+  callId: string;
+  parent?: HostToolParent;
+}
+
+export type HostToolParent = Pick<AgentLoopOptions, "provider" | "model" | "sources" | "memoryDirectory" | "agentSettings" |
+  "projectContext" | "penguinHome" | "temperature" | "maxTokens" | "reasoning" | "approveTool" | "mcpManager" | "env" | "allowedTools" |
+  "onSubagentTranscript" | "signal"> & {
+  workspace: string;
+  permissionMode: PermissionMode;
+  permissionEngine: PermissionEngine;
+  sandboxManager: SandboxManager;
+  hookManager: HookManager;
+  memoryManager: MemoryFileManager;
+  emit(event: UiEvent): Promise<void>;
+};
 
 interface PreparedTool {
   spec: ToolSpec;
@@ -322,13 +367,16 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   if (!opts.prompt.trim() && !opts.attachments?.length && history.length === 0) {
     throw new Error("AgentLoop: a prompt or prior history is required");
   }
-  const requestedTurns = opts.maxTurns ?? 50;
-  if (!Number.isFinite(requestedTurns)) throw new Error("AgentLoop: maxTurns must be finite");
-  const maxTurns = Math.max(1, Math.floor(requestedTurns));
+  let maxTurns = 0;
+  let turnLimit = Infinity;
+  if (opts.maxTurns !== undefined) {
+    if (!Number.isFinite(opts.maxTurns)) throw new Error("AgentLoop: maxTurns must be finite");
+    maxTurns = Math.max(1, Math.floor(opts.maxTurns));
+    turnLimit = maxTurns;
+  }
   const requestedContinue = opts.autoContinue ?? 0;
   if (!Number.isFinite(requestedContinue)) throw new Error("AgentLoop: autoContinue must be finite");
   const autoContinueLimit = Math.min(MAX_AUTO_CONTINUE, Math.max(0, Math.floor(requestedContinue)));
-  let turnLimit = maxTurns;
   let autoContinued = 0;
   let skippedToolCalls = 0;
   const permissionMode = opts.permissionMode ?? "default";
@@ -514,21 +562,21 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       queue.delivered(item.id, { turn: turns + 1, eventIndex });
     }
   };
-  const turnLimitState = () => ({ turns, maxTurns: turnLimit, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
+  const turnLimitState = () => ({ turns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
   /**
    * Grant another segment at the turn limit when automatic continuation allows
    * it. Runs at a safe boundary: the proposed calls have not started yet and
    * run normally afterwards, so nothing is repeated or dropped.
    */
   const continueSegment = async (): Promise<boolean> => {
-    if (autoContinued >= autoContinueLimit || opts.signal?.aborted) return false;
+    if (!Number.isFinite(turnLimit) || autoContinued >= autoContinueLimit || opts.signal?.aborted) return false;
     autoContinued++;
     turnLimit += maxTurns;
     await emit(opts.ui, { type: "turn_limit", data: { action: "continued", ...turnLimitState() } });
     return true;
   };
   let loopFailed = false;
-  const compactionOptions = {
+  const compactionOptions: CompactionOptions = {
     prompt: opts.prompt, compactionThreshold: opts.compactionThreshold, compactionKeep: opts.compactionKeep,
     compactionTokenThreshold: opts.compactionTokenThreshold, compactionFocus: opts.compactionFocus, priorCompaction: opts.priorCompaction,
   };
@@ -556,15 +604,24 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         break;
       }
       let planned = planCompaction(messages, compactionOptions);
-      if (planned.compactedNow > compaction.droppedMessages) {
+      if (planned.compactedNow > 0) {
         // Compaction is lossy; invariant instructions are re-read from their
         // current sources instead of trusting whatever survived the window.
         const compactionSpan = telemetry.startSpan("penguin.compaction", { "penguin.turn": turns }, runSpan);
         compaction.passes++;
-        compaction.droppedMessages = planned.compactedNow;
         const reloaded = await reloadInvariants().catch(() => [] as string[]);
         compaction.reloads++;
         planned = planCompaction(messages, compactionOptions);
+        compaction.droppedMessages += planned.compactedNow;
+        // Shrink messages in place so long unlimited runs neither re-compact every
+        // turn nor retain dropped tool outputs and inline images in memory.
+        const system = messages.filter((message) => message.role === "system");
+        const keptNonSystem = planned.messages.filter((message) => message.role !== "system");
+        messages.splice(0, messages.length, ...system, ...keptNonSystem);
+        compactionOptions.priorCompaction = {
+          droppedMessages: planned.dropped,
+          focus: compactionOptions.compactionFocus ?? compactionOptions.priorCompaction?.focus,
+        };
         compactionSpan.setAttributes({ "penguin.compaction.dropped": planned.dropped, "penguin.compaction.kept": planned.kept,
           "penguin.compaction.reloaded": reloaded.length });
         compactionSpan.end();
@@ -588,11 +645,13 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         tools: toolSpecs.length > 0 ? toolSpecs : undefined,
         model: opts.model,
         temperature: opts.temperature,
+        ...(opts.maxTokens === undefined ? {} : { maxTokens: opts.maxTokens }),
         reasoning: opts.reasoning,
         requireReasoningEffort: opts.requireReasoningEffort,
         signal: opts.signal,
         onDelta: opts.onDelta ? (text) => { noteToken(); opts.onDelta?.(text, turns); } : undefined,
         onReasoning: opts.onReasoning ? (text) => { noteToken(); opts.onReasoning?.(turns, text); } : undefined,
+        onReasoningDelta: opts.onReasoningDelta ? (delta) => { noteToken(); opts.onReasoningDelta?.(turns, delta); } : undefined,
         onStatus: opts.onStatus,
       }).catch((error: unknown) => {
         if (!opts.signal?.aborted) {
@@ -776,7 +835,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     compaction,
     ...(lastRateLimits ? { rateLimits: lastRateLimits } : {}),
     activeRules: selectedRules.inline.map((rule) => rule.id),
-    turnLimit: { segmentTurns: maxTurns, maxTurns: turnLimit, autoContinued, autoContinueLimit,
+    turnLimit: { segmentTurns: maxTurns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, autoContinued, autoContinueLimit,
       reached: stopReason === "max-turns", skippedToolCalls },
     durationMs: Date.now() - startedAt,
     ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };
@@ -1054,7 +1113,7 @@ async function runOneTool(
       }
       result = rest;
     } else if (tool.source === "host" && ctx.opts.hostTools) {
-      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id });
+      result = await ctx.opts.hostTools.execute(call.name, effective, { signal, callId: call.id, parent: hostToolParent(ctx) });
     } else if (tool.source === "mcp" && ctx.opts.mcpManager) {
       result = await ctx.opts.mcpManager.callTool(call.name, effective);
     } else {
@@ -1102,6 +1161,20 @@ async function runOneTool(
   }
 }
 
+/** This run's own context for a host tool (see HostToolContext). */
+function hostToolParent(ctx: ToolRunContext): HostToolParent {
+  const { opts } = ctx;
+  return {
+    workspace: ctx.workspace, provider: ctx.provider, model: opts.model, sources: opts.sources,
+    memoryDirectory: opts.memoryDirectory, agentSettings: opts.agentSettings, projectContext: opts.projectContext,
+    penguinHome: opts.penguinHome, temperature: opts.temperature, maxTokens: opts.maxTokens, reasoning: opts.reasoning,
+    permissionMode: ctx.permissionMode, permissionEngine: ctx.permissions, sandboxManager: ctx.sandbox, hookManager: ctx.hooks,
+    memoryManager: ctx.memory, approveTool: opts.approveTool, mcpManager: opts.mcpManager, env: opts.env,
+    allowedTools: opts.allowedTools, onSubagentTranscript: opts.onSubagentTranscript, signal: opts.signal,
+    emit: (event) => emit(opts.ui, event),
+  };
+}
+
 async function runSubagentTask(
   args: Record<string, unknown>,
   ctx: ToolRunContext,
@@ -1125,49 +1198,108 @@ async function runSubagentTask(
   // Run agent_start hook
   await ctx.hooks.run("agent_start", { agent: def.name, prompt: args.prompt, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
   ctx.opts.signal?.throwIfAborted();
-  if (ctx.opts.trackAgents) await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: args.prompt } });
-  const result = await manager.spawn(def, args.prompt, {
-    workspace: ctx.workspace,
-    provider: ctx.provider,
-    sources: ctx.opts.sources,
-    memoryDirectory: ctx.opts.memoryDirectory,
-    agentSettings: ctx.opts.agentSettings,
-    projectContext: ctx.opts.projectContext,
-    penguinHome: ctx.opts.penguinHome,
-    model: ctx.opts.model,
-    maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
-    temperature: ctx.opts.temperature,
-    reasoning: ctx.opts.reasoning,
-    ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
-    permissionEngine: ctx.permissions,
-    sandboxManager: ctx.sandbox,
-    hookManager: ctx.hooks,
-    memoryManager: ctx.memory,
-    approveTool: ctx.opts.approveTool,
-    ui: ctx.opts.trackAgents ? {
-      onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event } }),
-    } : ctx.opts.ui,
-    onDelta: ctx.opts.trackAgents ? (text) => {
-      void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
-    } : undefined,
-    mcpManager: ctx.opts.mcpManager,
-    env: ctx.opts.env,
-    signal: ctx.opts.signal,
-  });
-  const detail = {
-    agent: result.name,
-    success: result.success,
-    output: result.output.slice(0, 50_000),
-    toolsUsed: result.toolsUsed,
-    turns: result.turns,
-    ...(result.error ? { error: result.error } : {}),
+  const started = Date.now();
+  const startedAt = new Date(started).toISOString();
+  // Exactly one agent_finished follows agent_started, including when the run stops or the helper throws.
+  let finished = false;
+  const finish = async (data: Record<string, unknown>) => {
+    if (!ctx.opts.trackAgents || finished) return;
+    finished = true;
+    const finishedAt = Date.now();
+    await emit(ctx.opts.ui, { type: "agent_finished", data: { id, name: def.name, startedAt,
+      finishedAt: new Date(finishedAt).toISOString(), durationMs: finishedAt - started, ...data } });
   };
-  // Run agent_end hook
-  await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
-  ctx.opts.signal?.throwIfAborted();
-  if (ctx.opts.trackAgents) await emit(ctx.opts.ui, { type: "agent_finished", data: { id, ...detail } });
-  return detail;
+  if (ctx.opts.trackAgents) {
+    const prompt = redactSecretsInString(args.prompt);
+    const task = prompt.slice(0, SUBAGENT_EVENT_LIMITS.task);
+    await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: args.prompt, task,
+      ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt } });
+  }
+  try {
+    const result = await manager.spawn(def, args.prompt, {
+      workspace: ctx.workspace,
+      provider: ctx.provider,
+      sources: ctx.opts.sources,
+      memoryDirectory: ctx.opts.memoryDirectory,
+      agentSettings: ctx.opts.agentSettings,
+      projectContext: ctx.opts.projectContext,
+      penguinHome: ctx.opts.penguinHome,
+      model: ctx.opts.model,
+      maxTurns: Math.min(ctx.opts.maxTurns ?? 20, 20),
+      temperature: ctx.opts.temperature,
+      maxTokens: ctx.opts.maxTokens,
+      reasoning: ctx.opts.reasoning,
+      ...subagentPolicy(def, ctx.permissionMode, ctx.opts.allowedTools),
+      permissionEngine: ctx.permissions,
+      sandboxManager: ctx.sandbox,
+      hookManager: ctx.hooks,
+      memoryManager: ctx.memory,
+      approveTool: ctx.opts.approveTool ? (request) => ctx.opts.approveTool!({ ...request, scope: `subagent:${id}` }) : undefined,
+      ui: ctx.opts.trackAgents ? {
+        onEvent: (event) => emit(ctx.opts.ui, { type: "agent_event", data: { id, event: helperEvent(event) } }),
+      } : ctx.opts.ui,
+      onDelta: ctx.opts.trackAgents ? (text) => {
+        void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
+      } : undefined,
+      mcpManager: ctx.opts.mcpManager,
+      env: ctx.opts.env,
+      signal: ctx.opts.signal,
+    });
+    const detail = {
+      agent: result.name,
+      success: result.success,
+      output: result.output.slice(0, 50_000),
+      toolsUsed: result.toolsUsed,
+      turns: result.turns,
+      durationMs: Date.now() - started,
+      ...(result.error ? { error: result.error } : {}),
+    };
+    const status = result.success ? "completed" : result.error === "Run stopped" ? "stopped" : "failed";
+    const summary = redactSecretsInString(result.output.trim() || result.summary);
+    const finishedAt = Date.now();
+    const task = redactSecretsInString(args.prompt);
+    const hasTranscript = Boolean(result.transcript && ctx.opts.onSubagentTranscript && await ctx.opts.onSubagentTranscript({
+      id, name: def.name, status,
+      task: task.slice(0, SUBAGENT_EVENT_LIMITS.task), taskTruncated: task.length > SUBAGENT_EVENT_LIMITS.task,
+      summary: summary.slice(0, SUBAGENT_EVENT_LIMITS.summary) || null, summaryTruncated: summary.length > SUBAGENT_EVENT_LIMITS.summary,
+      error: result.error ? redactSecretsInString(result.error).slice(0, 1000) : null,
+      turns: result.turns, toolsUsed: result.toolsUsed.slice(0, 20), durationMs: finishedAt - started,
+      startedAt, finishedAt: new Date(finishedAt).toISOString(),
+      truncated: result.transcript.truncated, entries: result.transcript.entries,
+    }).catch(() => false));
+    await finish({ ...detail, status, hasTranscript,
+      summary: summary.slice(0, SUBAGENT_EVENT_LIMITS.summary), ...(summary.length > SUBAGENT_EVENT_LIMITS.summary ? { summaryTruncated: true } : {}) });
+    // Run agent_end hook
+    await ctx.hooks.run("agent_end", { agent: def.name, result: detail, workspace: ctx.workspace }, ctx.opts.signal).catch(() => undefined);
+    ctx.opts.signal?.throwIfAborted();
+    return detail;
+  } catch (error) {
+    const stopped = ctx.opts.signal?.aborted === true;
+    const message = stopped ? "Run stopped" : error instanceof Error ? error.message : String(error);
+    await finish({ agent: def.name, success: false, status: stopped ? "stopped" : "failed", hasTranscript: false,
+      error: redactSecretsInString(message).slice(0, 1000) });
+    throw error;
+  }
 }
+
+/**
+ * A helper's nested event as forwarded in `agent_event`: tool events carry the
+ * renderer display and identity only, never raw arguments or results (file
+ * contents, command output beyond the display bounds). Other events pass as-is.
+ */
+function helperEvent(event: UiEvent): UiEvent {
+  if (event.type !== "tool_start" && event.type !== "tool_end" && event.type !== "tool_error") return event;
+  const data = (event.data && typeof event.data === "object" ? event.data : {}) as Record<string, unknown>;
+  const name = typeof data.name === "string" ? data.name : typeof data.tool === "string" ? data.tool : undefined;
+  return { type: event.type, data: {
+    id: data.id, name, tool: name, display: data.display,
+    ...(typeof data.durationMs === "number" ? { durationMs: data.durationMs } : {}),
+    ...(typeof data.error === "string" ? { error: redactSecretsInString(data.error).slice(0, 1000) } : {}),
+  } };
+}
+
+/** Bounds for helper-agent lifecycle events; the tool result keeps its own limits. */
+export const SUBAGENT_EVENT_LIMITS = Object.freeze({ task: 2000, summary: 4000 });
 
 async function checkPermission(
   tool: string,
@@ -1185,7 +1317,10 @@ async function checkPermission(
     return `Permission denied: ${tool} can modify the workspace but the sandbox is read-only`;
   }
 
-  const allowByDefault = host || (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
+  // A helper inherits this run's policy for every tool it calls, so starting
+  // one needs no prompt by default. Explicit task rules still apply.
+  const subagent = source === "subagent";
+  const allowByDefault = host || subagent || (browser ? BROWSER_READ_TOOLS.has(tool) : READ_ONLY_TOOLS.has(tool)) ||
     (ctx.permissionMode === "accept-edits" && EDIT_TOOLS.has(tool));
   const decision: PermissionDecision = ctx.permissions.checkTool(tool, args, allowByDefault);
   if (decision === "deny") return `Permission denied for tool: ${tool}`;

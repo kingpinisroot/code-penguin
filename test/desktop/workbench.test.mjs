@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
+import { ArtifactStore, MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
+import { contrastRatio } from "../../src/desktop/theme.ts";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
+import { ORCHESTRATOR_HINT } from "../../src/runtime/orchestrator-tools.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
@@ -23,10 +25,10 @@ async function waitFor(check, description) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function browserPage(t, profile) {
+async function browserPage(t, profile, switches = []) {
   const child = spawn(executable, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
     "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0",
-    `--user-data-dir=${profile}`, "--window-size=1200,760", "about:blank"], { stdio: "ignore" });
+    `--user-data-dir=${profile}`, "--window-size=1200,760", ...switches, "about:blank"], { stdio: "ignore" });
   const exited = once(child, "exit");
   t.after(async () => { child.kill(); await exited; });
   const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
@@ -83,7 +85,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await send("Page.navigate", { url });
     await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
     await evaluate(`document.querySelector("#workbench-toggle").click(); document.querySelector("#tab-browser").click()`);
-    assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden &&
+    assert.ok(await evaluate(`document.querySelector("#browser-toolbar").hidden && document.querySelector("#browser-slots").hidden &&
       document.querySelector("#browser-status").textContent.includes("Electron")`));
     await evaluate(`document.querySelector("#workbench-close").click()`);
     await waitFor(() => evaluate(`[...document.querySelectorAll(".brand img, #empty img")].length === 2 &&
@@ -109,12 +111,13 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await waitFor(() => evaluate(`!document.querySelector("#mcp").hidden`), "mcp view before history back");
     await evaluate(`history.back()`);
     await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "history back to chat");
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["general", "providers", "behavior", "prompt"]);
+      ["interface", "agent", "models", "integrations", "workspace", "security"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
+    assert.ok(await evaluate('document.querySelector("#default-permission-preset").disabled'));
     assert.match(await status("sandbox-mcp-status"), /Configured MCP integrations are allowed/);
     await evaluate('document.querySelector("#probe-sandbox").click()');
     await waitFor(async () => (await status("sandbox-diagnostic")).includes("Full enforcement verified"), "successful probe");
@@ -122,9 +125,10 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     assert.deepEqual(saved.sandbox, { network: "blocked", allowExternalMcp: false,
       denyPaths: ["private.txt"], runtimeExecutables: ["/usr/bin/true"] });
 
-    await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
+    await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     assert.ok(await evaluate(`document.querySelector("#agent-settings").offsetHeight > 0 &&
-      document.querySelector("#project-behavior").offsetHeight > 0`));
+      document.querySelector("#prompt-settings").offsetHeight > 0`));
+    await evaluate(`document.querySelector('[data-settings="workspace"]').click()`);
     const checkboxAlignment = () => evaluate(`(() => {
       const field = document.querySelector('#project-behavior input[type="checkbox"]');
       const instructions = document.querySelector("#project-behavior textarea").getBoundingClientRect();
@@ -147,12 +151,12 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await evaluate("window.previousPage = true");
     await send("Page.reload");
     await waitFor(() => evaluate(`!window.previousPage && document.querySelector("#new")?.disabled === false`), "desktop reload");
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="behavior"]').click()`);
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="agent"]').click()`);
     await waitFor(() => evaluate(`document.querySelector("#project-behavior")?.elements.instructions.value === "Keep the fixture focused."`), "reloaded project behavior");
     assert.equal(await evaluate(`document.querySelector("#project-behavior").elements.loadInstructionFiles.checked`), false);
   });
 
-test("workbench scrolls without chrome and keeps live reasoning on navigable response variants",
+test("workbench uses thin scrollbars and keeps live reasoning on navigable response variants",
   { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "penguin-workbench-"));
     const home = join(root, "home");
@@ -310,7 +314,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
         node.scrollTop = 90;
         return [getComputedStyle(node).scrollbarWidth, node.scrollHeight > node.clientHeight, node.scrollTop];
       })()`);
-      assert.equal(scroll[0], "none", selector);
+      assert.equal(scroll[0], "thin", selector);
       assert.equal(scroll[1], true, selector);
       assert.ok(scroll[2] > 0, selector);
     }
@@ -335,7 +339,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       userWidth: document.querySelector(".message.user").offsetWidth,
       author: document.querySelector(".message.assistant .author").textContent,
       language: document.querySelector(".code-head span").textContent,
-      copy: document.querySelector(".code-head button").textContent,
+      copy: document.querySelector(".code-head button use").getAttribute("href"),
     })`);
     assert.equal(layout.rootHeight, layout.viewportHeight, "the app fills a single viewport");
     assert.ok(layout.assistantWidth > layout.userWidth, "assistant content is wider than the user bubble");
@@ -343,17 +347,15 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.equal(layout.language, "JavaScript");
     assert.equal(await evaluate('document.querySelector(".code-language").dataset.mark'), "JS");
     assert.ok(await evaluate('!!document.querySelector(".code-block code [class^=hljs-]")'));
-    await evaluate('document.querySelector(".markdown-modes button:last-child").click()');
-    assert.match(await evaluate('document.querySelector(".markdown-source").innerText'), /```js/);
-    assert.ok(await evaluate('document.querySelector(".assistant-response > .markdown").hidden'));
-    await evaluate('document.querySelector(".markdown-modes button").click()');
-    assert.ok(await evaluate('document.querySelector(".markdown-source").hidden'));
-    assert.equal(layout.copy, "Copy");
+    // Prose with a JavaScript fence is an ordinary message: no document surface.
+    assert.ok(await evaluate(`!document.querySelector(".markdown-card, .markdown-modes, .markdown-source") &&
+      document.querySelector(".assistant-response > .markdown .code-block .code-language").dataset.language === "javascript"`));
+    assert.equal(layout.copy, "#i-copy");
     assert.deepEqual(await evaluate(`(() => {
       const code = document.querySelector(".code-block pre");
       code.scrollLeft = 100;
       return [getComputedStyle(code).scrollbarWidth, code.scrollLeft > 0];
-    })()`), ["none", true]);
+    })()`), ["thin", true]);
 
     await evaluate(`document.querySelector('[aria-label="Regenerate this response"]').click()`);
     try {
@@ -378,6 +380,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await evaluate(`document.querySelector('[aria-label="Previous response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector(".response-variants")?.textContent.includes("A1")`), "previous alternative");
     assert.equal(await evaluate(`document.querySelector(".reasoning-body").textContent.trim()`), "Original reasoning.");
+    assert.equal(await evaluate(`document.querySelector("#action-announcement").textContent`), "Response 1 of 2");
     assert.match(await evaluate(`document.querySelector(".response-model").textContent`), /Fixture Original/);
     await evaluate(`document.querySelector('[aria-label="Next response"]').click()`);
     await waitFor(() => evaluate(`document.querySelector('[aria-label="Previous response"]:enabled')`), "next alternative");
@@ -386,7 +389,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`!window.previousPage`), "page reload");
     await openChat();
     assert.ok(await evaluate(`document.querySelector(".response-variants").textContent.includes("A2") &&
-      document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
+      document.querySelector(".message.assistant .assistant-response > .chat-text").textContent.includes("Alternative answer.")`));
     await evaluate(`document.querySelector('[data-view="mcp"]').click(); document.querySelector("#mcp-catalog-tab").click();`);
     await waitFor(() => evaluate(`document.querySelector("#mcp-catalog-list").textContent.includes("Brave Search")`), "catalog loaded");
     await waitFor(() => evaluate(`document.querySelector(".catalog-logo img")?.naturalWidth > 0`), "bundled provider logo");
@@ -397,12 +400,12 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.ok(mcpRequests > callsBeforeProbe);
     assert.equal(await evaluate(`document.querySelector("#mcp-catalog-list a").protocol`), "https:");
     await evaluate(`document.querySelector('[data-view="settings"]').click()`);
-    await evaluate(`document.querySelector('[data-settings="behavior"]').click()`);
+    await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#agent-settings input[type="checkbox"]'), input => input.checked)`),
       [false, true, true, true, true]);
-    assert.ok(await evaluate(`document.querySelector('[data-settings-panel="general"]').hidden &&
-      !document.querySelector('[data-settings-panel="security"]')`));
+    assert.ok(await evaluate(`document.querySelector('[data-settings-panel="interface"]').hidden &&
+      document.querySelector('[data-settings-panel="security"]').hidden`));
     await evaluate(`(() => {
       const field = document.querySelector("#autonomy");
       field.value = 85;
@@ -411,13 +414,13 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.match(await evaluate(`document.querySelector("#autonomy-value").textContent`), /85 · Autonomous/);
     await evaluate(`document.querySelector("#agent-settings").requestSubmit()`);
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Settings saved."`), "saved behavior");
-    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
+    assert.ok(await evaluate(`document.querySelector("#prompt-settings").offsetHeight > 0`));
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
-    await evaluate(`document.querySelector('[data-settings="general"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
+    await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
     await waitFor(() => evaluate(`document.querySelector("#sandbox-diagnostic").textContent.includes("Full enforcement verified")`), "sandbox diagnostic");
     assert.match(await evaluate(`document.querySelector("#sandbox-mcp-status").textContent`), /partial/);
     await evaluate(`document.querySelector('[data-view="settings"]').click();`);
-    await evaluate(`document.querySelector('[data-settings="general"]').click();
+    await evaluate(`document.querySelector('[data-settings="interface"]').click();
       const picker = document.querySelector("#palette-color");
       picker.value = "#456789";
       picker.dispatchEvent(new Event("input", { bubbles: true }));`);
@@ -438,7 +441,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       fields[2].dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     assert.equal(await evaluate(`document.querySelector("#palette-hex").value`), "#00ff00");
-    await evaluate(`document.querySelector("#appearance").requestSubmit()`);
+    await waitFor(() => evaluate(`document.querySelector("#appearance-status").textContent === "Saved"`), "appearance autosave");
     await waitFor(() => evaluate(`getComputedStyle(document.documentElement).backgroundColor === "rgb(18, 52, 86)"`), "saved theme");
     assert.deepEqual(appearance.palette, { background: "#123456", accent: "#00ff00" });
     await evaluate("window.previousPage = true");
@@ -454,8 +457,8 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent === "Delete chat?"`), "branch count before delete");
     await evaluate(`document.querySelector("#dialog-form").requestSubmit()`);
     await waitFor(() => evaluate(`!Array.from(document.querySelectorAll(".session")).some(node => node.textContent.includes("Saved conversation 3"))`), "deleted sidebar chat");
-    assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .markdown").textContent.includes("Alternative answer.")`));
-    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="providers"]').click();
+    assert.ok(await evaluate(`document.querySelector(".message.assistant .assistant-response > .chat-text").textContent.includes("Alternative answer.")`));
+    await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="models"]').click();
       document.querySelector("#providers [data-provider-id] button").click();`);
     await waitFor(() => evaluate(`document.querySelector(".provider-refresh-status").textContent.includes("Refreshing")`), "model refresh progress");
     refreshModels.resolve();
@@ -497,10 +500,12 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
     assert.match(await evaluate(`document.querySelector("#reasoning-status").textContent`), /Extra High.*Switched to Auto/);
     await pickProvider(profile.id);
     await evaluate(`document.querySelector("#model").value = "manual-model"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
-    await waitFor(() => evaluate(`[...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === "default"`), "unsupported model effort");
+    await waitFor(() => evaluate(`!document.querySelector("#model").disabled && document.querySelector("#effort-choices").ariaBusy === "false" &&
+      [...document.querySelector("#reasoning-mode").options].map(({value}) => value).join(",") === "default"`), "unsupported model effort");
     await evaluate(`document.querySelector("#model").value = "o3-mini"; document.querySelector("#model").dispatchEvent(new Event("change"));`);
     await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 460, deviceScaleFactor: 1, mobile: false });
-    await waitFor(() => evaluate("innerWidth === 420"), "narrow viewport");
+    await waitFor(() => evaluate(`innerWidth === 420 && !document.querySelector("#model").disabled &&
+      document.querySelector("#effort-choices").ariaBusy === "false"`), "narrow viewport and saved model");
     assert.ok(await evaluate(`document.documentElement.scrollHeight === innerHeight &&
       document.querySelector(".composer-wrap").getBoundingClientRect().bottom <= innerHeight`));
 
@@ -522,7 +527,7 @@ test("workbench scrolls without chrome and keeps live reasoning on navigable res
       document.querySelector("#dialog-form").requestSubmit();`);
     await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
-      document.querySelector(".message.assistant .assistant-response > .markdown")?.textContent.includes("Alternative answer.")`), "edited chat response");
+      document.querySelector(".message.assistant .assistant-response > .chat-text")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
     assert.equal(chatRequests.at(-1).reasoning_effort, "low");
     assert.equal(await evaluate(`document.querySelector("#reasoning-mode").value`), "low");
@@ -597,8 +602,11 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     const first = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "First chat" });
     const other = await createSession({ workspace, penguinHome: home, model: "vision-fixture", title: "Other chat" });
     await appendSessionEvent(other, { type: "user", role: "user", content: "Remember the deployment checklist." });
+    const presetWrites = [];
     const { url, server } = await startDesktop({ cwd: workspace, preferences: {
-      get: () => ({}), save: async () => {}, key: async () => undefined,
+      get: () => ({ defaults: { permissionPreset: presetWrites.at(-1)?.preset } }),
+      save: async update => { if (update.kind === "permissionPreset") presetWrites.push(update); },
+      key: async () => undefined,
       keyStorage: () => false, mcpAuthToken: async () => undefined,
     } });
     t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
@@ -628,7 +636,8 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#pending-attachments")}.hidden`), true);
     assert.deepEqual(await pending(), []);
     assert.deepEqual(await evaluate(`[...${get("#model-picker")}.querySelectorAll("select")].map((item) => item.id)`),
-      ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort", "provider", "model", "reasoning-mode"]);
+      ["runtime", "codex-model", "codex-effort", "antigravity-model", "antigravity-effort",
+        "opencode-model", "opencode-effort", "claude-model", "claude-effort", "provider", "model", "reasoning-mode"]);
     // No configured profile means no pseudo-provider entry (the old DeepSeek leak).
     assert.deepEqual(await evaluate(`[...${get("#provider")}.options].map(({ textContent, disabled }) => [textContent, disabled])`),
       [["No provider configured", true]]);
@@ -642,7 +651,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#runtime")}.disabled`), false);
     await click("#model-picker summary");
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("#runtime-tabs [data-runtime]")].map((item) => item.dataset.runtime)`),
-      ["penguin", "codex", "antigravity"]);
+      ["penguin", "codex", "antigravity", "opencode", "claude"]);
     await click("#model-picker summary");
     const mention = async (value, label) => {
       await evaluate(`(() => {
@@ -748,6 +757,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     // Full Access is a sandbox removal and needs a second, explicit decision.
     await click('[data-permission="full-access"]');
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Enable Full Access?");
+    assert.match(await evaluate(`${get("#dialog-body")}.textContent`), /core safety guards remain active/);
     await evaluate(`document.querySelector("#cancel").click()`);
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
     await click("#permission-picker summary");
@@ -755,16 +765,50 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
     await evaluate(`${get("#prompt")}.value = "Continue with the existing attachments.";
       ${get("#composer")}.requestSubmit();`);
-    await waitFor(() => chatRequests.length === 2, "one-run permission override");
+    await waitFor(() => chatRequests.length === 2, "chat permission override");
     assert.ok(chatRequests[1].tools.some(({ function: tool }) => tool.name === "writeFile"));
     assert.deepEqual(chatRequests[1].messages.find(({ role }) => role === "user").content, input.messages.at(-1).content);
     await waitFor(idle, "finished follow-up");
-    // The preset is no longer a one-shot value: it survives the run...
     assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
-    // ...and a new chat inherits it instead of silently reverting to Custom.
-    await evaluate(`document.querySelector(".brand #new").click()`);
-    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
+    await send("Page.reload");
+    await waitFor(ready, "reloaded permissions");
     await open("First chat");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
+    await click(".brand #new");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Read Only");
+    await click("#permission-picker summary");
+    await click(".permission-configure");
+    const preset = get("#default-permission-preset");
+    await waitFor(() => evaluate(`${preset}.offsetHeight && !${preset}.disabled`), "Security default");
+    assert.equal(await evaluate(`${preset}.value`), "read-only");
+    const chooseFull = async () => {
+      await evaluate(`${preset}.value = "full-access"; ${preset}.dispatchEvent(new Event("change"))`);
+      assert.equal(await evaluate(`${get("#dialog[open] #dialog-title")}.textContent`), "Enable Full Access by default?");
+    };
+    const dismissed = () => waitFor(() => evaluate(`!${get("#dialog")}.open && ${preset}.value === "read-only"`), "restored default");
+    await chooseFull();
+    await click("#cancel");
+    await dismissed();
+    await chooseFull();
+    for (const type of ["keyDown", "keyUp"])
+      await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await dismissed();
+    await chooseFull();
+    for (const type of ["mousePressed", "mouseReleased"])
+      await send("Input.dispatchMouseEvent", { type, x: 2, y: 2, button: "left", clickCount: 1 });
+    await dismissed();
+    assert.deepEqual(presetWrites, []);
+    await chooseFull();
+    await click("#confirm");
+    await waitFor(() => evaluate(`!${get("#dialog")}.open && ${preset}.value === "full-access"`), "saved default");
+    assert.deepEqual(presetWrites, [{ kind: "permissionPreset", preset: "full-access", confirmFullAccess: true }]);
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
+    await click(".brand #new");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Full Access");
+    assert.equal(await evaluate(`${get(".permission-note")}.textContent`),
+      "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.");
+    await open("First chat");
+    assert.equal(await evaluate(`${get("#permission-label")}.textContent`), "Workspace Write");
     await click("#chat-actions summary");
     await click("#usage-open");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Chat usage");
@@ -798,7 +842,23 @@ test("runtime descriptors drive the picker, capability switches and interactive 
         if (path === "/api/runtimes") {
           const data = await (await original(path, options)).json();
           Object.assign(data.descriptors.find(d => d.id === "codex"), { installed: true, label: "Fixture CLI" });
+          for (const descriptor of data.descriptors) descriptor.installed = true;
           return Response.json(data);
+        }
+        if (path.startsWith("/api/runtimes/antigravity/models?")) {
+          window.catalogPath = path;
+          if (window.signedOut) return Response.json({ error: "Authentication required" }, { status: 401 });
+          return Response.json({ models: [
+            { id: "first", name: "First model", defaultModel: true, efforts: ["high"] },
+            { id: "second", name: "Second model", efforts: [] },
+          ] });
+        }
+        if (path.startsWith("/api/runtimes/opencode/models?") || path.startsWith("/api/runtimes/claude/models?")) {
+          if (window.signedOut) return Response.json({ error: "Authentication required" }, { status: 401 });
+          return Response.json({ models: [
+            { id: "default", name: "Default", defaultModel: true, efforts: [] },
+            { id: path.includes("opencode") ? "opencode/deepseek-v3" : "sonnet", name: "Second", efforts: ["low", "high"] },
+          ] });
         }
         if (path.startsWith("/api/runtimes/codex/models?")) {
           return Response.json({ models: [{ id: "fixture", name: "Fixture model", defaultModel: true, efforts: ["high"] }] });
@@ -847,10 +907,40 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await click("#back-to-chat");
     await click("#model-picker > summary");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#runtime-tabs use"), n => n.getAttribute("href"))`),
-      ["#i-penguin", "#i-codex", "#i-antigravity"]);
+      ["#i-penguin", "#i-codex", "#i-antigravity", "#i-opencode", "#i-claude"]);
+    for (const [runtime, model, logo, gate] of [
+      ["opencode", "opencode/deepseek-v3", "#i-brand-deepseek", /ACP/],
+      ["claude", "sonnet", "#i-claude", /can_use_tool/],
+    ]) {
+      await click(`#runtime-tabs [data-runtime=${runtime}]`);
+      const row = `#model-choices [data-model="${model}"]`;
+      await visible(row);
+      assert.equal(await evaluate(`${get(row + " use")}.getAttribute("href")`), logo);
+      await click(row);
+      assert.equal(await evaluate(`${get("#runtime-logo")}.getAttribute("href")`), logo);
+      assert.match(await evaluate(`${get(".permission-note")}.textContent`), gate);
+      assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#effort-choices button"), b => b.textContent)'), ["Auto", "Low", "High"]);
+      await click('#effort-choices [data-effort="high"]');
+      assert.equal(await evaluate(`${get("#" + runtime + "-effort")}.value`), "high");
+      assert.ok(await evaluate("!window.submission"));
+    }
     await click("#runtime-tabs [data-runtime=antigravity]");
     assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-antigravity");
     assert.doesNotMatch(await evaluate('document.querySelector("#send-hint").textContent'), /commands|guide/);
+    await visible('#model-choices [data-model="second"]');
+    assert.ok(await evaluate('!window.submission && !catalogPath.includes("session=")'));
+    await visible('#effort-choices [data-effort="high"]');
+    await click('#model-choices [data-model="second"]');
+    assert.equal(await evaluate('document.querySelector("#effort-choices").innerText.trim()'), "Auto");
+    assert.ok(await evaluate('!document.querySelector("#antigravity-effort").disabled'));
+    await evaluate("window.signedOut = true");
+    await click("#runtime-tabs [data-runtime=penguin]");
+    await click("#runtime-tabs [data-runtime=antigravity]");
+    await waitFor(() => evaluate('document.querySelector("#model-choices").innerText.includes("agy acp --login")'), "login guidance");
+    for (const runtime of ["opencode", "claude"]) {
+      await click(`#runtime-tabs [data-runtime=${runtime}]`);
+      await waitFor(() => evaluate(`${get("#model-choices")}.innerText.includes("${runtime} auth login")`), runtime + " login");
+    }
     await click("#runtime-tabs [data-runtime=codex]");
     await waitFor(() => evaluate('document.querySelector("#model-label").textContent === "Fixture model"'), "vendor model");
     assert.equal(await evaluate('document.querySelector("#runtime-logo").getAttribute("href")'), "#i-codex");
@@ -867,12 +957,12 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     await visible(".tool-status");
     await click(".tool-status summary");
     await visible(".tool-result");
-    const ask = async (kind, args) => {
-      await evaluate(`emit("approval", ${JSON.stringify({ id: kind, kind, tool: "Fixture question", args })})`);
+    const ask = async (kind, args, canRemember) => {
+      await evaluate(`emit("approval", ${JSON.stringify({ id: kind, kind, tool: "Fixture question", args, canRemember })})`);
       await visible(`#approval [data-kind="${kind}"]`);
     };
-    const decide = async (number) => {
-      await click("#approval .primary");
+    const decide = async (number, selector = "#approval .primary") => {
+      await click(selector);
       await waitFor(() => evaluate(`decisions.length === ${number} && !document.querySelector("#approval form")`), "approval response");
     };
     await ask("input", { questions: [
@@ -904,6 +994,22 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     assert.equal(await evaluate('document.querySelector("#approval .primary")'), null);
     await click("#approval button");
     await waitFor(() => evaluate("decisions[4]?.allow === false"), "unsafe URL declined");
+    const allowRun = '#approval [data-action="allow-run"]';
+    await ask("approval", {});
+    assert.equal(await evaluate(get(allowRun)), null);
+    await decide(6);
+    assert.equal(await evaluate("decisions[5].remember"), false);
+    await ask("approval", {}, true);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#approval .row-actions button"),
+      b => [b.textContent, b.classList.contains("primary")])`), [
+      ["Deny", false], ["Allow for this run", false], ["Allow once", true],
+    ]);
+    assert.equal(await evaluate(`${get(allowRun)}.textContent`), "Allow for this run");
+    await decide(7, allowRun);
+    assert.deepEqual(await evaluate("decisions[6]"), { id: "approval", runId: "test", allow: true, remember: true });
+    await ask("approval", {}, true);
+    await decide(8);
+    assert.deepEqual(await evaluate("decisions[7]"), { id: "approval", runId: "test", allow: true, remember: false });
     await evaluate(`emit("message", { role: "assistant", content: "Partial…[response truncated to fit the session event limit]", runtimeInterrupted: true });
       emit("finished", { stopped: true, code: 1 }); finish()`);
     await visible('.turn-notice[data-state="truncated"]');
@@ -959,9 +1065,9 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     const ready = () => evaluate('document.querySelector("#runtime")?.disabled === false');
     const switchTo = async (id) => {
       await waitFor(ready, "idle");
-      await click("#model-picker > summary");
+      if (!await evaluate('document.querySelector("#model-picker").open')) await click("#model-picker > summary");
       await click(`#runtime-tabs [data-runtime="${id}"]`);
-      await waitFor(ready, "handoff");
+      await waitFor(() => evaluate('!document.querySelector("#send").disabled || !document.querySelector("#prompt").value'), "model readiness");
       assert.equal(await evaluate('document.querySelector("#dialog").open'), false);
     };
     const run = async (prompt) => {
@@ -973,33 +1079,65 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     await waitFor(() => evaluate('!!document.querySelector(".session")'), "saved chat");
     await click(".session");
     await waitFor(() => evaluate('document.querySelector("#runtime").value === "codex"'), "legacy link");
-    await evaluate('document.querySelector("#prompt").value = "Draft"');
+    await evaluate(`window.q = s => document.querySelector(s);
+      q("#prompt").value = "Draft";
+      window.requests = []; window.submissions = []; window.liveDividers = [];
+      const original = window.fetch;
+      window.fetch = (path, opts) => {
+        requests.push(path);
+        if (path === "/api/run") submissions.push(JSON.parse(opts.body));
+        if (path === "/api/sessions/${saved.id}" && submissions.length)
+          liveDividers.push(document.querySelectorAll(".runtime-divider + .chat-turn").length);
+        if (window.stale && path.startsWith("/api/runtimes/codex/models?"))
+          return Response.json({ models: [{ id: "gone", name: "Gone", defaultModel: true, efforts: [] }] });
+        return original(path, opts);
+      }; void 0`);
     await switchTo("penguin");
     assert.equal(await evaluate('document.querySelector("#runtime").value'), "penguin");
     assert.equal(await evaluate('document.querySelector("#prompt").value'), "Draft");
     assert.equal(await evaluate('document.querySelector("#permission-label").textContent'), "Read Only");
+    assert.match(await evaluate('q("#handoff-hint").innerText'), /Penguin/);
+    assert.ok(await evaluate('!requests.some(p=>p.endsWith("/runtime")) && !submissions.length'));
+    assert.equal(await evaluate('const n=requests.length; q("#runtime-tabs [data-runtime=codex]").click(); requests.length-n'), 0);
+    assert.ok(await evaluate('q("#handoff-hint").hidden'));
+    await switchTo("penguin");
     await run("Native follow-up");
+    assert.equal(await evaluate("liveDividers.at(-1)"), 1);
     assert.equal(calls.length, 1);
     assert.match(JSON.stringify(calls[0].messages), /Build successful/);
     assert.doesNotMatch(JSON.stringify(calls[0].messages), /hidden thinking|tool_call_id|"role":"tool"/);
     await switchTo("antigravity");
     assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
+    await run("Answer in the same turn");
+    assert.equal(await evaluate("liveDividers.at(-1)"), 2);
     const handoff = JSON.parse((await readFile(join(workspace, "handoffs.jsonl"), "utf8")).trim());
     assert.equal(handoff.acp, true);
-    assert.equal(handoff.input.length, 1);
+    assert.deepEqual(handoff.input.slice(1), [{ type: "text", text: ORCHESTRATOR_HINT }]);
     assert.match(handoff.input[0].text, /keep the original title/);
-    await run("reject-handoff");
+    assert.match(handoff.input[0].text, /--- User message ---[\s\S]*Answer in the same turn/);
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
       ["#i-codex", "#i-penguin", "#i-antigravity"]);
     assert.equal(await evaluate('document.querySelectorAll(".runtime-divider").length'), 2);
     assert.equal(await evaluate('document.querySelectorAll(".session").length'), 1);
     assert.equal(await evaluate('document.querySelector("#breadcrumb").textContent'), "Shared window");
-    const before = await readFile(saved.filePath, "utf8");
+    await evaluate('window.stale=true');
     await switchTo("codex");
-    assert.equal(await evaluate('document.querySelector("#runtime").value'), "antigravity");
-    assert.match(await evaluate('document.querySelector("#alert").textContent'), /handoff/);
-    assert.equal(await readFile(saved.filePath, "utf8"), before);
+    await waitFor(() => evaluate('!!q("[data-model=gone]")'), "stale catalog");
+    const before = await loadSession({ penguinHome: home, id: saved.id });
+    await evaluate('q("[data-permission=full-access]").click()');
+    await evaluate('q("#prompt").value="Keep this draft";q("#composer").requestSubmit()');
+    await waitFor(() => evaluate('q("#dialog").open'), "handoff confirmation");
+    assert.equal(await evaluate("submissions.length"), 2);
+    await click("#confirm");
+    await waitFor(() => evaluate('submissions.length===3 && !q("#runtime").disabled'), "rollback");
+    assert.ok(await evaluate('submissions[2].confirmFullAccess && submissions[2].permissionPreset==="full-access" && submissions[2].runtimeSelection.model==="gone"'));
+    assert.equal(await evaluate('q("#runtime").value'), "antigravity");
+    assert.equal(await evaluate('q("#prompt").value'), "Keep this draft");
+    assert.match(await evaluate('q("#alert").textContent'), /advertises/);
+    assert.ok(await evaluate('!requests.some(p=>p.endsWith("/runtime"))'));
+    assert.equal(await evaluate('q("#permission-picker").dataset.mode'), "read-only");
     const reloaded = await loadSession({ penguinHome: home, id: saved.id });
+    assert.deepEqual(reloaded.events, before.events);
     assert.deepEqual(runtimeSegments(reloaded.events).map(({ runtime }) => runtime), ["codex", "penguin", "antigravity"]);
     assert.equal(runtimeLink(reloaded.events).runtime, "antigravity");
   });
@@ -1097,6 +1235,22 @@ test("right workbench previews files and both Git columns and keeps native brows
         ["x", "y", "width", "height"].every(key => box[key] === rect[key]);
     })()`;
     await until(exactBounds("show"));
+    assert.deepEqual(await evaluate(`[getComputedStyle(q("#browser-go svg")).transform !== "none",
+      getComputedStyle(q("#browser-fullscreen svg")).transform]`), [true, "none"]);
+    await click("#browser-fullscreen");
+    await until(exactBounds("bounds"));
+    assert.ok(await evaluate(`q("#workbench").offsetWidth === innerWidth && !q("#workbench-splitter").offsetWidth &&
+      q("#browser-fullscreen").ariaPressed === "true" && q("#browser-fullscreen").ariaLabel === "Exit full screen" &&
+      q("#browser-fullscreen use").getAttribute("href") === "#i-minimize" &&
+      getComputedStyle(q("#browser-fullscreen svg")).transform === "none" &&
+      getComputedStyle(q("#browser-go svg")).transform !== "none"`));
+    await evaluate(`window.escapeKey = () => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      q("#browser-url").focus(); escapeKey(); q("#model-picker").open = true; escapeKey()`);
+    assert.ok(await evaluate('!q("#model-picker").open && q("#workbench").classList.contains("browser-fullscreen")'));
+    await evaluate("escapeKey()");
+    await until(exactBounds("bounds"));
+    assert.ok(await evaluate(`document.activeElement === q("#browser-fullscreen") && q("#browser-fullscreen").ariaPressed === "false" &&
+      q("#workbench").offsetWidth < innerWidth && q("#browser-fullscreen use").getAttribute("href") === "#i-maximize"`));
     await evaluate(`q("#prompt").focus(); q("#prompt").value="/"; q("#prompt").dispatchEvent(new Event("input"))`);
     await until('!q("#slash-palette").hidden');
     assert.equal(await evaluate("snapshot.visible"), true);
@@ -1130,13 +1284,28 @@ test("right workbench previews files and both Git columns and keeps native brows
     assert.equal(await evaluate("snapshot.visible"), false);
     await evaluate(`q('#dialog').close()`);
     await until("snapshot.visible");
+    await click("#browser-fullscreen");
     await click("#tab-files");
     await until("!snapshot.visible");
+    assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
     assert.ok(await evaluate(`q('#panel-files .wb-error')?.textContent.includes('Binary')`));
     await click("#tab-browser");
     await until("snapshot.visible");
+    await click("#browser-fullscreen");
+    await until('q("#workbench").classList.contains("browser-fullscreen")');
+    await evaluate(`const form = document.createElement("form"); form.className = "approval"; q("#approval").append(form)`);
+    await until('!q("#workbench").classList.contains("browser-fullscreen")');
+    assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
+    await evaluate('q("#approval").replaceChildren()');
+    await until("snapshot.visible");
+    await evaluate('q("#subagent-chat").showModal()');
+    await until("!snapshot.visible");
+    await evaluate('q("#subagent-chat").close()');
+    await until("snapshot.visible");
+    await click("#browser-fullscreen");
     await click("#workbench-close");
     await until("!snapshot.visible && q('#workbench').hidden");
+    assert.equal(await evaluate('q("#browser-fullscreen").ariaPressed'), "false");
   });
 
 test("Quick Open, read-only previews, live refresh, changeset review, history, blame and saved tool diffs",
@@ -1411,7 +1580,7 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed, preferences) {
+async function threadPage(t, seed, preferences, initScript) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
@@ -1427,6 +1596,10 @@ async function threadPage(t, seed, preferences) {
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
   const until = expression => waitFor(() => evaluate(expression), expression);
+  if (initScript) {
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
+  }
   await send("Page.navigate", { url });
   await until('document.querySelector(".session") && !document.querySelector("#thread-picker-open").disabled');
   await evaluate(`window.q = s => document.querySelector(s);
@@ -1446,6 +1619,178 @@ async function threadPage(t, seed, preferences) {
   }
   return { send, evaluate, until, browse, submit };
 }
+
+test("browser sessions follow chat selection, keep background agents hidden and close only idle run tabs", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First chat");
+    await create("Second chat");
+  }, undefined, `
+    window.calls = [];
+    window.snapshot = { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false,
+      activeSlotId: "primary", slots: [{ id: "primary", kind: "primary", sessionId: null, runId: null }] };
+    window.penguinDesktop = { browser: {
+      onState(callback) { window.emitState = callback; return () => {}; },
+      async show() { snapshot.visible = true; return snapshot; },
+      async hide() { snapshot.visible = false; return snapshot; },
+      async setBounds() {},
+      async getState() { return snapshot; },
+      async select(id) {
+        calls.push(["select", id]);
+        snapshot.activeSlotId = id;
+        snapshot.agent = id === "primary" ? null : { runId: "b", status: "running", activity: [] };
+        return snapshot;
+      },
+      async closeSlot(id) {
+        calls.push(["closeSlot", id]);
+        snapshot.slots = snapshot.slots.filter(slot => slot.id !== id);
+        snapshot.activeSlotId = "primary";
+        return snapshot;
+      }
+    } };
+  `);
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]") && !q("#new").disabled');
+  await evaluate('emitState(snapshot)');
+  assert.ok(await evaluate('q("#browser-slots").hidden && !q("#browser-slots").childElementCount'));
+  const label = '<img src=x onerror="window.__xss=1">';
+  await evaluate(`snapshot.slots.push({ id: "run:b", kind: "run", label: ${JSON.stringify(label)},
+      sessionId: q(".session-row:not([aria-current])").dataset.sessionId, runId: "b" });
+    snapshot.activeSlotId = "run:b";
+    snapshot.title = snapshot.slots[1].label;
+    snapshot.agent = { runId: "b", status: "running", activity: [] };
+    emitState(snapshot)`);
+  assert.ok(await evaluate('q("#workbench").hidden && !q("#browser-slots").hidden'));
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#browser-slots [role=tab]"), tab =>
+    [tab.textContent, tab.ariaSelected, tab.classList.contains("active"), !!tab.querySelector(".browser-slot-dot")])`),
+    [["Browser", "false", false, false], [label, "true", true, true]]);
+  assert.equal(await evaluate('q("#browser-status").textContent'), label);
+  assert.ok(await evaluate('!window.__xss && !q("#panel-browser img") && !q(".browser-slot-close")'));
+  await evaluate('q("#workbench-toggle").click(); q("#tab-browser").click()');
+  await until('snapshot.visible');
+  await evaluate(`q(".browser-slot.active").focus();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    emitState(snapshot)`);
+  assert.ok(await evaluate('document.activeElement === q(".browser-slot") && !calls.length'));
+  await evaluate('document.activeElement.click()');
+  await until('q(".browser-slot.active").textContent === "Browser"');
+  assert.deepEqual(await evaluate('calls'), [["select", "primary"]]);
+  await evaluate('q("#workbench-close").click(); q(".session-row:not([aria-current]) .session").click()');
+  await until('snapshot.activeSlotId === "run:b" && snapshot.visible && !q("#panel-browser").hidden');
+  assert.deepEqual(await evaluate('calls.at(-1)'), ["select", "run:b"]);
+  await evaluate('snapshot.agent = null; snapshot.slots[1].runId = null; emitState(snapshot)');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".browser-slot-close"), close =>
+    [close.textContent, close.ariaLabel, close.previousElementSibling.textContent])`), [["×", "Close browser session", label]]);
+  assert.ok(await evaluate('!q(".browser-slot-dot") && !q(".browser-slot button")'));
+  await evaluate('q(".browser-slot-close").focus(); document.activeElement.click()');
+  await until('q("#browser-slots").hidden && !q("#browser-slots").childElementCount');
+  assert.deepEqual(await evaluate('calls.at(-1)'), ["closeSlot", "run:b"]);
+  assert.ok(await evaluate('document.activeElement === q("#tab-browser")'));
+
+  // Regression: typing on the current chat must not override a manual slot choice
+  // or close its inspected idle tab; New chat must not auto-reveal a background slot.
+  await evaluate(`const secondId = q(".session-row[aria-current]").dataset.sessionId;
+    window.firstId = q(".session-row:not([aria-current])").dataset.sessionId;
+    calls.length = 0;
+    snapshot.slots = [
+      { id: "primary", kind: "primary", label: "First", sessionId: firstId, runId: null },
+      { id: "run:c", kind: "run", label: "Second", sessionId: secondId, runId: "c" },
+    ];
+    snapshot.activeSlotId = "run:c";
+    snapshot.agent = { runId: "c", status: "running", activity: [] };
+    emitState(snapshot)`);
+  await evaluate('q(".session-row:not([aria-current]) .session").click()');
+  await until('snapshot.activeSlotId === "primary"');
+  await evaluate('document.querySelectorAll("#browser-slots [role=tab]")[1].click()');
+  await until('snapshot.activeSlotId === "run:c"');
+  await evaluate('q("#prompt").value = "keep slot"; q("#prompt").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:c");
+  assert.deepEqual(await evaluate('calls.at(-1)'), ["select", "run:c"]);
+  await evaluate('snapshot.slots[0].title = "Renamed"; emitState(snapshot)');
+  assert.equal(await evaluate("snapshot.activeSlotId"), "run:c");
+  await evaluate('Object.assign(snapshot.slots[0], { used: false, runId: "new" }); emitState(snapshot)');
+  assert.equal(await evaluate("snapshot.activeSlotId"), "run:c");
+  await evaluate('snapshot.slots[0].agentActive = true; emitState(snapshot)');
+  await until('snapshot.activeSlotId === "primary"');
+  await evaluate('snapshot.slots[1].runId = null; snapshot.agent = null; emitState(snapshot)');
+  assert.ok(await evaluate('Boolean(q(".browser-slot-close"))'));
+  await evaluate(`q("#workbench-close").click();
+    snapshot.slots = [{ id: "primary", kind: "primary", label: "First", sessionId: firstId, runId: "a" }];
+    snapshot.activeSlotId = "primary";
+    snapshot.agent = null;
+    emitState(snapshot);
+    q("#new").click()`);
+  await until('!q(".session-row[aria-current]") && !q("#breadcrumb").textContent');
+  await evaluate('snapshot.agent = { runId: "a", status: "acting", activity: [] }; emitState(snapshot)');
+  assert.ok(await evaluate('q("#workbench").hidden'));
+});
+
+test("Full Access confirmation belongs to the draft or saved chat that requested it", threadBrowser, async t => {
+  const { evaluate, until, submit } = await threadPage(t, create => create("Saved chat"), {
+    get: () => ({ defaults: { permissionPreset: "read-only", sandbox: "off" } }),
+    keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate(`const original = window.fetch;
+    window.submissions = [];
+    window.patches = [];
+    window.fetch = async (path, options) => {
+      if (path === "/api/run") {
+        submissions.push(JSON.parse(options.body));
+        return Response.json({ error: "Run captured" }, { status: 400 });
+      }
+      if (path.endsWith("/permission")) {
+        patches.push(JSON.parse(options.body));
+        if (window.rejectPatch) return Response.json({ error: "Preset rejected" }, { status: 409 });
+      }
+      if (path === "/api/preferences") return Response.json({ error: "Default rejected" }, { status: 409 });
+      if (path.startsWith("/api/runtimes/codex/models")) {
+        return Response.json({ models: [{ id: "m1", name: "M1", defaultModel: true, efforts: [] }] });
+      }
+      return original(path, options);
+    }; void 0`);
+  const run = async count => {
+    await evaluate('q("#prompt").value = "Check permissions"; q("#composer").requestSubmit()');
+    await until(`submissions.length === ${count} && !q("#runtime").disabled`);
+  };
+  await evaluate('q("[data-permission=custom]").click()');
+  await submit("Enable Full Access?");
+  assert.equal(await evaluate('q("#permission-picker").dataset.fullAccess'), "true");
+  assert.match(await evaluate('q(".permission-note").textContent'), /Sensitive path denials/);
+  // Switching a Full Access draft from Native Penguin to an external runtime resets
+  // confirmation and prompts with external-runtime wording before sending.
+  await evaluate('q("#runtime").value = "codex"; q("#runtime").dispatchEvent(new Event("change"))');
+  await until('!q("#codex-model").disabled && q("#codex-model").value === "m1"');
+  await evaluate('q("#prompt").value = "Check external re-confirm"; q("#composer").requestSubmit()');
+  await submit("Enable Full Access?");
+  await until('submissions.length === 1 && !q("#runtime").disabled');
+  assert.ok(await evaluate('submissions[0].runtime === "codex" && submissions[0].permissionPreset === "custom" && submissions[0].confirmFullAccess === true'));
+  await evaluate('q("#runtime").value = "penguin"; q("#runtime").dispatchEvent(new Event("change"))');
+  await until('q("#runtime").value === "penguin" && !q("#runtime").disabled');
+  await evaluate('q("#prompt").value = "Check permissions"; q("#composer").requestSubmit()');
+  await submit("Enable Full Access?");
+  await until('submissions.length === 2 && !q("#runtime").disabled');
+  assert.ok(await evaluate('submissions[1].permissionPreset === "custom" && submissions[1].confirmFullAccess === true'));
+  assert.deepEqual(await evaluate("patches"), []);
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Saved chat" && q("#effort-choices").ariaBusy === "false"');
+  await run(3);
+  assert.ok(await evaluate('submissions[2].permissionPreset === "read-only" && !("confirmFullAccess" in submissions[2])'));
+  await evaluate('q("[data-permission=full-access]").click()');
+  await submit("Enable Full Access?");
+  await run(4);
+  assert.deepEqual(await evaluate("patches"), [{ preset: "full-access", confirmFullAccess: true }]);
+  assert.ok(await evaluate('submissions[3].permissionPreset === "full-access" && !("confirmFullAccess" in submissions[3])'));
+  await evaluate(`window.rejectPatch = true; q("[data-permission=workspace-write]").click();
+    q("#prompt").value = "Only with workspace access"; q("#composer").requestSubmit()`);
+  await until('q("#alert span").textContent === "Preset rejected"');
+  assert.equal(await evaluate("submissions.length"), 4);
+  assert.equal(await evaluate('q("#permission-label").textContent'), "Full Access");
+  await evaluate('q(".permission-configure").click()');
+  await until('!q("#default-permission-preset").disabled');
+  await evaluate(`q("#default-permission-preset").value = "workspace-write";
+    q("#default-permission-preset").dispatchEvent(new Event("change"))`);
+  await until('q("#alert span").textContent === "Default rejected"');
+  assert.equal(await evaluate('q("#default-permission-preset").value'), "read-only");
+});
 
 test("Slice A picker pages, filters, keyboard selection, metadata, read receipts and archive", threadBrowser, async t => {
   const { send, evaluate, until, browse, submit } = await threadPage(t, async create => {
@@ -1726,6 +2071,99 @@ test("AI Review handles stale pages, busy and skipped runs, partial output and s
   assert.ok(await evaluate('runs.every(r => r.session && r.projectId && r.fingerprint === "c".repeat(64))'));
 });
 
+async function streamingPage(t) {
+  const page = await threadPage(t, create => create("Streaming"));
+  await page.evaluate(`const originalFetch = window.fetch;
+    window.fetch = (path, opts) => {
+      if (path !== "/api/run") return originalFetch(path, opts);
+      return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type, data, at:Date.now()})+"\\n"));
+        window.finish = () => { emit("finished", {code:0}); c.close(); };
+        emit("started", {id:"run"});
+        emit("turn_start", {turnId:"s:0",cause:"prompt"});
+        emit("message", {turnId:"s:0",role:"user",content:"Stream"});
+        emit("message_start", {turnId:"s:0",responseId:"r1"});
+      }}));
+    };
+    q("#prompt").value = "Stream";
+    q("#composer").requestSubmit()`);
+  await page.until('q(".pending-stage .thinking-label")');
+  return page;
+}
+
+test("tool argument progress is literal text in the run status and pending response", threadBrowser, async t => {
+  const { evaluate, until } = await streamingPage(t);
+  const target = "<img src=x onerror=window.injected=true>";
+  for (const [data, expected] of [
+    [{ toolName: "writeFile", target, bytes: 34 * 1024, elapsedMs: 12500 }, `Writing ${target}… 34 KB`],
+    [{ toolName: "applyPatch", bytes: 1536 }, "Editing file… 1.5 KB"],
+    [{ toolName: "bash", bytes: 42 }, "Preparing command… 42 B"],
+    [{ toolName: "delegate_task", bytes: 1572864 }, "Preparing helper… 1.5 MB"],
+    [{ toolName: target, bytes: 0 }, `Preparing ${target}`],
+  ]) {
+    await evaluate(`emit("run_status", {phase:"tool_args",attempt:1,maxAttempts:2,...${JSON.stringify(data)}})`);
+    await until(`q("#run-status[data-state=active]")?.textContent === ${JSON.stringify(expected)}`);
+    assert.equal(await evaluate('q(".pending-stage .thinking-label").textContent'), expected + (data.elapsedMs ? " · 12s" : ""));
+    assert.equal(await evaluate('document.querySelectorAll("#run-status img, .pending-stage img").length'), 0);
+  }
+  await evaluate('emit("message_reasoning", {responseId:"r1",delta:"Considering"})');
+  await until('q(".thinking-label")?.textContent === "Thinking…"');
+  await evaluate(`emit("run_status", {phase:"tool_args",toolName:"readFile",bytes:100});
+    emit("message_delta", {responseId:"r1",delta:"Answer"})`);
+  await until('q(".pending-stage")?.textContent === "Answer"');
+  await evaluate('emit("run_status", {phase:"tool_args",toolName:"editFile",target:"app.js"})');
+  await until('q("#run-status").textContent === "Editing app.js"');
+  assert.equal(await evaluate('q(".pending-stage").textContent'), "Answer");
+  await evaluate(`emit("message", {role:"assistant",responseId:"r1",content:"Answer"});
+    emit("message_start", {turnId:"s:0",responseId:"r2"});
+    emit("run_status", {phase:"tool_args",toolName:"readFile"});
+    emit("tool_start", {turnId:"s:0",id:"read",name:"readFile",args:{path:"app.js"}})`);
+  await until('q("[data-call-id=read]") && !q(".thinking-label")');
+  await evaluate('emit("message", {role:"tool",toolCallId:"read",content:"…[tool output truncated to fit the session event limit]"})');
+  await until('q(".turn-notice[data-state=truncated]")');
+  await evaluate('emit("message", {role:"assistant",responseId:"r2",content:"…[tool arguments truncated to fit the session event limit]"})');
+  await until('!q(".pending-stage")');
+  assert.equal(await evaluate('document.querySelectorAll(".turn-notice[data-state=truncated]").length'), 1);
+  await evaluate("finish()");
+});
+
+test("long streamed reasoning and answers reuse text nodes until a replacement or commit", threadBrowser, async t => {
+  const { evaluate, until } = await streamingPage(t);
+  await evaluate(`const sendBoth = (key, reasoning, answer) => {
+      emit("message_reasoning", {responseId:"r1",[key]:reasoning});
+      emit("message_delta", {responseId:"r1",[key]:answer});
+    };
+    const reason = "**Why** " + "r".repeat(12000);
+    const answer = "**How** " + "a".repeat(40000);
+    sendBoth("delta", reason.slice(0, 100), answer.slice(0, 100))`);
+  await until('q(".pending .reasoning-body strong") && q(".pending-stage strong")');
+  await evaluate('sendBoth("delta", reason.slice(100), answer.slice(100))');
+  await until('q(".reasoning-body").textContent === reason && q(".pending-stage").textContent === answer');
+  assert.ok(await evaluate(`const r = q(".reasoning-body").firstChild, a = q(".pending-stage").firstChild;
+    [r,a].every(n => n.nodeType === Node.TEXT_NODE && !n.nextSibling)`));
+  await evaluate('sendBoth("delta", " plus", " more")');
+  await until('q(".reasoning-body").textContent === reason + " plus" && q(".pending-stage").textContent === answer + " more"');
+  assert.ok(await evaluate('r === q(".reasoning-body").firstChild && a === q(".pending-stage").firstChild'));
+  // Tail-trim patches update the persistent Text node in place via replaceData.
+  await evaluate('emit("message_reasoning", {responseId:"r1",trim:4,delta:"more"})');
+  await until('q(".reasoning-body").textContent === reason + " more"');
+  assert.ok(await evaluate('r === q(".reasoning-body").firstChild'));
+  // A snapshot followed by a delta within one paint still invalidates the old prefix.
+  await evaluate(`sendBoth("text", "new " + reason, "new " + answer);
+    sendBoth("delta", "!", "!")`);
+  await until('q(".reasoning-body").textContent === "new " + reason + "!" && q(".pending-stage").textContent === "new " + answer + "!"');
+  assert.ok(await evaluate('!r.isConnected && !a.isConnected'));
+  await evaluate('sendBoth("text", "**Short**", "**Again**")');
+  await until('q(".reasoning-body strong")?.textContent === "Short" && q(".pending-stage strong")?.textContent === "Again"');
+  await evaluate('sendBoth("text", "", "")');
+  await until('!q(".reasoning") && q(".pending-stage .thinking-label")?.textContent === "Thinking…"');
+  await evaluate('sendBoth("delta", reason, answer)');
+  await until('q(".reasoning-body")?.textContent === reason && q(".pending-stage").textContent === answer');
+  await evaluate('emit("message", {role:"assistant",responseId:"r1",reasoning:reason,content:answer})');
+  await until('!q(".pending") && q(".reasoning-body strong")?.textContent === "Why" && q(".assistant-response > .markdown strong")?.textContent === "How"');
+  await evaluate("finish()");
+});
+
 test("turn renderer keeps Bash, approvals, browser failures and streamed responses under one header", threadBrowser, async t => {
   const { evaluate, until } = await threadPage(t, async create => { await create("Turns"); });
   await evaluate(`const originalFetch = window.fetch;
@@ -1797,6 +2235,252 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.equal(await evaluate('q("#prompt").value'), "Keep this guidance");
 });
 
+test("chat detects Markdown, preserves plain prose and labels copyable fenced code", threadBrowser, async t => {
+  const prose = "Hello, user_name! 2 * 3 = 6.\n\nSee https://example.com or <b>literal</b>.";
+  const languages = ["js", "ts", "py", "bash", "json", "md", "custom-lang"];
+  const source = ["## Samples", ...languages.map(lang => "```" + lang + "\nconst value = '<tag>';\n```")].join("\n\n");
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Message formats");
+    const save = (role, content) => appendSessionEvent(session, { type: role, role, content });
+    await save("user", "Check my message");
+    await save("assistant", prose);
+    await save("user", "Show **samples**");
+    await save("assistant", source);
+    await save("user", "One more");
+    await save("assistant", "```py\nprint(123)\n```");
+    await save("user", "Incomplete");
+    await save("assistant", "Partial response");
+    await appendSessionEvent(session, { type: "meta", runtimeState: "failed" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".chat-turn .code-head")');
+  assert.equal(await evaluate('q(".assistant-response .chat-text").textContent'), prose);
+  assert.ok(await evaluate('!q(".chat-turn:first-child :is(.markdown-card, .markdown, .markdown-modes, .markdown-source, b)")'));
+  assert.ok(await evaluate('q(".user .markdown strong").textContent === "samples"'));
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".code-language"), n => n.textContent)'),
+    ["JavaScript", "TypeScript", "Python", "Bash", "JSON", "custom-lang", "Python"]);
+  assert.equal(await evaluate('document.querySelectorAll(".code-language svg use").length'), 6);
+  assert.ok(await evaluate('q(".assistant-response h2").textContent === "Samples" && !q(".code-block tag")'));
+  await evaluate(`window.penguinDesktop = {copyCode: text => window.copied = text};
+    q(".code-language[data-language=custom-lang]").nextElementSibling.click()`);
+  assert.equal(await evaluate("window.copied.trim()"), "const value = '<tag>';");
+  assert.ok(await evaluate('document.querySelectorAll(".markdown-card").length === 1 && !q(".message-actions .markdown-modes")'));
+  assert.ok(await evaluate(`[...document.querySelectorAll(".standalone-code")].at(-1).querySelector(".code-language").textContent === "Python" &&
+    ![...document.querySelectorAll(".standalone-code")].some(node => node.closest(".markdown-card"))`));
+  const fence = "const value = '<tag>';";
+  await evaluate(`window.card = q(".markdown-card");
+    card.querySelector('[aria-label="Copy Markdown"]').click();
+    card.querySelector(".markdown-header .markdown-modes button:last-child").click()`);
+  assert.equal(await evaluate("window.copied"), fence);
+  assert.ok(await evaluate('card === q(".markdown-card") && !card.querySelector(":scope > .markdown-source").hidden'));
+  assert.equal(await evaluate('card.querySelector(":scope > .markdown-source").textContent'), fence);
+  assert.ok(await evaluate('card.querySelector(":scope > .markdown").hidden && !card.querySelector("h2")'));
+  await evaluate('card.querySelector(".markdown-modes button:first-child").click()');
+  assert.ok(await evaluate('!card.querySelector(":scope > .markdown").hidden && card.querySelector(":scope > .markdown-source").hidden'));
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".chat-turn"), n => n.querySelectorAll("[data-run-action]").length)'),
+    [2, 2, 2, 0]);
+});
+
+test("structured Markdown without a Markdown fence stays an ordinary message after reopening", threadBrowser, async t => {
+  const rust = "```rust\nfn main() {}\n```";
+  const documents = ["# Heading", "- One\n- Two", "| A | B |\n|---|---|\n| 1 | 2 |", "> Quote",
+    "[Reference](https://example.com)", "First\n\n---\n\nLast", "Example:\n\n" + rust];
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Document detection");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    for (const text of documents) {
+      await save("user", "Show document");
+      await save("assistant", text);
+    }
+    await save("user", "Run tool");
+    await save("assistant", "Checking **now**.", { tool_calls: [{ id: "rust", name: "bash", args: { command: "example" } }] });
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: rust }), { tool_call_id: "rust" });
+    await save("assistant", "Done.");
+  });
+  for (const width of [1100, 360]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
+    await evaluate('document.querySelector(".session").click()');
+    await until('document.querySelector(".tool-status")');
+    assert.ok(await evaluate('!document.querySelector(".markdown-card, .markdown-modes, .markdown-source, .document-prose")'));
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), turn =>
+      turn.querySelector(".assistant-response > .markdown")?.firstElementChild.tagName).slice(0, ${documents.length})`),
+      ["H1", "UL", "TABLE", "BLOCKQUOTE", "P", "P", "P"]);
+    assert.ok(await evaluate(`[...document.querySelectorAll(".chat-turn")].slice(0, ${documents.length}).every(turn =>
+      !turn.querySelector(".message-actions .save-artifact") && turn.querySelector('.message-actions [aria-label="Copy message"]'))`));
+    assert.ok(await evaluate(`document.querySelector(".assistant-response > .markdown hr") &&
+      document.querySelector(".assistant-response > .markdown a[href]")`));
+    for (const container of [".assistant-response > .markdown", ".tool-output .standalone-code"]) {
+      assert.ok(await evaluate(`(() => {
+        const block = document.querySelector("${container} .code-block");
+        return block?.querySelector(".code-language")?.textContent === "Rust" &&
+          block.querySelector("use").getAttribute("href") === "#i-rust" &&
+          block.querySelector("code").textContent.trim() === "fn main() {}" && !!block.querySelector("button");
+      })()`));
+    }
+    if (width === 1100) {
+      await send("Page.reload");
+      await until('!window.q && document.querySelector(".session")');
+    }
+  }
+});
+
+test("one Markdown surface owns both views, keyboard focus and icon-only copy actions", threadBrowser, async t => {
+  const source = "# Example\n\nRead this.\n\n```rust\nfn main() {}\n```";
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Document frame");
+    for (const content of ["Just prose.", "Klar, hier ein kleines Markdown-Beispiel:\n\n````markdown\n" + source + "\n````", "```js\nlet i = 0;\n```"]) {
+      await appendSessionEvent(session, { type: "user", role: "user", content: "Show me" });
+      await appendSessionEvent(session, { type: "assistant", role: "assistant", content });
+    }
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".markdown-card h1") && q(".standalone-code") && q(".save-artifact")');
+  await evaluate(`window.frameCard=q(".markdown-card"); window.toolbar=frameCard.querySelector(":scope > header");
+    window.penguinDesktop={copyCode:text=>window.copied=text}; void 0`);
+  assert.ok(await evaluate(`!q(".chat-turn:first-child :is(.markdown-card,.markdown-modes)") &&
+    !q(".standalone-code .markdown-card") && !q(".chat-turn:last-child .assistant [aria-label='Copy message']")`));
+  assert.deepEqual(await evaluate(`[".markdown-card",".markdown-modes",".code-block",".markdown-header",
+    '[aria-label="Copy Markdown"]','[aria-label="Copy code"]',".save-artifact"].map(s=>frameCard.parentElement.querySelectorAll(s).length)`),
+    [1, 1, 1, 1, 1, 1, 1]);
+  assert.ok(await evaluate(`frameCard.parentElement.matches(".assistant-response") &&
+    frameCard.previousElementSibling.textContent.includes("Klar, hier ein kleines Markdown-Beispiel:") &&
+    !frameCard.textContent.includes("Klar,") && !frameCard.querySelector(".code-language[data-language=markdown]") &&
+    toolbar.querySelector(".markdown-modes + [aria-label='Copy Markdown']") && !toolbar.querySelector(".save-artifact") &&
+    frameCard.querySelector(".code-language[data-language=rust]") && frameCard.querySelector("code .hljs-keyword") &&
+    getComputedStyle(frameCard).boxShadow === "none" &&
+    getComputedStyle(frameCard).backgroundColor === getComputedStyle(q(".code-block")).backgroundColor`));
+  for (const width of [1100, 360]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
+    assert.ok(await evaluate(`toolbar.scrollWidth <= toolbar.clientWidth && [...toolbar.querySelectorAll("button")].every(b =>
+      b.getBoundingClientRect().right <= toolbar.getBoundingClientRect().right)`));
+    await evaluate('toolbar.querySelector(".markdown-modes button").focus()');
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    assert.ok(await evaluate(`(() => {
+      const focused=document.activeElement, style=getComputedStyle(focused);
+      return focused.matches(".markdown-modes button:last-child:focus-visible") && style.outlineWidth==="2px" &&
+        style.outlineColor==="rgb(255, 255, 255)" && style.boxShadow.includes("rgb(16, 17, 20)");
+    })()`));
+    await evaluate('document.activeElement.click()');
+    assert.equal(await evaluate('frameCard.querySelector(":scope > .markdown-source").innerText'), source);
+    assert.ok(await evaluate('frameCard === q(".markdown-card") && frameCard.querySelector(":scope > .markdown").hidden'));
+    await evaluate('toolbar.querySelector(".markdown-modes button").click()');
+    assert.ok(await evaluate('frameCard.querySelector(":scope > .markdown-source").hidden && !frameCard.querySelector(":scope > .markdown").hidden'));
+  }
+  for (const [label, expected] of [["Copy Markdown", source], ["Copy code", "fn main() {}"]]) {
+    assert.ok(await evaluate(`(() => {
+      const control = frameCard.querySelector('[aria-label="${label}"]');
+      if (control.textContent || control.querySelector("use").getAttribute("href") !== "#i-copy") return false;
+      control.click();
+      return true;
+    })()`));
+    assert.equal(await evaluate("window.copied.trim()"), expected);
+  }
+  await evaluate('q(".artifact-menu summary").click()');
+  assert.ok(await evaluate('q(".artifact-menu[open] .save-artifact").getBoundingClientRect().width > 0'));
+  await evaluate('q(".artifact-menu .save-artifact").click()');
+  await until('q("#artifact-body .markdown h1")?.textContent === "Example"');
+  assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,") && !q(".save-artifact")'));
+  await send("Page.reload");
+  await until('document.querySelector(".session")');
+  await evaluate('document.querySelector(".session").click()');
+  await until('document.querySelector(".markdown-card") && document.querySelector(".document-row")');
+  assert.ok(await evaluate('!document.querySelector(".save-artifact, .artifact-menu:not([hidden])")'));
+});
+
+test("only explicit Markdown fences become document surfaces; surrounding prose stays in the chat", threadBrowser, async t => {
+  const skill = "---\nname: example-skill\ndescription: Use when asked for an example.\n---\n\n# Example Skill\n\n## When to use\n- The user asks for X\n- Code in area Y changes";
+  const short = "# Short note\n\n1. First step\n2. Second step";
+  const responses = [
+    "Sure. Here is a `SKILL.md` template:\n\n```markdown\n" + skill + "\n```\n\nA few rules that matter:\n\n- `description` is what the agent sees first.\n- Keep it short.",
+    "As a smaller file:\n\n```md\n" + short + "\n```",
+    "Run `npm test` before you commit, then check the **summary**.",
+    "Example:\n\n```js\nconst answer = 42;\n```\n\nThat prints nothing.",
+  ];
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Fenced documents");
+    for (const content of responses) {
+      await appendSessionEvent(session, { type: "user", role: "user", content: "Show me" });
+      await appendSessionEvent(session, { type: "assistant", role: "assistant", content });
+    }
+  });
+  const turn = index => `document.querySelectorAll(".chat-turn")[${index}]`;
+  for (const pass of ["opened", "reopened"]) {
+    await evaluate('document.querySelector(".session").click()');
+    await until('document.querySelectorAll(".chat-turn").length === 4 && document.querySelector(".markdown-card h2")');
+    await evaluate("window.penguinDesktop = {copyCode: text => window.copied = text}; void 0");
+    // Only the two explicit Markdown fences are framed, one per response.
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), turn => turn.querySelectorAll(".markdown-card").length)`),
+      [1, 1, 0, 0], pass);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".markdown-card > .markdown-source"), n => n.textContent)'), [skill, short]);
+    // Introductory and explanatory prose are ordinary chat siblings of the surface.
+    assert.ok(await evaluate(`(() => {
+      const card = ${turn(0)}.querySelector(".markdown-card");
+      const before = card.previousElementSibling, after = card.nextElementSibling;
+      return card.parentElement.matches(".assistant-response") &&
+        before.matches(".document-prose.markdown") && before.textContent.trim() === "Sure. Here is a SKILL.md template:" &&
+        before.querySelector("code").textContent === "SKILL.md" &&
+        after.matches(".document-prose.markdown") && after.querySelector("ul li code").textContent === "description" &&
+        !card.textContent.includes("Sure. Here is") && !card.textContent.includes("A few rules") &&
+        card.querySelector(":scope > .markdown h1").textContent === "Example Skill" &&
+        card.querySelector(":scope > .markdown h2").textContent === "When to use" &&
+        card.querySelectorAll(":scope > .markdown ul li").length === 2 && card.querySelectorAll(":scope > .markdown h2").length === 1 &&
+        card.querySelector(":scope > .markdown > .code-block:first-child code").textContent.trim() ===
+          "name: example-skill\\ndescription: Use when asked for an example.";
+    })()`), pass);
+    // Icon-only views stay in the header. Saving belongs to response actions.
+    await until('document.querySelectorAll(".artifact-menu:not([hidden])").length === 2');
+    assert.ok(await evaluate(`[...document.querySelectorAll(".markdown-card")].every(card => {
+      const header = card.querySelector(":scope > .markdown-header");
+      const copy = header.querySelector('[aria-label="Copy Markdown"]');
+      return header === card.firstElementChild && header.querySelector(".markdown-title svg") &&
+        Array.from(header.querySelectorAll(".markdown-modes button"), b =>
+          !b.textContent && b.querySelector("svg") && b.title === b.ariaLabel && b.title).join("/") === "Formatted/Raw" &&
+        copy && !copy.textContent && copy.querySelector("use").getAttribute("href") === "#i-copy" &&
+        !header.querySelector(".save-artifact") &&
+        card.parentElement.querySelector(":scope > .message-actions .artifact-menu .save-artifact")?.textContent === "Save as artifact" &&
+        header.scrollWidth <= header.clientWidth;
+    })`), pass);
+    // The md fence keeps its own prose outside; it is the only content after it.
+    assert.ok(await evaluate(`(() => {
+      const card = ${turn(1)}.querySelector(".markdown-card");
+      return card.previousElementSibling.textContent.trim() === "As a smaller file:" && !card.nextElementSibling?.matches(".document-prose") &&
+        card.querySelector(":scope > .markdown h1").textContent === "Short note" && card.querySelectorAll(":scope > .markdown ol li").length === 2;
+    })()`), pass);
+    // Prose with inline code and a JavaScript fence stay ordinary messages.
+    assert.ok(await evaluate(`(() => {
+      const prose = ${turn(2)}.querySelector(".assistant-response");
+      const code = ${turn(3)}.querySelector(".assistant-response");
+      return !prose.querySelector(".markdown-card, .markdown-modes, .document-prose") &&
+        prose.querySelector(":scope > .markdown code").textContent === "npm test" &&
+        !prose.querySelector(".message-actions .save-artifact") && prose.querySelector('.message-actions [aria-label="Copy message"]') &&
+        !code.querySelector(".markdown-card, .markdown-modes, .document-prose") &&
+        code.querySelector(":scope > .markdown .code-block .code-language").dataset.language === "javascript" &&
+        code.querySelector(":scope > .markdown").textContent.includes("That prints nothing.");
+    })()`), pass);
+    // Raw shows exactly the fence source inside the same surface; prose is untouched.
+    await evaluate(`window.skillCard = ${turn(0)}.querySelector(".markdown-card");
+      skillCard.querySelector(".markdown-modes button:last-child").click()`);
+    assert.ok(await evaluate(`skillCard.querySelector(":scope > .markdown").hidden &&
+      !skillCard.querySelector(":scope > .markdown-source").hidden &&
+      skillCard.querySelector(":scope > .markdown-source").textContent === ${JSON.stringify(skill)} &&
+      skillCard.querySelector(".markdown-modes button:last-child").getAttribute("aria-pressed") === "true" &&
+      !skillCard.previousElementSibling.hidden && !skillCard.nextElementSibling.hidden &&
+      !${turn(1)}.querySelector(".markdown-card > .markdown").hidden`));
+    await evaluate('skillCard.querySelector(".markdown-modes button").click(); skillCard.querySelector("[aria-label=\'Copy Markdown\']").click()');
+    assert.equal(await evaluate("window.copied"), skill);
+    assert.ok(await evaluate('!skillCard.querySelector(":scope > .markdown").hidden && skillCard.querySelector(":scope > .markdown-source").hidden'));
+    if (pass === "opened") {
+      await send("Page.reload");
+      await until('!window.q && document.querySelector(".session")');
+    }
+  }
+  await evaluate('skillCard.parentElement.querySelector(".save-artifact").click()');
+  await until('document.querySelector("#artifact-body .markdown")?.textContent.includes("Example Skill")');
+  assert.ok(await evaluate(`!document.querySelector("#artifact-body").textContent.includes("Sure. Here is") &&
+    !document.querySelector("#artifact-body").textContent.includes("A few rules")`));
+});
+
 test("queued guidance cancels, delivers and restores the same turns after reload", threadBrowser, async t => {
   const gates = [Promise.withResolvers(), Promise.withResolvers()];
   let requests = 0;
@@ -1805,7 +2489,7 @@ test("queued guidance cancels, delivers and restores the same turns after reload
     const index = requests++;
     await gates[index]?.promise;
     const message = index === 0 ? { content: "Checking files", tool_calls: [{ id: "list", type: "function",
-      function: { name: "listFiles", arguments: '{"path":"."}' } }] } : { content: "Finished with guidance" };
+      function: { name: "listFiles", arguments: '{"path":"."}' } }] } : { content: "# Finished with guidance" };
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [
       { message, finish_reason: index === 0 ? "tool_calls" : "stop" },
     ] }));
@@ -1819,13 +2503,17 @@ test("queued guidance cancels, delivers and restores the same turns after reload
     await create("Guided");
   });
   await evaluate('q(".session").click()');
-  await until('q(".session-row[aria-current]")');
+  await until('q(".session-row[aria-current]") && !q("#runtime").disabled');
   await evaluate('window.submit = text => {q("#prompt").value=text; q("#composer").requestSubmit()}; submit("Look around")');
   await waitFor(() => requests > 0, "first provider request");
+  await until('q("#response-announcement[role=status]").textContent === "Response started"');
+  assert.ok(await evaluate(`!q("#messages").closest('[aria-live], [role="log"], [role="status"]') &&
+    !q("#run-timing[role=status], #run-status[role=status]")`));
   await until('q("#send-hint").textContent.includes("queue guidance")');
   await evaluate('submit("Cancel this")');
   await until('q("#guidance [data-guidance-id] button") && !q("#prompt").value');
   assert.match(await evaluate('q("#guidance").innerText'), /Queued for the next step/);
+  assert.equal(await evaluate('q("#action-announcement").textContent'), "Guidance · Queued for the next step");
   await evaluate('q("#guidance button").click()');
   await until('q("#guidance [data-status=cancelled]")');
   for (const text of ["First note", "Second note"]) {
@@ -1836,20 +2524,30 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   gates[0].resolve();
   await until('q(".chat-turn:last-child .pending") && document.querySelectorAll(".guidance-delivered").length === 2');
   const structure = `[...document.querySelectorAll(".chat-turn")].map(turn => [turn.dataset.turnId,
-    turn.querySelector(".user .markdown").textContent, turn.querySelectorAll(".assistant > header").length,
+    turn.querySelector(".user .chat-text").textContent, turn.querySelectorAll(".assistant > header").length,
     turn.querySelectorAll(".assistant .tool-status").length])`;
+  const footer = `Array.from(document.querySelectorAll("#messages [data-run-action]"), button =>
+    [button.getAttribute("aria-label"), !!button.closest(".chat-turn:last-child .assistant-response:last-child .run-actions")])`;
+  assert.deepEqual(await evaluate(footer), []);
   const live = await evaluate(structure);
   assert.deepEqual(live.map(turn => turn.slice(1)), [["Look around", 1, 1], ["First note", 0, 0], ["Second note", 1, 0]]);
   assert.equal(await evaluate('q("#guidance").childElementCount'), 1);
+  await evaluate('q(".tool-group").open=true; q(".tool-status").open=true');
   gates[1].resolve();
   await until('!q("#runtime").disabled && q("#messages").textContent.includes("Finished with guidance")');
+  assert.ok(await evaluate('q(".tool-group[open] .tool-status[open]")'));
   assert.deepEqual(await evaluate(structure), live);
+  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .assistant-response > .markdown h1").textContent'), "Finished with guidance");
+  assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
+  await until('q("#response-announcement").textContent === "Response complete"');
   assert.match(await evaluate('q("#guidance").textContent'), /Cancel this/);
   await send("Page.reload");
   await until('!window.q && document.querySelector(".session")');
   await evaluate('document.querySelector(".session").click()');
   await until('document.querySelector(".chat-turn:last-child .assistant-response")');
   assert.deepEqual(await evaluate(structure), live);
+  assert.equal(await evaluate('document.querySelector(".chat-turn:last-child .assistant-response > .markdown h1").textContent'), "Finished with guidance");
+  assert.deepEqual(await evaluate(footer), [["Regenerate this response", true], ["Start new session with this message", true]]);
   assert.doesNotMatch(await evaluate('document.querySelector("#messages").textContent'), /Cancel this/);
 });
 
@@ -1886,10 +2584,13 @@ test("turn renderer replays saved Bash and browser outcomes with or without turn
     await until('q(".chat-turn:last-child .assistant-response")?.textContent.includes("Summary")');
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), t =>
       [t.querySelectorAll(".assistant header").length, t.querySelectorAll(".tool-status").length])`), [[1, 3], [1, 0]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".chat-turn"), turn =>
+      [turn.querySelectorAll("[data-run-action]").length,
+        turn.querySelectorAll(".assistant-response:last-child .run-actions [data-run-action]").length])`), [[2, 2], [2, 2]]);
     assert.equal(await evaluate('q(".response-model").textContent'), "Last");
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-state"), s => s.textContent)'),
       ["Timed out · exit 124", "Failed · preview_unavailable", "Stopped · exit 130"]);
-    assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label code").innerText === "npm test"'));
+    assert.ok(await evaluate('!q(".tool-status[open]") && q(".tool-label").textContent.includes("npm test")'));
   }
 });
 
@@ -1920,7 +2621,7 @@ test("Sidechat streams, stops and clears independently of a running chat across 
     await create("Parallel chat");
   });
   await evaluate('q(".session").click()');
-  await until('q(".session-row[aria-current]")');
+  await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
   await evaluate(`window.paths=[]; const original = window.fetch;
     window.fetch=(url,init)=>{paths.push(url);return original(url,init)};
     q("#prompt").value="Main task"; q("#composer").requestSubmit();
@@ -1943,7 +2644,7 @@ test("Sidechat streams, stops and clears independently of a running chat across 
   await until('q("#sidechat-stop").getBoundingClientRect().right <= innerWidth && !q("#sidechat-stop").disabled');
   assert.ok(await evaluate('q("#sidechat-history").clientHeight>80 && q("#panel-sidechat").scrollWidth<=q("#workbench").clientWidth'));
   await evaluate('q("#sidechat-stop").click()');
-  await until('q(".sc-assistant")?.innerText.includes("Reply stopped") && !q("#sidechat-input").disabled');
+  await until('q(".sc-assistant")?.innerText.includes("Reply stopped") && !q("#sidechat-input").disabled && !q("#sidechat-clear").disabled');
   await evaluate('ask("Separate question")');
   await until('q("#sidechat-history").innerText.includes("Separate answer") && !q("#sidechat-clear").disabled');
   assert.ok(await evaluate('q(".pending") && !q("#messages").textContent.includes("Separate") && paths.some(p=>p.endsWith("/sidechat/stop")) && !paths.includes("/api/stop") && !paths.includes("/api/steer")'));
@@ -2091,24 +2792,60 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
       }
       return original(path,opts);
     };
-    submit("First question")`);
+    q("#prompt").value="First question"; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('q(".session-row.running") && q(".pending")');
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "n", modifiers: 2 });
   await until('q("#breadcrumb").textContent==="New chat" && !q("#runtime").disabled && q(".session-row.running")');
   assert.equal(await evaluate('requests.length'), 0);
   assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
-  await evaluate('submit("Second question")');
+  await evaluate('q("#prompt").value="Second question"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('document.querySelectorAll(".session-row.running").length===2 && q(".pending")');
   assert.match(await evaluate('q("#run-note").textContent'), /Another conversation/);
   assert.equal(await evaluate('new Set(runs.map(r=>r.clientRequestId)).size'), 2);
-  await evaluate(`emit(0,"message_delta",{responseId:"run0:1",delta:"Work on first"});
+  await until('q("#response-announcement").textContent === "Response started"');
+  await evaluate(`window.announcements=[];
+    new MutationObserver(()=>announcements.push(q("#response-announcement").textContent))
+      .observe(q("#response-announcement"),{childList:true,subtree:true,characterData:true});
+    emit(0,"message_delta",{responseId:"run0:1",delta:"Work on first"});
     emit(1,"message_delta",{responseId:"run1:1",delta:"Work on second"});
     emit(0,"approval",{id:"permission",runId:"run0",tool:"Read file",args:{}});submit("Guide second")`);
   await until('q(".session-row.awaiting") && q("#guidance [data-status=queued]") && q("#messages").textContent.includes("Work on second")');
   assert.equal(await evaluate('q("#approval form") || q("#messages").textContent.includes("Work on first")'), false);
+  assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:" **now**"})');
+  await until('q(".pending-stage .markdown strong")?.textContent === "now"');
+  assert.ok(await evaluate('!q(".pending-stage .markdown-card")'));
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:"\\n\\n```markdown\\n## Plan"})');
+  await until('q(".pending-stage .markdown-card h2")');
+  assert.ok(await evaluate('q(".pending-stage .document-prose").textContent.includes("Work on second") && !q(".pending-stage .code-block")'));
+  await evaluate(`window.streamingCard=q(".pending-stage .markdown-card");
+    streamingCard.querySelector(".markdown-header .markdown-modes button:last-child").click();
+    emit(1,"message_delta",{responseId:"run1:1",delta:" in progress"})`);
+  await until('q(".pending-stage .markdown-source")?.textContent.endsWith("in progress")');
+  assert.ok(await evaluate('streamingCard === q(".markdown-card") && q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden'));
+  // Prose after the closing fence streams outside the surface, which keeps its identity and mode.
+  await evaluate('emit(1,"message_delta",{responseId:"run1:1",delta:"\\n```\\n\\nThat is the `plan`."})');
+  await until('q(".pending-stage > .document-prose:last-child")?.textContent.trim() === "That is the plan."');
+  assert.ok(await evaluate(`streamingCard === q(".pending-stage > .markdown-card") && q(".pending-stage > .document-prose:first-child strong") &&
+    streamingCard.querySelector(":scope > .markdown-source").textContent === "## Plan in progress" &&
+    !streamingCard.textContent.includes("That is the") && streamingCard.querySelector(":scope > .markdown").hidden &&
+    document.querySelectorAll(".pending-stage > .markdown-card").length === 1`));
+  await evaluate(`emit(1,"message",{responseId:"run1:1",role:"assistant",turnId:runs[1].session+":1",
+    content:"Work on second **now**\\n\\n\\u0060\\u0060\\u0060markdown\\n## Plan in progress\\n\\u0060\\u0060\\u0060\\n\\nThat is the \\u0060plan\\u0060."})`);
+  await until('!q(".pending-stage") && q(".markdown-card h2")');
+  assert.ok(await evaluate('q(".markdown-card .markdown").hidden && !q(".markdown-source").hidden && !q(".run-actions")'));
+  assert.ok(await evaluate(`q(".markdown-card").nextElementSibling.matches(".document-prose") &&
+    q(".markdown-card").nextElementSibling.querySelector("code").textContent === "plan"`));
+  assert.deepEqual(await evaluate("announcements"), []);
   await evaluate('switchTo(0)');
+  await until('q("#response-announcement").textContent === "Waiting for approval"');
   await until('q("#approval form") && q("#messages").textContent.includes("Work on first")');
   assert.ok(await evaluate('q("#guidance").hidden && !q("#messages").innerText.includes("second")'));
+  assert.ok(await evaluate('q(".pending-stage .chat-text") && !q(".run-actions")'));
   await evaluate('q("#approval .primary").click()');
   await until('!q("#approval form")');
   await evaluate('switchTo(1)');
@@ -2125,17 +2862,287 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('!q(".session-row.running") && !q("#runtime").disabled');
 });
 
+test("per-model output token limits can be saved, switched and cleared", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "anthropic",
+    baseUrl: "https://example.com/v1", models: ["first", "second"] };
+  const updates = [];
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({ providers: [profile] }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      updates.push(update);
+      profile.modelPreferences = updateModelPreferences(profile, update);
+    },
+  });
+  await evaluate(`q('[data-view="settings"]').click();
+    q('[data-settings="models"]').click();
+    const openModels = () => [...document.querySelectorAll("#providers button")].find(b => b.textContent === "Model settings").click();
+    const limit = () => q('#dialog-form input[name="maxTokens"]');
+    const selectModel = value => {
+      const field = q('#dialog-form select[name="model"]');
+      field.value = value;
+      field.dispatchEvent(new Event("change"));
+    };
+    openModels()`);
+  assert.deepEqual(await evaluate(`[limit().type, limit().min, limit().max, limit().required, limit().value, limit().placeholder]`),
+    ["number", "1", "1000000", false, "", "Default (16,384)"]);
+  await evaluate('limit().value = "8192"; q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(updates[0].kind, "providerModelSettings");
+  assert.equal(updates[0].maxTokens, "8192");
+  assert.equal(profile.modelPreferences.first.maxTokens, 8192);
+  assert.equal(await evaluate('openModels(); selectModel("second"); limit().value'), "");
+  assert.equal(await evaluate('selectModel("first"); limit().value'), "8192");
+  await evaluate('limit().value = ""; q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(updates[1].maxTokens, "");
+  assert.equal(profile.modelPreferences.first?.maxTokens, undefined);
+});
+
+test("saved chats restore their own model, legacy usage and explicit model reset", threadBrowser, async t => {
+  const providers = [
+    { id: "profile-one", label: "North", models: ["alpha", "beta"] },
+    { id: "profile-two", label: "South", models: ["gamma", "delta"] },
+  ].map(profile => ({ ...profile, adapter: "openai", baseUrl: "https://example.com/v1" }));
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("Unpinned");
+    const legacy = await create("Legacy");
+    await appendSessionEvent(legacy, { type: "meta", providerProfileId: "profile-two", model: "gamma",
+      runUsageDetails: { reported: { promptTokens: 10 }, estimated: {} } });
+  }, {
+    get: () => ({ providers, defaults: { provider: "profile-one", model: "beta" } }),
+    keyStorage: () => false, key: async () => undefined,
+  });
+  const open = async title => {
+    await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === "${title}").click()`);
+    await until(`q("#breadcrumb").textContent === "${title}"`);
+  };
+  const selection = () => evaluate('[q("#provider").value, q("#model").value, q("#model-label").textContent]');
+  await open("Legacy");
+  assert.deepEqual(await selection(), ["profile-two", "gamma", "Gamma"]);
+  await evaluate(`q("#model-picker summary").click(); q('[data-model="profile-two:delta"]').click()`);
+  await until('!q("#new").disabled && q("#model-label").textContent === "Delta"');
+  await open("Unpinned");
+  assert.deepEqual(await selection(), ["profile-one", "beta", "Beta"]);
+  await open("Legacy");
+  assert.deepEqual(await selection(), ["profile-two", "delta", "Delta"]);
+  await until('q("#effort-choices").ariaBusy === "false"');
+  await evaluate('q("#prompt").value = "/model default"; q("#composer").requestSubmit()');
+  await until('!q("#runtime").disabled && q("#model").value === "beta"');
+  await open("Unpinned");
+  await open("Legacy");
+  assert.deepEqual(await selection(), ["profile-one", "beta", "Beta"]);
+});
+
+test("vendor model and effort changes persist together and long lists stay above the picker footer", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const chat = await create("Vendor");
+    const options = Array.from({ length: 30 }, (_, i) => ({ id: "option-" + i, name: "Option " + i }));
+    await appendSessionEvent(chat, { type: "meta", runtimeLink: { runtime: "codex", threadId: "fixture" },
+      chatSettings: { runtimeConfiguration: { model: "option-1", models: options, efforts: options },
+        runtimeSelection: { model: "option-0", effort: "default" } } });
+  }, undefined, `
+    const original = window.fetch;
+    window.saves = [];
+    window.fetch = async (path, options) => {
+      if (path.startsWith("/api/runtimes/codex/models?")) return Response.json({});
+      const response = await original(path, options);
+      if (path.endsWith("/model-selection")) saves.push(await response.clone().json());
+      return response;
+    };
+  `);
+  await evaluate('q(".session").click()');
+  await until('q("#codex-model").value === "option-0"');
+  await evaluate(`q("#model-picker").open = true;
+    q('#model-choices [data-model="option-1"]').click();
+    q('#effort-choices [data-effort="option-20"]').click()`);
+  await until("saves.length === 2");
+  assert.deepEqual(await evaluate("saves.at(-1)"), { runtimeSelection: { model: "option-1", effort: "option-20" } });
+  assert.ok(await evaluate(`["#model-choices", ".picker-effort"].every(selector => {
+    const list = q(selector);
+    return list.scrollHeight > list.clientHeight && list.getBoundingClientRect().bottom <= q(".picker-foot").getBoundingClientRect().top;
+  }) && q(".picker-foot").getBoundingClientRect().bottom <= q(".runtime-picker").getBoundingClientRect().bottom`));
+  await evaluate(`q("#codex-model-note").textContent =
+      "Reasoning choices update after the model changes on the next turn. ".repeat(12);
+    q("#model-search").dispatchEvent(new Event("input"))`);
+  assert.ok(await evaluate(`(() => {
+    const effort = q(".picker-effort");
+    effort.scrollTop = effort.scrollHeight;
+    const columns = q(".picker-columns").getBoundingClientRect();
+    const foot = q(".picker-foot").getBoundingClientRect();
+    const button = q("#picker-permission").getBoundingClientRect();
+    const note = q("#picker-note");
+    return !note.hidden && note.textContent.length > 300 && note.getBoundingClientRect().height > 20 &&
+      columns.bottom <= foot.top && button.top >= columns.bottom &&
+      note.getBoundingClientRect().bottom <= foot.top &&
+      foot.bottom <= q(".runtime-picker").getBoundingClientRect().bottom;
+  })()`));
+  await evaluate(`q("#codex-model-note").textContent = "";
+    q("#model-search").dispatchEvent(new Event("input"))`);
+  await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 240, deviceScaleFactor: 1, mobile: false });
+  await until('q(".runtime-picker").getBoundingClientRect().height <= 240');
+  assert.ok(await evaluate(`(() => {
+    const picker = q(".runtime-picker").getBoundingClientRect();
+    const columns = q(".picker-columns").getBoundingClientRect();
+    const foot = q(".picker-foot").getBoundingClientRect();
+    return foot.top >= columns.bottom && foot.bottom <= picker.bottom + 1;
+  })()`));
+  await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 640, deviceScaleFactor: 1, mobile: false });
+  await until('q(".picker-effort").getBoundingClientRect().top >= q(".picker-models").getBoundingClientRect().bottom');
+  assert.equal(await evaluate('getComputedStyle(q("#effort-choices")).overflowY'), "auto");
+  await evaluate('q("#new").click(); q(".session").click()');
+  await until('q("#runtime").value === "codex"');
+  assert.deepEqual(await evaluate('[q("#codex-model").value, q("#codex-effort").value]'), ["option-1", "option-20"]);
+});
+
+test("Penguin groups models by provider and identifies families across hosts", threadBrowser, async t => {
+  const providers = [
+    { id: "profile-one", label: "North", models: ["kimi-k3-pro", "claude-fable"], modelPreferences: { "kimi-k3-pro": { name: "Custom name" } } },
+    { id: "profile-two", label: "South", models: ["google/gemini-3", "subq/savant"] },
+  ].map(profile => ({ ...profile, adapter: "openai", baseUrl: "https://example.com/v1" }));
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({ providers }), keyStorage: () => false, key: async () => undefined,
+  });
+  await evaluate(`q("#model-picker summary").click();
+    window.filterModels = value => {
+      q("#model-search").value = value;
+      q("#model-search").dispatchEvent(new Event("input"));
+      return [...q("#model-choices").children].map(n => n.dataset.model || n.textContent);
+    }; void 0`);
+  await until('q("#model-choices .picker-group-label")');
+  assert.deepEqual(await evaluate('filterModels("")'), ["North", "profile-one:kimi-k3-pro", "profile-one:claude-fable",
+    "South", "profile-two:google/gemini-3", "profile-two:subq/savant"]);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#model-choices button use:first-child"), n => n.getAttribute("href")).filter(h => h !== "#i-check")'),
+    ["#i-brand-moonshot", "#i-claude", "#i-brand-gemini", "#i-brand-subq"]);
+  assert.deepEqual(await evaluate('filterModels("SOUTH")'), ["South", "profile-two:google/gemini-3", "profile-two:subq/savant"]);
+  assert.deepEqual(await evaluate('filterModels("custom name")'), ["North", "profile-one:kimi-k3-pro"]);
+  assert.deepEqual(await evaluate('filterModels("kimi-k3")'), ["North", "profile-one:kimi-k3-pro"]);
+  await evaluate(`filterModels("");
+    q("#model-search").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    document.activeElement.click()`);
+  await until('q("#model-choices [aria-selected=true]")?.dataset.model === "profile-one:kimi-k3-pro"');
+  assert.equal(await evaluate('q("#runtime-logo").getAttribute("href")'), "#i-brand-moonshot");
+});
+
+test("MCP catalog filters all categories and defaults to the hosted server's authentication", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Catalog"); }, {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate('q("[data-view=mcp]").click(); q("#mcp-catalog-tab").click()');
+  await until('q(".catalog-entry button")');
+  assert.deepEqual(await evaluate('Array.from(q("#mcp-category").options, option => option.text)'),
+    ["All categories", "Search and research", "Development", "Files and databases", "Collaboration",
+      "Media and creative", "Design", "Cloud and infrastructure"]);
+  await evaluate(`window.catalogNames = () => Array.from(document.querySelectorAll(".catalog-entry h3"), node => node.textContent);
+    window.category = id => { q("#mcp-category").value = id; q("#mcp-category").dispatchEvent(new Event("change")); }; void 0`);
+  const all = await evaluate("catalogNames()");
+  assert.equal(all.length, 28);
+  const filtered = await evaluate('Array.from(q("#mcp-category").options).slice(1).flatMap(option => { category(option.value); return catalogNames(); })');
+  assert.deepEqual(filtered.sort(), all.sort());
+  assert.deepEqual(await evaluate('category("media"); catalogNames()'), ["Higgsfield", "ElevenLabs"]);
+  assert.deepEqual(await evaluate('q("#mcp-search").value="ELEVEN"; q("#mcp-search").dispatchEvent(new Event("input")); catalogNames()'), ["ElevenLabs"]);
+  await evaluate(`q("#mcp-search").value=""; category("");
+    window.configure = name => {
+      const card = [...document.querySelectorAll(".catalog-entry")].find(node => node.querySelector("h3").textContent === name);
+      card.querySelector("button").click();
+      const input = key => q("#dialog [name=" + key + "]");
+      const defaults = [input("transport").value, input("authType").value, input("authHeaderName").value,
+        input("authHeaderName").required, input("authToken").required, input("authEnv").disabled ? "" : input("authEnv").value];
+      q("#dialog").close();
+      return defaults;
+    }; void 0`);
+  assert.deepEqual(await evaluate('configure("Exa")'), ["http", "header", "x-api-key", true, true, ""]);
+  assert.deepEqual(await evaluate('configure("Firecrawl")'), ["http", "bearer", "", false, true, ""]);
+  for (const name of ["GitHub", "Linear", "Notion", "Higgsfield", "ElevenLabs"]) {
+    assert.deepEqual(await evaluate(`configure("${name}")`), ["http", "", "", false, false, ""], name);
+  }
+  assert.deepEqual(await evaluate('configure("Brave Search")'), ["stdio", "", "", false, true, "BRAVE_API_KEY"]);
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate(`document.documentElement.dataset.density = "compact";
+    q("#mcp-catalog").clientWidth > 0 && q("#mcp-catalog").scrollWidth <= q("#mcp-catalog").clientWidth &&
+    [...document.querySelectorAll(".catalog-entry")].every(card => card.scrollWidth <= card.clientWidth)`));
+});
+
+test("MCP sharing saves local proxy choices and disables them for cleartext HTTP", threadBrowser, async t => {
+  const updates = [];
+  const mcp = {};
+  const { evaluate, until, submit } = await threadPage(t, create => create("Local MCP"), {
+    get: () => ({ mcp }),
+    keyStorage: () => false, key: async () => undefined, save: async update => {
+      if (update.kind !== "mcp") return;
+      updates.push(update);
+      const { name, transport, command, url, shareWithRuntimes } = update;
+      mcp[name] = { transport, command, url, shareWithRuntimes };
+    },
+  });
+  await evaluate(`q("[data-view=mcp]").click(); q("#add-mcp").click();
+    window.setField = (name, value) => {
+      const input = q("#dialog [name=" + name + "]");
+      input.value = value;
+      input.dispatchEvent(new Event(input.type === "select-one" ? "change" : "input"));
+    };
+    window.shares = () => [...document.querySelectorAll("#dialog [name=shareWithRuntimes]")];
+    setField("name", "local-tool"); setField("command", "   ")`);
+  assert.deepEqual(await evaluate('shares().map(input => [input.parentElement.innerText, input.disabled])'),
+    [["Share with Antigravity (local proxy)", true], ["Share with OpenCode (local proxy)", true]]);
+  await evaluate('setField("command", "local-tool")');
+  assert.ok(await evaluate('shares().every(input => input.checkVisibility() && !input.disabled)'));
+  await evaluate('shares().forEach(input => input.click())');
+  await submit("Add MCP server");
+  assert.equal(updates.at(-1).transport, "stdio");
+  assert.deepEqual(updates.at(-1).shareWithRuntimes, ["antigravity", "opencode"]);
+  await until('q("#servers").textContent.includes("Shared with Antigravity, OpenCode")');
+  await evaluate(`[...q("#servers").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
+  assert.ok(await evaluate('shares().length === 2 && shares().every(input => input.checked && !input.disabled)'));
+  await evaluate('setField("transport", "http"); setField("url", "https://example.test/mcp")');
+  assert.deepEqual(await evaluate('shares().map(input => [input.parentElement.innerText, input.disabled])'),
+    [["Share with Antigravity (HTTPS only)", false], ["Share with OpenCode (HTTPS only)", false]]);
+  await evaluate('setField("url", "http://127.0.0.1/mcp")');
+  assert.ok(await evaluate('shares().every(input => input.checkVisibility() && input.disabled)'));
+  await submit("Edit MCP server");
+  assert.deepEqual(updates.at(-1).shareWithRuntimes, []);
+  assert.ok(await evaluate('!q("#servers").textContent.includes("Shared with")'));
+});
+
 test("global MCP access is project-specific and automatic continuations are saved as strings", threadBrowser, async t => {
   const updates = [];
+  const docs = { transport: "http", url: "https://docs.example/mcp", shareWithAntigravity: true };
   const { evaluate, until } = await threadPage(t, async create => { await create("Opt in"); }, {
-    get: () => ({ mcp: { docs: { transport: "http", url: "https://docs.example/mcp" },
+    get: () => ({ mcp: { docs,
       local: { transport: "stdio", command: "local-tool" } }, mcpScopes: { docs: "global", local: "project" } }),
-    keyStorage: () => false, key: async () => undefined, save: async update => { updates.push(update); },
+    keyStorage: () => false, key: async () => undefined, save: async update => {
+      updates.push(update);
+      if (update.kind === "mcp") {
+        delete docs.shareWithAntigravity;
+        docs.shareWithRuntimes = update.shareWithRuntimes;
+      }
+    },
   });
   await evaluate('q("[data-view=mcp]").click()');
   await until('q("#servers [data-scope=global] [role=switch]")');
   assert.match(await evaluate('q("#servers [data-scope=project]").innerText'), /This project only/);
   assert.match(await evaluate('q("#servers [data-scope=global]").innerText'), /All projects[\s\S]*Opt-in required/);
+  await until('q("#mcp .capability-panel [role=switch]")');
+  const [configured, access] = await evaluate(`["#servers", "#mcp .capability-panel"].map(selector => {
+    const { width, height } = q(selector + " [role=switch]").getBoundingClientRect();
+    return { width, height };
+  })`);
+  assert.ok(configured.height > 0 && configured.height <= 22 && configured.width > configured.height);
+  assert.deepEqual(configured, access);
+  for (const runtime of ["antigravity", "opencode", "claude"]) {
+    assert.match(await evaluate(`q("#mcp .capability-tabs [data-runtime=${runtime}] small").textContent`), /^\d+ active$/);
+  }
+  let previous = ["antigravity"];
+  for (const next of [["antigravity", "opencode"], ["opencode"], [], ["antigravity"]]) {
+    await evaluate(`[...q("#servers [data-scope=global]").querySelectorAll("button")].find(b => b.textContent === "Edit").click()`);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#dialog [name=shareWithRuntimes]:checked"), n => n.value)'), previous);
+    await evaluate(`for (const input of document.querySelectorAll("#dialog [name=shareWithRuntimes]")) {
+      if (input.checked !== ${JSON.stringify(next)}.includes(input.value)) input.click();
+    }
+    q("#confirm").click()`);
+    await until('!q("#dialog").open');
+    assert.deepEqual(updates.at(-1).shareWithRuntimes, next);
+    previous = next;
+  }
   for (const enabled of [true, false]) {
     await evaluate('q("#servers [role=switch]").click()');
     await until(`q("#servers [role=switch]").getAttribute("aria-checked")==="${enabled}"`);
@@ -2172,7 +3179,10 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
       }}));
     };
     window.submit=text=>{q("#prompt").value=text;q("#composer").requestSubmit()};
-    q("#run-auto").value="2";submit("/continue")`);
+    q("#run-auto").value="2";q("#prompt").value="/continue";q("#prompt").dispatchEvent(new Event("input"))`);
+  // The transcript can arrive before provider settings enable the composer.
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('!q("#stop").hidden');
   assert.equal(await evaluate('bodies[0].options["auto-continue"]'), "2");
   assert.doesNotMatch(await evaluate('q("#chat").innerText + q("#run-status").innerText'), /Turn failed\.|Completed/);
@@ -2256,7 +3266,9 @@ test("project switches leave the original run live and show its project indicato
         emit("message",{role:"user",turnId:body.session+":1",content:body.prompt});
       }}));
     };
-    q("#prompt").value="In alpha";q("#composer").requestSubmit()`);
+    q("#prompt").value="In alpha";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('q(".session-row.running") && q("[data-project=alpha] .project-running")?.textContent==="1 running"');
   await evaluate('q("#projects [data-project=beta]").click()');
   await until('q("#workspace-name").textContent==="Beta" && !q("#runtime").disabled');
@@ -2302,10 +3314,10 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
     const session = await create("Artifact notes");
     await appendSessionEvent(session, { type: "user", role: "user", content: "Plan?" });
     await appendSessionEvent(session, { type: "assistant", role: "assistant",
-      content: "# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)" });
+      content: "```markdown\n# Roadmap\n\n**First**\n\n<img src=x onerror=alert(1)>\n\n![photo](https://example.invalid/a)\n\n[x](javascript:alert)\n```" });
   });
   await evaluate('q(".session").click()');
-  await until('q(".save-artifact")');
+  await until('q(".message-actions .save-artifact") && q(".markdown-card")');
   await evaluate(`window.action=(scope,label)=>[...q(scope).querySelectorAll("button")].find(b=>b.textContent===label).click();
     q(".save-artifact").click()`);
   await until('q("#artifact-body .markdown strong")');
@@ -2385,6 +3397,7 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   assert.equal(await evaluate('q("#dialog textarea").value'), "Edited");
   await evaluate('q("#confirm").click()');
   await until('q("#draft-count").textContent==="2" && !card("Tests") && !q("#dialog").open');
+  assert.equal(await evaluate('q("#action-announcement").textContent'), "Pending memory drafts: 2");
   assert.equal(await readFile(join(folder, "tests.md"), "utf8"), "untouched");
   assert.equal((await readFile(join(folder, suggestion), "utf8")).trim(), "Edited");
   assert.ok(await evaluate(`q("#draft-status").textContent.includes(${JSON.stringify(suggestion)})`));
@@ -2477,4 +3490,511 @@ test("Skills edit and remove use the global user definition and current revision
   await submit("Remove skill?");
   assert.deepEqual(skills, []);
   assert.ok(await evaluate('!q("[data-skill=my-workflow]")'));
+});
+
+test("Chromium routes local redirects, subresources and WebSockets through browser policy", threadBrowser, async t => {
+  const { browserProxy } = await import("../../src/desktop/browser-network.ts");
+  const root = await mkdtemp(join(tmpdir(), "penguin-browser-network-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const proxy = await browserProxy({ blockedOrigins: () => [], previewOrigin: () => undefined, resolve: async () => ["127.0.0.1"] });
+  t.after(() => proxy.close());
+  let contacts = 0;
+  const target = createServer((_req, res) => { contacts++; res.end("private"); });
+  target.on("upgrade", (_req, socket) => { contacts++; socket.destroy(); });
+  const listen = async server => {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    return "http://127.0.0.1:" + server.address().port;
+  };
+  const secret = await listen(target);
+  const local = await listen(createServer((req, res) => {
+    if (req.url === "/redirect") { res.writeHead(302, { Location: secret }); res.end(); return; }
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<title>Allowed</title><script>
+      window.failures=0;
+      fetch("${secret}").catch(()=>failures++);
+      new WebSocket("${secret.replace("http:", "ws:")}").onerror=()=>failures++;
+      </script>`);
+  }));
+  await proxy.network.userNavigation(new URL(local), async () => true);
+  const { send, evaluate } = await browserPage(t, join(root, "profile"),
+    ["--proxy-server=socks5://127.0.0.1:" + proxy.port, "--proxy-bypass-list=<-loopback>"]);
+  await send("Page.navigate", { url: local });
+  await waitFor(() => evaluate('document.title==="Allowed" && window.failures===2'), "blocked subrequests");
+  const redirect = await send("Page.navigate", { url: local + "/redirect" });
+  assert.match(redirect.errorText, /SOCKS|PROXY/);
+  assert.equal(contacts, 0);
+});
+
+test("Ice Line themes, keyboard focus, Settings search and serialized appearance autosave", threadBrowser, async t => {
+  let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: { text: "#zzz", unknown: "x" } };
+  const writes = [];
+  let rejectNext = false;
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Ice Line");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Show me" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "An example.\n\n```js\nlet count = 0;\n```" });
+  }, {
+    get: () => ({ appearance }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      assert.equal(update.kind, "appearance");
+      writes.push(update);
+      if (rejectNext) throw new Error("Cannot write preferences");
+      if (writes.length === 1) await delay(500);
+      appearance = update;
+    },
+  });
+  await evaluate(`q(".session").click();
+    window.input = (selector, value) => {
+      const field = q(selector);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    window.ring = (selector, surface = selector) => {
+      q(selector).focus();
+      const style = getComputedStyle(q(surface));
+      return q(selector).matches(":focus-visible") && style.outlineWidth === "2px" &&
+        style.outlineColor === "rgb(255, 255, 255)" && style.boxShadow.includes("rgb(16, 17, 20)");
+    }; void 0`);
+  await until('q(".code-head button") && !q("#runtime").disabled');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  assert.ok(await evaluate(`ring("#prompt", ".composer") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
+  assert.ok(await evaluate(`q("#send:disabled").getAttribute("aria-description") && !q("#guidance[aria-live], #draft-count[aria-live]")`));
+  assert.ok(await evaluate('q("#chat-actions").open=true; ring("#usage-open")'));
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#agent-settings fieldset").disabled');
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(18, 19, 21)");
+  assert.ok(await evaluate(`ring("#settings-search") && ring("[name=theme]:checked", "[name=theme]:checked + span")`), "settings keyboard focus");
+  for (const [query, selector] of [
+    ["autonomy", "#autonomy"], ["project instructions", "#project-behavior textarea"],
+    ["default provider", "#default-provider"], ["MCP servers", "[data-open-view=mcp]"],
+    ["test shell", "#probe-sandbox"], ["hue", "#palette-hue"], ["density", "[name=density]"],
+  ]) {
+    await evaluate(`input("#settings-search", "${query}"); q("#settings-results button").click()`);
+    assert.ok(await evaluate(`document.activeElement === q("${selector}") && q("${selector}").getClientRects().length > 0`), query);
+  }
+  await evaluate('input("#settings-search", ""); input("#palette-hex", "#oops")');
+  assert.ok(await evaluate('!q("#palette-hex").checkValidity() && q("#palette-error").textContent.includes("HEX")'));
+  assert.equal(writes.length, 0);
+  await evaluate('input("#palette-role", "text"); input("#palette-role", "background"); q("[value=light]").click()');
+  await waitFor(() => writes.length === 1, "first appearance write");
+  await evaluate('input("[name=density]", "compact")');
+  await until('q("#appearance-status").textContent === "Saved" && document.documentElement.dataset.density === "compact"');
+  assert.equal(appearance.theme, "light");
+  assert.deepEqual(appearance.palette, {});
+  assert.equal(await evaluate('q("#palette-hex").value'), "#oops");
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(250, 251, 252)");
+  assert.ok(await evaluate('ring("#palette-role")'));
+  await evaluate('input("#palette-hex", "#121315")');
+  await until('q("#appearance-status").textContent === "Saved"');
+  assert.ok(await evaluate(`!q("#theme-override").hidden && q("[name=theme]").getAttribute("aria-describedby") === "theme-override" &&
+    [document.documentElement, q("#appearance-preview")].every(node => getComputedStyle(node).colorScheme === "dark")`),
+    "native controls follow custom contrast, with the theme override explained");
+  await evaluate('input("#palette-hex", "#777777"); input("#palette-role", "text"); input("#palette-hex", "#777777")');
+  await until('q("#appearance-status").textContent === "Saved"');
+  assert.ok(await evaluate('q("#palette-contrast").textContent.includes("adjusted") && ring("#palette-hex")'), "custom focus");
+  const foreground = await evaluate('getComputedStyle(document.documentElement).getPropertyValue("--text")');
+  assert.ok(contrastRatio(foreground, "#777777") >= 4.5);
+  rejectNext = true;
+  await evaluate('q("[value=dark]").click()');
+  await until('q("#appearance-status").textContent.startsWith("Not saved")');
+  assert.equal(await evaluate('q("[name=theme]:checked").value'), "light");
+  assert.equal(appearance.density, "compact");
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
+  for (const category of ["interface", "agent", "models", "integrations", "workspace", "security"]) {
+    assert.ok(await evaluate(`q("[data-settings=${category}]").click();
+      q(".settings-detail").scrollWidth <= q(".settings-detail").clientWidth + 1`), category);
+  }
+  await evaluate('q("[data-settings=integrations]").click(); q("[data-open-view=skills]").click()');
+  assert.ok(await evaluate('!q("#skills").hidden && document.activeElement === q("#skills-title")'));
+});
+
+test("compact workbench keeps all seven named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("Workbench layout"); });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await evaluate('q("#workbench-toggle").click(); q("#workbench-splitter").focus()');
+  const key = async key => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key });
+  };
+  await key("ArrowLeft");
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
+  assert.equal(await evaluate('sessionStorage.getItem("workbench-width")'), "464");
+  await send("Page.reload");
+  await until('!window.q && document.querySelector(".session")');
+  await evaluate('window.q = s => document.querySelector(s); q("#workbench-toggle").click()');
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
+  await evaluate('q("#tab-files").focus()');
+  await key("End");
+  assert.ok(await evaluate(`document.activeElement === q("#tab-drafts[aria-selected=true]") &&
+    getComputedStyle(q("#tab-drafts")).boxShadow.includes("inset") &&
+    getComputedStyle(q("#tab-drafts")).transitionDuration === "0s" &&
+    getComputedStyle(q(".browser-agent-dot")).animationName === "none"`));
+  for (const width of [320, 390, 720, 1550]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 650, deviceScaleFactor: 1, mobile: false });
+    if (width === 1550) { await evaluate('q("#workbench-splitter").focus()'); await key("End"); }
+    assert.ok(await evaluate(`(() => {
+      const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
+      return new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 7 &&
+        tabs.every(tab => tab.ariaLabel === tab.title && tab.offsetWidth >= 24 && tab.querySelector("svg").getBoundingClientRect().width >= 16 &&
+          tab.getBoundingClientRect().right <= q("#workbench-close").getBoundingClientRect().left) &&
+        q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;
+    })()`), "all tabs at " + width);
+  }
+});
+
+test("chat details opens project diffs and existing Sidechat, with grouped tools and real sources in history", threadBrowser, async t => {
+  let project;
+  const { evaluate, until, send } = await threadPage(t, async (create, { workspace }) => {
+    project = workspace;
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    const session = await create("Activity");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    const calls = Array.from({ length: 6 }, (_, index) => ({ id: "c" + index, name: "bash", args: { command: "echo " + index } }));
+    await save("user", "Check");
+    await save("assistant", "See https://made-up.example.com", { tool_calls: [
+      ...calls, { name: "grep", id: "g", args: { pattern: "findMe", path: "src" } },
+      { name: "mcp__brave-search__web_search", id: "s", args: { query: "Penguins", token: "hidden-input" } },
+      { name: "task", id: "h", args: { agent: "explore", prompt: "Map the code" } },
+    ] });
+    for (const call of calls) await save("tool", JSON.stringify({ exitCode: 0, stdout: call.id }), { tool_call_id: call.id });
+    await save("tool", "src/index.js:2", { tool_call_id: "g" });
+    await save("tool", JSON.stringify({ content: [{ type: "resource_link", name: "<img src=x>", uri: "https://example.org/page" }] }), { tool_call_id: "s" });
+    await save("tool", JSON.stringify({ agent: "explore", success: true, output: "Found the entry point.", toolsUsed: ["grep"], turns: 2, durationMs: 1200 }), { tool_call_id: "h" });
+    await save("user", "More");
+    await save("tool", "commandExecution (completed)\nSaved text", { name: "Codex", activities: [
+      { id: "c0", display: { version: 1, title: "Command", kind: "command", status: "completed", category: "command", summary: "Ran pwd", command: "pwd" } },
+    ] });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".panel-links a") && q(".tool-batch")');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-group > summary span"), n=>n.textContent)'),
+    ["Ran commands, searched files, searched the web, ran helpers", "Ran commands"]);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-status"), n=>n.dataset.callId)'),
+    ["c0", "c1", "c2", "c3", "c4", "c5", "g", "s", "h", "c0"]);
+  assert.equal(await evaluate('q(".tool-batch summary").textContent'), "6 commands");
+  assert.ok(await evaluate('!q(".tool-batch").open && q(".chat-turn:last-child .tool-output").textContent.includes("Saved text")'));
+  await evaluate('q(".tool-group summary").click(); q(\'[data-call-id="g"] summary\').click()');
+  assert.match(await evaluate('q(\'[data-call-id="g"]\').innerText'), /findMe.*src[\s\S]*findMe[\s\S]*src\/index.js:2/);
+  assert.match(await evaluate('q(\'[data-call-id="s"]\').textContent'), /Penguins[\s\S]*1 more argument hidden/);
+  assert.doesNotMatch(await evaluate('q("#messages").textContent'), /hidden-input/);
+  await evaluate(`window.sections=()=>Array.from(document.querySelectorAll(".panel-section:not([hidden])"), n=>n.querySelector("strong").firstChild.textContent);
+    window.chatWidth=q("main").offsetWidth; q("#activity-toggle").click()`);
+  assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
+  assert.ok(await evaluate(`(() => {
+    const rect=q("#activity-panel").getBoundingClientRect(), anchor=q("#activity-toggle").getBoundingClientRect();
+    return q("main").offsetWidth===chatWidth && rect.top>=anchor.bottom && rect.top-anchor.bottom<12 &&
+      Math.abs(rect.right-anchor.right)<2 && rect.height<innerHeight*0.75;
+  })()`));
+  await evaluate('q("#messages").click()');
+  assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")'));
+  await evaluate('q("#activity-toggle").click(); q(".panel-section > summary").click(); q(".panel-helpers button").click()');
+  await until('q("#subagent-chat").open && q("#subagent-chat").innerText.includes("Found the entry point")');
+  assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('!q("#subagent-chat").open && document.activeElement===q("#activity-toggle")');
+  await evaluate('q("#activity-toggle").click()');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".panel-links a"), a=>[a.href,a.target,a.firstChild.textContent,!!a.querySelector("img")])'),
+    [["https://example.org/page", "_blank", "<img src=x>", false]]);
+  await writeFile(join(project, "unrelated.txt"), "Project edit");
+  await until('sections().includes("Changes")');
+  assert.deepEqual(await evaluate(`[".panel-section strong small",".panel-section .wb-plus",".panel-section .wb-minus"].map(s=>q(s).textContent)`),
+    ["project", "+1", "−0"]);
+  assert.ok(await evaluate('getComputedStyle(q(".panel-section .wb-plus")).color!==getComputedStyle(q(".panel-section .wb-minus")).color'));
+  await evaluate('q("#activity-panel button.quiet-button").click()');
+  await until('!q("#panel-diffs").hidden && q("#panel-diffs .wb-row")?.title === "unrelated.txt"');
+  await evaluate('q("#tab-sidechat").click()');
+  await until('sections().includes("Sidechat")');
+  await evaluate('q("#workbench-close").click(); q("#activity-toggle").click(); q(".panel-section:nth-of-type(2) button").click()');
+  await until('!q("#workbench").hidden && !q("#panel-sidechat").hidden');
+  await evaluate('q("#workbench-close").click()');
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 700, deviceScaleFactor: 1, mobile: false });
+  await until('q("#activity-panel").hidden');
+  await evaluate('q("#workbench-toggle").click(); q("#activity-toggle").click()');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && q("#activity-panel").scrollWidth <= q("#activity-panel").clientWidth'));
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")');
+  await evaluate('q("#activity-toggle").click();q("#activity-close").click()');
+  assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement === q("#activity-toggle")'));
+});
+
+test("thread details, transcripts and chat rows explain failed delegates and stopped runtime helpers", threadBrowser, async t => {
+  const error = "Access denied <img src=x> " + "more detail ".repeat(30).trim();
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Helpers");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    await save("user", "Check");
+    await save("assistant", "", { tool_calls: [{ id: "call", name: "delegate_task", args: { task: "Review changes" } }] });
+    await save("tool", JSON.stringify({ subagentId: "delegate", name: "Reviewer", runtime: "penguin", runtimeLabel: "Penguin",
+      provider: "faik", model: "gpt-6.2-sol", status: "failed", error, turns: 2, toolsUsed: ["grep"], durationMs: 1200 }),
+      { tool_call_id: "call" });
+    await save("tool", "OpenCode activity", { name: "OpenCode", activities: [
+      { id: "child", display: { version: 1, title: "Explore", category: "agent", status: "running",
+        subagent: { id: "child", name: "Explore", task: "Search files", runtime: "opencode", runtimeLabel: "OpenCode",
+          model: "subq/subq-savant-1.4", status: "stopped", error: "Runtime closed" } } },
+    ] });
+  });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".panel-helpers button").length === 2');
+  await evaluate('q("#activity-toggle").click(); q(".panel-section summary").click()');
+  const cases = [
+    ["delegate", "call", "faik · gpt-6.2-sol", "failed", error],
+    ["child", "child", "OpenCode · subq/subq-savant-1.4", "stopped", "Runtime closed"],
+  ];
+  for (const [id, call, label, status, reason] of cases) {
+    assert.deepEqual(await evaluate(`(() => {
+      const row = q(".panel-helpers [data-id=${id}]"), tool = q("#messages [data-call-id=${call}]");
+      if (q("#activity-panel").hidden) q("#activity-toggle").click();
+      const result = [row.querySelector(".helper-target").textContent, row.querySelector(".helper-status").textContent,
+        row.querySelector(".danger").title, tool.dataset.state, tool.querySelector(".helper-detail .danger").textContent];
+      row.click();
+      return result;
+    })()`), [label, status, reason, status, reason]);
+    await until('q("#subagent-chat").open && q("#subagent-entries .danger")');
+    assert.deepEqual(await evaluate(`[q("#subagent-meta .helper-target").textContent, q("#subagent-status").textContent,
+      q("#subagent-entries .danger").textContent, !!q(".panel-helpers img, #subagent-chat img, .helper-detail img")]`),
+      [label, status, reason, false]);
+    if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1.2 s · grep/);
+    await evaluate('q("#subagent-chat button").click()');
+  }
+});
+
+test("live activity preserves disclosures, safe inputs, source identity and running helper order", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Live activity"); });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent==="Live activity"');
+  assert.ok(await evaluate('q(".panel-sources").hidden'));
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>path.includes("/subagents/") ? (window.transcriptPath=path, Response.json({subagent:{
+      id:"2/x",name:"second",status:"completed",hasTranscript:true,truncated:true,entries:[
+        {kind:"task",text:"Check"},{kind:"user",text:"Next step"},
+        {kind:"tool",toolCallId:"nested",name:"grep",display:finalDisplay},
+        {kind:"assistant",text:"**All good**",reasoning:"Safe reasoning"}
+      ]}})) : path!=="/api/run"?original(path,opts):new Response(new ReadableStream({start(c){
+      window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at:Date.now()})+"\\n"));
+      window.finish=()=>c.close();
+      emit("started",{id:"live"});emit("turn_start",{turnId:"t",cause:"prompt"});
+      emit("message",{turnId:"t",role:"user",content:"Check"});
+      window.call={turnId:"t",id:"a",name:"grep",args:{pattern:"RAW"},
+        display:{category:"search",title:"grep",status:"running",summary:"Searched for needle",input:[{label:"Pattern",value:"needle"}]}};
+      emit("tool_start",call);
+      emit("agent_started",{id:"1",name:"first",task:"Read",prompt:"RAW"});
+      emit("agent_finished",{id:"1",name:"first",status:"completed",summary:"Done",output:"RAW"});
+      emit("agent_started",{id:"2/x",turnId:"t",name:"second",task:"Check",prompt:"RAW"});
+      emit("model_usage",{contextWindow:1000,contextTokens:950,contextTokensSource:"reported"});
+    }}));
+    q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q(".tool-group[open] .tool-status") && q(".panel-helpers strong")?.textContent==="second"');
+  assert.ok(await evaluate(`!q(".panel-context").hidden && q(".panel-context [role=progressbar]").ariaValueNow==="95" &&
+    q(".panel-context [role=progressbar]").dataset.level==="critical" && q(".panel-context").textContent.includes("950 /")`));
+  await evaluate('q("#activity-toggle").click();q(".panel-section summary").click();q(".panel-helpers button").click()');
+  await evaluate(`emit("agent_delta",{id:"2/x",turnId:"t",text:"Checking now"});
+    window.nested = (type,display)=>emit("agent_event",{id:"2/x",turnId:"t",event:{type,data:{id:"nested",name:"grep",display,args:"RAW"}}});
+    nested("tool_start",call.display)`);
+  await until('q("#subagent-entries").innerText.includes("Checking now") && q("#subagent-entries .tool-status")?.dataset.state==="running"');
+  await evaluate('nested("tool_end",{...call.display,status:"completed"})');
+  await until('q("#subagent-entries .tool-status")?.dataset.state==="completed"');
+  assert.equal(await evaluate('document.querySelectorAll("#subagent-entries .tool-status").length'), 1);
+  assert.doesNotMatch(await evaluate('q("#subagent-chat").textContent'), /RAW/);
+  await evaluate(`q(".tool-status summary").click(); q(".tool-group > summary").click();
+    window.finalDisplay={...call.display,status:"completed",output:{text:"line 12"},
+      sources:[{id:"s",host:"example.org",url:"https://example.org/"}]};
+    emit("tool_end",{...call,display:finalDisplay});
+    emit("message",{turnId:"t",role:"tool",toolCallId:"a",display:finalDisplay,content:"RAW"});
+    emit("agent_finished",{id:"2/x",name:"second",status:"completed",hasTranscript:true,summary:"All good"})`);
+  await until('q("#subagent-entries .markdown strong")?.textContent==="All good"');
+  assert.ok(await evaluate(`transcriptPath.endsWith("/subagents/2%2Fx") && q("#subagent-entries .reasoning") && q("#subagent-entries .tool-group") &&
+    q("#subagent-entries").textContent.includes("Transcript shortened") && !q(".panel-sources").hidden`));
+  await evaluate('q("#subagent-chat button").click()');
+  assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12"'));
+  assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
+  assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
+  assert.doesNotMatch(await evaluate('q("#messages").textContent+q("#activity-panel").textContent'), /RAW/);
+  await evaluate(`emit("runtime_activity",{id:"more",display:{...finalDisplay,sources:
+    [1,2,3,4].map(id=>({id,host:"example.org",url:"https://example.org/"+id}))}})`);
+  await until('q(".panel-sources button").textContent==="Show all (5)"');
+  assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 3);
+  await evaluate('q("#activity-toggle").click();q(".panel-sources button").click()');
+  assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 5);
+  await evaluate(`emit("agent_started",{id:"child",turnId:"t",name:"Explore",task:"Read",runtimeLabel:"OpenCode",model:"subq/savant"});
+    emit("runtime_activity",{id:"child:agent",turnId:"t",name:"Explore",status:"in progress",
+      display:{category:"agent",title:"Explore",status:"running",subagent:{name:"Explore",status:"running"}}});
+    emit("agent_finished",{id:"child",turnId:"t",status:"failed",error:"Child disconnected",hasTranscript:false})`);
+  await until(`q('[data-call-id="child:agent"]')?.dataset.state === "failed"`);
+  assert.match(await evaluate('q("#messages .helper-detail").textContent'), /OpenCode · subq\/savant.*Child disconnected/);
+  await evaluate('emit("finished",{code:0});finish()');
+});
+
+test("the response menu skips agent artifacts and saves only the chosen Markdown block", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async (create, { home }) => {
+    const session = await create("Two documents");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Show both" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant",
+      content: "First\n\n```md\n# One\n```\n\nSecond\n\n```markdown\n# Two\n```" });
+    await new ArtifactStore(home).create(session.id, { format: "markdown", title: "Plan", content: "# One" },
+      { kind: "agent", runId: "run", toolCallId: "art" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".artifact-menu .save-artifact")');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".save-artifact"), b => b.textContent)'), ["Save as artifact · 2. Two"]);
+  await evaluate('q(".artifact-menu summary").click(); q(".save-artifact").click()');
+  await until('q("#artifact-body .markdown h1")?.textContent === "Two"');
+  assert.ok(await evaluate('!q(".save-artifact") && !q("#artifact-body").textContent.includes("First")'));
+  await evaluate('q("#artifact-body .document-actions button").click()');
+  await until('document.querySelectorAll(".document-row").length === 2');
+});
+
+test("New Chat sends the chosen draft model and keeps it pinned on the created session", threadBrowser, async t => {
+  const providerRequests = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (request.url === "/v1/chat/completions") {
+      providerRequests.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Draft reply." }, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 4, completion_tokens: 2 } })}\n\n`);
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ data: [{ id: "alpha" }, { id: "beta" }, { id: "gamma" }, { id: "delta" }] }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => new Promise(resolve => { provider.close(resolve); provider.closeAllConnections(); }));
+  const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`;
+  const profiles = [
+    { id: "profile-one", label: "North", models: ["alpha", "beta"] },
+    { id: "profile-two", label: "South", models: ["gamma", "delta"] },
+  ].map(profile => ({ ...profile, adapter: "openai", baseUrl }));
+  const { evaluate, until } = await threadPage(t, create => create("Existing chat"), {
+    get: () => ({ providers: profiles, defaults: { provider: "profile-one", model: "alpha" } }),
+    keyStorage: () => false, key: async () => "fixture-key", save: async () => {},
+  }, `
+    const original = window.fetch;
+    window.runRequests = [];
+    window.fetch = (path, options) => {
+      if (path === "/api/run") runRequests.push(JSON.parse(options.body));
+      return original(path, options);
+    };
+  `);
+  await until('!q("#provider").disabled && q("#provider").value === "profile-one" && q("#model").value === "alpha"');
+  await evaluate('q("#new").click()');
+  await until('!q("#new").disabled && q("#provider").value === "profile-one" && q("#model").value === "alpha"');
+  await evaluate(`const provider = q("#provider"); provider.value = "profile-two"; provider.dispatchEvent(new Event("change"));
+    const model = q("#model"); model.value = "delta"; model.dispatchEvent(new Event("change"));`);
+  await until('q("#provider").value === "profile-two" && q("#model").value === "delta" && q("#model-label").textContent === "Delta"');
+  await evaluate('q("#prompt").value = "Use the draft model"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('q("#send").disabled === false');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('runRequests.length === 1 && q("#messages").textContent.includes("Draft reply.") && !q("#runtime").disabled');
+  assert.deepEqual(await evaluate('runRequests[0].options'), { provider: "profile-two", model: "delta" });
+  assert.equal(providerRequests.length, 1);
+  assert.equal(providerRequests[0].model, "delta");
+  await until('q(".session-row[aria-current]") && q(".session-row[aria-current]").dataset.sessionId');
+  const createdId = await evaluate('q(".session-row[aria-current]").dataset.sessionId');
+  await evaluate('q("#new").click()');
+  await until('q("#provider").value === "profile-one" && q("#model").value === "alpha"');
+  await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === "Existing chat").click()`);
+  await until(`q("#breadcrumb").textContent === "Existing chat" && !q("#provider").disabled &&
+    q("#provider").value === "profile-one" && q("#model").value === "alpha"`);
+  await evaluate(`document.querySelector('.session-row[data-session-id="${createdId}"] .session').click()`);
+  await until(`q("#breadcrumb").textContent !== "" && !q("#provider").disabled &&
+    q("#provider").value === "profile-two" && q("#model").value === "delta" && q("#model-label").textContent === "Delta"`);
+  assert.deepEqual(await evaluate('runRequests[0].options'), { provider: "profile-two", model: "delta" });
+});
+
+test("a newly used or attached slot switches automatically, then a manual tab choice stays sticky", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First chat");
+    await create("Second chat");
+  }, undefined, `
+    window.calls = [];
+    window.snapshot = { visible: false, url: "", title: "", loading: false, canGoBack: false, canGoForward: false,
+      activeSlotId: "run:manual", slots: [] };
+    window.penguinDesktop = { browser: {
+      onState(callback) { window.emitState = callback; return () => {}; },
+      async show() { snapshot.visible = true; return snapshot; },
+      async hide() { snapshot.visible = false; return snapshot; },
+      async setBounds() {},
+      async getState() { return snapshot; },
+      async select(id) { calls.push(["select", id]); snapshot.activeSlotId = id; return snapshot; },
+      async closeSlot(id) { calls.push(["closeSlot", id]); return snapshot; }
+    } };
+  `);
+  await evaluate(`[...document.querySelectorAll(".session")].find(row => row.querySelector("span").textContent === "Second chat").click()`);
+  await until('q(".session-row[aria-current]") && q("#breadcrumb").textContent === "Second chat"');
+  const ids = await evaluate(`(() => {
+    const current = q(".session-row[aria-current]");
+    const other = [...document.querySelectorAll(".session-row")].find(row => row !== current);
+    return { active: current.dataset.sessionId, other: other.dataset.sessionId };
+  })()`);
+  await evaluate(`snapshot.slots = [
+      { id: "primary", kind: "primary", label: "Current", sessionId: ${JSON.stringify(ids.active)}, runId: null,
+        used: false, agentActive: false, url: "", loading: false },
+      { id: "run:manual", kind: "run", label: "Manual", sessionId: ${JSON.stringify(ids.other)}, runId: null,
+        used: true, agentActive: false, url: "https://manual.example/", loading: false },
+    ];
+    snapshot.activeSlotId = "run:manual";
+    snapshot.agent = null;
+    calls.length = 0;
+    emitState(snapshot)`);
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual");
+  assert.deepEqual(await evaluate('calls'), []);
+
+  // Part A: the active chat's slot becoming used auto-switches to it.
+  await evaluate('snapshot.slots[0].used = true; emitState(snapshot)');
+  await until('snapshot.activeSlotId === "primary"');
+  assert.deepEqual(await evaluate('calls'), [["select", "primary"]]);
+
+  // Part A: an already-used slot attaching to the active chat auto-switches too.
+  await evaluate(`snapshot.slots[0] = { ...snapshot.slots[0], used: true, sessionId: null };
+    snapshot.activeSlotId = "run:manual";
+    snapshot.agent = null;
+    calls.length = 0;
+    emitState(snapshot)`);
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual");
+  assert.deepEqual(await evaluate('calls'), []);
+  await evaluate(`snapshot.slots[0].sessionId = ${JSON.stringify(ids.active)}; emitState(snapshot)`);
+  await until('snapshot.activeSlotId === "primary"');
+  assert.deepEqual(await evaluate('calls'), [["select", "primary"]]);
+
+  // Part B: once the active chat already owns that slot (same id and runId),
+  // manually selecting another tab stays sticky across state updates and typing.
+  await evaluate(`snapshot.slots[0] = { ...snapshot.slots[0], used: true, sessionId: ${JSON.stringify(ids.active)},
+      runId: "run-1", url: "https://primary.example/", loading: false };
+    Object.assign(snapshot, { activeSlotId: "primary", url: "https://primary.example/", title: "Primary", loading: false });
+    snapshot.agent = null;
+    calls.length = 0;
+    emitState(snapshot)`);
+  await until('document.querySelectorAll("#browser-slots [role=tab]").length === 2');
+  await evaluate(`[...document.querySelectorAll("#browser-slots [role=tab]")]
+    .find(tab => tab.closest("[data-slot-id]").dataset.slotId === "run:manual").click()`);
+  await until('snapshot.activeSlotId === "run:manual"');
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+
+  await evaluate(`Object.assign(snapshot, { url: "https://primary.example/next", title: "Updated", loading: true });
+    snapshot.slots[0].url = snapshot.url;
+    snapshot.slots[0].title = snapshot.title;
+    snapshot.slots[0].loading = true;
+    emitState(snapshot)`);
+  await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "state updates on the chat slot must not hijack a manual tab");
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+
+  await evaluate('q("#prompt").value = "keep manual tab"; q("#prompt").dispatchEvent(new Event("input"))');
+  await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "typing must not hijack a manual tab");
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+
+  await evaluate('snapshot.slots[0].runId = null; emitState(snapshot)');
+  await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "finishing a run must not hijack a manual tab");
+  assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
 });

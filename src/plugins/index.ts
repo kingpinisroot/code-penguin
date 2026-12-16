@@ -1,3 +1,4 @@
+import { readBoundedFile, readTextFile } from "../util/fsx.js";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -237,7 +238,7 @@ export class PluginRegistry {
       });
       if (!info) return undefined;
       if (!info.isFile() || info.nlink > 1 || info.size > MAX_MANIFEST_BYTES) invalid("Plugin manifest must be a regular file no larger than 256 KiB.");
-      try { return { value: JSON.parse(await fs.readFile(filename, "utf8")) as unknown }; }
+      try { return { value: JSON.parse(await readTextFile(filename, { strictPath: true, maxBytes: MAX_MANIFEST_BYTES })) as unknown }; }
       catch (error) {
         if (error instanceof SyntaxError) invalid("Plugin manifest must contain valid JSON.");
         throw error;
@@ -320,13 +321,16 @@ export class PluginRegistry {
         else if (info.isFile()) {
           totalBytes += info.size;
           if (totalBytes > MAX_PLUGIN_BYTES) invalid("Plugin exceeds the 25 MiB installation limit.");
-          await fs.copyFile(src, dest);
-          await fs.chmod(dest, 0o600);
+          const { data } = await readBoundedFile(src, { strictPath: true, maxBytes: info.size });
+          await fs.writeFile(dest, data, { mode: 0o600, flag: "wx" });
         } else invalid("Plugin directories may contain only regular files and folders.");
       }
     };
     try {
       await copy(source, temp);
+      if (JSON.stringify(await this.manifestAt(temp)) !== JSON.stringify(manifest)) {
+        invalid("Plugin definitions changed during installation. Review the source and retry.");
+      }
       await fs.rename(temp, target);
       store.plugins.push({ id: manifest.id, installedAt: new Date().toISOString(), enabled: false, grantedPermissions: [] });
       try { await this.writeStore(store); }

@@ -5,15 +5,21 @@ import { codexRequest } from "./codex-interactions.js";
 import { codexCapabilities } from "./capabilities.js";
 import { defineRuntime, type RuntimeModel } from "./agent.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, runtimeRpc, string } from "./rpc.js";
+import { ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_SPECS } from "./orchestrator-tools.js";
+import type { RuntimeActivityDetails } from "../core/tool-display.js";
 
 async function codexConnection(cwd: string) {
   const command = await runtimeExecutable("codex");
   if (!command) throw new Error("Install Codex and restart Code Penguin.");
-  return runtimeRpc({ command, args: ["app-server", "--listen", "stdio://"], cwd });
+  return runtimeRpc({ command, args: ["app-server", "--listen", "stdio://"], cwd, environment: "codex" });
 }
 
-async function initialize(rpc: Awaited<ReturnType<typeof codexConnection>>) {
-  await rpc.request("initialize", { clientInfo: { name: "code_penguin", title: "Code Penguin", version: VERSION } });
+// Delegation reaches Codex as client-side dynamic tools. Codex accepts
+// `thread/start.dynamicTools` only after the client opts into its experimental
+// API, so the opt-in is limited to turns that carry an orchestrator.
+async function initialize(rpc: Awaited<ReturnType<typeof codexConnection>>, experimental = false) {
+  await rpc.request("initialize", { clientInfo: { name: "code_penguin", title: "Code Penguin", version: VERSION },
+    ...(experimental ? { capabilities: { experimentalApi: true } } : {}) });
   rpc.notify("initialized");
   const account = await rpc.request("account/read", { refreshToken: false });
   if (account.requiresOpenaiAuth === true && !account.account) throw new Error("Sign in with the official Codex CLI using codex login.");
@@ -133,6 +139,7 @@ export const codexRuntime = defineRuntime({
           turn.onEvent({ type: "activity", id, name: string(item.tool) || kind,
             status: string(item.status) || (method === "item/started" ? "in progress" : "completed"),
             ...(kind === "commandExecution" && string(item.command) ? { command: string(item.command) } : {}),
+            ...(kind === "webSearch" || kind === "mcpToolCall" || kind === "fileChange" ? { details: activityDetails(kind, item) } : {}),
             ...(kind === "commandExecution" && Number.isInteger(item.exitCode) ? { exitCode: item.exitCode as number } : {}),
             output: string(item.aggregatedOutput) || array(object(item.result).content).map(object)
               .filter(({ type }) => type === "text").map(({ text }) => string(text)).join("\n") || undefined });
@@ -158,7 +165,7 @@ export const codexRuntime = defineRuntime({
     }
     rpc.notifications(notification);
     try {
-      await initialize(rpc);
+      await initialize(rpc, Boolean(turn.orchestrator));
       let effort: string | undefined;
       let images = true;
       if (turn.selection || turn.attachments.length) {
@@ -184,9 +191,12 @@ export const codexRuntime = defineRuntime({
           : {}),
         ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };
+      // Codex keeps dynamic tools with the thread; `thread/resume` cannot add them.
+      const dynamicTools = turn.orchestrator && !turn.threadId ? ORCHESTRATOR_TOOL_SPECS.map(({ name, description, inputSchema }) =>
+        ({ type: "function", name, description, inputSchema })) : undefined;
       const opened = turn.threadId
         ? await rpc.request("thread/resume", { ...sessionOptions, threadId: turn.threadId, excludeTurns: !turn.previousTurnId })
-        : await rpc.request("thread/start", sessionOptions);
+        : await rpc.request("thread/start", { ...sessionOptions, ...(dynamicTools ? { dynamicTools } : {}) });
       threadId = string(object(opened.thread).id);
       if (!threadId || (turn.threadId && threadId !== turn.threadId)) throw new Error("Codex did not open the requested thread.");
       const activeSandbox = string(object(opened.sandbox).type);
@@ -215,6 +225,7 @@ export const codexRuntime = defineRuntime({
       for (const skill of turn.skills ?? []) {
         userInput.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}`, text_elements: [] });
       }
+      if (dynamicTools) userInput.push({ type: "text", text: ORCHESTRATOR_HINT, text_elements: [] });
       let bytesLeft = 20 * 1024 * 1024;
       for (const attachment of images ? turn.attachments : []) {
         const image = await readAttachedImage(attachment, bytesLeft);
@@ -264,3 +275,22 @@ export const codexRuntime = defineRuntime({
     }
   },
 });
+
+/**
+ * Structured fields of a Codex item for the activity display. Codex reports a
+ * web search's query and the page an action opened, never the search results.
+ */
+export function activityDetails(kind: string, item: Record<string, unknown>): RuntimeActivityDetails {
+  if (kind === "webSearch") {
+    const action = object(item.action);
+    const type = string(action.type);
+    const url = /^(openPage|open_page|findInPage|find_in_page)$/.test(type) ? string(action.url) : "";
+    return { kind, ...(string(item.query) || string(action.query) ? { query: string(item.query) || string(action.query) } : {}),
+      ...(url ? { url } : {}) };
+  }
+  if (kind === "mcpToolCall") {
+    return { kind, ...(string(item.server) ? { server: string(item.server) } : {}), ...(string(item.tool) ? { tool: string(item.tool) } : {}),
+      ...(item.arguments !== undefined ? { arguments: item.arguments } : {}), ...(item.result !== undefined ? { result: item.result } : {}) };
+  }
+  return { kind };
+}

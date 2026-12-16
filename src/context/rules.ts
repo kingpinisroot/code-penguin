@@ -10,9 +10,10 @@
 //   manual  - only when explicitly requested by ID (for example `/rule <id>`)
 // Cursor-style `globs` and `alwaysApply` keys are accepted as aliases.
 
+import { readTextFile } from "../util/fsx.js";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { matchesAnyGlob, globToRegExp, normalizeRelativePath } from "../util/glob.js";
+import { matchesAnyGlob, compileGlob, normalizeRelativePath } from "../util/glob.js";
 
 export type RuleActivation = "always" | "path" | "agent" | "manual";
 export const RULE_ACTIVATIONS: readonly RuleActivation[] = ["always", "path", "agent", "manual"];
@@ -79,7 +80,7 @@ export function frontmatterPaths(data: Record<string, string | string[]>): strin
   const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
   const paths: string[] = [];
   for (const item of list.map((entry) => entry.trim()).filter(Boolean).slice(0, 32)) {
-    try { globToRegExp(item); paths.push(item); } catch { /* Skip invalid patterns rather than widening the scope. */ }
+    try { compileGlob(item); paths.push(item); } catch { /* Skip invalid patterns rather than widening the scope. */ }
   }
   return paths;
 }
@@ -104,7 +105,7 @@ async function readBounded(file: string): Promise<string | undefined> {
   const info = await fs.lstat(file).catch(() => undefined);
   // Hard links and symlinks could expose files from elsewhere on the host.
   if (!info?.isFile() || info.nlink > 1 || info.size > RULE_LIMITS.fileBytes) return undefined;
-  return fs.readFile(file, "utf8").catch(() => undefined);
+  return readTextFile(file, { strictPath: true, maxBytes: RULE_LIMITS.fileBytes }).catch(() => undefined);
 }
 
 async function rulesIn(directory: string, scope: InstructionRule["scope"], label: string, options: LoadRulesOptions) {

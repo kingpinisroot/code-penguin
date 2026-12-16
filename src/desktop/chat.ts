@@ -4,7 +4,7 @@ import { selectedSessionEvents } from "../sessions/variants.js";
 import type { RuntimeId } from "../runtime/agent.js";
 import type { SessionEvent } from "../sessions/index.js";
 import { isChangeArtifact } from "../core/changes.js";
-import { historyToolDisplay } from "../core/tool-display.js";
+import { historyToolDisplay, storedActivities } from "../core/tool-display.js";
 
 const COMMAND_NAME = /^[a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?$/;
 
@@ -96,7 +96,9 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
       toolCalls: event.tool_calls?.map((call, index) => ({ ...call, id: call.id || `history-${eventIndex}-${index}` })),
     } : {}),
     ...(event.type === "tool" ? { toolCallId: event.tool_call_id,
-      ...(isChangeArtifact(event.changes) ? { changes: event.changes } : {}) } : {}),
+      ...(isChangeArtifact(event.changes) ? { changes: event.changes } : {}),
+      // External-runtime activity rows (Codex), saved since activity contract revision 2.
+      ...(Array.isArray(event.activities) ? { activities: storedActivities(event.activities) } : {}) } : {}),
     ...(event.type === "user" && event.command ? { command: event.command } : {}),
     ...(event.type === "user" && event.attachments?.length ? { attachments: event.attachments } : {}),
     ...(event.type === "user" && isGuidanceMarker(event.guidance) ? { guidance: { id: event.guidance.id } } : {}),

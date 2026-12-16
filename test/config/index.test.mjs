@@ -13,6 +13,7 @@ import {
   saveUserConfig,
   DEFAULT_CONFIG,
   ConfigError,
+  untrustedProjectSettings,
 } from "../../src/config/index.ts";
 
 const tmpDirs = [];
@@ -212,6 +213,19 @@ test("MCP credentials use environment references in config, never plaintext valu
   await assert.rejects(loadConfig({ penguinHome: home }), /use authTokenEnv or the encrypted desktop credential store/);
 });
 
+test("the remote cleartext MCP opt-in is a boolean on HTTP servers only", async () => {
+  const config = await loadConfig({ overrides: { mcpServers: {
+    lan: { transport: "http", url: "http://192.168.1.5:8080/mcp", allowCleartextHttp: true },
+  } } });
+  assert.equal(config.mcpServers.lan.allowCleartextHttp, true);
+  for (const server of [
+    { transport: "http", url: "http://192.168.1.5/mcp", allowCleartextHttp: "yes" },
+    { transport: "stdio", command: "node", allowCleartextHttp: true },
+  ]) {
+    await assert.rejects(loadConfig({ overrides: { mcpServers: { bad: server } } }), /allowCleartextHttp/);
+  }
+});
+
 test("loadConfig validates negative maxTurns", async () => {
   await assert.rejects(
     loadConfig({ overrides: { maxTurns: -5 } }),
@@ -301,4 +315,35 @@ test("stored offline provider entries are retired without losing real routes or 
   assert.deepEqual(config.model.fallbacks, [{ provider: "anthropic", name: "valid" }]);
   assert.equal(config.ui.verbose, true);
   assert.deepEqual(Object.keys(config.profiles), ["local"]);
+});
+
+test("model.maxTokens accepts 1..1,000,000 for the model and its fallbacks", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const file = path.join(home, "penguin.json");
+  for (const maxTokens of [0, -5, 1.5, 1_000_001, "4096"]) {
+    await fs.writeFile(file, JSON.stringify({ model: { maxTokens } }));
+    await assert.rejects(loadConfig({ penguinHome: home }), /"model.maxTokens" must be an integer between 1 and 1000000/);
+  }
+  await fs.writeFile(file, JSON.stringify({ model: { provider: "ollama", maxTokens: 8192,
+    fallbacks: [{ provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", maxTokens: 1_000_000 }] } }));
+  const config = await loadConfig({ penguinHome: home });
+  assert.equal(config.model.maxTokens, 8192);
+  assert.equal(config.model.fallbacks[0].maxTokens, 1_000_000);
+  await fs.writeFile(file, JSON.stringify({ model: { fallbacks: [{ provider: "ollama", maxTokens: 0 }] } }));
+  await assert.rejects(loadConfig({ penguinHome: home }), /maxTokens/);
+});
+
+test("untrusted project config cannot set model.maxTokens and reports it as ignored", async () => {
+  const home = tmpDir();
+  const workspace = tmpDir("penguin-untrusted-max-");
+  await fs.mkdir(home, { recursive: true });
+  await fs.mkdir(path.join(workspace, ".penguin"), { recursive: true });
+  const projectConfig = { model: { maxTokens: 99999, timeoutMs: 5000 } };
+  await fs.writeFile(path.join(workspace, ".penguin", "settings.json"), JSON.stringify(projectConfig));
+  assert.deepEqual(untrustedProjectSettings(projectConfig), ["model.maxTokens", "model.timeoutMs"]);
+  const untrusted = await loadConfig({ penguinHome: home, workspace, trustProject: false });
+  assert.equal(untrusted.model.maxTokens, undefined);
+  const trusted = await loadConfig({ penguinHome: home, workspace, trustProject: true });
+  assert.equal(trusted.model.maxTokens, 99999);
 });

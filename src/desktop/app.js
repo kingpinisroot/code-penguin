@@ -1,5 +1,6 @@
 import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
+import { activityDisclosures, activityIcons, appendActivity, conversationActivity, helperDetail, refreshActivity, sourceLink } from "./chat-activity.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
@@ -7,10 +8,19 @@ import { mountThreads, displayText } from "./threads-ui.js";
 import { mountWorkbench } from "./workbench-ui.js";
 import { desktopModelName, formatModelName, modelPreference } from "../llm/model-names.js";
 import { reasoningLevels } from "../llm/reasoning.js";
+import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
-import { accentInk, hexToHsb, hsbToHex } from "./theme.js";
+import { mountAppearance } from "./appearance.js";
+import { mountSettings } from "./settings-ui.js";
 
 const $ = (id) => document.getElementById(id);
+
+document.addEventListener("scroll", ({ target }) => {
+  if (target instanceof Element) target.classList.add("scrolling");
+}, true);
+document.addEventListener("scrollend", ({ target }) => {
+  if (target instanceof Element) target.classList.remove("scrolling");
+}, true);
 
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -29,7 +39,8 @@ if (/^[a-f0-9]{64}$/.test(tokenFromUrl)) {
 const token = sessionStorage.getItem("penguin-token") ?? "";
 const state = {
   boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0, stopDeleting: null,
-  selected: null, agents: new Map(), agentHistory: [],
+  draftModel: null, agents: new Map(), agentHistory: [],
+  permissionConfirmedFullAccess: false,
   attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
@@ -76,6 +87,13 @@ function notice(message) {
 }
 
 let runtimeSettings;
+let savingDefaultPermission = false;
+
+function syncDefaultPermission() {
+  const select = $("default-permission-preset");
+  select.value = defaultPermissionPreset();
+  select.disabled = !state.boot?.native || !runtimeSettings || settingsBusy() || savingDefaultPermission;
+}
 
 function runtimeSettingsPath(probe = false) {
   const params = new URLSearchParams();
@@ -125,6 +143,14 @@ function renderRuntimeSettings(data) {
   $("core-prompt-version").textContent = `Protected core prompt v${data.core.version}`;
   $("core-prompt").textContent = data.core.text;
   $("runtime-project-folder").textContent = data.projectWorkspace ?? "Choose a project folder to save project behavior.";
+  const prevCustom = state.boot?.defaults?.customSandbox;
+  if (data.sandbox.customSandbox && state.boot?.defaults) state.boot.defaults.customSandbox = data.sandbox.customSandbox;
+  if ((data.sandbox.permissionPreset && data.sandbox.permissionPreset !== defaultPermissionPreset()) ||
+      (data.sandbox.customSandbox && data.sandbox.customSandbox !== prevCustom)) {
+    if (data.sandbox.permissionPreset) state.boot.preferences.defaults.permissionPreset = data.sandbox.permissionPreset;
+    renderPermission();
+  }
+  syncDefaultPermission();
   const { effectiveMode, effectiveNetwork, permissionMode, httpMcpEnforcement } = data.sandbox;
   const isolation = { "workspace-write": "Workspace write", "read-only": "Read-only workspace", off: "Host execution" };
   const approval = modeOptions.find(([value]) => value === permissionMode)?.[1] ?? permissionMode;
@@ -170,7 +196,9 @@ async function loadCapabilities(runtime = activeRuntime()) {
   else title.after(panel);
   const tabs = el("div", undefined, "capability-tabs");
   const list = el("div", "Checking runtime access…");
-  list.setAttribute("aria-live", "polite");
+  const summary = el("span", "", "sr-only");
+  summary.setAttribute("role", "status");
+  panel.append(summary);
   panel.append(el("h2", "Runtime access"), tabs, list);
   const counts = state.boot.capabilities.activeByRuntime;
   const projectId = activeProject()?.id;
@@ -227,14 +255,16 @@ async function loadCapabilities(runtime = activeRuntime()) {
         toggle.setAttribute("role", "switch");
         toggle.setAttribute("aria-checked", String(enabled));
         toggle.setAttribute("aria-label", entry.name + " for " + runtimeNames[runtime]);
+        if (entry.reason) toggle.setAttribute("aria-description", reasonLabels[entry.reason] ?? entry.reason);
         toggle.disabled = settingsBusy();
         row.append(toggle);
       }
       return row;
     });
+    summary.textContent = runtimeNames[runtime] + " · " + rows.length + " configured entries";
     list.replaceChildren(...(rows.length ? rows : [el("p", "No configured entries in this project.", "muted")]));
   } catch (error) {
-    list.textContent = error.message;
+    list.textContent = summary.textContent = error.message;
     list.append(button("Retry", () => loadCapabilities(runtime)));
   }
 }
@@ -277,9 +307,13 @@ function activeProject() {
 }
 
 const runtimeNames = {};
-const activeRuntime = () => state.session?.runtime || state.draftRuntime || "penguin";
+const handoffs = new Map();
+const pendingHandoff = () => handoffs.get(state.session?.id);
+const activeRuntime = () => pendingHandoff()?.runtime || state.session?.runtime || state.draftRuntime || "penguin";
 const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
 const vendorDrafts = new Map();
+let modelSave = Promise.resolve();
+let providerModelOps = 0;
 const segmentStart = () => state.session?.runtimeSegments?.at(-1)?.startEventIndex ?? 0;
 const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key + ":" + segmentStart();
 const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id, segmentStart()]);
@@ -294,10 +328,35 @@ function runtimeLogo(id) {
   return logo;
 }
 
-const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? state.session?.settings?.runtimeSelection;
+const modelFamilies = [
+  ["claude", /^(claude|fable|opus|sonnet|haiku)(?=\d|$)/],
+  ["brand-moonshot", /^(kimi|moonshot)(?=\d|$)/],
+  ["brand-openai", /^(gpt|o[134]|chatgpt|codex|astra|luna|sol|terra)(?=\d|$)/],
+  ["brand-gemini", /^(gemini|gemma)(?=\d|$)/],
+  ["brand-deepseek", /^deepseek(?=\d|$)/],
+  ["brand-qwen", /^(qwen|qwq)(?=\d|$)/],
+  ["brand-meta", /^llama(?=\d|$)/],
+  ["brand-mistral", /^(mistral|mixtral|codestral|devstral)(?=\d|$)/],
+  ["brand-xai", /^grok(?=\d|$)/],
+  ["brand-glm", /^(glm|chatglm)(?=\d|$)/],
+  ["brand-subq", /^(subq|savant)(?=\d|$)/],
+];
+
+function modelFamilyLogo(modelId, modelName) {
+  // Prefer the model over the hosting namespace (e.g. opencode/deepseek-v3).
+  const parts = (modelId || "").split("/");
+  for (const source of [parts.pop(), modelName, ...parts.reverse()]) {
+    const tokens = (source || "").toLowerCase().split(/[^a-z0-9]+/);
+    const family = modelFamilies.find(([, pattern]) => tokens.some(token => pattern.test(token)));
+    if (family) return family[0];
+  }
+  return activeRuntime();
+}
+
+const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? (pendingHandoff() ? undefined : state.session?.settings?.runtimeSelection);
 
 function vendorModels() {
-  const config = state.session?.settings?.runtimeConfiguration;
+  const config = !pendingHandoff() && state.session?.settings?.runtimeConfiguration;
   return catalog()?.models ?? config?.models?.map((model) => ({
     ...model, defaultModel: model.id === config.model,
     efforts: model.id === config.model ? config.efforts.map(({ id }) => id) : [],
@@ -315,12 +374,12 @@ function renderVendorSelection() {
   choices(model, [["", sessionRuntime() ? "Use session setting" : label + " default"],
     ...models.map(({ id, name }) => [id, name])], selection?.model || selected?.id);
   const levels = selected?.efforts ?? [];
-  const labels = state.session?.settings?.runtimeConfiguration?.efforts;
+  const labels = pendingHandoff() ? undefined : state.session?.settings?.runtimeConfiguration?.efforts;
   choices(effort, [["default", sessionRuntime() ? "Use session setting" : "Auto"],
     ...levels.filter((key) => key !== "default").map((key) =>
       [key, labels?.find(({ id }) => id === key)?.name ?? effortLabel(key)])], selection?.effort);
   model.disabled = state.busy || !models.length;
-  effort.disabled = state.busy || !levels.length;
+  effort.disabled = state.busy || !selected;
   $(id + "-model-note").textContent = selection?.model && models.length && !selected
     ? "Saved model unavailable. Choose a model before sending."
     : sessionRuntime() && selected && !selected.defaultModel
@@ -329,19 +388,27 @@ function renderVendorSelection() {
   return { selected, effort };
 }
 
+function runtimeError(runtime, message) {
+  const login = state.runtimes.find(({ id }) => id === runtime)?.loginCommand;
+  return login && /auth|sign[ -]?in|log ?in|credentials|api key|401|403/i.test(message)
+    && !message.includes(login) ? message + " Run " + login + ", then retry." : message;
+}
+
 async function loadRuntimeModels() {
+  const runtime = activeRuntime();
   const projectId = activeProject()?.id;
   if (!projectId || !runtimeInfo()?.installed || catalog()?.loading) return;
   const params = new URLSearchParams({ projectId });
-  if (state.session?.id) params.set("session", state.session.id);
+  if (state.session?.id && !pendingHandoff()) params.set("session", state.session.id);
   const pending = { key: catalogKey(), loading: true, models: catalog()?.models };
   state.catalog = pending;
+  if (pendingHandoff()) pendingHandoff().catalog = pending;
   renderModelPicker();
   try {
     const { models } = await request(`/api/runtimes/${activeRuntime()}/models?${params}`);
     pending.models = models;
   } catch (error) {
-    pending.error = error.message;
+    pending.error = runtimeError(runtime, error.message);
   }
   pending.loading = false;
   if (catalog() === pending) renderModel();
@@ -350,8 +417,9 @@ async function loadRuntimeModels() {
 function renderRuntime() {
   const id = activeRuntime();
   const info = runtimeInfo();
+  $("handoff-hint").hidden = !pendingHandoff() || state.busy;
+  $("handoff-hint").textContent = pendingHandoff() ? "Next message hands off to " + info.label : "";
   $("prompt").placeholder = info.features.commands ? "Ask Code Penguin, / for commands, @ for context" : "Message " + info.label;
-  $("runtime-logo").setAttribute("href", "#i-" + id);
   const select = $("runtime");
   choices(select, state.runtimes.map(({ id, label }) => [id, label]), id);
   select.disabled = Boolean(state.busy || state.operation || !state.boot);
@@ -367,13 +435,12 @@ function renderRuntime() {
 
 function pickerModelRows() {
   if (providerRuntime()) {
-    const owners = new Map(profiles().map((profile) => [profile.id, profile.label]));
     const models = catalog()?.models ?? profiles().flatMap((profile) => profile.models.map((id) =>
       ({ provider: profile.id, id, name: desktopModelName(profile, id) })));
-    return models.filter(({ provider }) => owners.has(provider)).map(({ provider, id, name }) => {
-      const owner = owners.get(provider);
+    const groups = Map.groupBy(models, model => model.provider);
+    return profiles().flatMap(({ id: provider, label: owner }) => (groups.get(provider) ?? []).map(({ id, name }) => {
       return {
-        key: `${provider}:${id}`, name, owner, badge: owner.slice(0, 1).toUpperCase(),
+        key: `${provider}:${id}`, id, name, provider, owner,
         selected: $("provider").value === provider && $("model").value === id,
         apply: () => {
           $("provider").value = provider;
@@ -381,11 +448,11 @@ function pickerModelRows() {
           $("model").dispatchEvent(new Event("change"));
         },
       };
-    });
+    }));
   }
   const model = $(activeRuntime() + "-model");
   return vendorModels().map(({ id, name }) => ({
-    key: id, name, owner: runtimeInfo().label, selected: model.value === id,
+    key: id, id, name, owner: runtimeInfo().label, selected: model.value === id,
     apply: () => {
       model.value = id;
       $(activeRuntime() + "-effort").value = "default";
@@ -424,32 +491,45 @@ function renderModelPicker() {
 
   const search = $("model-search").value.trim().toLowerCase();
   const rows = pickerModelRows();
-  const visible = rows.filter((row) => !search || `${row.name} ${row.owner}`.toLowerCase().includes(search));
+  const visible = rows.filter((row) => !search || `${row.name} ${row.id} ${row.owner}`.toLowerCase().includes(search));
   if (!visible.length) {
     const message = search ? "No matching models." : catalog()?.error ??
       (catalog()?.loading ? "Loading models…" : sessionRuntime() ? "Start a turn to discover session models."
         : providerRuntime() ? "Add a provider in Settings to choose a model." : "No models available.");
     $("model-choices").replaceChildren(el("p", message, "picker-empty"));
   } else {
-    $("model-choices").replaceChildren(...visible.map((row) => {
+    const items = [];
+    let provider;
+    for (const row of visible) {
+      if (row.provider !== provider) {
+        provider = row.provider;
+        const heading = el("div", row.owner, "picker-group-label");
+        heading.setAttribute("role", "presentation");
+        items.push(heading);
+      }
       const control = button("", row.apply, "picker-row");
       control.disabled = state.busy || state.operation;
       control.setAttribute("role", "option");
       control.dataset.model = row.key;
       control.setAttribute("aria-selected", String(Boolean(row.selected)));
       const copy = el("span", undefined, "picker-copy");
-      copy.append(el("strong", row.name), el("small", row.owner));
-      control.append(row.badge ? el("span", row.badge, "picker-badge") : runtimeLogo(runtime), copy);
+      copy.append(el("strong", row.name));
+      if (row.provider) control.setAttribute("aria-label", row.name + " · " + row.owner);
+      else copy.append(el("small", row.owner));
+      const logo = icon(modelFamilyLogo(row.id, row.name));
+      logo.classList.add("runtime-logo");
+      control.append(logo, copy);
       if (row.selected) control.append(icon("check"));
-      return control;
-    }));
+      items.push(control);
+    }
+    $("model-choices").replaceChildren(...items);
   }
 
   const efforts = pickerEffortRows();
   $("effort-title").textContent = `${providerRuntime() ? "" : `${runtimeNames[runtime]} `}Reasoning`;
   $("effort-choices").replaceChildren(...(efforts.length ? efforts.map((row) => {
     const control = button(row.name, row.apply, "picker-row effort-row");
-    control.disabled = state.busy;
+    control.disabled = state.busy || state.operation;
     control.setAttribute("role", "option");
     control.dataset.effort = row.key;
     control.setAttribute("aria-selected", String(Boolean(row.selected)));
@@ -463,16 +543,22 @@ function renderModelPicker() {
   $("picker-note").hidden = !note;
 }
 
+function describeDisabled(control, reason) {
+  if (control.disabled) control.setAttribute("aria-description", reason);
+  else control.removeAttribute("aria-description");
+}
+
 function syncControls() {
   const booted = Boolean(state.boot);
   const operating = Boolean(state.operation);
   const runActive = Boolean(state.run);
   // Branch and composer controls belong to the selected conversation.
   const runLocked = state.busy || operating || !booted;
-  workbench.syncChat(state.session?.id, runLocked);
+  workbench.syncChat(state.session?.id, runLocked, currentView.activity);
   guidance.show();
   // Shared configuration must wait for all conversations to finish.
   const settingsLocked = settingsBusy() || !booted;
+  syncDefaultPermission();
   $("reset-prompt").disabled = settingsLocked;
   // Rename, details, export and Stop and delete stay usable during a run.
   const runSafeLocked = operating || (state.busy && !runActive) || !booted;
@@ -489,9 +575,13 @@ function syncControls() {
   $("delete").title = runActive ? "Stop the running turn, wait for its tools to finish, then delete this chat" : "";
   $("provider").disabled = $("model").disabled = runLocked || !profiles().length;
   $("runtime").disabled = runLocked;
-  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked;
-  for (const control of document.querySelectorAll("[data-branch-action]:not([data-read-only]), #branch-origin button")) control.disabled = runLocked;
-  for (const control of document.querySelectorAll("[data-variant-step]")) control.disabled = runLocked || control.hasAttribute("data-variant-boundary");
+  for (const control of $("permission-mode").querySelectorAll("button")) control.disabled = runLocked || Boolean(permissionSave);
+  for (const control of document.querySelectorAll("[data-branch-action], #branch-origin button")) control.disabled = runLocked;
+  for (const control of document.querySelectorAll("[data-variant-step]")) {
+    const boundary = control.hasAttribute("data-variant-boundary");
+    control.disabled = runLocked || boundary;
+    describeDisabled(control, boundary ? "No more responses in this direction." : "Wait for the current operation to finish.");
+  }
   if ($("resume-branch")) $("resume-branch").hidden = runLocked;
   syncDraft();
   const steering = Boolean(state.run && state.steer);
@@ -523,7 +613,24 @@ function syncControls() {
   }
   $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
   syncSessionControls(runLocked, runSafeLocked);
-  syncAppearance();
+  $("settings-permissions").disabled = runLocked || !project;
+  for (const link of document.querySelectorAll('[data-open-view="memory"], [data-open-view="files"]')) {
+    link.disabled = !project;
+    describeDisabled(link, "Select a project first.");
+  }
+  const locked = !booted ? "Loading settings." : "Wait for the current operation to finish.";
+  const desktop = "Available in the desktop app.";
+  for (const node of document.querySelectorAll("#settings button, [data-edit], #add-mcp, #add-hook, #add-skill, #import-skill")) {
+    if (node.dataset.openView) continue;
+    const nativeOnly = node.matches("[data-edit], #defaults button, #composer-settings button, #add-provider, #add-mcp, #add-hook, #add-skill, #import-skill");
+    describeDisabled(node, nativeOnly && !state.boot?.native ? desktop :
+      node.id === "edit-fallbacks" && !profiles().length ? "Add a provider first." :
+      !project && node.id === "settings-permissions" ? "Select a project first." : locked);
+  }
+  for (const id of ["new", "files-open", "memory-open", "thread-picker-open", "attach", "attach-folder", "discover"]) {
+    describeDisabled($(id), !project ? "Select a project first." : id.startsWith("attach") && !picker ? desktop :
+      id === "discover" && !runLocked ? "Enable an MCP server for this project first." : locked);
+  }
   syncReasoningControls();
 }
 
@@ -568,6 +675,8 @@ function syncDraft() {
   $("send").title = steering ? queued ? "Queue for the next step" : "Send guidance to the running turn"
     : `Send message (${state.boot?.defaults?.enterToSend ? "Enter" : "Ctrl + Enter"})`;
   $("send").ariaLabel = $("send").title;
+  describeDisabled($("send"), !project ? "Select a project first." : !drafted ? "Enter a message or attach a file." :
+    missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable." : "Wait for the current operation to finish.");
 }
 
 function renderSessions() {
@@ -641,7 +750,7 @@ function sessionMenu(item) {
     }
   };
   summary.addEventListener("click", () => {
-    for (const other of document.querySelectorAll("details.session-menu[open]")) {
+    for (const other of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
       if (other !== menu) other.open = false;
     }
     requestAnimationFrame(place);
@@ -716,55 +825,196 @@ function copyButton(text, label = "Copy") {
 
 const allowedTags = new Set("P BR H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE HR PRE CODE EM STRONG DEL TABLE THEAD TBODY TR TH TD A".split(" "));
 const languageMarks = new Map([
-  ["javascript", ["JS", "JavaScript"]], ["typescript", ["TS", "TypeScript"]],
-  ["python", ["Py", "Python"]], ["bash", [">_", "Bash"]], ["shell", [">_", "Shell"]],
-  ["json", ["{}", "JSON"]], ["markdown", ["M↓", "Markdown"]],
+  ["javascript", ["JS", "JavaScript", "javascript"]], ["typescript", ["TS", "TypeScript", "typescript"]],
+  ["python", ["Py", "Python", "python"]], ["bash", [">_", "Bash", "terminal"]], ["shell", [">_", "Shell", "terminal"]],
+  ["json", ["{}", "JSON", "json"]], ["markdown", ["M↓", "Markdown", "markdown"]],
   ["css", ["#", "CSS"]], ["xml", ["<>", "XML"]], ["html", ["<>", "HTML"]],
-  ["rust", ["Rs", "Rust"]], ["go", ["Go", "Go"]], ["sql", ["DB", "SQL"]],
+  ["rust", ["Rs", "Rust", "rust"]], ["go", ["Go", "Go"]], ["sql", ["DB", "SQL"]],
 ]);
 function codeLabel(language) {
   const name = language?.toLowerCase();
   const canonical = { __proto__: null, js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
     py: "python", sh: "bash", md: "markdown" }[name] ?? name;
-  const [mark, title] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
+  const [mark, title, symbol] = languageMarks.get(canonical) ?? ["</>", hljs.getLanguage(name || "")?.name || language || "Code"];
   const label = el("span", title, "code-language");
+  if (symbol) label.prepend(icon(symbol));
   label.dataset.mark = mark;
   label.dataset.language = canonical || "plain";
   return label;
 }
 
-function markdownModes(body, source) {
+function setDocumentMode(card, showRaw) {
+  if (!card) return;
+  card.querySelector(":scope > .markdown").hidden = showRaw;
+  card.querySelector(":scope > .markdown-source").hidden = !showRaw;
+  const [formatted, raw] = card.querySelectorAll(":scope > .markdown-header .markdown-modes button");
+  formatted.setAttribute("aria-pressed", String(!showRaw));
+  raw.setAttribute("aria-pressed", String(showRaw));
+}
+
+/** Positions of the Markdown surfaces in `root` that currently show their source. */
+function rawCardIndexes(root) {
+  return [...root.querySelectorAll(".markdown-card")]
+    .flatMap((card, index) => card.querySelector(":scope > .markdown").hidden ? [index] : []);
+}
+
+function restoreRawCards(root, indexes) {
+  const cards = root.querySelectorAll(".markdown-card");
+  for (const index of indexes ?? []) setDocumentMode(cards[index], true);
+}
+
+function markdownCard() {
+  const card = el("section", undefined, "markdown-card");
+  card.setAttribute("aria-label", "Markdown document");
+  const header = el("header", undefined, "markdown-header");
+  const title = el("strong", "Markdown", "markdown-title");
+  title.prepend(icon("markdown"));
+  const body = el("div", undefined, "markdown");
+  const raw = el("pre", undefined, "markdown-source");
   const group = el("div", undefined, "markdown-modes");
   group.setAttribute("role", "group");
-  group.setAttribute("aria-label", "Message format");
-  const raw = el("pre", source, "markdown-source");
-  raw.hidden = true;
-  body.after(raw);
-  for (const mode of ["Formatted", "Raw Markdown"]) {
-    const control = button(mode, () => {
-      body.hidden = mode !== "Formatted";
-      raw.hidden = !body.hidden;
-      for (const child of group.children) child.setAttribute("aria-pressed", String(control === child));
-    }, "quiet-button");
-    control.setAttribute("aria-pressed", String(mode === "Formatted"));
+  group.setAttribute("aria-label", "Document view");
+  for (const [label, symbol, showRaw] of [["Formatted", "file", false], ["Raw", "raw", true]]) {
+    const control = button(undefined, () => setDocumentMode(card, showRaw), "msg-action");
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.append(icon(symbol));
     group.append(control);
   }
-  return group;
+  // Read the latest source even when the response is still streaming.
+  header.append(title, group, copyIcon(() => raw.textContent, "Copy Markdown"));
+  card.append(header, body, raw);
+  setDocumentMode(card, false);
+  return card;
+}
+
+// Show leading YAML front matter (as in SKILL.md) as a YAML panel instead of
+// letting its closing `---` turn the last field into a setext heading.
+function frontMatterAsCode(source) {
+  const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  if (!match) return source;
+  const longest = Math.max(0, ...Array.from(match[1].matchAll(/`+/g), run => run[0].length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}yaml\n${match[1]}\n${fence}\n\n${source.slice(match[0].length)}`;
+}
+
+/** Fill a Markdown surface with one fenced document; unchanged sources keep their DOM. */
+function fillMarkdownCard(card, source) {
+  const raw = card.querySelector(":scope > .markdown-source");
+  if (raw.textContent === source && card.querySelector(":scope > .markdown").hasChildNodes()) return;
+  card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source))).childNodes);
+  raw.textContent = source;
+}
+
+function codeOnly(tokens) {
+  return tokens.some(token => token.type === "code") &&
+    tokens.every(token => token.type === "code" || token.type === "space");
+}
+
+function standaloneCode(tokens) {
+  const blocks = renderMarkdown(tokens);
+  blocks.className = "standalone-code";
+  return blocks;
+}
+
+// Plain prose stays literal text. Any block structure, inline formatting or
+// explicit link renders as Markdown in the ordinary chat layout. GFM's
+// implicit URL links do not count.
+function markdownKind(tokens) {
+  if (codeOnly(tokens)) return "code";
+  const formatted = tokens.some(token => {
+    if (token.type === "space") return false;
+    if (token.type !== "paragraph") return true;
+    return token.tokens.some(part => part.type === "link"
+      ? part.raw.startsWith("[") || part.raw.startsWith("<")
+      : ["strong", "em", "del", "codespan", "br", "image"].includes(part.type));
+  });
+  return formatted ? "markdown" : "plain";
+}
+
+function proseBody(tokens, text) {
+  const kind = markdownKind(tokens);
+  return kind === "code" ? standaloneCode(tokens) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens);
+}
+
+/** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
+function isMarkdownFence(token) {
+  return token.type === "code" && /^(md|markdown)$/i.test(token.lang?.trim().split(/\s+/)[0] ?? "");
+}
+
+/** Split assistant tokens into prose runs and Markdown fences, in order. */
+function chatSegments(tokens) {
+  const segments = [];
+  let prose = [];
+  const flush = () => {
+    if (prose.some(token => token.type !== "space")) segments.push({ prose });
+    prose = [];
+  };
+  for (const token of tokens) {
+    if (isMarkdownFence(token)) {
+      flush();
+      segments.push({ fence: token });
+    } else prose.push(token);
+  }
+  flush();
+  return segments;
+}
+
+function renderChatContent(container, text, assistant, streaming = false) {
+  const tokens = marked.lexer(text);
+  const segments = assistant ? chatSegments(tokens) : [];
+  if (!segments.some(segment => segment.fence)) {
+    const body = proseBody(tokens, text);
+    if (streaming) container.replaceChildren(body);
+    else container.append(body);
+    return;
+  }
+
+  // Each fenced document gets its own surface. Prose before, between and
+  // after them stays in the ordinary chat layout.
+  const reuse = streaming ? [...container.querySelectorAll(":scope > .markdown-card")] : [];
+  const nodes = segments.map(segment => {
+    if (segment.fence) {
+      const card = reuse.shift() ?? markdownCard();
+      fillMarkdownCard(card, segment.fence.text);
+      return card;
+    }
+    const node = proseBody(segment.prose, segment.prose.map(token => token.raw).join("").trim());
+    node.classList.add("document-prose");
+    return node;
+  });
+  if (!streaming) {
+    container.append(...nodes);
+    return;
+  }
+  // Keep existing surfaces in place so their mode, focus and selection
+  // survive streaming updates; replace only the prose around them.
+  const keep = new Set(nodes);
+  for (const child of [...container.childNodes]) if (!keep.has(child)) child.remove();
+  let cursor = container.firstChild;
+  for (const node of nodes) {
+    if (node === cursor) cursor = cursor.nextSibling;
+    else container.insertBefore(node, cursor);
+  }
 }
 
 function markdown(text) {
+  return renderMarkdown(marked.lexer(text));
+}
+
+function renderMarkdown(tokens) {
   const body = el("div", undefined, "markdown");
-  const documentFragment = new DOMParser().parseFromString(marked.parse(text, { renderer }), "text/html").body;
+  const documentFragment = new DOMParser().parseFromString(marked.parser(tokens, { renderer }), "text/html").body;
   function clean(source) {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.textContent);
     if (!allowedTags.has(source.tagName)) return document.createTextNode(source.getAttribute?.("alt") ?? source.textContent);
     if (source.tagName === "PRE" && source.firstElementChild?.tagName === "CODE") {
       const codeSource = source.firstElementChild;
-      const language = codeSource.className.match(/^language-([\w+-]{1,30})$/)?.[1];
+      const language = codeSource.className.match(/^language-([\w+#.-]{1,40})$/)?.[1];
       const codeText = codeSource.textContent;
       const block = el("div", undefined, "code-block");
       const heading = el("div", undefined, "code-head");
-      heading.append(codeLabel(language), copyButton(codeText));
+      heading.append(codeLabel(language), copyIcon(() => codeText, "Copy code"));
       const pre = el("pre");
       const code = el("code", codeText);
       if (language && hljs.getLanguage(language)) code.innerHTML = hljs.highlight(codeText, { language, ignoreIllegals: true }).value;
@@ -796,34 +1046,61 @@ function activity(label, value, error = false) {
   return item;
 }
 
+// Tool streams are untrusted output. Only format standalone fenced code,
+// never interpret arbitrary stdout as a document or a collection of links.
+function toolResult(text) {
+  if (typeof text === "string" && /^ {0,3}(?:```|~~~)/m.test(text)) {
+    const tokens = marked.lexer(text);
+    if (codeOnly(tokens)) {
+      const blocks = standaloneCode(tokens);
+      blocks.classList.add("tool-result");
+      return blocks;
+    }
+  }
+  return el("pre", text, "tool-result");
+}
+
+function activityStatus(display) {
+  const status = display.subagent?.status;
+  return status === "failed" || status === "stopped" ? status : display.status;
+}
+
 function toolActivity(call = {}) {
   const row = el("details", undefined, "tool-status");
   if (call.id) row.dataset.callId = call.id;
-  const name = call.name === "task" && call.args?.agent ? `Delegate to ${call.args.agent}` : call.name ?? "Tool";
+  const name = call.name ?? call.display?.title ?? "Tool";
   const bash = name === "bash";
   const documentTool = name === "artifactWrite" || name === "proposeMemory";
-  let documentTitle = call.args?.title;
   const screenshot = name === "browserScreenshot" || call.display?.title === "browserScreenshot";
   const status = el("span", "Queued", "tool-state");
   const output = el("div", undefined, "tool-output");
   const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
-  const symbol = documentTool ? "file" : /^browser/.test(name) ? "globe" : /mcp/i.test(name) ? "mcp" : /file|edit|patch/i.test(name) ? "file" : "terminal";
+  const badge = el("small", undefined, "tool-server");
+  let documentTitle;
+  let args = call.args;
+  const fallback = bash ? "command" : /^browser/.test(name) ? "browser" : /mcp/i.test(name) ? "mcp"
+    : /grep|glob/.test(name) ? "search" : /read|list/i.test(name) ? "read" : /file|edit|patch|artifact/i.test(name) ? "edit"
+      : name === "task" || name === "delegate_task" ? "agent" : "other";
+  row.dataset.state = "queued";
+  row.dataset.category = row.dataset.repeat = fallback;
   row.append(el("summary"), output);
-  row.firstElementChild.append(icon(symbol), label, status, icon("right"));
-  function describe(args, display) {
+  row.firstElementChild.append(icon(activityIcons[fallback]), label, badge, status, icon("right"));
+
+  // The assistant proposes calls before tool_start. Wait for the safe display
+  // before showing arguments. Legacy events without one still have a fallback.
+  function describe(input = args) {
+    args = input;
     if (documentTool) {
-      documentTitle ??= args?.title;
+      documentTitle ??= input?.title;
       return;
     }
-    const command = display ? display.command : bash && args?.command;
-    if (command) {
-      const code = el("code", displayText(command) + (display?.commandTruncated ? " … [shortened]" : ""));
-      label.replaceChildren(el("span", display?.title || "Bash"), code);
-    } else if (display && !screenshot && !label.querySelector("code")) label.textContent = display.title;
     output.replaceChildren();
-    if (display?.cwd) output.append(el("small", displayText(display.cwd)));
-    if (!display && args && !bash && !screenshot) {
-      const safe = name === "browserFill" ? { ...args, value: "[hidden]" } : args;
+    if (!input || screenshot) return;
+    if (bash && input.command) {
+      label.replaceChildren(el("code", displayText(input.command)));
+    } else {
+      const safe = name === "browserFill" ? { ...input, value: "[hidden]" } : input;
+      if (name === "grep") label.textContent = ["grep", input.pattern, input.path].filter(Boolean).join(" ");
       output.append(el("h3", "Arguments"), el("pre", pretty(safe)));
     }
   }
@@ -832,29 +1109,57 @@ function toolActivity(call = {}) {
     row.dataset.state = failed ? "failed" : text.toLowerCase();
     if (content !== undefined && !screenshot) {
       const result = output.querySelector(".tool-result");
-      if (result) result.textContent = pretty(content);
-      else output.append(el("h3", failed ? "Error" : "Result"), el("pre", pretty(content), "tool-result"));
+      if (result) result.replaceWith(toolResult(pretty(content)));
+      else output.append(el("h3", failed ? "Error" : "Result"), toolResult(pretty(content)));
     }
+    refreshActivity(row, el, icon);
   }
   function update(display, content) {
-    describe(undefined, display);
-    const text = display.timedOut ? "Timed out" : display.status[0].toUpperCase() + display.status.slice(1);
-    set(text, undefined, display.status === "failed" && !display.timedOut,
+    args = undefined;
+    const agent = display.subagent;
+    row.dataset.category = agent ? "agent" : display.category ?? fallback;
+    row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
+    row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
+    if (display.command && !display.summary) label.replaceChildren(el("code", display.command));
+    else label.textContent = display.summary || display.title;
+    label.title = label.textContent;
+    badge.textContent = display.mcp?.server ?? "";
+    badge.title = display.mcp ? display.mcp.server + " / " + display.mcp.tool : "";
+    output.replaceChildren();
+    function field(title, text, shortened) {
+      output.append(el("h3", title), el("pre", text));
+      if (shortened) output.append(el("small", title + " shortened"));
+    }
+    if (display.command && display.summary) field("Command", display.command, display.commandTruncated);
+    if (display.cwd) field("Working directory", display.cwd);
+    if (display.mcp) field("Tool", display.mcp.server + " / " + display.mcp.tool);
+    for (const input of display.input ?? []) {
+      if (agent?.task && input.value === agent.task && ["task", "prompt"].includes(input.name)) continue;
+      field(input.label || input.name, input.value, input.truncated);
+    }
+    if (display.inputOmitted) output.append(el("small", display.inputOmitted +
+      (display.inputOmitted === 1 ? " more argument hidden" : " more arguments hidden")));
+    const state = activityStatus(display);
+    const text = display.timedOut ? "Timed out" : state[0].toUpperCase() + state.slice(1);
+    set(text, undefined, state === "failed" && !display.timedOut,
       Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome);
     for (const key of ["stdout", "stderr", "output"]) {
       const stream = display[key];
-      if (!stream) continue;
-      output.append(el("h3", key), el("pre", stream.text, "tool-result"));
+      if (!stream || (agent && (stream.text === agent.summary || stream.text === agent.error))) continue;
+      output.append(el("h3", key), toolResult(stream.text));
       if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
     }
-    if (!screenshot && display.error) output.append(el("pre", display.error, "tool-result"));
+    if (agent) output.append(helperDetail(el, { ...agent, status: state }, formatDuration));
+    for (const source of display.sources ?? []) output.append(sourceLink(el, source));
+    if (!screenshot && display.error && display.error !== agent?.error) field("Error", display.error);
+    if (display.durationMs != null && display.durationMs !== agent?.durationMs) output.append(el("small", formatDuration(display.durationMs)));
     if (screenshot) showCapture(content, display.outcome);
+    if (!output.childElementCount) output.append(el("small", display.title + " · " + text));
   }
   function showCapture(content, outcome) {
     const note = screenshotInfo(content, outcome);
     if (note) label.replaceChildren("Browser screenshot", el("small", note));
   }
-  if (!call.display) describe(call.args);
   function documentResult(content) {
     if (!documentTool) return;
     let result = content;
@@ -868,8 +1173,7 @@ function toolActivity(call = {}) {
       event.preventDefault();
       workbench.docs.navigate(result.artifactId);
     }, "quiet-button");
-    label.replaceChildren(title + (documentTitle || result.draftId || result.artifactId), " ", go);
-    output.replaceChildren();
+    label.replaceChildren(label.title || title + (documentTitle || result.draftId || result.artifactId), " ", go);
   }
   return { row, describe, bash, set, update, documentResult, showCapture: screenshot && showCapture };
 }
@@ -877,6 +1181,7 @@ function toolActivity(call = {}) {
 function finishTool(tool, content, changes, display) {
   if (display) tool.update(display, content);
   else {
+    tool.describe();
     const { label, detail, output } = toolOutcome(content, tool.bash);
     const result = tool.bash && output !== undefined ? output || undefined : content;
     tool.set(label, result, label === "Failed", tool.showCapture ? undefined : detail);
@@ -920,14 +1225,33 @@ function reasoningBlock(text, { interrupted = false, streaming = false } = {}) {
   return details;
 }
 
+function copyIcon(source, label) {
+  const control = button(undefined, async () => {
+    try {
+      if (window.penguinDesktop) await window.penguinDesktop.copyCode(source());
+      else await navigator.clipboard.writeText(source());
+      control.replaceChildren(icon("check"));
+      control.classList.add("done");
+      setTimeout(() => {
+        control.replaceChildren(icon("copy"));
+        control.classList.remove("done");
+      }, 1200);
+    } catch { notice("Select the text to copy it manually."); }
+  }, "msg-action");
+  control.title = label;
+  control.setAttribute("aria-label", label);
+  control.append(icon("copy"));
+  return control;
+}
+
 const actionDefs = {
-  copy: { icon: "copy", title: "Copy message" },
   edit: { icon: "edit", title: "Edit this message" },
-  fork: { icon: "fork", title: "Start a new chat from this message" },
+  fork: { icon: "fork", title: "Start new session with this message" },
   regenerate: { icon: "regenerate", title: "Regenerate this response" },
 };
 
 function actionButton(action, sessionId, item) {
+  if (action === "copy") return copyIcon(() => item.content, "Copy message");
   const def = actionDefs[action];
   if (!def) return el("span");
   const control = el("button", undefined, "msg-action");
@@ -935,24 +1259,9 @@ function actionButton(action, sessionId, item) {
   control.title = def.title;
   control.setAttribute("aria-label", def.title);
   control.dataset.branchAction = "";
-  // Copy is read-only and stays available during a run.
-  if (action === "copy") control.dataset.readOnly = "";
-  control.disabled = state.busy && action !== "copy";
+  control.disabled = state.busy;
   control.append(icon(def.icon));
-  if (action === "copy") {
-    control.onclick = async () => {
-      try {
-        if (window.penguinDesktop) await window.penguinDesktop.copyCode(item.content);
-        else await navigator.clipboard.writeText(item.content);
-        control.replaceChildren(icon("check"));
-        control.classList.add("done");
-        setTimeout(() => {
-          control.replaceChildren(icon("copy"));
-          control.classList.remove("done");
-        }, 1200);
-      } catch { notice("Select the text to copy it manually."); }
-    };
-  } else if (action === "edit") {
+  if (action === "edit") {
     control.onclick = () => editMessage(sessionId, item.eventIndex, item.content);
   } else if (action === "regenerate") {
     control.onclick = () => runChat("", true, item.eventIndex);
@@ -982,7 +1291,7 @@ function responseNavigation(sessionId, item) {
     return control;
   };
   const indicator = el("span", `A${selected} / ${count}`);
-  indicator.setAttribute("aria-live", "polite");
+  indicator.setAttribute("role", "img");
   indicator.setAttribute("aria-label", `Response ${selected} of ${count}`);
   nav.append(arrow(-1, "left", "Previous response"), indicator, arrow(1, "right", "Next response"));
   return nav;
@@ -997,6 +1306,8 @@ async function showVariant(sessionId, eventIndex, variant, step) {
     const session = await request(`/api/sessions/${sessionId}/variants`, "PATCH", { eventIndex, variant });
     state.session = session;
     renderMessages(eventIndex);
+    const selected = responseNode(eventIndex)?.querySelector(".response-variants span");
+    if (selected && state.view === "chat") $("action-announcement").textContent = selected.ariaLabel;
     renderModel();
     renderBranchOrigin();
   } catch (error) {
@@ -1037,7 +1348,7 @@ function turnNotice(state, message) {
 
 function storageNotice(item) {
   const limited = [item.content, item.reasoning].some((value) =>
-    /\[(?:(?:response|reasoning) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value));
+    /\[(?:(?:response|reasoning|tool output) truncated to fit the session event limit|reasoning omitted: session size limit)\]$/.test(value));
   return limited ? turnNotice("truncated", "The saved copy is incomplete because it reached the session size limit.") : null;
 }
 
@@ -1056,11 +1367,36 @@ function runtimeActivity(item) {
   return tool.row;
 }
 
-function messageNode(item, session = state.session, info = runtimeInfo()) {
+function appendSavedActivities(item, block) {
+  // Saved runtime output has no per-output IDs or unambiguous delimiters.
+  // Share one log across the rows, without guessing which lines belong to whom.
+  const log = el("details", undefined, "tool-log");
+  log.append(el("summary", "Saved run output"), el("pre", item.content));
+  let group;
+  for (const { id, display } of item.activities) {
+    const tool = toolActivity({ id, display });
+    tool.update(display);
+    if (activityStatus(display) === "running") tool.set("Interrupted");
+    if (item.content) {
+      const output = tool.row.querySelector(".tool-output");
+      if (item.activities.length === 1) output.append(log.lastElementChild);
+      else output.append(button("View saved run output", () => {
+        log.open = true;
+        log.firstElementChild.focus();
+      }, "quiet-button"));
+    }
+    group = appendActivity(block, tool.row, el, icon);
+  }
+  if (item.content && item.activities.length > 1) group.append(log);
+  const warning = storageNotice(item);
+  if (warning) block.append(warning);
+}
+
+function messageNode(item, session = state.session, completed = false) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.attachments?.length) return null;
-  if (isAssistant && !hasBody && !item.reasoning && !item.variants && !(item.actions ?? []).length) return null;
+  if (isAssistant && !hasBody && !item.reasoning && !item.variants) return null;
   const isHandoff = session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
     && item.content?.startsWith("Conversation hand-off from ");
   const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
@@ -1082,7 +1418,7 @@ function messageNode(item, session = state.session, info = runtimeInfo()) {
       item0.append(list);
     }
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
-    if (hasBody) item0.append(item.role === "user" ? el("div", item.content, "markdown") : markdown(item.content));
+    if (hasBody) renderChatContent(item0, item.content, isAssistant);
   }
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
@@ -1093,14 +1429,29 @@ function messageNode(item, session = state.session, info = runtimeInfo()) {
     item0.tabIndex = -1;
     const actions = el("footer", undefined, "message-actions");
     const sessionId = session?.id;
+    const cards = [...item0.querySelectorAll(":scope > .markdown-card")];
+    // A response that is exactly one code panel or one document already has
+    // its own copy control.
+    const ownCopy = cards.length ? cards.length === 1 && !item0.querySelector(":scope > .document-prose")
+      : !!item0.querySelector(":scope > .standalone-code");
     for (const action of item.actions ?? []) {
-      if (action !== "regenerate" || info.features.regenerate) actions.append(actionButton(action, sessionId, item));
-      if (action === "copy" && isAssistant && hasBody) {
-        actions.append(markdownModes(item0.querySelector(":scope > .markdown"), item.content));
+      if (action === "regenerate" || action === "fork") continue;
+      if (action === "copy" && ownCopy) continue;
+      actions.append(actionButton(action, sessionId, item));
+    }
+    if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
+    if (completed) {
+      for (const action of ["regenerate", "fork"]) {
+        if (!item.actions?.includes(action) || (action === "regenerate" && !runtimeInfo().features.regenerate)) continue;
+        actions.classList.add("run-actions");
+        const control = actionButton(action, sessionId, item);
+        control.dataset.runAction = action;
+        actions.append(control);
       }
     }
-    if (isAssistant && hasBody && item.id && sessionId) actions.append(workbench.docs.saveMessage(sessionId, item.id));
-    if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
+    if (isAssistant && cards.length && item.id && sessionId && !item.runtimeInterrupted) {
+      actions.append(workbench.docs.saveMenu(sessionId, item.id));
+    }
     if (actions.children.length) item0.append(actions);
   }
   return item0;
@@ -1161,14 +1512,35 @@ const navigationLocked = () => state.operation || state.picking || (state.busy &
 const settingsBusy = () => runs.size > 0 || state.busy || state.operation;
 
 function chatView(messages, status, timing, approval) {
-  const view = { messages, status, timing, approval, approvals: new Map(), steer: false };
+  const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false };
   view.turns = conversationTurns(messages, el, assistantHeading);
   view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
-    notice: text => runNotice(view, text) });
+    notice: text => runNotice(view, text),
+    announce: text => {
+      if (view === currentView && state.view === "chat") $("action-announcement").textContent = text;
+    } });
   return view;
 }
 let currentView = chatView($("messages"), $("run-status"), $("run-timing"), $("approval"));
 let { turns, guidance } = currentView;
+
+// Announce milestones only. Timers, token deltas and background conversations
+// must never turn the transcript into a stream of screen-reader announcements.
+let announcementTimer;
+let lastAnnouncement = -Infinity;
+function announceResponse(view, message, approval = false) {
+  if (view !== currentView || state.view !== "chat") return;
+  clearTimeout(announcementTimer);
+  const publish = () => {
+    if (view !== currentView || state.view !== "chat") return;
+    if (approval && !view.pendingApprovals) return;
+    $("response-announcement").textContent = message;
+    lastAnnouncement = performance.now();
+  };
+  const delay = lastAnnouncement + 1000 - performance.now();
+  if (delay > 0) announcementTimer = setTimeout(publish, delay);
+  else publish();
+}
 
 function runNotice(view, text) {
   view.error = text;
@@ -1193,11 +1565,15 @@ function mountConversation(session) {
     live.guidance.start(live.id, live.steering);
   }
   if (old !== view) {
+    clearTimeout(announcementTimer);
+    $("response-announcement").textContent = "";
+    $("action-announcement").textContent = "";
     if (!old.messages.contains(old.approval)) old.approval.remove();
     old.messages.replaceWith(view.messages);
     old.status.replaceWith(view.status);
     old.timing.replaceWith(view.timing);
     if (!view.messages.contains(view.approval)) $("guidance").before(view.approval);
+    if (view.approval.childElementCount > 0) workbench?.exitBrowserFullscreen();
     $("alert").hidden = true;
     currentView = view;
     ({ turns, guidance } = view);
@@ -1230,6 +1606,10 @@ function mountConversation(session) {
     }
   }
   if (live?.restored) restoredStatus(live);
+  if (old !== view && live) {
+    if (view.pendingApprovals) announceResponse(view, view.status.textContent, true);
+    else announceResponse(view, "Response in progress");
+  }
   if (view.error) notice(view.error);
   $("empty").hidden = Boolean(live || view.messages.children.length);
   renderRunNote();
@@ -1323,6 +1703,17 @@ function renderRunNote() {
   }
   box.hidden = !box.childElementCount;
 }
+
+function runtimeDivider(item, label, settings) {
+  const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
+  const divider = el("details", undefined, "runtime-divider");
+  const summary = el("summary");
+  summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + label),
+    el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
+  divider.append(summary, el("pre", item.content));
+  return divider;
+}
+
 function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const scroll = $("scroll");
   const scrollTop = scroll.scrollTop;
@@ -1330,8 +1721,13 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const position = anchor?.getBoundingClientRect().top;
   const open = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"), (node) =>
     [node.dataset.reasoningKey, reasoningState(node)]));
+  const rawMessages = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"),
+    node => [node.dataset.reasoningKey, rawCardIndexes(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
+  currentView.activity = conversationActivity(state.session?.activity);
+  workbench.activity.sync(state.session?.id, currentView.activity);
+  const restoreActivity = activityDisclosures($("messages"));
   const activities = new Map();
   for (const row of $("messages").querySelectorAll("[data-activity-key]")) {
     const key = row.dataset.activityKey;
@@ -1343,20 +1739,17 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   guidance.show();
   const openTools = new Map();
   let previousTimestamp;
-  for (const item of timeline) {
+  const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id);
+  let runStart = 0;
+  for (const [index, item] of timeline.entries()) {
+    // Guidance starts a new visual turn within the same run.
+    if (startsRun(item)) runStart = item.eventIndex;
     if (item.runtimeHandoff) {
       for (const tool of openTools.values()) tool.set("Interrupted");
       openTools.clear();
       previousTimestamp = undefined;
       const segment = state.session.runtimeSegments.find(({ startEventIndex }) => startEventIndex === item.eventIndex);
-      const settings = segment.settings;
-      const model = settings.runtimeSelection ?? settings.runtimeConfiguration ?? settings.model;
-      const divider = el("details", undefined, "runtime-divider");
-      const summary = el("summary");
-      summary.append(runtimeLogo(item.runtime), el("strong", "Handoff to " + segment.label),
-        el("small", [model?.model, model?.effort ?? settings.reasoning].filter(Boolean).join(" · ")), icon("down"));
-      divider.append(summary, el("pre", item.content));
-      turns.divider(divider);
+      turns.divider(runtimeDivider(item, segment.label, segment.settings));
       continue;
     }
     if (item.role === "user") {
@@ -1367,24 +1760,35 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     const turn = turns.resolve(item.turnId);
     const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
     if (item.role === "tool") {
-      if ((item.runtime ?? activeRuntime()) !== "penguin") {
+      if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
         const rows = activities.get(activityKey(item));
         if (rows && !item.display) {
-          block.append(...rows);
+          for (const row of rows) appendActivity(block, row, el, icon);
           const warning = storageNotice(item);
           if (warning) block.append(warning);
-        } else block.append(runtimeActivity(item));
+        } else if (item.activities?.length) {
+          appendSavedActivities(item, block);
+        } else appendActivity(block, runtimeActivity(item), el, icon);
         continue;
       }
       let tool = openTools.get(item.toolCallId);
       if (!tool) {
         tool = toolActivity({ id: item.toolCallId, name: item.name ?? item.display?.title });
-        block.append(tool.row);
+        appendActivity(block, tool.row, el, icon);
       }
       finishTool(tool, item.content, item.changes, item.display);
+      const warning = storageNotice(item);
+      if (warning) block.append(warning);
       openTools.delete(item.toolCallId);
     } else {
-      const node = messageNode(item);
+      const next = timeline[index + 1];
+      const boundary = next ? startsRun(next)
+        : !stopped && !currentView.limit && (!currentView.running || currentView.completed);
+      const terminal = boundary && state.session.events?.slice(runStart, next?.eventIndex)
+        .findLast(event => event.runtimeState)?.runtimeState;
+      const completed = boundary && item.content && !item.toolCalls?.length && !item.runtimeInterrupted &&
+        (!terminal || terminal === "completed");
+      const node = messageNode(item, state.session, completed);
       if (node) block.append(node);
       if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
         const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
@@ -1397,11 +1801,12 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       for (const call of item.toolCalls ?? []) {
         const tool = toolActivity(call);
         openTools.set(call.id, tool);
-        block.append(tool.row);
+        appendActivity(block, tool.row, el, icon);
       }
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
   }
+  restoreActivity();
   for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if ((!currentView.running || currentView.finished) && !currentView.limit && (terminal === "running" || terminal === "failed")) {
@@ -1413,6 +1818,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   $("empty").hidden = $("messages").childElementCount > 0;
   for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
     restoreReasoning(node, open.get(node.dataset.reasoningKey));
+    restoreRawCards(node, rawMessages.get(node.dataset.reasoningKey));
   }
   if (anchorIndex !== undefined) {
     const current = responseNode(anchorIndex);
@@ -1721,7 +2127,7 @@ function renderChat() {
 function selectSession(session) {
   if (state.session?.id !== session.id) {
     state.permission = session.settings?.permissionPreset;
-    renderPermission();
+    state.permissionConfirmedFullAccess = false;
     const prompt = $("prompt");
     if (prompt.value) state.drafts.set(composerKey(), prompt.value);
     else state.drafts.delete(composerKey());
@@ -1730,6 +2136,7 @@ function selectSession(session) {
   }
   closeMentions();
   state.session = session;
+  if (pendingHandoff()) state.catalog = pendingHandoff().catalog;
   renderChat();
   void loadCommands();
   updateCommandHint();
@@ -1806,6 +2213,7 @@ async function newChat(create = false) {
 function resetChat(previousKey = composerKey()) {
   const openingFreshChat = previousKey === composerKey() && !state.session?.id;
   if (openingFreshChat) {
+    state.draftModel = null;
     state.attachmentDrafts.delete(previousKey);
     state.drafts.delete(previousKey);
     effort.drafts.delete(previousKey);
@@ -1817,6 +2225,7 @@ function resetChat(previousKey = composerKey()) {
   closeMentions();
   state.session = null;
   state.permission = undefined;
+  state.permissionConfirmedFullAccess = false;
   renderPermission();
   state.liveModel = null;
   $("prompt").value = state.drafts.get(composerKey()) ?? "";
@@ -1829,8 +2238,9 @@ function resetChat(previousKey = composerKey()) {
   syncControls();
 }
 
-function modal(title, action, submit, fields = [], description) {
+function modal(title, action, submit, fields = [], description, closedBy = "closerequest") {
   const form = $("dialog-form");
+  $("dialog").closedBy = closedBy;
   $("dialog-title").textContent = title;
   $("confirm").textContent = action;
   $("confirm").classList.remove("thread-delete");
@@ -2230,54 +2640,8 @@ function importNote() {
   "Penguin copies the Markdown into this project's memory.");
 }
 
-const appearanceFields = ["theme", "accent", "systemColor"];
-const paletteVariables = { background: "--canvas", surface: "--surface", text: "--text", accent: "--accent" };
-const hsbFields = ["palette-hue", "palette-saturation", "palette-brightness"];
-let draftPalette = {};
-
-function applyPalette(node, palette) {
-  for (const [role, variable] of Object.entries(paletteVariables)) {
-    if (palette[role]) node.style.setProperty(variable, palette[role]);
-    else node.style.removeProperty(variable);
-  }
-  if (palette.accent) node.style.setProperty("--ink", accentInk(palette.accent));
-  else node.style.removeProperty("--ink");
-}
-
-function showPaletteColor() {
-  const color = draftPalette[$("palette-role").value] ?? "";
-  $("palette-hex").value = color;
-  $("palette-hex").setCustomValidity("");
-  syncPalettePicker();
-  hexToHsb($("palette-color").value).forEach((value, index) => { $(hsbFields[index]).value = value; });
-}
-
-function syncPalettePicker() {
-  const role = $("palette-role").value;
-  const preview = $("appearance-preview");
-  const swatch = role === "surface" ? preview.querySelector(".preview-composer")
-    : role === "accent" ? preview.querySelector(".preview-composer b") : preview;
-  const css = getComputedStyle(swatch)[role === "text" ? "color" : "backgroundColor"];
-  const rgb = css.match(/^rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)$/)?.slice(1);
-  const color = draftPalette[role] ?? (rgb ? "#" + rgb.map((value) => Number(value).toString(16).padStart(2, "0")).join("") : "#17262c");
-  const picker = $("palette-color");
-  if (picker.value !== color) {
-    picker.value = color;
-    if (!draftPalette[role]) hexToHsb(color).forEach((value, index) => { $(hsbFields[index]).value = value; });
-  }
-}
-
-function syncAppearance() {
-  const form = $("appearance");
-  const preview = $("appearance-preview");
-  for (const key of appearanceFields) preview.dataset[key] = form.elements[key].value;
-  applyPalette(preview, draftPalette);
-  syncPalettePicker();
-  const saved = state.boot?.appearance;
-  form.querySelector('button[type="submit"]').disabled = state.operation || (state.busy && !state.run) || !state.boot?.native || !form.checkValidity() ||
-    (appearanceFields.every((key) => form.elements[key].value === saved?.[key]) &&
-      Object.keys(paletteVariables).every((key) => draftPalette[key] === saved?.palette?.[key]));
-}
+const renderAppearance = mountAppearance({ $, state, request });
+const refreshSettingsSearch = mountSettings({ $, show, button, el });
 
 const profiles = () => state.boot?.preferences.providers ?? [];
 function providerOptions(defaults = false) {
@@ -2313,7 +2677,7 @@ function reasoningPath() {
   const params = new URLSearchParams();
   const session = state.session;
   const projectId = session?.projectId ?? activeProject()?.id;
-  if (session?.id) params.set("session", session.id);
+  if (session?.id && !pendingHandoff()) params.set("session", session.id);
   if (projectId) params.set("projectId", projectId);
   params.set("provider", $("provider").value);
   if ($("model").value) params.set("model", $("model").value);
@@ -2396,6 +2760,26 @@ const toolPhases = {
   task: "Delegating to a helper…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
 };
 const toolPhase = (name) => toolPhases[name] ?? (name ? `Running ${name}…` : "Running a tool…");
+
+function toolArgsLabel({ toolName, target, bytes }) {
+  let label;
+  switch (toolName) {
+    case "writeFile": label = `Writing ${target || "file"}`; break;
+    case "editFile":
+    case "applyPatch": label = `Editing ${target || "file"}`; break;
+    case "readFile": label = `Reading ${target || "file"}`; break;
+    case "bash": label = "Preparing command"; break;
+    case "task":
+    case "delegate_task": label = "Preparing helper"; break;
+    default: label = `Preparing ${toolName || "tool"}`;
+  }
+  if (!Number.isFinite(bytes) || bytes <= 0) return label;
+  const size = bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024
+    ? `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${label}… ${size}`;
+}
+
 const tokenLabels = [["promptTokens", "Input"], ["completionTokens", "Output"], ["totalTokens", "Total"]];
 
 function usageTable(rows) {
@@ -2438,6 +2822,17 @@ function tokenUsageTable(totals) {
   return table;
 }
 
+function savedChatModel(session) {
+  const saved = session?.settings?.model;
+  if (saved !== undefined) return saved;
+  // Legacy chats only recorded the requested model in their usage events.
+  const latest = latestModel(session?.events?.slice(segmentStart()));
+  if (!latest?.providerProfileId || !latest.requestedModel) return null;
+  const profile = profiles().find(({ id }) => id === latest.providerProfileId);
+  return profile?.models.includes(latest.requestedModel)
+    ? { provider: profile.id, model: latest.requestedModel } : null;
+}
+
 function renderModel() {
   if (!state.boot) return;
   renderRuntime();
@@ -2445,9 +2840,11 @@ function renderModel() {
   const runtime = activeRuntime();
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
-    const model = latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel;
+    const model = vendorSelection()?.model ||
+      (!pendingHandoff() && latestModel(state.session?.events?.slice(segmentStart()), state.liveModel)?.requestedModel);
     $("provider-label").textContent = runtimeNames[runtime];
     $("model-label").textContent = selected?.name || (model ? formatModelName(model) : "Runtime default");
+    $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(selected?.id || model, selected?.name));
     const summary = $("model-picker").firstElementChild;
     summary.dataset.effort = selected?.efforts.length ? effortLabel(effort.value === "default"
       ? selected.defaultEffort ?? "default" : effort.value) : "";
@@ -2458,23 +2855,27 @@ function renderModel() {
     syncDraft();
     return;
   }
-  const chatModel = state.session?.settings?.model;
-  const profile = profiles().find(({ id }) => id === (chatModel?.provider ?? $("provider").value));
-  const provider = chatModel
-    ? profiles().find(({ id }) => id === chatModel.provider)?.label || chatModel.provider
-    : profile?.label || runtimeInfo().label;
-  const modelId = chatModel?.model || $("model").value;
-  const model = modelId ? desktopModelName(profile, modelId) : "Provider default";
+  const chatModel = pendingHandoff()?.model ?? (state.session?.id ? savedChatModel(state.session) : state.draftModel);
+  const defaults = state.boot.preferences.defaults;
+  const providerId = chatModel?.provider ?? defaults?.provider;
+  const profile = profiles().find(({ id }) => id === providerId) ?? profiles()[0];
+  const modelId = (chatModel && profile?.id === chatModel.provider ? chatModel.model : undefined)
+    ?? (profile?.id === defaults?.provider ? defaults?.model : undefined) ?? profile?.models[0] ?? "";
+  if (profile) {
+    $("provider").value = profile.id;
+    choices($("model"), modelOptions(profile.id), modelId);
+  }
+  const retired = chatModel && profile?.id !== chatModel.provider;
+  const provider = retired ? chatModel.provider : profile?.label || runtimeInfo().label;
+  const model = retired ? chatModel.model : modelId ? desktopModelName(profile, modelId) : "Provider default";
+  const displayId = retired ? chatModel.model : modelId;
   $("provider-label").textContent = provider === model ? "" : provider;
   $("model-label").textContent = model;
+  $("runtime-logo").setAttribute("href", "#i-" + modelFamilyLogo(displayId, model));
   summaryEffort();
   const summary = $("model-picker").firstElementChild;
-  summary.title = `${provider} / ${model}${modelId && modelId !== model ? ` (${modelId})` : ""}`;
+  summary.title = `${provider} / ${model}${displayId && displayId !== model ? ` (${displayId})` : ""}`;
   summary.setAttribute("aria-label", `Provider and model: ${provider} / ${model}`);
-  if (chatModel && profile) {
-    $("provider").value = profile.id;
-    choices($("model"), modelOptions(profile.id), chatModel.model);
-  }
   renderContextUsage();
   renderModelPicker();
   void loadReasoning();
@@ -2497,9 +2898,9 @@ function renderBoot() {
   $("send-hint").hidden = !project;
   renderProjects(data.projects ?? []);
   $("version").textContent = `Code Penguin ${data.version}`;
-  choices($("provider"), providerOptions(), state.selected?.provider ?? data.preferences.defaults?.provider);
+  choices($("provider"), providerOptions(), state.draftModel?.provider ?? data.preferences.defaults?.provider);
   $("provider").options[0].disabled = true;
-  choices($("model"), modelOptions($("provider").value), state.selected?.model ?? data.preferences.defaults?.model);
+  choices($("model"), modelOptions($("provider").value), state.draftModel?.model ?? data.preferences.defaults?.model);
   renderPermission();
   choices($("default-provider"), providerOptions(true), data.preferences.defaults?.provider ?? "");
   $("default-provider").options[0].disabled = true;
@@ -2508,16 +2909,20 @@ function renderBoot() {
   $("defaults").elements.autoContinue.value = data.defaults.autoContinue ?? "0";
   $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
   $("composer-settings").elements.enterToSend.value = String(data.defaults.enterToSend);
-  for (const key of appearanceFields) {
-    $("appearance").elements[key].value = data.appearance[key];
-    document.documentElement.dataset[key] = data.appearance[key];
-  }
-  draftPalette = { ...data.appearance.palette };
-  applyPalette(document.documentElement, draftPalette);
-  showPaletteColor();
+  renderAppearance(data.appearance);
+  $("settings-trust").textContent = data.trustProject
+    ? "Project configuration is trusted for hooks, providers and policy."
+    : "Project configuration is restricted to presentation settings.";
+  $("settings-runtimes").replaceChildren(...state.runtimes.map(runtime => {
+    const row = record(runtime.label, runtime.installed ? "Installed" : "Unavailable");
+    row.dataset.search = runtime.label + " runtime";
+    row.tabIndex = -1;
+    return row;
+  }));
   const roster = $("agent-roster");
   roster.replaceChildren(...data.agents.map((helper) => record(helper.name, helper.description, [], helper.permissionMode === "plan" ? "Read-only" : "Workspace policy")));
   renderProviders();
+  refreshSettingsSearch();
   renderPlugins();
   renderServers();
   void skills.load();
@@ -2638,7 +3043,10 @@ function renderPlugins() {
       changePlugin(path, "PATCH", { enabled: !plugin.enabled }).catch((error) => notice(error.message)));
     const granted = plugin.permissions.filter((permission) => plugin.grantedPermissions.includes(permission)).length;
     toggle.disabled = !plugin.enabled && (!plugin.compatible || granted !== plugin.permissions.length);
-    if (toggle.disabled) toggle.title = plugin.compatibilityError || "Grant every requested permission to enable this plugin.";
+    if (toggle.disabled) {
+      toggle.title = plugin.compatibilityError || "Grant every requested permission to enable this plugin.";
+      describeDisabled(toggle, toggle.title);
+    }
     const actions = [toggle];
     if (plugin.permissions.length) actions.push(button("Permissions…", () => pluginPermissions(plugin)));
     actions.push(button("Uninstall", () => modal(`Uninstall ${plugin.name}?`, "Uninstall plugin", () =>
@@ -2718,6 +3126,10 @@ function modelSettingsDialog(profile) {
   const contextWindow = field("Context window (tokens)", "contextWindow", "", {
     type: "number", min: 1, placeholder: "Not detected",
   });
+  const maxTokens = field("Max output tokens", "maxTokens", "", {
+    type: "number", min: 1, max: 1_000_000,
+    placeholder: profile.protocol === "anthropic" ? "Default (16,384)" : "Provider default",
+  });
   const mapping = profile.protocol === "anthropic" ? "output_config.effort" : "reasoning_effort";
   const control = field("Reasoning support", "mode", "automatic",
     { choices: [["automatic", "Automatic"], ["manual", "Manual"]] });
@@ -2747,6 +3159,7 @@ function modelSettingsDialog(profile) {
     nameInput.value = saved?.name ?? "";
     nameInput.placeholder = saved?.discovered?.name || formatModelName(modelInput.value);
     contextInput.value = saved?.contextWindow ?? "";
+    maxTokens.lastElementChild.value = saved?.maxTokens ?? "";
     contextInput.placeholder = advertised?.contextWindow
       ? `Detected: ${formatTokens.format(advertised.contextWindow)}`
       : "Not detected; enter a limit";
@@ -2764,7 +3177,7 @@ function modelSettingsDialog(profile) {
   showModel();
   modal(`Models for ${profile.label}`, "Save model settings", (form) =>
     save({ ...Object.fromEntries(form), mode: controlInput.value, kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
-    [model, id, name, contextWindow, control, detected, levels]);
+    [model, id, name, contextWindow, maxTokens, control, detected, levels]);
 }
 
 function editFallbacks() {
@@ -2842,7 +3255,8 @@ function renderMcpCatalog() {
   const query = $("mcp-search").value.trim().toLowerCase();
   const entries = catalogData.entries.filter((entry) => (!category || entry.category === category) &&
     `${entry.name} ${entry.description} ${entry.provider.name}`.toLowerCase().includes(query));
-  $("mcp-catalog-status").textContent = entries.length ? "" : "No matching MCP servers.";
+  $("mcp-catalog-status").textContent = entries.length
+    ? entries.length + (entries.length === 1 ? " server" : " servers") : "No matching MCP servers.";
   $("mcp-catalog-list").replaceChildren(...entries.map((entry) => {
     const card = el("article", undefined, "catalog-entry");
     const header = el("header");
@@ -2911,6 +3325,16 @@ function projectMcpSwitch(server) {
   return line;
 }
 
+function sharedMcpRuntimes(server) {
+  if (!server || isReservedOrchestratorName(server.name ?? "")) return [];
+  if (server.transport === "http") {
+    const url = URL.canParse(server.url) ? new URL(server.url) : null;
+    if (url?.protocol !== "https:" || url.username || url.password) return [];
+  } else if (server.transport !== "stdio" || typeof server.command !== "string" || !server.command.trim()) return [];
+  return state.runtimes.filter(({ id, mcp }) => mcp === "shared-https" &&
+    (server.shareWithRuntimes?.includes(id) || (id === "antigravity" && server.shareWithAntigravity)));
+}
+
 function renderServers() {
   const container = $("servers");
   container.replaceChildren(...state.boot.mcp.map((server) => {
@@ -2954,7 +3378,8 @@ function renderServers() {
       if (oauthPolls.has(server.name)) row.firstElementChild.append(el("small", "Waiting for browser authorization…"));
       if (server.disabled) row.firstElementChild.append(el("small", "Enable the server to try browser sign-in."));
     }
-    if (server.shareWithAntigravity) row.firstElementChild.append(el("small", "Shared with Antigravity · Manage project access in Runtime access above"));
+    const shared = sharedMcpRuntimes(server).map(({ label }) => label);
+    if (shared.length) copy.append(el("small", "Shared with " + shared.join(", ") + " · Manage project access in Runtime access above"));
     return row;
   }));
   if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
@@ -3098,9 +3523,11 @@ function mcpDialog(item, entry) {
   const url = field("Server URL", "url", item?.url ?? install?.url, { type: "url", placeholder: "https://server.example/mcp" });
   const github = (entry?.id ?? item?.catalogId) === "github";
   const methods = github ? httpAuthOptions.map(([id, label]) => [id, id === "bearer" ? "GitHub personal access token" : label]) : httpAuthOptions;
-  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType
-    : entry?.authentication.type === "bearer" ? "bearer" : "", { choices: methods });
-  const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName, { placeholder: "X-Service-Key" });
+  const hostedAuth = !item && install?.kind === "hosted" ? entry.authentication : undefined;
+  const defaultMethod = hostedAuth?.type === "api-key" ? "header" : hostedAuth?.type === "bearer" ? "bearer" : "";
+  const header = defaultMethod === "header" && /\bx-api-key\b/i.test(hostedAuth.detail ?? "") ? "x-api-key" : "";
+  const authType = field("Authentication", "authType", item?.transport === "http" ? item.authType : defaultMethod, { choices: methods });
+  const authHeaderName = field("Header name", "authHeaderName", item?.authHeaderName ?? header, { placeholder: "X-Service-Key" });
   const authEnv = field("Credential environment variable (optional)", "authEnv", item?.authEnv ?? entry?.authentication.environmentVariable, {
     placeholder: "SERVICE_API_KEY", pattern: "[A-Za-z_][A-Za-z0-9_]*",
   });
@@ -3113,7 +3540,13 @@ function mcpDialog(item, entry) {
   });
   const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
   if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
-  const share = field("Use with Antigravity too", "shareWithAntigravity", item?.shareWithAntigravity ?? false, { type: "checkbox" });
+  const shared = sharedMcpRuntimes(item);
+  const shares = state.runtimes.filter(runtime => runtime.mcp === "shared-https").map(runtime => {
+    const share = field("", "shareWithRuntimes", shared.includes(runtime), { type: "checkbox" });
+    share.prepend(el("span"));
+    share.lastElementChild.value = runtime.id;
+    return { share, runtime };
+  });
   const credential = authToken.lastElementChild;
   const help = el("p", undefined, "mcp-auth-help muted");
   help.id = "mcp-auth-help";
@@ -3130,8 +3563,14 @@ function mcpDialog(item, entry) {
         JSON.stringify(args.lastElementChild.value.trim().split("\n").filter(Boolean)) === JSON.stringify(item.args ?? []));
     command.hidden = args.hidden = http;
     url.hidden = !http;
-    share.hidden = !http;
-    share.lastElementChild.disabled = !http;
+    const serverName = name.lastElementChild.value.trim();
+    const canShare = !isReservedOrchestratorName(serverName) &&
+      (http ? /^https:\/\//i.test(url.lastElementChild.value.trim()) : command.lastElementChild.value.trim().length > 0);
+    for (const { share, runtime } of shares) {
+      share.hidden = false;
+      share.firstElementChild.textContent = "Share with " + runtime.label + (http ? " (HTTPS only)" : " (local proxy)");
+      share.lastElementChild.disabled = !canShare;
+    }
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
     oauthClientId.hidden = oauthScopes.hidden = !http;
@@ -3163,13 +3602,14 @@ function mcpDialog(item, entry) {
     credential.value = "";
     update();
   };
-  for (const input of [authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
+  for (const input of [name, authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
   update();
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
+      shareWithRuntimes: form.getAll("shareWithRuntimes"),
       ...(entry ? { catalogId: entry.id } : {}) }),
   [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
-    oauthClientId, oauthScopes, oauthHelp, share, help],
+    oauthClientId, oauthScopes, oauthHelp, ...shares.map(({ share }) => share), help],
   entry ? "Available in all projects. Enable this server and grant access per project when ready."
     : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
     : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);
@@ -3293,6 +3733,7 @@ function schemaField(panel, key, field, required) {
 
 function approve(data, view, expired) {
   if (view === currentView) {
+    workbench.exitBrowserFullscreen();
     if (state.view !== "chat") show("chat");
     for (const menu of transientMenus) menu.open = false;
   }
@@ -3330,9 +3771,9 @@ function approve(data, view, expired) {
     panel.append(el("p", error.message));
   }
   const controls = el("div", undefined, "row-actions");
-  async function decide(allow) {
+  async function decide(allow, rememberChoice = remember) {
     if (allow && (!valid || !panel.reportValidity())) return;
-    const payload = { id: data.id, runId: view.id, allow, remember: allow && remember };
+    const payload = { id: data.id, runId: view.id, allow, remember: allow && Boolean(rememberChoice) };
     if (allow && (input || elicitation && !urlMode)) {
       payload[input ? "answers" : "content"] = Object.fromEntries(Array.from(fields, ([key, read]) => [key, read()]));
     }
@@ -3347,7 +3788,13 @@ function approve(data, view, expired) {
       for (const child of controls.children) child.disabled = false;
     }
   }
-  controls.append(button(input || elicitation ? "Decline" : "Deny", () => decide(false)));
+  controls.append(button(input || elicitation ? "Decline" : "Deny", () => decide(false, false)));
+  if (valid && !input && !elicitation && !remember && data.canRemember === true) {
+    const allowRun = button("Allow for this run", () => decide(true, true));
+    allowRun.dataset.action = "allow-run";
+    allowRun.title = "Remember this tool or command for this run only. Never saved to disk.";
+    controls.append(allowRun);
+  }
   if (valid) controls.append(button(remember ? "Always allow" : input ? "Send answers" : urlMode ? "Confirm" :
     elicitation ? "Submit" : "Allow once", () => decide(true), "primary"));
   panel.onsubmit = (event) => { event.preventDefault(); };
@@ -3377,8 +3824,8 @@ async function stream(path, input, event) {
 const permissionPresets = [
   ["read-only", "Read Only", "shield", "Reads only. Writes are blocked by the runtime sandbox."],
   ["workspace-write", "Workspace Write", "edit", "No approvals. Writes stay inside the workspace."],
-  ["full-access", "Full Access", "warning", "No approvals and no sandbox. Everything is allowed."],
-  ["custom", "Custom", "gear", "Use the saved runtime defaults."],
+  ["full-access", "Full Access", "warning", "No sandbox and no routine approval prompts. Penguin keeps core safety guards."],
+  ["custom", "Custom", "adjustments", "Use the saved runtime defaults."],
 ];
 
 function defaultPermissionPreset() {
@@ -3387,152 +3834,197 @@ function defaultPermissionPreset() {
 }
 
 function activePermissionPreset() {
-  return state.permission || state.session?.settings?.permissionPreset || defaultPermissionPreset();
+  return pendingHandoff()?.permission || state.permission || state.session?.settings?.permissionPreset || defaultPermissionPreset();
 }
 
 function permissionShell(preset) {
   if (preset === "read-only") return "read-only";
   if (preset === "workspace-write") return "workspace-write";
   if (preset === "full-access") return "off";
-  return state.boot?.defaults?.sandbox || "workspace-write";
+  return state.boot?.defaults?.customSandbox || state.boot?.preferences?.defaults?.sandbox || state.boot?.defaults?.sandbox || "workspace-write";
 }
+
+$("default-permission-preset").onchange = ({ currentTarget: select }) => {
+  const prev = defaultPermissionPreset();
+  const next = select.value;
+  const full = permissionShell(next) === "off";
+  const saveDefault = async (confirmed = false) => {
+    savingDefaultPermission = true;
+    select.disabled = true;
+    try {
+      await request("/api/preferences", "PUT", {
+        kind: "permissionPreset", preset: next, ...(confirmed ? { confirmFullAccess: true } : {}),
+      });
+      state.boot.preferences.defaults.permissionPreset = next;
+      if (runtimeSettings) runtimeSettings.sandbox.permissionPreset = next;
+      renderPermission();
+      await loadRuntimeSettings().catch((error) => notice(error.message));
+    } catch (error) {
+      select.value = prev;
+      notice(error.message);
+    } finally {
+      savingDefaultPermission = false;
+      syncDefaultPermission();
+    }
+  };
+  if (full && permissionShell(prev) !== "off") {
+    // Keep the saved choice visible on every dismissal, including Escape and backdrop clicks.
+    select.value = prev;
+    modal("Enable Full Access by default?", "Enable Full Access", () => saveDefault(true), [],
+      "New chats across all runtimes will start without a sandbox or routine approval prompts. Native Penguin keeps its core safety guards. Existing chats keep their saved permissions.", "any");
+    return;
+  }
+  void saveDefault(false);
+};
 
 let permissionSave;
 
-async function persistPermissionPreset(preset) {
-  if (state.boot?.preferences?.defaults) state.boot.preferences.defaults.permissionPreset = preset;
+async function persistPermissionPreset(preset, confirmedFullAccess = false) {
   const session = state.session;
-  const task = (async () => {
-    if (state.boot?.native) {
-      try { await request("/api/preferences", "PUT", { kind: "permissionPreset", preset }); }
-      catch (error) { notice(error.message); }
-    }
-    if (!session?.id) return;
-    try {
-      await request(`/api/sessions/${session.id}/permission`, "PATCH", { preset });
-      session.settings = { ...session.settings, permissionPreset: preset };
-    } catch (error) { notice(error.message); }
-  })();
-  permissionSave = task;
-  await task;
-  if (permissionSave === task) permissionSave = undefined;
+  const previous = state.permission;
+  state.permission = preset;
+  state.permissionConfirmedFullAccess = !session?.id && Boolean(confirmedFullAccess);
+  if (!session?.id) return;
+  try {
+    await request(`/api/sessions/${session.id}/permission`, "PATCH", {
+      preset, ...(confirmedFullAccess ? { confirmFullAccess: true } : {}),
+    });
+    session.settings = { ...session.settings, permissionPreset: preset };
+  } catch (error) {
+    if (state.session === session) state.permission = previous;
+    notice(error.message);
+  }
 }
 
 function permissionNote(preset) {
   const runtime = activeRuntime();
-  const shell = { "read-only": "Read-only shell", "workspace-write": "Workspace write shell", off: "Host shell (no sandbox)" }[permissionShell(preset)]
-    ?? "Workspace write shell";
+  if (permissionShell(preset) === "off") {
+    switch (runtime) {
+      case "codex": return "Codex runs without a sandbox (danger-full-access) and approves tool requests automatically.";
+      case "opencode": return "OpenCode keeps its own rules and Penguin allows ACP permission requests automatically. No OS sandbox.";
+      case "antigravity": return "Antigravity runs without a sandbox (--dangerously-skip-permissions) and allows ACP tool permissions automatically.";
+      case "claude": return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
+      default: return "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.";
+    }
+  }
   if (runtime === "codex") {
     if (preset === "custom") return "Codex uses its configured sandbox.";
-    return preset === "read-only" ? "Codex sandbox: read-only."
-      : preset === "workspace-write" ? "Codex sandbox: workspace-write."
-      : "Codex sandbox: full access (no sandbox).";
+    return preset === "read-only" ? "Codex sandbox: read-only." : "Codex sandbox: workspace-write.";
+  }
+  if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
+    return permissionNote(permissionShell(preset));
+  }
+  if (runtime === "opencode") {
+    const gate = "OpenCode forces tools to ask Penguin through ACP. No OS sandbox. ";
+    return gate + (preset === "read-only" ? "Plan mode limits access to workspace reads and approved fetches."
+      : "Build mode allows workspace reads and edits. Commands, fetches and other tools need approval.");
+  }
+  if (runtime === "claude") {
+    const gate = "Penguin checks Claude Code’s can_use_tool requests. No OS sandbox. ";
+    return gate + (preset === "read-only" ? "Plan mode blocks edits and shell commands. Network tools need approval."
+      : "Default mode allows workspace reads and edits. Shell, network and MCP tools need approval.");
   }
   if (runtime === "antigravity") {
     if (preset === "custom") return "Antigravity uses its configured permissions.";
     return preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed."
-      : preset === "workspace-write" ? "Antigravity: tool permissions are limited to the workspace."
-      : "Antigravity: no sandbox; every tool permission is allowed.";
+      : "Antigravity: tool permissions are limited to the workspace.";
   }
+  const shell = preset === "read-only" ? "Read-only shell" : "Workspace write shell";
   return preset === "custom" ? "Uses permissions.mode and sandbox.mode from configuration."
     : `No approval prompts. Shell isolation: ${shell}.`;
+}
+
+function fullAccessWarning() {
+  return providerRuntime()
+    ? "This turns off shell isolation and routine approval prompts for this chat. Penguin’s core safety guards remain active."
+    : `Penguin will run ${runtimeNames[activeRuntime()]} without sandbox or approval restrictions in this chat. ${permissionNote("full-access")}`;
 }
 
 function renderPermission() {
   const active = activePermissionPreset();
   const picker = $("permission-picker");
   const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
-  picker.firstElementChild.setAttribute("aria-label", "Permissions: " + label);
   $("permission-label").textContent = label;
+  picker.firstElementChild.setAttribute("aria-label", "Permissions for this chat: " + label);
   if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
   $("permission-icon").setAttribute("href", `#i-${symbol}`);
   picker.dataset.mode = active;
-  picker.firstElementChild.title = description;
+  picker.dataset.fullAccess = String(permissionShell(active) === "off");
+  picker.firstElementChild.title = providerRuntime() ? description : permissionNote(active);
 
-  const apply = (id) => {
-    state.permission = id;
+  const apply = (id, confirmedFullAccess = false) => {
+    if (pendingHandoff()) pendingHandoff().permission = id;
+    else {
+      const save = persistPermissionPreset(id, confirmedFullAccess);
+      if (state.session?.id) {
+        permissionSave = save.finally(() => {
+          permissionSave = undefined;
+          renderPermission();
+        });
+      }
+    }
     renderPermission();
-    void persistPermissionPreset(id);
     picker.firstElementChild.focus();
   };
   const choose = (id) => {
     picker.open = false;
-    if (state.busy) return;
-    if (permissionShell(id) === "off" && active !== id) {
-      modal("Enable Full Access?", "Enable Full Access", () => apply(id), [],
-        `This allows ${runtimeNames[activeRuntime()]} to run anything on your computer without approval or sandbox restrictions. ${permissionNote(id)}`);
+    if (state.busy || state.operation || permissionSave) return;
+    const targetSession = state.session;
+    const targetRuntime = activeRuntime();
+    if (!pendingHandoff() && permissionShell(id) === "off" && permissionShell(active) !== "off") {
+      modal("Enable Full Access?", "Enable Full Access", () => {
+        if (state.session === targetSession && activeRuntime() === targetRuntime) apply(id, true);
+      }, [], fullAccessWarning(), "any");
       return;
     }
-    apply(id);
+    apply(id, permissionShell(id) === "off" && state.permissionConfirmedFullAccess);
   };
 
   const controls = permissionPresets.filter(([id]) => id === "custom" || runtimeInfo()?.policies.includes(id)).map(([id, label, symbol]) => {
     const control = button("", () => choose(id), "quiet-button");
-    control.disabled = state.busy || state.operation;
+    control.disabled = state.busy || state.operation || Boolean(permissionSave);
     control.dataset.permission = id;
     control.setAttribute("aria-pressed", String(id === active));
-    control.title = permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "";
+    control.title = providerRuntime() ? permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "" : permissionNote(id);
     control.append(icon(symbol), label);
     return control;
   });
   const configure = button("Open settings…", () => {
     picker.open = false;
     show("settings");
-    document.querySelector('[data-settings="providers"]').click();
+    $("settings-search").value = "";
+    refreshSettingsSearch();
+    const security = document.querySelector('[data-settings="security"]');
+    security.click();
+    security.focus();
   }, "quiet-button permission-configure");
   const note = el("p", permissionNote(active), "permission-note");
-  if (active === "full-access") note.classList.add("permission-danger");
-  $("permission-mode").replaceChildren(...controls, note, configure);
+  if (permissionShell(active) === "off") note.classList.add("permission-danger");
+  $("permission-mode").replaceChildren(...controls, note, el("small", "Applies to this chat", "muted"), configure);
 }
 
-async function switchRuntime(next, confirmed = false) {
-  const session = state.session;
-  const preset = activePermissionPreset();
-  const full = permissionShell(preset) === "off";
-  if (full && !confirmed) {
-    modal("Enable Full Access?", "Enable Full Access", () => switchRuntime(next, true), [],
-      `Allow ${runtimeNames[next]} to run without sandbox restrictions in this chat?`);
-    return;
-  }
+function switchRuntime(next) {
   $("model-search").value = "";
   closeSlash();
   closeMentions();
+  const session = state.session;
+  const reverting = session?.runtime === next;
   if (!session) {
+    if (next !== activeRuntime()) state.permissionConfirmedFullAccess = false;
     state.draftRuntime = next;
-    renderModel();
-    void loadRuntimeModels();
-    updateCommandHint();
-    return;
   }
-  state.busy = true;
-  state.tracking++;
-  $("model-picker").open = false;
-  $("run-status").textContent = `Handing off to ${runtimeNames[next]}…`;
+  else if (reverting) {
+    state.catalog = pendingHandoff()?.originalCatalog;
+    handoffs.delete(session.id);
+  } else {
+    const draft = pendingHandoff() ?? { originalCatalog: catalog() };
+    draft.runtime = next;
+    handoffs.set(session.id, draft);
+  }
+  renderModel();
   syncControls();
-  try {
-    await permissionSave;
-    const target = state.runtimes.find(({ id }) => id === next);
-    const runtimeSelection = target.modelSource === "provider" && $("provider").value && $("model").value
-      ? { provider: $("provider").value, model: $("model").value } : undefined;
-    const updated = await request(`/api/sessions/${session.id}/runtime`, "POST", {
-      runtime: next, runtimeSelection, permissionPreset: full ? "full-access" : preset, confirmFullAccess: confirmed,
-    });
-    state.catalog = null;
-    effort.key = "";
-    effort.generation++;
-    effort.drafts.delete(session.id);
-    state.permission = updated.settings.permissionPreset;
-    state.draftRuntime = next;
-    selectSession(updated);
-    void loadRuntimeModels();
-  } catch (error) {
-    $("run-status").textContent = "Handoff failed";
-    notice(error.message);
-  } finally {
-    state.busy = false;
-    renderModel();
-    syncControls();
-  }
+  if (!reverting) void loadRuntimeModels();
+  updateCommandHint();
 }
 
 $("runtime").onchange = () => {
@@ -3542,6 +4034,17 @@ $("runtime").onchange = () => {
 };
 
 $("model-search").oninput = renderModelPicker;
+$("model-picker").addEventListener("keydown", event => {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const list = event.target === $("model-search") ? $("model-choices") : event.target.closest(".picker-list");
+  if (!list) return;
+  const options = [...list.querySelectorAll('[role="option"]:enabled')];
+  if (!options.length) return;
+  event.preventDefault();
+  const index = options.indexOf(event.target);
+  const next = event.key === "ArrowDown" ? index + 1 : (index <= 0 ? options.length : index) - 1;
+  options[next % options.length].focus();
+});
 $("run-auto").onkeydown = event => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -3563,46 +4066,94 @@ $("model-picker").addEventListener("toggle", () => {
     void loadRuntimeModels();
   }
 });
+
+// Each write takes a session lease. Keep rapid model and effort changes in order.
+function saveModelSelection(session, selection, draftKey) {
+  modelSave = modelSave.then(async () => {
+    const saved = await request(`/api/sessions/${session.id}/model-selection`, "PATCH", selection);
+    session.settings = { ...session.settings, ...saved };
+    if (session.runtimeSegments?.length > 1) {
+      const segment = session.runtimeSegments.at(-1);
+      segment.settings = { ...segment.settings, ...saved };
+    }
+    if (draftKey && vendorDrafts.get(draftKey) === selection.runtimeSelection) vendorDrafts.delete(draftKey);
+  }).catch(error => {
+    if (draftKey && vendorDrafts.get(draftKey) === selection.runtimeSelection) {
+      vendorDrafts.delete(draftKey);
+      if (state.session === session) renderModel();
+    }
+    notice(error.message);
+  });
+  return modelSave;
+}
+
 for (const select of document.querySelectorAll('.picker-state select[id$="-model"], .picker-state select[id$="-effort"]')) {
   select.onchange = () => {
-    if (state.busy || providerRuntime() || (sessionRuntime() && !state.session)) return;
+    if (state.busy || state.operation || providerRuntime() || (sessionRuntime() && !state.session)) return;
     const runtime = activeRuntime();
-    vendorDrafts.set(vendorKey(), {
+    const key = vendorKey();
+    const session = state.session;
+    const next = {
       model: $(runtime + "-model").value,
       effort: select.id === runtime + "-model" ? "default" : $(runtime + "-effort").value,
-    });
+    };
+    vendorDrafts.set(key, next);
     renderModel();
+    if (session?.id && !pendingHandoff()) void saveModelSelection(session, { runtimeSelection: next }, key);
   };
 }
 
-async function runChat(prompt, continueSession = false, regenerateAt) {
-  // A pending permission change holds the session lease briefly; wait for it
-  // instead of racing the run and receiving a 409.
+async function runChat(prompt, continueSession = false, regenerateAt, confirmed = false) {
+  // Wait for pending settings writes to release the session lease.
   const owner = currentView;
+  const requestedPreset = activePermissionPreset();
   if (permissionSave) await permissionSave;
-  if (owner !== currentView) return;
+  await modelSave;
+  // A rejected change may have restored a more permissive preset.
+  if (owner !== currentView || requestedPreset !== activePermissionPreset()) return;
   const projectId = state.session?.projectId ?? activeProject()?.id;
   if (state.busy || state.operation || state.picking || effort.saving || !projectId) return;
   const runtime = activeRuntime();
   const info = runtimeInfo();
+  const handoff = pendingHandoff();
+  if (handoff && (continueSession || Number.isInteger(regenerateAt)))
+    return notice("Send a new message to hand off, or switch back to continue this chat.");
+  const full = handoff && permissionShell(requestedPreset) === "off";
+  const needsDraftConfirm = !state.session && !handoff && permissionShell(requestedPreset) === "off"
+    && !state.permissionConfirmedFullAccess && permissionShell(defaultPermissionPreset()) !== "off";
+  if ((full || needsDraftConfirm) && !confirmed) {
+    modal("Enable Full Access?", "Enable Full Access", () => {
+      if (currentView === owner && activeRuntime() === runtime) void runChat(prompt, false, undefined, true);
+    }, [], fullAccessWarning(), "any");
+    return;
+  }
   const view = currentView;
   const { turns, guidance, timing, status } = view;
   const visible = () => currentView === view;
   const report = text => runNotice(view, text);
   const automatic = $("run-auto").value;
   if (providerRuntime() && !$("run-auto").checkValidity()) return notice("Choose 0–10 automatic continuations.");
-  const options = providerRuntime() ? { provider: $("provider").value, model: $("model").value,
-    ...(automatic ? { "auto-continue": automatic } : {}) } : {};
+  const chatModel = pendingHandoff()?.model ?? (state.session?.id ? savedChatModel(state.session) : state.draftModel);
+  const nonProfileSaved = Boolean(chatModel && !profiles().some(({ id }) => id === chatModel.provider));
+  const options = providerRuntime() ? {
+    ...(nonProfileSaved ? {} : { provider: $("provider").value, model: $("model").value }),
+    ...(automatic ? { "auto-continue": automatic } : {}),
+  } : {};
   const requestId = crypto.randomUUID();
   const selection = !providerRuntime() && vendorSelection();
-  const runtimeSelection = selection ? {
+  let runtimeSelection = selection ? {
     ...selection, effort: vendorModels().length ? $(runtime + "-effort").value : selection.effort,
   } : undefined;
+  if (handoff && !providerRuntime() && !selection)
+    runtimeSelection = { model: $(runtime + "-model").value, effort: $(runtime + "-effort").value };
   const chosenReasoning = providerRuntime() ? effort.drafts.get(composerKey()) : undefined;
   const reasoning = providerRuntime()
     ? effort.error ? "default" : effort.data?.modes.includes(chosenReasoning) ? chosenReasoning : undefined : undefined;
   const reasoningKey = composerKey();
-  const permission = activePermissionPreset();
+  if (handoff && providerRuntime() && options.provider && options.model)
+    runtimeSelection = { provider: options.provider, model: options.model, effort: reasoning };
+  const permission = full ? "full-access" : requestedPreset;
+  const confirmFullAccess = confirmed === true || state.permissionConfirmedFullAccess === true;
   const attachments = continueSession ? [] : pendingAttachments();
   let draftKey = composerKey();
   const acceptAttachments = () => {
@@ -3628,8 +4179,14 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     if (!anchor) { state.busy = false; return; }
     anchor.after(preview);
   }
+  if (continueSession) {
+    const target = regenerating ? responseNode(regenerateAt) : view.messages.querySelector(".chat-turn:last-of-type");
+    const footer = target?.querySelector(".run-actions");
+    footer?.classList.remove("run-actions");
+    footer?.querySelectorAll("[data-run-action]").forEach(control => control.remove());
+  }
   Object.assign(view, { running: true, options, session: previous, sessionId: previous?.id, projectId, runtime,
-    id: null, finished: false, recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null });
+    id: null, finished: false, completed: false, recover: false, steer: false, stopping: false, liveModel: null, pendingApprovals: 0, info: "", error: "", limit: null });
   runs.set(requestId, view);
   outcomes.delete(view.sessionId);
   autoDrafts.delete(view.sessionId);
@@ -3647,6 +4204,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   }
   const toolCalls = new Map();
   const liveActivities = new Map();
+  const runtimeKey = (turnId, id, name) => JSON.stringify([turnId, id, id ? null : name]);
   const runtimeRows = [];
   const pending = new Map();
   let stopped = false;
@@ -3690,15 +4248,27 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   function append(item, turn = turns.resolve()) {
     const scroll = $("scroll");
     const follow = visible() && followingChat(scroll);
-    if (item) (preview ?? turns.assistant(turn, runtime)).append(item);
+    if (item) {
+      const block = preview ?? turns.assistant(turn, runtime);
+      if (item.classList.contains("tool-status")) appendActivity(block, item, el, icon, true);
+      else block.append(item);
+    }
     if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   function thinkingLabel(label = "Thinking…") {
     const item = el("span", undefined, "thinking");
     for (const _ of [0, 1, 2]) item.append(el("i"));
-    item.append(el("span", label));
+    item.append(el("span", label, "thinking-label"));
     return item;
   }
+  function showThinking(entry, label = "Thinking…") {
+    if (!entry || entry.text) return;
+    const current = entry.stage.querySelector(".thinking-label");
+    if (!current) entry.stage.replaceChildren(thinkingLabel(label));
+    else if (current.textContent !== label) current.textContent = label;
+  }
+  // Tool argument progress belongs to the latest response in this run.
+  const activePending = () => [...pending.values()].at(-1);
   function pendingEntry(id, turnId) {
     let entry = pending.get(id);
     if (!entry) {
@@ -3707,7 +4277,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       const stage = el("div", undefined, "pending-stage");
       stage.append(thinkingLabel());
       article.append(stage);
-      pending.set(id, entry = { turn, node: article, stage, text: "", reasoning: undefined, details: null });
+      pending.set(id, entry = {
+        turn, node: article, stage, details: null,
+        text: "", textReplaced: false, textDirtyFrom: undefined, renderedTextLen: 0, textPlainNode: null,
+        reasoning: "", reasoningReplaced: false, reasoningDirtyFrom: undefined, renderedReasoningLen: 0, reasoningPlainNode: null,
+      });
       append(article, turn);
     }
     return entry;
@@ -3715,7 +4289,58 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
   // Streaming Markdown is re-parsed from the accumulated text, so coalesce
   // updates instead of doing that work on every provider delta.
   const RENDER_INTERVAL_MS = 80;
-  const PLAIN_REASONING_LIMIT = 40_000;
+  const PLAIN_REASONING_LIMIT = 12_000;
+  const PLAIN_ANSWER_LIMIT = 40_000;
+  // Keep the text node across paints. A snapshot invalidates the entire
+  // prefix even when more deltas arrive before the next paint, while a
+  // bounded tail trim only replaces from `dirtyFrom` to the end.
+  function applyStreamUpdate(current, data) {
+    if (typeof data.text === "string") return { value: data.text, replaced: true, dirtyFrom: undefined };
+    const delta = typeof data.delta === "string" ? data.delta : "";
+    const trim = Number.isInteger(data.trim) && data.trim > 0 ? data.trim : 0;
+    if (!trim) return { value: current + delta, replaced: false, dirtyFrom: undefined };
+    const cut = Math.max(0, current.length - trim);
+    return { value: current.slice(0, cut) + delta, replaced: false, dirtyFrom: cut };
+  }
+  function renderPlainStream(container, text, node, renderedLen, replaced, dirtyFrom) {
+    if (!replaced && node && dirtyFrom !== undefined && dirtyFrom <= renderedLen) {
+      const cut = Math.max(0, Math.min(dirtyFrom, node.length));
+      node.replaceData(cut, node.length - cut, text.slice(cut));
+      return node;
+    }
+    if (!replaced && node && text.length >= renderedLen) {
+      node.appendData(text.slice(renderedLen));
+      return node;
+    }
+    node = document.createTextNode(text);
+    container.replaceChildren(node);
+    return node;
+  }
+  function renderReasoning(entry) {
+    if (!entry.reasoning) {
+      entry.details?.remove();
+      entry.details = entry.reasoningPlainNode = null;
+      return;
+    }
+    const plain = entry.reasoning.length > PLAIN_REASONING_LIMIT;
+    if (!entry.details) {
+      entry.details = reasoningBlock(plain ? "" : entry.reasoning, { streaming: true });
+      entry.stage.before(entry.details);
+      if (!plain) return;
+    }
+    const body = entry.details.lastElementChild;
+    // Follow new text only while the reader is already at the bottom.
+    const follow = body.scrollHeight - body.clientHeight - body.scrollTop <= 8;
+    body.classList.toggle("chat-text", plain);
+    if (plain) {
+      entry.reasoningPlainNode = renderPlainStream(body, entry.reasoning, entry.reasoningPlainNode,
+        entry.renderedReasoningLen, entry.reasoningReplaced, entry.reasoningDirtyFrom);
+    } else {
+      entry.reasoningPlainNode = null;
+      body.replaceChildren(...markdown(entry.reasoning).childNodes);
+    }
+    if (follow) body.scrollTop = body.scrollHeight;
+  }
   let renderTimer = 0;
   let lastPaint = 0;
   function scheduleRender() {
@@ -3729,29 +4354,25 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       const scroll = $("scroll");
       const follow = visible() && followingChat(scroll);
       for (const entry of pending.values()) {
-        if (entry.text && entry.text !== entry.renderedText) {
-          entry.stage.replaceChildren(markdown(entry.text));
-          entry.renderedText = entry.text;
-        }
-        if (entry.reasoning !== undefined && entry.renderedReasoning !== entry.reasoning) {
-          if (!entry.details) {
-            entry.details = reasoningBlock(entry.reasoning, { streaming: true });
-            entry.stage.before(entry.details);
+        if (entry.textReplaced || entry.textDirtyFrom !== undefined || entry.text.length !== entry.renderedTextLen) {
+          const plain = entry.text.length > PLAIN_ANSWER_LIMIT;
+          entry.stage.classList.toggle("chat-text", plain);
+          if (plain) {
+            entry.textPlainNode = renderPlainStream(entry.stage, entry.text, entry.textPlainNode,
+              entry.renderedTextLen, entry.textReplaced, entry.textDirtyFrom);
           } else {
-            const body = entry.details.lastElementChild;
-            // The reasoning pane is its own scroll container. Follow new text
-            // only while the reader is already at its bottom.
-            const reasoningFollow = body.scrollHeight - body.clientHeight - body.scrollTop <= 8;
-            if (entry.reasoning.length > PLAIN_REASONING_LIMIT) {
-              // Very long streams are appended as text; the committed message
-              // is rendered as Markdown once the turn completes.
-              body.textContent = entry.reasoning;
-            } else {
-              body.replaceChildren(...markdown(entry.reasoning).childNodes);
-            }
-            if (reasoningFollow) body.scrollTop = body.scrollHeight;
+            entry.textPlainNode = null;
+            if (entry.text) renderChatContent(entry.stage, entry.text, true, true);
           }
-          entry.renderedReasoning = entry.reasoning;
+          entry.renderedTextLen = entry.text.length;
+          entry.textReplaced = false;
+          entry.textDirtyFrom = undefined;
+        }
+        if (entry.reasoningReplaced || entry.reasoningDirtyFrom !== undefined || entry.reasoning.length !== entry.renderedReasoningLen) {
+          renderReasoning(entry);
+          entry.renderedReasoningLen = entry.reasoning.length;
+          entry.reasoningReplaced = false;
+          entry.reasoningDirtyFrom = undefined;
         }
       }
       if (follow) scroll.scrollTop = scroll.scrollHeight;
@@ -3775,8 +4396,27 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     }
     return tool;
   }
+  function finishHelper(agent) {
+    // OpenCode streams child progress under a suffixed ID. Claude uses the tool ID,
+    // and a native delegate can have a separate parent tool call.
+    const { id, turnId, name } = agent;
+    const turn = turns.resolve(turnId);
+    const native = toolCalls.get(agent.parentToolCallId ?? id);
+    const key = runtimeKey(turnId, id);
+    let tool = liveActivities.get(runtimeKey(turnId, id + ":agent"))?.[0] ?? liveActivities.get(key)?.[0];
+    if (!tool && native?.turn === turn) tool = native;
+    if (!tool && info.session === "vendor") {
+      tool = toolActivity({ id, name });
+      liveActivities.set(key, [tool]);
+      runtimeRows.push(tool.row);
+      append(tool.row, turn);
+    }
+    if (!tool) return;
+    tool.update({ title: name, summary: "Ran subagent " + name, status: agent.status, subagent: agent });
+    tool.finished = true;
+  }
   try {
-    if (prompt && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
+    if (prompt && !handoff && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
       const title = prompt.replace(/\s+/g, " ").slice(0, 80);
       await request(`/api/sessions/${previous.id}`, "PATCH", { title });
       previous.title = title;
@@ -3792,9 +4432,16 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
       permissionPreset: permission,
+      ...(confirmFullAccess ? { confirmFullAccess: true } : {}),
       options,
     }, ({ type, data, at }) => {
+      if (type === "agent_delta" || type === "agent_event") {
+        if (view.activity.receive(type, data) && visible()) workbench.activity.progress(view.activity.agents);
+      }
+      if (["agent_started", "agent_finished", "tool_end", "runtime_activity", "message"].includes(type)
+          && view.activity.receive(type, data) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
       if (type === "started") {
+        announceResponse(view, "Response started");
         view.steer = false;
         timing.textContent = "";
         timing.title = "";
@@ -3818,23 +4465,30 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           renderRunNote();
           workbench.browserRun?.(data.browser);
         }
-        status.textContent = data.command ? `Running /${data.command.name}…`
+        if (data.handoff) {
+          view.info = "Handing off from " + runtimeNames[data.handoff.from] + " to " + runtimeNames[data.handoff.to] + "…";
+          if (visible()) renderRunNote();
+        }
+        status.textContent = data.handoff ? view.info : data.command ? `Running /${data.command.name}…`
           : info.session === "vendor" ? `Opening ${info.label}…`
           : regenerating ? "Regenerating…" : "Starting…";
         renderSessions();
         projectControls();
       } else if (type === "command_result") {
         sent = true;
+        if (data.settings && view.session) view.session.settings = { ...view.session.settings, ...data.settings };
         if (!visible()) return;
         if (data.session) {
           view.session = data.session;
           view.sessionId = data.session.id;
           state.session = data.session;
+          state.permissionConfirmedFullAccess = false;
           inheritDraft();
           $("breadcrumb").textContent = displayText(data.session.title);
           $("chat-actions").hidden = state.view !== "chat";
           void loadCommands();
         }
+        if (data.settings) renderModel();
         if (data.exportSessionId) void downloadSession(data.exportSessionId);
         if (data.name === "mcp") {
           ++catalogRequest;
@@ -3854,14 +4508,20 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         guidance.bind(data);
         if (view.session?.id === data) return;
         if (chosenReasoning) effort.drafts.set(data, chosenReasoning);
-        if (runtimeSelection) vendorDrafts.set(runtime + ":" + data + ":0", runtimeSelection);
         view.session = { id: data, projectId, runtime, title: (prompt || attachments[0]?.name || "New chat").slice(0, 80), events: [],
-          settings: permission ? { permissionPreset: permission } : {} };
+          settings: {
+            ...(permission ? { permissionPreset: permission } : {}),
+            ...(info.modelSource === "provider" && options.provider && options.model
+              ? { model: { provider: options.provider, model: options.model } } : {}),
+            ...(runtimeSelection && info.session === "vendor" ? { runtimeSelection } : {}),
+          } };
+        state.draftModel = null;
         inheritDraft();
         if (projectId === activeProject()?.id && !state.sessions.some(item => item.id === data))
           state.sessions.unshift({ id: data, title: view.session.title, updatedAt: Date.now() });
         if (!visible()) { renderSessions(); syncControls(); return; }
         state.session = view.session;
+        state.permissionConfirmedFullAccess = false;
         renderSessions();
         $("breadcrumb").textContent = displayText(state.session.title);
         $("chat-actions").hidden = state.view !== "chat";
@@ -3877,10 +4537,19 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         turns.model(turns.resolve(data.turnId), modelIdentity(null, data));
         if (visible()) { state.liveModel = data; renderModel(); }
       } else if (type === "run_status") {
-        if (data.phase === "retry") {
+        if (data.phase === "tool_args") {
+          const label = toolArgsLabel(data);
+          status.textContent = label;
+          status.dataset.state = "active";
+          const elapsed = Number.isFinite(data.elapsedMs) && data.elapsedMs >= 1000
+            ? ` · ${Math.floor(data.elapsedMs / 1000)}s` : "";
+          showThinking(activePending(), label + elapsed);
+        } else if (data.phase === "retry") {
+          showThinking(activePending());
           status.textContent = `Retrying in ${formatDuration(data.delayMs ?? 0)} · attempt ${Math.min(data.attempt + 1, data.maxAttempts)}/${data.maxAttempts}`;
           status.dataset.state = "retry";
         } else if (data.phase === "request") {
+          showThinking(activePending());
           status.textContent = data.attempt > 1
             ? `Requesting again · attempt ${data.attempt}/${data.maxAttempts}`
             : "Waiting for the model…";
@@ -3895,35 +4564,55 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "runtime_activity") {
         // Modern runtimes identify individual calls, including concurrent commands.
         // Older producers only supply a name, so pair their events in order.
-        const key = data.id ? "id:" + data.id : JSON.stringify([data.turnId, data.name]);
+        const key = runtimeKey(data.turnId, data.id, data.name);
         const queue = liveActivities.get(key) ?? [];
-        const done = data.display ? data.display.status !== "running" : /^(completed|failed|cancelled|declined|success|error)$/i.test(data.status);
-        let tool = done ? queue.shift() : data.id ? queue[0] : undefined;
+        const terminal = data.status === "failed" || data.status === "stopped";
+        const display = data.display && terminal
+          ? { ...data.display, status: data.status, error: data.display.error || data.error } : data.display;
+        const done = display ? activityStatus(display) !== "running"
+          : /^(completed|failed|stopped|cancelled|declined|success|error)$/i.test(data.status);
+        let tool = data.id ? queue[0] : done ? queue.shift() : undefined;
         if (!tool) {
           tool = toolActivity(data);
           runtimeRows.push(tool.row);
           append(tool.row, turns.resolve(data.turnId));
-          if (!done) queue.push(tool);
+          if (data.id || !done) queue.push(tool);
         }
+        tool.finished = done;
         liveActivities.set(key, queue);
-        if (data.display) tool.update(data.display);
-        else tool.set(data.status, data.output, /failed|error/i.test(data.status));
-        status.textContent = `${data.name} · ${data.status}`;
+        if (display) tool.update(display);
+        else tool.set(data.status, data.error || data.output, /failed|error/i.test(data.status));
+        status.textContent = `${data.name} · ${display ? activityStatus(display) : data.status}`;
       } else if (type === "message_start") {
         status.textContent = "Waiting for the model…";
-        pendingEntry(data.responseId, data.turnId);
+        showThinking(pendingEntry(data.responseId, data.turnId));
       } else if (type === "message_reasoning") {
         status.textContent = "Thinking about the answer…";
         const entry = pendingEntry(data.responseId);
+        showThinking(entry);
         if (typeof data.text === "string" || typeof data.delta === "string") {
-          entry.reasoning = data.text ?? ((entry.reasoning ?? "") + data.delta);
+          const next = applyStreamUpdate(entry.reasoning, data);
+          entry.reasoningReplaced ||= next.replaced;
+          if (next.dirtyFrom !== undefined) {
+            entry.reasoningDirtyFrom = Math.min(entry.reasoningDirtyFrom ?? Infinity, next.dirtyFrom);
+          }
+          entry.reasoning = next.value;
           scheduleRender();
         }
       } else if (type === "message_delta") {
         status.textContent = "Writing the answer…";
         const entry = pendingEntry(data.responseId);
-        entry.text = data.text ?? entry.text + data.delta;
-        scheduleRender();
+        if (typeof data.text === "string" || typeof data.delta === "string") {
+          const next = applyStreamUpdate(entry.text, data);
+          entry.textReplaced ||= next.replaced;
+          if (next.dirtyFrom !== undefined) {
+            entry.textDirtyFrom = Math.min(entry.textDirtyFrom ?? Infinity, next.dirtyFrom);
+          }
+          entry.text = next.value;
+          // A later tool status may update or remove the label before the next paint.
+          if (!entry.text) showThinking(entry);
+          scheduleRender();
+        }
       } else if (type === "delta") {
         // Legacy text stream: consume it only when no identified message stream is active.
         if (pending.size <= (pending.has("delta") ? 1 : 0)) {
@@ -3932,19 +4621,24 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           scheduleRender();
         }
       } else if (type === "message") {
-        if (data.role === "user") {
+        if (data.role === "system" && data.runtimeHandoff) {
+          turns.divider(runtimeDivider(data, info.label, { runtimeSelection, reasoning }));
+          view.info = "";
+          if (visible()) renderRunNote();
+        } else if (data.role === "user") {
           sent = true;
           acceptAttachments();
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
           const follow = visible() && followingChat(scroll);
-          turns.user(data, messageNode(data, view.session, info));
+          turns.user(data, messageNode(data, view.session));
           if (follow) scroll.scrollTop = scroll.scrollHeight;
           status.textContent = "Waiting for the model…";
         } else if (data.role === "tool") {
           const turn = turns.resolve(data.turnId);
           if (info.session === "vendor") {
-            if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
+            if (!runtimeRows.length && data.activities?.length) appendSavedActivities(data, preview ?? turns.assistant(turn, runtime));
+            else if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
             else if (data.id) {
               for (const row of runtimeRows.splice(0)) row.dataset.activityKey = activityKey(data);
             }
@@ -3952,13 +4646,15 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
             const tool = getTool({ id: data.toolCallId, name: data.name ?? data.display?.title }, turn);
             if (!tool.finished || data.display) finishTool(tool, data.content, data.changes, data.display);
             else workbench.artifact(tool.row, data.changes);
+            const warning = storageNotice(data);
+            if (warning) append(warning, turn);
           }
           status.textContent = "Waiting for the model…";
         } else {
           const entry = pending.get(data.responseId) ?? pending.get("delta");
           const turn = entry?.turn ?? turns.resolve(data.turnId);
           turns.model(turn, modelIdentity(data, view.liveModel));
-          const node = messageNode(data, view.session, info);
+          const node = messageNode(data, view.session);
           if (entry) {
             const open = reasoningState(entry.node);
             const scroll = $("scroll");
@@ -3966,6 +4662,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
             pending.delete(data.responseId);
             pending.delete("delta");
             if (node) {
+              restoreRawCards(node, rawCardIndexes(entry.stage));
               entry.node.replaceWith(node);
               restoreReasoning(node, open);
             } else entry.node.remove();
@@ -3974,6 +4671,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           for (const call of data.toolCalls ?? []) getTool(call, turn, true);
         }
       } else if (type === "tool_start") {
+        activePending()?.stage.querySelector(".thinking")?.remove();
         const tool = getTool(data, turns.resolve(data.turnId), true);
         if (data.display) tool.update(data.display);
         else {
@@ -3994,10 +4692,12 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         const panel = approve(data, view, clearApproval);
         view.approvals.set(data.id, { panel, tool });
         view.pendingApprovals = view.approvals.size;
+        announceResponse(view, status.textContent, true);
         append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
         renderSessions();
         syncControls();
         if (visible()) {
+          workbench.activity.dismissOverlay();
           if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
           panel.scrollIntoView({ block: "nearest" });
         }
@@ -4026,6 +4726,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           }
         }
       } else if (type === "agent_finished") {
+        finishHelper(view.activity.agents.get(data.id));
         const agent = state.agents.get(data.id);
         state.agents.set(data.id, { ...agent, ...data, done: true });
         renderAgents();
@@ -4046,7 +4747,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         if (visible()) renderRunNote();
       } else if (type === "error") {
         runFailed = true;
-        if (!view.limit) report(typeof data === "string" ? data : pretty(data));
+        if (!view.limit) report(runtimeError(runtime, typeof data === "string" ? data : pretty(data)));
       } else if (type === "variant_committed") {
         variantCommitted = true;
       } else if (type === "context") {
@@ -4058,6 +4759,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       } else if (type === "finished") {
         view.finished = finished = true;
         stopped = data.stopped || lastStopReason === "aborted";
+        view.completed = !stopped && !runFailed && data.code === 0 && lastStopReason !== "failed";
         view.steer = false;
         clearInterval(runTick);
         clearPending();
@@ -4066,6 +4768,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
           : view.limit?.kind === "turns" || lastStopReason === "max-turns" ? "Turn limit reached"
           : view.limit?.kind === "output" || lastStopReason === "truncated" ? "Response truncated"
           : runFailed || data.code !== 0 || lastStopReason === "failed" ? "Run failed" : "Completed";
+        announceResponse(view, status.textContent === "Completed" ? "Response complete" : status.textContent);
         // Prefer the loop's measurement; fall back to the client-observed span
         // (which includes request and retry time) when the run failed early.
         const metrics = lastRunTiming ?? (runStartedAt !== undefined ? { durationMs: at - runStartedAt } : undefined);
@@ -4083,11 +4786,14 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
       view.recover = error.details.runId;
       status.textContent = "Checking run…";
     } else {
-      const message = error.code === "run_limit" ? "Up to " + (error.details?.limit ?? state.runLimit ?? 3) +
-        " conversations can run at once. Stop one or wait." : error.message;
+      const message = error.code === "full_access_unconfirmed" ? "Confirm Full Access for the new runtime or choose a restricted preset."
+        : error.code === "handoff_unsupported" ? "This command cannot hand off. Switch back or send a new message."
+        : error.code === "run_limit" ? "Up to " + (error.details?.limit ?? state.runLimit ?? 3) +
+        " conversations can run at once. Stop one or wait." : runtimeError(runtime, error.message);
       report(message);
       view.info = message;
       status.textContent = error.code === "run_limit" ? "Run limit reached" : "Run interrupted";
+      announceResponse(view, status.textContent);
     }
   } finally {
     view.steer = false;
@@ -4102,7 +4808,7 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     for (const id of view.approvals.keys()) clearApproval(id);
     delete status.dataset.state;
     for (const queue of liveActivities.values()) {
-      for (const tool of queue) tool.set(stopped ? "Stopped" : "Interrupted");
+      for (const tool of queue) if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
     for (const tool of toolCalls.values()) {
       if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
@@ -4110,6 +4816,10 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
     if (visible()) { state.run = null; state.steer = false; }
     const previewReply = preview?.querySelector(".assistant-response:last-of-type");
     const previewReasoning = reasoningState(previewReply);
+    if (handoff) {
+      handoffs.delete(previous.id);
+      if (visible() && !sent) state.catalog = handoff.originalCatalog;
+    }
     // Stop and delete: the chat is deleted once this run has ended.
     const deletingRun = Boolean(view.sessionId) && view.sessionId === state.stopDeleting;
     try {
@@ -4117,7 +4827,11 @@ async function runChat(prompt, continueSession = false, regenerateAt) {
         // The delete flow resets the chat when it completes.
       } else if (view.sessionId) {
         view.session = await request(`/api/sessions/${view.sessionId}`);
-        if (visible()) state.session = view.session;
+        if (visible()) {
+          state.session = view.session;
+          state.permission = view.session.settings?.permissionPreset;
+          state.permissionConfirmedFullAccess = false;
+        }
         if (visible() && sessionRuntime() && sent) {
           vendorDrafts.delete(vendorKey());
           state.catalog = null;
@@ -4186,6 +4900,7 @@ async function discover(server) {
   syncControls();
   const result = $("mcp-result");
   const status = el("p", server ? `Checking ${server}…` : "Checking configured servers…", "muted");
+  status.setAttribute("role", "status");
   result.replaceChildren(status);
   if (server) mcpConnections.delete(server);
   else mcpConnections.clear();
@@ -4227,7 +4942,7 @@ $("reasoning-mode").onchange = async () => {
   if (!effort.data?.modes.includes(chosen) || state.busy || effort.saving) return;
   const session = state.session;
   effort.fallback = "";
-  if (!session?.id) {
+  if (!session?.id || pendingHandoff()) {
     effort.drafts.set(composerKey(), chosen);
     renderReasoning();
     return;
@@ -4278,27 +4993,28 @@ $("edit-project-sources").onclick = () => sourceEditor(true);
 async function selectChatModel() {
   const session = state.session;
   const selected = { provider: $("provider").value, model: $("model").value };
-  const segmented = session?.runtimeSegments?.length > 1;
-  if (segmented || session?.settings?.model) {
+  if (pendingHandoff()) {
+    pendingHandoff().model = selected;
+    renderModel();
+    return;
+  }
+  if (!session?.id) {
+    state.draftModel = selected;
+  } else if (selected.provider && selected.model) {
+    providerModelOps++;
     state.operation = true;
     syncControls();
     try {
-      const save = segmented && selected.provider && selected.model;
-      const { model } = await request(`/api/sessions/${session.id}/model-selection`, save ? "PATCH" : "DELETE", save ? selected : undefined);
-      if (state.session !== session) return;
-      session.settings.model = model;
-      if (segmented) session.runtimeSegments.at(-1).settings.model = model;
-    } catch (error) {
-      notice(error.message);
-      renderModel();
-      return;
+      await saveModelSelection(session, selected);
     } finally {
-      state.operation = false;
-      syncControls();
+      providerModelOps--;
+      if (providerModelOps === 0) {
+        state.operation = false;
+        syncControls();
+      }
     }
   }
-  state.selected = selected;
-  renderModel();
+  if (state.session === session && providerModelOps === 0) renderModel();
 }
 
 $("provider").onchange = () => {
@@ -4306,14 +5022,6 @@ $("provider").onchange = () => {
   void selectChatModel();
 };
 $("model").onchange = () => void selectChatModel();
-$("settings-categories").onclick = (event) => {
-  const category = event.target.closest("[data-settings]")?.dataset.settings;
-  if (!category) return;
-  for (const control of $("settings-categories").children) {
-    control.setAttribute("aria-pressed", String(control.dataset.settings === category));
-  }
-  for (const panel of document.querySelectorAll("[data-settings-panel]")) panel.hidden = panel.dataset.settingsPanel !== category;
-};
 $("autonomy").oninput = describeAgentSettings;
 $("prompt-settings").elements.promptMode.onchange = describeAgentSettings;
 const saveForm = (id, field, values) => {
@@ -4372,8 +5080,9 @@ $("defaults").onsubmit = async (event) => {
   event.preventDefault();
   try {
     await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
-    state.selected = null;
+    state.draftModel = null;
     state.permission = undefined;
+    state.permissionConfirmedFullAccess = false;
     renderBoot();
     await loadRuntimeSettings();
     notice("Run defaults saved.");
@@ -4385,61 +5094,6 @@ $("composer-settings").onsubmit = async (event) => {
     await save({ kind: "composer", enterToSend: event.currentTarget.elements.enterToSend.value });
     notice("Send shortcut saved.");
   } catch (error) { notice(error.message); }
-};
-$("appearance").oninput = () => {
-  $("appearance-status").textContent = "";
-  syncAppearance();
-};
-$("palette-role").oninput = showPaletteColor;
-$("palette-color").oninput = () => {
-  draftPalette[$("palette-role").value] = $("palette-color").value;
-  showPaletteColor();
-  syncAppearance();
-};
-$("palette-hex").oninput = (event) => {
-  const field = event.currentTarget;
-  const value = field.value.trim().toLowerCase();
-  const valid = /^#[\da-f]{6}$/.test(value);
-  field.setCustomValidity(!value || valid ? "" : "Enter a six-digit HEX color.");
-  if (valid) {
-    draftPalette[$("palette-role").value] = value;
-    hexToHsb(value).forEach((number, index) => { $(hsbFields[index]).value = number; });
-  } else if (!value) delete draftPalette[$("palette-role").value];
-};
-for (const id of hsbFields) {
-  $(id).oninput = () => {
-    if (hsbFields.some((key) => !$(key).checkValidity() || $(key).value === "")) return;
-    const color = hsbToHex(...hsbFields.map((key) => $(key).valueAsNumber));
-    draftPalette[$("palette-role").value] = color;
-    $("palette-hex").value = color;
-    $("palette-hex").setCustomValidity("");
-  };
-}
-$("palette-reset").onclick = () => {
-  delete draftPalette[$("palette-role").value];
-  showPaletteColor();
-  syncAppearance();
-};
-$("appearance").onsubmit = async (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector('button[type="submit"]');
-  if (submit.disabled) return;
-  const appearance = { ...Object.fromEntries(new FormData(form)), palette: { ...draftPalette } };
-  const controls = [...form.querySelectorAll("fieldset")];
-  for (const group of controls) group.disabled = true;
-  submit.disabled = true;
-  try {
-    await request("/api/preferences", "PUT", { ...appearance, kind: "appearance" });
-    state.boot.appearance = appearance;
-    for (const key of appearanceFields) document.documentElement.dataset[key] = appearance[key];
-    applyPalette(document.documentElement, appearance.palette);
-    $("appearance-status").textContent = "Appearance saved.";
-  } catch (error) { $("appearance-status").textContent = error.message; }
-  finally {
-    for (const group of controls) group.disabled = false;
-    syncAppearance();
-  }
 };
 $("dialog").addEventListener("close", () => {
   for (const field of $("dialog-body").querySelectorAll('input[type="password"]')) field.value = "";
@@ -4537,6 +5191,7 @@ function renderContextUsage() {
   const label = usage ? `${usage.source === "estimated" ? "~" : ""}${Math.round(usage.utilization * 100)}% · ${formatTokens.format(usage.tokens)} / ${formatTokens.format(usage.window)}`
     : matching && Number.isFinite(latest.contextTokens) ? `${formatTokens.format(latest.contextTokens)} tokens · limit not configured`
     : catalogWindow ? `Context limit ${formatTokens.format(catalogWindow)}` : "Context unavailable";
+  workbench.activity.context(usage ?? contextUsage(latest));
   const indicator = $("context-indicator");
   $("context-label").textContent = label;
   indicator.title = usage ? `Last request context (${usage.source}): ${label}` : label;
@@ -4598,7 +5253,7 @@ menuBounds.observe($("composer"));
 menuBounds.observe($("chat"));
 const transientMenus = ["chat-actions", "project-picker", "model-picker", "permission-picker", "attachment-menu"].map($);
 document.addEventListener("keydown", (event) => {
-  if ($("dialog").open || $("quick-dialog").open) return;
+  if ($("dialog").open || $("quick-dialog").open || $("subagent-chat").open) return;
   const openMenu = transientMenus.find((menu) => menu.open);
   if (event.key === "Escape" && openMenu) {
     openMenu.open = false;
@@ -4606,7 +5261,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "Escape") {
-    for (const menu of document.querySelectorAll("details.session-menu[open]")) {
+    for (const menu of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
       menu.open = false;
       menu.querySelector("summary")?.focus();
     }
@@ -4620,9 +5275,10 @@ document.addEventListener("keydown", (event) => {
     $("menu").focus();
   }
   if (!(event.ctrlKey || event.metaKey)) return;
-  if (event.key.toLowerCase() === "n") { event.preventDefault(); if (!event.repeat) void newChat(true); }
+  if (event.key.toLowerCase() === "n") { event.preventDefault(); workbench.exitBrowserFullscreen(); if (!event.repeat) void newChat(true); }
   if (event.key.toLowerCase() === "k") {
     event.preventDefault();
+    workbench.exitBrowserFullscreen();
     if (getComputedStyle($("menu")).display !== "none" && !$("sidebar").classList.contains("open")) $("menu").click();
     $("search").focus();
     $("search").select();
@@ -4676,12 +5332,12 @@ document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) === Boolean(state.boot?.defaults.enterToSend)) return;
   const target = event.target instanceof Element ? event.target : document.activeElement;
   const inPrompt = target === $("prompt");
-  if (document.querySelector("dialog[open], details.session-menu[open], [role=dialog]:not([hidden])") ||
+  if (document.querySelector("dialog[open], details.session-menu[open], details.artifact-menu[open], [role=dialog]:not([hidden])") ||
       transientMenus.some(menu => menu.open) || $("sidebar").classList.contains("open")) return;
   if (!inPrompt && (target.isContentEditable || target.closest(
-    "input, textarea, select, button, a, summary, form, menu, [role=button], [role=menu], [role=menuitem], [role=textbox], #workbench, #approval"
+    "input, textarea, select, button, a, summary, form, menu, [role=button], [role=menu], [role=menuitem], [role=textbox], #workbench, #activity-panel, #approval"
   ) || slash.open || mentions.range || $("approval").childElementCount ||
-    (innerWidth <= 1024 && !$("workbench").hidden))) return;
+    (innerWidth <= 1024 && (!$("workbench").hidden || !$("activity-panel").hidden)))) return;
   if (event.repeat) { event.preventDefault(); return; }
   syncDraft();
   if ($("send").disabled || (!$("prompt").value.trim() && (state.steer || !pendingAttachments().length))) return;
@@ -4692,7 +5348,7 @@ document.addEventListener("click", (event) => {
   for (const menu of transientMenus) {
     if (!event.composedPath().includes(menu)) menu.open = false;
   }
-  for (const menu of document.querySelectorAll("details.session-menu[open]")) {
+  for (const menu of document.querySelectorAll("details.session-menu[open], details.artifact-menu[open]")) {
     if (!event.composedPath().includes(menu)) menu.open = false;
   }
   if (!$("composer").contains(event.target)) {
@@ -4710,7 +5366,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice,
+const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
     openNote(id, name) {
       if (innerWidth <= 1024) $("workbench-close").click();
@@ -4720,7 +5376,7 @@ const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transient
   },
   syncProject: () => changeProject(),
   chat: {
-    stream,
+    stream, toolActivity, reasoningBlock,
     selection() {
       if (!providerRuntime() || state.session?.settings?.model) return;
       const provider = $("provider").value;

@@ -6,9 +6,9 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BROWSER_PARTITION, BrowserAgent, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
-  mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences, storedMcpOAuth,
-  normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
+  BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
+  isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences,
+  storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
   updateProviderProfile,
 } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
@@ -22,217 +22,278 @@ const AGENT_WORLD_ID = 1717;
 const AGENT_DEFAULT_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 
 /**
- * The workbench's embedded browser: one WebContentsView layered over the app
- * renderer, in its own in-memory session, with no Node integration and no app
- * preload. The renderer drives it only through the validated IPC handlers
+ * The workbench's embedded browser: a BrowserPool of WebContentsViews layered
+ * over the app renderer, all in one in-memory session behind one proxy, with
+ * no Node integration and no app preload. Only the active slot is ever
+ * visible. The renderer drives it only through the validated IPC handlers
  * registered here. See src/desktop/WORKBENCH_CONTRACT.md.
  *
- * A native Penguin run can drive the same view through the returned
- * BrowserAgent (src/desktop/BROWSER_AGENT_CONTRACT.md). It never gets a
- * second browser, arbitrary script execution or the app's IPC.
+ * Native Penguin runs drive a slot each through the returned BrowserPool
+ * (src/desktop/BROWSER_AGENT_CONTRACT.md). They never get arbitrary script
+ * execution or the app's IPC.
  */
-function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
+async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins, previewOrigin }) {
   const browserSession = session.fromPartition(BROWSER_PARTITION);
+  const proxy = await browserProxy({ blockedOrigins, previewOrigin });
+  window.once("closed", () => proxy.close());
+  // Apply before creating any view, including the first sign-in page. Keep
+  // cookies and storage in the same partition and drop old pooled sockets.
+  await browserSession.setProxy({ mode: "fixed_servers", proxyRules: `socks5://127.0.0.1:${proxy.port}`, proxyBypassRules: "<-loopback>" });
+  await browserSession.closeAllConnections();
   browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
   browserSession.setPermissionCheckHandler(() => false);
   browserSession.setDevicePermissionHandler(() => false);
   const refuseDownload = (event) => event.preventDefault();
   browserSession.on("will-download", refuseDownload);
-  browserSession.webRequest.onBeforeRequest((details, done) =>
-    done({ cancel: !isAllowedBrowserRequest(details.url, blockedOrigins()) }));
+  // The request hook is session-wide: a blocked main-frame load is reported to
+  // the slot whose WebContents made it, never to whichever slot is shown.
+  const slotsByWebContentsId = new Map();
+  browserSession.webRequest.onBeforeRequest((details, done) => {
+    if (!isAllowedBrowserRequest(details.url, blockedOrigins())) return done({ cancel: true });
+    void proxy.network.allowsRequest(new URL(details.url)).then(allowed => {
+      if (!allowed && details.resourceType === "mainFrame") slotsByWebContentsId.get(details.webContentsId)?.(details.url);
+      done({ cancel: !allowed });
+    }, () => done({ cancel: true }));
+  });
 
-  let view;
-  let visible = false;
   let requested; // last validated bounds, CSS px relative to the renderer viewport
-  let lastError = null;
-  let httpStatus = null; // HTTP status of the last committed main-frame navigation
-  let agent; // BrowserAgent, created below
-  const web = () => (view && !view.webContents.isDestroyed() ? view.webContents : undefined);
   const allowed = (url) => isAllowedBrowserUrl(url, blockedOrigins());
-  const state = () => {
-    const contents = web();
+
+  /** One slot's view, created lazily, with the same isolation for every slot. */
+  const createSlot = ({ id, onChange, isVisible, isActive }) => {
+    let view;
+    let lastError = null;
+    let httpStatus = null; // HTTP status of the last committed main-frame navigation
+    let contentsId;
+    let destroyed = false;
+    const web = () => (view && !view.webContents.isDestroyed() ? view.webContents : undefined);
+    const slotState = () => {
+      const contents = web();
+      return {
+        url: contents?.getURL() ?? "",
+        title: contents?.getTitle() ?? "",
+        loading: contents?.isLoading() ?? false,
+        canGoBack: contents?.navigationHistory.canGoBack() ?? false,
+        canGoForward: contents?.navigationHistory.canGoForward() ?? false,
+        error: lastError,
+        httpStatus,
+      };
+    };
+    // The active slot follows the renderer's bounds; background slots keep a
+    // default viewport so their pages still lay out for the agent.
+    const layout = () => {
+      if (!view || window.isDestroyed()) return;
+      if (!requested || !isActive()) { view.setBounds(AGENT_DEFAULT_BOUNDS); return; }
+      const [width, height] = window.getContentSize();
+      view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
+    };
+    const blocked = (url) => {
+      lastError = { kind: "blocked", code: null, description: "Address blocked. To allow a local development server, enter its URL in the Browser address bar.", url: String(url).slice(0, 2048) };
+      onChange();
+    };
+    const ensureView = () => {
+      if (destroyed || window.isDestroyed()) throw new Error("The workbench browser was closed.");
+      if (web()) return web();
+      if (view) {
+        if (contentsId !== undefined) {
+          slotsByWebContentsId.delete(contentsId);
+          contentsId = undefined;
+        }
+        window.contentView.removeChildView(view);
+        view = undefined;
+      }
+      view = new WebContentsView({
+        webPreferences: {
+          partition: BROWSER_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false,
+          nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false, webviewTag: false, webSecurity: true,
+          allowRunningInsecureContent: false, experimentalFeatures: false, navigateOnDragDrop: false,
+          safeDialogs: true, spellcheck: false,
+        },
+      });
+      view.setBackgroundColor("#ffffff");
+      view.setVisible(isVisible());
+      window.contentView.addChildView(view);
+      const contents = view.webContents;
+      const registeredId = contents.id;
+      contentsId = registeredId;
+      slotsByWebContentsId.set(registeredId, blocked);
+      contents.once("destroyed", () => {
+        if (slotsByWebContentsId.get(registeredId) === blocked) slotsByWebContentsId.delete(registeredId);
+      });
+      contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      // Popups and target=_blank links never create windows; allowed URLs open
+      // in this view and nothing can reach the app renderer.
+      contents.setWindowOpenHandler(({ url }) => {
+        if (allowed(url)) { lastError = null; contents.loadURL(url).catch(() => {}); }
+        else blocked(url);
+        return { action: "deny" };
+      });
+      contents.on("will-navigate", (event) => { if (!allowed(event.url)) { event.preventDefault(); blocked(event.url); } });
+      contents.on("will-redirect", (event) => { if (event.isMainFrame && !allowed(event.url)) { event.preventDefault(); blocked(event.url); } });
+      contents.on("will-prevent-unload", (event) => event.preventDefault());
+      contents.on("did-start-navigation", (event) => {
+        if (!event.isMainFrame) return;
+        if (!event.isSameDocument) { lastError = null; httpStatus = null; }
+        onChange();
+      });
+      contents.on("did-navigate", (_event, _url, code) => { httpStatus = Number.isInteger(code) && code > 0 ? code : null; });
+      for (const name of ["did-start-loading", "did-stop-loading", "did-navigate", "did-navigate-in-page", "page-title-updated"]) {
+        contents.on(name, onChange);
+      }
+      contents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+        if (!isMainFrame || code === -3) return; // -3: aborted by a newer navigation
+        if (code === -20 && lastError?.kind === "blocked") return;
+        lastError = { kind: "load", code, description, url };
+        onChange();
+      });
+      contents.on("render-process-gone", (_event, details) => {
+        lastError = { kind: "crashed", code: null, description: `The page stopped (${details.reason}).`, url: contents.getURL() };
+        onChange();
+      });
+      layout();
+      return contents;
+    };
+    const page = {
+      state: () => ({ ...slotState(), visible: isVisible() && Boolean(requested) }),
+      load(url) {
+        const contents = ensureView();
+        lastError = null;
+        httpStatus = null;
+        onChange();
+        // Rejects with { errno, code } on failure (e.g. -102 ERR_CONNECTION_REFUSED);
+        // did-fail-load records the same failure as lastError for browserState.
+        return contents.loadURL(url).catch((error) => {
+          if (!lastError && typeof error?.errno === "number" && error.errno !== -3) {
+            lastError = { kind: "load", code: error.errno, description: String(error.code ?? "Load failed"), url: String(url).slice(0, 2048) };
+            onChange();
+          }
+          throw error;
+        });
+      },
+      history(direction) {
+        const contents = ensureView();
+        if (direction === "reload") { if (contents.getURL()) { lastError = null; contents.reload(); } }
+        else if (direction === "back" && contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+        else if (direction === "forward" && contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+      },
+      stop() { web()?.stop(); },
+      async evaluate(source) {
+        const contents = web();
+        if (!contents || !contents.getURL()) throw new Error("The browser has no page yet. Use browserNavigate first.");
+        return contents.executeJavaScriptInIsolatedWorld(AGENT_WORLD_ID, [{ code: source }], false);
+      },
+      async click(x, y) {
+        const contents = web();
+        if (!contents) throw new Error("The browser has no page yet.");
+        const point = { x: Math.round(x), y: Math.round(y) };
+        contents.sendInputEvent({ type: "mouseMove", ...point });
+        contents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
+        contents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
+      },
+      async pressEnter() {
+        const contents = web();
+        if (!contents) throw new Error("The browser has no page yet.");
+        contents.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
+        contents.sendInputEvent({ type: "char", keyCode: "\r" });
+        contents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
+      },
+      blockedOrigins: () => blockedOrigins(),
+      // Pixels of the view the user sees; never a second browser or an offscreen copy.
+      async capture() {
+        const contents = web();
+        if (!contents || !contents.getURL()) throw new Error("The browser has no page yet.");
+        const image = await contents.capturePage();
+        if (image.isEmpty()) throw new Error("The browser returned an empty capture.");
+        const { width, height } = image.getSize();
+        return {
+          width, height,
+          encode: (w, h, quality) => (w === width && h === height ? image : image.resize({ width: w, height: h, quality: "good" }))
+            .toJPEG(quality),
+        };
+      },
+    };
     return {
-      visible,
-      url: contents?.getURL() ?? "",
-      title: contents?.getTitle() ?? "",
-      loading: contents?.isLoading() ?? false,
-      canGoBack: contents?.navigationHistory.canGoBack() ?? false,
-      canGoForward: contents?.navigationHistory.canGoForward() ?? false,
-      error: lastError,
-      httpStatus,
-      agent: agent?.agentState() ?? null,
+      id,
+      page,
+      getState: slotState,
+      ensureView() { ensureView(); },
+      setVisible(value) { view?.setVisible(Boolean(value)); },
+      layout,
+      async navigate(input) {
+        const url = normalizeBrowserUrl(input);
+        if (!allowed(url)) throw new Error("This address cannot be opened in the workbench browser.");
+        await proxy.network.userNavigation(new URL(url), async ({ host, address, port }) => {
+          if (port === proxy.port || destroyed || window.isDestroyed()) return false;
+          const { response } = await dialog.showMessageBox(window, {
+            type: "warning", buttons: ["Cancel", "Allow for this window"], defaultId: 0, cancelId: 0,
+            message: "Allow this local development target?",
+            detail: `Host: ${host}\nAddress: ${address}\nPort: ${port}\n\nPages and the agent in this browser can contact this exact target until the window closes. Only allow a service you trust.`,
+          });
+          return response === 1;
+        });
+        if (destroyed || window.isDestroyed()) return;
+        const contents = ensureView();
+        lastError = null;
+        contents.loadURL(url).catch(() => {}); // failures arrive as did-fail-load
+      },
+      back() {
+        const contents = web();
+        if (contents?.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+      },
+      forward() {
+        const contents = web();
+        if (contents?.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+      },
+      reload() {
+        const contents = web();
+        if (contents?.getURL()) { lastError = null; contents.reload(); }
+      },
+      destroy() {
+        destroyed = true;
+        if (contentsId !== undefined) {
+          slotsByWebContentsId.delete(contentsId);
+          contentsId = undefined;
+        }
+        const current = view;
+        view = undefined;
+        if (!current) return;
+        if (!window.isDestroyed()) window.contentView.removeChildView(current);
+        if (!current.webContents.isDestroyed()) current.webContents.close();
+      },
     };
   };
+
+  let pool;
   const emit = () => {
-    if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, state());
+    if (pool && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(`${BROWSER_CHANNEL}:state`, pool.getState());
   };
-  const layout = () => {
-    if (view && !requested && !visible) view.setBounds(AGENT_DEFAULT_BOUNDS);
-    if (!view || !requested || window.isDestroyed()) return;
-    const [width, height] = window.getContentSize();
-    view.setBounds(normalizeBrowserBounds(requested, window.webContents.getZoomFactor(), { width, height }));
-  };
-  const blocked = (url) => {
-    lastError = { kind: "blocked", code: null, description: "This address cannot be opened in the workbench browser.", url: String(url).slice(0, 2048) };
-    emit();
-  };
-  const ensureView = () => {
-    if (web()) return web();
-    view = new WebContentsView({
-      webPreferences: {
-        partition: BROWSER_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false,
-        nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false, webviewTag: false, webSecurity: true,
-        allowRunningInsecureContent: false, experimentalFeatures: false, navigateOnDragDrop: false,
-        safeDialogs: true, spellcheck: false,
-      },
-    });
-    view.setBackgroundColor("#ffffff");
-    view.setVisible(visible);
-    window.contentView.addChildView(view);
-    const contents = view.webContents;
-    // Popups and target=_blank links never create windows; allowed URLs open
-    // in this view and nothing can reach the app renderer.
-    contents.setWindowOpenHandler(({ url }) => {
-      if (allowed(url)) { lastError = null; contents.loadURL(url).catch(() => {}); }
-      else blocked(url);
-      return { action: "deny" };
-    });
-    contents.on("will-navigate", (event) => { if (!allowed(event.url)) { event.preventDefault(); blocked(event.url); } });
-    contents.on("will-redirect", (event) => { if (event.isMainFrame && !allowed(event.url)) { event.preventDefault(); blocked(event.url); } });
-    contents.on("will-prevent-unload", (event) => event.preventDefault());
-    contents.on("did-start-navigation", (event) => {
-      if (!event.isMainFrame) return;
-      if (!event.isSameDocument) { lastError = null; httpStatus = null; }
-      emit();
-    });
-    contents.on("did-navigate", (_event, _url, code) => { httpStatus = Number.isInteger(code) && code > 0 ? code : null; });
-    for (const name of ["did-start-loading", "did-stop-loading", "did-navigate", "did-navigate-in-page", "page-title-updated"]) {
-      contents.on(name, emit);
-    }
-    contents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
-      if (!isMainFrame || code === -3) return; // -3: aborted by a newer navigation
-      lastError = { kind: "load", code, description, url };
-      emit();
-    });
-    contents.on("render-process-gone", (_event, details) => {
-      lastError = { kind: "crashed", code: null, description: `The page stopped (${details.reason}).`, url: contents.getURL() };
-      emit();
-    });
-    layout();
-    return contents;
-  };
-  const setBounds = (bounds) => {
-    // Validate now so bad input fails the call, then keep the CSS-pixel value
-    // so zoom and window size are re-applied on every layout.
-    normalizeBrowserBounds(bounds, 1, { width: Number.MAX_SAFE_INTEGER, height: Number.MAX_SAFE_INTEGER });
-    requested = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
-    layout();
-  };
-  const hide = () => {
-    visible = false;
-    view?.setVisible(false);
-    emit();
-    return state();
+  pool = new BrowserPool({
+    createSlot,
+    onChange: emit,
+    setBounds(bounds) {
+      // Validate now so bad input fails the call, then keep the CSS-pixel value
+      // so zoom and window size are re-applied on every layout.
+      normalizeBrowserBounds(bounds, 1, { width: Number.MAX_SAFE_INTEGER, height: Number.MAX_SAFE_INTEGER });
+      requested = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+    },
+    hasBounds: () => Boolean(requested),
+  });
+  const slotId = (value) => {
+    if (typeof value !== "string" || value.length === 0 || value.length > 128) throw new Error("Choose a browser session.");
+    return value;
   };
   const handlers = {
-    show(bounds) {
-      if (bounds !== undefined) setBounds(bounds);
-      if (!requested) throw new Error("Set the browser bounds before showing it.");
-      ensureView();
-      visible = true;
-      view.setVisible(true);
-      layout();
-      emit();
-      return state();
-    },
-    hide,
-    "set-bounds"(bounds) { setBounds(bounds); },
-    navigate(input) {
-      const url = normalizeBrowserUrl(input);
-      if (!allowed(url)) throw new Error("This address cannot be opened in the workbench browser.");
-      const contents = ensureView();
-      lastError = null;
-      contents.loadURL(url).catch(() => {}); // failures arrive as did-fail-load
-      emit();
-      return state();
-    },
-    back() {
-      const contents = web();
-      if (contents?.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
-      return state();
-    },
-    forward() {
-      const contents = web();
-      if (contents?.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
-      return state();
-    },
-    reload() {
-      const contents = web();
-      if (contents?.getURL()) { lastError = null; contents.reload(); }
-      return state();
-    },
-    "get-state": () => state(),
+    show: (bounds) => pool.show(bounds),
+    hide: () => pool.hide(),
+    "set-bounds"(bounds) { pool.setBounds(bounds); },
+    navigate: (input) => pool.navigate(input),
+    back: () => pool.back(),
+    forward: () => pool.forward(),
+    reload: () => pool.reload(),
+    "get-state": () => pool.getState(),
+    select: (value) => pool.selectSlot(slotId(value)),
+    "close-slot": (value) => pool.closeSlot(slotId(value)),
   };
-  const page = {
-    state: () => ({ ...state(), visible: visible && Boolean(requested) }),
-    load(url) {
-      const contents = ensureView();
-      lastError = null;
-      httpStatus = null;
-      emit();
-      // Rejects with { errno, code } on failure (e.g. -102 ERR_CONNECTION_REFUSED);
-      // did-fail-load records the same failure as lastError for browserState.
-      return contents.loadURL(url).catch((error) => {
-        if (!lastError && typeof error?.errno === "number" && error.errno !== -3) {
-          lastError = { kind: "load", code: error.errno, description: String(error.code ?? "Load failed"), url: String(url).slice(0, 2048) };
-          emit();
-        }
-        throw error;
-      });
-    },
-    history(direction) {
-      const contents = ensureView();
-      if (direction === "reload") { if (contents.getURL()) { lastError = null; contents.reload(); } }
-      else if (direction === "back" && contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
-      else if (direction === "forward" && contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
-    },
-    stop() { web()?.stop(); },
-    async evaluate(source) {
-      const contents = web();
-      if (!contents || !contents.getURL()) throw new Error("The browser has no page yet. Use browserNavigate first.");
-      return contents.executeJavaScriptInIsolatedWorld(AGENT_WORLD_ID, [{ code: source }], false);
-    },
-    async click(x, y) {
-      const contents = web();
-      if (!contents) throw new Error("The browser has no page yet.");
-      const point = { x: Math.round(x), y: Math.round(y) };
-      contents.sendInputEvent({ type: "mouseMove", ...point });
-      contents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
-      contents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
-    },
-    async pressEnter() {
-      const contents = web();
-      if (!contents) throw new Error("The browser has no page yet.");
-      contents.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
-      contents.sendInputEvent({ type: "char", keyCode: "\r" });
-      contents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
-    },
-    blockedOrigins: () => blockedOrigins(),
-    // Pixels of the view the user sees; never a second browser or an offscreen copy.
-    async capture() {
-      const contents = web();
-      if (!contents || !contents.getURL()) throw new Error("The browser has no page yet.");
-      const image = await contents.capturePage();
-      if (image.isEmpty()) throw new Error("The browser returned an empty capture.");
-      const { width, height } = image.getSize();
-      return {
-        width, height,
-        encode: (w, h, quality) => (w === width && h === height ? image : image.resize({ width: w, height: h, quality: "good" }))
-          .toJPEG(quality),
-      };
-    },
-  };
-  agent = new BrowserAgent({ page, onChange: emit });
   const channels = Object.keys(handlers).map((name) => `${BROWSER_CHANNEL}:${name}`);
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`${BROWSER_CHANNEL}:${name}`, (event, ...args) => {
@@ -240,20 +301,21 @@ function createWorkbenchBrowser({ window, isTrusted, blockedOrigins }) {
       return handler(...args.slice(0, 1));
     });
   }
+  const layout = () => pool.layout();
   for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) window.on(name, layout);
   // A renderer reload or workspace switch removes the container the view was
   // aligned to; hide it until the new renderer shows it again.
+  const hide = () => pool.hide();
   window.webContents.on("did-start-navigation", (event) => { if (event.isMainFrame && !event.isSameDocument) hide(); });
   window.webContents.on("render-process-gone", hide);
   window.once("closed", () => {
     for (const channel of channels) ipcMain.removeHandler(channel);
     browserSession.removeListener("will-download", refuseDownload);
     browserSession.webRequest.onBeforeRequest(null);
-    const contents = web();
-    if (contents) contents.close();
-    view = undefined;
+    pool.destroyAll();
+    slotsByWebContentsId.clear();
   });
-  return { agent };
+  return { pool };
 }
 
 app.setName("Code Penguin");
@@ -378,6 +440,7 @@ else {
             theme: prefs.appearance?.theme ?? "system",
             accent: prefs.appearance?.accent ?? "green",
             systemColor: prefs.appearance?.systemColor ?? "penguin",
+            density: prefs.appearance?.density === "compact" ? "compact" : "normal",
             palette: normalizePalette(prefs.appearance?.palette),
           },
           ...(() => {
@@ -465,8 +528,14 @@ else {
           const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
           if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose"].includes(accent) ||
               !["penguin", "slate", "ocean", "sand"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
-          next.appearance = { theme, accent, systemColor,
-            palette: normalizePalette(update.palette ?? previous.palette) };
+          const density = update.density ?? previous.density ?? "normal";
+          if (!["normal", "compact"].includes(density)) throw new Error("Choose a supported density.");
+          const palette = normalizePalette(update.palette ?? previous.palette);
+          if (update.palette !== undefined && (!update.palette || typeof update.palette !== "object" ||
+              Array.isArray(update.palette) || Object.keys(update.palette).length !== Object.keys(palette).length)) {
+            throw new Error("Use six-digit HEX colors for the custom palette.");
+          }
+          next.appearance = { theme, accent, systemColor, density, palette };
         } else if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
           next.projects ??= [];
           if (update.kind === "projectCreate" || update.kind === "projectUpdate") {
@@ -625,11 +694,35 @@ else {
             const catalogId = update.catalogId === undefined ? servers[name]?.catalogId : field(update.catalogId, 63);
             if (catalogId && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(catalogId)) throw new Error("Choose a valid MCP catalog ID.");
             if (catalogId) serverConfig.catalogId = catalogId;
-            if (update.shareWithAntigravity === "on") {
-              if (transport !== "http" || new URL(url).protocol !== "https:") {
-                throw new Error("Sharing with Antigravity requires an HTTPS MCP endpoint.");
+            // Shared ACP runtimes: an explicit `shareWithRuntimes` list wins; otherwise the
+            // per-runtime checkboxes, keeping an earlier OpenCode choice the form did not show.
+            const shareable = ["antigravity", "opencode"];
+            const requested = update.shareWithRuntimes !== undefined
+              ? (Array.isArray(update.shareWithRuntimes) ? update.shareWithRuntimes : String(update.shareWithRuntimes).split(","))
+                .map((item) => String(item).trim()).filter(Boolean)
+              : [
+                ...(update.shareWithAntigravity === "on" ? ["antigravity"] : []),
+                ...(update.shareWithOpenCode === "on" || (update.shareWithOpenCode === undefined &&
+                  servers[name]?.shareWithRuntimes?.includes?.("opencode") && (transport === "stdio"
+                    ? servers[name]?.transport === "stdio" && servers[name]?.command === command
+                    : servers[name]?.url === url)) ? ["opencode"] : []),
+              ];
+            if (requested.some((item) => !shareable.includes(item))) throw new Error("Choose Antigravity or OpenCode to share this server with.");
+            const shareWith = shareable.filter((item) => requested.includes(item));
+            if (shareWith.length) {
+              if (isReservedOrchestratorName(name)) {
+                throw new Error("This server name is reserved and cannot be shared with another runtime.");
               }
-              serverConfig.shareWithAntigravity = true;
+              // Remote servers must use HTTPS; local (stdio) servers are reached
+              // through the desktop's per-run loopback proxy (src/desktop/stdio-mcp-proxy.ts).
+              const shareableLocal = transport === "stdio" && Boolean(command?.trim());
+              if (!shareableLocal && (transport !== "http" || new URL(url).protocol !== "https:")) {
+                throw new Error(shareWith.length === 1 && shareWith[0] === "antigravity"
+                  ? "Sharing with Antigravity requires an HTTPS MCP endpoint or a local MCP server."
+                  : "Sharing with another runtime requires an HTTPS MCP endpoint or a local MCP server.");
+              }
+              if (shareWith.includes("antigravity")) serverConfig.shareWithAntigravity = true;
+              serverConfig.shareWithRuntimes = shareWith;
             }
             const authType = transport === "http" ? field(update.authType) : "";
             const authHeaderName = authType === "header" ? field(update.authHeaderName, 100) : "";
@@ -775,8 +868,8 @@ else {
       desktop = await startDesktop({
         cwd: workspace,
         preferences,
-        // Native runs drive the workbench browser through this agent.
-        browser: () => workbenchBrowser?.agent,
+        // Native runs drive the workbench browser through this pool, one slot per concurrent run.
+        browser: () => workbenchBrowser?.pool,
         async openWorkspaceFolder(directory) {
           const error = await shell.openPath(directory);
           if (error) throw new Error(error);
@@ -828,7 +921,8 @@ else {
     const fromWindow = (event) => event.sender === window.webContents &&
       event.senderFrame === window.webContents.mainFrame &&
       new URL(event.senderFrame.url).origin === localOrigin;
-    workbenchBrowser = createWorkbenchBrowser({
+    workbenchBrowser = await createWorkbenchBrowser({
+      previewOrigin: () => desktop?.workbench.previewOrigin(),
       window, isTrusted: fromWindow,
       // The embedded browser must never load the desktop's own API server.
       blockedOrigins: () => {

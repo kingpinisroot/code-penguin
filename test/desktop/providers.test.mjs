@@ -174,3 +174,46 @@ test("legacy manual gateway settings migrate without assuming a new request shap
   assert.deepEqual(prefs.defaults, { provider: profile.id, model: "old" });
   assert.equal(migrateProviderPreferences(prefs), false);
 });
+
+test("per-model maxTokens is validated, saved, kept by refresh and edits, cleared, and sent", async (t) => {
+  const observed = [];
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    if (new URL(url).pathname === "/v1/models") return Response.json({ data: [{ id: "model-a" }, { id: "model-b" }] });
+    observed.push(JSON.parse(request.body));
+    return Response.json({ choices: [{ message: { content: "OK" } }] });
+  });
+  const profile = { id: "profile-budget", label: "Budget", baseUrl: "https://budget.local/v1", models: ["model-a"] };
+  for (const invalid of ["0", "-1", "12abc", "1.5", "1e3", "NaN", "Infinity", "1000001", 0, 2.5, [4096], { max: 4096 }]) {
+    assert.throws(() => updateModelPreferences(profile, { model: "model-a", maxTokens: invalid }), /Max output tokens must be a whole number/);
+  }
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", maxTokens: " 4096 " });
+  assert.deepEqual(profile.modelPreferences, { "model-a": { maxTokens: 4096 } });
+  // Other preference updates keep the saved budget.
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", name: "Model A" });
+  assert.deepEqual(modelPreference(profile, "model-a"), { name: "Model A", maxTokens: 4096 });
+  Object.assign(profile, await refreshProviderModelList(profile));
+  assert.deepEqual(profile.models, ["model-a", "model-b"]);
+  assert.equal(modelPreference(profile, "model-a")?.maxTokens, 4096);
+  const credentials = { encrypt: (value) => value, decrypt: (value) => value };
+  const edited = updateProviderProfile({ id: profile.id, label: "Budget gateway", baseUrl: profile.baseUrl, models: "model-a\nmodel-b" },
+    profile, credentials);
+  assert.equal(modelPreference(edited, "model-a")?.maxTokens, 4096);
+  const movedEndpoint = updateProviderProfile({ id: profile.id, label: "Moved", baseUrl: "https://other.local/v1", models: "model-a\nmodel-b" },
+    profile, credentials);
+  assert.equal(modelPreference(movedEndpoint, "model-a")?.name, "Model A");
+  assert.equal(modelPreference(movedEndpoint, "model-a")?.maxTokens, undefined);
+
+  const { provider } = await desktopTarget(profile, "model-a").resolve();
+  const messages = [{ role: "user", content: "Hello" }];
+  await provider.chat({ messages });
+  assert.equal(observed.at(-1).max_tokens, 4096);
+  await provider.chat({ messages, model: "model-b" });
+  assert.ok(!Object.hasOwn(observed.at(-1), "max_tokens"));
+  await provider.chat({ messages, maxTokens: 99 });
+  assert.equal(observed.at(-1).max_tokens, 99);
+
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", name: "Model A", maxTokens: "" });
+  assert.deepEqual(modelPreference(profile, "model-a"), { name: "Model A" });
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", maxTokens: "1000000" });
+  assert.equal(modelPreference(profile, "model-a")?.maxTokens, 1_000_000);
+});

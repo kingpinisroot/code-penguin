@@ -2,8 +2,10 @@
 
 Code Penguin is a Linux/Ubuntu x64 agent-harness CLI (Node.js ≥ 20) that takes
 the most useful ideas from existing harnesses and keeps them in one
-dependency-light product. This document describes the shipped v0.1 design; see
-[ARCHITECTURE.md](ARCHITECTURE.md) for module contracts and testing.
+dependency-light product. This document records the v0.1 design rationale;
+later releases extended it. The sandbox sections below describe the current
+shipped design; see [SANDBOX.md](SANDBOX.md) for the full isolation contract
+and [ARCHITECTURE.md](ARCHITECTURE.md) for module contracts and testing.
 
 ## Product pillars
 
@@ -20,10 +22,18 @@ dependency-light product. This document describes the shipped v0.1 design; see
 5. **Installable and offline-friendly.** One bundled JS artifact, user-local
    installer, deterministic release archive, no runtime npm dependencies.
 
-The safety boundary is deliberately documented, not overstated: shell commands
-are not OS-sandboxed in v0.1, and the dangerous-command denylist is a
-best-effort guard, not a substitute for a VM/container when running untrusted
-code.
+The safety boundary is deliberately documented, not overstated. In the
+protected modes (`read-only`, `workspace-write`) shell commands, hooks and
+stdio MCP servers run under Bubblewrap: separate user, mount, PID, IPC, UTS
+and cgroup namespaces, a read-only system, the project mounted at `/workspace`
+(writable only in `workspace-write`), a minimal environment, a seccomp filter,
+and no network unless `sandbox.network=host`. If Bubblewrap is unavailable the
+command fails; it never falls back to the host. Mode `off` (Full Access) runs
+commands on the host with the account's permissions. Built-in file tools run in
+the application with path confinement, deny rules and symlink checks. The
+kernel is shared with the host, and the dangerous-command denylist is a
+best-effort guard, so a VM or container is still the right boundary for code
+you do not trust at all. See [SANDBOX.md](SANDBOX.md).
 
 ## What was adopted, and from where
 
@@ -35,7 +45,7 @@ code.
 | Aider: precise edit formats | strict `editFile` and patch context matching; no fuzzy edits |
 | OpenHands/SWE-agent: small, well-specified tools | eight focused tools with JSON schemas, bounded output, deterministic tests |
 | Goose/opencode: provider variety and local models | provider registry plus configurable base URLs; no hard-coded vendor lock-in |
-| Antigravity reference: MCP/browser-first agent IDE | MCP tools are first-class loop tools; commands inherit the process environment; CLI remains the portable core |
+| Antigravity reference: MCP/browser-first agent IDE | MCP tools are first-class loop tools; sandboxed commands start from a minimal environment; CLI remains the portable core |
 
 ## Shipped modules
 
@@ -46,7 +56,7 @@ code.
 | `src/llm/` | Normalized messages/tool calls, OpenAI-compatible and Anthropic providers |
 | `src/tools/` | bash, read, write, strict edit, apply_patch, glob, grep, list_files |
 | `src/permissions/` | allow/ask/deny rules, modes, best-effort shell classification |
-| `src/sandbox/` | path confinement, denied paths, environment scrubbing |
+| `src/sandbox/` | Bubblewrap process isolation, seccomp, network policy, path confinement, denied paths, environment scrubbing |
 | `src/sessions/` | JSONL transcripts, resume/list/export/delete, secret redaction |
 | `src/checkpoints/` | explicit snapshot and confirmed rewind |
 | `src/memory/` | project/user instruction files |
@@ -59,8 +69,9 @@ code.
 
 ## Deliberate v0.1 non-goals / roadmap
 
-These appeared in research but are not shipped, and must not be advertised as
-working: OS-level shell sandboxing (bwrap/Landlock), streaming token display,
+These appeared in research but were not shipped in v0.1 (OS-level shell
+sandboxing with Bubblewrap has shipped since; see [SANDBOX.md](SANDBOX.md)):
+streaming token display,
 web fetch/search tools, a repository map, automatic git commits, reusable
 Markdown skills/custom slash commands, JS plugins, session forking, and
 conversation-wide cost dashboards. They are reasonable next milestones; the

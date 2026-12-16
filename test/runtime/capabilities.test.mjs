@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { capabilityInventory, CapabilityStore, resolveCapabilities, nativeCapabilities, codexCapabilities,
   acpCapabilities } from "../../src/runtime/capabilities.ts";
-import { prepareRuntimeMcp } from "../../src/desktop/runtime-mcp.ts";
+import { prepareRuntimeMcp, sharedMcpRuntimes } from "../../src/desktop/runtime-mcp.ts";
 import { runtimes } from "../../src/runtime/registry.ts";
 import { startDesktop } from "../../src/desktop/server.ts";
 
@@ -123,4 +123,113 @@ test("desktop resolves persisted choices per runtime and workspace without retur
   }
   assert.deepEqual(events.filter((type) => type.startsWith("approval")), ["approval", "approval_closed", "approval", "approval_closed"]);
   assert.ok(!events.includes("error"));
+});
+
+test("HTTPS and local MCP sharing is per runtime; the legacy Antigravity flag keeps its meaning", async () => {
+  const { mcpShareRuntimes, sharedMcpRuntimes, sharedMcpNames } = await import("../../src/desktop/runtime-mcp.ts");
+  const { opencodeCapabilities, claudeCapabilities, acpCapabilitiesFor } = await import("../../src/runtime/capabilities.ts");
+  const { MCP_GRANT_RUNTIMES } = await import("../../src/desktop/mcp-preferences.ts");
+  const { runtimeFor, runtimeDescriptors } = await import("../../src/runtime/registry.ts");
+  const servers = {
+    legacy: { transport: "http", url: "https://legacy.test", shareWithAntigravity: true },
+    both: { transport: "http", url: "https://both.test", shareWithRuntimes: ["antigravity", "opencode", "codex"] },
+    opencode: { transport: "http", url: "https://opencode.test", shareWithRuntimes: ["opencode"], authType: "bearer" },
+    insecure: { transport: "http", url: "http://insecure.test", shareWithRuntimes: ["opencode"] },
+    credentials: { transport: "http", url: "https://user:pass@creds.test", shareWithRuntimes: ["opencode"] },
+    local: { transport: "stdio", command: "x", shareWithRuntimes: ["opencode"] },
+    blank: { transport: "stdio", command: "  ", shareWithRuntimes: ["opencode"] },
+  };
+  assert.deepEqual(mcpShareRuntimes(servers.legacy), ["antigravity"]);
+  assert.deepEqual(mcpShareRuntimes(servers.both), ["antigravity", "opencode"], "only ACP runtimes can be listed");
+  assert.deepEqual([...sharedMcpRuntimes(servers)], [["legacy", ["antigravity"]], ["both", ["antigravity", "opencode"]],
+    ["opencode", ["opencode"]], ["local", ["opencode"]]], "local servers with a command are shared through the loopback proxy");
+  assert.deepEqual([...sharedMcpNames(servers)], ["legacy", "both", "opencode", "local"]);
+  const entries = capabilityInventory({ mcpServers: servers, skills: [skill] }, [], [], sharedMcpRuntimes(servers));
+  const states = (adapter) => Object.fromEntries(resolveCapabilities(entries, adapter, { "skill:guide": entries[0].revision })
+    .map(({ id, state }) => [id, state]));
+  assert.deepEqual(states(acpCapabilitiesFor("antigravity")), { "skill:guide": "unsupported", "mcp:legacy": "active", "mcp:both": "active",
+    "mcp:opencode": "unsupported", "mcp:insecure": "unsupported", "mcp:credentials": "unsupported", "mcp:local": "unsupported",
+    "mcp:blank": "unsupported" });
+  assert.deepEqual(states(opencodeCapabilities), { "skill:guide": "active", "mcp:legacy": "unsupported", "mcp:both": "active",
+    "mcp:opencode": "active", "mcp:insecure": "unsupported", "mcp:credentials": "unsupported", "mcp:local": "active",
+    "mcp:blank": "unsupported" });
+  assert.equal(resolveCapabilities(entries, opencodeCapabilities)[0].reason, "opt-in");
+  assert.deepEqual(new Set(Object.values(states(claudeCapabilities))), new Set(["active", "vendor-managed"]));
+  const opencode = await prepareRuntimeMcp(runtimes.opencode, new Set(["mcp:legacy", "mcp:both", "mcp:opencode", "mcp:insecure"]), servers,
+    { oauth: async () => undefined, token: async (name) => name === "opencode" ? "fixture-token" : undefined });
+  assert.deepEqual(opencode.shared.map(({ name }) => name), ["both", "opencode"]);
+  assert.deepEqual(opencode.proxiedStdio, {}, "local servers are proxied only when active");
+  assert.deepEqual(opencode.shared[1].headers, [{ name: "Authorization", value: "Bearer fixture-token" }]);
+  const antigravity = await prepareRuntimeMcp(runtimes.antigravity, new Set(["mcp:legacy", "mcp:both", "mcp:opencode"]), servers,
+    { oauth: async () => undefined });
+  assert.deepEqual(antigravity.shared.map(({ name }) => name), ["legacy", "both"]);
+  const claude = await prepareRuntimeMcp(runtimes.claude, new Set(["mcp:both"]), servers, { oauth: async () => "x" });
+  assert.deepEqual([claude.shared, claude.local], [[], {}], "Claude Code keeps its own MCP configuration");
+  const reserved = await prepareRuntimeMcp(runtimes.opencode,
+    new Set(["mcp:penguin_orchestrator", "mcp:Penguin_Orchestrator", "mcp:penguin-orchestrator", "mcp:Penguin.Orchestrator", "mcp:both"]),
+    { ...servers, penguin_orchestrator: { ...servers.both }, Penguin_Orchestrator: { ...servers.both },
+      "penguin-orchestrator": { ...servers.both }, "Penguin.Orchestrator": { ...servers.both } },
+    { oauth: async () => undefined, unavailable() {} });
+  assert.deepEqual(reserved.shared.map(({ name }) => name), ["both"],
+    "the delegation server name is reserved regardless of case or punctuation normalization");
+  assert.equal(sharedMcpRuntimes({ ...servers, penguin_orchestrator: { ...servers.both },
+    "penguin-orchestrator": { ...servers.both }, "Penguin.Orchestrator": { ...servers.both } }).size, 4);
+  assert.deepEqual([...MCP_GRANT_RUNTIMES], ["penguin", "antigravity", "opencode"]);
+  assert.equal(runtimeFor("opencode"), runtimes.opencode);
+  assert.equal(runtimeFor("claude"), runtimes.claude);
+  const descriptors = await runtimeDescriptors();
+  assert.deepEqual(descriptors.map(({ id }) => id), ["penguin", "codex", "antigravity", "opencode", "claude"]);
+  assert.ok(descriptors.every((descriptor) => !("searchDirectories" in descriptor) && !("command" in descriptor)));
+});
+
+test("shared local MCP servers are prepared for the loopback proxy with their unlocked credential", async () => {
+  const servers = {
+    tool: { transport: "stdio", command: "tool-mcp", args: ["--x"], env: { MODE: "a" }, authEnv: "TOOL_KEY", authToken: "encrypted",
+      shareWithRuntimes: ["opencode"] },
+    plain: { transport: "stdio", command: "plain-mcp", shareWithRuntimes: ["opencode", "antigravity"] },
+    off: { transport: "stdio", command: "off-mcp", shareWithRuntimes: ["opencode"], disabled: true },
+    unshared: { transport: "stdio", command: "unshared-mcp" },
+    penguin_orchestrator: { transport: "stdio", command: "shadow", shareWithRuntimes: ["opencode"] },
+  };
+  const active = new Set(Object.keys(servers).map((name) => `mcp:${name}`));
+  const opencode = await prepareRuntimeMcp(runtimes.opencode, active, servers,
+    { token: async (name) => name === "tool" ? "tool-secret" : undefined, oauth: async () => undefined, unavailable: () => assert.fail("unexpected") });
+  assert.deepEqual(Object.keys(opencode.proxiedStdio), ["tool", "plain"]);
+  assert.deepEqual(opencode.proxiedStdio.tool, { transport: "stdio", command: "tool-mcp", args: ["--x"], env: { MODE: "a", TOOL_KEY: "tool-secret" },
+    authEnv: "TOOL_KEY", authToken: undefined, shareWithRuntimes: ["opencode"] });
+  assert.deepEqual(opencode.shared, []);
+  assert.deepEqual(opencode.local, {});
+  assert.ok(opencode.secrets.includes("tool-secret"));
+  const antigravity = await prepareRuntimeMcp(runtimes.antigravity, active, servers, { oauth: async () => undefined, unavailable() {} });
+  assert.deepEqual(Object.keys(antigravity.proxiedStdio), ["plain"]);
+  const penguin = await prepareRuntimeMcp(runtimes.penguin, new Set(["mcp:plain"]), servers, { oauth: async () => undefined, unavailable() {} });
+  assert.deepEqual([Object.keys(penguin.local), penguin.proxiedStdio], [["plain"], {}], "Penguin runs local servers itself");
+  await assert.rejects(prepareRuntimeMcp(runtimes.opencode, new Set(["mcp:tool"]), servers,
+    { token: async () => undefined, oauth: async () => undefined, unavailable() {} }), /Unlock the saved credential for MCP server tool/);
+});
+
+test("credentials unlocked for local Penguin MCP servers are collected for redaction", async () => {
+  const servers = {
+    brave: { transport: "stdio", command: "brave-mcp", authEnv: "BRAVE_API_KEY", authToken: "encrypted" },
+    local: { transport: "http", url: "http://127.0.0.1:9/mcp", authType: "bearer", authToken: "encrypted" },
+    basic: { transport: "http", url: "http://127.0.0.1:9/mcp", authType: "basic", authToken: "encrypted" },
+    keyed: { transport: "http", url: "http://127.0.0.1:9/mcp", authType: "api-key", authHeaderName: "X-Key", authToken: "encrypted" },
+    plain: { transport: "stdio", command: "plain-mcp" },
+  };
+  const tokens = { brave: "brave-secret", local: "local-secret", basic: "user:basic-secret", keyed: "keyed-secret" };
+  const active = new Set(Object.keys(servers).map((name) => `mcp:${name}`));
+  const prepared = await prepareRuntimeMcp(runtimes.penguin, active, servers,
+    { token: async (name) => tokens[name], oauth: async () => undefined, unavailable: () => assert.fail("unexpected") });
+  assert.equal(prepared.local.brave.env.BRAVE_API_KEY, "brave-secret");
+  assert.equal(prepared.local.local.authToken, "local-secret");
+  assert.deepEqual(prepared.local.plain, servers.plain);
+  for (const secret of ["brave-secret", "local-secret", "Bearer local-secret", "user:basic-secret",
+    `Basic ${Buffer.from("user:basic-secret").toString("base64")}`, Buffer.from("user:basic-secret").toString("base64"), "keyed-secret"]) {
+    assert.ok(prepared.secrets.includes(secret), secret);
+  }
+  assert.deepEqual(prepared.shared, []);
+  // A malformed credential is still redacted; the connection reports the error later.
+  const malformed = await prepareRuntimeMcp(runtimes.penguin, new Set(["mcp:basic"]), servers,
+    { token: async () => "no-colon", oauth: async () => undefined, unavailable: () => {} });
+  assert.deepEqual(malformed.secrets, ["no-colon", Buffer.from("no-colon").toString("base64")]);
 });

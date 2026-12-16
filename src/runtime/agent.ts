@@ -3,8 +3,9 @@ import type { MainOptions } from "../cli.js";
 import type { SessionEvent } from "../sessions/index.js";
 import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
+import type { RuntimeActivityDetails } from "../core/tool-display.js";
 
-export type RuntimeId = "penguin" | "codex" | "antigravity";
+export type RuntimeId = "penguin" | "codex" | "antigravity" | "opencode" | "claude";
 export type ExternalRuntimeId = Exclude<RuntimeId, "penguin">;
 /**
  * Permission scope handed to an external runtime. `full-access` removes the
@@ -87,6 +88,8 @@ export type RuntimeEvent =
   | { type: "activity"; id: string; name: string; status: string; output?: string;
       /** Shell command text and exit code, for command activities. */
       command?: string; exitCode?: number | null;
+      /** Structured item fields (web search query or opened page, MCP server/tool/arguments/result). */
+      details?: RuntimeActivityDetails;
       nativeEvent?: { type: string; data: unknown } }
   | { type: "configuration"; configuration: RuntimeConfiguration }
   | { type: "usage"; metadata: ResponseMetadata };
@@ -96,6 +99,27 @@ export interface RuntimeMcpHttpServer {
   name: string;
   url: string;
   headers: Array<{ name: string; value: string }>;
+}
+
+/**
+ * The desktop's loopback delegation endpoint for this turn (Streamable HTTP
+ * MCP). The bearer token is per run and revoked when the run ends; adapters
+ * pass it only in configuration the CLI reads, never in argv.
+ */
+export interface RuntimeOrchestratorMcp {
+  name: string;
+  url: string;
+  token: string;
+  toolNames: readonly string[];
+}
+
+/**
+ * Delegation tools served in process (Codex dynamic tools). Results are plain
+ * JSON values; failures throw with a message the model may read.
+ */
+export interface RuntimeOrchestrator {
+  capabilities(args: Record<string, unknown>): Promise<unknown>;
+  delegate(args: Record<string, unknown>, callId?: string): Promise<unknown>;
 }
 
 export interface RuntimeTurn {
@@ -113,6 +137,14 @@ export interface RuntimeTurn {
   prompt: string;
   attachments: SourceReference[];
   mcpServers?: RuntimeMcpHttpServer[];
+  /**
+   * Delegation for a top-level run only (src/desktop/orchestrator.ts). A
+   * delegated run never receives either field, which bounds delegation depth
+   * to one. Runtimes that load MCP servers use `orchestratorMcp`; Codex calls
+   * `orchestrator` directly.
+   */
+  orchestratorMcp?: RuntimeOrchestratorMcp;
+  orchestrator?: RuntimeOrchestrator;
   signal: AbortSignal;
   onThread(threadId: string): Promise<void>;
   onEvent(event: RuntimeEvent): void;
@@ -129,6 +161,8 @@ export interface RuntimeDescriptor {
   id: RuntimeId;
   label: string;
   command?: string;
+  /** Install directories searched after PATH and ~/.local/bin (relative to the home directory). */
+  searchDirectories?: readonly string[];
   loginCommand?: string;
   session: "local" | "vendor";
   modelSource: "provider" | "catalog" | "session";
@@ -198,6 +232,8 @@ export function defineRuntime(adapter: RuntimeDescriptor & {
   };
 }
 
+export const EXTERNAL_RUNTIME_IDS: readonly ExternalRuntimeId[] = Object.freeze(["codex", "antigravity", "opencode", "claude"]);
+
 export function isExternalRuntime(value: unknown): value is ExternalRuntimeId {
-  return value === "codex" || value === "antigravity";
+  return typeof value === "string" && (EXTERNAL_RUNTIME_IDS as readonly string[]).includes(value);
 }

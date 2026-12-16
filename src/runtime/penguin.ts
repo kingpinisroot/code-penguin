@@ -56,11 +56,21 @@ export const penguinRuntime = defineRuntime({
             turn.onEvent({ type: "activity", id: string(tool.id), name: string(tool.name ?? tool.tool),
               status: type === "tool_start" ? "in progress" : type === "tool_error" ? "failed" : "completed",
               nativeEvent: { type, data } });
+          } else if (type === "agent_started" || type === "agent_finished") {
+            // Routed like tool events so the desktop stream attaches the conversation turn.
+            const agent = object(data);
+            turn.onEvent({ type: "activity", id: string(agent.id), name: string(agent.name),
+              status: type === "agent_started" ? "in progress" : string(agent.status) || "completed", nativeEvent: { type, data } });
+          } else if (type === "agent_event" || type === "agent_delta") {
+            // Nested helper activity also carries the conversation turn.
+            const agent = object(data);
+            turn.onEvent({ type: "activity", id: string(agent.id), name: type, status: "in progress", nativeEvent: { type, data } });
           } else if (type !== "agent_thought") notice(type, data);
         } },
         onSession: turn.onThread,
         onAssistantStart: (index) => turn.onEvent({ type: "start", turn: index }),
-        onReasoning: (index, delta) => turn.onEvent({ type: "reasoning", turn: index, delta, snapshot: true }),
+        // Appended deltas: no cumulative snapshot is rebuilt per chunk.
+        onReasoningDelta: (index, delta) => turn.onEvent({ type: "reasoning", turn: index, delta }),
         onDelta: (delta, index) => turn.onEvent({ type: "text", turn: index, delta }),
         onResponse: (metadata) => turn.onEvent({ type: "usage", metadata }),
         onMessage: (message) => turn.onEvent({ type: "message", ...message }),

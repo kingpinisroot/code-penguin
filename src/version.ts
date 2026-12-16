@@ -1,2 +1,2 @@
 // PENGUIN: version constant shared across the CLI and build.
-export const VERSION = "0.3.5";
+export const VERSION = "0.4.4";

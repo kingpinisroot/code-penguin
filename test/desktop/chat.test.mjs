@@ -8,7 +8,7 @@ import { test } from "node:test";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
 import { chatTimeline } from "../../src/desktop/chat.ts";
-import { appendSessionEvent, loadSession } from "../../src/sessions/index.ts";
+import { appendSessionEvent, createSession, loadSession } from "../../src/sessions/index.ts";
 import { sessionHistory } from "../../src/cli.ts";
 
 test("chat timelines, slash commands, streaming, and sidebar actions share session context", { timeout: 15_000 }, async (t) => {
@@ -275,7 +275,17 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.deepEqual(forkedEmpty.timeline, []);
   assert.equal(forkedEmpty.workspaceFolder, otherWorkspace);
 
-  const planning = await run({ prompt: "/plan add a regression test", options: { "permission-mode": "bypass", sandbox: "off" } });
+  // Run options may narrow the chat's preset but never widen it.
+  for (const options of [{ "permission-mode": "bypass" }, { sandbox: "off" }, { "base-url": "http://127.0.0.1:9/v1" }]) {
+    const widened = await send("/api/run", "POST", { prompt: "widen", options });
+    assert.equal(widened.status, 400, JSON.stringify(options));
+    assert.equal((await widened.json()).code, "forbidden_option");
+  }
+  const fullAccess = await send("/api/run", "POST", { prompt: "widen", permissionPreset: "full-access" });
+  assert.equal(fullAccess.status, 400);
+  assert.equal((await fullAccess.json()).code, "full_access_unconfirmed");
+  // Plan mode still wins over a permissive preset chosen for the run.
+  const planning = await run({ prompt: "/plan add a regression test", permissionPreset: "workspace-write", options: { sandbox: "read-only" } });
   const planned = planning.find(({ type, data }) => type === "message" && data.role === "user").data;
   assert.equal(planned.command.name, "plan");
   assert.match(requests.at(-1).messages[0].content, /Permission mode: plan.*read-only/);
@@ -288,8 +298,13 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   const beforeNative = requests.length;
   assert.deepEqual((await invoke("/mcp")).servers, [{ name: "bravo", transport: "stdio", disabled: true }]);
   const catalog = await (await send("/api/mcp/catalog?projectId=one")).json();
-  assert.deepEqual(catalog.entries.map(({ id }) => id), ["brave-search", "github", "filesystem", "postgresql", "playwright", "slack", "google-drive", "chrome-devtools", "linear", "notion", "sentry", "memory", "sequential-thinking"]);
-  assert.deepEqual(catalog.entries.filter(({ authentication }) => authentication.type === "oauth").map(({ id }) => id), ["github", "slack", "google-drive", "linear", "notion", "sentry"]);
+  assert.deepEqual(catalog.entries.map(({ id }) => id), ["brave-search", "github", "filesystem", "postgresql", "playwright", "slack", "google-drive", "chrome-devtools", "linear", "notion", "sentry", "memory", "sequential-thinking",
+    "higgsfield", "elevenlabs", "figma", "cloudflare", "vercel", "firecrawl", "exa", "tavily", "context7", "stripe", "posthog",
+    "supabase", "neon", "huggingface", "atlassian"]);
+  assert.deepEqual(catalog.entries.filter(({ authentication }) => authentication.type === "oauth").map(({ id }) => id), ["github", "slack", "google-drive", "linear", "notion", "sentry",
+    "higgsfield", "elevenlabs", "figma", "cloudflare", "vercel", "tavily", "context7", "stripe", "posthog", "supabase", "neon", "huggingface", "atlassian"]);
+  assert.deepEqual(catalog.categories.map(({ id }) => id), ["search", "development", "data", "collaboration", "media", "design", "cloud"]);
+  assert.equal(catalog.entries.find(({ id }) => id === "figma").installationStatus, "not-configured");
   assert.match(catalog.entries.find(({ id }) => id === "github").authentication.detail, /Browser OAuth.*personal access token/);
   assert.deepEqual((await invoke("/mcp catalog")).catalog, catalog);
   assert.equal(catalog.entries[0].installationStatus, "disabled");
@@ -323,7 +338,7 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   await run({ prompt: "Override effort for one run.", session: id, reasoning: "low" });
   assert.equal(requests.at(-1).reasoning_effort, "low");
   assert.equal((await sessionDetails(id)).settings.reasoning, "high");
-  await run({ prompt: "/subagent explore Inspect the fixture.", session: id, options: { "permission-mode": "bypass" } });
+  await run({ prompt: "/subagent explore Inspect the fixture.", session: id, permissionPreset: "workspace-write" });
   const delegated = (await sessionDetails(id)).timeline;
   const call = delegated.findLast(({ toolCalls }) => toolCalls?.some(({ name }) => name === "task"));
   const result = delegated.find(({ toolCallId }) => toolCallId === call.toolCalls[0].id);
@@ -420,4 +435,142 @@ test("legacy tool results are linked to their assistant by event order", () => {
   const [, assistant, ...results] = chatTimeline("legacy", events);
   assert.deepEqual(results.map(({ assistantEventIndex }) => assistantEventIndex), [1, 1]);
   assert.deepEqual(results.map(({ toolCallId }) => toolCallId), assistant.toolCalls.map(({ id }) => id));
+});
+
+test("model selection routes, explicit run models and /model default persist per session", { timeout: 20_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-model-selection-"));
+  const previous = process.env.PENGUIN_HOME;
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  process.env.PENGUIN_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    return rm(root, { force: true, recursive: true });
+  });
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+
+  const requests = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const input = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(input);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      choices: [{ message: { content: "Model reply." }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
+  const profile = { id: "profile-fixture", label: "Fixture", adapter: "openai",
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["alpha", "beta", "gamma"] };
+  const projects = [{ id: "one", workspace, name: "Fixture project", sources: [] }];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects, activeProjectId: "one", providers: [profile],
+        defaults: { provider: profile.id, model: "alpha" } }),
+      key: async () => "fixture-key", keyStorage: () => false, save: async () => {},
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = async (path, method = "GET", data) => {
+    for (;;) {
+      const response = await fetch(origin + path, { method, headers, body: JSON.stringify(data) });
+      if (response.status !== 409) return response;
+      const failure = await response.clone().json().catch(() => ({}));
+      if (failure.code !== "busy") return response;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  const details = async (id) => (await send(`/api/sessions/${id}`)).json();
+  const run = async (input) => {
+    const response = await send("/api/run", "POST", input);
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const events = text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.deepEqual(events.at(-1).data, { code: 0, stopped: false });
+    return events;
+  };
+  const runSession = (events) => events.find(({ type }) => type === "session").data;
+
+  const created = await (await send("/api/sessions", "POST", { projectId: "one", title: "Penguin chat" })).json();
+  const penguinId = created.id;
+  const selection = `/api/sessions/${penguinId}/model-selection`;
+  let updated = await send(selection, "PATCH", { provider: "profile-fixture", model: "beta" });
+  assert.equal(updated.status, 200);
+  assert.deepEqual(await updated.json(), { model: { provider: "profile-fixture", model: "beta" } });
+  assert.deepEqual((await details(penguinId)).settings.model, { provider: "profile-fixture", model: "beta" });
+
+  const wrongShape = await send(selection, "PATCH", { runtimeSelection: { model: "gpt-fixture", effort: "low" } });
+  assert.equal(wrongShape.status, 400);
+  assert.match((await wrongShape.json()).error, /Choose a model from the active runtime/);
+
+  const cleared = await send(selection, "DELETE");
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(await cleared.json(), { model: null });
+  assert.equal((await details(penguinId)).settings.model, null);
+
+  updated = await send(selection, "PATCH", { provider: "profile-fixture", model: "gamma" });
+  assert.equal(updated.status, 200);
+  assert.deepEqual((await details(penguinId)).settings.model, { provider: "profile-fixture", model: "gamma" });
+  await run({ prompt: "/model default", session: penguinId });
+  assert.equal((await details(penguinId)).settings.model, null);
+
+  const vendor = await createSession({ workspace, penguinHome: home, title: "Vendor target" });
+  await appendSessionEvent(vendor, { type: "meta", runtimeLink: { runtime: "codex", threadId: "fixture" } });
+  const vendorSelection = `/api/sessions/${vendor.id}/model-selection`;
+  let vendorUpdated = await send(vendorSelection, "PATCH", { runtimeSelection: { model: "gpt-fixture", effort: "high" } });
+  assert.equal(vendorUpdated.status, 200);
+  assert.deepEqual(await vendorUpdated.json(), { runtimeSelection: { model: "gpt-fixture", effort: "high" } });
+  assert.deepEqual((await details(vendor.id)).settings.runtimeSelection, { model: "gpt-fixture", effort: "high" });
+
+  const wrongVendor = await send(vendorSelection, "PATCH", { provider: "profile-fixture", model: "beta" });
+  assert.equal(wrongVendor.status, 400);
+  assert.match((await wrongVendor.json()).error, /Choose a model from the active runtime/);
+  const controlCharVendor = await send(vendorSelection, "PATCH", { runtimeSelection: { model: "bad\n--inject\x00", effort: "high" } });
+  assert.equal(controlCharVendor.status, 400);
+  assert.match((await controlCharVendor.json()).error, /Choose a valid runtime model and reasoning effort/);
+  const vendorCleared = await send(vendorSelection, "DELETE");
+  assert.equal(vendorCleared.status, 200);
+  assert.deepEqual(await vendorCleared.json(), { runtimeSelection: null });
+  assert.equal((await details(vendor.id)).settings.runtimeSelection, null);
+
+  const first = await run({ prompt: "Use beta", options: { provider: "profile-fixture", model: "beta" } });
+  const firstId = runSession(first);
+  assert.equal(requests.at(-1).model, "beta");
+  assert.deepEqual((await details(firstId)).settings.model, { provider: "profile-fixture", model: "beta" });
+
+  const second = await run({ prompt: "Use gamma", options: { provider: "profile-fixture", model: "gamma" } });
+  const secondId = runSession(second);
+  assert.equal(requests.at(-1).model, "gamma");
+  assert.deepEqual((await details(secondId)).settings.model, { provider: "profile-fixture", model: "gamma" });
+  assert.deepEqual((await details(firstId)).settings.model, { provider: "profile-fixture", model: "beta" });
+
+  const existing = await (await send("/api/sessions", "POST", { projectId: "one", title: "Existing chat" })).json();
+  let existingUpdated = await send(`/api/sessions/${existing.id}/model-selection`, "PATCH", { provider: "profile-fixture", model: "alpha" });
+  assert.equal(existingUpdated.status, 200);
+  assert.deepEqual((await details(existing.id)).settings.model, { provider: "profile-fixture", model: "alpha" });
+  await run({ prompt: "Switch existing", session: existing.id, options: { provider: "profile-fixture", model: "beta" } });
+  assert.equal(requests.at(-1).model, "beta");
+  assert.deepEqual((await details(existing.id)).settings.model, { provider: "profile-fixture", model: "beta" });
+  assert.deepEqual((await details(firstId)).settings.model, { provider: "profile-fixture", model: "beta" });
+  assert.deepEqual((await details(secondId)).settings.model, { provider: "profile-fixture", model: "gamma" });
+
+  // Back-to-back serialized PATCH calls must never hit a 409 deleting-lock race.
+  for (const model of ["alpha", "beta", "gamma", "alpha", "gamma"]) {
+    const immediate = await fetch(origin + `/api/sessions/${existing.id}/model-selection`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ provider: "profile-fixture", model }),
+    });
+    assert.equal(immediate.status, 200);
+    assert.deepEqual(await immediate.json(), { model: { provider: "profile-fixture", model } });
+  }
+  assert.deepEqual((await details(existing.id)).settings.model, { provider: "profile-fixture", model: "gamma" });
 });

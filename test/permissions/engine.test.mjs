@@ -291,3 +291,106 @@ test("shell denylist reasons about commands, not blocked words in data", () => {
     assert.equal(engine.classifyBashCommand(command), "deny", command);
   }
 });
+
+test("safe classification rejects options that run helpers or change state", () => {
+  const engine = new PermissionEngine();
+  for (const command of [
+    "rg TODO src", "rg -n -i 'a b' src", "grep -rn foo .", "git status --short", "git diff",
+    "git diff --stat HEAD^", "git log --oneline -5", "git show HEAD", "git diff --no-ext-diff",
+    "git branch", "git branch -a", "git branch --list 'feat/*'", "git branch --merged main",
+    "git rev-parse HEAD", "git ls-files", "node --version", "date +%s", "file README.md",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "safe", command);
+    assert.equal(engine.checkTool("bash", command), "allow", command);
+  }
+  for (const command of [
+    "rg --pre cat TODO", "rg --pre=./run.sh TODO", "rg TODO --pre ./run.sh", "rg '--pre=sh' x",
+    "rg --pre-glob '*' x", "rg -z TODO", "rg -uz TODO", "rg --search-zip TODO", "rg --hostname-bin ./h x",
+    "git diff --ext-diff", "git log -p --ext-diff", "git show --ext-diff HEAD", "git diff --ext",
+    "git log --output=/tmp/out", "git diff --output /tmp/out", "git -c core.pager=sh log",
+    "git --git-dir=/tmp/x status", "git -C ../other status", "git branch -D main", "git branch -d main",
+    "git branch new-branch", "git branch -m old new", "git branch --set-upstream-to=origin/x",
+    "git branch --delete main", "node --version script.js", "npm --version install x", "npm -v",
+    "date -s 2020-01-01", "date --set=2020-01-01", "file -C -m magic", "nice ls", "timeout 5 ls",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "ask", command);
+    assert.equal(engine.checkTool("bash", command), "ask", command);
+  }
+});
+
+test("explicit allow rules still authorize options the classifier rejects", () => {
+  const engine = new PermissionEngine([{ tool: "bash", decision: "allow", pattern: "rg --pre .*" }]);
+  assert.equal(engine.checkTool("bash", "rg --pre ./decompress TODO"), "allow");
+  assert.equal(engine.checkTool("bash", "rg --pre ./decompress TODO > out"), "ask");
+});
+
+test("deny rules and a deny fallback take precedence over the safe classifier", () => {
+  const denyAll = new PermissionEngine([], "deny");
+  for (const command of ["ls", "git status", "rg TODO", "ls | grep x", "ls > out", "echo $(pwd)"]) {
+    assert.equal(denyAll.checkTool("bash", command), "deny", command);
+  }
+  // A deny fallback does not override an explicit allow or ask rule.
+  const allowed = new PermissionEngine([
+    { tool: "bash", decision: "allow", pattern: "ls" },
+    { tool: "bash", decision: "ask", pattern: "pwd" },
+  ], "deny");
+  assert.equal(allowed.checkTool("bash", "ls"), "allow");
+  assert.equal(allowed.checkTool("bash", "pwd"), "ask");
+  assert.equal(allowed.checkTool("bash", "ls && git status"), "deny");
+  assert.equal(allowed.checkTool("bash", "ls > out"), "deny");
+  for (const rules of [
+    [{ tool: "bash", decision: "deny" }],
+    [{ tool: "*", decision: "deny" }],
+    [{ tool: "bash", decision: "deny", pattern: "git .*" }],
+  ]) {
+    const engine = new PermissionEngine(rules, "ask");
+    assert.equal(engine.checkTool("bash", "git status"), "deny", JSON.stringify(rules));
+    assert.equal(engine.checkTool("bash", "ls; git diff"), "deny", JSON.stringify(rules));
+  }
+  // Read-only tools allowed by default still honor a deny fallback.
+  assert.equal(denyAll.checkTool("readFile", { path: "a" }, true), "deny");
+});
+
+test("wrapper options are parsed with their arity before finding the wrapped command", () => {
+  const engine = new PermissionEngine([{ tool: "*", decision: "allow" }]);
+  for (const command of [
+    "nice -n 10 rm -rf /", "nice -n10 rm -rf /", "nice -10 rm -rf /", "nice --adjustment 5 rm -rf /",
+    "nice --adj=5 rm -rf /", "exec -a name rm -rf /", "exec -cl rm -rf /", "exec -la name rm -rf /",
+    "timeout 10 rm -rf /", "timeout -s KILL 10s rm -rf /", "timeout --signal=KILL -k 5 10 rm -rf /",
+    "timeout --preserve-status 1 sudo id", "env -i rm -rf /", "env -u HOME rm -rf /", "env -C /tmp rm -rf /",
+    "env - A=1 B=2 rm -rf /", "env -- rm -rf /", "env -S 'rm -rf /'", "env -S'sudo id'",
+    "env --split-string='rm -rf /'", "busybox rm -rf /", "busybox sh -c 'rm -rf /'", "ionice -c 3 rm -rf /",
+    "ionice -c3 -n7 sudo id", "stdbuf -oL -e 0 rm -rf /", "stdbuf --output=L rm -rf /", "nohup rm -rf /",
+    "setsid -f rm -rf /", "taskset -c 0 rm -rf /", "time -p rm -rf /", "watch -n 1 rm -rf /",
+    "command -p rm -rf /", "builtin exec rm -rf /", "nice timeout 5 env -i rm -rf /",
+    "find . -exec nice -n 5 rm -rf / ;", "xargs timeout 5 sudo id",
+  ]) {
+    assert.equal(engine.checkTool("bash", command), "deny", command);
+  }
+  for (const command of [
+    "nice -n 10 ls", "timeout 10 npm test", "env -u HOME node --version", "command -v rm",
+    "command -V sudo", "ionice -p 123", "taskset -p 123", "env --help", "exec -a name ls",
+  ]) {
+    assert.notEqual(engine.checkTool("bash", command), "deny", command);
+  }
+});
+
+test("ambiguous or malformed wrapper invocations are never classified as safe", () => {
+  const engine = new PermissionEngine();
+  // Unknown wrapper options cannot hide a dangerous command later in the words.
+  for (const command of [
+    "nice --mystery 3 rm -rf /", "timeout --unknown x 5 rm -rf /", "exec -z rm -rf /", "env -X rm -rf /",
+    "nice --a 3 rm -rf /",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "deny", command);
+  }
+  for (const command of [
+    "nice", "timeout", "env", "exec", "env -S", "nice -n", "timeout 5", "nice --mystery ls",
+    "strace ls", "unknown-wrapper ls", "nice\tls", "'nice' -n 5 ls",
+  ]) {
+    assert.equal(engine.classifyBashCommand(command), "ask", command);
+  }
+  // Pathologically ambiguous commands exhaust the analysis budget and fail closed.
+  const words = Array.from({ length: 200 }, (_, index) => `--opt${index}`).join(" ");
+  assert.equal(engine.classifyBashCommand(`nice --mystery ${words} rm -rf /`), "deny");
+});

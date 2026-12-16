@@ -5,7 +5,7 @@
 
 import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
-import { appendReasoning } from "./provider.js";
+import { appendReasoning, validateMaxTokens } from "./provider.js";
 import type {
   ChatMessage,
   ChatRequest,
@@ -25,9 +25,10 @@ import {
   readResponseBody,
   sanitizeSnippet,
 } from "./errors.js";
-import { readProviderEvents, requestDeadline } from "./stream.js";
+import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { retryProviderRequest } from "./routing.js";
 import { listModelMetadata } from "./models.js";
+import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
 
 export { ProviderHttpError, ProviderNetworkError, ProviderResponseError };
@@ -47,6 +48,8 @@ export interface OpenAICompatibleOptions {
   retryDelayMs?: number;
   /** Injectable fetch for tests. Defaults to globalThis.fetch. */
   fetchImpl?: typeof fetch;
+  /** Completion budget. When unset, no limit is sent and the endpoint's default applies. */
+  maxTokens?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -64,9 +67,12 @@ export class OpenAICompatibleProvider implements LlmProvider {
   private maxRetries: number;
   private retryDelayMs: number;
   private fetchImpl: typeof fetch;
+  private maxTokens: number | undefined;
 
   constructor(opts: OpenAICompatibleOptions) {
     if (!opts.baseUrl) throw new Error("OpenAICompatibleProvider: baseUrl is required");
+    // Checked before the key is stored: requests send it to this endpoint.
+    assertProviderEndpoint(opts.baseUrl);
     this.id = opts.id ?? "openai-compatible";
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
     this.apiKey = opts.apiKey;
@@ -76,6 +82,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
     this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
+    this.maxTokens = validateMaxTokens(opts.maxTokens);
   }
 
   async listModels(signal?: AbortSignal): Promise<string[]> {
@@ -107,7 +114,13 @@ export class OpenAICompatibleProvider implements LlmProvider {
     if (req.temperature !== undefined && !reasoning) {
       body.temperature = req.temperature;
     }
-    if (req.onDelta || req.onReasoning) {
+    const maxTokens = validateMaxTokens(req.maxTokens) ?? this.maxTokens;
+    if (maxTokens !== undefined) {
+      // OpenAI reasoning models reject max_tokens; other endpoints only know max_tokens.
+      if (this.id === "openai" && (Boolean(reasoning) || /^(?:o1|o3|o4|gpt-5|gpt-6)/i.test(model))) body.max_completion_tokens = maxTokens;
+      else body.max_tokens = maxTokens;
+    }
+    if (req.onDelta || req.onReasoning || req.onReasoningDelta) {
       body.stream = true;
       if (this.id === "openai" || this.id === "deepseek") body.stream_options = { include_usage: true };
     }
@@ -121,11 +134,12 @@ export class OpenAICompatibleProvider implements LlmProvider {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
 
-    return retryProviderRequest((markVisible) => this.postOnce(url, headers, body, {
+    return retryProviderRequest((markVisible, attempt, maxAttempts) => this.postOnce(url, headers, body, {
       ...req,
       onDelta: req.onDelta && ((text) => { if (text) markVisible(); req.onDelta!(text); }),
       onReasoning: req.onReasoning && ((text) => { if (text) markVisible(); req.onReasoning!(text); }),
-    }), this.maxRetries, this.retryDelayMs, req.signal, undefined, req.onStatus);
+      onReasoningDelta: req.onReasoningDelta && ((delta) => { if (delta) markVisible(); req.onReasoningDelta!(delta); }),
+    }, attempt, maxAttempts), this.maxRetries, this.retryDelayMs, req.signal, undefined, req.onStatus);
   }
 
   private async postOnce(
@@ -133,6 +147,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
     headers: Record<string, string>,
     body: Record<string, unknown>,
     req: ChatRequest,
+    attempt = 1,
+    maxAttempts = 1,
   ): Promise<ProviderResponse> {
     const deadline = requestDeadline({
       connectTimeoutMs: this.connectTimeoutMs,
@@ -164,14 +180,18 @@ export class OpenAICompatibleProvider implements LlmProvider {
       }
 
       const rateLimits = parseRateLimitHeaders(res.headers);
-      if ((req.onDelta || req.onReasoning) && res.headers.get("content-type")?.includes("text/event-stream")) {
-        let content = "";
-        let reasoning = "";
+      if ((req.onDelta || req.onReasoning || req.onReasoningDelta) && res.headers.get("content-type")?.includes("text/event-stream")) {
+        // Chunks are joined once at the end: no repeated copies of large answers or arguments.
+        const contentChunks: string[] = [];
+        const reasoningChunks: string[] = [];
+        // Cumulative snapshots are built only for the legacy onReasoning listener.
+        let snapshot = "";
         let usage;
         let finish: string | undefined;
         let actualModel: string | undefined;
         let contextWindow: number | undefined;
-        const calls = new Map<number, { id: string; function: { name: string; arguments: string } }>();
+        const calls = new Map<number, { id: string; name: string; args: string[] }>();
+        const progress = new ToolCallProgressTracker({ onStatus: req.onStatus, attempt, maxAttempts });
         for await (const event of readProviderEvents(res, () => deadline.touch())) {
           if (typeof event.model === "string") actualModel = event.model;
           contextWindow = numOrUndef(event.context_window) ?? contextWindow;
@@ -180,23 +200,32 @@ export class OpenAICompatibleProvider implements LlmProvider {
           const delta = choice?.delta;
           finish = choice?.finish_reason ?? finish;
           const thought = reasoningText(delta);
-          if (thought) reasoning = appendReasoning(reasoning, thought, req.onReasoning);
+          if (thought) {
+            reasoningChunks.push(thought);
+            if (req.onReasoning) snapshot = appendReasoning(snapshot, thought, req.onReasoning);
+            req.onReasoningDelta?.(thought);
+          }
           const text = normalizeContent(delta?.content);
           if (text) {
-            content += text;
+            contentChunks.push(text);
             req.onDelta?.(text);
           }
           for (const part of delta?.tool_calls ?? []) {
             if (!Number.isInteger(part.index)) continue;
-            const call = calls.get(part.index) ?? { id: "", function: { name: "", arguments: "" } };
+            const call = calls.get(part.index) ?? { id: "", name: "", args: [] };
             call.id = part.id ?? call.id;
-            call.function.name += part.function?.name ?? "";
-            call.function.arguments += part.function?.arguments ?? "";
+            if (typeof part.function?.name === "string") call.name += part.function.name;
+            const chunk = typeof part.function?.arguments === "string" ? part.function.arguments : "";
+            if (chunk) call.args.push(chunk);
             calls.set(part.index, call);
+            progress.track(part.index, call.name, chunk);
           }
         }
         if (!finish) throw new ProviderResponseError("Provider stream ended before the turn finished.", undefined, true);
-        const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
+        const tool_calls = [...calls].sort(([a], [b]) => a - b)
+          .map(([, call]) => ({ id: call.id, function: { name: call.name, arguments: call.args.join("") } }));
+        const content = contentChunks.join("");
+        const reasoning = reasoningChunks.join("");
         return withRateLimits(normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status), rateLimits);
       }
       const text = await readResponseBody(res, undefined, () => deadline.touch());

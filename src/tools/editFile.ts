@@ -48,16 +48,18 @@ export async function editFile(
   if (isReadOnly(ctx)) throw new Error("editFile: denied by read-only context");
   const ws = resolveWorkspace(ctx);
   const target = await resolveToolPath(ws, args.path);
-  assertPathAllowed(target, getPathDenyPredicate(ctx));
+  const isPathDenied = getPathDenyPredicate(ctx);
+  assertPathAllowed(target, isPathDenied);
 
   if (args.oldString.length === 0) {
     throw new Error("editFile: oldString must be non-empty");
   }
 
-  const { content, truncated } = await readCapped(
+  const { content, truncated, identity } = await readCapped(
     target,
     MAX_WRITE_BYTES,
     MAX_WRITE_BYTES,
+    { noFollow: true, isPathDenied },
   );
   if (truncated) {
     throw new Error(
@@ -99,7 +101,7 @@ export async function editFile(
     );
   }
 
-  await writeAtomic(target, updated);
+  await writeAtomic(target, updated, undefined, identity);
   return { path: args.path, replacements };
 }
 

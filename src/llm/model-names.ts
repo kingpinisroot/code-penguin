@@ -6,6 +6,8 @@ interface ModelPreferences {
   reasoning?: ReasoningOptions;
   /** Explicit owner-provided context limit, used when discovery has none. */
   contextWindow?: number;
+  /** Explicit owner-provided completion budget; omitted from requests when unset. */
+  maxTokens?: number;
   discovered?: Omit<ProviderModel, "id">;
 }
 

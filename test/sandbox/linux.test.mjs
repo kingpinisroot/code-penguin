@@ -229,3 +229,26 @@ test("explicit runtime grants expose only a user-local executable to Bash and ho
   await hooks.loadHooks([{ event: "pre_tool", command: "penguin-user-tool" }]);
   assert.equal((await hooks.run("pre_tool", { toolName: "bash" })).allowed, true);
 });
+
+test("sandbox pins workspace and external roots across launch and rejects redirected read grants", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "penguin-pinned-roots-"));
+  const workspace = join(temp, "project");
+  const shared = join(temp, "shared");
+  await Promise.all([mkdir(workspace), mkdir(shared)]);
+  const handles = [];
+  t.after(async () => {
+    await Promise.all(handles.map(handle => handle.close()));
+    await rm(temp, { recursive: true, force: true });
+  });
+  const options = { workspace, cwd: workspace, mode: "workspace-write", network: "blocked", readPaths: [shared], denied: () => false };
+  const args = await linuxSandboxArgs(options, handles);
+  assert.match(args.join(" "), /--ro-bind-fd 6 .*--bind-fd 7 \/workspace/);
+  const original = await fs.stat(shared);
+  await fs.rename(shared, join(temp, "old"));
+  await symlink(workspace, shared);
+  assert.equal((await handles[0].stat()).ino, original.ino);
+  await assert.rejects(linuxSandboxArgs(options), /Unsafe sandbox mount/);
+  const old = join(temp, "old");
+  await symlink(workspace, join(old, "denied"));
+  await assert.rejects(linuxSandboxArgs({ ...options, readPaths: [old], denyPaths: [join(old, "denied")] }), /symlink/);
+});
