@@ -7827,3 +7827,261 @@ test("new transcript review and checkpoint surfaces fit narrow 320, 390 and 700 
     await until('q("#workbench").hidden');
   }
 });
+
+test("Theme Shelf previews, applies, reverts and filters bundled themes with slots, import, export and contrast meters", threadBrowser, async t => {
+  let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
+  const { evaluate, until, url } = await threadPage(t, async create => { await create("Theme shelf"); }, {
+    get: () => ({ appearance }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      if (update.kind !== "appearance") return;
+      appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
+    },
+  });
+  const api = desktopApi(url);
+  await evaluate(`window.input = (selector, value) => {
+      const field = q(selector);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: async text => { window.copiedTheme = text; } } });
+    void 0`);
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+
+  // The eight bundled themes, each with a real preview scene drawn in its own colors.
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#theme-grid .theme-card-copy strong")].map(node => node.textContent)'),
+    ["Arctic Obsidian", "Ice Shelf", "Deep Core", "Glacier Bay", "Midnight Sun", "Sastrugi", "Twilight Tundra", "Whiteout"]);
+  assert.ok(await evaluate(`[...document.querySelectorAll("#theme-grid .theme-card")].every(card => {
+    const scene = card.querySelector(".theme-card-use .theme-scene");
+    return scene && scene.querySelector(".scene-rail") && scene.querySelector(".scene-main") &&
+      scene.querySelector(".scene-code .scene-keyword") && scene.querySelector(".scene-composer") &&
+      /^#[0-9a-f]{6}$/.test(scene.style.getPropertyValue("--canvas")) && scene.style.colorScheme;
+  })`), "every theme card draws the preview scene with its own colors");
+  assert.equal(await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use .theme-scene\').style.getPropertyValue("--canvas")'), "#0b0f12");
+  assert.equal(await evaluate('q("#theme-stage-facts .theme-eyebrow").textContent'), "In use");
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Preset colors");
+  assert.ok(await evaluate('q("#theme-stage-scene .theme-scene[data-size=large]") && q("#theme-stage-facts .contrast-meter")'));
+
+  // Hovering a card previews it without changing the active theme.
+  await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use\').dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))');
+  await until('q("#theme-stage").dataset.state === "preview"');
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Arctic Obsidian");
+  assert.equal(await evaluate('q("#theme-stage-facts .theme-eyebrow").textContent'), "Preview");
+  await evaluate('q("#theme-grid").dispatchEvent(new PointerEvent("pointerleave"))');
+  await until('q("#theme-stage").dataset.state === "current"');
+
+  // Apply marks the card active and stores the theme; Revert undoes it.
+  await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use\').click()');
+  await until('q("#theme-status").textContent.includes("is now your dark theme")');
+  await until('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use\').getAttribute("aria-pressed") === "true"');
+  assert.ok(await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-marks\').textContent.includes("In use") && !q("#theme-revert").hidden'));
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === "arctic-obsidian", "applied theme stored");
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Arctic Obsidian");
+  assert.equal((await evaluate('getComputedStyle(document.documentElement).getPropertyValue("--canvas")')).trim(), "#0b0f12");
+
+  // Export opens the menu and copies the theme in use as JSON.
+  await evaluate('q("#theme-export").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  assert.equal(await evaluate('q("#setting-popover").getAttribute("aria-label")'), "Export Arctic Obsidian");
+  assert.deepEqual(await evaluate('[...q("#setting-popover").querySelectorAll(".popover-action")].map(node => node.textContent)'),
+    ["Copy as JSON", "Download file"]);
+  await evaluate('[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Copy as JSON").click()');
+  await until('window.copiedTheme');
+  const exported = JSON.parse(await evaluate("window.copiedTheme"));
+  assert.equal(exported.id, "arctic-obsidian");
+  assert.equal(exported.name, "Arctic Obsidian");
+  assert.match(await evaluate('q("#toasts").textContent'), /Arctic Obsidian copied as JSON\./);
+
+  await evaluate('q("#theme-revert").click()');
+  await until('q("#theme-revert").hidden');
+  assert.equal(await evaluate('q("#theme-status").textContent'), "Reverted to the previous theme.");
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === null, "theme cleared");
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Preset colors");
+
+  // The light slot is remembered while dark mode is in use and applied when the mode changes.
+  await evaluate('const select = q("#light-theme"); select.value = "glacier-bay"; select.dispatchEvent(new Event("change"))');
+  await until('q("#theme-status").textContent === "Glacier Bay is set for light mode."');
+  assert.ok(await evaluate(`q("#light-theme").value === "glacier-bay" &&
+    q('[data-setting-id="interface.dark-theme"]').hasAttribute("data-in-use") &&
+    !q('[data-setting-id="interface.light-theme"]').hasAttribute("data-in-use")`));
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Preset colors");
+  await evaluate('q("[name=theme][value=light]").click()');
+  await until('document.documentElement.dataset.theme === "light"');
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === "glacier-bay", "light theme applied after mode switch");
+  await until('q("#theme-stage-facts h3").textContent === "Glacier Bay"');
+
+  // Search and filters narrow the gallery; the empty state restores it.
+  await evaluate('q("#theme-search").value = "glacier"; q("#theme-search").dispatchEvent(new Event("input"))');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 1');
+  assert.equal(await evaluate('q("#theme-grid .theme-card-copy strong").textContent'), "Glacier Bay");
+  await evaluate('q("#theme-search").value = "dark penguin"; q("#theme-search").dispatchEvent(new Event("input"))');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  await evaluate('q("#theme-search").value = ""; q("#theme-search").dispatchEvent(new Event("input")); q(\'[data-theme-filter="light"]\').click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  assert.deepEqual(await evaluate('[...q("#theme-grid").querySelectorAll(".theme-card-copy strong")].map(node => node.textContent)'),
+    ["Ice Shelf", "Glacier Bay", "Sastrugi", "Whiteout"]);
+  await evaluate('q(\'[data-theme-filter="all"]\').click(); q("#theme-search").value = "zzz"; q("#theme-search").dispatchEvent(new Event("input"))');
+  await until('q("#theme-grid .state-panel[data-state=empty]")');
+  assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /No matching themes/);
+  await evaluate('q("#theme-grid .state-panel .state-action").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+
+  // Import rejects invalid JSON and an ID that is already installed.
+  await evaluate('q("#theme-import").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Import theme"');
+  await evaluate('input("#dialog-body textarea", "{not json")');
+  await until('q("#dialog-body .theme-import-error")');
+  assert.equal(await evaluate('q("#dialog-body .theme-import-error").textContent'), "This is not valid JSON.");
+  const duplicate = JSON.stringify({ id: "arctic-obsidian", name: "Duplicate", appearance: "dark",
+    seeds: { background: "#0b0f12", surface: "#12171b", accent: "#5fe3c6" } });
+  await evaluate(`input("#dialog-body textarea", ${JSON.stringify(duplicate)})`);
+  await until('q("#dialog-body .theme-import-error")?.textContent.includes("already installed")');
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+
+  // The Advanced details edits palette roles and reports contrast for every role.
+  await evaluate('q("#appearance-advanced").open = true');
+  await until('q("#role-meters .role-row")');
+  assert.equal(await evaluate('q("#role-meters").querySelectorAll(".role-row").length'), 13);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#role-meters .role-group h4")].map(node => node.textContent)'),
+    ["Core", "Lines", "Status", "Syntax"]);
+  assert.ok(await evaluate(`[...document.querySelectorAll("#role-meters .role-row")].every(row => {
+    const meters = [...row.querySelectorAll(".contrast-meter")];
+    return meters.length && meters.every(meter => meter.textContent.includes(":1") &&
+      ["true", "false"].includes(meter.dataset.pass) && /%$/.test(meter.querySelector("i").style.getPropertyValue("--fill")));
+  })`), "every role has contrast meters");
+  await evaluate('q(\'[data-role="accent"] .role-name\').click()');
+  assert.ok(await evaluate('q("#palette-role").value === "accent" && document.activeElement === q("#palette-hex")'));
+  await evaluate('input("#palette-hex", "#123456")');
+  await waitFor(() => appearance.palette?.accent === "#123456", "accent palette saved");
+  assert.ok(await evaluate(`q('[data-role="accent"] .role-swatch').style.backgroundColor !== "" &&
+    q("#palette-contrast").textContent.includes("Text") && q("#palette-contrast").textContent.includes(":1")`));
+  await evaluate('q("#palette-reset-all").click()');
+  await waitFor(() => Object.keys(appearance.palette ?? {}).length === 0, "palette reset saved");
+});
+
+test("Catalog tabs, search, installed state, theme install, model setup and MCP and skill feedback", threadBrowser, async t => {
+  const profile = { id: "profile-catalog", label: "Catalog provider", adapter: "openai",
+    baseUrl: "https://api.anthropic.com/v1", models: ["claude-opus-5-5"] };
+  let skills = [], mcp = {};
+  let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
+  const saves = [];
+  const { evaluate, until, url } = await threadPage(t, async create => { await create("Catalog"); }, {
+    get: () => ({ providers: [profile], skills, mcp, appearance }),
+    keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      saves.push(update);
+      if (update.kind === "appearance") appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
+      if (update.kind === "skill") skills = [{ id: update.id, name: update.name, enabled: update.enabled === "true" }];
+      if (update.kind === "mcp") mcp = { ...mcp, [update.name]: { transport: update.transport, url: update.url, catalogId: update.catalogId } };
+    },
+  });
+  const api = desktopApi(url);
+  await evaluate(`q("[data-view=settings]").click(); q("[data-settings=catalog]").click();
+    window.cat = selector => q("[data-settings-panel=catalog] " + selector);
+    window.catCard = key => cat('[data-catalog-entry="' + key + '"]');
+    window.catAction = key => cat('[data-catalog-action="' + key + '"]');
+    window.catTab = name => [...document.querySelectorAll("[data-settings-panel=catalog] .catalog-tabs [role=tab]")].find(tab => tab.textContent === name);
+    void 0`);
+  await until('catCard("theme.arctic-obsidian")');
+
+  // Every API entry is listed once, with the sections as tabs.
+  const catalog = await api("/api/catalog");
+  assert.equal(await evaluate('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length'), catalog.entries.length);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=catalog] .catalog-tabs [role=tab]")].map(tab => tab.textContent)'),
+    ["All", "Themes", "Models", "MCP servers", "Plugins", "Skills"]);
+
+  // Installed state comes from the profile: bundled themes are installed, a configured model is marked differently.
+  assert.equal(await evaluate('catCard("theme.arctic-obsidian").querySelector(".catalog-installed").textContent'), "Installed");
+  assert.equal(await evaluate('catCard("model.claude-opus-5-5").querySelector(".catalog-installed").textContent'), "Configured");
+  assert.equal(await evaluate('Boolean(catCard("mcp.linear").querySelector(".catalog-installed"))'), false);
+
+  // A tab narrows the list and search narrows it further.
+  await evaluate('catTab("Models").click()');
+  await until('catCard("model.deepseek-chat")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=catalog] .catalog-item")].map(node => node.dataset.catalogEntry)'),
+    ["model.claude-opus-5-5", "model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
+  await evaluate('cat(".catalog-search").value = "deepseek"; cat(".catalog-search").dispatchEvent(new Event("input"))');
+  await until('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length === 1');
+
+  // A model entry exposes configuration, not an install: it opens the provider form with the suggestion filled in.
+  assert.equal(await evaluate('catAction("model.deepseek-chat").textContent'), "Set up…");
+  await evaluate('catAction("model.deepseek-chat").click()');
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog-title").textContent'), "Add provider");
+  assert.deepEqual(await evaluate('["label", "baseUrl", "models"].map(name => q("#dialog [name=" + name + "]").value)'),
+    ["DeepSeek", "https://api.deepseek.com", "deepseek-chat"]);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+
+  // Installing a catalog theme stores and applies it, and the action switches to managing it.
+  await evaluate('cat(".catalog-search").value = ""; cat(".catalog-search").dispatchEvent(new Event("input")); catTab("Themes").click()');
+  await until('catCard("theme.polar-contrast")');
+  assert.equal(await evaluate('catAction("theme.polar-contrast").textContent'), "Install and use");
+  await evaluate('catAction("theme.polar-contrast").click()');
+  await until('catCard("theme.polar-contrast")?.querySelector(".catalog-result")?.textContent === "Installed and in use."');
+  assert.equal(await evaluate('catCard("theme.polar-contrast").querySelector(".catalog-installed").textContent'), "Installed");
+  assert.equal(await evaluate('catAction("theme.polar-contrast").textContent'), "Use theme");
+  assert.equal((await api("/api/themes")).activeThemeId, "polar-contrast");
+
+  // An MCP server install saves its setup and reports the next step.
+  await evaluate('catTab("MCP servers").click()');
+  await until('catCard("mcp.linear")');
+  assert.equal(await evaluate('catAction("mcp.linear").textContent'), "Add server");
+  await evaluate('catAction("mcp.linear").click()');
+  await until('catCard("mcp.linear")?.querySelector(".catalog-result")?.textContent.includes("Added. No project uses it yet.")');
+  assert.deepEqual(saves.filter(update => update.kind === "mcp").map(({ name, transport, url, catalogId }) => [name, transport, url, catalogId]),
+    [["linear", "http", "https://mcp.linear.app/mcp", "linear"]]);
+  assert.equal(await evaluate('catCard("mcp.linear").querySelector(".catalog-installed").textContent'), "Installed");
+  assert.equal(await evaluate('catAction("mcp.linear").textContent'), "Manage");
+
+  // A skill install saves the skill and reports it enabled.
+  await evaluate('catTab("Skills").click()');
+  await until('catCard("skill.write-tests")');
+  assert.equal(await evaluate('catAction("skill.write-tests").textContent'), "Install skill");
+  await evaluate('catAction("skill.write-tests").click()');
+  await until('catCard("skill.write-tests")?.querySelector(".catalog-result")?.textContent === "Installed and enabled."');
+  const skillSave = saves.filter(update => update.kind === "skill").at(-1);
+  assert.equal(skillSave.id, "write-tests");
+  assert.equal(skillSave.enabled, "true");
+  assert.equal(await evaluate('catCard("skill.write-tests").querySelector(".catalog-installed").textContent'), "Installed");
+
+  // The same catalog is mounted in the Integrations hub.
+  await evaluate('q("[data-view=integrations]").click(); q("#hub-catalog-tab").click()');
+  await until('!q("#hub-catalog").hidden && q("#hub-catalog .catalog-item")');
+  assert.ok(await evaluate('q("#hub-overview").hidden && q("#hub-catalog-tab").getAttribute("aria-current") === "page" && q("#hub-catalog .catalog-tabs")'));
+});
+
+test("Theme Shelf and Catalog report missing and failed libraries and retry", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Errors"); },
+    { get: () => ({}), key: async () => undefined, keyStorage: () => false, save: async () => {} },
+    `window.__mock = { themes: 500, catalog: 404 };
+     window.__realFetch = window.fetch.bind(window);
+     window.fetch = (input, init) => {
+       const path = typeof input === "string" ? input : input?.url ?? String(input);
+       if (path === "/api/themes" && window.__mock.themes) {
+         return Promise.resolve(Response.json({ error: "Theme library failed" }, { status: window.__mock.themes }));
+       }
+       if (path === "/api/catalog" && window.__mock.catalog) {
+         return Promise.resolve(Response.json({ error: "Catalog failed" }, { status: window.__mock.catalog }));
+       }
+       return window.__realFetch(input, init);
+     };`);
+  // A failed theme library keeps the Retry action; it recovers when the server does.
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
+  await until('q("#theme-grid .state-panel[data-state=error]")');
+  assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /Could not load themes[\s\S]*Theme library failed/);
+  await evaluate('window.__mock.themes = 0; q("#theme-grid .state-panel .state-action").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+
+  // A 404 catalog says it is unavailable; a 500 offers Retry.
+  await evaluate('q("[data-settings=catalog]").click()');
+  await until('q("[data-settings-panel=catalog] .state-panel[data-state=empty]")');
+  assert.match(await evaluate('q("[data-settings-panel=catalog] .state-panel").textContent'), /The catalog is not available/);
+  await evaluate('window.__mock.catalog = 500; q("[data-settings=interface]").click(); q("[data-settings=catalog]").click()');
+  await until('q("[data-settings-panel=catalog] .state-panel[data-state=error]")');
+  assert.match(await evaluate('q("[data-settings-panel=catalog] .state-panel").textContent'), /Could not load the catalog[\s\S]*Catalog failed/);
+  await evaluate('window.__mock.catalog = 0; q("[data-settings-panel=catalog] .state-panel .state-action").click()');
+  await until('q("[data-settings-panel=catalog] .catalog-item")');
+});

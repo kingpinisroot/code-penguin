@@ -3,7 +3,7 @@
 // search use them. Renamed pages keep their former names as aliases.
 const pages = {
   overview: { group: "", terms: "start home summary" },
-  interface: { group: "General", terms: "general appearance theme colors look density" },
+  interface: { group: "General", terms: "general appearance theme themes gallery colors look density" },
   "chat-input": { group: "General", terms: "composer queue steer send" },
   notifications: { group: "General", terms: "alerts toasts messages sound" },
   shortcuts: { group: "General", terms: "keyboard keymap hotkeys keys" },
@@ -11,7 +11,7 @@ const pages = {
   agent: { group: "Intelligence", terms: "behavior autonomy planning" },
   prompt: { group: "Intelligence", terms: "prompts system instructions agent behavior" },
   integrations: { group: "Extensions", terms: "mcp servers skills hooks plugins extensions" },
-  catalog: { group: "Extensions", terms: "marketplace browse install discover" },
+  catalog: { group: "Extensions", terms: "marketplace browse install discover themes models mcp servers plugins skills" },
   workspace: { group: "Workspace", terms: "project trust folder instructions" },
   memory: { group: "Workspace", terms: "notes sources files" },
   security: { group: "System", terms: "permissions sandbox isolation access" },
@@ -30,7 +30,7 @@ const sectionKey = value => Object.hasOwn(pages, value) ? value : Object.hasOwn(
 // Values a fresh profile starts with. Resetting writes them through the live
 // controls, so the same validation and save path applies.
 const defaults = {
-  "interface.theme": "system", "interface.accent": "green", "interface.system-color": "penguin", "interface.density": "normal",
+  "interface.light-theme": "", "interface.dark-theme": "", "interface.theme": "system", "interface.accent": "green", "interface.system-color": "penguin", "interface.density": "normal",
   "chat-input.enter-to-send": "true", "chat-input.during-run": "queue", "chat-input.queue-after-run": true,
   "chat-input.escape-interrupt": false, "notifications.message-duration": "normal",
   "models.max-turns": "", "models.auto-continue": "0",
@@ -210,8 +210,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   function focusControl(control) {
-    const disclosure = control.closest("details");
-    if (disclosure) disclosure.open = true;
+    for (let disclosure = control.closest("details"); disclosure; disclosure = disclosure.parentElement.closest("details")) disclosure.open = true;
     // Prompt fields depend on the selected mode. Never change it during search.
     if (control.closest("#prompt-settings [hidden]")) control = $("prompt-settings").elements.promptMode;
     if (control.matches(":disabled")) {
@@ -616,7 +615,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   // Skip generated rows here; entities() supplies models, servers and skills.
-  const generated = "#model-hero, #model-chat-strip, #atelier-toolbar, #reasoning-matrix, #pricing-table, #fallback-list, #fallback-picker, .model-card, .refresh-diff, #settings-overview, [data-catalog-host]";
+  const generated = "#model-hero, #model-chat-strip, #atelier-toolbar, #reasoning-matrix, #pricing-table, #fallback-list, #fallback-picker, .model-card, .refresh-diff, #settings-overview, #theme-grid, #theme-stage-facts, #role-meters, [data-catalog-host]";
   function controlHits(filters) {
     const hits = [];
     for (const panel of panels) {
@@ -634,7 +633,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
         const provider = control.closest("[data-provider-id]")?.querySelector("h3")?.textContent;
         const setting = control.closest("[data-setting-id]");
         const tags = [scopeOf(control), setting?.hasAttribute("data-modified") && "modified",
-          (key === "advanced" || control.closest("[data-subsection=diagnostics], [data-setting-id='prompt.workflow-instructions']")) && "advanced",
+          (key === "advanced" || control.closest("[data-subsection=diagnostics], #appearance-advanced, [data-setting-id='prompt.workflow-instructions']")) && "advanced",
           setting?.dataset.settingId.match(/^interface\.(?!density)/) && "theme", key === "models" && "model"];
         if (!filters.every(filter => tags.includes(filter))) continue;
         hits.push({ title, name, section: label(key) + (provider ? " · " + provider : ""), weight: 1,
@@ -1693,5 +1692,217 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     },
     entities: () => allModels().map(item => ({ title: item.name, section: "Models · " + item.profile.label, terms: item.id + " reasoning model",
       tags: ["model", "global", ...(item.enabled ? [] : ["disabled"])], run: () => navigate("models", anchorOf(item)) })),
+  };
+}
+
+// ---- Catalog -------------------------------------------------------------------
+const entryKind = { theme: "Theme", model: "Model", mcp: "MCP server", plugin: "Plugin", skill: "Skill" };
+
+/**
+ * One local catalog in every [data-catalog-host]. The index ships with the app,
+ * so opening it needs no network. `install` and `manage` hold the next step for
+ * each kind and return the sentence that reports it.
+ */
+export function mountCatalog({ hosts, el, button, icon, statePanel, request, native, install, manage, sources }) {
+  let data = null, phase = "idle", failure = "", generation = 0, wanted = "";
+  const working = new Set();
+  const results = new Map();
+  const keyOf = entry => entry.kind + "." + entry.id;
+
+  const views = [...hosts].map((host, index) => {
+    // Setting IDs are unique, so only the Settings page carries them.
+    const addressed = Boolean(host.closest("[data-settings-panel]"));
+    const prefix = "catalog-" + index;
+    const view = { kind: "all", query: "", addressed };
+    const tabs = el("div", undefined, "catalog-tabs");
+    tabs.setAttribute("role", "tablist");
+    tabs.ariaLabel = "Catalog sections";
+    const search = el("input", undefined, "catalog-search");
+    search.type = "search";
+    search.placeholder = "Search the catalog";
+    search.ariaLabel = "Search the catalog";
+    search.autocomplete = "off";
+    if (addressed) {
+      search.dataset.settingId = "catalog.search";
+      search.dataset.settingFocus = "";
+    }
+    const tools = el("div", undefined, "catalog-tools");
+    tools.append(tabs, search);
+    const panel = el("div", undefined, "catalog-list");
+    panel.id = prefix + "-list";
+    panel.setAttribute("role", "tabpanel");
+    const count = el("p", "", "sr-only");
+    count.setAttribute("role", "status");
+    const more = el("div", undefined, "catalog-sources");
+    more.append(...sources());
+    host.replaceChildren(tools, count, panel, el("h3", "More sources"), more);
+    Object.assign(view, { host, prefix, tabs, search, panel, count });
+    search.oninput = () => { view.query = search.value; render(view); };
+    tabs.onkeydown = event => {
+      const items = [...tabs.children];
+      const at = items.indexOf(document.activeElement);
+      const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: items.length - 1 }[event.key];
+      if (to === undefined || at < 0) return;
+      event.preventDefault();
+      items[(to + items.length) % items.length].click();
+      tabs.querySelector('[aria-selected="true"]').focus();
+    };
+    return view;
+  });
+
+  function matches(entry, view) {
+    if (view.kind !== "all" && entry.kind !== view.kind) return false;
+    const text = [entry.name, entry.id, entry.description, entry.author, entryKind[entry.kind], ...(entry.tags ?? [])].filter(Boolean).join(" ").toLowerCase();
+    return view.query.toLowerCase().split(/\s+/).every(word => text.includes(word));
+  }
+
+  function card(entry, view) {
+    const key = keyOf(entry);
+    const node = el("article", undefined, "catalog-item");
+    node.dataset.catalogEntry = key;
+    if (view.addressed) node.dataset.settingId = "catalog." + key;
+    const tile = el("span", entry.icon || entry.name.slice(0, 2).toUpperCase(), "catalog-monogram");
+    tile.ariaHidden = "true";
+    tile.dataset.kind = entry.kind;
+    if (entry.theme) {
+      tile.style.setProperty("--tile", entry.theme.seeds.background);
+      tile.style.setProperty("--tile-ink", entry.theme.seeds.accent);
+    }
+    const heading = el("div", undefined, "catalog-item-title");
+    heading.append(el("h3", entry.name), el("small", [entryKind[entry.kind], entry.author, "v" + entry.version].filter(Boolean).join(" · ")));
+    const header = el("header");
+    header.append(tile, heading);
+    if (entry.installed) {
+      const chip = el("span", entry.kind === "model" ? "Configured" : "Installed", "catalog-installed");
+      chip.prepend(icon("check"));
+      header.append(chip);
+    }
+    const result = results.get(key);
+    const busy = working.has(key);
+    const label = entry.installed ? { theme: "Use theme", model: "Open models", mcp: "Manage", plugin: "Manage", skill: "Manage" }[entry.kind]
+      : { theme: "Install and use", model: "Set up…", mcp: "Add server", plugin: "Install plugin", skill: "Install skill" }[entry.kind];
+    const act = button(busy ? "Installing…" : label, () => void run(entry), entry.installed ? "" : "primary");
+    act.dataset.catalogAction = key;
+    act.ariaLabel = act.textContent + ": " + entry.name;
+    // Managing what is installed only navigates. Everything else changes the profile.
+    const locked = !native() && (!entry.installed || entry.kind === "theme");
+    act.disabled = locked;
+    act.setAttribute("aria-busy", String(busy));
+    if (locked) {
+      act.title = "Available in the desktop app.";
+      act.setAttribute("aria-description", act.title);
+    }
+    const footer = el("footer");
+    footer.append(act, ...(entry.requiresNetwork && !entry.installed ? [el("small", "Downloads the plugin’s repository", "muted")] : []));
+    node.append(header, el("p", entry.description), footer);
+    if (result) {
+      const line = el("p", result.text, "catalog-result");
+      line.dataset.state = result.state;
+      line.setAttribute("role", result.state === "failed" ? "alert" : "status");
+      node.append(line);
+    }
+    return node;
+  }
+
+  async function run(entry) {
+    const key = keyOf(entry);
+    if (working.has(key)) return;
+    results.delete(key);
+    // These open a page or a dialog, which then has the focus.
+    if (entry.installed || entry.action === "configure") {
+      const text = manage(entry);
+      if (text) results.set(key, { state: "done", text });
+      return renderAll();
+    }
+    working.add(key);
+    renderAll();
+    try {
+      const response = await request("/api/catalog/install", "POST", { kind: entry.kind, id: entry.id });
+      entry.installed = true;
+      results.set(key, { state: "done", text: await install[entry.kind](entry, response) });
+    } catch (error) {
+      results.set(key, { state: "failed", text: entry.installed ? "Installed, but the app could not refresh. " + error.message : "Not installed. " + error.message });
+    } finally {
+      working.delete(key);
+      renderAll();
+    }
+    await load();
+  }
+
+  function render(view) {
+    const { tabs, panel, count, prefix } = view;
+    const tabFocused = tabs.contains(document.activeElement);
+    const focused = panel.contains(document.activeElement) && document.activeElement.dataset.catalogAction;
+    const categories = [{ id: "all", name: "All" }, ...(data?.categories ?? Object.entries(entryKind).map(([id, name]) => ({ id, name: name + "s" })))];
+    tabs.replaceChildren(...categories.map(({ id, name }) => {
+      const tab = button(name, () => { view.kind = id; render(view); }, "filter-chip");
+      tab.id = prefix + "-tab-" + id;
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(view.kind === id));
+      tab.setAttribute("aria-controls", panel.id);
+      tab.tabIndex = view.kind === id ? 0 : -1;
+      if (view.addressed) tab.dataset.settingId = "catalog.kind-" + id;
+      return tab;
+    }));
+    const selected = tabs.querySelector('[aria-selected="true"]');
+    panel.setAttribute("aria-labelledby", selected.id);
+    if (tabFocused) selected.focus();
+    view.search.disabled = !data;
+    panel.ariaBusy = String(phase === "loading");
+    const shown = data?.entries.filter(entry => matches(entry, view)) ?? [];
+    count.textContent = data ? shown.length + (shown.length === 1 ? " entry" : " entries") : "";
+    const name = categories.find(({ id }) => id === view.kind).name;
+    const reset = () => { view.kind = "all"; view.query = view.search.value = ""; render(view); view.search.focus(); };
+    panel.replaceChildren(...(!data && phase !== "failed" && phase !== "missing" ? [statePanel("loading", "Loading the catalog…", "")]
+      : phase === "missing" ? [statePanel("empty", "The catalog is not available", "This version of the app has no local catalog. The sources below still work.")]
+      : phase === "failed" ? [statePanel("error", "Could not load the catalog", failure, "Retry", () => void load())]
+      : shown.length ? shown.map(entry => card(entry, view))
+      : view.query.trim() ? [statePanel("empty", "No match for “" + view.query.trim() + "”", "Try a name, author or tag" + (view.kind === "all" ? "." : ", or search every section."), "Show everything", reset)]
+      : [statePanel("empty", "No " + name.toLowerCase() + " in the catalog", "Another section may have what you need.", "Show everything", reset)]));
+    if (focused) panel.querySelector('[data-catalog-action="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true });
+  }
+  const renderAll = () => views.forEach(render);
+
+  async function load() {
+    const own = ++generation;
+    phase = "loading";
+    if (!data) renderAll();
+    try {
+      const next = await request("/api/catalog");
+      if (own !== generation) return;
+      data = next;
+      phase = "ready";
+    } catch (error) {
+      if (own !== generation) return;
+      phase = error.status === 404 ? "missing" : "failed";
+      failure = error.message;
+    }
+    renderAll();
+    if (wanted && data) focusEntry();
+  }
+
+  function focusEntry() {
+    const view = views.find(({ addressed }) => addressed);
+    const node = view.panel.querySelector('[data-catalog-entry="' + CSS.escape(wanted) + '"]');
+    wanted = "";
+    if (!node || node.closest("[hidden]")) return;
+    node.querySelector("[data-catalog-action]").focus({ preventScroll: true });
+    node.scrollIntoView({ block: "center" });
+  }
+
+  renderAll();
+  return {
+    /** Read the installed state again whenever a catalog is shown. */
+    open() { void load(); },
+    reveal(anchor) {
+      if (!/^(theme|model|mcp|plugin|skill)\.[a-z0-9-]+$/.test(anchor)) return;
+      const view = views.find(({ addressed }) => addressed);
+      view.kind = "all";
+      view.query = view.search.value = "";
+      if (!data) wanted = anchor;
+      render(view);
+    },
+    entities: open => (data?.entries ?? []).map(entry => ({ title: entry.name, section: "Catalog · " + entryKind[entry.kind],
+      terms: "catalog install " + (entry.tags ?? []).join(" "), tags: [entry.kind], run: () => open(keyOf(entry)) })),
   };
 }

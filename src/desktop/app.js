@@ -12,7 +12,7 @@ import { reasoningLevels } from "../llm/reasoning.js";
 import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { mountAppearance } from "./appearance.js";
-import { mountModelAtelier, mountSettings } from "./settings-ui.js";
+import { mountCatalog, mountModelAtelier, mountSettings } from "./settings-ui.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -4135,8 +4135,9 @@ function showHubCatalog(open) {
 $("hub-catalog-tab").onclick = () => {
   show("integrations");
   showHubCatalog(true);
+  catalogUi.open();
 };
-for (const host of document.querySelectorAll("[data-catalog-host]")) {
+function catalogSources() {
   const entry = (symbol, title, description, label, run, native = false) => {
     const card = el("article", undefined, "catalog-card");
     const open = button(label, run);
@@ -4145,13 +4146,50 @@ for (const host of document.querySelectorAll("[data-catalog-host]")) {
     return card;
   };
   const plugins = view => () => { show("plugins"); showPluginView(view); };
-  host.replaceChildren(
+  return [
     entry("mcp", "MCP servers", "Hosted and local servers with their transport, sign-in and permissions.", "Browse MCP servers",
       () => { show("mcp"); showMcpCatalog(true); }),
     entry("plugin", "Plugins", "Skills, agents, hooks and servers bundled by their authors.", "Browse plugins", plugins("catalog")),
     entry("claude", "Claude Code", "Review plugins already installed for Claude Code and import a copy.", "Import from Claude Code", plugins("claude")),
-    entry("skills", "Skill files", "Preview a SKILL.md from disk before enabling it.", "Import skill…", () => { show("skills"); importSkill(); }, true));
+    entry("skills", "Skill files", "Preview a SKILL.md from disk before enabling it.", "Import skill…", () => { show("skills"); importSkill(); }, true)];
 }
+const catalogUi = mountCatalog({ hosts: document.querySelectorAll("[data-catalog-host]"), el, button, icon, statePanel, request,
+  native: () => Boolean(state.boot?.native), sources: catalogSources,
+  install: {
+    async theme(entry) {
+      await renderAppearance.themes.applied(entry.id);
+      return renderAppearance.themes.currentName() === entry.name ? "Installed and in use."
+        : "Installed and set for " + entry.theme.appearance + " mode.";
+    },
+    async mcp(entry) {
+      await reloadBoot();
+      return "Added. No project uses it yet. Choose Manage to enable " + entry.name + " for a project.";
+    },
+    async plugin() {
+      await reloadBoot();
+      return "Installed. Choose Manage to review its permissions and enable it.";
+    },
+    async skill() {
+      await reloadBoot();
+      return "Installed and enabled.";
+    },
+  },
+  manage(entry) {
+    if (entry.kind === "theme") {
+      renderAppearance.themes.choose(entry.id);
+      return $("theme-status").textContent;
+    }
+    if (entry.kind !== "model") return void openIntegration({ mcp: "mcp", plugin: "plugins", skill: "skills" }[entry.kind], entry.kind + ":" + entry.id);
+    if (entry.installed) return void selectSettings("models", "providers");
+    const { providerName, baseUrl, modelId } = entry.configuration;
+    const host = new URL(baseUrl).host;
+    const profile = profiles().find(item => URL.canParse(item.baseUrl) && new URL(item.baseUrl).host === host);
+    providerDialog(profile, { suggestion: { label: providerName, baseUrl, model: modelId }, onSaved() {
+      notice(entry.name + " was set up.", "success");
+      catalogUi.open();
+    } });
+  },
+});
 
 function mcpStepper(server) {
   const item = integrationItemFor("mcp", "mcp:" + server.name);
@@ -6380,7 +6418,10 @@ function importNote() {
   "Penguin copies the Markdown into this project's memory.");
 }
 
-const renderAppearance = mountAppearance({ $, state, request, onState: value => settingsUi.setState("appearance", value) });
+const renderAppearance = mountAppearance({ $, state, request,
+  onState: (value, id = "appearance", retry) => settingsUi.setState(id, value, retry),
+  ui: { el, button, icon, statePanel, modal, field, notice, copy: copyText, menu: (...args) => settingsUi.openPopover(...args),
+    action: (...args) => settingsUi.action(...args), linkActions: id => settingsUi.linkActions(id) } });
 let settingsAnchor;
 function selectSettings(section, anchor, options) {
   const target = settingsUi.resolve(section, anchor);
@@ -6394,6 +6435,7 @@ async function copyText(value) {
 const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copyText, navigate: selectSettings,
   onNavigate: (push, restoring) => {
     if (settingsAnchor?.section !== selectedSection()?.dataset.settings) settingsAnchor = null;
+    if (selectedSection()?.dataset.settings === "catalog") catalogUi.open();
     if (state.view !== "settings") return;
     if (!restoring) cancelRouteRestore();
     updateRoute(push);
@@ -6407,7 +6449,11 @@ const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copy
       ? "config" : undefined;
   },
   resets: { palette: () => renderAppearance.resetPalette(), paletteChanged: () => renderAppearance.paletteChanged() },
-  reveal: (section, anchor) => { if (section === "models") atelier.reveal(anchor); },
+  reveal(section, anchor) {
+    if (section === "models") atelier.reveal(anchor);
+    if (section === "interface") renderAppearance.themes.reveal(anchor);
+    if (section === "catalog") catalogUi.reveal(anchor);
+  },
   entities: settingsEntities,
   facts: settingsFacts,
 });
@@ -6423,7 +6469,8 @@ function settingsEntities() {
   })));
   const trust = state.boot.trust && !state.boot.trust.trusted && activeProject()
     ? [{ title: "Review project trust", section: "Project & Trust", terms: "trust", tags: ["needs-attention", "project"], run: () => selectSettings("workspace", "trust") }] : [];
-  return [...atelier.entities(), ...integrations, ...trust];
+  return [...atelier.entities(), ...renderAppearance.themes.entities(id => selectSettings("interface", "themes." + id)),
+    ...catalogUi.entities(id => selectSettings("catalog", id)), ...integrations, ...trust];
 }
 
 function settingsFacts() {
@@ -6441,7 +6488,8 @@ function settingsFacts() {
       { key: "security", title: "Permissions for new chats", value: preset },
       { key: "workspace", title: "Project trust", value: !project ? "No project" : trust?.trusted ? "Trusted" : "Restricted", note: project ? displayText(project.name) : "" },
       { key: "integrations", title: "Integrations", value: attention.length ? "Needs attention" : active ? "Ready" : total ? "Off" : "Not configured" },
-      { key: "interface", title: "Theme", value: { system: "System", light: "Light", dark: "Dark" }[state.boot.appearance.theme] ?? state.boot.appearance.theme },
+      { key: "interface", title: "Theme", value: { system: "System", light: "Light", dark: "Dark" }[state.boot.appearance.theme] ?? state.boot.appearance.theme,
+        note: renderAppearance.themes.currentName() ?? "" },
       { key: "agent", title: "Autonomy", value: $("autonomy-value").textContent || "Loading…" },
     ],
     attention: [
@@ -7281,10 +7329,12 @@ const providerPresets = [
 ];
 function providerDialog(item, options = {}) {
   const id = item?.id ?? "profile-" + crypto.randomUUID();
-  const name = field("Provider name", "label", item?.label, { required: true });
-  const baseUrl = field("Base URL", "baseUrl", item?.baseUrl, { type: "url", required: true, placeholder: "https://example.com/v1" });
+  // A catalog suggestion only fills in the form. Nothing is saved before the user does.
+  const { suggestion } = options;
+  const name = field("Provider name", "label", item?.label ?? suggestion?.label, { required: true });
+  const baseUrl = field("Base URL", "baseUrl", item?.baseUrl ?? suggestion?.baseUrl, { type: "url", required: true, placeholder: "https://example.com/v1" });
   const apiKey = field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Optional for endpoints without authentication" });
-  const models = field("Model IDs", "models", item && [...item.models, ...(item.disabledModels ?? [])].join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" });
+  const models = field("Model IDs", "models", [...new Set([...(item?.models ?? []), ...(item?.disabledModels ?? []), ...(suggestion ? [suggestion.model] : [])])].join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" });
   const inputs = [name, baseUrl, apiKey, models].map(wrap => wrap.lastElementChild);
   const [nameInput, urlInput, , modelsInput] = inputs;
   const test = field("Test the connection after saving", "testOnSave", options.testOnSave || !item, { type: "checkbox" });
@@ -8812,6 +8862,7 @@ function renderSettingsDanger() {
       await Promise.all([renderAppearance.cancel(), agentForm.cancel(), composerForm.cancel(), manualForms.get("prompt-settings").settled()]);
       try {
         await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
+        await renderAppearance.themes.reset();
         await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
         await saveRuntimeSettings("agent", { autonomy: 50, communication: "adaptive", alwaysPlan: false, planComplex: true, clarifyEarly: true,
           implementAfterConfirmation: true, confirmApproach: true, promptMode: "standard", customInstructions: "", workflowInstructions: "" }, { quiet: true });

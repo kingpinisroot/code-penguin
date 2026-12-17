@@ -598,65 +598,100 @@
             <nav id="settings-anchors" aria-label="On this page" hidden></nav>
             <div data-settings-panel="overview"><div id="settings-overview"></div></div>
             <div data-settings-panel="interface" hidden>
-              <form id="appearance" class="section-block" data-subsection="appearance" data-label="Appearance" data-save="auto">
-                <div class="section-actions"><h2>Appearance <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span id="appearance-status">Saves automatically</span><span id="appearance-announcement" class="sr-only" role="status"></span></div>
-                <div class="appearance-layout">
-                  <div>
-                    <div class="setting" data-setting-id="interface.theme">
-                    <fieldset class="theme-options">
-                      <legend>Theme</legend>
-                      <label><input type="radio" name="theme" value="system" checked><span>System</span></label>
-                      <label><input type="radio" name="theme" value="light"><span>Light</span></label>
-                      <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
-                    </fieldset>
-                    </div>
-                    <p id="theme-override" hidden>Custom background overrides the theme. Choose Background and use the preset color to follow the theme.</p>
-                    <div class="setting" data-setting-id="interface.accent">
-                    <fieldset class="accent-options">
-                      <legend>Accent color</legend>
-                      <label data-accent="green" title="Aurora"><input type="radio" name="accent" value="green" aria-label="Aurora" checked><span></span></label>
-                      <label data-accent="blue" title="Glacier"><input type="radio" name="accent" value="blue" aria-label="Glacier"><span></span></label>
-                      <label data-accent="purple" title="Twilight"><input type="radio" name="accent" value="purple" aria-label="Twilight"><span></span></label>
-                      <label data-accent="orange" title="Ember"><input type="radio" name="accent" value="orange" aria-label="Ember"><span></span></label>
-                      <label data-accent="rose" title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose"><span></span></label>
-                    </fieldset>
-                    </div>
-                    <div class="setting" data-setting-id="interface.system-color">
-                    <fieldset class="theme-options">
-                      <legend>System color</legend>
-                      <label><input type="radio" name="systemColor" value="penguin" checked><span>Penguin</span></label>
-                      <label><input type="radio" name="systemColor" value="slate"><span>Slate</span></label>
-                      <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
-                      <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
-                    </fieldset>
-                    </div>
-                    <div class="setting" data-setting-id="interface.palette">
-                    <fieldset class="palette-editor">
-                      <legend>Custom colors</legend>
-                      <label>Color role<select id="palette-role"><option value="background">Background</option><option value="surface">Surface</option><option value="text">Text</option><option value="accent">Accent</option></select></label>
-                      <div class="palette-inputs">
-                        <label>Color<input id="palette-color" type="color" value="#17262c"></label>
-                        <label>Hex (optional)<input id="palette-hex" aria-describedby="palette-error palette-contrast" maxlength="7" spellcheck="false"></label>
-                      </div>
-                      <div id="palette-error" role="status"></div>
-                      <details><summary>HSB values</summary>
-                        <div class="palette-hsb">
-                          <label>Hue<input id="palette-hue" type="number" required min="0" max="359" step="1"></label>
-                          <label>Saturation %<input id="palette-saturation" type="number" required min="0" max="100" step="1"></label>
-                          <label>Brightness %<input id="palette-brightness" type="number" required min="0" max="100" step="1"></label>
-                        </div>
-                      </details>
-                      <button type="button" id="palette-reset">Use preset color</button>
-                    </fieldset>
+              <section id="theme-shelf" class="section-block" data-subsection="themes" data-label="Themes" data-setting-id="interface.themes" data-save="auto">
+                <div class="section-actions"><h2>Themes <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
+                <div id="theme-stage">
+                  <div id="theme-stage-scene"></div>
+                  <div class="theme-stage-side">
+                    <div id="theme-stage-facts"></div>
+                    <div class="theme-slots">
+                      <div class="setting" data-setting-id="interface.light-theme"><label>Light theme<select id="light-theme" data-theme-slot="light" disabled><option value="">Preset colors</option></select></label></div>
+                      <div class="setting" data-setting-id="interface.dark-theme"><label>Dark theme<select id="dark-theme" data-theme-slot="dark" disabled><option value="">Preset colors</option></select></label></div>
                     </div>
                   </div>
+                </div>
+                <div class="theme-tools">
+                  <input id="theme-search" type="search" aria-label="Search themes" placeholder="Search themes" autocomplete="off" data-setting-id="interface.theme-search" data-setting-focus>
+                  <div id="theme-filters" role="group" aria-label="Filter themes"></div>
+                  <div class="row-actions">
+                    <button type="button" id="theme-revert" data-setting-id="interface.theme-revert" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-revert"></use></svg>Revert</button>
+                    <button type="button" id="theme-import" data-setting-id="interface.theme-import">Import theme…</button>
+                    <button type="button" id="theme-export" data-setting-id="interface.theme-export" aria-haspopup="dialog">Export current colors</button>
+                  </div>
+                </div>
+                <p id="theme-status" class="save-hint" role="status"></p>
+                <div id="theme-grid" aria-label="Themes" role="group"></div>
+              </section>
+              <form id="appearance" class="section-block" data-subsection="appearance" data-label="Display" data-save="auto">
+                <div class="section-actions"><h2>Display <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span id="appearance-status">Saves automatically</span><span id="appearance-announcement" class="sr-only" role="status"></span></div>
+                <div class="display-options">
+                    <div class="setting" data-setting-id="interface.theme">
+                      <fieldset class="theme-options">
+                        <legend>Mode</legend>
+                        <label><input type="radio" name="theme" value="system" checked><span>System</span></label>
+                        <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+                        <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+                      </fieldset>
+                    </div>
+                    <div class="setting" data-setting-id="interface.density"><label class="density-label">Density<select name="density"><option value="normal">Comfortable</option><option value="compact">Compact</option></select></label></div>
+                </div>
+                <p id="theme-override" hidden>Your custom background decides between light and dark. Reset Background under Custom colors to follow the mode.</p>
+                <details id="appearance-advanced" data-setting-id="interface.advanced">
+                  <summary data-setting-focus>Custom colors (Advanced)</summary>
+                  <p class="muted">Your own colors override the theme. Weak combinations are adjusted so text stays readable.</p>
+                  <div class="appearance-layout">
+                    <div>
+                    <div class="setting" data-setting-id="interface.palette">
+                      <fieldset class="palette-editor">
+                        <legend>Custom colors</legend>
+                        <label>Color role<select id="palette-role"><option value="background">Background</option><option value="surface">Surface</option><option value="text">Text</option><option value="accent">Accent</option></select></label>
+                        <div class="palette-inputs">
+                          <label>Color<input id="palette-color" type="color" value="#17262c"></label>
+                          <label>Hex (optional)<input id="palette-hex" aria-describedby="palette-error palette-contrast" maxlength="7" spellcheck="false"></label>
+                        </div>
+                        <div id="palette-error" role="status"></div>
+                        <details><summary>HSB values</summary>
+                          <div class="palette-hsb">
+                            <label>Hue<input id="palette-hue" type="number" required min="0" max="359" step="1"></label>
+                            <label>Saturation %<input id="palette-saturation" type="number" required min="0" max="100" step="1"></label>
+                            <label>Brightness %<input id="palette-brightness" type="number" required min="0" max="100" step="1"></label>
+                          </div>
+                        </details>
+                        <div class="row-actions"><button type="button" id="palette-reset">Reset this color</button><button type="button" id="palette-reset-all" disabled>Reset all custom colors</button></div>
+                      </fieldset>
+                    </div>
+                    <p id="preset-note" class="muted" hidden></p>
+                    <div class="setting" data-setting-id="interface.accent">
+                      <fieldset class="accent-options">
+                        <legend>Accent color</legend>
+                        <label data-accent="green" title="Aurora"><input type="radio" name="accent" value="green" aria-label="Aurora" checked><span></span></label>
+                        <label data-accent="blue" title="Glacier"><input type="radio" name="accent" value="blue" aria-label="Glacier"><span></span></label>
+                        <label data-accent="purple" title="Twilight"><input type="radio" name="accent" value="purple" aria-label="Twilight"><span></span></label>
+                        <label data-accent="orange" title="Ember"><input type="radio" name="accent" value="orange" aria-label="Ember"><span></span></label>
+                        <label data-accent="rose" title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose"><span></span></label>
+                      </fieldset>
+                    </div>
+                    <div class="setting" data-setting-id="interface.system-color">
+                      <fieldset class="theme-options">
+                        <legend>System color</legend>
+                        <label><input type="radio" name="systemColor" value="penguin" checked><span>Penguin</span></label>
+                        <label><input type="radio" name="systemColor" value="slate"><span>Slate</span></label>
+                        <label><input type="radio" name="systemColor" value="ocean"><span>Ocean</span></label>
+                        <label><input type="radio" name="systemColor" value="sand"><span>Sand</span></label>
+                      </fieldset>
+                    </div>
+                    </div>
                   <div id="appearance-preview" data-theme="system" data-accent="green" data-system-color="penguin" aria-hidden="true">
                     <div class="preview-rail"><img src="/code-penguin.png" width="23" height="23" alt=""><i></i><i></i></div>
                     <div class="preview-main"><strong>Chat</strong><div class="preview-composer"><span>Ask Code Penguin…</span><b><svg class="icon-svg" aria-hidden="true"><use href="#i-send"></use></svg></b></div></div>
                   </div>
-                </div>
-                <p id="palette-contrast" class="muted"></p>
-                <div class="setting" data-setting-id="interface.density"><label class="density-label">Density<select name="density"><option value="normal">Comfortable</option><option value="compact">Compact</option></select></label></div>
+                  </div>
+                  <section class="role-report" data-setting-id="interface.contrast" aria-labelledby="role-report-title">
+                    <h3 id="role-report-title" tabindex="-1">Contrast</h3>
+                    <p id="palette-contrast" class="muted"></p>
+                    <div id="role-meters"></div>
+                  </section>
+                </details>
               </form>
             </div>
             <div data-settings-panel="chat-input" hidden>
