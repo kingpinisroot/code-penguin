@@ -1070,11 +1070,15 @@ else {
     });
 
     let workbenchBrowser;
+    // Opened when no project was chosen. It stays a usable project; the server
+    // reports `firstRun` in /api/bootstrap so the UI can offer setup instead.
+    const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
     const open = async (workspace, register = false) => {
       refreshProjectPrefs();
       const previous = desktop;
       desktop = await startDesktop({
         cwd: workspace,
+        scratchWorkspace: scratch,
         preferences,
         notify: (note) => notifyRun(note),
         // Native runs drive the workbench browser through this pool, one slot per concurrent run.
@@ -1113,7 +1117,6 @@ else {
     };
     const flag = process.argv.indexOf("--workspace");
     const openScratch = async () => {
-      const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
       await mkdir(scratch, { recursive: true, mode: 0o700 });
       await open(scratch, !prefs.projects.some((item) => item.workspace === scratch) ||
         prefs.projects.some((item) => item.id === prefs.activeProjectId && item.workspace === homedir()));

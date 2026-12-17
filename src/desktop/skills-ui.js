@@ -7,7 +7,7 @@ const reasons = {
   untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
 };
 
-export function mountSkills({ $, el, button, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus }) {
+export function mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus }) {
   const list = $("skills-list");
   const path = id => "/api/skills/" + encodeURIComponent(id);
   const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
@@ -17,7 +17,7 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     for (let attempt = 0; ; attempt++) {
       try {
         await request(url, method, data);
-        changed();
+        await changed();
         await load();
         return;
       } catch (error) {
@@ -91,17 +91,18 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     const badge = el("span", sources[source.kind] ?? source.label, "skill-source");
     badge.title = source.path || source.label;
     main.append(el("strong", skill.name + (skill.sameName?.length ? " · " + id : "")), badge);
-    const statusKey = !skill.enabled ? "off"
+    const integration = state.boot?.integrations?.skills?.items?.find(entry => entry.id === "skill:" + id);
+    const statusKey = integration?.status ?? (!skill.enabled ? "off"
       : skill.reason === "untrusted" || skill.state === "untrusted" ? "needs-trust"
       : skill.reason === "missing-permission" ? "permission-required"
       : skill.reason === "opt-in" ? "opt-in"
-      : skill.state === "active" ? "active" : "unavailable";
+      : skill.state === "active" ? "active" : "unavailable");
     const statusLabels = state.boot?.integrations?.statusLabels ?? {};
     const reasonLabels = state.boot?.integrations?.reasonLabels ?? {};
     const chip = el("span", statusLabels[statusKey] ?? (statusKey === "active" ? "Active" : skill.state),
       "skill-status status-chip");
     chip.dataset.status = statusKey;
-    chip.title = reasonLabels[skill.reason] ?? reasons[skill.reason] ?? "";
+    chip.title = integration?.reasonLabel ?? reasonLabels[skill.reason] ?? reasons[skill.reason] ?? "";
     badge.after(chip);
     if (skill.description) main.append(el("span", skill.description, "skill-description"));
     const scopeLabel = skill.scope === "project" ? "This project only" : "Applies to all projects";
@@ -142,15 +143,24 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     if (state.view !== "skills" || !state.boot) return;
     $("skills-empty").hidden = true;
     const restore = rowFocus(list, "data-skill");
-    if (!list.childElementCount) list.replaceChildren(el("p", "Loading skills…", "empty-row"));
+    if (!list.childElementCount || list.querySelector(".state-panel")) list.replaceChildren(statePanel("loading", "Loading skills…", "Fetching available skills for this project."));
     try {
       const { skills } = await request("/api/skills" + scope());
       if (version !== key) return;
       list.replaceChildren(...skills.map(row));
       if (document.activeElement === document.body) restore();
       $("skills-empty").hidden = skills.length !== 0;
+      if (!skills.length) {
+        $("skills-empty").replaceChildren(statePanel("empty", "No skills available",
+          "No skills available. Add a skill to get started, or import an existing SKILL.md.",
+          state.boot.native ? "Add skill" : "Add skill (desktop app)",
+          () => { const control = $("add-skill"); if (control && !control.disabled) control.click(); },
+          { disabled: !state.boot.native, disabledTitle: "Available in the desktop app." }));
+      } else $("skills-empty").replaceChildren();
     } catch (error) {
-      if (version === key) list.replaceChildren(el("p", error.message, "wb-error"), button("Retry", load));
+      if (version !== key) return;
+      $("skills-empty").hidden = true;
+      list.replaceChildren(statePanel("error", "Could not load skills", error.message, "Retry", () => void load()));
     }
   }
   $("add-skill").onclick = () => edit();

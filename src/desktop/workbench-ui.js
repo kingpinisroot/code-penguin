@@ -24,7 +24,7 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate }) {
+export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -152,8 +152,14 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   });
   if (typeof ResizeObserver === "function") new ResizeObserver(syncOverflow).observe(tabList);
   // Agent control reveals the Browser tab (src/desktop/BROWSER_AGENT_CONTRACT.md).
+  function workbenchState(state, ...args) {
+    const panel = statePanel(state, ...args);
+    panel.classList.add("wb-state");
+    if (state === "error") panel.classList.add("wb-error");
+    return panel;
+  }
   const browser = mountBrowser($, transientMenus, {
-    el, button, request,
+    el, button, request, workbenchState,
     reveal() {
       active = "browser";
       if (panel.hidden) setOpen(true);
@@ -305,10 +311,12 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
   // The pending node belongs to a single request. Closing a preview, refreshing
   // a list or switching projects detaches it, including nested folder requests.
   async function loadInto(target, endpoint, query, render, recover) {
-    const pending = el("p", "Loading…", "wb-note");
+    const retry = () => { if (target.isConnected) void loadInto(target, endpoint, query, render, recover); };
+    const pending = workbenchState("loading", "Loading…", "");
     target.replaceChildren(pending);
     if (!project) {
-      pending.textContent = "Choose a project to browse its workspace.";
+      target.replaceChildren(workbenchState("empty", "No project selected",
+        "Choose a project to browse its workspace.", "Choose project", () => $("breadcrumb-project")?.click()));
       return;
     }
     const params = new URLSearchParams({ projectId: project.id, ...query });
@@ -323,8 +331,7 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
       pending.replaceWith(render(data));
     } catch (error) {
       if (!pending.isConnected || recover?.(error)) return;
-      pending.textContent = failureText(error);
-      pending.classList.add("wb-error");
+      target.replaceChildren(workbenchState("error", "Could not load", failureText(error), "Retry", retry));
     }
   }
 
@@ -450,7 +457,10 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     function folder(target, path) {
       void loadInto(target, "workspace/tree", { path, depth: 1 }, ({ entries, truncated, limits }) => {
         const items = document.createDocumentFragment();
-        if (!entries.length) items.append(el("p", "Empty folder", "wb-note"));
+        if (!entries.length) {
+          items.append(workbenchState("empty", "Empty folder",
+            "This folder has no files or subfolders.", "Refresh", () => refresh()));
+        }
         for (const entry of entries) {
           const row = button("", null, "wb-row");
           row.title = entry.path;
@@ -489,13 +499,19 @@ export function mountWorkbench({ $, el, button, icon, request, hljs, transientMe
     }
 
     function changes({ repository, branch, counts, files, truncated, limits }) {
-      if (!repository) return el("p", "This workspace is not a Git repository.", "wb-note");
+      if (!repository) {
+        return workbenchState("empty", "This workspace is not a Git repository.",
+          "Open a folder that uses Git to review changes.", "Show files", () => $("tab-files")?.click());
+      }
       heading.textContent = branch?.head || branch?.oid?.slice(0, 8) || "Detached HEAD";
       heading.prepend(icon("fork"));
       heading.title = branch?.upstream ?? "";
       const items = document.createDocumentFragment();
       if (truncated) items.append(el("p", `Partial Git status · up to ${limits.maxFiles} files.`, "wb-note"));
-      if (!files.length && !truncated) items.append(el("p", "Working tree clean", "wb-note"));
+      if (!files.length && !truncated) {
+        items.append(workbenchState("empty", "Working tree clean",
+          "Changed files appear here after edits or a run.", "Refresh", () => refresh()));
+      }
       for (const [key, label] of [["conflicted", "Conflicts"], ["staged", "Staged"], ["unstaged", "Changes"], ["untracked", "Untracked"]]) {
         if (!counts[key]) continue;
         const group = el("details");
@@ -716,7 +732,7 @@ function installSplitter(panel, handle, layout) {
 const BROWSER_ACTIONS = { navigate: "Opened", snapshot: "Read page", screenshot: "Browser screenshot", click: "Clicked", fill: "Filled", wait: "Waited", state: "Checked state" };
 const BROWSER_OUTCOMES = { error: "failed", declined: "declined", cancelled: "stopped" };
 
-function mountBrowser($, menus, { el, button, request, reveal }) {
+function mountBrowser($, menus, { el, button, request, workbenchState, reveal }) {
   const bridge = window.penguinDesktop?.browser;
   const slots = $("browser-slots");
   const viewport = $("browser-viewport");
@@ -728,6 +744,12 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
     slots.replaceChildren();
     toolbar.hidden = true;
     status.textContent = "The embedded browser is available in the Electron desktop app.";
+    status.dataset.state = "empty";
+    const panel = workbenchState("empty", "Browser unavailable",
+      "The embedded browser is available in the Electron desktop app.",
+      "Close workbench", () => $("workbench-close").click());
+    panel.id = "browser-empty";
+    viewport.replaceChildren(panel);
     return { layout() {}, withMenu: (show) => show(), runStarted() {}, syncChat() {} };
   }
   let lastState, currentSessionId;
@@ -838,14 +860,39 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   let nativeMenu = false;
   let frame = 0;
   let currentUrl = "";
+  let emptyPanel;
+  function syncEmptyState(state) {
+    if (!state?.url && !state?.loading && !state?.error) {
+      if (!emptyPanel?.isConnected || emptyPanel.dataset.state !== "empty") {
+        emptyPanel = workbenchState("empty", "Start browsing",
+          "Enter a URL or localhost address above. Ask Code Penguin to use the browser when you want it controlled.",
+          "Focus address bar", () => { url.focus(); url.select(); });
+        emptyPanel.id = "browser-empty";
+        viewport.replaceChildren(emptyPanel);
+      }
+      return;
+    }
+    if (state?.error) {
+      const label = { blocked: "Blocked", load: "Load failed", crashed: "Page crashed" }[state.error.kind] ?? "Page failed";
+      emptyPanel = workbenchState("error", label, state.error.description || "The page could not be loaded.",
+        "Retry", () => void invoke("reload"));
+      emptyPanel.id = "browser-empty";
+      viewport.replaceChildren(emptyPanel);
+      return;
+    }
+    if (emptyPanel?.isConnected) emptyPanel.remove();
+    emptyPanel = null;
+  }
   update({ url: "", title: "", canGoBack: false, canGoForward: false, loading: false });
   function report(message) {
     status.textContent = message;
     status.title = message;
     status.classList.add("wb-error");
+    status.dataset.state = "error";
   }
   function update(state) {
     renderSlots(state);
+    syncEmptyState(state);
     const match = chatSlot(state);
     const prevMatch = chatSlot(lastState);
     // Keep an explicit tab choice until this chat gains a browser or changes runs.
@@ -862,6 +909,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
     $("browser-reload").disabled = !state.url;
     toolbar.ariaBusy = String(state.loading);
     status.classList.remove("wb-error");
+    status.dataset.state = state.loading ? "loading" : !state.url ? "empty" : "ready";
     status.textContent = state.loading ? "Loading…" : state.title || state.url || "Enter an address to start browsing.";
     status.title = status.textContent;
     if (state.error) {
@@ -947,7 +995,7 @@ function mountBrowser($, menus, { el, button, request, reveal }) {
   });
   new ResizeObserver(layout).observe(viewport);
   const observer = new MutationObserver(layout);
-  for (const node of [...menus, $("dialog"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
+  for (const node of [...menus, $("dialog"), $("onboarding"), $("onboarding-checklist"), $("approval-inbox"), $("quick-dialog"), $("command-palette"), $("subagent-chat"), $("sidebar"), $("slash-palette"), $("mention-palette"), $("code-composer"), $("alert")]) {
     if (node) observer.observe(node, { attributes: true, attributeFilter: ["hidden", "open", "class"] });
   }
   if ($("composer")?.parentElement) observer.observe($("composer").parentElement, { subtree: true, childList: true });

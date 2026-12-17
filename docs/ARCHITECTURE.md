@@ -141,11 +141,45 @@ the global first-run checklist `{ completedSteps, dismissed, completedAt?, updat
 step IDs, same token format), `dismissed` and `completed` (true records
 `completedAt` once, false clears it). `steps` lists the suggested IDs
 (`project`, `model`, `trust`, `permissions`, `first-message`).
-`GET /api/bootstrap` includes `viewState` (the active project's, or `null`)
-and `onboarding`. Both live in `PENGUIN_HOME/desktop-ui-state.json`
+With `?detect=1` (GET or PATCH) the response adds progress derived from real
+state: `{ detectedSteps, effectiveSteps, remainingSteps, complete, firstRun }`.
+`detectedSteps` are the suggested steps found done: `project` (a project other
+than the scratch workspace exists), `model` (the selected model is usable, or a
+saved provider lists a model), `trust` (the active, non-scratch project is
+trusted), `permissions` (a permission preset or mode was chosen),
+`first-message` (a bounded scan of the 64 newest session files' first 64 KiB
+finds a user message). Detection only adds: `effectiveSteps` is the stored
+`completedSteps` followed by detected steps not stored yet, and explicit
+`completed`/`dismissed` always win. `firstRun` is true while no project other
+than the scratch workspace exists and onboarding is neither completed nor
+dismissed. Without `?detect=1` the shape is unchanged.
+`GET /api/bootstrap` includes `viewState` (the active project's, or `null`),
+`onboarding` (the stored checklist, unchanged), `onboardingProgress` (the
+derived progress above) and `firstRun`; the scratch project carries
+`scratch: true` in `projects`. Electron passes its scratch folder
+(`~/.local/share/code-penguin/workspaces/scratch`) as `startDesktop({ scratchWorkspace })`;
+it stays a usable project, it is just never counted as a chosen one. The
+checklist and view states live in `PENGUIN_HOME/desktop-ui-state.json`
 (owner-only, replaced atomically under a file lock, at most 256 projects with
 the least recently updated dropped first); a missing or damaged file reads as
 empty.
+
+`POST /api/providers/:id/test` (saved `profile-…` providers; optional body
+`{ model }`) checks a connection by listing the provider's models with the
+saved key, within 45 s, and persists nothing (`POST
+/api/providers/:id/models/refresh` is the variant that saves the list). It
+answers 200 with `{ ok: true, id, models, durationMs, model?, modelAvailable? }`
+or `{ ok: false, id, error, durationMs, code?, httpStatus? }` (`code`:
+`timeout`, `unauthorized` for HTTP 401/403, `http_error`); errors are redacted
+and the key never appears in the response. Unknown provider 404, invalid
+`model` 400 `invalid_parameter`, no desktop preferences 409.
+
+The workbench browser's native view takes viewport-relative CSS-pixel bounds
+from the renderer (`penguinDesktop.browser.show/setBounds`); the main process
+only clamps them to the window and applies the zoom factor, so any renderer
+element (the workbench browser panel or a docked activity panel) can host it
+as long as the renderer measures that element and hides the view while it is
+covered.
 
 Project trust is a persistent, revocable list of folders in
 `PENGUIN_HOME/trusted-projects.json` (owner-only, atomically replaced; see

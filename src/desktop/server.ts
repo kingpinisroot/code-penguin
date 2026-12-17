@@ -15,7 +15,7 @@ import { delegateMcpLoader } from "./delegate-mcp.js";
 import { EXTERNAL_RUNTIME_IDS, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, open as openFile, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import {
@@ -27,11 +27,12 @@ import type { ToolApprovalRequest } from "../core/loop.js";
 import { configuredTarget, createProviderRoute } from "../llm/registry.js";
 import type { ProviderToolCall } from "../llm/provider.js";
 import { readAttachedImage } from "../llm/images.js";
+import { ProviderHttpError } from "../llm/errors.js";
 import { modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningCapabilities, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
@@ -105,7 +106,7 @@ import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type Approval
 import { grantMcpServers } from "./mcp-preferences.js";
 import { integrationsModel, type IntegrationReason } from "./integrations.js";
 import { isEnvironmentFile, isTraversalQuery, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
-import { ONBOARDING_STEPS, UiStateStore } from "./ui-state.js";
+import { ONBOARDING_STEPS, UiStateStore, onboardingProgress, type OnboardingSignals, type OnboardingState } from "./ui-state.js";
 import { searchThreads } from "../sessions/threads.js";
 
 const assets = new Map([
@@ -350,6 +351,12 @@ export interface DesktopNotification {
 
 interface DesktopOptions {
   cwd?: string;
+  /**
+   * The hidden scratch folder the launcher opens when no project was chosen
+   * (Electron). It stays a usable project, but onboarding does not count it as
+   * a chosen project, so /api/bootstrap can report `firstRun`.
+   */
+  scratchWorkspace?: string;
   profile?: string;
   /** Trust every workspace, like PENGUIN_TRUST_PROJECT=1. Per-folder trust lives in PENGUIN_HOME/trusted-projects.json. */
   trustProject?: boolean;
@@ -435,7 +442,10 @@ function trustError(error: unknown): unknown {
 }
 
 /** Server-side deadlines for host and runtime calls that can hang (desktop shell handlers, CLI probes). */
-const HOST_CALL_LIMITS = Object.freeze({ openExternalMs: 15_000, openFolderMs: 15_000, runtimeModelsMs: 45_000 });
+const HOST_CALL_LIMITS = Object.freeze({ openExternalMs: 15_000, openFolderMs: 15_000, runtimeModelsMs: 45_000, providerTestMs: 45_000 });
+
+/** Bounds of the first-message scan behind onboarding detection: newest session files, bytes read from each. */
+const ONBOARDING_SCAN = Object.freeze({ sessions: 64, bytes: 64 * 1024 });
 
 /**
  * Reject with 504 `timeout` when `work` takes longer than `ms`, so a hanging
@@ -537,6 +547,32 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const runFlags = async (target: string) => (await trustFor(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;
   const detachGraceMs = Math.max(0, Math.floor(settings.detachGraceMs ?? RUN_LIMITS.detachGraceMs));
   const notify = (note: DesktopNotification) => { try { settings.notify?.(note); } catch { /* notifications never break a run */ } };
+  const scratchWorkspace = settings.scratchWorkspace ? path.resolve(settings.scratchWorkspace) : undefined;
+  /** Whether a project folder is the launcher's scratch workspace (never a chosen project for onboarding). */
+  const isScratch = (target: string | null | undefined) => Boolean(scratchWorkspace && target && path.resolve(target) === scratchWorkspace);
+  let firstMessageSeen = false;
+  /**
+   * Whether any conversation holds a user message: a bounded scan of the
+   * newest session files' heads. A positive answer is kept for the server's
+   * lifetime; it cannot become false again.
+   */
+  const firstMessageSent = async () => {
+    if (firstMessageSeen) return true;
+    const directory = path.join(penguinHome, DEFAULT_SESSIONS_DIR_NAME);
+    const names = (await readdir(directory).catch(() => [] as string[]))
+      .filter((name) => /^[a-z0-9][a-z0-9-]{0,127}\.jsonl$/i.test(name)).sort().reverse().slice(0, ONBOARDING_SCAN.sessions);
+    const buffer = Buffer.alloc(ONBOARDING_SCAN.bytes);
+    for (const name of names) {
+      const handle = await openFile(path.join(directory, name), "r").catch(() => undefined);
+      if (!handle) continue;
+      try {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        if (buffer.subarray(0, bytesRead).includes('"type":"user"')) return (firstMessageSeen = true);
+      } catch { /* unreadable: skip */ }
+      finally { await handle.close().catch(() => undefined); }
+    }
+    return false;
+  };
 
   const mentionFiles = new Map<string, { expires: number; paths: Promise<string[]>; ready?: string[] }>();
   /**
@@ -862,6 +898,35 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const project = projectById(id);
       if (!project) throw new RequestError(404, "Project not found.");
       return project;
+    };
+    /**
+     * Onboarding progress derived from real state (ui-state.ts
+     * `onboardingProgress`). Pass values the caller already resolved.
+     * Signals are booleans only: never a key, path or model list.
+     */
+    const onboardingProgressFor = async (stored: OnboardingState, known: { config?: PenguinConfig; trusted?: boolean } = {}) => {
+      const [config, trusted, messaged] = await Promise.all([
+        known.config ?? chatConfig(activeWorkspace, activePrefs),
+        known.trusted ?? trustFor(activeWorkspace),
+        firstMessageSent(),
+      ]);
+      // The scratch workspace is usable, but it is not a project the user chose.
+      const projectChosen = projects.some((item) => !isScratch(item.workspace));
+      const chosenActive = activeProject?.workspace && !isScratch(activeProject.workspace);
+      const selected = modelSelection(config, prefs);
+      const profile = prefs.providers?.find((item) => item.id === selected.provider);
+      const apiKeyEnv = config.model?.apiKeyEnv;
+      const signals: OnboardingSignals = {
+        project: projectChosen,
+        // The selected model is usable, or a saved provider offers at least one model.
+        model: (profile ? profile.models.includes(selected.model)
+          : Boolean(config.model?.provider === selected.provider && apiKeyEnv && process.env[apiKeyEnv])) ||
+          Boolean(prefs.providers?.some((item) => item.models.length > 0)),
+        trust: Boolean(chosenActive && trusted),
+        permissions: isPermissionPreset(activePrefs.defaults?.permissionPreset) || Boolean(activePrefs.defaults?.permission),
+        "first-message": messaged,
+      };
+      return onboardingProgress(stored, signals, { projectChosen });
     };
     const memoryForProject = (project: DesktopProject, fallbackWorkspace = workspace) => ({
       manager: new MemoryFileManager(project.workspace ? MEMORY_DIRECTORY : `.penguin/projects/${project.id}/memory`),
@@ -1312,6 +1377,59 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         await settings.preferences.save({ kind: "providerModelList", id: profile.id, ...discovered }, activeWorkspace);
         json(response, { id: profile.id, ...discovered });
       } finally { deleting = false; }
+      return;
+    }
+    const testProviderRoute = pathname.match(/^\/api\/providers\/(profile-[a-z0-9-]+)\/test$/);
+    if (request.method === "POST" && testProviderRoute) {
+      // Connection test of a saved provider: list its models with the saved key.
+      // Persists nothing; the response carries no key material.
+      if (!settings.preferences) throw new RequestError(409, "Open Code Penguin desktop to test a saved provider.");
+      const profile = prefs.providers?.find(({ id }) => id === testProviderRoute[1]);
+      if (!profile) throw new RequestError(404, "Saved provider not found.");
+      const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
+      const input = hasBody ? await bodyOf(request) : {};
+      if (input.model !== undefined && (typeof input.model !== "string" || !input.model || input.model.length > 200 ||
+          /[\x00-\x1f\x7f]/.test(input.model))) {
+        throw new RequestError(400, "Choose a valid model ID.", "invalid_parameter", { parameter: "model" });
+      }
+      const model = input.model as string | undefined;
+      const keyOf = settings.preferences.key;
+      const secret = await keyOf(profile.id).catch(() => undefined);
+      const scrub = (text: string) => {
+        let clean = secret && secret.length >= 4 ? text.split(secret).join("[redacted]") : text;
+        clean = redactSecretsInString(clean);
+        return clean.length > 500 ? `${clean.slice(0, 499)}…` : clean;
+      };
+      const controller = new AbortController();
+      const onClose = () => { if (!response.writableEnded) controller.abort(); };
+      response.on("close", onClose);
+      if (response.destroyed) controller.abort();
+      const started = Date.now();
+      try {
+        const listed = await withDeadline((async () => {
+          const { provider } = await desktopTarget(profile, model ?? profile.models[0], keyOf).resolve();
+          if (provider.listModelMetadata) return (await provider.listModelMetadata(controller.signal)).map(({ id }) => id);
+          if (provider.listModels) return provider.listModels(controller.signal);
+          throw new Error("This provider cannot list its models. Send a message to test it.");
+        })(), HOST_CALL_LIMITS.providerTestMs, "The provider did not answer within 45 seconds.");
+        const models = [...new Set(listed)].filter((id) => !secret || !id.includes(secret)).slice(0, 1000);
+        if (!models.length) throw new Error("The provider did not return any model IDs.");
+        json(response, {
+          ok: true, id: profile.id, models, durationMs: Date.now() - started,
+          ...(model ? { model, modelAvailable: models.includes(model) } : {}),
+        });
+      } catch (error) {
+        controller.abort();
+        const status = error instanceof ProviderHttpError ? error.status : undefined;
+        const timedOut = (error instanceof RequestError && error.code === "timeout") ||
+          (error instanceof Error && error.name === "TimeoutError");
+        json(response, {
+          ok: false, id: profile.id, durationMs: Date.now() - started,
+          error: timedOut ? "The provider did not answer in time."
+            : scrub(error instanceof Error ? error.message : "The connection test failed."),
+          ...(timedOut ? { code: "timeout" } : status ? { code: status === 401 || status === 403 ? "unauthorized" : "http_error", httpStatus: status } : {}),
+        });
+      } finally { response.off("close", onClose); }
       return;
     }
     if (pathname === "/api/runtime/settings" && (request.method === "GET" || request.method === "PATCH")) {
@@ -2099,7 +2217,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (pathname === "/api/onboarding" && (request.method === "GET" || request.method === "PATCH")) {
       const state = request.method === "PATCH" ? await uiState.patchOnboarding(await bodyOf(request)) : await uiState.onboarding();
-      json(response, { ...state, steps: ONBOARDING_STEPS });
+      // `?detect=1` adds the derived progress; without it the shape stays the stored checklist.
+      const detect = ["1", "true"].includes(searchParams.get("detect") ?? "");
+      json(response, { ...state, steps: ONBOARDING_STEPS, ...(detect ? await onboardingProgressFor(state) : {}) });
       return;
     }
     if (request.method === "GET" && pathname === "/api/bootstrap") {
@@ -2122,11 +2242,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const [viewState, onboarding] = selectedProjectId
         ? await Promise.all([uiState.viewState(selectedProjectId), uiState.onboarding()])
         : [undefined, await uiState.onboarding()];
+      const progress = await onboardingProgressFor(onboarding, { config, trusted: trust.trusted });
       const palette = normalizePalette(prefs.appearance?.palette);
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject: trust.trusted,
         trust,
-        projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId })),
+        projects: projects.map((item) => ({ ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId,
+          ...(isScratch(item.workspace) ? { scratch: true } : {}) })),
+        // No chosen project yet (scratch or none) and onboarding neither completed nor dismissed.
+        firstRun: progress.firstRun,
         native: Boolean(settings.preferences),
         capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder), activeCount: activeByRuntime[defaultRuntime.id], activeByRuntime },
         preferences: {
@@ -2212,6 +2336,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         integrations: integrations.model,
         viewState: viewState ? { projectId: selectedProjectId, ...viewState } : null,
         onboarding: { ...onboarding, steps: ONBOARDING_STEPS },
+        onboardingProgress: progress,
       });
       return;
     }

@@ -153,10 +153,11 @@
           </nav>
         </div>
         <nav class="workspace-integrations" aria-label="Integrations">
-          <button data-view="mcp"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg></span><span>MCP servers</span></button>
-          <button data-view="skills"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg></span><span>Skills</span></button>
-          <button data-view="hooks"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg></span><span>Hooks</span></button>
-          <button data-view="plugins"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Plugins</span></button>
+          <div class="rail-label integrations-heading">Integrations</div>
+          <button data-view="mcp"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg></span><span>MCP servers</span><small class="nav-count" data-integration-count="mcp"></small></button>
+          <button data-view="skills"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg></span><span>Skills</span><small class="nav-count" data-integration-count="skills"></small></button>
+          <button data-view="hooks"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg></span><span>Hooks</span><small class="nav-count" data-integration-count="hooks"></small></button>
+          <button data-view="plugins"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Plugins</span><small class="nav-count" data-integration-count="plugins"></small></button>
         </nav>
         <div class="history">
           <div class="rail-label thread-rail">Chats<button id="thread-picker-open" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse chats</button></div>
@@ -179,6 +180,7 @@
           <button data-view="chat" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use><use class="active-icon" href="#i-chat-active"></use></svg></span><span>Chat</span></button>
           <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use><use class="active-icon" href="#i-gear-active"></use></svg></span><span>Settings</span></button>
         </nav>
+        <button type="button" id="onboarding-checklist-open" class="quiet-button onboarding-link" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-check"></use></svg><span>Erste Schritte</span><span id="onboarding-progress-label" class="nav-count"></span></button>
         <div id="version"></div>
       </footer>
     </aside>
@@ -231,7 +233,9 @@
         <div id="branch-origin" class="branch-origin" hidden></div>
         <div id="scroll" class="chat-scroll" role="region" aria-label="Chat messages" tabindex="0">
           <div class="chat-inner">
-            <div id="empty" class="empty">
+            <div id="setup-card" class="setup-card" hidden></div>
+            <div id="boot-state" hidden></div>
+            <div id="empty" class="empty" data-state="empty">
               <div class="empty-mark">
                 <svg class="icefield" viewBox="0 0 560 96" fill="none" stroke="currentColor" aria-hidden="true">
                   <defs>
@@ -244,7 +248,11 @@
               <div>
                 <h1>What are we working on?</h1>
                 <p id="empty-project">Choose a project to start a conversation.</p>
-                <button id="empty-add-project" type="button" data-edit hidden>New project…</button>
+                <p id="empty-hint" class="muted">Describe a task and press Enter. Use the workbench for files and diffs, or press Ctrl+K for commands.</p>
+                <button id="empty-add-project" type="button" class="primary" data-edit hidden>New project…</button>
+                <button id="empty-open-project" type="button" class="primary" hidden>Choose a project</button>
+                <button id="empty-setup-model" type="button" class="primary" hidden>Set up a model</button>
+                <button id="empty-start-chat" type="button" class="primary" hidden>Write your first message</button>
               </div>
             </div>
             <div id="messages" role="region" aria-label="Conversation"></div>
@@ -266,6 +274,10 @@
           </template>
           <div id="approval"></div>
           <div id="guidance" role="region" aria-label="Run guidance" hidden></div>
+          <div id="model-setup-banner" class="state-panel model-setup-banner" data-state="empty" hidden>
+            <div class="state-copy"><strong class="state-title">No model is configured yet.</strong><p class="state-text">Connect a provider and model to start a conversation.</p></div>
+            <button type="button" id="composer-setup-model" class="primary state-action">Set up model</button>
+          </div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
@@ -418,6 +430,7 @@
             <button type="button" id="plugins-catalog-tab" aria-pressed="false" aria-controls="plugins-catalog">Catalog</button>
             <button type="button" id="plugins-claude-tab" aria-pressed="false" aria-controls="plugins-claude">Import from Claude Code</button>
           </nav>
+          <div class="integrations-overview" data-integration-context="plugins" aria-label="Integrations overview"></div>
           <div id="plugins-installed">
             <div class="section-actions"><h2>Installed plugins</h2><button id="install-plugin" type="button" class="primary">Install plugin…</button></div>
             <div id="plugin-list"></div>
@@ -452,6 +465,7 @@
       <section id="mcp" class="view sheet" aria-labelledby="mcp-title" hidden>
         <div class="sheet-inner">
           <div class="section-title section-actions"><div><h1 id="mcp-title">MCP servers</h1><p>All projects can see global servers. Each project chooses which servers it can use.</p></div><button id="add-mcp" class="primary" disabled>Add server</button></div>
+          <div class="integrations-overview" data-integration-context="mcp" aria-label="Integrations overview"></div>
           <nav class="row-actions mcp-views" aria-label="MCP views">
             <button type="button" id="mcp-configured-tab" aria-pressed="true" aria-controls="mcp-configured">Configured servers</button>
             <button type="button" id="mcp-catalog-tab" aria-pressed="false" aria-controls="mcp-catalog">Catalog</button>
@@ -470,18 +484,20 @@
       <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
         <div class="sheet-inner">
           <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Changes apply to the next run. Select a skill to inspect its instructions.</p></div><div class="row-actions"><button id="import-skill" type="button" disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
+          <div class="integrations-overview" data-integration-context="skills" aria-label="Integrations overview"></div>
           <div>
             <div id="skills-list"></div>
-            <p id="skills-empty" class="empty-row" hidden>No skills available. Add a skill to get started.</p>
+            <div id="skills-empty" hidden></div>
           </div>
         </div>
       </section>
       <section id="hooks" class="view sheet" aria-labelledby="hooks-title" hidden>
         <div class="sheet-inner">
           <div class="section-title section-actions"><div><h1 id="hooks-title">Hooks</h1><p>Run a shell command when a specific event occurs.</p></div><button id="add-hook" class="primary" disabled>Add hook</button></div>
+          <div class="integrations-overview" data-integration-context="hooks" aria-label="Integrations overview"></div>
           <div>
             <div id="hooks-list"></div>
-            <p id="hooks-empty" class="empty-row" hidden>Add a hook and choose when it runs, such as when a tool starts or asks for approval.</p>
+            <div id="hooks-empty" hidden></div>
           </div>
         </div>
       </section>
@@ -645,11 +661,12 @@ SOFTWARE.</pre>
             </div>
             <div data-settings-panel="integrations" hidden>
               <h2>Integrations</h2>
-              <div class="settings-links">
-                <button type="button" data-open-view="mcp"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg>MCP servers<span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
-                <button type="button" data-open-view="skills"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Skills<span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
-                <button type="button" data-open-view="hooks"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg>Hooks<span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
-                <button type="button" data-open-view="plugins"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins<span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+              <p id="settings-integrations-summary" class="muted">Status and counts for MCP servers, skills, hooks and plugins.</p>
+              <div id="settings-integrations" class="settings-links">
+                <button type="button" data-open-view="mcp"><svg class="icon-svg" aria-hidden="true"><use href="#i-mcp"></use></svg>MCP servers<span class="integration-meta" data-settings-integration="mcp"></span><span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="skills"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Skills<span class="integration-meta" data-settings-integration="skills"></span><span class="scope">Global / Project</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="hooks"><svg class="icon-svg" aria-hidden="true"><use href="#i-hook"></use></svg>Hooks<span class="integration-meta" data-settings-integration="hooks"></span><span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+                <button type="button" data-open-view="plugins"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins<span class="integration-meta" data-settings-integration="plugins"></span><span class="scope">Global</span><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
               </div>
             </div>
             <div data-settings-panel="workspace" hidden>
@@ -868,6 +885,37 @@ SOFTWARE.</pre>
     <input id="quick-query" role="combobox" aria-label="Find workspace file" aria-controls="quick-results" aria-expanded="true" aria-autocomplete="list" placeholder="Find a file by name or path…" autocomplete="off" spellcheck="false">
     <div id="quick-results" role="listbox" aria-label="Files"></div>
     <div class="wb-meta"><span id="quick-count" role="status"></span>Enter to open · Esc to close</div>
+  </dialog>
+  <dialog id="onboarding" class="onboarding-overlay" closedby="none" role="dialog" aria-modal="true" aria-labelledby="onboarding-title" hidden>
+    <div class="onboarding-dialog" tabindex="-1">
+      <header class="onboarding-header">
+        <div><p class="onboarding-kicker">Welcome to Code Penguin</p><h1 id="onboarding-title">Set up Code Penguin</h1></div>
+        <button type="button" id="onboarding-skip" class="quiet-button">Skip for now</button>
+      </header>
+      <ol id="onboarding-progress" class="onboarding-progress" aria-label="Setup progress"></ol>
+      <div id="onboarding-body" class="onboarding-body"></div>
+      <p id="onboarding-status" class="onboarding-status" role="status" aria-live="polite" aria-atomic="true"></p>
+      <footer class="onboarding-footer">
+        <button type="button" id="onboarding-back">Back</button>
+        <button type="button" id="onboarding-next" class="primary">Continue</button>
+      </footer>
+    </div>
+  </dialog>
+  <dialog id="onboarding-checklist" class="onboarding-overlay" closedby="none" role="dialog" aria-modal="true" aria-labelledby="onboarding-checklist-title" hidden>
+    <div class="onboarding-dialog onboarding-checklist-dialog" tabindex="-1">
+      <header class="onboarding-header">
+        <div><p class="onboarding-kicker">Setup</p><h1 id="onboarding-checklist-title">Erste Schritte</h1></div>
+        <button type="button" id="onboarding-checklist-close" class="quiet-button">Close</button>
+      </header>
+      <p class="muted">Finish these steps at your own pace. Progress is saved locally.</p>
+      <p id="onboarding-checklist-status" class="onboarding-status" role="status"></p>
+      <div id="onboarding-checklist-body" class="onboarding-checklist-body"></div>
+      <footer class="onboarding-footer">
+        <button type="button" id="onboarding-checklist-reopen">Open setup</button>
+        <button type="button" id="onboarding-checklist-dismiss" class="quiet-button">Dismiss checklist</button>
+        <button type="button" id="onboarding-checklist-complete" class="primary">Mark setup complete</button>
+      </footer>
+    </div>
   </dialog>
   <dialog id="dialog" aria-labelledby="dialog-title">
     <form id="dialog-form">

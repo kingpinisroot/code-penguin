@@ -94,6 +94,34 @@ function button(label, action, cls) {
   return item;
 }
 
+// One visual vocabulary for loading, empty and error states across every view.
+function statePanel(stateName, title, text, actionLabel, onAction, options = {}) {
+  const panel = el("div", undefined, "state-panel");
+  panel.dataset.state = stateName;
+  if (options.id) panel.id = options.id;
+  if (stateName === "loading") {
+    panel.setAttribute("role", "status");
+    panel.setAttribute("aria-busy", "true");
+  }
+  if (stateName === "error") panel.setAttribute("role", "alert");
+  const copy = el("div", undefined, "state-copy");
+  if (title) copy.append(el("strong", title, "state-title"));
+  if (text) copy.append(el("p", text, "state-text"));
+  panel.append(copy);
+  if (actionLabel && onAction) {
+    const action = button(actionLabel, onAction, (stateName === "empty" ? "primary " : "") + "state-action");
+    if (options.disabled) {
+      action.disabled = true;
+      if (options.disabledTitle) {
+        action.title = options.disabledTitle;
+        action.setAttribute("aria-description", options.disabledTitle);
+      }
+    }
+    panel.append(action);
+  }
+  return panel;
+}
+
 function pretty(value) {
   if (typeof value !== "string") return JSON.stringify(value, null, 2);
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
@@ -106,7 +134,7 @@ async function request(path, method = "GET", data, raw = false, signal) {
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
     const error = new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
-    throw Object.assign(error, { code: failure.code, details: failure.details });
+    throw Object.assign(error, { code: failure.code, details: failure.details, status: response.status });
   }
   return raw ? response : response.json();
 }
@@ -367,7 +395,7 @@ async function loadCapabilities(runtime = activeRuntime()) {
             if (entry.type === "mcp") {
               await reloadBoot();
               await loadCapabilities(runtime);
-            }
+            } else if (await refreshIntegrationCounts() && entry.type === "hook") renderHooks();
           } catch (error) {
             notice(error.message);
           } finally {
@@ -550,7 +578,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   $("menu").setAttribute("aria-expanded", "false");
   if (name === "agents") {
     renderAgents();
-    if (!state.busy) void refreshAgents().catch((error) => notice(error.message));
+    if (!state.busy) void loadAgents();
   }
   if (name === "skills") void skills.load();
   if (name === "memory") void refreshMemory();
@@ -559,7 +587,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   if (name === "settings" && state.boot) void loadEffectivePolicy();
   if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
   if (name === "plugins" && !state.busy) {
-    void refreshPlugins().catch((error) => notice(error.message));
+    void refreshIntegrationCounts().catch((error) => notice(error.message));
     if (!$("plugins-catalog").hidden) void loadPluginView("catalog");
     if (!$("plugins-claude").hidden) void loadPluginView("claude");
   }
@@ -759,7 +787,18 @@ function renderModelPicker() {
     const message = search ? "No matching models." : catalog()?.error ??
       (catalog()?.loading ? "Loading models…" : sessionRuntime() ? "Start a turn to discover session models."
         : providerRuntime() ? "Add a provider in Settings to choose a model." : "No models available.");
-    $("model-choices").replaceChildren(el("p", message, "picker-empty"));
+    const empty = [el("p", message, "picker-empty")];
+    if (!search && providerRuntime() && !profiles().length) {
+      const setup = button("Set up provider…", () => {
+        $("model-picker").open = false;
+        providerDialog(undefined, { testOnSave: true });
+      }, "quiet-button model-picker-setup");
+      setup.id = "picker-setup-provider";
+      setup.disabled = !state.boot.native || navigationLocked();
+      describeDisabled(setup, state.boot.native ? "Wait for the current operation to finish." : "Available in the desktop app.");
+      empty.push(setup);
+    }
+    $("model-choices").replaceChildren(...empty);
   } else {
     const items = [];
     let provider;
@@ -842,12 +881,25 @@ function syncControls() {
   guidance.show();
   // Shared configuration must wait for all conversations to finish.
   const settingsLocked = settingsBusy() || !booted;
+  for (const control of document.querySelectorAll("#onboarding-checklist-open, #setup-card button")) {
+    control.disabled = !routeReady || settingsLocked || state.picking || Boolean(permissionSave);
+    describeDisabled(control, "Setup is available when loading and active runs finish.");
+  }
+  for (const control of document.querySelectorAll("#empty-setup-model, #composer-setup-model, #picker-setup-provider, #providers .state-action")) {
+    control.disabled = !state.boot?.native || navigationLocked();
+    describeDisabled(control, !state.boot?.native ? "Available in the desktop app." : "Wait for the current operation to finish.");
+  }
   syncDefaultPermission();
   $("reset-prompt").disabled = settingsLocked;
   // Rename, details, export and Stop and delete stay usable during a run.
   const runSafeLocked = operating || (state.busy && !runActive) || !booted;
   const chatActionsLocked = runSafeLocked || !state.session?.id;
   $("plugin-controls").disabled = settingsLocked;
+  for (const control of document.querySelectorAll("[data-integration-action], #mcp-empty button, #hooks-empty button")) {
+    if (!state.boot?.native || control.dataset.integrationAction === "skills") continue;
+    control.disabled = settingsLocked;
+    describeDisabled(control, "Wait for the current operation to finish.");
+  }
   for (const id of ["agent-settings", "prompt-settings", "project-behavior"]) {
     $(id).querySelector("button[type=submit]").disabled = settingsLocked;
   }
@@ -2873,6 +2925,202 @@ function integrationReasonLabel(reason) {
   if (!reason) return "";
   return integrationModel()?.reasonLabels?.[reason] ?? reasonLabels[reason] ?? "";
 }
+
+const integrationStatusOrder = [
+  "active", "opt-in", "needs-trust", "permission-required", "needs-setup", "off", "unavailable", "vendor-managed",
+];
+const integrationKinds = [
+  { key: "mcp", label: "MCP servers", icon: "mcp", description: "External servers shared across projects and runtimes." },
+  { key: "skills", label: "Skills", icon: "skills", description: "Instructions and slash commands available to chats." },
+  { key: "hooks", label: "Hooks", icon: "hook", description: "Shell commands that run on lifecycle events." },
+  { key: "plugins", label: "Plugins", icon: "plugin", description: "Installed extensions with explicit permissions." },
+];
+
+function statusChip(status, reason, label) {
+  const key = status || "off";
+  const chip = el("span", label ?? (integrationStatusLabel(key) || key), "status-chip");
+  chip.dataset.status = key;
+  if (reason) {
+    chip.dataset.reason = reason;
+    chip.title = integrationReasonLabel(reason) || integrationReasonLabel(key) || reason;
+  }
+  return chip;
+}
+
+function emptyIntegrationCounts() {
+  const statuses = integrationModel()?.statuses ?? integrationStatusOrder;
+  return Object.fromEntries(statuses.map((status) => [status, 0]));
+}
+
+function fallbackIntegrationGroup(kind) {
+  const counts = emptyIntegrationCounts();
+  const add = (status) => { counts[status] = (counts[status] ?? 0) + 1; };
+  let items = [];
+  if (state.boot) {
+    if (kind === "mcp") {
+      items = (state.boot.mcp ?? []).map((server) => {
+        const status = server.disabled ? "off" : server.projectOptIn ? "opt-in"
+          : server.enabledInProject === false ? "off"
+          : server.credentialSource === "required" ? "needs-setup" : "active";
+        add(status);
+        return { id: "mcp:" + server.name, name: server.name, status, toggleable: true };
+      });
+    } else if (kind === "skills") {
+      items = (state.boot.skills ?? []).map((skill) => {
+        const status = skill.enabled === false || skill.state === "untrusted" && skill.reason === "user" ? "off"
+          : skill.trusted === false || skill.state === "untrusted" ? "needs-trust" : "active";
+        add(status);
+        return { id: "skill:" + (skill.id ?? skill.name), name: skill.name ?? skill.id, status, toggleable: true };
+      });
+    } else if (kind === "hooks") {
+      items = (state.boot.hooks ?? []).map((hook, index) => {
+        add("active");
+        return { id: "hook:" + index, name: hook.event, status: "active", toggleable: false };
+      });
+    } else {
+      items = (state.boot.plugins ?? []).filter((plugin) => plugin.kind === "penguin").map((plugin) => {
+        const granted = (plugin.permissions ?? []).filter((permission) => plugin.grantedPermissions?.includes(permission)).length;
+        const status = plugin.error || !plugin.compatible ? "unavailable"
+          : !plugin.enabled ? ((plugin.permissions?.length && granted < plugin.permissions.length) ? "permission-required" : "off")
+          : "active";
+        add(status);
+        return { id: "plugin:" + plugin.id, name: plugin.displayName || plugin.name, status, toggleable: true };
+      });
+    }
+  }
+  return { items, total: items.length, counts, byRuntime: {} };
+}
+
+function integrationGroupFor(kind) {
+  const model = integrationModel();
+  return model?.[kind] ?? fallbackIntegrationGroup(kind);
+}
+
+function integrationItemFor(kind, id) {
+  const group = integrationModel()?.[kind];
+  return group?.items?.find((item) => item.id === id);
+}
+
+function integrationActionMeta(kind) {
+  const native = Boolean(state.boot?.native);
+  if (kind === "mcp") return native
+    ? { label: "Add server", run: () => mcpDialog() }
+    : { label: "Open MCP servers", run: () => show("mcp") };
+  if (kind === "skills") return native
+    ? { label: "Add skill", run: () => { const control = $("add-skill"); if (control && !control.disabled) control.click(); else show("skills"); } }
+    : { label: "Open skills", run: () => show("skills") };
+  if (kind === "hooks") return native
+    ? { label: "Add hook", run: () => hookDialog() }
+    : { label: "Open hooks", run: () => show("hooks") };
+  return native
+    ? { label: "Install plugin", run: () => installPlugin() }
+    : { label: "Open plugins", run: () => { show("plugins"); showPluginView("catalog"); } };
+}
+
+function renderIntegrationsOverview() {
+  if (!state.boot) return;
+  const statuses = integrationModel()?.statuses ?? integrationStatusOrder;
+  const totals = { total: 0, active: 0 };
+  for (const meta of integrationKinds) {
+    const group = integrationGroupFor(meta.key);
+    const counts = group.counts ?? {};
+    const active = counts.active ?? 0;
+    totals.total += group.total ?? 0;
+    totals.active += active;
+    for (const node of document.querySelectorAll(`[data-integration-count="${meta.key}"]`)) {
+      node.textContent = group.total ? `${active}/${group.total}` : "";
+      node.title = group.total ? `${active} active of ${group.total} ${meta.label.toLowerCase()}` : `No ${meta.label.toLowerCase()} configured`;
+    }
+    const host = document.querySelector(`[data-settings-integration="${meta.key}"]`);
+    if (host) {
+      host.replaceChildren();
+      const shown = statuses.filter((status) => (counts[status] ?? 0) > 0).slice(0, 2);
+      for (const status of shown) {
+        const chip = statusChip(status, undefined, `${integrationStatusLabel(status) || status} · ${counts[status]}`);
+        host.append(chip);
+      }
+      if (shown.length) host.append(el("span", `${group.total ?? 0} total`, "integration-meta-total"));
+      else {
+        host.append(statusChip("off", undefined, `${integrationStatusLabel("off") || "Off"} · 0`));
+        host.append(el("span", "0 configured", "integration-meta-empty"));
+      }
+    }
+  }
+  const summary = $("settings-integrations-summary");
+  if (summary) {
+    summary.textContent = totals.total
+      ? `${totals.active} active of ${totals.total} configured across MCP servers, skills, hooks and plugins.`
+      : "No integrations are configured yet. Open a category to add or enable one.";
+  }
+  for (const host of document.querySelectorAll(".integrations-overview")) {
+    const restore = rowFocus(host, "data-integration-kind");
+    const context = host.dataset.integrationContext;
+    const heading = el("h2", "Integrations");
+    const cards = integrationKinds.map((meta) => {
+      const group = integrationGroupFor(meta.key);
+      const counts = group.counts ?? {};
+      const card = el("article", undefined, "integration-card");
+      card.dataset.integrationKind = meta.key;
+      if (meta.key === context) card.dataset.current = "true";
+      const head = el("header", undefined, "integration-card-head");
+      head.append(icon(meta.icon), el("strong", meta.label), el("span", `${group.total ?? 0} total`, "integration-card-total"));
+      const chips = el("div", undefined, "integration-card-chips");
+      const shown = statuses.filter((status) => (counts[status] ?? 0) > 0);
+      if (shown.length) {
+        for (const status of shown) {
+          chips.append(statusChip(status, undefined, `${integrationStatusLabel(status) || status} · ${counts[status]}`));
+        }
+      } else {
+        const chip = statusChip("off", undefined, integrationStatusLabel("off") || "Off");
+        chip.title = "Nothing configured yet.";
+        chips.append(chip);
+      }
+      const actionMeta = integrationActionMeta(meta.key);
+      const action = button(actionMeta.label, actionMeta.run, "state-action");
+      action.dataset.integrationAction = meta.key;
+      action.disabled = state.boot.native && meta.key !== "skills" && settingsBusy();
+      card.append(head, chips, el("p", meta.description, "muted"), action);
+      return card;
+    });
+    host.replaceChildren(heading, ...cards);
+    restore();
+  }
+}
+
+function mcpStepper(server) {
+  const item = integrationItemFor("mcp", "mcp:" + server.name);
+  const runtime = integrationModel()?.defaultRuntime ?? "penguin";
+  const runtimeLabel = runtimeNames[runtime] ?? (runtime ? runtime.charAt(0).toUpperCase() + runtime.slice(1) : "Penguin");
+  const scope = server.scope ?? (server.custom ? "project" : "config");
+  const scopeLabel = scope === "global" ? "Server (global)" : scope === "project" ? "Server (this project)" : "Server (penguin.json)";
+  const serverResult = server.disabled ? { status: "off", reason: "disabled" } : { status: "active" };
+  let projectResult;
+  if (server.disabled) projectResult = { status: "off", reason: "disabled" };
+  else if (server.projectOptIn) projectResult = { status: "opt-in", reason: "opt-in" };
+  else if (item?.status === "needs-trust") projectResult = { status: "needs-trust", reason: "untrusted" };
+  else if (server.enabledInProject === false) projectResult = { status: "off", reason: "user" };
+  else projectResult = { status: "active" };
+  const runtimeResult = item?.runtimes?.[runtime] ?? (item
+    ? { status: item.status, reason: item.reason }
+    : { status: projectResult.status, reason: projectResult.reason });
+  const steps = [
+    ["server", scopeLabel, serverResult],
+    ["project", "Active in this project", projectResult],
+    ["runtime", `Available in runtime ${runtimeLabel}`, runtimeResult],
+  ];
+  const list = el("ol", undefined, "mcp-stepper");
+  list.setAttribute("aria-label", server.name + " availability");
+  for (const [key, label, result] of steps) {
+    const status = result?.status ?? "off";
+    const step = el("li", undefined, "mcp-step");
+    step.dataset.step = key;
+    step.dataset.status = status;
+    step.append(el("span", label, "mcp-step-label"), statusChip(status, result?.reason));
+    list.append(step);
+  }
+  return list;
+}
+
 function paletteSymbol(item, fallback) {
   const ref = typeof item?.icon === "string" ? item.icon : "";
   if (/^i-[a-z0-9-]+$/.test(ref) && document.getElementById(ref)) return ref.slice(2);
@@ -4001,8 +4249,9 @@ async function changeProject(path, method, data, { fromRestore = false } = {}) {
   state.operation = true;
   syncControls();
   let changed = false;
+  let result;
   try {
-    if (path) await request(path, method, data);
+    if (path) result = await request(path, method, data);
     const previous = activeProject()?.id;
     const previousDraft = composerKey();
     await reloadBoot();
@@ -4034,7 +4283,7 @@ async function changeProject(path, method, data, { fromRestore = false } = {}) {
   if (!changed) {
     routeSaveHold = false;
     updateRoute();
-    return;
+    return result;
   }
   const saved = state.boot?.viewState;
   if (saved?.view && saved.projectId === activeProject()?.id) {
@@ -4045,6 +4294,7 @@ async function changeProject(path, method, data, { fromRestore = false } = {}) {
     routeSaveHold = false;
     updateRoute();
   }
+  return result;
 }
 
 function projectEditor(project) {
@@ -4574,6 +4824,7 @@ function savedChatModel(session) {
 function renderModel() {
   if (!state.boot) return;
   renderRuntime();
+  renderChatEmptyState();
   workbench.syncSideModel();
   const runtime = activeRuntime();
   if (!providerRuntime()) {
@@ -4631,10 +4882,6 @@ function renderBoot() {
   const directory = $("workspace-directory");
   directory.textContent = project?.workspace ?? (project ? "No folder selected" : "—");
   directory.title = project?.workspace ?? "";
-  const empty = $("empty-project");
-  empty.textContent = project ? "Start a conversation in " : "Create a project to start a conversation.";
-  if (project) empty.append(el("strong", project.name), ".");
-  $("empty-add-project").hidden = Boolean(project) || !data.native;
   $("composer").hidden = !project;
   $("send-hint").hidden = !project;
   renderProjects(data.projects ?? []);
@@ -4686,6 +4933,8 @@ function renderBoot() {
   renderSources();
   renderModel();
   void loadCommands();
+  renderIntegrationsOverview();
+  renderOnboardingSurface();
   syncControls();
 }
 async function reloadBoot() {
@@ -4812,16 +5061,23 @@ async function changePlugin(path, method, data) {
   }
 }
 
-async function refreshPlugins() {
-  const previous = state.boot?.plugins;
-  if (!previous) return;
-  const inventory = await request("/api/plugins");
-  if (state.boot.plugins !== previous) return;
-  state.boot.plugins = inventory;
+let integrationRequest = 0;
+async function refreshIntegrationCounts() {
+  const boot = state.boot;
+  if (!boot) return false;
+  const requestId = ++integrationRequest;
+  const data = await request("/api/bootstrap");
+  if (boot !== state.boot || requestId !== integrationRequest || boot.projectId !== data.projectId) return false;
+  boot.integrations = data.integrations;
+  boot.plugins = data.plugins;
+  boot.skills = data.skills;
+  boot.capabilities = data.capabilities;
+  renderIntegrationsOverview();
   const focused = document.activeElement?.closest("[data-plugin]")?.dataset.plugin;
   renderPlugins();
   renderLoadedPlugins();
   if (focused) installedRow(focused)?.focus({ preventScroll: true });
+  return true;
 }
 
 function installPlugin() {
@@ -4973,6 +5229,9 @@ function renderPlugins() {
     row.dataset.plugin = plugin.id;
     const details = row.firstElementChild;
     const title = details.firstElementChild;
+    const item = integrationItemFor("plugins", "plugin:" + plugin.id);
+    const statusKey = item?.status ?? (plugin.error || !plugin.compatible ? "unavailable" : !plugin.enabled ? "off" : "active");
+    title.append(" ", statusChip(statusKey, item?.reason));
     title.prepend(pluginLogo(plugin.iconUrl));
     if (!plugin.error) {
       title.append(el("span", `v${plugin.version}`, "plugin-version"));
@@ -4991,7 +5250,12 @@ function renderPlugins() {
     if (plugin.compatibilityError) details.append(el("p", plugin.compatibilityError, "plugin-issue"));
     return row;
   }));
-  if (!installed.length) list.append(el("p", "No plugins installed. Browse the catalog or install from a repository or folder.", "empty-row"));
+  if (!installed.length) {
+    list.append(statePanel("empty", "No plugins installed",
+      "No plugins installed. Browse the catalog or install from a repository or folder.",
+      state.boot.native ? "Install plugin…" : "Browse catalog",
+      () => state.boot.native ? installPlugin() : showPluginView("catalog"), { id: "plugins-empty" }));
+  }
 }
 
 let pluginCatalog;
@@ -5019,9 +5283,12 @@ async function loadPluginView(view) {
   }
   list.replaceChildren();
   status.textContent = catalog ? "Loading catalog…" : "Looking for local Claude Code plugins…";
+  status.dataset.state = "loading";
+  list.replaceChildren(statePanel("loading", catalog ? "Loading plugin catalog…" : "Looking for local Claude Code plugins…", ""));
   try {
     const data = await request(catalog ? "/api/plugins/catalog" : "/api/plugins/claude-local");
     if (current !== pluginViewRequest) return;
+    status.dataset.state = "";
     if (catalog) {
       pluginCatalog = data;
       choices(category, [["", "All categories"], ...data.categories.map(({ id, name }) => [id, name])], category.value);
@@ -5029,12 +5296,16 @@ async function loadPluginView(view) {
       renderPluginCatalog();
     } else {
       status.textContent = data.plugins.length ? "Import a disabled copy without changing Claude Code." : "No local Claude Code plugins found.";
-      list.replaceChildren(...data.plugins.map(entry => pluginCard(entry, false)));
+      if (data.plugins.length) list.replaceChildren(...data.plugins.map(entry => pluginCard(entry, false)));
+      else list.replaceChildren(statePanel("empty", "No local Claude Code plugins found",
+        "Local Claude Code plugin folders appear here when they are available on this machine.",
+        "Refresh", () => loadPluginView(view)));
     }
   } catch (error) {
     if (current !== pluginViewRequest) return;
-    status.textContent = error.message;
-    list.replaceChildren(button("Retry", () => loadPluginView(view)));
+    status.textContent = "";
+    status.dataset.state = "error";
+    list.replaceChildren(statePanel("error", "Could not load plugins", error.message, "Retry", () => loadPluginView(view)));
   }
 }
 
@@ -5046,7 +5317,14 @@ function renderPluginCatalog() {
     [entry.id, entry.name, entry.description, entry.provider.name, ...(entry.highlights ?? [])].join(" ").toLowerCase().includes(query));
   $("plugin-catalog-status").textContent = entries.length
     ? `${entries.length} plugin${entries.length === 1 ? "" : "s"}` : "No matching plugins.";
-  $("plugin-catalog-list").replaceChildren(...entries.map(entry => pluginCard(entry, true)));
+  $("plugin-catalog-status").dataset.state = entries.length ? "" : "empty";
+  $("plugin-catalog-list").replaceChildren(...(entries.length ? entries.map(entry => pluginCard(entry, true)) : [
+    statePanel("empty", "No matching plugins", "Try a different search or category.", "Clear filters", () => {
+      $("plugin-catalog-search").value = "";
+      $("plugin-catalog-category").value = "";
+      renderPluginCatalog();
+    }),
+  ]));
 }
 
 function pluginCard(entry, catalog) {
@@ -5097,6 +5375,19 @@ function pluginCard(entry, catalog) {
   return card;
 }
 
+async function testProviderConnection(profile, signal) {
+  try {
+    const result = await request(`/api/providers/${encodeURIComponent(profile.id)}/test`, "POST", {}, false, signal);
+    const ok = result?.ok === true && result.id === profile.id;
+    const parts = [ok ? "Connection successful." : result?.error || "Connection failed."];
+    if (Number.isFinite(result?.durationMs)) parts.push(`${Math.round(result.durationMs)} ms`);
+    if (ok && Array.isArray(result.models)) parts.push(`${result.models.length} model${result.models.length === 1 ? "" : "s"}`);
+    return { state: ok ? "active" : "error", text: parts.join(" · ") };
+  } catch (error) {
+    return { state: error.status === 501 ? "unavailable" : "error", text: error.message || "Connection test failed." };
+  }
+}
+
 function renderProviders() {
   const restore = rowFocus($("providers"), "data-provider-id");
   const container = $("providers");
@@ -5107,6 +5398,7 @@ function renderProviders() {
       if (state.operation) return;
       state.operation = true;
       syncControls();
+      status.dataset.state = "";
       status.textContent = "Refreshing model list…";
       let updated = false;
       try {
@@ -5121,8 +5413,17 @@ function renderProviders() {
         if (updated) $("providers").querySelector(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
       }
     });
+    const test = editorButton("Test connection", async () => {
+      if (state.operation || status.dataset.state === "loading") return;
+      status.textContent = "Testing connection…";
+      status.dataset.state = "loading";
+      const result = await testProviderConnection(profile);
+      if (!status.isConnected || status.dataset.state !== "loading") return;
+      status.textContent = result.text;
+      status.dataset.state = result.state;
+    });
     const row = record(profile.label, profile.baseUrl || "Update the base URL to use this provider.",
-      [refresh, editorButton("Model settings", () => modelSettingsDialog(profile)),
+      [refresh, test, editorButton("Model settings", () => modelSettingsDialog(profile)),
         editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
         modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")]);
     row.dataset.providerId = profile.id;
@@ -5130,10 +5431,15 @@ function renderProviders() {
     return row;
   }));
   restore();
-  if (!profiles().length) container.append(el("p", "Add the providers and models you want available in chat.", "empty-row"));
+  if (!profiles().length) {
+    container.append(statePanel("empty", "No providers configured",
+      "Add the providers and models you want available in chat.",
+      "Add provider…", () => providerDialog(undefined, { testOnSave: true }),
+      { disabled: !state.boot?.native, disabledTitle: "Available in the desktop app." }));
+  }
 }
 
-function providerDialog(item) {
+function providerDialog(item, options = {}) {
   const id = item?.id ?? "profile-" + crypto.randomUUID();
   const fields = [
     field("Provider name", "label", item?.label, { required: true }),
@@ -5147,9 +5453,18 @@ function providerDialog(item) {
     clear.prepend(clear.lastElementChild);
     fields.push(clear);
   }
-  modal(item ? "Edit provider" : "Add provider", "Save provider", (form) =>
-    save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") }),
-  fields, state.boot.keyStorage ? undefined : "Unlock a system keyring to save an API key.");
+  modal(item ? "Edit provider" : "Add provider", "Save provider", async (form) => {
+    await save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") });
+    const savedProfile = profiles().find((profile) => profile.id === id);
+    if (!savedProfile) return;
+    if (options.onSaved) options.onSaved(savedProfile);
+    else if (options.testOnSave) {
+      void testProviderConnection(savedProfile).then(result => {
+        if (!profiles().includes(savedProfile)) return;
+        notice(`${savedProfile.label} saved. ${result.text}`, result.state === "active" ? "success" : "warning");
+      });
+    }
+  }, fields, state.boot.keyStorage ? undefined : "Unlock a system keyring to save an API key.");
 }
 
 function modelSettingsDialog(profile) {
@@ -5265,17 +5580,20 @@ async function loadMcpCatalog() {
   const current = ++catalogRequest;
   catalogData = undefined;
   $("mcp-category").disabled = true;
-  $("mcp-catalog-list").replaceChildren();
+  $("mcp-catalog-status").dataset.state = "loading";
+  $("mcp-catalog-list").replaceChildren(statePanel("loading", "Loading MCP catalog…", ""));
   $("mcp-catalog-status").textContent = "Loading catalog…";
   try {
     const data = await request(`/api/mcp/catalog${project ? `?projectId=${encodeURIComponent(project)}` : ""}`);
     if (current !== catalogRequest || project !== activeProject()?.id) return;
+    $("mcp-catalog-status").dataset.state = "";
     setMcpCatalog(data);
   } catch (error) {
     if (current !== catalogRequest) return;
-    const retry = button("Retry", () => void loadMcpCatalog());
+    $("mcp-catalog-status").dataset.state = "error";
     $("mcp-catalog-status").textContent = error.message;
-    $("mcp-catalog-list").replaceChildren(retry);
+    $("mcp-catalog-list").replaceChildren(statePanel("error", "Could not load the MCP catalog",
+      error.message, "Retry", () => void loadMcpCatalog()));
   }
 }
 
@@ -5295,6 +5613,16 @@ function renderMcpCatalog() {
     `${entry.name} ${entry.description} ${entry.provider.name}`.toLowerCase().includes(query));
   $("mcp-catalog-status").textContent = entries.length
     ? entries.length + (entries.length === 1 ? " server" : " servers") : "No matching MCP servers.";
+  $("mcp-catalog-status").dataset.state = entries.length ? "" : "empty";
+  if (!entries.length) {
+    $("mcp-catalog-list").replaceChildren(statePanel("empty", "No matching MCP servers",
+      "Try a different search or category.", "Clear filters", () => {
+        $("mcp-search").value = "";
+        $("mcp-category").value = "";
+        renderMcpCatalog();
+      }));
+    return;
+  }
   $("mcp-catalog-list").replaceChildren(...entries.map((entry) => {
     const card = el("article", undefined, "catalog-entry");
     const header = el("header");
@@ -5416,6 +5744,7 @@ function renderServers() {
       heading.prepend(logo);
     }
     heading.append(el("span", global ? "All projects" : scope === "project" ? "This project only" : "penguin.json", "mcp-scope"));
+    copy.append(mcpStepper(server));
     if (global) {
       if (!server.disabled) copy.append(projectMcpSwitch(server));
       copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
@@ -5434,7 +5763,13 @@ function renderServers() {
     return row;
   }));
   restore();
-  if (!state.boot.mcp.length) container.append(el("p", "No MCP servers are configured for this workspace.", "empty-row"));
+  if (!state.boot.mcp.length) {
+    const native = Boolean(state.boot.native);
+    container.append(statePanel("empty", "No MCP servers configured",
+      "No MCP servers are configured for this workspace. Add a server or browse the catalog for supported integrations.",
+      native ? "Add server" : "Browse MCP catalog",
+      () => native ? mcpDialog() : showMcpCatalog(true), { id: "mcp-empty" }));
+  }
 }
 
 const oauthPolls = new Map();
@@ -5536,17 +5871,25 @@ function renderHooks() {
   const empty = $("hooks-empty");
   const hooks = state.boot.hooks ?? [];
   const labels = new Map(hookEvents);
-  const rows = hooks.map((hook) => {
+  const rows = hooks.map((hook, index) => {
     const row = record(labels.get(hook.event) ?? hook.event,
       hook.matcher ? `Matches ${hook.matcher} / ${hook.timeoutMs ?? 5000} ms timeout` : `${hook.timeoutMs ?? 5000} ms timeout`, [
       editorButton("Edit", () => hookDialog(hook)),
       editorButton("Remove", () => modal("Remove hook?", "Remove hook", () => save({ kind: "removeHook", event: hook.event, command: hook.command }), [], hook.command), "danger"),
     ]);
-    row.firstElementChild.append(el("code", hook.command));
+    const entry = integrationModel()?.hooks?.items?.[index];
+    const item = entry?.name === hook.event ? entry : null;
+    const statusKey = item?.status ?? "active";
+    row.firstElementChild.append(el("code", hook.command), statusChip(statusKey, item?.reason ?? (statusKey === "needs-trust" ? "untrusted" : undefined)));
     return row;
   });
   container.replaceChildren(...rows);
   empty.hidden = hooks.length > 0;
+  if (!hooks.length) {
+    empty.replaceChildren(statePanel("empty", "No hooks configured",
+      "Add a hook and choose when it runs, such as when a tool starts or asks for approval.",
+      "Add hook", () => hookDialog(), { disabled: !state.boot?.native, disabledTitle: "Available in the desktop app." }));
+  } else empty.replaceChildren();
 }
 
 function hookDialog(item) {
@@ -5673,7 +6016,11 @@ function renderAgents() {
   const live = $("agent-live");
   live.replaceChildren(...running.map((agent) => agentRow(agent, true)));
   $("agent-history").replaceChildren(...state.agentHistory.map((agent) => agentRow(agent)));
-  if (!running.length && !state.agentHistory.length) $("agent-history").append(el("p", "Delegated tasks appear here as your chats run.", "empty-row"));
+  if (!running.length && !state.agentHistory.length) {
+    $("agent-history").append(statePanel("empty", "No delegated tasks yet",
+      "Delegated tasks appear here as your chats run.",
+      "Start a chat", () => { show("chat"); $("prompt").focus(); }, { id: "agents-empty" }));
+  }
 }
 
 function agentRow(agent, live = false) {
@@ -5693,6 +6040,20 @@ function agentRow(agent, live = false) {
   row.append(detail);
   if (agent.session) row.append(button("Open chat", () => openSession(agent.session)));
   return row;
+}
+
+async function loadAgents() {
+  const projectId = activeProject()?.id;
+  if (!state.agentHistory.length && !state.agents.size) {
+    $("agent-history").replaceChildren(statePanel("loading", "Loading delegated tasks…", ""));
+  }
+  try {
+    await refreshAgents();
+  } catch (error) {
+    if (state.view !== "agents" || projectId !== activeProject()?.id) return;
+    $("agent-history").replaceChildren(statePanel("error", "Could not load delegated tasks",
+      error.message, "Retry", () => void loadAgents()));
+  }
 }
 
 async function refreshAgents() {
@@ -7604,6 +7965,9 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       }
       if (visible() && finished && !deletingRun) await threads.shown();
       if (!deletingRun) await refreshSessions();
+      if (!deletingRun && onboardingState() && !onboardingDetectedSet().has("first-message") && !onboardingUi.pending) {
+        void syncOnboarding().catch(error => notice(error.message));
+      }
       if (state.view === "agents") await refreshAgents();
     } catch (error) { report(error.message); }
     runs.delete(view.id ?? requestId);
@@ -8087,8 +8451,12 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-const skills = mountSkills({ $, el, button, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus,
-  changed() { state.commandsKey = ""; void loadCommands(); },
+const skills = mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus,
+  async changed() {
+    state.commandsKey = "";
+    void loadCommands();
+    await refreshIntegrationCounts().catch(error => notice(error.message));
+  },
 });
 $("import-skill").onclick = importSkill;
 $("add-hook").onclick = () => hookDialog();
@@ -8376,7 +8744,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, el, button, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
+const workbench = mountWorkbench({ $, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
   onNavigate: push => { cancelRouteRestore(); updateRoute(push); },
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
     openNote(id, name) {
@@ -8457,6 +8825,911 @@ window.addEventListener("pagehide", () => {
   }));
 });
 
+function renderBootFailure(error) {
+  const host = $("boot-state");
+  if (!host) return;
+  $("workspace-name").textContent = "Connection failed";
+  $("composer").hidden = true;
+  $("empty").hidden = true;
+  host.hidden = false;
+  host.replaceChildren(statePanel("error", "Could not connect to the local server",
+    error?.message || "Check that Code Penguin is still running, then try again.",
+    "Retry", () => location.reload()));
+}
+
+// First-run setup, the persistent setup card and the "Erste Schritte" checklist.
+const onboardingUi = {
+  ready: false, wizardOpen: false, checklistOpen: false, step: 0, pending: false,
+  status: "", error: "", testResults: new Map(), permissionDraft: null, fullAccessConfirmed: false,
+  opener: null, checklistOpener: null,
+};
+const onboardingStepMeta = [
+  { id: "project", label: "Project", title: "Choose a project", text: "Open a folder, pick a recent project, or use the Scratchpad (temporary)." },
+  { id: "model", label: "Model", title: "Connect a provider and model", text: "Add a provider, test the connection, and save a default model." },
+  { id: "trust", label: "Trust", title: "Review project trust", text: "Project trust enables task hooks, provider routing, security policy, and project skills." },
+  { id: "permissions", label: "Permissions", title: "Choose default permissions", text: "New chats inherit this permission preset. Full Access requires explicit confirmation." },
+  { id: "first-message", label: "First message", title: "Send a first message", text: "Ask Code Penguin to inspect, explain, or change something in the project." },
+];
+const onboardingWizardSteps = [
+  { key: "project", label: "1 · Project", ids: ["project"] },
+  { key: "model", label: "2 · Model", ids: ["model"] },
+  { key: "trust", label: "3 · Trust & permissions", ids: ["trust", "permissions"] },
+];
+
+function onboardingState() {
+  return state.boot?.onboarding ?? null;
+}
+
+function onboardingSteps() {
+  const ids = onboardingState()?.steps;
+  if (!Array.isArray(ids) || !ids.length) return onboardingStepMeta;
+  return [...new Set(ids)].filter(id => typeof id === "string").map(id =>
+    onboardingStepMeta.find(step => step.id === id) ?? { id, title: id, text: "" });
+}
+
+function onboardingDetectedSet() {
+  return new Set(state.boot?.onboardingProgress?.detectedSteps ?? []);
+}
+
+function onboardingStepDone(id) {
+  const effective = state.boot?.onboardingProgress?.effectiveSteps ?? onboardingState()?.completedSteps;
+  return Boolean(effective?.includes(id));
+}
+
+function onboardingDoneCount() {
+  return onboardingSteps().filter((step) => onboardingStepDone(step.id)).length;
+}
+
+function firstIncompleteWizardStep() {
+  if (!activeProject()) return 0;
+  if (!hasConfiguredModel() && onboardingStepDone("project")) return 1;
+  const index = onboardingWizardSteps.findIndex((step) => step.ids.some((id) => !onboardingStepDone(id)));
+  return index < 0 ? 0 : index;
+}
+
+function isScratchProject(project) {
+  return project?.scratch === true;
+}
+
+function projectLabel(project) {
+  return isScratchProject(project) ? "Scratchpad (temporary)" : project?.name ?? "Project";
+}
+
+function hasConfiguredModel() {
+  return profiles().some(profile => profile.models?.length) || onboardingDetectedSet().has("model");
+}
+
+function onboardingPermissionPreset() {
+  return onboardingUi.permissionDraft ?? defaultPermissionPreset();
+}
+
+function renderChatEmptyState() {
+  if (!state.boot) return;
+  const project = activeProject();
+  const noModel = providerRuntime() && !hasConfiguredModel();
+  const empty = $("empty-project");
+  empty.textContent = project ? "Start a conversation in " : "Create a project to start a conversation.";
+  if (project) empty.append(el("strong", projectLabel(project)), ".");
+  $("empty-add-project").hidden = Boolean(project) || !state.boot.native;
+  $("empty-open-project").hidden = Boolean(project) || Boolean(state.boot.native);
+  $("empty-setup-model").hidden = !project || !noModel;
+  $("empty-start-chat").hidden = !project || noModel;
+  $("model-setup-banner").hidden = !project || !noModel;
+}
+
+let progressRequest = 0;
+async function syncOnboarding(patch) {
+  const requestId = ++progressRequest;
+  const boot = state.boot;
+  const result = await request("/api/onboarding?detect=1", patch ? "PATCH" : "GET", patch);
+  if (requestId !== progressRequest) return;
+  if (boot !== state.boot) {
+    if (patch) await syncOnboarding();
+    return;
+  }
+  const { detectedSteps, effectiveSteps, remainingSteps, complete, firstRun, ...stored } = result;
+  boot.onboarding = stored;
+  boot.onboardingProgress = { detectedSteps, effectiveSteps, remainingSteps, complete, firstRun };
+  boot.firstRun = firstRun;
+  renderOnboardingSurface();
+  if (onboardingUi.checklistOpen) renderOnboardingChecklist();
+}
+
+function renderOnboardingSurface() {
+  if (!state.boot) return;
+  const onboarding = onboardingState();
+  const total = onboardingSteps().length;
+  const done = onboardingDoneCount();
+  const checklist = $("onboarding-checklist-open");
+  if (checklist) {
+    checklist.hidden = !onboarding;
+    checklist.setAttribute("aria-label", `Erste Schritte (${done} of ${total} steps complete)`);
+    $("onboarding-progress-label").textContent = onboarding ? `${done}/${total}` : "";
+  }
+  const host = $("setup-card");
+  if (!host) return;
+  const skipped = Boolean(onboarding && onboarding.dismissed === true && !onboarding.completedAt && !state.boot.onboardingProgress?.complete && done < total);
+  host.hidden = !skipped;
+  if (!skipped) {
+    host.replaceChildren();
+    return;
+  }
+  const setupText = `${done} of ${total} steps complete. Continue setup or review your checklist.`;
+  if (host.childElementCount) {
+    host.querySelector("p").textContent = setupText;
+    return;
+  }
+  const copy = el("div", undefined, "setup-card-copy");
+  copy.append(el("strong", "Finish setting up Code Penguin"),
+    el("p", setupText));
+  const actions = el("div", undefined, "onboarding-inline-actions");
+  actions.append(
+    button("Continue setup", () => openOnboardingWizard({ start: firstIncompleteWizardStep() }), "primary"),
+    button("Erste Schritte", () => openOnboardingChecklist(), "quiet-button"));
+  host.replaceChildren(copy, actions);
+  for (const control of actions.children) control.disabled = !routeReady || settingsBusy() || state.picking || Boolean(permissionSave);
+}
+
+function canOpenSetup() {
+  return onboardingUi.ready && !settingsBusy() && !state.picking && !permissionSave &&
+    !onboardingUi.pending && !document.querySelector("dialog[open]");
+}
+
+function openOnboardingWizard({ start, opener } = {}) {
+  if (!canOpenSetup()) return;
+  onboardingUi.wizardOpen = true;
+  onboardingUi.opener = opener ?? document.activeElement;
+  onboardingUi.step = Number.isInteger(start) ? start : firstIncompleteWizardStep();
+  onboardingUi.permissionDraft = null;
+  onboardingUi.fullAccessConfirmed = false;
+  onboardingUi.modelDraft = null;
+  onboardingUi.testResults.clear();
+  onboardingUi.status = "";
+  onboardingUi.error = "";
+  $("onboarding").hidden = false;
+  renderOnboardingWizard();
+  $("onboarding").showModal();
+  focusOnboardingStep();
+}
+
+function focusOnboardingStep() {
+  const heading = $("onboarding-body").querySelector("h2");
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  $("onboarding").querySelector(".onboarding-dialog").scrollTop = 0;
+}
+
+function restoreSetupFocus(opener) {
+  if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+  if (document.activeElement === document.body) {
+    const target = $("prompt").getClientRects().length ? $("prompt") : $("onboarding-checklist-open");
+    target.focus({ preventScroll: true });
+  }
+}
+
+function closeOnboardingWizard() {
+  onboardingUi.wizardOpen = false;
+  onboardingUi.testController?.abort();
+  $("onboarding").close();
+  $("onboarding").hidden = true;
+  $("onboarding-body").replaceChildren();
+  restoreSetupFocus(onboardingUi.opener);
+  onboardingUi.opener = null;
+}
+
+function onboardingStatusLine() {
+  const status = $("onboarding-status");
+  if (!status) return;
+  status.textContent = onboardingUi.error || onboardingUi.status || "";
+  status.dataset.state = onboardingUi.error ? "error" : onboardingUi.status ? "success" : "";
+}
+
+function renderOnboardingWizard() {
+  if (!state.boot || !onboardingUi.wizardOpen) return;
+  const previous = document.activeElement;
+  const progress = $("onboarding-progress");
+  progress.replaceChildren(...onboardingWizardSteps.map((step, index) => {
+    const item = el("li", step.label);
+    item.dataset.step = step.key;
+    if (index === onboardingUi.step) item.setAttribute("aria-current", "step");
+    if (step.ids.every((id) => onboardingStepDone(id))) item.dataset.done = "true";
+    return item;
+  }));
+  const back = $("onboarding-back");
+  const next = $("onboarding-next");
+  const skip = $("onboarding-skip");
+  back.hidden = onboardingUi.step === 0;
+  back.disabled = onboardingUi.pending;
+  skip.disabled = onboardingUi.pending;
+  next.disabled = onboardingUi.pending;
+  next.textContent = onboardingUi.step === 2 ? "Finish setup" : onboardingUi.step === 0 ? "Next: Model" : "Next: Trust & permissions";
+  const project = activeProject();
+  if (onboardingUi.step === 0) next.disabled = onboardingUi.pending || !project;
+  if (onboardingUi.step === 1 && !hasConfiguredModel()) next.disabled = true;
+  const needsFullAccessConfirm = onboardingUi.step === 2 && permissionShell(onboardingPermissionPreset()) === "off" && !onboardingUi.fullAccessConfirmed;
+  if (needsFullAccessConfirm) {
+    next.disabled = true;
+    next.title = "Confirm Full Access before continuing.";
+    next.setAttribute("aria-description", next.title);
+  } else {
+    next.title = onboardingUi.step === 2 ? "Save setup and start using Code Penguin" : "Continue setup";
+    next.removeAttribute("aria-description");
+  }
+  onboardingStatusLine();
+  const body = $("onboarding-body");
+  body.replaceChildren();
+  if (onboardingUi.step === 0) renderOnboardingProjectStep(body);
+  else if (onboardingUi.step === 1) renderOnboardingModelStep(body);
+  else renderOnboardingTrustStep(body);
+  if ($("onboarding").open && !$("dialog").open && (!previous.isConnected || previous.disabled || previous === document.body)) {
+    const replacement = previous.id && $(previous.id);
+    (replacement && !replacement.disabled ? replacement : $("onboarding").querySelector(".onboarding-dialog")).focus({ preventScroll: true });
+  }
+}
+
+function renderOnboardingProjectStep(body) {
+  body.append(el("h2", "Choose a project"),
+    el("p", "Code Penguin reads and edits files inside the selected folder. You can switch projects at any time."));
+  const project = activeProject();
+  const currentLine = el("p", undefined, "onboarding-note");
+  if (project) {
+    currentLine.append("Current project: ", el("strong", projectLabel(project)), " · ", project.workspace || "No folder selected");
+    if (isScratchProject(project)) currentLine.append(" · Temporary workspace");
+  } else currentLine.textContent = "No project selected yet.";
+  body.append(currentLine);
+
+  const picker = window.penguinDesktop?.chooseSources;
+  if (!picker && state.boot.native) {
+    const folder = field("Folder path", "folderPath", onboardingUi.manualPath ?? "", { placeholder: "/path/to/project" });
+    folder.classList.add("onboarding-field");
+    folder.lastElementChild.id = "onboarding-folder-path";
+    folder.lastElementChild.disabled = onboardingUi.pending;
+    folder.lastElementChild.oninput = () => { onboardingUi.manualPath = folder.lastElementChild.value; };
+    body.append(folder);
+  }
+  const actions = el("div", undefined, "onboarding-inline-actions");
+  if (picker) {
+    const choose = button("Open folder…", () => void chooseOnboardingFolder(), "primary");
+    choose.id = "onboarding-choose-folder";
+    choose.disabled = onboardingUi.pending || !state.boot.native;
+    actions.append(choose);
+  } else if (state.boot.native) {
+    const use = button("Use this folder", () => void openOnboardingFolder(onboardingUi.manualPath ?? ""), "primary");
+    use.id = "onboarding-use-folder";
+    use.disabled = onboardingUi.pending;
+    actions.append(use);
+  }
+  const newProject = button("New project…", () => {
+    projectEditor();
+    $("dialog").addEventListener("close", () => {
+      if (onboardingUi.wizardOpen) renderOnboardingWizard();
+    }, { once: true });
+  });
+  newProject.id = "onboarding-new-project";
+  newProject.disabled = onboardingUi.pending || !state.boot.native;
+  if (!state.boot.native) {
+    newProject.title = "Available in the desktop app.";
+    newProject.setAttribute("aria-description", newProject.title);
+  }
+  actions.append(newProject);
+  body.append(actions);
+
+  const projects = state.boot.projects ?? [];
+  const scratch = projects.find(isScratchProject);
+  const scratchBox = el("div", undefined, "onboarding-provider");
+  const scratchHead = el("header");
+  scratchHead.append(el("strong", "Scratchpad (temporary)"));
+  scratchBox.append(scratchHead,
+    el("p", "A temporary workspace that is not tied to a project folder. Use it for quick experiments; files live outside your projects."));
+  const scratchAction = el("div", undefined, "onboarding-inline-actions");
+  const scratchButton = button(project && isScratchProject(project) ? "Scratchpad selected" : "Use Scratchpad", () => void selectOnboardingProject(scratch));
+  scratchButton.id = "onboarding-scratch";
+  scratchButton.disabled = onboardingUi.pending || Boolean(project && isScratchProject(project));
+  scratchAction.append(scratchButton);
+  scratchBox.append(scratchAction);
+  if (scratch) body.append(scratchBox);
+
+  if (projects.length) {
+    const list = el("div", undefined, "onboarding-list");
+    list.append(el("h3", "Recent projects"));
+    for (const item of projects.slice(0, 8)) {
+      const row = button("", () => void selectOnboardingProject(item), "onboarding-choice");
+      row.type = "button";
+      row.dataset.onboardingProject = item.id;
+      if (item.id === project?.id) row.setAttribute("aria-current", "true");
+      row.disabled = onboardingUi.pending || !state.boot.native;
+      row.append(icon("folder"));
+      const copy = el("span");
+      copy.append(el("strong", projectLabel(item)),
+        el("small", isScratchProject(item) ? "Temporary workspace" + (item.workspace ? " · " + item.workspace : "") : item.workspace || "No folder selected"));
+      row.append(copy);
+      list.append(row);
+    }
+    body.append(list);
+  }
+}
+
+async function selectOnboardingProject(project) {
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  onboardingUi.error = "";
+  onboardingUi.status = `Selecting ${projectLabel(project)}…`;
+  renderOnboardingWizard();
+  try {
+    if (!project.active) await changeProject("/api/projects/active", "PUT", { id: project.id });
+    if (activeProject()?.id !== project.id) throw new Error("Could not switch projects.");
+    onboardingUi.status = `${projectLabel(project)} ready.`;
+  } catch (error) {
+    onboardingUi.error = error.message;
+    onboardingUi.status = "";
+  } finally {
+    onboardingUi.pending = false;
+    if (onboardingUi.wizardOpen) renderOnboardingWizard();
+  }
+}
+
+async function chooseOnboardingFolder() {
+  const picker = window.penguinDesktop?.chooseSources;
+  if (!picker || onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  onboardingUi.error = "";
+  onboardingUi.status = "Waiting for folder selection…";
+  renderOnboardingWizard();
+  try {
+    const paths = await picker("folder", false, activeProject()?.workspace);
+    const path = paths?.[0];
+    onboardingUi.pending = false;
+    if (!path) {
+      onboardingUi.status = "";
+      if (onboardingUi.wizardOpen) renderOnboardingWizard();
+      return;
+    }
+    await openOnboardingFolder(path);
+  } catch (error) {
+    onboardingUi.pending = false;
+    onboardingUi.error = error.message;
+    onboardingUi.status = "";
+    if (onboardingUi.wizardOpen) renderOnboardingWizard();
+  }
+}
+
+async function openOnboardingFolder(rawPath) {
+  const path = String(rawPath ?? "").trim();
+  if (!path) {
+    onboardingUi.error = "Choose a folder first.";
+    onboardingUi.status = "";
+    if (onboardingUi.wizardOpen) renderOnboardingWizard();
+    return;
+  }
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  onboardingUi.error = "";
+  onboardingUi.status = "Opening folder…";
+  renderOnboardingWizard();
+  try {
+    const normalized = path.replace(/[\\/]+$/, "");
+    let target = (state.boot.projects ?? []).find((project) => project.workspace && project.workspace.replace(/[\\/]+$/, "") === normalized);
+    if (target) {
+      if (!target.active) await changeProject("/api/projects/active", "PUT", { id: target.id });
+    } else {
+      const name = path.split(/[\\/]/).filter(Boolean).at(-1) || "Project";
+      target = await changeProject("/api/projects", "POST", { name: name.slice(0, 80), workspace: path });
+    }
+    const project = activeProject();
+    if (!target?.workspace || !project || project.id !== target.id || project.workspace !== target.workspace) {
+      throw new Error("Could not open the selected folder.");
+    }
+    onboardingUi.status = `${projectLabel(project)} ready.`;
+  } catch (error) {
+    onboardingUi.error = error.message;
+    onboardingUi.status = "";
+  } finally {
+    onboardingUi.pending = false;
+    if (onboardingUi.wizardOpen) renderOnboardingWizard();
+  }
+}
+
+async function runOnboardingProviderTest(profile) {
+  const controller = new AbortController();
+  onboardingUi.testController?.abort();
+  onboardingUi.testController = controller;
+  for (const [id, result] of onboardingUi.testResults) {
+    if (result.state === "loading") onboardingUi.testResults.delete(id);
+  }
+  onboardingUi.testResults.set(profile.id, { state: "loading", text: "Testing connection…" });
+  onboardingUi.status = "Testing connection…";
+  onboardingUi.error = "";
+  renderOnboardingWizard();
+  const result = await testProviderConnection(profile, controller.signal);
+  if (controller.signal.aborted || !onboardingUi.wizardOpen) return;
+  onboardingUi.testResults.set(profile.id, result);
+  if (onboardingUi.step !== 1) return;
+  onboardingUi.status = result.state === "active" ? result.text : "";
+  onboardingUi.error = result.state === "active" ? "" : result.text;
+  renderOnboardingWizard();
+  if (document.activeElement === $("onboarding").querySelector(".onboarding-dialog")) {
+    $("onboarding-test-" + profile.id)?.focus({ preventScroll: true });
+  }
+}
+
+function openOnboardingProviderDialog(profile) {
+  if (!state.boot?.native || onboardingUi.pending) return;
+  if (!onboardingUi.wizardOpen) return providerDialog(profile, { testOnSave: true });
+  providerDialog(profile, {
+    onSaved(savedProfile) {
+      if (!onboardingUi.wizardOpen) return;
+      onboardingUi.modelDraft = { provider: savedProfile.id, model: savedProfile.models?.[0] };
+      void runOnboardingProviderTest(savedProfile);
+      $("dialog").addEventListener("close", () => $("onboarding-default-provider")?.focus(), { once: true });
+    },
+  });
+}
+
+async function saveOnboardingDefault() {
+  if (onboardingUi.pending) return false;
+  const provider = $("onboarding-default-provider")?.value;
+  const model = $("onboarding-default-model")?.value;
+  if (!provider || !model) {
+    onboardingUi.error = "Choose a provider and model.";
+    onboardingStatusLine();
+    return false;
+  }
+  onboardingUi.modelDraft = { provider, model };
+  const defaults = state.boot.preferences.defaults ?? {};
+  if (provider === defaults.provider && model === defaults.model) return true;
+  onboardingUi.pending = true;
+  onboardingUi.status = "Saving default model…";
+  onboardingUi.error = "";
+  renderOnboardingWizard();
+  try {
+    await save({ kind: "defaults", provider, model, maxTurns: defaults.maxTurns ?? "" });
+    onboardingUi.status = `Default model saved: ${model}.`;
+    return true;
+  } catch (error) {
+    onboardingUi.error = error.message;
+    onboardingUi.status = "";
+    return false;
+  } finally {
+    onboardingUi.pending = false;
+    renderOnboardingWizard();
+  }
+}
+
+function renderOnboardingModelStep(body) {
+  body.append(el("h2", "Connect a provider and model"),
+    el("p", "Choose from configured providers, test their connection, and save a default model. You can add more providers later in Settings."));
+  const list = profiles();
+  if (!list.length) {
+    const detected = onboardingDetectedSet().has("model");
+    body.append(statePanel("empty", detected ? "Configured model detected" : "No provider configured",
+      detected ? `Continue with ${state.boot.defaults.model} or add a provider.`
+        : "Add a provider and model IDs. A connection test runs after saving.",
+      "Add provider…", () => openOnboardingProviderDialog(),
+      { id: "onboarding-no-provider", disabled: !state.boot.native, disabledTitle: "Available in the desktop app." }));
+  } else {
+    const defaults = onboardingUi.modelDraft ?? state.boot.preferences.defaults ?? {};
+    const providerValue = defaults.provider && list.some((item) => item.id === defaults.provider) ? defaults.provider : list[0].id;
+    const providerField = field("Default provider", "onboardingProvider", providerValue, {
+      choices: list.map((profile) => [profile.id, profile.label]),
+    });
+    const providerSelect = providerField.lastElementChild;
+    providerSelect.id = "onboarding-default-provider";
+    providerSelect.disabled = onboardingUi.pending;
+    const modelField = field("Default model", "onboardingModel", defaults.model ?? "", {
+      choices: modelOptions(providerValue),
+    });
+    const modelSelect = modelField.lastElementChild;
+    modelSelect.id = "onboarding-default-model";
+    modelSelect.disabled = onboardingUi.pending;
+    choices(modelSelect, modelOptions(providerSelect.value), defaults.model ?? modelOptions(providerSelect.value)[0]?.[0] ?? "");
+    modelSelect.onchange = () => {
+      onboardingUi.modelDraft = { provider: providerSelect.value, model: modelSelect.value };
+    };
+    providerSelect.onchange = () => {
+      choices(modelSelect, modelOptions(providerSelect.value));
+      modelSelect.onchange();
+    };
+    const defaultsRow = el("div", undefined, "onboarding-defaults");
+    defaultsRow.append(providerField, modelField);
+    body.append(defaultsRow);
+    const actions = el("div", undefined, "onboarding-inline-actions");
+    const saveDefault = button("Save default model", () => void saveOnboardingDefault(), "primary");
+    saveDefault.id = "onboarding-save-default";
+    saveDefault.disabled = onboardingUi.pending;
+    const addProvider = button("Add provider…", () => openOnboardingProviderDialog());
+    addProvider.id = "onboarding-add-provider";
+    addProvider.disabled = onboardingUi.pending || !state.boot.native;
+    if (!state.boot.native) {
+      addProvider.title = "Available in the desktop app.";
+      addProvider.setAttribute("aria-description", addProvider.title);
+    }
+    actions.append(saveDefault, addProvider);
+    body.append(actions);
+
+    for (const profile of list) {
+      const card = el("div", undefined, "onboarding-provider");
+      card.dataset.onboardingProvider = profile.id;
+      const result = onboardingUi.testResults.get(profile.id);
+      const header = el("header");
+      header.append(el("strong", profile.label));
+      if (result) header.append(statusChip(result.state === "loading" ? "needs-setup" : result.state, undefined,
+        result.state === "loading" ? "Testing…" : result.state === "active" ? "Connected" : result.state === "unavailable" ? "Unavailable" : "Failed"));
+      card.append(header);
+      card.append(el("small", profile.baseUrl || "No base URL configured."));
+      card.append(el("small", profile.models?.length ? profile.models.join(", ") : "No models listed."));
+      const row = el("div", undefined, "onboarding-inline-actions");
+      const test = button("Test connection", () => void runOnboardingProviderTest(profile));
+      test.id = "onboarding-test-" + profile.id;
+      test.dataset.onboardingTest = profile.id;
+      test.disabled = onboardingUi.pending || result?.state === "loading";
+      const edit = button("Edit", () => openOnboardingProviderDialog(profile));
+      edit.disabled = onboardingUi.pending || !state.boot.native || result?.state === "loading";
+      if (!state.boot.native) edit.title = "Available in the desktop app.";
+      row.append(test, edit);
+      card.append(row);
+      const status = el("p", undefined, "provider-refresh-status");
+      status.setAttribute("role", "status");
+      if (result) {
+        status.textContent = result.text;
+        status.dataset.state = result.state;
+      }
+      card.append(status);
+      body.append(card);
+    }
+  }
+  body.append(el("p", state.boot.keyStorage
+    ? "API keys are stored in your system keyring."
+    : "The system keyring is unavailable. API keys cannot be stored securely until it is unlocked.", "onboarding-note"));
+}
+
+function toggleOnboardingTrust(checkbox) {
+  const trust = state.boot.trust;
+  const path = trust?.workspace;
+  const trusted = checkbox.checked;
+  checkbox.checked = Boolean(trust?.trusted);
+  const project = activeProject();
+  if (!path || onboardingUi.pending || !project?.workspace || isScratchProject(project)) return;
+  modal(trusted ? "Trust this folder and its subfolders?" : "Revoke folder trust?",
+    trusted ? "Trust folder" : "Revoke trust", async () => {
+      if (activeProject()?.id !== project.id || state.boot.trust?.workspace !== path) {
+        throw new Error("The project changed. Review the current folder.");
+      }
+      await request("/api/trust", "PATCH", { path, trusted, ...(trusted ? { confirm: true } : {}) });
+      await reloadBoot();
+      onboardingUi.fullAccessConfirmed = false;
+      onboardingUi.error = "";
+      onboardingUi.status = state.boot.trust?.trusted === trusted
+        ? (trusted ? "Project trusted. Changes apply from the next run." : "Project trust revoked.")
+        : "Trust is managed by a parent folder or the environment.";
+      renderOnboardingWizard();
+      $("dialog").addEventListener("close", () => $("onboarding-trust")?.focus(), { once: true });
+    }, [el("strong", path)], trusted
+      ? "Project hooks, MCP servers, skills, provider routing and security overrides can run in this folder and its subfolders."
+      : "This change also affects projects that inherit trust from this folder.");
+}
+
+function renderOnboardingTrustStep(body) {
+  body.append(el("h2", "Trust and permissions"),
+    el("p", "Review what this project can run and choose the default permission level for new chats."));
+  const trust = state.boot.trust ?? null;
+  const trustBox = el("div", undefined, "onboarding-provider");
+  const trustHead = el("header");
+  trustHead.append(el("strong", "Project trust"));
+  if (trust) trustHead.append(statusChip(trust.trusted ? "active" : "needs-trust", trust.trusted ? undefined : "untrusted",
+    trust.trusted ? "Trusted" : "Not trusted"));
+  trustBox.append(trustHead);
+  trustBox.append(el("p", trust ? trustDescription(trust) : "Project trust is unavailable for this project."));
+  trustBox.append(el("p", "Trusting a folder enables project hooks, provider routing, security policy, and project skills. Changes apply from the next run."));
+  const project = activeProject();
+  const scratch = isScratchProject(project);
+  const path = project?.workspace && trust?.workspace;
+  if (path) trustBox.append(el("strong", path));
+  const lockTrust = scratch || !path || trust.environment || trust.source === "parent" || (trust.trusted && !trust.canRevoke);
+  const checkLabel = el("label", undefined, "onboarding-check");
+  const trustCheck = el("input");
+  trustCheck.type = "checkbox";
+  trustCheck.id = "onboarding-trust";
+  trustCheck.name = "onboardingTrust";
+  trustCheck.checked = Boolean(trust?.trusted);
+  trustCheck.disabled = onboardingUi.pending || lockTrust;
+  trustCheck.onchange = () => void toggleOnboardingTrust(trustCheck);
+  let trustLabel = "I trust this folder and its subfolders to run project code.";
+  if (scratch) trustLabel = "Trust cannot be changed for the temporary Scratchpad.";
+  else if (lockTrust && trust?.trusted) {
+    trustLabel = trust.environment ? "Trusted by the launcher or environment. This cannot be revoked here." : "Trust is inherited from a parent folder.";
+  }
+  checkLabel.append(trustCheck, el("span", trustLabel));
+  trustBox.append(checkLabel);
+  if (!path) trustBox.append(el("small", "Select a project folder to configure trust."));
+  body.append(trustBox);
+
+  const permBox = el("div", undefined, "onboarding-provider");
+  const permHead = el("header");
+  permHead.append(el("strong", "Default permissions for new chats"));
+  const draft = onboardingPermissionPreset();
+  permHead.append(statusChip("active", undefined, "Saved: " + (permissionPresets.find(([id]) => id === defaultPermissionPreset())?.[1] ?? defaultPermissionPreset())));
+  permBox.append(permHead);
+  const presets = el("div", undefined, "onboarding-presets");
+  for (const [id, label, , description] of permissionPresets) {
+    const option = el("label", undefined, "onboarding-preset");
+    const radio = el("input");
+    radio.type = "radio";
+    radio.id = "onboarding-permission-" + id;
+    radio.name = "onboardingPermission";
+    radio.value = id;
+    radio.checked = draft === id;
+    radio.disabled = onboardingUi.pending || !state.boot.native;
+    radio.onchange = () => {
+      onboardingUi.permissionDraft = id;
+      onboardingUi.fullAccessConfirmed = false;
+      onboardingUi.error = "";
+      renderOnboardingWizard();
+    };
+    const copy = el("span");
+    copy.append(el("strong", label), el("small", description));
+    option.append(radio, copy);
+    presets.append(option);
+  }
+  permBox.append(presets);
+  if (permissionShell(draft) === "off") {
+    permBox.append(el("p", "This preset disables shell isolation and routine approval prompts for new chats across all runtimes.", "onboarding-danger"));
+    const confirmLabel = el("label", undefined, "onboarding-check");
+    const confirm = el("input");
+    confirm.type = "checkbox";
+    confirm.id = "onboarding-full-access-confirm";
+    confirm.checked = onboardingUi.fullAccessConfirmed;
+    confirm.disabled = onboardingUi.pending;
+    confirm.onchange = () => { onboardingUi.fullAccessConfirmed = confirm.checked; if (onboardingUi.wizardOpen) renderOnboardingWizard(); };
+    confirmLabel.append(confirm, el("span", "I understand and confirm Full Access as the default for new chats."));
+    permBox.append(confirmLabel);
+  }
+  body.append(permBox);
+  body.append(el("p", state.boot.keyStorage
+    ? "System keyring available: provider credentials can be stored securely."
+    : "System keyring unavailable: provider credentials cannot be saved securely until it is unlocked.", "onboarding-note"));
+}
+
+async function skipOnboarding() {
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  onboardingUi.error = "";
+  onboardingUi.status = "Skipping setup…";
+  renderOnboardingWizard();
+  try {
+    await syncOnboarding({ dismissed: true });
+    onboardingUi.pending = false;
+    onboardingUi.status = "";
+    closeOnboardingWizard();
+    renderChatEmptyState();
+    notice("Setup skipped. Continue anytime from Erste Schritte.", "info");
+  } catch (error) {
+    onboardingUi.pending = false;
+    closeOnboardingWizard();
+    notice(`Could not save your setup preference. Setup may open again on restart. ${error.message}`);
+  }
+}
+
+async function finishOnboarding() {
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  onboardingUi.error = "";
+  onboardingUi.status = "Finishing setup…";
+  renderOnboardingWizard();
+  try {
+    const project = activeProject();
+    if (!project) throw new Error("Choose a project or the Scratchpad to continue.");
+    if (!hasConfiguredModel()) throw new Error("Add a provider and model to continue, or skip setup for now.");
+    const preset = onboardingPermissionPreset();
+    const savedPreset = defaultPermissionPreset();
+    const full = permissionShell(preset) === "off";
+    if (full && !onboardingUi.fullAccessConfirmed) {
+      throw new Error("Confirm Full Access before saving it as the default.");
+    }
+    const permissionsDetected = onboardingDetectedSet().has("permissions");
+    if (state.boot.native && (preset !== savedPreset || !permissionsDetected)) {
+      await request("/api/preferences", "PUT", {
+        kind: "permissionPreset", preset, ...(full ? { confirmFullAccess: true } : {}),
+      });
+      if (state.boot.preferences?.defaults) state.boot.preferences.defaults.permissionPreset = preset;
+    }
+    const addSteps = ["model"];
+    if (project.workspace && !isScratchProject(project)) {
+      addSteps.unshift("project");
+      if (state.boot.trust?.trusted) addSteps.push("trust");
+    }
+    if (state.boot.native || permissionsDetected) addSteps.push("permissions");
+    await syncOnboarding({ addSteps, completed: true, dismissed: false });
+    onboardingUi.pending = false;
+    onboardingUi.status = "";
+    closeOnboardingWizard();
+    renderChatEmptyState();
+    notice("Setup complete. Revisit Erste Schritte at any time.", "success");
+    void reloadBoot().catch((error) => notice(error.message));
+  } catch (error) {
+    onboardingUi.pending = false;
+    onboardingUi.error = error.message;
+    onboardingUi.status = "";
+    if (onboardingUi.wizardOpen) renderOnboardingWizard();
+  }
+}
+
+function openOnboardingChecklist(opener) {
+  if (!onboardingState() || !canOpenSetup()) return;
+  onboardingUi.checklistOpen = true;
+  onboardingUi.checklistOpener = opener ?? document.activeElement;
+  $("onboarding-checklist").hidden = false;
+  $("onboarding-checklist-status").textContent = "";
+  renderOnboardingChecklist();
+  $("onboarding-checklist").showModal();
+  void syncOnboarding().catch(error => { $("onboarding-checklist-status").textContent = error.message; });
+  $("onboarding-checklist").querySelector(".onboarding-dialog")?.focus({ preventScroll: true });
+}
+
+function closeOnboardingChecklist() {
+  if (onboardingUi.pending) return;
+  onboardingUi.checklistOpen = false;
+  $("onboarding-checklist").close();
+  $("onboarding-checklist").hidden = true;
+  const opener = onboardingUi.checklistOpener;
+  onboardingUi.checklistOpener = null;
+  restoreSetupFocus(opener);
+}
+
+async function toggleOnboardingStep(id, done) {
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  $("onboarding-checklist-status").textContent = "";
+  renderOnboardingChecklist();
+  try {
+    await syncOnboarding(done ? { addSteps: [id] } : { removeSteps: [id] });
+  } catch (error) {
+    $("onboarding-checklist-status").textContent = error.message;
+  } finally {
+    onboardingUi.pending = false;
+    renderOnboardingChecklist();
+    $("onboarding-step-" + id)?.focus({ preventScroll: true });
+  }
+}
+
+function renderOnboardingChecklist() {
+  if (!state.boot || !onboardingUi.checklistOpen) return;
+  const body = $("onboarding-checklist-body");
+  const list = el("ul", undefined, "onboarding-step-list");
+  const detectedSteps = onboardingDetectedSet();
+  for (const step of onboardingSteps()) {
+    const done = onboardingStepDone(step.id);
+    const detected = detectedSteps.has(step.id);
+    const item = el("li", undefined, "onboarding-step-item");
+    item.dataset.step = step.id;
+    item.dataset.done = String(done);
+    const input = el("input");
+    input.type = "checkbox";
+    input.id = "onboarding-step-" + step.id;
+    input.dataset.onboardingStep = step.id;
+    input.checked = done;
+    input.disabled = onboardingUi.pending || detected;
+    if (detected) {
+      input.title = "Detected automatically from your current setup.";
+      input.setAttribute("aria-description", input.title);
+    }
+    input.onchange = () => void toggleOnboardingStep(step.id, input.checked);
+    const label = el("label");
+    label.htmlFor = input.id;
+    label.append(el("strong", step.title), el("small", detected ? step.text + " · Detected automatically" : step.text));
+    item.append(input, label);
+    list.append(item);
+  }
+  const focused = body.contains(document.activeElement) ? document.activeElement.id : "";
+  body.replaceChildren(list);
+  if (focused) $(focused)?.focus({ preventScroll: true });
+  const dismiss = $("onboarding-checklist-dismiss");
+  const complete = $("onboarding-checklist-complete");
+  const reopen = $("onboarding-checklist-reopen");
+  dismiss.disabled = complete.disabled = reopen.disabled = onboardingUi.pending;
+  const onboarding = onboardingState();
+  const allDone = onboardingSteps().every((step) => onboardingStepDone(step.id));
+  dismiss.textContent = allDone ? "Dismiss (all steps done)" : "Dismiss checklist";
+  complete.textContent = onboarding?.completedAt ? "Setup completed" : "Mark setup complete";
+  complete.disabled = Boolean(onboarding?.completedAt) || onboardingUi.pending;
+}
+
+async function dismissChecklist() {
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  renderOnboardingChecklist();
+  try {
+    const allDone = onboardingSteps().every((step) => onboardingStepDone(step.id));
+    await syncOnboarding({ dismissed: true, ...(allDone ? { completed: true } : {}) });
+    onboardingUi.pending = false;
+    closeOnboardingChecklist();
+    notice("Checklist dismissed.", "info");
+  } catch (error) {
+    onboardingUi.pending = false;
+    $("onboarding-checklist-status").textContent = error.message;
+    if (onboardingUi.checklistOpen) renderOnboardingChecklist();
+  }
+}
+
+async function completeChecklist() {
+  if (onboardingUi.pending) return;
+  onboardingUi.pending = true;
+  renderOnboardingChecklist();
+  try {
+    await syncOnboarding({ completed: true, dismissed: false });
+    onboardingUi.pending = false;
+    closeOnboardingChecklist();
+    notice("Setup marked complete.", "success");
+  } catch (error) {
+    onboardingUi.pending = false;
+    $("onboarding-checklist-status").textContent = error.message;
+    if (onboardingUi.checklistOpen) renderOnboardingChecklist();
+  }
+}
+
+$("onboarding-checklist-open").onclick = (event) => openOnboardingChecklist(event.currentTarget);
+$("onboarding-checklist-close").onclick = closeOnboardingChecklist;
+$("onboarding-checklist-dismiss").onclick = () => void dismissChecklist();
+$("onboarding-checklist-complete").onclick = () => void completeChecklist();
+$("onboarding-checklist-reopen").onclick = () => {
+  closeOnboardingChecklist();
+  openOnboardingWizard({ start: firstIncompleteWizardStep(), opener: $("onboarding-checklist-open") });
+};
+$("empty-setup-model").onclick = $("composer-setup-model").onclick = () => openOnboardingProviderDialog();
+$("empty-start-chat").onclick = () => {
+  show("chat");
+  $("prompt").focus();
+};
+$("empty-open-project").onclick = () => {
+  $("project-picker").open = true;
+  $("workspace").focus();
+};
+$("onboarding-skip").onclick = () => void skipOnboarding();
+$("onboarding-back").onclick = () => {
+  if (onboardingUi.pending) return;
+  onboardingUi.fullAccessConfirmed = false;
+  onboardingUi.step = Math.max(0, onboardingUi.step - 1);
+  onboardingUi.error = "";
+  onboardingUi.status = "";
+  renderOnboardingWizard();
+  focusOnboardingStep();
+};
+$("onboarding-next").onclick = async () => {
+  if (onboardingUi.pending) return;
+  if (onboardingUi.step === 1 && profiles().length && !(await saveOnboardingDefault())) return;
+  if (onboardingUi.step < 2) {
+    onboardingUi.error = "";
+    onboardingUi.status = "";
+    onboardingUi.step += 1;
+    renderOnboardingWizard();
+    focusOnboardingStep();
+    return;
+  }
+  await finishOnboarding();
+};
+// A single native close request can reach both a nested dialog and its parent.
+// The setup dialogs handle their own Escape key and keep Tab inside the step.
+for (const dialog of [$("onboarding"), $("onboarding-checklist")]) {
+  dialog.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.isComposing || $("dialog").open) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (dialog === $("onboarding")) void skipOnboarding();
+      else closeOnboardingChecklist();
+    } else if (event.key === "Tab") {
+      const controls = [...dialog.querySelectorAll("button:enabled, input:enabled, select:enabled")]
+        .filter(control => control.getClientRects().length && (control.type !== "radio" || control.checked));
+      const first = controls[0];
+      const last = controls.at(-1);
+      const current = document.activeElement;
+      if (!first || (event.shiftKey ? current === first || !controls.includes(current) : current === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    }
+  });
+}
+
 const desktopReady = reloadBoot().then(async () => {
   const id = activeProject()?.id;
   await Promise.all([refreshSessions(), refreshMemory(), restoreRuns()]);
@@ -8488,7 +9761,13 @@ const desktopReady = reloadBoot().then(async () => {
     await restoreRoute(route, { restoreWorkbench: Boolean(route.workbenchTab || route.filePath) });
   }
   else updateRoute();
-}).catch((error) => notice(error.message));
+  onboardingUi.ready = true;
+  syncControls();
+  if (state.boot.firstRun && !onboardingState()?.dismissed && !onboardingState()?.completedAt) openOnboardingWizard();
+}).catch((error) => {
+  if (!state.boot) renderBootFailure(error);
+  notice(error.message);
+});
 window.penguinDesktop?.onFocusRun?.(async target => {
   await desktopReady;
   await focusRun(target);

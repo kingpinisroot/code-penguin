@@ -6154,3 +6154,571 @@ test("palette chat recents store only id and label and prune deleted chats", thr
   })()`)).join("|") === "chat:" + ids.one, "palette recent chat restored");
   void ids.two;
 });
+
+async function uxOnboardingPage(t, configure) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-onboarding-ui-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const scratch = join(root, "scratch");
+  const chosen = join(root, "chosen");
+  await Promise.all([mkdir(home), mkdir(workspace), mkdir(scratch), mkdir(chosen)]);
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = home;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const setup = await configure({ root, home, workspace, scratch, chosen });
+  const { url, server } = await startDesktop({
+    cwd: scratch, scratchWorkspace: scratch,
+    ...(setup.preferences ? { preferences: setup.preferences } : {}),
+    ...(setup.desktop ?? {}),
+  });
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const { send, evaluate } = await browserPage(t, join(root, "browser"));
+  if (setup.initScript) {
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: setup.initScript });
+  }
+  await send("Page.navigate", { url });
+  const until = expression => waitFor(() => evaluate(expression), expression);
+  const api = desktopApi(url);
+  return { root, home, workspace, scratch, chosen, url, send, evaluate, until, api, ...setup };
+}
+
+async function uxKey(send, key, code = key, windowsVirtualKeyCode, modifiers = 0) {
+  const extra = { key, code, modifiers, ...(key === "Enter" ? { text: "\r" } : {}),
+    ...(windowsVirtualKeyCode ? { windowsVirtualKeyCode } : {}) };
+  await send("Input.dispatchKeyEvent", { type: "keyDown", ...extra });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", ...extra });
+}
+
+async function uxTabTo(send, evaluate, selector, modifiers = 0) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`)) return;
+    await uxKey(send, "Tab", "Tab", 9, modifiers);
+  }
+  throw new Error("Could not focus " + selector + " with Tab");
+}
+
+test("first-run onboarding guides project, model, trust and Full Access and handles nested Escape", threadBrowser, async t => {
+  const updates = [];
+  const { evaluate, until, send, scratch, chosen, home, api, state } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      providers: [{ id: "profile-fixture", label: "Fixture provider", adapter: "openai",
+        baseUrl: "http://127.0.0.1:9/v1", models: ["model-a", "model-b"] }],
+      defaults: { provider: "profile-fixture", model: "model-a" },
+    };
+    const preferences = {
+      get: () => structuredClone(state),
+      key: async () => "fixture-key",
+      keyStorage: () => false,
+      mcpAuthToken: async () => undefined,
+      async save(update) {
+        updates.push(structuredClone(update));
+        if (update.kind === "defaults") {
+          state.defaults = { ...state.defaults, provider: update.provider, model: update.model,
+            maxTurns: update.maxTurns ?? state.defaults.maxTurns, autoContinue: update.autoContinue ?? state.defaults.autoContinue };
+        } else if (update.kind === "permissionPreset") {
+          state.defaults = { ...state.defaults, permissionPreset: update.preset };
+        } else if (update.kind === "projectCreate") {
+          state.projects.push(structuredClone(update.project));
+          state.activeProjectId = update.project.id;
+        } else if (update.kind === "projectActivate") {
+          state.activeProjectId = update.id;
+        }
+      },
+    };
+    return { state, preferences };
+  });
+  await until('document.querySelector("#onboarding")?.open === true');
+  assert.equal(await evaluate('document.querySelector("#onboarding-body h2").textContent'), "Choose a project");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#onboarding-progress li")].map(li => li.textContent)'),
+    ["1 · Project", "2 · Model", "3 · Trust & permissions"]);
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[aria-current=step]").dataset.step'), "project");
+  assert.equal(await evaluate('document.querySelector("#onboarding-back").hidden'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").textContent'), "Next: Model");
+  assert.match(await evaluate('document.querySelector("#onboarding-body .onboarding-note").textContent'),
+    /Current project: Scratchpad \(temporary\)/);
+  assert.equal(await evaluate('document.querySelector("#onboarding-scratch").textContent'), "Scratchpad selected");
+  assert.equal(await evaluate('document.querySelector("#onboarding-scratch").disabled'), true);
+  assert.deepEqual(await evaluate(`(() => {
+    const row = document.querySelector('[data-onboarding-project="scratch"]');
+    return { label: row.querySelector("strong").textContent, detail: row.querySelector("small").textContent,
+      current: row.getAttribute("aria-current") };
+  })()`), { label: "Scratchpad (temporary)", detail: "Temporary workspace · " + scratch, current: "true" });
+
+  await evaluate(`(() => {
+    const input = document.querySelector("#onboarding-folder-path");
+    input.value = ${JSON.stringify(chosen)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#onboarding-use-folder").click();
+  })()`);
+  await until('document.querySelector("#onboarding-status").textContent === "chosen ready." && document.querySelector("#onboarding-body .onboarding-note strong")?.textContent === "chosen"');
+  assert.ok(updates.some(update => update.kind === "projectCreate" && update.project.workspace === chosen));
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[data-step=project]").dataset.done'), "true");
+
+  await evaluate('document.querySelector(\'[data-onboarding-project="scratch"]\').click()');
+  await until('document.querySelector("#onboarding-status").textContent === "Scratchpad (temporary) ready." && document.querySelector("#onboarding-body .onboarding-note strong")?.textContent === "Scratchpad (temporary)"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-scratch").disabled'), true);
+  const chosenProject = state.projects.find(project => project.id !== "scratch");
+  await evaluate(`document.querySelector('[data-onboarding-project="${chosenProject.id}"]').click()`);
+  await until('document.querySelector("#onboarding-status").textContent === "chosen ready." && document.querySelector("#onboarding-body .onboarding-note strong")?.textContent === "chosen"');
+
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[aria-current=step]").dataset.step'), "model");
+  assert.equal(await evaluate('document.querySelector("#onboarding-back").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").textContent'), "Next: Trust & permissions");
+  await evaluate('document.querySelector("#onboarding-back").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Choose a project"');
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+
+  assert.equal(await evaluate('document.querySelector("#onboarding-default-provider").value'), "profile-fixture");
+  assert.deepEqual(await evaluate('[...document.querySelector("#onboarding-default-model").options].map(option => option.value)'),
+    ["model-a", "model-b"]);
+  await evaluate(`(() => {
+    const select = document.querySelector("#onboarding-default-model");
+    select.value = "model-b";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector("#onboarding-save-default").click();
+  })()`);
+  await until('document.querySelector("#onboarding-status").textContent === "Default model saved: model-b."');
+  assert.ok(updates.some(update => update.kind === "defaults" && update.provider === "profile-fixture" && update.model === "model-b"));
+  assert.equal(state.defaults.model, "model-b");
+
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Trust and permissions"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[aria-current=step]").dataset.step'), "trust");
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").textContent'), "Finish setup");
+  const trustState = () => evaluate(`(() => {
+    const box = document.querySelector("#onboarding-trust").closest(".onboarding-provider");
+    const chip = box.querySelector("header .status-chip");
+    return { checked: document.querySelector("#onboarding-trust").checked, status: chip?.dataset.status, label: chip?.textContent };
+  })()`);
+  assert.deepEqual(await trustState(), { checked: false, status: "needs-trust", label: "Not trusted" });
+  await evaluate('document.querySelector("#onboarding-trust").click()');
+  await until('document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "Trust this folder and its subfolders?"');
+  assert.equal(await evaluate('document.querySelector("#onboarding").open'), true);
+  assert.equal(await evaluate('document.querySelector("#confirm").textContent'), "Trust folder");
+  await uxKey(send, "Escape", "Escape", 27);
+  await until('!document.querySelector("#dialog").open');
+  assert.equal(await evaluate('document.querySelector("#onboarding").open'), true);
+  assert.equal((await trustState()).checked, false);
+
+  await evaluate('document.querySelector("#onboarding-trust").click()');
+  await until('document.querySelector("#dialog").open');
+  await evaluate('document.querySelector("#confirm").click()');
+  await until('!document.querySelector("#dialog").open && document.querySelector("#onboarding-trust").checked && document.querySelector("#onboarding-trust").closest(".onboarding-provider").querySelector("header .status-chip")?.dataset.status === "active"');
+  assert.equal((await trustState()).label, "Trusted");
+  const trustedFile = await readFile(join(home, "trusted-projects.json"), "utf8");
+  assert.ok(JSON.parse(trustedFile).folders.some(folder => folder.path === chosen));
+
+  await evaluate('document.querySelector("#onboarding-permission-full-access").click()');
+  await until('document.querySelector("#onboarding-full-access-confirm") !== null');
+  assert.equal(await evaluate('document.querySelector("#onboarding-permission-full-access").checked'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").disabled'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").title'), "Confirm Full Access before continuing.");
+  await evaluate('document.querySelector("#onboarding-full-access-confirm").click()');
+  await until('document.querySelector("#onboarding-full-access-confirm").checked && !document.querySelector("#onboarding-next").disabled');
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").title'), "Save setup and start using Code Penguin");
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('!document.querySelector("#onboarding").open');
+  assert.ok(updates.some(update => update.kind === "permissionPreset" && update.preset === "full-access" && update.confirmFullAccess === true));
+  assert.equal(state.defaults.permissionPreset, "full-access");
+  const onboarding = await api("/api/onboarding");
+  assert.ok(typeof onboarding.completedAt === "string");
+  for (const step of ["project", "model", "trust", "permissions"]) assert.ok(onboarding.completedSteps.includes(step), step);
+  assert.equal(await evaluate('document.querySelector("#setup-card").hidden'), true);
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup complete"))');
+});
+
+test("onboarding skip keeps a setup card and the checklist supports keyboard marking, dismiss and reopen", threadBrowser, async t => {
+  const { evaluate, until, send, api } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      defaults: {},
+    };
+    return { state, preferences: {
+      get: () => structuredClone(state), key: async () => undefined, keyStorage: () => false,
+      mcpAuthToken: async () => undefined, save: async () => {},
+    } };
+  });
+  await until('document.querySelector("#onboarding")?.open === true');
+  await uxKey(send, "Escape", "Escape", 27);
+  await until('!document.querySelector("#onboarding").open && !document.querySelector("#setup-card").hidden');
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /Finish setting up Code Penguin/);
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /0 of 5 steps complete/);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#setup-card button")].map(button => button.textContent)'),
+    ["Continue setup", "Erste Schritte"]);
+  assert.equal(await evaluate('document.querySelector("#onboarding-checklist-open").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress-label").textContent'), "0/5");
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup skipped"))');
+
+  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Erste Schritte").click()');
+  await until('document.querySelector("#onboarding-checklist").open');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#onboarding-checklist-body .onboarding-step-item")].map(item => ({
+    step: item.dataset.step, done: item.dataset.done, checked: item.querySelector("input").checked,
+  }))`), [
+    { step: "project", done: "false", checked: false },
+    { step: "model", done: "false", checked: false },
+    { step: "trust", done: "false", checked: false },
+    { step: "permissions", done: "false", checked: false },
+    { step: "first-message", done: "false", checked: false },
+  ]);
+  await evaluate('document.querySelector("#onboarding-step-project").focus()');
+  await uxKey(send, " ", "Space", 32);
+  await until('document.querySelector("#onboarding-step-project").checked && document.querySelector("#onboarding-checklist-body .onboarding-step-item[data-step=project]").dataset.done === "true"');
+  await until('document.querySelector("#onboarding-progress-label").textContent === "1/5"');
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /1 of 5 steps complete/);
+  await waitFor(async () => (await api("/api/onboarding")).completedSteps.includes("project"), "project step saved");
+
+  await uxKey(send, "Escape", "Escape", 27);
+  await until('!document.querySelector("#onboarding-checklist").open');
+  assert.equal(await evaluate('document.querySelector("#setup-card").hidden'), false);
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /1 of 5 steps complete/);
+
+  await evaluate('document.querySelector("#onboarding-checklist-open").click()');
+  await until('document.querySelector("#onboarding-checklist").open');
+  assert.equal(await evaluate('document.querySelector("#onboarding-step-project").checked'), true);
+  await evaluate('document.querySelector("#onboarding-checklist-dismiss").click()');
+  await until('!document.querySelector("#onboarding-checklist").open && document.querySelector("#setup-card").hidden === false');
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /1 of 5 steps complete/);
+  assert.equal((await api("/api/onboarding")).dismissed, true);
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Checklist dismissed"))');
+
+  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Erste Schritte").click()');
+  await until('document.querySelector("#onboarding-checklist").open && document.querySelector("#onboarding-step-project").checked');
+  await evaluate('document.querySelector("#onboarding-checklist-reopen").click()');
+  await until('document.querySelector("#onboarding").open && document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-checklist").open'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").disabled'), true);
+  assert.match(await evaluate('document.querySelector("#onboarding-no-provider .state-title")?.textContent ?? ""'), /No provider configured/);
+});
+
+test("onboarding completes with keyboard only", threadBrowser, async t => {
+  const { evaluate, until, send, api } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      providers: [{ id: "profile-fixture", label: "Fixture provider", adapter: "openai",
+        baseUrl: "http://127.0.0.1:9/v1", models: ["model-a"] }],
+      defaults: { provider: "profile-fixture", model: "model-a", permissionPreset: "workspace-write" },
+    };
+    return { state, preferences: {
+      get: () => structuredClone(state), key: async () => undefined, keyStorage: () => false,
+      mcpAuthToken: async () => undefined, save: async () => {},
+    } };
+  });
+  await until('document.querySelector("#onboarding")?.open === true && document.activeElement === document.querySelector("#onboarding-body h2")');
+  await uxTabTo(send, evaluate, "#onboarding-next");
+  await uxKey(send, "Enter", "Enter", 13);
+  await until('document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+  await uxTabTo(send, evaluate, "#onboarding-next");
+  await uxKey(send, "Enter", "Enter", 13);
+  await until('document.querySelector("#onboarding-body h2").textContent === "Trust and permissions"');
+  await uxTabTo(send, evaluate, "#onboarding-next");
+  await uxKey(send, "Enter", "Enter", 13);
+  await until('!document.querySelector("#onboarding").open');
+  await waitFor(async () => typeof (await api("/api/onboarding")).completedAt === "string", "keyboard setup completion");
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup complete"))');
+  assert.equal(await evaluate('document.querySelector("#onboarding-checklist-open").hidden'), false);
+});
+
+test("onboarding does not open while a restored run is active", threadBrowser, async t => {
+  const initScript = `
+    window.__restoredRunLists = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path === "/api/runs") {
+        window.__restoredRunLists++;
+        return Promise.resolve(Response.json({
+          limit: 3, now: Date.now(), pendingApprovals: 0,
+          runs: [{ id: "restored-1", kind: "chat", sessionId: null, projectId: "scratch", steering: null,
+            pendingApprovals: 0, canPause: true, pauseRequested: false, startedAt: Date.now() - 2000,
+            stopRequested: false, runtime: "penguin", model: { provider: "profile-fixture", model: "model-a" },
+            permissionPreset: "workspace-write", phase: "responding", guidance: { mode: "queued", pending: 0, items: [] } }],
+        }));
+      }
+      return originalFetch(path, options);
+    };`;
+  const { evaluate, until, api } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      providers: [{ id: "profile-fixture", label: "Fixture provider", adapter: "openai",
+        baseUrl: "http://127.0.0.1:9/v1", models: ["model-a"] }],
+      defaults: { provider: "profile-fixture", model: "model-a", permissionPreset: "workspace-write" },
+    };
+    return { state, initScript, preferences: {
+      get: () => structuredClone(state), key: async () => undefined, keyStorage: () => false,
+      mcpAuthToken: async () => undefined, save: async () => {},
+    } };
+  });
+  await until('document.querySelector("#run-count")?.textContent === "1" && document.querySelector("#new")?.disabled === false');
+  assert.equal((await api("/api/bootstrap")).firstRun, true);
+  assert.equal(await evaluate('document.querySelector("#run-cockpit-open").getAttribute("aria-label")'), "Running conversations · 1");
+  await delay(250);
+  assert.equal(await evaluate('document.querySelector("#onboarding").open'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding").hidden'), true);
+  assert.ok(await evaluate('window.__restoredRunLists >= 1'));
+});
+
+test("Integrations overview cards, counts, MCP stepper, settings summary and links use bootstrap integration status", threadBrowser, async t => {
+  const { evaluate, until, url } = await threadPage(t, async (create, { workspace, home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({
+      version: 1,
+      skills: [{ id: "fixture-guide", name: "Fixture guide", description: "Test skill", instructions: "Review changes." }],
+      hooks: [{ event: "pre_tool", command: "true" }],
+      mcpServers: {
+        docs: { transport: "http", url: "https://docs.example/mcp" },
+        unused: { transport: "stdio", command: "true", disabled: true },
+      },
+    }));
+    await create("Integrations");
+  });
+  const api = desktopApi(url);
+  let boot = await api("/api/bootstrap");
+  assert.equal(boot.integrations.mcp.total, 2);
+  assert.equal(boot.integrations.mcp.counts.active, 1);
+  assert.equal(boot.integrations.mcp.counts.off, 1);
+  assert.equal(boot.integrations.hooks.counts.active, 1);
+  const fixtureSkill = boot.integrations.skills.items.find(item => item.id === "skill:fixture-guide");
+  assert.equal(fixtureSkill?.status, "active");
+  const skillsTotal = boot.integrations.skills.total;
+  const skillsActive = boot.integrations.skills.counts.active;
+  assert.ok(skillsTotal >= 1 && skillsActive >= 1);
+  const overviewContexts = await evaluate(`[...document.querySelectorAll(".integrations-overview")].map(host => {
+    const cards = [...host.querySelectorAll(".integration-card")].map(card => ({
+      kind: card.dataset.integrationKind,
+      current: card.dataset.current === "true",
+      total: card.querySelector(".integration-card-total")?.textContent,
+      action: card.querySelector("[data-integration-action]")?.dataset.integrationAction,
+      chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
+    }));
+    return { context: host.dataset.integrationContext, cards };
+  })`);
+  assert.deepEqual(overviewContexts.map(host => host.context).sort(), ["hooks", "mcp", "plugins", "skills"]);
+  for (const host of overviewContexts) {
+    assert.deepEqual(host.cards.map(card => card.kind), ["mcp", "skills", "hooks", "plugins"]);
+    for (const card of host.cards) {
+      const group = boot.integrations[card.kind];
+      assert.equal(card.total, `${group.total} total`);
+      assert.equal(card.current, card.kind === host.context);
+      assert.equal(card.action, card.kind);
+      const shown = boot.integrations.statuses.filter(status => (group.counts[status] ?? 0) > 0);
+      const expected = shown.length ? shown : ["off"];
+      assert.deepEqual(card.chips.map(chip => chip.status), expected, `${host.context}/${card.kind}`);
+      assert.equal(card.chips[0].label, shown.length
+        ? `${boot.integrations.statusLabels[shown[0]]} · ${group.counts[shown[0]]}`
+        : boot.integrations.statusLabels.off, `${host.context}/${card.kind}`);
+    }
+  }
+  const navCounts = () => evaluate(`Object.fromEntries([...document.querySelectorAll("[data-integration-count]")].map(node => [node.dataset.integrationCount, node.textContent]))`);
+  let counts = await navCounts();
+  assert.equal(counts.mcp, "1/2");
+  assert.equal(counts.skills, `${skillsActive}/${skillsTotal}`);
+  assert.equal(counts.hooks, "1/1");
+
+  await evaluate('q("[data-view=skills]").click()');
+  await until('q("[data-skill=fixture-guide] [role=switch]")?.getAttribute("aria-checked") === "true"');
+  await evaluate('q("[data-skill=fixture-guide] [role=switch]").click()');
+  await until(`q("[data-integration-count=skills]").textContent === "${skillsActive - 1}/${skillsTotal}" && q("[data-skill=fixture-guide] .status-chip")?.dataset.status === "off"`);
+  await waitFor(async () => {
+    const fresh = await api("/api/bootstrap");
+    return fresh.integrations.skills.counts.active === skillsActive - 1 && fresh.integrations.skills.counts.off === 1;
+  }, "skill integration count update");
+  boot = await api("/api/bootstrap");
+  counts = await navCounts();
+  assert.equal(counts.skills, `${skillsActive - 1}/${skillsTotal}`);
+  const skillCard = await evaluate(`(() => {
+    const card = document.querySelector('.integrations-overview[data-integration-context="plugins"] .integration-card[data-integration-kind="skills"]');
+    return { total: card.querySelector(".integration-card-total").textContent,
+      chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })) };
+  })()`);
+  assert.equal(skillCard.total, `${skillsTotal} total`);
+  assert.ok(skillCard.chips.some(chip => chip.status === "off" && chip.label === "Off · 1"));
+
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('q(\'#servers [data-server="docs"] .mcp-stepper\') && q(\'#servers [data-server="unused"] .mcp-stepper\')');
+  const steppers = await evaluate(`Object.fromEntries([...document.querySelectorAll("#servers .mcp-server-row")].map(row => [row.dataset.server, {
+    label: row.querySelector(".mcp-stepper").getAttribute("aria-label"),
+    steps: [...row.querySelectorAll(".mcp-stepper .mcp-step")].map(step => ({
+      step: step.dataset.step, status: step.dataset.status, label: step.querySelector(".mcp-step-label").textContent,
+      chip: step.querySelector(".status-chip").dataset.status,
+    })),
+  }]))`);
+  assert.deepEqual(Object.keys(steppers).sort(), ["docs", "unused"]);
+  for (const server of ["docs", "unused"]) {
+    assert.equal(steppers[server].label, server + " availability");
+    assert.deepEqual(steppers[server].steps.map(step => step.step), ["server", "project", "runtime"]);
+    assert.ok(steppers[server].steps.every(step => step.chip === step.status));
+  }
+  assert.deepEqual(steppers.docs.steps.map(step => step.status), ["active", "active", "active"]);
+  assert.equal(steppers.docs.steps[0].label, "Server (penguin.json)");
+  assert.equal(steppers.docs.steps[1].label, "Active in this project");
+  assert.match(steppers.docs.steps[2].label, /^Available in runtime /);
+  assert.deepEqual(steppers.unused.steps.map(step => step.status), ["off", "off", "off"]);
+
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=integrations]").click()');
+  await until('!q("#settings").hidden && !q(\'[data-settings-panel="integrations"]\').hidden');
+  const groups = ["mcp", "skills", "hooks", "plugins"].map(kind => boot.integrations[kind]);
+  const total = groups.reduce((sum, group) => sum + group.total, 0);
+  const active = groups.reduce((sum, group) => sum + group.counts.active, 0);
+  assert.equal(await evaluate('q("#settings-integrations-summary").textContent'),
+    `${active} active of ${total} configured across MCP servers, skills, hooks and plugins.`);
+  const meta = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-settings-integration]")].map(host => [
+    host.dataset.settingsIntegration, { chips: [...host.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
+      total: [...host.querySelectorAll("span")].find(span => /total|configured/.test(span.textContent))?.textContent ?? "" },
+  ]))`);
+  assert.deepEqual(meta.mcp, { chips: [{ status: "active", label: "Active · 1" }, { status: "off", label: "Off · 1" }], total: "2 total" });
+  assert.equal(meta.skills.total, `${skillsTotal} total`);
+  assert.ok(meta.skills.chips.some(chip => chip.status === "off" && chip.label === "Off · 1"));
+  assert.deepEqual(meta.plugins, { chips: [{ status: "off", label: "Off · 0" }], total: "0 configured" });
+  for (const view of ["mcp", "skills", "hooks", "plugins"]) {
+    await evaluate('q("[data-view=settings]").click(); q("[data-settings=integrations]").click()');
+    await until('!q("#settings").hidden && !q(\'[data-settings-panel="integrations"]\').hidden');
+    await evaluate(`q('#settings-integrations [data-open-view="${view}"]').click()`);
+    await until(`!q("#${view}").hidden && location.hash === "#${view}"`);
+    assert.equal(await evaluate(`q('#sidebar [data-view="${view}"]').getAttribute("aria-current")`), "page");
+  }
+});
+
+test("shared state panels cover chat, workbench files, plugins, MCP and skills empty loading and error states", threadBrowser, async t => {
+  const initScript = `
+    window.__uxRoutes = {};
+    window.__uxPending = {};
+    const __uxFetch = window.fetch.bind(window);
+    window.fetch = (path, options) => {
+      const url = typeof path === "string" ? path : path?.url ?? "";
+      const pathname = url.split("?")[0];
+      if (sessionStorage.getItem("uxFailBoot") === "1" && pathname === "/api/bootstrap") {
+        sessionStorage.removeItem("uxFailBoot");
+        return Promise.reject(new TypeError("Fixture boot failure"));
+      }
+      const queue = window.__uxRoutes[pathname];
+      if (Array.isArray(queue) && queue.length) {
+        const entry = queue.shift();
+        if (entry === "pending") return new Promise((resolve, reject) => { window.__uxPending[pathname] = { resolve, reject }; });
+        if (entry && typeof entry.status === "number") {
+          return Promise.resolve(new Response(JSON.stringify(entry.body ?? { error: "Fixture failure" }),
+            { status: entry.status, headers: { "Content-Type": "application/json" } }));
+        }
+        return Promise.resolve(Response.json(entry));
+      }
+      return __uxFetch(path, options);
+    };`;
+  const { evaluate, until, send, url } = await threadPage(t, async create => { await create("Panels"); }, {
+    get: () => ({}), key: async () => undefined, keyStorage: () => false, mcpAuthToken: async () => undefined, save: async () => {},
+  }, initScript + `
+    window.q = selector => document.querySelector(selector);
+    window.__statePanel = selector => {
+      const panel = q(selector);
+      return panel ? { state: panel.dataset.state, role: panel.getAttribute("role"), busy: panel.getAttribute("aria-busy"),
+        title: panel.querySelector(".state-title")?.textContent, text: panel.querySelector(".state-text")?.textContent,
+        action: panel.querySelector(".state-action")?.textContent } : null;
+    };`);
+  const api = desktopApi(url);
+  const boot = await api("/api/bootstrap");
+  const projectId = boot.projectId;
+
+  // Chat: empty conversation, shared model setup state panel and provider/model setup CTAs.
+  assert.ok(await evaluate('!q("#empty").hidden && q("#empty").dataset.state === "empty"'));
+  const banner = await evaluate('({ hidden: q("#model-setup-banner").hidden, panel: q("#model-setup-banner").classList.contains("state-panel"), ...__statePanel("#model-setup-banner") })');
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.panel, true);
+  assert.equal(banner.state, "empty");
+  assert.equal(banner.title, "No model is configured yet.");
+  assert.equal(await evaluate('q("#empty-setup-model").hidden'), false);
+  assert.equal(await evaluate('q("#empty-start-chat").hidden'), true);
+  for (const selector of ["#empty-setup-model", "#composer-setup-model", "#picker-setup-provider"]) {
+    assert.equal(await evaluate(`q(${JSON.stringify(selector)})?.disabled`), false, selector);
+    await evaluate(`q(${JSON.stringify(selector)}).click()`);
+    await until('q("#dialog").open && q("#dialog-title").textContent === "Add provider"');
+    await evaluate('q("#cancel").click()');
+    await until('!q("#dialog").open');
+  }
+
+  // Workbench files: loading -> error -> retry -> empty folder.
+  await evaluate('window.__uxRoutes["/api/workspace/tree"] = ["pending"]');
+  await evaluate('q("#workbench-toggle").click()');
+  await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "loading"');
+  assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
+    { state: "loading", role: "status", busy: "true", title: "Loading…" });
+  await evaluate(`window.__uxPending["/api/workspace/tree"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load", text: "Fixture failure", action: "Retry" });
+  await evaluate(`window.__uxRoutes["/api/workspace/tree"] = [{ projectId: ${JSON.stringify(projectId)}, path: "", depth: 1,
+    entries: [], truncated: false, limits: { maxDepth: 4, maxEntries: 2000 } }]`);
+  await evaluate('q("#panel-files .wb-list .state-panel .state-action").click()');
+  await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "empty"');
+  assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
+    { state: "empty", role: null, busy: null, title: "Empty folder", text: "This folder has no files or subfolders.", action: "Refresh" });
+
+  // Plugins: installed empty, catalog loading -> error -> empty.
+  await evaluate('q("[data-view=plugins]").click()');
+  await until('__statePanel("#plugins-empty")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#plugins-empty").title'), "No plugins installed");
+  await evaluate('window.__uxRoutes["/api/plugins/catalog"] = ["pending"]');
+  await evaluate('q("#plugins-catalog-tab").click()');
+  await until('__statePanel("#plugin-catalog-list .state-panel")?.state === "loading"');
+  assert.equal(await evaluate('__statePanel("#plugin-catalog-list .state-panel").role'), "status");
+  await evaluate(`window.__uxPending["/api/plugins/catalog"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#plugin-catalog-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#plugin-catalog-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load plugins", text: "Fixture failure", action: "Retry" });
+  await evaluate('window.__uxRoutes["/api/plugins/catalog"] = [{ version: 1, categories: [], entries: [] }]');
+  await evaluate('q("#plugin-catalog-list .state-panel .state-action").click()');
+  await until('__statePanel("#plugin-catalog-list .state-panel")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#plugin-catalog-list .state-panel").title'), "No matching plugins");
+
+  // MCP: configured empty, catalog loading -> error -> empty.
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('__statePanel("#mcp-empty")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#mcp-empty").title'), "No MCP servers configured");
+  await evaluate('window.__uxRoutes["/api/mcp/catalog"] = ["pending"]');
+  await evaluate('q("#mcp-catalog-tab").click()');
+  await until('__statePanel("#mcp-catalog-list .state-panel")?.state === "loading"');
+  assert.equal(await evaluate('__statePanel("#mcp-catalog-list .state-panel").role'), "status");
+  await evaluate(`window.__uxPending["/api/mcp/catalog"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#mcp-catalog-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#mcp-catalog-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load the MCP catalog", text: "Fixture failure", action: "Retry" });
+  await evaluate('window.__uxRoutes["/api/mcp/catalog"] = [{ categories: [], entries: [] }]');
+  await evaluate('q("#mcp-catalog-list .state-panel .state-action").click()');
+  await until('__statePanel("#mcp-catalog-list .state-panel")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#mcp-catalog-list .state-panel").title'), "No matching MCP servers");
+
+  // Skills: loading -> error -> empty.
+  await evaluate('window.__uxRoutes["/api/skills"] = ["pending"]');
+  await evaluate('q("[data-view=skills]").click()');
+  await until('__statePanel("#skills-list .state-panel")?.state === "loading"');
+  assert.equal(await evaluate('__statePanel("#skills-list .state-panel").role'), "status");
+  await evaluate(`window.__uxPending["/api/skills"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#skills-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#skills-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load skills", text: "Fixture failure", action: "Retry" });
+  await evaluate('window.__uxRoutes["/api/skills"] = [{ version: 1, skills: [], limits: {} }]');
+  await evaluate('q("#skills-list .state-panel .state-action").click()');
+  await until('q("#skills-empty").hidden === false && __statePanel("#skills-empty .state-panel")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#skills-empty .state-panel").title'), "No skills available");
+
+  // Chat boot failure renders the shared error state panel in the chat view.
+  await evaluate('sessionStorage.setItem("uxFailBoot", "1")');
+  await send("Page.reload");
+  await until('q("#boot-state") && !q("#boot-state").hidden && __statePanel("#boot-state .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#boot-state .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not connect to the local server",
+      text: "Fixture boot failure", action: "Retry" });
+  assert.equal(await evaluate('q("#empty").hidden'), true);
+});

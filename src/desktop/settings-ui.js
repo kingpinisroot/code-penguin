@@ -75,6 +75,7 @@ export function mountSettings({ $, show, button, el, onNavigate }) {
     "default-permission-preset": "#default-permission-preset",
     "project-instructions": '#project-behavior [name="instructions"], #runtime-project-folder',
     trust: "#settings-trust",
+    integrations: "#settings-integrations [data-open-view]",
   };
   function anchorControl(panel, anchor) {
     if (!panel) return null;

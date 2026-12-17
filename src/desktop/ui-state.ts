@@ -21,7 +21,11 @@ export const UI_STATE_LIMITS = Object.freeze({
   steps: 32,
 });
 
-/** Suggested onboarding step IDs (see docs/ARCHITECTURE.md); any valid ID is accepted. */
+/**
+ * Suggested onboarding step IDs (see docs/ARCHITECTURE.md); any valid ID is
+ * accepted. The server can detect each of these from real state
+ * (`onboardingProgress`).
+ */
 export const ONBOARDING_STEPS = ["project", "model", "trust", "permissions", "first-message"] as const;
 
 export interface ViewState {
@@ -157,6 +161,46 @@ export function applyOnboardingPatch(current: OnboardingState, input: Record<str
     dismissed: typeof input.dismissed === "boolean" ? input.dismissed : current.dismissed,
     ...(completedAt ? { completedAt } : {}),
     updatedAt: now.toISOString(),
+  };
+}
+
+export type OnboardingStep = (typeof ONBOARDING_STEPS)[number];
+
+/** Facts the server derived for the suggested steps: `true` means the step is done in real state. */
+export type OnboardingSignals = Partial<Record<OnboardingStep, boolean>>;
+
+export interface OnboardingProgress {
+  /** Suggested steps the server found done in real state, in ONBOARDING_STEPS order. */
+  detectedSteps: OnboardingStep[];
+  /** Stored (explicit) steps followed by detected steps not stored yet; at most `steps` + ONBOARDING_STEPS entries. */
+  effectiveSteps: string[];
+  /** Suggested steps neither stored nor detected. */
+  remainingSteps: OnboardingStep[];
+  /** Every suggested step is done, or the checklist was explicitly completed. */
+  complete: boolean;
+  /**
+   * The UI should offer the setup flow: no project was chosen yet (only the
+   * launcher's scratch workspace, or none) and onboarding was neither
+   * completed nor dismissed.
+   */
+  firstRun: boolean;
+}
+
+/**
+ * Combine the stored checklist with derived signals. Detection only adds
+ * steps; explicit `completed` (completedAt) and `dismissed` always win over
+ * `firstRun`. Pure, so the merge stays bounded and testable.
+ */
+export function onboardingProgress(state: OnboardingState, signals: OnboardingSignals,
+  context: { projectChosen: boolean }): OnboardingProgress {
+  const detectedSteps = ONBOARDING_STEPS.filter((step) => signals[step] === true);
+  const effectiveSteps = [...state.completedSteps];
+  for (const step of detectedSteps) if (!effectiveSteps.includes(step)) effectiveSteps.push(step);
+  const remainingSteps = ONBOARDING_STEPS.filter((step) => !effectiveSteps.includes(step));
+  return {
+    detectedSteps, effectiveSteps, remainingSteps,
+    complete: Boolean(state.completedAt) || remainingSteps.length === 0,
+    firstRun: !context.projectChosen && !state.completedAt && !state.dismissed,
   };
 }
 
