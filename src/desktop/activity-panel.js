@@ -16,7 +16,12 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     cancelAnimationFrame(frame);
     dialog.close();
     body.replaceChildren();
-    $("activity-toggle").focus();
+    if (document.activeElement === document.body) {
+      const selected = $("workbench").querySelector('.wb-top [aria-selected="true"]');
+      const fallback = [selected?.id === "tab-details" && selected, $("activity-toggle"), $("workbench-toggle"), selected, $("prompt")]
+        .find(node => node && !node.closest("[inert]") && node.checkVisibility({ visibilityProperty: true }));
+      fallback?.focus();
+    }
   }
   dialog.querySelector("button").onclick = close;
   dialog.oncancel = event => { event.preventDefault(); close(); };
@@ -121,44 +126,18 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
 }
 
 export function mountActivityPanel(options) {
-  const { $, el, button, icon, request, reveal, closeWorkbench } = options;
+  const { $, el, button, icon, request, reveal, closeDetails } = options;
   const chat = subagentChat(options);
   const panel = $("activity-panel");
   const toggle = $("activity-toggle");
-  function position() {
-    if (panel.hidden) return;
-    const { bottom, right } = toggle.getBoundingClientRect();
-    panel.style.top = bottom + 6 + "px";
-    panel.style.right = Math.max(8, Math.min(innerWidth - right, innerWidth - panel.offsetWidth - 8)) + "px";
-    panel.style.maxHeight = Math.max(0, innerHeight - bottom - 16) + "px";
-  }
-  function show(open) {
-    if (open && !$("workbench").hidden) closeWorkbench();
-    panel.hidden = !open;
-    toggle.ariaExpanded = String(open);
-    position();
-    (open ? $("activity-close") : toggle).focus({ preventScroll: true });
-  }
-  function dismissOverlay() {
-    if (!panel.hidden) show(false);
-    chat.dismiss();
-  }
+  const empty = el("p", "Changes, helpers and sources will appear here as you work.", "muted");
+  panel.append(empty);
   function layout() {
     toggle.hidden = !panel.querySelector(".panel-section:not([hidden])");
-    if (toggle.hidden && !panel.hidden) show(false);
+    empty.hidden = !toggle.hidden;
   }
-  toggle.onclick = () => show(panel.hidden);
-  $("activity-close").onclick = () => show(false);
-  window.addEventListener("resize", position);
-  document.addEventListener("click", event => {
-    if (!panel.hidden && !panel.contains(event.target) && !toggle.contains(event.target)) show(false);
-  }, true);
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !panel.hidden) {
-      event.stopPropagation();
-      show(false);
-    }
-  }, true);
+  toggle.onclick = () => panel.hidden ? reveal("details") : closeDetails();
+  $("activity-close").onclick = closeDetails;
 
   function section(symbol, title, tab) {
     const node = el(tab ? "div" : "details", undefined, "panel-section");
@@ -245,7 +224,7 @@ export function mountActivityPanel(options) {
   function sync(id, activity, force = false) {
     if (owner === id && current === activity && !force) return;
     if (owner !== id) {
-      dismissOverlay();
+      chat.dismiss();
       more.ariaExpanded = "false";
       subagents.node.open = false;
       panel.scrollTop = 0;
@@ -264,7 +243,6 @@ export function mountActivityPanel(options) {
     const focus = helpers.contains(document.activeElement) && document.activeElement.dataset.id;
     helpers.replaceChildren(...sorted.map(agent => {
       const row = button("", () => {
-        show(false);
         chat.open(id, agent.id, agents);
       }, "quiet-button");
       row.dataset.id = agent.id;
@@ -287,14 +265,13 @@ export function mountActivityPanel(options) {
   }
 
   return {
-    sync, git, dismissOverlay,
+    sync, git, dismissOverlay: chat.dismiss,
     openAgent(id) {
       if (!owner || !current?.agents?.size) return false;
       const targetId = current.agents.has(id)
         ? id
         : [...current.agents.values()].find(agent => agent.parentToolCallId === id)?.id;
       if (!targetId) return false;
-      if (!panel.hidden) show(false);
       chat.open(owner, targetId, current.agents);
       return true;
     },

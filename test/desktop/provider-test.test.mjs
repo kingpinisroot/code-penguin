@@ -145,7 +145,7 @@ test("provider test maps a hanging model endpoint to code timeout", { timeout: 3
   assert.equal(result.code, "timeout");
   assert.equal("httpStatus" in result, false);
   assert.equal(typeof result.durationMs, "number");
-  assert.match(result.error, /45 seconds/);
+  assert.equal(result.error, "The provider did not answer in time.");
   assert.ok(!JSON.stringify(result).includes(key));
   assert.equal(endpoint.requests.length, 1);
 });

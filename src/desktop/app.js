@@ -559,6 +559,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   if (changed && name === "chat" && !state.busy) void threads.shown();
   void loadCapabilities();
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
+  if (cancelRestore) workbench.dismissOverlay({ navigate: false });
   for (const nav of document.querySelectorAll("[data-view]")) {
     if (nav.dataset.view === name) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
@@ -2312,7 +2313,7 @@ async function focusRun(target, permissions = false) {
     if (state.session?.id !== sessionId) return;
     if (permissions) return openChatPermissions();
     workbench.activity.dismissOverlay();
-    if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
+    workbench.dismissOverlay();
     updateTimers();
     const deny = target.approvalId && currentView.id === id &&
       currentView.approvals.get(target.approvalId)?.panel.querySelector('[data-action="deny"]:enabled');
@@ -3356,10 +3357,7 @@ function mountCommandPalette() {
     dialog.close();
     if (item.run) item.run();
     else if (id.startsWith("file:")) workbench.openFile(id.slice(5));
-    else if (id.startsWith("chat:")) {
-      if (innerWidth <= 1024 && !$("workbench").hidden) $("workbench-close").click();
-      void openSession(id.slice(5));
-    }
+    else if (id.startsWith("chat:")) void openSession(id.slice(5));
   }
   function select(index) {
     if (!options.length) return;
@@ -3969,6 +3967,7 @@ async function openSession(id, eventIndex, { expectedProjectId, fromRoute = fals
       notice("That chat belongs to another project.");
       return null;
     }
+    if (!fromRoute) workbench.dismissOverlay({ navigate: false });
     selectSession(session);
     if (alreadyVisible) await threads.shown();
     if (generation !== state.tracking || isStale?.()) return null;
@@ -4104,6 +4103,7 @@ async function saveEditedMessage(sessionId, eventIndex, content, fork, form) {
 async function newChat(create = false) {
   const projectId = activeProject()?.id;
   if (navigationLocked() || !projectId) return;
+  workbench.dismissOverlay();
   cancelRouteRestore();
   if (create || currentView.running) {
     const generation = ++state.tracking;
@@ -6147,6 +6147,7 @@ function schemaField(panel, key, field, required) {
 let inboxItems = [];
 let inboxGeneration = 0;
 let inboxAllowAfter = 0;
+let chatDecisionAfter = 0;
 const inbox = $("approval-inbox");
 
 function updateApprovalMeta(panel, data) {
@@ -6287,7 +6288,11 @@ function approvalPanels(view, id) {
 }
 
 function approve(data, view, expired, inInbox = false) {
-  if (!inInbox && view === currentView && state.view === "chat") workbench.exitBrowserFullscreen();
+  if (!inInbox && view === currentView && state.view === "chat" && document.querySelector("main").inert) {
+    // A click aimed at the drawer must not decide any newly exposed request.
+    chatDecisionAfter = performance.now() + 500;
+    workbench.dismissOverlay();
+  }
   const panel = el("form", undefined, "approval");
   panel.dataset.requestId = data.id;
   panel.dataset.runId = view.id;
@@ -6374,6 +6379,7 @@ function approve(data, view, expired, inInbox = false) {
   const failure = el("p", undefined, "approval-error");
   failure.setAttribute("role", "alert");
   async function decide(allow, rememberChoice = remember, focusedShortcut = false) {
+    if (!inInbox && performance.now() < chatDecisionAfter) return;
     if (inInbox && allow && !focusedShortcut && performance.now() < inboxAllowAfter) return;
     if (deciding.has(data.id) || panel.hidden || allow && (!valid || !panel.reportValidity())) return;
     const payload = { id: data.id, runId: view.id, allow, remember: allow && Boolean(rememberChoice) };
@@ -7773,8 +7779,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
         renderSessions();
         syncControls();
-        // Only explicit navigation from the inbox should dismiss overlays
-        // or move focus. A newly arrived request must never arm shortcuts.
+        // A newly arrived request must never focus a decision button.
         if (visible()) updateTimers();
       } else if (type === "approval_closed") {
         clearApproval(data.id, data.allow);
@@ -8103,7 +8108,27 @@ $("breadcrumb").onclick = () => {
   } else if (state.session) threads.manage(state.session.id);
 };
 $("breadcrumb-tab").onclick = () => $("tab-" + workbench.route.workbenchTab)?.focus();
-$("menu").onclick = () => $("menu").setAttribute("aria-expanded", $("sidebar").classList.toggle("open"));
+$("workbench-back").onclick = () => {
+  $("workbench-close").click();
+  if (state.view !== "chat") show("chat");
+  $("prompt").focus();
+};
+for (const item of $("sidebar").querySelectorAll("nav button[data-view]")) {
+  item.ariaLabel = item.title = item.querySelector("span:last-of-type").textContent;
+}
+$("menu").onclick = () => {
+  const expanded = $("sidebar").classList.toggle("open");
+  $("menu").ariaExpanded = String(expanded);
+  if (expanded) $("workspace").focus();
+  else $("project-picker").open = false;
+};
+const wideSidebar = matchMedia("(min-width: 1280px)");
+$("workspace").addEventListener("click", () => {
+  if (!wideSidebar.matches && !$("sidebar").classList.contains("open")) $("menu").click();
+});
+wideSidebar.addEventListener("change", () => {
+  if ($("sidebar").classList.contains("open")) $("menu").click();
+});
 $("new").onclick = () => newChat();
 $("search").oninput = () => searchSidebar();
 $("search").onchange = () => rememberSearch();
@@ -8651,7 +8676,7 @@ document.addEventListener("keydown", (event) => {
     $("workbench-close").click();
     return;
   }
-  if (matchesKey(event, "newChat")) { event.preventDefault(); workbench.exitBrowserFullscreen(); if (!event.repeat) void newChat(true); }
+  if (matchesKey(event, "newChat")) { event.preventDefault(); if (!event.repeat) void newChat(true); }
   if (matchesKey(event, "search")) {
     event.preventDefault();
     if (!event.repeat) openCommandPalette();
@@ -8712,8 +8737,7 @@ document.addEventListener("keydown", (event) => {
       transientMenus.some(menu => menu.open) || $("sidebar").classList.contains("open")) return;
   if (!inPrompt && (target.isContentEditable || target.closest(
     "input, textarea, select, button, a, summary, form, menu, [role=button], [role=menu], [role=menuitem], [role=textbox], #workbench, #activity-panel, #approval"
-  ) || slash.open || mentions.range || $("approval").childElementCount ||
-    (innerWidth <= 1024 && (!$("workbench").hidden || !$("activity-panel").hidden)))) return;
+  ) || slash.open || mentions.range || $("approval").childElementCount || document.querySelector("main").inert)) return;
   if (event.repeat) { event.preventDefault(); return; }
   const action = override === "alternate" && !state.boot?.defaults.enterToSend ? null : override;
   if (submitDraft(action)) event.preventDefault();
@@ -8745,10 +8769,10 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const workbench = mountWorkbench({ $, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
+  browserHost: { element: $("browser-viewport"), tab: "browser" },
   onNavigate: push => { cancelRouteRestore(); updateRoute(push); },
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
     openNote(id, name) {
-      if (innerWidth <= 1024) $("workbench-close").click();
       show("memory");
       void readNote(id, name);
     },
@@ -9679,9 +9703,9 @@ $("empty-start-chat").onclick = () => {
   show("chat");
   $("prompt").focus();
 };
-$("empty-open-project").onclick = () => {
-  $("project-picker").open = true;
-  $("workspace").focus();
+$("empty-open-project").onclick = event => {
+  event.stopPropagation();
+  $("breadcrumb-project").click();
 };
 $("onboarding-skip").onclick = () => void skipOnboarding();
 $("onboarding-back").onclick = () => {

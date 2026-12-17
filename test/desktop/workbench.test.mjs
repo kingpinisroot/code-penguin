@@ -442,7 +442,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     assert.match(preview.body, /^Original answer\./);
     await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseleave"))`);
     assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
-    await evaluate(`document.querySelector(".session-row .session").focus()`);
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+      document.querySelector(".session-row .session").focus()`);
     await waitFor(() => evaluate(`!!document.querySelector(".session-preview")`), "session focus preview");
     await evaluate(`document.querySelector(".session-row .session").blur()`);
     assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
@@ -472,7 +473,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       mode.value = "high";
       mode.dispatchEvent(new Event("change")); })()`);
     await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "high" && !document.querySelector("#reasoning-mode").disabled`), "saved chat effort");
-    await evaluate(`document.querySelector("#project-picker").open = true`);
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+      document.querySelector("#project-picker").open = true`);
     for (const selector of ["#scroll", "#sessions", "#project-menu"]) {
       const scroll = await evaluate(`(() => {
         const node = document.querySelector("${selector}");
@@ -483,7 +485,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       assert.equal(scroll[1], true, selector);
       assert.ok(scroll[2] > 0, selector);
     }
-    await evaluate(`document.querySelector("#project-picker").open = false; document.querySelector("#scroll").scrollTop = 0`);
+    await evaluate(`document.querySelector("#project-picker").open = false; document.querySelector("#scroll").scrollTop = 0;
+      if (document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
     const bounds = () => evaluate(`[".titlebar", "#scroll", ".composer-wrap"].map(selector => {
       const {x,y,width,height} = document.querySelector(selector).getBoundingClientRect();
       return [x,y,width,height];
@@ -2838,8 +2841,14 @@ test("Sidechat streams, stops and clears independently of a running chat across 
   main.resolve();
   await until('q("#messages").textContent.includes("Main answer") && !q("#runtime").disabled');
   await evaluate('q("#new").click()');
+  await until('q("#workbench").hidden');
+  await evaluate('q("#workbench-toggle").click()');
   await until('!q(".sc-user") && q("#sidechat-input").disabled');
+  await evaluate('q("#workbench-back").click()');
+  await until('q("#workbench").hidden');
   await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Parallel chat"');
+  await evaluate('q("#workbench-toggle").click()');
   await until('q("#sidechat-history").textContent.includes("Separate answer") && !q("#sidechat-clear").disabled');
   await evaluate('q("#sidechat-clear").click();q("#sidechat-delete").click()');
   await until('q(".sc-empty") && !q(".sc-user")');
@@ -3221,6 +3230,7 @@ test("chat menu entries are unified between the titlebar and session rows", thre
   });
   await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.textContent.includes("First chat")).click()`);
   await until('q("#breadcrumb").textContent === "First chat" && !q("#chat-actions").hidden');
+  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
   const entries = selector => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)} + " .action-menu [data-chat-action]")].map(button => ({
     id: button.dataset.chatAction,
     label: button.textContent.trim(),
@@ -4672,7 +4682,7 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   await until('q("#draft-count").textContent==="3" && card("Old")');
   assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
-    ["tab-files", "tab-diffs", "tab-browser", "tab-review", "tab-sidechat", "tab-artifacts", "tab-drafts"]);
+    ["tab-files", "tab-diffs", "tab-browser", "tab-review", "tab-sidechat", "tab-artifacts", "tab-drafts", "tab-details"]);
   assert.ok(await evaluate('new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===1'), "tabs share one row");
   assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
   assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
@@ -4907,8 +4917,10 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.ok(await evaluate('!q("#skills").hidden && document.activeElement === q("#skills-title")'));
 });
 
-test("compact workbench keeps all seven named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
-  const { evaluate, until, send } = await threadPage(t, async create => { await create("Workbench layout"); });
+test("compact workbench keeps all eight named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
+  const { evaluate, until, send, url } = await threadPage(t, async create => { await create("Workbench layout"); });
+  const api = desktopApi(url);
+  const projectId = (await api("/api/bootstrap")).projectId;
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#workbench-splitter").focus()');
   const key = async key => {
@@ -4917,25 +4929,28 @@ test("compact workbench keeps all seven named tabs, keyboard resizing and reduce
   };
   await key("ArrowLeft");
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
-  assert.equal(await evaluate('sessionStorage.getItem("workbench-width")'), "464");
+  assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify("penguin-workbench-width:" + projectId)})`), "464");
   await send("Page.reload");
   await until('!window.q && document.querySelector(".session")');
   await evaluate('window.q = s => document.querySelector(s); if (q("#workbench").hidden) q("#workbench-toggle").click()');
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
   await evaluate('q("#tab-files").focus()');
   await key("End");
-  assert.ok(await evaluate(`document.activeElement === q("#tab-drafts[aria-selected=true]") &&
-    getComputedStyle(q("#tab-drafts")).boxShadow.includes("inset") &&
-    getComputedStyle(q("#tab-drafts")).transitionDuration === "0s" &&
+  assert.ok(await evaluate(`document.activeElement === q("#tab-details[aria-selected=true]") &&
+    getComputedStyle(q("#tab-details")).boxShadow.includes("inset") &&
+    getComputedStyle(q("#tab-details")).transitionDuration === "0s" &&
     getComputedStyle(q(".browser-agent-dot")).animationName === "none"`));
   for (const width of [320, 390, 720, 1550]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 650, deviceScaleFactor: 1, mobile: false });
     if (width === 1550) { await evaluate('q("#workbench-splitter").focus()'); await key("End"); }
     assert.ok(await evaluate(`(() => {
       const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
-      return new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 7 &&
+      const list = q("#workbench [role=tablist]");
+      const overflowing = list.scrollWidth > list.clientWidth + 1;
+      return tabs.length === 8 &&
+        new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 8 &&
         tabs.every(tab => tab.ariaLabel === tab.title && tab.offsetWidth >= 24 && tab.querySelector("svg").getBoundingClientRect().width >= 16 &&
-          tab.getBoundingClientRect().right <= q("#workbench-close").getBoundingClientRect().left) &&
+          (overflowing || tab.getBoundingClientRect().right <= q("#workbench-close").getBoundingClientRect().left)) &&
         q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;
     })()`), "all tabs at " + width);
   }
@@ -4980,18 +4995,22 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
     window.chatWidth=q("main").offsetWidth; q("#activity-toggle").click()`);
   assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
   assert.ok(await evaluate(`(() => {
-    const rect=q("#activity-panel").getBoundingClientRect(), anchor=q("#activity-toggle").getBoundingClientRect();
-    return q("main").offsetWidth===chatWidth && rect.top>=anchor.bottom && rect.top-anchor.bottom<12 &&
-      Math.abs(rect.right-anchor.right)<2 && rect.height<innerHeight*0.75;
-  })()`));
+    const workbench=q("#workbench").getBoundingClientRect(), rect=q("#activity-panel").getBoundingClientRect();
+    const top=q(".wb-top").getBoundingClientRect();
+    return !q("#workbench").hidden && q("#tab-details").ariaSelected === "true" && q("#workbench-scrim").hidden &&
+      q("main").offsetWidth < chatWidth &&
+      Math.abs(workbench.right-innerWidth)<2 && rect.left>=workbench.left && rect.right<=workbench.right+1 &&
+      rect.top>=top.bottom-1 && rect.bottom<=innerHeight+1 && rect.height>innerHeight*0.5;
+  })()`), "Details docks inside the workbench column");
   await evaluate('q("#messages").click()');
-  assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")'));
-  await evaluate('q("#activity-toggle").click(); q(".panel-section > summary").click(); q(".panel-helpers button").click()');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && !q("#workbench").hidden && q("#tab-details").ariaSelected === "true" && q("#activity-toggle").ariaExpanded === "true"'),
+    "docked Details persists on outside clicks");
+  await evaluate('q(".panel-section > summary").click(); q(".panel-helpers button").click()');
   await until('q("#subagent-chat").open && q("#subagent-chat").innerText.includes("Found the entry point")');
   assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await until('!q("#subagent-chat").open && document.activeElement===q("#activity-toggle")');
-  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#subagent-chat").open && document.activeElement === q("#tab-details")');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && q("#tab-details").ariaSelected === "true"'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".panel-links a"), a=>[a.href,a.target,a.firstChild.textContent,!!a.querySelector("img")])'),
     [["https://example.org/page", "_blank", "<img src=x>", false]]);
   await writeFile(join(project, "unrelated.txt"), "Project edit");
@@ -5866,6 +5885,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.focus();
   })()`);
+  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
   await search("Deploy");
   await until('q("#sessions").textContent.includes("Deploy notes") && !q("#sessions").textContent.includes("Pinned chat")');
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
@@ -5903,10 +5923,10 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["files", "diffs", "browser", "review", "sidechat", "artifacts", "drafts"]);
+    ["files", "diffs", "browser", "review", "sidechat", "artifacts", "drafts", "details"]);
   await evaluate('q("#workbench-tabs [data-pin=diffs]").click()');
   await until('q("#tab-diffs").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-diffs"');
-  assert.ok(await evaluate('document.activeElement?.dataset.pin === "diffs" && q("#workbench-tabs [data-pin=diffs]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=diffs]").ariaLabel === "Pin Diffs" && q("#workbench-tabs [data-pin=diffs]").title === "Pin Diffs"'));
+  await waitFor(() => evaluate('document.activeElement?.dataset.pin === "diffs" && q("#workbench-tabs [data-pin=diffs]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=diffs]").ariaLabel === "Pin Diffs" && q("#workbench-tabs [data-pin=diffs]").title === "Pin Diffs"'), "pin control keeps focus and pressed state");
   assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("penguin-tabs:${projectId}"))`),
     { active: "files", pinned: ["diffs"], recent: ["files", "sidechat", "diffs"] });
   await evaluate('q("#workbench-tabs [data-recent-tab=sidechat]").click()');
@@ -5923,7 +5943,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=diffs]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Diffs", "Pin Diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["diffs", "files", "browser", "review", "sidechat", "artifacts", "drafts"]);
+    ["diffs", "files", "browser", "review", "sidechat", "artifacts", "drafts", "details"]);
   assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "true");
 });
 

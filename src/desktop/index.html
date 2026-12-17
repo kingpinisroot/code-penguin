@@ -160,11 +160,11 @@
           <button data-view="plugins"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Plugins</span><small class="nav-count" data-integration-count="plugins"></small></button>
         </nav>
         <div class="history">
-          <div class="rail-label thread-rail">Chats<button id="thread-picker-open" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse chats</button></div>
+          <div class="rail-label thread-rail">Chats<button id="thread-picker-open" title="Browse chats" class="quiet-button" aria-label="Resume chat" data-session-control disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-archive"></use></svg>Browse chats</button></div>
           <div class="chat-search">
             <svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>
             <input id="search" type="search" aria-label="Search chats" placeholder="Search chats" aria-controls="sessions" maxlength="200" autocomplete="off" list="recent-searches">
-            <button type="button" class="quiet-button" id="command-open" aria-label="Command palette" aria-haspopup="dialog" aria-controls="command-palette"><kbd aria-hidden="true"></kbd></button>
+            <button type="button" class="quiet-button" id="command-open" aria-label="Command palette" aria-haspopup="dialog" aria-controls="command-palette"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><kbd aria-hidden="true"></kbd></button>
           </div>
           <datalist id="recent-searches"></datalist>
           <div id="chat-filters" role="group" aria-label="Filter chats">
@@ -180,7 +180,7 @@
           <button data-view="chat" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use><use class="active-icon" href="#i-chat-active"></use></svg></span><span>Chat</span></button>
           <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use><use class="active-icon" href="#i-gear-active"></use></svg></span><span>Settings</span></button>
         </nav>
-        <button type="button" id="onboarding-checklist-open" class="quiet-button onboarding-link" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-check"></use></svg><span>Erste Schritte</span><span id="onboarding-progress-label" class="nav-count"></span></button>
+        <button type="button" id="onboarding-checklist-open" title="Erste Schritte" aria-label="Erste Schritte" class="quiet-button onboarding-link" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-check"></use></svg><span>Erste Schritte</span><span id="onboarding-progress-label" class="nav-count"></span></button>
         <div id="version"></div>
       </footer>
     </aside>
@@ -224,10 +224,6 @@
         <svg class="icon-svg" aria-hidden="true"><use href="#i-shield"></use></svg>
         <span>Untrusted workspace · Project settings are restricted.</span>
         <button id="review-trust" type="button" class="quiet-button">Review trust</button>
-      </div>
-      <div class="notifications">
-        <div id="alert" role="alert" hidden><span></span><button aria-label="Dismiss message"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
-        <div id="toasts" role="status" aria-live="polite"></div>
       </div>
       <section id="chat" class="view chat" aria-label="Chat">
         <div id="branch-origin" class="branch-origin" hidden></div>
@@ -722,13 +718,12 @@ SOFTWARE.</pre>
       <small id="subagent-meta"></small>
       <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
     </dialog>
-    <aside id="activity-panel" aria-label="Chat details" hidden>
-      <header><h2>Chat details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
-    </aside>
+    <div id="workbench-scrim" aria-hidden="true" hidden></div>
     <aside id="workbench" aria-label="Workbench" hidden>
-      <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" tabindex="0"></div>
+      <div id="workbench-splitter" role="separator" aria-orientation="vertical" aria-label="Workbench width" aria-controls="workbench" tabindex="0"></div>
+      <button type="button" class="icon" id="workbench-collapse" title="Collapse workbench" aria-label="Collapse workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
       <div class="wb-top">
-        <button type="button" class="icon" id="workbench-collapse" title="Collapse workbench" aria-label="Collapse workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+        <button type="button" class="quiet-button" id="workbench-back"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg>Back to chat</button>
         <div role="tablist" aria-label="Workbench">
           <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0" aria-label="Files" title="Files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use><use class="active-icon" href="#i-folder-active"></use></svg><span class="tab-label">Files</span></button>
           <button role="tab" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1" aria-label="Diffs" title="Diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg><span class="tab-label">Diffs</span></button>
@@ -737,11 +732,15 @@ SOFTWARE.</pre>
           <button role="tab" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1" aria-label="Sidechat" title="Sidechat"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span class="tab-label">Sidechat</span></button>
           <button role="tab" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span></button>
           <button role="tab" id="tab-drafts" aria-describedby="draft-count" aria-controls="panel-drafts" aria-selected="false" tabindex="-1" aria-label="Memory Drafts" title="Memory Drafts"><svg class="icon-svg" aria-hidden="true"><use href="#i-drafts"></use></svg><span class="tab-label">Memory Drafts</span><span id="draft-count"></span></button>
+          <button role="tab" id="tab-details" aria-controls="activity-panel" aria-selected="false" tabindex="-1" aria-label="Details" title="Details"><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg><span class="tab-label">Details</span></button>
         </div>
         <button type="button" class="icon" id="workbench-overflow" title="All tabs, recent tabs and pins" aria-label="Manage workbench tabs" aria-expanded="false" aria-controls="workbench-tabs" popovertarget="workbench-tabs"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></button>
         <div id="workbench-tabs" popover role="group" aria-label="Workbench tabs"></div>
         <button type="button" class="icon" id="workbench-close" title="Close workbench" aria-label="Close workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button>
       </div>
+      <section id="activity-panel" role="tabpanel" aria-labelledby="tab-details" aria-label="Chat details" hidden>
+        <header><h2>Chat details</h2><button type="button" class="icon" id="activity-close" title="Close chat details" aria-label="Close chat details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
+      </section>
       <div id="wb-watch" role="status" hidden></div>
       <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
         <div class="wb-bar"><strong class="wb-heading">Chat artifacts</strong><button id="artifact-refresh">Refresh</button><button id="artifact-new">New</button></div>
@@ -851,6 +850,10 @@ SOFTWARE.</pre>
         <div id="browser-viewport"></div>
       </section>
     </aside>
+  </div>
+  <div class="notifications">
+    <div id="alert" role="alert" hidden><span></span><button aria-label="Dismiss message"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+    <div id="toasts" role="status" aria-live="polite"></div>
   </div>
   <section id="run-cockpit" popover aria-labelledby="run-cockpit-title">
     <div class="section-actions"><h2 id="run-cockpit-title">Running conversations</h2>
