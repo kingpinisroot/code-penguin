@@ -1131,7 +1131,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         priorCompaction: sessionCtx.priorCompaction,
         onCompaction,
         // Self-healing for normal runs; plan and review runs keep single-shot semantics.
-        recovery: recoverable ? { maxTruncationRecoveries: 2, maxProviderRecoveries: 2, providerBackoffMs: 15_000 } : undefined,
+        // Each request already retries with backoff (PROVIDER_RETRY); one more round covers a longer outage.
+        recovery: recoverable ? { maxTruncationRecoveries: 2, maxProviderRecoveries: 1, providerBackoffMs: 15_000 } : undefined,
         pauseRequested: desktop?.pauseRequested,
         repoMap: repoMapOption(ctx, config),
         rules: config.context?.rules?.enabled !== false,

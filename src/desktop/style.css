@@ -2496,7 +2496,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 }
 
 /* Global runs and workspace security */
-.run-counter, #trust-banner, .approval-meta, .trusted-folder {
+.run-counter, #trust-banner, #next-run-note, .approval-meta, .trusted-folder {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -2508,7 +2508,9 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 32%, var(--stroke));
 }
-#trust-banner { padding: 3px var(--gutter); font-size: 12px; border-bottom: 1px solid var(--stroke); }
+#trust-banner, #next-run-note { padding: 3px var(--gutter); font-size: 12px; border-bottom: 1px solid var(--stroke); }
+#next-run-note { padding-block: 6px; color: var(--text); background: var(--accent-surface); }
+#next-run-note .icon-svg { flex: none; color: var(--accent); }
 #trust-banner button { margin-left: auto; color: inherit; white-space: nowrap; font-size: inherit; }
 #run-cockpit {
   position: fixed;

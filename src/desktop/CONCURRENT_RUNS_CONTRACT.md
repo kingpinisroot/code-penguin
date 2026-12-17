@@ -68,7 +68,24 @@ stream. Never apply an event to "the active chat" by position.
 | Runs, regenerate, model/permission/reasoning changes, variants, fork/edit, attachments, native `/commands`, runtime switch, thread revert/inject/compact/archive/delete, session delete | Only that conversation's run (409 `session_busy`) |
 | Rename, pin, tags, read state, export, previews | Nothing; these are safe during a run |
 | New chat, new project, project switch | Only an exclusive operation (409 `busy`) |
-| Window-wide configuration (memory, skills, plugins, hooks, project settings and sources, capability toggles, runtime settings) | Every run in the window (409 `busy`), because runs read that configuration |
+| Configuration: runtime settings, preferences, MCP servers, hooks, plugins, skills, capability toggles, project sources, memory notes, folder trust | Only an exclusive operation (409 `busy`). Changes apply to the next run; see below |
+| Rename a project | Only an exclusive operation |
+| Change a project's folder, remove a project | That project's own runs (409 `busy`, `details: { runs }`) |
+| Uninstall a plugin | Runs that loaded it (409 `plugin_in_use`, `details: { runs }`). Disabling it is always possible |
+
+### Configuration during a run
+
+A run captures its configuration, enabled capabilities, plugins and permission policy when it starts. Delegates and MCP servers that start later in the run use the same captured choices. A change saved meanwhile never reaches an active run.
+
+Successful configuration writes add two fields to their response:
+
+```ts
+{ appliesFrom: "next_run", activeRuns: number }   // activeRuns: runs that keep the earlier configuration
+```
+
+Show "Applies to the next run" when `activeRuns > 0`. Appearance and composer preferences, project names and memory notes omit the fields: they take effect at once. Memory notes are data that a run reads when it needs them, so a running agent can see an edit. Stored credentials are read when a connection opens.
+
+The running conversation itself stays protected: its model, reasoning effort, permission preset, attachments, history and deletion return 409 `session_busy`.
 
 ## Cleanup
 

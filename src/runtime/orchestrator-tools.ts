@@ -20,6 +20,38 @@ export function isOrchestratorTool(name: unknown): name is OrchestratorToolName 
   return typeof name === "string" && (ORCHESTRATOR_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+/**
+ * Desktop tools a top-level run may get beside delegation (src/desktop/agent-tools.ts).
+ * Both write only application records: artifacts, and memory drafts that the
+ * user must accept. Offered to a turn only when its toolset names them.
+ */
+export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory"] as const);
+export type DesktopToolName = typeof DESKTOP_TOOL_NAMES[number];
+
+export function isDesktopTool(name: unknown): name is DesktopToolName {
+  return typeof name === "string" && (DESKTOP_TOOL_NAMES as readonly string[]).includes(name);
+}
+
+/** Every tool the orchestrator server may serve. Callers also check the turn's own list. */
+export function isRunTool(name: unknown): name is OrchestratorToolName | DesktopToolName {
+  return isOrchestratorTool(name) || isDesktopTool(name);
+}
+
+/** Shared by the native prompt (capabilityGuidance) and the instructions of the orchestrator MCP server. */
+export const MEMORY_DRAFT_GUIDANCE = "Project memory: when you learn a durable fact about this project that later conversations would need " +
+  "(a convention, an architecture decision, a recurring command, a correction from the user), propose it with proposeMemory without " +
+  "being asked, at most a few short notes per task. The user reviews every draft; nothing is saved to memory until they accept it. " +
+  "Do not propose secrets, personal data, guesses, task progress, or facts already in project memory or the repository's instructions.";
+export const ARTIFACT_GUIDANCE = "Artifacts: put a substantial standalone document (report, plan, specification) in artifactWrite instead of " +
+  "a long reply, and update the same artifact when it changes.";
+
+/** Instructions of the MCP server: the hint, with guidance for the desktop tools it serves. */
+export function orchestratorInstructions(toolNames: readonly string[] = []): string {
+  return [ORCHESTRATOR_HINT,
+    ...(toolNames.includes("proposeMemory") ? [`[Code Penguin] ${MEMORY_DRAFT_GUIDANCE}`] : []),
+    ...(toolNames.includes("artifactWrite") ? [`[Code Penguin] ${ARTIFACT_GUIDANCE}`] : [])].join("\n");
+}
+
 const RUNTIMES = ["penguin", "codex", "antigravity", "opencode", "claude"];
 
 export const ORCHESTRATOR_CAPABILITIES_TOOL_SPEC: ToolSpec = Object.freeze({

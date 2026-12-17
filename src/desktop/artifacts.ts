@@ -1,7 +1,7 @@
-// Conversation artifacts: standalone documents created explicitly by the agent
-// (artifactWrite) or the user (API, or from an assistant message). Stored
-// beside the transcript, never in it. Contract: src/desktop/ARTIFACTS_CONTRACT.md.
-import { randomBytes, randomUUID } from "node:crypto";
+// Conversation artifacts: standalone documents created by the agent
+// (artifactWrite), by the user (API, or from an assistant message), or kept
+// automatically from a run's output (artifact-capture.ts). Stored beside the transcript, never in it. Contract: src/desktop/ARTIFACTS_CONTRACT.md.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ARTIFACTS_DIR_NAME, redactSecretsInString } from "../sessions/index.js";
@@ -21,6 +21,10 @@ export const ARTIFACT_LIMITS = Object.freeze({
   languageChars: 40,
   /** Artifacts one run may create (updates are not counted). */
   createsPerRun: 20,
+  /** Automatic artifacts stop here, so room is left for explicit ones. */
+  automaticPerConversation: 30,
+  /** Removed automatic artifacts remembered per conversation. */
+  dismissed: 200,
 });
 
 /** Formats accepted now. Both are rendered as text; neither may execute. */
@@ -32,7 +36,9 @@ export type ArtifactFormat = typeof ARTIFACT_FORMATS[number];
 export type ArtifactOrigin =
   | { kind: "agent"; runId: string; toolCallId: string }
   | { kind: "message"; messageId: string }
-  | { kind: "user" };
+  | { kind: "user" }
+  /** Kept automatically when a run ended: from its answer, or a document file it created. */
+  | { kind: "auto"; runId: string; source: "response" | "file"; path?: string };
 
 export interface ArtifactMeta {
   id: string;
@@ -54,7 +60,11 @@ export interface ArtifactMeta {
 
 export interface Artifact extends ArtifactMeta { content: string }
 
-interface ArtifactIndex { version: 1; sessionId: string; artifacts: ArtifactMeta[] }
+interface ArtifactIndex {
+  version: 1; sessionId: string; artifacts: ArtifactMeta[];
+  /** IDs of automatic artifacts the user removed: they are not created again. */
+  dismissed?: string[];
+}
 
 export interface ArtifactInput {
   title?: unknown;
@@ -178,12 +188,68 @@ export class ArtifactStore {
       const meta: ArtifactMeta = { id: `art_${randomBytes(12).toString("hex")}`, sessionId, title, format,
         ...(language ? { language } : {}), bytes, revision: 1, createdAt: now, updatedAt: now, origin,
         updatedBy: origin.kind === "agent" ? "agent" : "user" };
-      // Content first: an index entry never points at missing content.
-      await this.write(path.join(directory, `${meta.id}.txt`), content);
-      index.artifacts.push(meta);
-      try { await this.write(path.join(directory, "index.json"), JSON.stringify(index)); }
-      catch (error) { await rm(path.join(directory, `${meta.id}.txt`), { force: true }); throw error; }
-      return { ...meta, content };
+      return this.insert(index, directory, meta, content);
+    });
+  }
+
+  private async insert(index: ArtifactIndex, directory: string, meta: ArtifactMeta, content: string): Promise<Artifact> {
+    // Content first: an index entry never points at missing content.
+    await this.write(path.join(directory, `${meta.id}.txt`), content);
+    index.artifacts.push(meta);
+    try { await this.write(path.join(directory, "index.json"), JSON.stringify(index)); }
+    catch (error) { await rm(path.join(directory, `${meta.id}.txt`), { force: true }); throw error; }
+    return { ...meta, content };
+  }
+
+  /** The artifact that already holds this content; surrounding blank space is ignored. */
+  private async holding(index: ArtifactIndex, directory: string, format: ArtifactFormat, content: string, title?: string) {
+    const wanted = content.trim();
+    const bytes = Buffer.byteLength(wanted, "utf8");
+    for (const item of index.artifacts) {
+      if (item.format !== format || item.bytes < bytes || item.bytes > bytes + 64 || (title !== undefined && item.title !== title)) continue;
+      const stored = await readFile(path.join(directory, `${item.id}.txt`), "utf8").catch(() => undefined);
+      if (stored?.trim() === wanted) return { ...item, content: stored };
+    }
+    return undefined;
+  }
+
+  /** An existing artifact with the same title, format and content, so a repeated call does not add a copy. */
+  async identical(sessionId: string, input: ArtifactInput): Promise<Artifact | undefined> {
+    const title = artifactTitle(input.title);
+    const format = artifactFormat(input.format);
+    const content = artifactContent(input.content);
+    return this.holding(await this.readIndex(sessionId), this.directory(sessionId), format, content, title);
+  }
+
+  /**
+   * Keep a document a run produced. The ID is derived from the conversation and
+   * `key`, so the same document is never stored twice and a new version updates
+   * it. Returns undefined when there is nothing to do: the content is already
+   * stored, the user edited or removed this artifact, or the limits are reached.
+   */
+  async capture(sessionId: string, key: string, input: ArtifactInput, origin: Extract<ArtifactOrigin, { kind: "auto" }>,
+    createNew = true): Promise<{ action: "created" | "updated"; artifact: Artifact } | undefined> {
+    const title = artifactTitle(input.title);
+    const format = artifactFormat(input.format);
+    const language = artifactLanguage(input.language, format);
+    const content = artifactContent(input.content);
+    const id = `art_${createHash("sha256").update(JSON.stringify([sessionId, key])).digest("hex").slice(0, 24)}`;
+    return this.locked(sessionId, async (index, directory) => {
+      if (index.dismissed?.includes(id)) return undefined;
+      const existing = index.artifacts.find((item) => item.id === id);
+      if (existing ? existing.updatedBy === "user" : !createNew || index.artifacts.length >= ARTIFACT_LIMITS.automaticPerConversation) return undefined;
+      if (await this.holding(index, directory, format, content)) return undefined;
+      const bytes = Buffer.byteLength(content, "utf8");
+      this.assertStorage(index, bytes - (existing?.bytes ?? 0));
+      const now = new Date().toISOString();
+      if (!existing) {
+        return { action: "created", artifact: await this.insert(index, directory, { id, sessionId, title, format,
+          ...(language ? { language } : {}), bytes, revision: 1, createdAt: now, updatedAt: now, origin, updatedBy: "agent" }, content) };
+      }
+      await this.write(path.join(directory, `${id}.txt`), content);
+      Object.assign(existing, { bytes, revision: existing.revision + 1, updatedAt: now, origin });
+      await this.write(path.join(directory, "index.json"), JSON.stringify(index));
+      return { action: "updated", artifact: { ...existing, content } };
     });
   }
 
@@ -229,7 +295,8 @@ export class ArtifactStore {
     await this.locked(sessionId, async (index, directory) => {
       const position = validArtifactId(id) ? index.artifacts.findIndex((item) => item.id === id) : -1;
       if (position < 0) fail(404, "artifact_not_found", "This artifact no longer exists.");
-      index.artifacts.splice(position, 1);
+      const [removed] = index.artifacts.splice(position, 1);
+      if (removed.origin.kind === "auto") index.dismissed = [...(index.dismissed ?? []), id].slice(-ARTIFACT_LIMITS.dismissed);
       await this.write(path.join(directory, "index.json"), JSON.stringify(index));
       await rm(path.join(directory, `${id}.txt`), { force: true });
     });

@@ -31,7 +31,7 @@ import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./
 import { listModelMetadata } from "./models.js";
 import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
-import { retryProviderRequest } from "./routing.js";
+import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
 
 export interface AnthropicOptions {
   baseUrl?: string;
@@ -54,8 +54,6 @@ const DEFAULT_BASE_URL = "https://api.anthropic.com";
 const DEFAULT_MAX_TOKENS = 16_384;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_RETRIES = 5;
-const DEFAULT_RETRY_DELAY_MS = 200;
 const ANTHROPIC_VERSION = "2023-06-01";
 /** Bound on the decoded answer, reasoning and tool arguments of one streamed response. */
 export const MAX_DECODED_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -86,8 +84,8 @@ export class AnthropicProvider implements LlmProvider {
     this.maxTokens = validateMaxTokens(opts.maxTokens) ?? DEFAULT_MAX_TOKENS;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
-    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+    this.maxRetries = Math.max(0, opts.maxRetries ?? PROVIDER_RETRY.retries);
+    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? PROVIDER_RETRY.baseMs);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
   }
 

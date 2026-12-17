@@ -4,6 +4,7 @@ import type { SessionEvent } from "../sessions/index.js";
 import type { CapabilityAdapter } from "./capabilities.js";
 import type { SourceReference } from "../sources.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
+import type { ToolSpec } from "../tools/types.js";
 
 export type RuntimeId = "penguin" | "codex" | "antigravity" | "opencode" | "claude";
 export type ExternalRuntimeId = Exclude<RuntimeId, "penguin">;
@@ -114,6 +115,12 @@ export interface RuntimeOrchestratorMcp {
   toolNames: readonly string[];
 }
 
+/** Desktop tools (artifacts, memory drafts) served beside delegation; see DESKTOP_TOOL_NAMES. */
+export interface RuntimeToolset {
+  readonly specs: readonly ToolSpec[];
+  call(name: string, args: Record<string, unknown>, callId?: string): Promise<unknown>;
+}
+
 /**
  * Delegation tools served in process (Codex dynamic tools). Results are plain
  * JSON values; failures throw with a message the model may read.
@@ -121,6 +128,7 @@ export interface RuntimeOrchestratorMcp {
 export interface RuntimeOrchestrator {
   capabilities(args: Record<string, unknown>): Promise<unknown>;
   delegate(args: Record<string, unknown>, callId?: string): Promise<unknown>;
+  readonly tools?: RuntimeToolset;
 }
 
 export interface RuntimeTurn {

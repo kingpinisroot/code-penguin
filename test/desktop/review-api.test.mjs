@@ -28,6 +28,11 @@ async function provider(t) {
     received.push(body);
     const step = script.shift();
     const reply = step ? await step(body) : { content: "REVIEW_COMPLETE {\"summary\":\"Nothing else.\"}" };
+    if (reply.status) {
+      response.writeHead(reply.status, { "content-type": "application/json" })
+        .end(JSON.stringify(reply.body ?? { error: { message: reply.error ?? "" } }));
+      return;
+    }
     const toolCalls = (reply.toolCalls ?? []).map(([id, name, args]) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } }));
     if (reply.sse) {
       response.writeHead(200, { "content-type": "text/event-stream" });
@@ -125,6 +130,38 @@ async function fixture(t, { repository = true, projects = false } = {}) {
   };
   return { root, project, home, start, ...fake };
 }
+
+const reviewCodexPeer = `import process from "node:process";
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const log = process.argv.find((arg) => arg.startsWith("--log=")).slice(6);
+const emit = (message) => console.log(JSON.stringify(message));
+const threadId = "review-thread";
+let currentPrompt = "";
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") emit({ id, result: {} });
+  else if (method === "account/read") emit({ id, result: { account: { type: "chatgpt" } } });
+  else if (method === "model/list") emit({ id, result: { data: [{ model: "fixture-codex", displayName: "Fixture", isDefault: true,
+    supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
+  else if (method === "thread/start" || method === "thread/resume") {
+    appendFileSync(log, JSON.stringify({ method, params }) + "\\n");
+    emit({ id, result: { thread: { id: threadId }, model: "fixture-codex",
+      sandbox: { type: params.sandbox === "read-only" ? "readOnly" : "workspaceWrite" } } });
+  } else if (method === "turn/start") {
+    currentPrompt = params.input[0].text;
+    appendFileSync(log, JSON.stringify({ method, params }) + "\\n");
+    emit({ id, result: { turn: { id: "turn-1" } } });
+    emit({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+    const answer = currentPrompt.startsWith("You are Penguin's code reviewer")
+      ? 'FINDING {"path":"a.js","diff":"unstaged","side":"new","startLine":2,"endLine":2,"severity":"high","cwe":null,"title":"Codex review finding","scenario":"The changed line returns the wrong value.","suggestedFix":"Return the expected value."}\\nREVIEW_COMPLETE {"summary":"Codex reviewed the change."}'
+      : "Codex chat answer.";
+    emit({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "answer", delta: answer } });
+    emit({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", status: "completed" } } });
+  } else if (method === "thread/unsubscribe") emit({ id, result: { status: "unsubscribed" } });
+  else if (id !== undefined) emit({ id, result: {} });
+}
+`;
 
 const finding = (fields) => `FINDING ${JSON.stringify({ severity: "high", title: "Problem", scenario: "Input breaks it.", ...fields })}`;
 const types = (events) => events.map(({ type }) => type);
@@ -401,4 +438,160 @@ test("large and truncated changesets are bounded and custom reviewers narrow sco
   const scopedRecord = scopedEvents.at(-2).data.review;
   assert.deepEqual([scopedRecord.status, scopedRecord.reason], ["partial", "max_turns"]);
   assert.deepEqual(scopedRecord.toolCalls, { completed: 1, refused: 1 }, "grep is refused for a readFile-only reviewer");
+});
+
+
+test("a review uses the chat's saved model, honours an explicit override and requires a usable model", { timeout: 60_000 }, async (t) => {
+  const { project, script, received, start } = await fixture(t);
+  await writeFile(join(project, "a.js"), "one\ntwo\n");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "base");
+  await writeFile(join(project, "a.js"), "one\nTWO\n");
+  const api = await start();
+  const session = await api.session();
+  const fingerprint = await api.fingerprint();
+
+  // The chat's saved provider/model is used instead of the workspace default.
+  const saved = await api.call(`/api/sessions/${session}/model-selection`, "PATCH", { provider: "openai-compatible", model: "chat-chosen-model" });
+  assert.equal(saved.status, 200, await saved.clone().text());
+  script.push(() => ({ content: "REVIEW_COMPLETE {\"summary\":\"Saved model.\"}" }));
+  const waitIdle = async () => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (!(await api.get("/api/runs")).runs.some((run) => run.sessionId === session)) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("the review did not release its run");
+  };
+  const first = await api.review({ projectId: api.projectId, session, fingerprint });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const firstEvents = await first.done;
+  await waitIdle();
+  assert.equal(received[0].model, "chat-chosen-model");
+  assert.equal(Object.hasOwn(received[0], "temperature"), false, "the reviewer does not force temperature: 0");
+  assert.equal(firstEvents.find(({ type }) => type === "review").data.review.model.model, "chat-chosen-model");
+  const statuses = firstEvents.filter(({ type }) => type === "run_status").map(({ data }) => data);
+  assert.ok(statuses.some(({ phase, attempt, maxAttempts }) => phase === "request" && attempt === 1 && maxAttempts === 6));
+
+  // An explicit request model overrides the chat's saved one.
+  script.push(() => ({ content: "REVIEW_COMPLETE {\"summary\":\"Override model.\"}" }));
+  const second = await api.review({ projectId: api.projectId, session, fingerprint,
+    model: { provider: "openai-compatible", model: "override-model" } });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  const secondEvents = await second.done;
+  await waitIdle();
+  assert.equal(received[1].model, "override-model");
+  assert.equal(secondEvents.find(({ type }) => type === "review").data.review.model.model, "override-model");
+
+  // Malformed overrides and unknown providers are validation errors.
+  for (const model of [{ provider: "openai-compatible" }, { provider: "nope", model: "x" }]) {
+    const error = await api.post("/api/review/run", { projectId: api.projectId, session, fingerprint, model }, 400);
+    assert.deepEqual([error.code, error.details?.parameter], ["invalid_parameter", "model"], JSON.stringify(model));
+  }
+
+  // A saved provider whose key is missing is an error, never another provider.
+  const previousKey = process.env.DEEPSEEK_API_KEY;
+  delete process.env.DEEPSEEK_API_KEY;
+  t.after(() => { if (previousKey === undefined) delete process.env.DEEPSEEK_API_KEY; else process.env.DEEPSEEK_API_KEY = previousKey; });
+  const deepseek = await api.call(`/api/sessions/${session}/model-selection`, "PATCH", { provider: "deepseek", model: "deepseek-chat" });
+  assert.equal(deepseek.status, 200);
+  const required = await api.post("/api/review/run", { projectId: api.projectId, session, fingerprint }, 409);
+  assert.equal(required.code, "chat_model_required");
+  assert.match(required.error, /model|key/i);
+  assert.equal(received.length, 2, "no fallback provider was called");
+
+  // A non-object model is also a malformed parameter with the stable error shape.
+  const malformed = await api.post("/api/review/run", { projectId: api.projectId, session, fingerprint, model: "bad" }, 400);
+  assert.deepEqual([malformed.code, malformed.details?.parameter], ["invalid_parameter", "model"], JSON.stringify(malformed));
+});
+
+test("a provider failure streams a redacted reason and does not save it in the record", { timeout: 60_000 }, async (t) => {
+  const { project, script, start } = await fixture(t);
+  await writeFile(join(project, "a.js"), "one\ntwo\n");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "base");
+  await writeFile(join(project, "a.js"), "one\nTWO\n");
+  const api = await start();
+  const session = await api.session();
+  const fingerprint = await api.fingerprint();
+  script.push(() => ({ status: 400, error: "upstream rejected Bearer review-secret-token sk-reviewsecret1234567890" }));
+  const run = await api.review({ projectId: api.projectId, session, fingerprint });
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  const events = await run.done;
+  const error = events.find(({ type }) => type === "error").data;
+  assert.match(error, /^The model provider failed during the review\./);
+  assert.match(error, /upstream rejected/);
+  assert.doesNotMatch(error, /review-secret-token|sk-reviewsecret/);
+  assert.ok(error.length <= 350, "provider detail is bounded");
+  const final = events.find(({ type }) => type === "review").data;
+  assert.deepEqual([final.review.status, final.review.reason], ["failed", "provider_error"]);
+  assert.equal(Object.hasOwn(final.review, "detail"), false);
+  assert.deepEqual(events.at(-1).data, { code: 1, stopped: false });
+  const saved = (await api.get(`/api/review?session=${session}`)).reviews[0];
+  assert.equal(Object.hasOwn(saved, "detail"), false);
+  assert.doesNotMatch(JSON.stringify(saved), /upstream rejected|review-secret/);
+});
+
+test("a chat on an external runtime is reviewed by that runtime read-only", { timeout: 60_000 }, async (t) => {
+  const { root, project, received, start } = await fixture(t);
+  await writeFile(join(project, "a.js"), "one\ntwo\n");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "base");
+  await writeFile(join(project, "a.js"), "one\nTWO\n");
+  const bin = join(root, "bin");
+  const log = join(root, "codex.log");
+  await mkdir(bin);
+  await writeFile(join(root, "peer.mjs"), reviewCodexPeer);
+  await writeFile(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "peer.mjs")}" "--log=${log}" "$@"\n`, { mode: 0o700 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; });
+
+  const api = await start();
+  const chat = await api.call("/api/run", "POST", { projectId: api.projectId, runtime: "codex", prompt: "hello",
+    permissionPreset: "read-only", runtimeSelection: { model: "fixture-codex", effort: "low" } });
+  assert.equal(chat.status, 200, chat.status === 200 ? "" : await chat.clone().text());
+  const chatEvents = [];
+  let buffer = "";
+  for await (const chunk of chat.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines.filter(Boolean)) chatEvents.push(JSON.parse(line));
+  }
+  assert.deepEqual(chatEvents.at(-1).data, { code: 0, stopped: false });
+  const session = chatEvents.find(({ type }) => type === "session").data;
+  const saved = await api.get(`/api/sessions/${session}`);
+  assert.equal(saved.runtime, "codex");
+  assert.deepEqual(saved.settings.runtimeSelection, { model: "fixture-codex", effort: "low" });
+
+  const fingerprint = await api.fingerprint();
+  const run = await api.review({ projectId: api.projectId, session, fingerprint });
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  const events = await run.done;
+  assert.deepEqual(types(events).filter((type) => ["started", "finding", "review", "finished"].includes(type)),
+    ["started", "finding", "review", "finished"]);
+  assert.equal(types(events).includes("run_status"), false, "external runtime reviews have no native provider status");
+  const findingEvent = events.find(({ type }) => type === "finding").data.finding;
+  assert.deepEqual([findingEvent.path, findingEvent.startLine, findingEvent.title], ["a.js", 2, "Codex review finding"]);
+  const final = events.find(({ type }) => type === "review").data;
+  assert.equal(final.review.status, "completed");
+  assert.deepEqual(final.review.model, { provider: "codex", model: "fixture-codex" });
+  assert.deepEqual(final.review.findings.map(({ id }) => id), [findingEvent.id]);
+  assert.equal(final.persisted, true);
+  assert.equal(received.length, 0, "the configured Penguin provider was not used");
+  assert.deepEqual((await api.get(`/api/review?session=${session}`)).reviews.map(({ status }) => status), ["completed"]);
+
+  const lines = (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const reviewTurnIndex = lines.findIndex(({ method, params }) =>
+    method === "turn/start" && params.input[0].text.startsWith("You are Penguin's code reviewer"));
+  assert.ok(reviewTurnIndex > 0);
+  const reviewTurn = lines[reviewTurnIndex].params;
+  const reviewThread = lines.slice(0, reviewTurnIndex).reverse().find(({ method }) => method === "thread/start").params;
+  assert.equal(reviewThread.sandbox, "read-only");
+  assert.equal(reviewThread.dynamicTools, undefined, "external reviews get no delegation or desktop tools");
+  assert.equal(reviewTurn.sandboxPolicy.type, "readOnly");
+  assert.match(reviewTurn.input[0].text, /REVIEWED FILES/);
+  assert.match(reviewTurn.input[0].text, /a\.js/);
+  assert.match(reviewTurn.input[0].text, /diff "unstaged"/);
+  assert.doesNotMatch(reviewTurn.input[0].text, /Delegation is available/);
 });

@@ -6,24 +6,44 @@ Implementation:
 - `src/desktop/artifacts.ts`: limits, validation and the store.
 - `src/desktop/artifacts-api.ts`: routes.
 - `src/desktop/agent-tools.ts`: the agent's `artifactWrite` tool.
+- `src/desktop/artifact-capture.ts`: artifacts kept automatically from a run.
 - `src/desktop/server.ts`: wiring, run events and workbench events.
 
 Tests: `test/desktop/artifacts.test.mjs` and `test/desktop/agent-tools-run.test.mjs`.
 
 ## When artifacts are created
 
-Artifacts are created explicitly, never as a side effect:
-
 1. **By the agent**, with the `artifactWrite` tool. The tool description tells the model to use it only when the user asks for a document or the answer is a substantial deliverable worth keeping, and never to mirror workspace files.
 2. **By the user, from an assistant message**: `POST /api/sessions/:id/artifacts` with `{ messageId }`.
 3. **By the user, directly**: `POST /api/sessions/:id/artifacts` with a title and content.
+4. **Automatically, when a chat run ends** (any runtime, also after a stop or failure). See below.
 
-Files the agent writes or edits are never turned into artifacts. The inline diffs of file-changing tools are "change artifacts" (`WORKBENCH_CONTRACT.md`), a different feature.
+### Automatic artifacts
+
+When a run returns, its substantial documents and code are kept with `origin.kind: "auto"`:
+
+| Source | Kept |
+| --- | --- |
+| Fenced code in an answer | Closed fences with a language and at least 20 non-empty lines, or 8 when the block names a file. Diffs, logs, console output and plain text are skipped |
+| Fenced Markdown in an answer | At least 8 lines or 400 characters |
+| A whole answer | When it starts with a level-1 heading and has at least 1,500 characters |
+| Document files the run created in the workspace | `.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`, up to 256 KiB. Dot folders, `node_modules`, build output and paths on the sandbox deny list are skipped |
+
+Source code files are not copied; the Files and Diffs views show them.
+
+- **Bounds.** At most 5 artifacts from answers and 10 files per run. Nothing new is kept once the conversation has 30 artifacts, so explicit ones still fit.
+- **Stable IDs.** The ID is derived from the conversation and the file path, block filename or content. A new version of the same file or named block updates the artifact and its `revision`.
+- **No duplicates.** Content that is already stored in the conversation is not stored again, whoever created it.
+- **The user wins.** An automatic artifact the user edited is never overwritten, and one the user removed is not created again.
+- **Failures** never affect the run.
+
+The inline diffs of file-changing tools are "change artifacts" (`WORKBENCH_CONTRACT.md`), a different feature.
 
 ## Availability
 
 - `artifactWrite` is offered to native Penguin chat runs in the desktop, including plan mode and regenerated responses.
-- It is not offered to `/api/tool` requests, to helper agents (`task`), or to vendor runtimes (Codex, Antigravity). Their artifacts can still be made from their messages.
+- External runtimes (Codex, Claude Code, Antigravity, OpenCode) get it beside the delegation tools. They have no approval prompt for it, so a rule that denies it or asks for approval withholds it. Codex keeps tools with its thread: threads started before this version do not have it.
+- It is not offered to `/api/tool` requests, helper agents (`task`) or delegates.
 - The tool is allowed without approval because it writes only application storage. A permission rule for `artifactWrite` can still deny it or require approval.
 
 ## Storage
@@ -53,7 +73,8 @@ interface ArtifactMeta {
   updatedAt: string;
   origin: { kind: "agent"; runId: string; toolCallId: string }
         | { kind: "message"; messageId: string }   // "<sessionId>:<eventIndex>"
-        | { kind: "user" };
+        | { kind: "user" }
+        | { kind: "auto"; runId: string; source: "response" | "file"; path?: string };  // path: workspace-relative
   updatedBy: "agent" | "user";
 }
 interface Artifact extends ArtifactMeta { content: string }
@@ -128,21 +149,22 @@ Artifact routes never take a run slot or the conversation's run lease. Artifacts
 
 ```ts
 artifactWrite({ artifactId?, title, content, format?: "markdown" | "code", language? })
-→ { artifactId, action: "created" | "updated", revision, title, bytes }
+→ { artifactId, action: "created" | "updated" | "unchanged", revision, title, bytes }
 ```
 
 - **Create or update.** Without `artifactId` the tool creates an artifact. With it, the tool replaces that artifact's title and content; the format is kept.
+- **Repeats.** Creating an artifact with the same title, format and content returns the existing one with `action: "unchanged"`.
 - **No content in the result.** The tool result sent back to the model is compact and contains no content.
 - **Failures.** They return a tool error starting with the stable code, for example `artifact_limit: …`.
 - **Unsaved conversations.** A run whose conversation has not been saved yet cannot create artifacts.
 
 ## Events
 
-**Run stream** (`POST /api/run`), sent as soon as the tool call succeeds:
+**Run stream** (`POST /api/run`), sent as soon as the tool call succeeds, or just before the run finishes for automatic artifacts (`toolCallId: null`):
 
 ```ts
 { type: "artifact", data: {
-  action: "created" | "updated", runId: string, sessionId: string, toolCallId: string,
+  action: "created" | "updated", runId: string, sessionId: string, toolCallId: string | null,
   artifact: ArtifactMeta, content: string } }
 ```
 

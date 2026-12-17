@@ -656,3 +656,18 @@ test("an agent without HTTP MCP still runs the turn without delegation", async (
   assert.equal(log.find(({ method }) => method === "session/prompt").params.prompt.length, 1, "no delegation hint without the tools");
   assert.ok(events.some(({ type, data }) => type === "notice" && /delegation is unavailable/.test(data)));
 });
+
+test("delegation approvals recognize the run's desktop tools only when advertised", () => {
+  const mcp = { ...orchestratorMcp, toolNames: [...orchestratorMcp.toolNames, "artifactWrite", "proposeMemory"] };
+  for (const tool of ["artifactWrite", "proposeMemory"]) {
+    assert.equal(acpOrchestratorTool({ title: `penguin_orchestrator_${tool}` }, mcp), true, tool);
+    assert.equal(acpOrchestratorTool({ name: `mcp_penguin_orchestrator_${tool}` }, mcp), true, tool);
+    assert.equal(acpOrchestratorTool({ name: `penguin_orchestrator_${tool}` }, mcp), true, tool);
+    assert.equal(acpOrchestratorTool({ name: "call_mcp_tool", title: "call_mcp_tool", kind: "other",
+      rawInput: { ServerName: "penguin_orchestrator", ToolName: tool } }, mcp), true, tool);
+    assert.equal(acpOrchestratorTool({ title: `penguin_orchestrator_${tool}` },
+      { ...mcp, toolNames: ["orchestrator_capabilities"] }), false, `${tool} is not advertised by this turn`);
+  }
+  assert.equal(acpOrchestratorTool({ title: "penguin_orchestrator_artifactWrite" }, orchestratorMcp), false);
+  assert.equal(acpOrchestratorTool({ name: "penguin_orchestrator_proposeMemory", kind: "edit" }, mcp), false);
+});

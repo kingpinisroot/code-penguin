@@ -192,7 +192,7 @@ export const codexRuntime = defineRuntime({
         ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };
       // Codex keeps dynamic tools with the thread; `thread/resume` cannot add them.
-      const dynamicTools = turn.orchestrator && !turn.threadId ? ORCHESTRATOR_TOOL_SPECS.map(({ name, description, inputSchema }) =>
+      const dynamicTools = turn.orchestrator && !turn.threadId ? [...ORCHESTRATOR_TOOL_SPECS, ...(turn.orchestrator.tools?.specs ?? [])].map(({ name, description, inputSchema }) =>
         ({ type: "function", name, description, inputSchema })) : undefined;
       const opened = turn.threadId
         ? await rpc.request("thread/resume", { ...sessionOptions, threadId: turn.threadId, excludeTurns: !turn.previousTurnId })
@@ -291,6 +291,10 @@ export function activityDetails(kind: string, item: Record<string, unknown>): Ru
   if (kind === "mcpToolCall") {
     return { kind, ...(string(item.server) ? { server: string(item.server) } : {}), ...(string(item.tool) ? { tool: string(item.tool) } : {}),
       ...(item.arguments !== undefined ? { arguments: item.arguments } : {}), ...(item.result !== undefined ? { result: item.result } : {}) };
+  }
+  if (kind === "fileChange") {
+    const paths = array(item.changes).map(object).map((change) => string(object(change.kind).move_path) || string(change.path)).filter(Boolean);
+    return { kind, ...(paths.length ? { paths } : {}) };
   }
   return { kind };
 }

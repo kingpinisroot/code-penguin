@@ -12,7 +12,7 @@ import { runtimeActivityDisplay, type RuntimeActivityDetails } from "../core/too
 import { redactSecretsInString } from "../sessions/index.js";
 import type { RuntimeConfiguration, RuntimeEvent, RuntimeMcpHttpServer, RuntimeModel, RuntimeOrchestratorMcp, RuntimePolicy, RuntimeTerminal,
   RuntimeTurn } from "./agent.js";
-import { isOrchestratorTool, isReservedOrchestratorName, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
+import { isReservedOrchestratorName, isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, RuntimeRpcError, runtimeRpc, string,
   type RpcObject, type RuntimeEnvironment } from "./rpc.js";
 
@@ -253,7 +253,7 @@ export function acpOrchestratorTool(tool: RpcObject, orchestrator: RuntimeOrches
   userServers: readonly string[] = []): boolean {
   if (!orchestrator || orchestrator.name !== ORCHESTRATOR_MCP_NAME) return false;
   const server = orchestrator.name;
-  const allowedTools = orchestrator.toolNames.filter((name) => isOrchestratorTool(name));
+  const allowedTools = orchestrator.toolNames.filter((name) => isRunTool(name));
   if (!allowedTools.length) return false;
   const meta = object(tool._meta);
   if (meta["opencode/child-session"] !== undefined) return false;
@@ -270,7 +270,7 @@ export function acpOrchestratorTool(tool: RpcObject, orchestrator: RuntimeOrches
     const target = lazyTarget(tool.rawInput);
     if (target.conflict) return false;
     if (target.server || target.tool) {
-      if (target.server !== server || !isOrchestratorTool(target.tool) || !allowedTools.includes(target.tool)) return false;
+      if (target.server !== server || !isRunTool(target.tool) || !allowedTools.includes(target.tool)) return false;
       lazy = target.tool;
     }
   }
@@ -300,7 +300,7 @@ export function acpOrchestratorTool(tool: RpcObject, orchestrator: RuntimeOrches
   const mcpLooking = (value: string) => value === LAZY_MCP_TOOL || /^mcp_/i.test(value) ||
     matchesMcpServerPrefix(value, [...userServers, server]);
   if (named.server || named.tool) {
-    if (named.server !== server || !isOrchestratorTool(named.tool) || !allowedTools.includes(named.tool)) return false;
+    if (named.server !== server || !isRunTool(named.tool) || !allowedTools.includes(named.tool)) return false;
     if (lazy && lazy !== named.tool) return false;
     if (toolName && resolve(toolName) !== named.tool) return false;
     // Display titles may be anything readable, never another MCP tool's name.

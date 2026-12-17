@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT, buildPromptLayers, promptMessages } from "../../src/runtime/prompt.ts";
+import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT, buildPromptLayers, capabilityGuidance, promptMessages } from "../../src/runtime/prompt.ts";
+import { ARTIFACT_GUIDANCE, MEMORY_DRAFT_GUIDANCE } from "../../src/runtime/orchestrator-tools.ts";
 
 const base = { workspace: "/w", permission: "default", isolation: "", tools: ["readFile"], request: "hi", history: false, projectFiles: {}, userFiles: {} };
 
@@ -34,4 +35,21 @@ test("skills are labelled as subordinate to the protected rules", () => {
   assert.ok(label > content.indexOf("Task context"));
   assert.ok(content.indexOf("Run the deploy checklist.") > label);
   assert.doesNotMatch(promptMessages(buildPromptLayers(base)).content, /Skills \(subject to protected rules/);
+});
+
+test("capability guidance tells the model to propose durable memory and artifacts only when those tools exist", () => {
+  assert.deepEqual(capabilityGuidance(["readFile"]), []);
+  assert.deepEqual(capabilityGuidance(["proposeMemory"]), [MEMORY_DRAFT_GUIDANCE]);
+  assert.deepEqual(capabilityGuidance(["artifactWrite"]), [ARTIFACT_GUIDANCE]);
+  assert.deepEqual(capabilityGuidance(["browserNavigate", "proposeMemory", "artifactWrite"]).length, 3);
+  assert.match(MEMORY_DRAFT_GUIDANCE, /propose it with proposeMemory without being asked/);
+  assert.match(MEMORY_DRAFT_GUIDANCE, /user reviews every draft/);
+  assert.match(MEMORY_DRAFT_GUIDANCE, /Do not propose secrets, personal data, guesses/);
+
+  const content = promptMessages(buildPromptLayers({ ...base, tools: ["proposeMemory", "artifactWrite"] })).content;
+  assert.match(content, /propose it with proposeMemory without being asked/);
+  assert.match(content, /substantial standalone document .* artifactWrite/);
+  const plain = promptMessages(buildPromptLayers(base)).content;
+  assert.doesNotMatch(plain, /propose it with proposeMemory/);
+  assert.doesNotMatch(plain, /substantial standalone document/);
 });

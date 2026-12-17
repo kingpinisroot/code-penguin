@@ -101,6 +101,8 @@ export interface ProviderStatus {
   maxAttempts: number;
   /** Backoff before the next attempt (retry phase only). */
   delayMs?: number;
+  /** When the next attempt starts, in epoch milliseconds (retry phase only). */
+  nextRetryAt?: number;
   /** Redacted failure reason (retry phase only). */
   message?: string;
   /** Sanitized name of the tool whose arguments are streaming (tool_args phase only). */

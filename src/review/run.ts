@@ -8,11 +8,18 @@
 //   - no MCP manager, helper agents, skills, sources, memory directory, hooks
 //     or approval callback are passed, so anything needing approval is refused.
 // The reviewer's transcript stays in memory; only the bounded outcome leaves.
+//
+// A chat that uses an external runtime is reviewed by that runtime instead
+// (`external`): its own read-only policy applies, every edit, approval and
+// question is refused, and it receives no MCP servers or delegation tools.
+import { ConfigError } from "../config/index.js";
 import { runAgentLoop, type LoopResult } from "../core/loop.js";
 import { ProviderHttpError, ProviderNetworkError, ProviderResponseError } from "../llm/errors.js";
-import type { LlmProvider } from "../llm/provider.js";
+import type { LlmProvider, ProviderStatus } from "../llm/provider.js";
+import type { RuntimeTerminal } from "../runtime/agent.js";
 import type { ProjectContext } from "../runtime/settings.js";
 import type { SandboxManager } from "../sandbox/manager.js";
+import { redactSecretsInString } from "../sessions/index.js";
 import type { UiEvent } from "../ui/index.js";
 import { FindingCollector, REVIEW_LIMITS, type Finding, type Rejection, type ReviewTarget } from "./findings.js";
 import type { ReviewInstruction, ReviewerDefinition, ReviewTool } from "./instructions.js";
@@ -26,11 +33,21 @@ export interface PromptFile {
   unstaged: { patch: string; truncated: boolean } | null;
 }
 
+/** One read-only turn of an external runtime, without tools of the application. */
+export interface ExternalReviewer {
+  runtime: string;
+  model?: string;
+  run(turn: { prompt: string; signal: AbortSignal; onText(delta: string): void; onTool(id: string): void;
+    onUsage(usage: NonNullable<ReviewRecord["usage"]>): void }): Promise<RuntimeTerminal>;
+}
+
 export interface RunReviewerOptions {
   workspace: string;
   penguinHome?: string;
-  provider: LlmProvider;
+  /** Model provider of the native reviewer. Required unless `external` is set. */
+  provider?: LlmProvider;
   model?: string;
+  external?: ExternalReviewer;
   sandbox: SandboxManager;
   reviewer: ReviewerDefinition;
   instructions: ReviewInstruction[];
@@ -45,10 +62,16 @@ export interface RunReviewerOptions {
   onFinding(finding: Finding): void;
   onRejected(rejection: Rejection): void;
   onActivity(activity: { tool: ReviewTool; path: string | null }): void;
+  /** Provider requests and retries, as `run_status` reports them in a chat run. */
+  onStatus?(status: ProviderStatus): void;
 }
 
 export type ReviewerOutcome = Pick<ReviewRecord, "status" | "reason" | "findings" | "findingsOmitted" | "rejected" | "summary"
-  | "model" | "usage" | "toolCalls"> & { error: string | null };
+  | "model" | "usage" | "toolCalls"> & {
+  error: string | null;
+  /** What the provider reported, redacted and bounded. Streamed to the user, never saved. */
+  detail: string | null;
+};
 
 const READ_TOOLS = new Set<string>(["readFile", "glob", "grep", "listFiles"]);
 
@@ -108,11 +131,23 @@ function workspacePath(value: unknown): string | null {
   return value.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "") || null;
 }
 
-function outcomeOf(result: LoopResult | undefined, collector: FindingCollector, aborted: { stopped: boolean; timeout: boolean },
+const MAX_DETAIL_CHARS = 300;
+const MAX_EXTERNAL_TEXT = 1024 * 1024;
+
+const isProviderFailure = (failure: unknown) => failure instanceof ProviderHttpError || failure instanceof ProviderNetworkError ||
+  failure instanceof ProviderResponseError || failure instanceof ConfigError;
+
+/** Provider messages only: internal errors can contain local paths. */
+function failureDetail(failure: unknown): string | null {
+  if (!isProviderFailure(failure)) return null;
+  const text = redactSecretsInString((failure as Error).message).replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, MAX_DETAIL_CHARS) : null;
+}
+
+function outcomeOf(result: Pick<LoopResult, "stopReason"> | undefined, collector: FindingCollector, aborted: { stopped: boolean; timeout: boolean },
   failure: unknown): { status: ReviewStatus; reason: ReviewReason } {
   if (failure !== undefined && !aborted.stopped && !aborted.timeout) {
-    const provider = failure instanceof ProviderHttpError || failure instanceof ProviderNetworkError || failure instanceof ProviderResponseError;
-    return { status: "failed", reason: provider ? "provider_error" : "internal_error" };
+    return { status: "failed", reason: isProviderFailure(failure) ? "provider_error" : "internal_error" };
   }
   if (aborted.stopped) return { status: "cancelled", reason: "stopped" };
   if (aborted.timeout) return { status: "partial", reason: "timeout" };
@@ -142,24 +177,48 @@ export async function runReviewer(options: RunReviewerOptions): Promise<Reviewer
   let completed = 0;
   const pending = new Map<string, { tool: ReviewTool; path: string | null }>();
   let activity = 0;
-  let result: LoopResult | undefined;
+  let result: Pick<LoopResult, "stopReason"> | undefined;
   let failure: unknown;
   try {
-    result = await runAgentLoop({
+    if (options.external) {
+      const { external } = options;
+      const tools = new Set<string>();
+      let text = "";
+      model = { provider: external.runtime, model: external.model ?? null };
+      const add = (delta: string) => {
+        if (text.length + delta.length > MAX_EXTERNAL_TEXT) return;
+        text += delta;
+        collector.delta(delta);
+      };
+      const terminal = await external.run({
+        prompt: `${REVIEWER_ROLE}\n\n${buildReviewPrompt(options)}`, signal: controller.signal, onText: add,
+        onTool: (id) => {
+          // Text after a tool call starts a new message: findings must start on their own line.
+          if (text && !text.endsWith("\n")) add("\n");
+          tools.add(id);
+        },
+        onUsage: (value) => { usage = value; },
+      });
+      collector.message(text);
+      started = completed = tools.size;
+      if (terminal.state === "failed") throw new ProviderResponseError(terminal.error || "The runtime could not complete the review.");
+      if (terminal.state === "cancelled") controller.signal.throwIfAborted();
+      result = { stopReason: terminal.stopReason === "max-turns" || terminal.stopReason === "truncated" ? terminal.stopReason : "complete" };
+    } else result = await runAgentLoop({
       prompt: buildReviewPrompt(options),
       workspace: options.workspace,
-      provider: options.provider,
+      provider: options.provider!,
       model: options.model,
       penguinHome: options.penguinHome,
       projectContext: options.projectContext,
       systemPrompt: REVIEWER_ROLE,
       maxTurns: options.reviewer.maxTurns,
-      temperature: 0,
       permissionMode: "plan",
       allowedTools: [...options.reviewer.tools],
       sandboxManager: options.sandbox,
       activePaths: options.files.map(({ path }) => path),
       signal: controller.signal,
+      onStatus: options.onStatus,
       onDelta: (text) => collector.delta(text),
       onMessage: (message) => { if (message.role === "assistant") collector.message(message.content); },
       onResponse: (metadata) => {
@@ -195,5 +254,6 @@ export async function runReviewer(options: RunReviewerOptions): Promise<Reviewer
     status, reason, findings: collector.findings, findingsOmitted: collector.findingsOmitted, rejected: collector.rejected,
     summary: collector.summary, model, usage, toolCalls: { completed, refused: Math.max(0, started - completed) },
     error: status === "failed" ? (reason === "provider_error" ? "The model provider failed during the review." : "The review failed.") : null,
+    detail: status === "failed" ? failureDetail(failure) : null,
   };
 }

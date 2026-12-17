@@ -42,7 +42,8 @@ import { toolCapability, UsageAttributor, type CapabilityKind, type RunAttributi
 import { CostAccumulator, priceFor, type CostEstimate } from "../usage/cost.js";
 import { rateLimitRegistry, type RateLimitRegistry } from "../usage/rateLimits.js";
 import { cacheHitRate, type ProviderCacheUsage, type RateLimitSnapshot } from "../llm/usage.js";
-import { isContextLimitError, ProviderHttpError, ProviderNetworkError, ProviderResponseError } from "../llm/errors.js";
+import { isContextLimitError } from "../llm/errors.js";
+import { isRetryableProviderError, PROVIDER_RETRY, providerRetryDelay } from "../llm/routing.js";
 import type { ModelPrice } from "../config/index.js";
 
 const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead", "loadSkill", "loadRule"]);
@@ -249,7 +250,7 @@ export interface RecoveryPolicy {
   maxTruncationRecoveries?: number;
   /** Retries after a retryable provider failure with no visible output (default 0). */
   maxProviderRecoveries?: number;
-  /** Base backoff for provider recoveries, multiplied by the attempt (default 15000). */
+  /** Backoff before the first provider recovery; doubles on every further one, up to 15 s (default 15000). */
   providerBackoffMs?: number;
   /** Consecutive identical failing tool calls that stop the run (default 6; hints start at 3). */
   maxIdenticalErrors?: number;
@@ -803,10 +804,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       await emit(opts.ui, { type: "recovery", data: { kind: "context_overflow", attempt: recovery.contextCompactions, dropped: planned.compactedNow } });
       return true;
     }
-    if (visible || !isRetryableProviderFailure(error) || recovery.providerRetries >= recoveryPolicy.maxProviderRecoveries) return false;
+    if (visible || !isRetryableProviderError(error) || recovery.providerRetries >= recoveryPolicy.maxProviderRecoveries) return false;
     recovery.providerRetries++;
-    const delayMs = recoveryPolicy.providerBackoffMs * recovery.providerRetries;
-    await emit(opts.ui, { type: "recovery", data: { kind: "provider_backoff", attempt: recovery.providerRetries, delayMs,
+    const delayMs = providerRetryDelay(recovery.providerRetries - 1, recoveryPolicy.providerBackoffMs, error);
+    await emit(opts.ui, { type: "recovery", data: { kind: "provider_backoff", attempt: recovery.providerRetries,
+      maxAttempts: recoveryPolicy.maxProviderRecoveries, delayMs, nextRetryAt: Date.now() + delayMs,
       message: redactSecretsInString(error instanceof Error ? error.message : String(error)).slice(0, 500) } });
     await abortableDelay(delayMs, opts.signal);
     return true;
@@ -1878,7 +1880,7 @@ function resolveRecoveryPolicy(policy: RecoveryPolicy | undefined): Required<Rec
     maxContextRecoveries: count(policy?.maxContextRecoveries, 3),
     maxTruncationRecoveries: count(policy?.maxTruncationRecoveries, 0),
     maxProviderRecoveries: count(policy?.maxProviderRecoveries, 0),
-    providerBackoffMs: Math.min(300_000, count(policy?.providerBackoffMs, 15_000)),
+    providerBackoffMs: Math.min(PROVIDER_RETRY.maxDelayMs, count(policy?.providerBackoffMs, PROVIDER_RETRY.maxDelayMs)),
     // 0 disables the guard.
     maxIdenticalErrors: identical === 0 ? Infinity : identical,
   };
@@ -1906,16 +1908,6 @@ function withLoopGuardHint(content: string, count: number, limit: number): strin
   };
   const parsed = parseToolResult(content);
   return parsed ? JSON.stringify({ ...parsed, loopGuard }) : JSON.stringify({ error: content, loopGuard });
-}
-
-const RETRYABLE_PROVIDER_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
-
-/** Transport failures, timeouts, rate limits and 5xx responses that may succeed later. */
-function isRetryableProviderFailure(error: unknown): boolean {
-  if (error instanceof ProviderNetworkError) return true;
-  if (error instanceof ProviderHttpError) return RETRYABLE_PROVIDER_STATUS.has(error.status);
-  if (error instanceof ProviderResponseError) return error.retryable;
-  return error instanceof Error && error.name === "TimeoutError";
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {

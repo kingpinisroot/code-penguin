@@ -1,19 +1,20 @@
 import path from "node:path";
 import type { RuntimeTurn } from "./agent.js";
 import { redactSecretsInString } from "../sessions/index.js";
-import { isOrchestratorTool } from "./orchestrator-tools.js";
+import { isDesktopTool, isRunTool } from "./orchestrator-tools.js";
 import { array, object, string, type RpcObject } from "./rpc.js";
 
 const TOOL_OUTPUT_LIMIT = 60_000;
 
 /**
- * Runs a Codex dynamic tool call. Only the two orchestrator tools exist, only
- * for the active turn, and only without a namespace; anything else fails closed.
+ * Runs a Codex dynamic tool call. Only the orchestrator tools and the turn's own desktop tools
+ * exist, only for the active turn, and only without a namespace; anything else fails closed.
  */
 async function dynamicToolCall(turn: RuntimeTurn, params: RpcObject, active: boolean): Promise<RpcObject> {
   const failure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
   const tool = params.tool;
-  if (!active || !turn.orchestrator || params.namespace != null || !isOrchestratorTool(tool)) {
+  if (!active || !turn.orchestrator || params.namespace != null || !isRunTool(tool) ||
+      (isDesktopTool(tool) && !turn.orchestrator.tools?.specs.some(({ name }) => name === tool))) {
     return failure("This tool is not available in this turn.");
   }
   if (params.arguments !== undefined && params.arguments !== null
@@ -22,8 +23,9 @@ async function dynamicToolCall(turn: RuntimeTurn, params: RpcObject, active: boo
   }
   const args = (params.arguments ?? {}) as Record<string, unknown>;
   try {
-    const result = tool === "delegate_task"
-      ? await turn.orchestrator.delegate(args, string(params.callId) || undefined)
+    const callId = string(params.callId) || undefined;
+    const result = isDesktopTool(tool) ? await turn.orchestrator.tools!.call(tool, args, callId) : tool === "delegate_task"
+      ? await turn.orchestrator.delegate(args, callId)
       : await turn.orchestrator.capabilities(args);
     const text = redactSecretsInString(JSON.stringify(result) ?? "null").slice(0, TOOL_OUTPUT_LIMIT);
     const failed = tool === "delegate_task" && object(result).status !== "completed";

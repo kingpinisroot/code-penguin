@@ -31,9 +31,10 @@ import type { LlmProvider } from "../llm/provider.js";
 import { isReasoningMode } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeEvent, RuntimeInteraction, RuntimeMcpHttpServer,
-  RuntimeModel, RuntimeOrchestrator, RuntimePolicy, RuntimeSelection, RuntimeId } from "../runtime/agent.js";
+  RuntimeModel, RuntimeOrchestrator, RuntimePolicy, RuntimeSelection, RuntimeId,
+  RuntimeToolset } from "../runtime/agent.js";
 import { EXTERNAL_RUNTIME_IDS } from "../runtime/agent.js";
-import { isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME,
+import { isDesktopTool, isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, orchestratorInstructions, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS } from "../runtime/orchestrator-tools.js";
 import { redactEvent, redactSecretsInString, redactStreamingReasoning } from "../sessions/index.js";
 import { PermissionEngine } from "../permissions/engine.js";
@@ -211,6 +212,9 @@ export interface RunOrchestrator {
   scrub(value: string): string;
   /** The RuntimeTurn view: in-process calls that use the bound event sink. */
   readonly turn: RuntimeOrchestrator;
+  /** Desktop tools of an external lead (artifacts, memory drafts). Delegates never get them. */
+  readonly tools?: RuntimeToolset;
+  attachTools?(tools: RuntimeToolset): void;
   /** Stop every running delegate and refuse new ones. */
   close(): void;
 }
@@ -885,6 +889,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     }
   }
 
+  let toolset: RuntimeToolset | undefined;
   const orchestrator: RunOrchestrator = {
     policy: options.policy,
     get running() { return running; },
@@ -898,7 +903,10 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     turn: {
       capabilities: (args) => capabilities(args),
       delegate: (args, callId) => delegate(args, callId ? { callId } : {}),
+      get tools() { return toolset; },
     },
+    get tools() { return toolset; },
+    attachTools(tools) { toolset = tools; },
     close() { closer.abort(); },
   };
   return orchestrator;
@@ -1043,19 +1051,20 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
       ? params.protocolVersion : "2025-06-18";
     reply({ protocolVersion: requested, capabilities: { tools: { listChanged: false } },
       serverInfo: { name: ORCHESTRATOR_MCP_NAME, title: "Code Penguin orchestrator", version: VERSION },
-      instructions: ORCHESTRATOR_HINT });
+      instructions: orchestratorInstructions(orchestrator.tools?.specs.map(({ name }) => name)) });
   } else if (method === "ping") reply({});
   else if (method === "tools/list") {
     // Antigravity loads MCP tools lazily behind `call_mcp_tool` unless a tool asks to be loaded eagerly.
     reply({
-      tools: ORCHESTRATOR_TOOL_SPECS.map(({ name, description, inputSchema }) => ({
+      tools: [...ORCHESTRATOR_TOOL_SPECS, ...(orchestrator.tools?.specs ?? [])].map(({ name, description, inputSchema }) => ({
         name, description, inputSchema, _meta: { "antigravity/alwaysLoad": true },
       })),
     });
   } else if (method === "tools/call") {
     const name = params.name;
-    if (!isOrchestratorTool(name)) {
-      sendJson(response, 200, rpcError(id, -32602, `Unknown tool. Available: ${ORCHESTRATOR_TOOL_NAMES.join(", ")}.`));
+    const desktopTools = orchestrator.tools?.specs.map((spec) => spec.name) ?? [];
+    if (!isOrchestratorTool(name) && !(isDesktopTool(name) && desktopTools.includes(name))) {
+      sendJson(response, 200, rpcError(id, -32602, `Unknown tool. Available: ${[...ORCHESTRATOR_TOOL_NAMES, ...desktopTools].join(", ")}.`));
       return;
     }
     const args = params.arguments === undefined ? {} : params.arguments;
@@ -1074,7 +1083,7 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
       return orchestrator.scrub ? orchestrator.scrub(stripped) : redactSecretsInString(stripped);
     };
     try {
-      const value = name === "delegate_task"
+      const value = isDesktopTool(name) ? await orchestrator.tools!.call(name, args) : name === "delegate_task"
         ? await orchestrator.delegate(args, { signal: controller.signal })
         : await orchestrator.capabilities(args);
       const serialized = scrubText(typeof value === "string" ? value : JSON.stringify(value));

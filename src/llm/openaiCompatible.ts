@@ -26,7 +26,7 @@ import {
   sanitizeSnippet,
 } from "./errors.js";
 import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
-import { retryProviderRequest } from "./routing.js";
+import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
 import { listModelMetadata } from "./models.js";
 import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
@@ -44,7 +44,7 @@ export interface OpenAICompatibleOptions {
   connectTimeoutMs?: number;
   /** Maximum retries after the first attempt. */
   maxRetries?: number;
-  /** Base backoff; retries use delay * (attempt + 1). Set 0 in tests. */
+  /** Base backoff, doubled on every retry (see PROVIDER_RETRY). Set 0 in tests. */
   retryDelayMs?: number;
   /** Injectable fetch for tests. Defaults to globalThis.fetch. */
   fetchImpl?: typeof fetch;
@@ -54,8 +54,6 @@ export interface OpenAICompatibleOptions {
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_RETRIES = 5;
-const DEFAULT_RETRY_DELAY_MS = 200;
 /** Bound on the decoded answer, reasoning and tool arguments of one streamed response. */
 export const MAX_DECODED_RESPONSE_BYTES = 32 * 1024 * 1024;
 
@@ -81,8 +79,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
     this.defaultModel = opts.defaultModel ?? "gpt-4o-mini";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
-    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+    this.maxRetries = Math.max(0, opts.maxRetries ?? PROVIDER_RETRY.retries);
+    this.retryDelayMs = Math.max(0, opts.retryDelayMs ?? PROVIDER_RETRY.baseMs);
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as typeof fetch);
     this.maxTokens = validateMaxTokens(opts.maxTokens);
   }

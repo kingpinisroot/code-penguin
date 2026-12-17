@@ -671,6 +671,8 @@ function mountReviews(options, history, layout) {
     }
     item.addEventListener("toggle", fill);
     remember(item, checkpoint.id);
+    // Rebuild an open checkpoint with its feedback before the queued toggle fires.
+    fill();
     return item;
   }
 

@@ -317,6 +317,8 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/llm/anthropic.ts` | Anthropic Messages provider |
 | `src/llm/routing.ts` | Per-turn provider fallback and transport retry policy |
 | `src/desktop/providers.ts` | Desktop provider profiles, migration, and endpoint resolution |
+| `src/desktop/artifact-capture.ts` | Keeps documents and code a chat run produced as conversation artifacts |
+| `src/desktop/agent-tools.ts` | `artifactWrite` and `proposeMemory` for every runtime's lead agent; drafts need the user's acceptance |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
 | `src/sandbox/` | Immutable execution policy, provider contract, runtime grants, and Bubblewrap enforcement |
@@ -413,7 +415,37 @@ within that turn. It rejects conflicting duplicate IDs. Switching providers does
 not rerun a completed tool turn. Partial output can still fail, and distinct
 tool IDs can represent separate requests for the same operation.
 
+### Retries
+
+`PROVIDER_RETRY` in `src/llm/routing.ts` is the one retry policy. A failed
+request is retried at most five times, waiting about 1, 2, 4, 8 and 15 seconds
+with up to 15 % jitter. A `Retry-After` header replaces the backoff, and no
+wait exceeds 15 seconds. Only network errors, timeouts, interrupted streams,
+408, 429 and 5xx are retried, and only before output was shown. Credential and
+invalid-request errors fail at once. After that, a normal chat run starts one
+more round (`recovery` event, `provider_backoff`). Stop ends any wait at once.
+
+Both waits are visible in the run stream: `run_status` with `phase: "retry"`
+and the `recovery` event carry `attempt`, `maxAttempts`, `delayMs` and
+`nextRetryAt` (epoch milliseconds, for a countdown).
+
+### Which model answers
+
+A chat run, its sidechat and its AI review resolve the same way: the chat's
+saved provider and model, then the workspace default, then `penguin.json`. A
+review never substitutes another provider for a missing one; it returns 409
+`chat_model_required`. Chats on an external runtime are reviewed by that
+runtime, read-only. See [the review contract](REVIEW_CONTRACT.md).
+
 ## Extensions and desktop settings
+
+Settings can be changed while chats run. A run captures its configuration,
+capabilities of every runtime, plugins and policy when it starts, so a change
+applies to the next run; the response says `appliesFrom: "next_run"`. Writes
+wait only for each other. Three things still wait for runs: changing or
+removing a project with active runs, uninstalling a plugin an active run
+loaded, and changes to the running conversation itself. See
+`src/desktop/CONCURRENT_RUNS_CONTRACT.md`.
 
 The local plugin registry supports native command aliases and shell hooks.
 Hooks need both `hooks.register` and `shell.execute`, and run under the same

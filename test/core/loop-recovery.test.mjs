@@ -413,6 +413,34 @@ test("provider backoff retries a retryable failure with no visible output, abort
   assert.ok(Date.now() - started < 5_000);
 });
 
+test("provider recovery carries maxAttempts and nextRetryAt and uses the shared retry delay", async (t) => {
+  const dir = await workspace(t);
+  const record = recorder();
+  const script = scripted([
+    () => { throw new ProviderHttpError(429, "rate limited", 400); },
+    () => ({ content: "recovered", toolCalls: [], finishReason: "stop" }),
+  ]);
+  const before = Date.now();
+  const result = await runAgentLoop({ prompt: "go", workspace: dir, permissionMode: "bypass", provider: script.provider,
+    ui: record.ui, recovery: { maxProviderRecoveries: 1, providerBackoffMs: 5_000 } });
+  assert.equal(result.stopReason, "complete");
+  const [recovery] = record.of("recovery");
+  assert.equal(recovery.kind, "provider_backoff");
+  assert.equal(recovery.attempt, 1);
+  assert.equal(recovery.maxAttempts, 1);
+  assert.equal(recovery.delayMs, 400, "Retry-After is used for the recovery wait");
+  assert.ok(recovery.nextRetryAt >= before + 400 && recovery.nextRetryAt <= Date.now() + 400);
+  assert.match(recovery.message, /rate limited/);
+
+  // Credential and invalid-request failures never start a recovery round.
+  for (const status of [400, 401, 403]) {
+    const denied = scripted([() => { throw new ProviderHttpError(status, "denied"); }]);
+    await assert.rejects(runAgentLoop({ prompt: "go", workspace: dir, permissionMode: "bypass", provider: denied.provider,
+      recovery: { maxProviderRecoveries: 2, providerBackoffMs: 5 } }), new RegExp(`HTTP ${status}`));
+    assert.equal(denied.requests.length, 1);
+  }
+});
+
 test("provider backoff never retries after visible output, non-retryable errors, or by default", async (t) => {
   const dir = await workspace(t);
   const streamed = scripted([(request) => { request.onDelta("partial"); throw new ProviderNetworkError("reset"); }]);

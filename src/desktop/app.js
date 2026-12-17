@@ -137,7 +137,10 @@ async function request(path, method = "GET", data, raw = false, signal) {
     const error = new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
     throw Object.assign(error, { code: failure.code, details: failure.details, status: response.status });
   }
-  return raw ? response : response.json();
+  if (raw) return response;
+  const result = await response.json();
+  if (method !== "GET") void markNextRun(result);
+  return result;
 }
 
 const keymap = {
@@ -270,6 +273,37 @@ function notice(message, severity = "error") {
   resume();
 }
 
+// Active runs keep the configuration they started with. Servers report how many
+// do; without that count, the earliest run a change reaches is still the next one.
+const appliesNextRun = result => result?.activeRuns === undefined
+  ? result?.appliesFrom === "next_run" : result.activeRuns > 0;
+
+function savedNotice(message, result) {
+  notice(appliesNextRun(result) ? message.replace(/\.$/, "") + " · Applies to the next run." : message, "success");
+}
+
+// Many settings save without a message of their own, so one note covers the
+// configuration pages until the runs that were active at the last save have ended.
+// Memory notes and chats are left out: their changes take effect at once.
+const configurationViews = new Set(["settings", "mcp", "hooks", "plugins", "skills", "files"]);
+let earlierRuns = [];
+async function markNextRun(result) {
+  if (!appliesNextRun(result)) return;
+  // The run may belong to another window, or not be listed here yet.
+  if (!runs.size) await restoreRuns();
+  earlierRuns = [...runs.keys()];
+  syncNextRunNote();
+}
+
+function syncNextRunNote() {
+  earlierRuns = earlierRuns.filter(id => runs.has(id));
+  const note = $("next-run-note");
+  const text = earlierRuns.length && configurationViews.has(state.view)
+    ? "Configuration saved · Applies to the next run. Active runs keep their earlier settings." : "";
+  note.hidden = !text;
+  if (note.lastElementChild.textContent !== text) note.lastElementChild.textContent = text;
+}
+
 let runtimeSettings;
 let savingDefaultPermission = false;
 
@@ -278,7 +312,7 @@ function syncDefaultPermission() {
   select.value = defaultPermissionPreset();
   select.disabled = !state.boot?.native || !runtimeSettings || settingsBusy() || savingDefaultPermission;
   describeDisabled(select, !state.boot?.native ? "Available in the desktop app." : !runtimeSettings ? "Loading security settings."
-    : savingDefaultPermission ? "Saving permissions…" : "Wait for all runs to finish.");
+    : savingDefaultPermission ? "Saving permissions…" : "Wait for the current operation to finish.");
 }
 
 function runtimeSettingsPath(probe = false) {
@@ -359,7 +393,7 @@ async function saveRuntimeSettings(field, values) {
   const projectId = activeProject()?.id;
   const data = await request(runtimeSettingsPath(), "PATCH", { [field]: values });
   if (projectId === activeProject()?.id) renderRuntimeSettings(data);
-  notice("Settings saved.", "success");
+  savedNotice("Settings saved.", data);
 }
 
 const integrationTypes = new Map([["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
@@ -610,6 +644,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
     else nav.removeAttribute("aria-current");
   }
   $("back-to-chat").hidden = name === "chat";
+  syncNextRunNote();
   updateRoute(push && (changed || name === "chat"));
   if (changed) {
     const heading = $(name + "-title") ?? $("area");
@@ -632,7 +667,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
   if (name === "settings" && state.boot) void loadEffectivePolicy();
   if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
-  if (name === "plugins" && !state.busy) {
+  if (name === "plugins" && !settingsBusy()) {
     void refreshIntegrationCounts().catch((error) => notice(error.message));
     if (!$("plugins-catalog").hidden) void loadPluginView("catalog");
     if (!$("plugins-claude").hidden) void loadPluginView("claude");
@@ -925,11 +960,13 @@ function syncControls() {
   const runLocked = state.busy || operating || !booted;
   workbench.syncChat(state.session?.id, runLocked, currentView.activity);
   guidance.show();
-  // Shared configuration must wait for all conversations to finish.
+  // Shared configuration only waits for exclusive operations. Runs keep the
+  // configuration they started with.
+  syncNextRunNote();
   const settingsLocked = settingsBusy() || !booted;
   for (const control of document.querySelectorAll("#onboarding-checklist-open, #setup-card button")) {
-    control.disabled = !routeReady || settingsLocked || state.picking || Boolean(permissionSave);
-    describeDisabled(control, "Setup is available when loading and active runs finish.");
+    control.disabled = !routeReady || !booted || navigationLocked() || Boolean(permissionSave);
+    describeDisabled(control, "Setup is available when the current operation finishes.");
   }
   for (const control of document.querySelectorAll("#empty-setup-model, #composer-setup-model, #picker-setup-provider, #providers .state-action")) {
     control.disabled = !state.boot?.native || navigationLocked();
@@ -982,6 +1019,12 @@ function syncControls() {
   for (const id of ["rename-project", "delete-project", "edit-project-sources", "add-note", "import-note"]) {
     $(id).disabled = settingsLocked || !state.boot?.native || !project;
   }
+  // Both change the project list. Removing a project also waits for its own runs.
+  const projectRunning = Boolean(project) && [...runs.values()].some(view => view.projectId === project.id);
+  if (navigationLocked()) $("rename-project").disabled = $("delete-project").disabled = true;
+  if (projectRunning) $("delete-project").disabled = true;
+  describeDisabled($("delete-project"), !state.boot?.native ? "Available in the desktop app." : !project ? "Select a project first."
+    : projectRunning ? "Stop this project’s runs first." : "Wait for the current operation to finish.");
   $("new").disabled = navigationLocked() || !project;
   $("edit-attachments").disabled = runLocked || !state.session?.id;
   const picker = window.penguinDesktop?.chooseSources;
@@ -998,7 +1041,6 @@ function syncControls() {
   for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
     const local = node.matches("#add-project,#empty-add-project,#add-provider,#providers [data-edit]");
     node.disabled = (local ? navigationLocked() : settingsLocked) || !state.boot?.native ||
-      (runActive && node.matches("#add-note,#import-note")) ||
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
@@ -2334,7 +2376,8 @@ const guidanceCards = new Map();
 const runFor = id => id && [...runs.values()].find(run => run.sessionId === id);
 state.runFor = runFor;
 const navigationLocked = () => state.operation || state.picking || (state.busy && !currentView.running);
-const settingsBusy = () => runs.size > 0 || state.busy || state.operation;
+// Configuration changes apply to the next run, so only exclusive operations lock settings.
+const settingsBusy = () => state.operation;
 
 function chatView(messages, status, timing, approval) {
   const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false };
@@ -2454,9 +2497,57 @@ function mountConversation(session) {
   syncJump();
 }
 
+// Provider retries count down to the server's own retry time. `show` mirrors the
+// text in the conversation; without arguments it restores the default label.
+function startRetry(view, { retry, retries, delayMs, nextRetryAt, backoff = false }, show = () => {}) {
+  clearRetry(view);
+  const delay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : undefined;
+  // A replayed event may be in the past. Never wait longer than the server does.
+  const wait = Number.isFinite(nextRetryAt)
+    ? Math.min(Math.max(0, nextRetryAt - Date.now() - clockOffset), delay ?? Infinity) : delay ?? 0;
+  const until = Date.now() + wait;
+  const label = "Retry " + (retry ?? 1) + (retries > 0 ? "/" + retries : "");
+  const countdown = view.retry = { text: "", timer: undefined, backoff, show };
+  function tick() {
+    const left = until - Date.now();
+    const seconds = Math.max(0, Math.ceil(left / 1000));
+    countdown.text = label + (seconds ? " in " + seconds + " s" : " now");
+    view.status.textContent = countdown.text;
+    view.status.dataset.state = "retry";
+    show(countdown.text);
+    if (seconds) countdown.timer = setTimeout(tick, Math.max(20, left - (seconds - 1) * 1000));
+  }
+  tick();
+}
+
+function clearRetry(view) {
+  const { retry } = view;
+  if (!retry) return;
+  clearTimeout(retry.timer);
+  view.retry = null;
+  view.status.textContent = "Waiting for the model…";
+  view.status.dataset.state = "active";
+  retry.show();
+  if (retry.backoff) {
+    view.recoveryNote = "";
+    if (view === currentView) renderRunNote();
+  }
+}
+
+// Helper output and queued guidance arrive while the provider wait goes on.
+const keepsRetry = new Set(["agent_delta", "agent_event", "guidance", "ping"]);
+
+// A request retry reports the attempt that failed, out of all attempts. A run
+// recovery already counts its own retries.
+const requestRetry = data => ({ retry: data.attempt, retries: data.maxAttempts - 1,
+  delayMs: data.delayMs, nextRetryAt: data.nextRetryAt });
+const backoffRetry = data => ({ retry: data.attempt, retries: data.maxAttempts,
+  delayMs: data.delayMs, nextRetryAt: data.nextRetryAt, backoff: true });
+const isBackoff = data => data.kind === "provider_backoff" && (Number.isFinite(data.nextRetryAt) || Number.isFinite(data.delayMs));
+
 function restoredStatus(view) {
   view.status.textContent = view.reconnecting ? "Reconnecting…" : view.pendingApprovals ? "Waiting for approval"
-    : view.stopping ? "Stopping…" : view.phase || "Running…";
+    : view.stopping ? "Stopping…" : view.retry?.text || view.phase || "Running…";
   view.info = view.pendingApprovals ? "Approval details in the inbox." : "";
   if (view === currentView) renderRunNote();
 }
@@ -2613,6 +2704,7 @@ function restoredView(run) {
 async function finishRestored(view) {
   if (runs.get(view.id) !== view) return;
   runs.delete(view.id);
+  clearRetry(view);
   view.running = view.reconnecting = false;
   clearTimeout(view.transcriptTimer);
   const stopped = view.outcome?.stopped ?? view.stopping;
@@ -4359,6 +4451,8 @@ function modal(title, action, submit, fields = [], description, closedBy = "clos
     try {
       if (await submit(new FormData(form)) !== false) $("dialog").close();
     } catch (error) {
+      // A dialog closed before the server refused must not hide the reason.
+      if (!$("dialog").open) return notice(error.message);
       $("dialog-error").textContent = error.message;
       $("dialog-error").hidden = false;
     } finally {
@@ -5002,7 +5096,7 @@ function renderSources() {
 
 function sourceEditor(forProject) {
   const project = activeProject();
-  if (state.busy || !project) return;
+  if ((forProject ? settingsBusy() : state.busy) || !project) return;
   const session = state.session;
   if (!forProject && !session?.id) return;
   const selected = [...(forProject ? project.sources : session.attachments ?? [])];
@@ -5485,8 +5579,9 @@ async function reloadBoot() {
   if (state.view === "mcp" && !$("mcp-catalog").hidden) void loadMcpCatalog();
 }
 async function save(update) {
-  await request("/api/preferences", "PUT", update);
+  const result = await request("/api/preferences", "PUT", update);
   await reloadBoot();
+  return result;
 }
 
 function record(title, description, actions = [], status) {
@@ -5532,12 +5627,17 @@ function describePluginCapabilities(plugin) {
   return parts.length ? ` (${parts.join(", ")})` : "";
 }
 
+// A run can end while a plugin change is still saving. Its queued follow-up waits.
+let pluginChange = Promise.resolve();
 async function changePlugin(path, method, data) {
   if (state.operation) throw new Error("Wait for the current operation to finish.");
+  let saved;
+  pluginChange = new Promise(resolve => { saved = resolve; });
   state.operation = true;
   syncControls();
   try {
-    const { plugin } = await request(path, method, data);
+    const result = await request(path, method, data);
+    const { plugin } = result;
     // A successful write can change commands, helpers and permissions together.
     // Keep the dialog locked through refresh, but don't resubmit a saved change
     // if refreshing the inventory fails.
@@ -5555,19 +5655,19 @@ async function changePlugin(path, method, data) {
       if (plugin?.error && method !== "DELETE") {
         notice(`Plugin error (${label}): ${plugin.error}`);
       } else if (method === "PATCH" && plugin) {
-        notice(plugin.enabled && !plugin.error
+        savedNotice(plugin.enabled && !plugin.error
           ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
-          : `Plugin disabled: ${label}`, "success");
+          : `Plugin disabled: ${label}`, result);
       } else if (method === "POST" && plugin) {
-        notice(plugin.enabled && !plugin.error
+        savedNotice(plugin.enabled && !plugin.error
           ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
-          : `Plugin installed: ${label}`, "success");
+          : `Plugin installed: ${label}`, result);
       } else if (method === "PUT" && plugin) {
-        notice(plugin.enabled && !plugin.error
+        savedNotice(plugin.enabled && !plugin.error
           ? `Plugin loaded: ${label}${describePluginCapabilities(plugin)}`
-          : `Permissions updated for ${label}.`, "success");
+          : `Permissions updated for ${label}.`, result);
       } else if (method === "DELETE") {
-        notice("Plugin uninstalled.", "success");
+        savedNotice("Plugin uninstalled.", result);
       }
     }
     const restorePluginFocus = () => {
@@ -5585,6 +5685,7 @@ async function changePlugin(path, method, data) {
     else restorePluginFocus();
   } finally {
     state.operation = false;
+    saved();
     syncControls();
   }
 }
@@ -6362,8 +6463,8 @@ async function oauthConnect({ name }) {
 async function oauthDisconnect({ name }) {
   stopOAuth(name);
   try {
-    await request(`/api/mcp/oauth?name=${encodeURIComponent(name)}`, "DELETE");
-    notice(`${name} was disconnected.`, "success");
+    const result = await request(`/api/mcp/oauth?name=${encodeURIComponent(name)}`, "DELETE");
+    savedNotice(`${name} was disconnected.`, result);
     await reloadBoot();
   } catch (error) { notice(error.message); }
 }
@@ -6378,9 +6479,9 @@ function importSkill() {
     if (skill.tags.length) fields.push(el("p", skill.tags.join(", "), "muted"));
     fields.push(markdown(skill.instructions));
     modal("Review skill", "Import and enable", async () => {
-      await request("/api/skills/import", "POST", { path: selected, revision });
+      const result = await request("/api/skills/import", "POST", { path: selected, revision });
       await reloadBoot();
-      notice(`Imported ${skill.name}.`, "success");
+      savedNotice(`Imported ${skill.name}.`, result);
     }, fields, "Enabled skills guide the agent on each run.");
     return false;
   }, [path, ...browsePath(path.lastElementChild, [["file", "Choose SKILL.md…"], ["folder", "Choose folder…"]])],
@@ -7060,6 +7161,7 @@ async function reattachRun(view, event) {
   let delay = 300;
   while (activeView()) {
     view.reconnecting = true;
+    clearRetry(view);
     view.status.textContent = "Reconnecting…";
     view.status.dataset.state = "retry";
     const controller = new AbortController();
@@ -7154,7 +7256,13 @@ async function watchRestored(view) {
   }
   try {
     await reattachRun(view, ({ type, data }) => {
-      if (type === "session") {
+      if (view.retry && !keepsRetry.has(type)) {
+        clearRetry(view);
+        restoredStatus(view);
+      }
+      if (type === "run_status" && data.phase === "retry") startRetry(view, requestRetry(data));
+      else if (type === "recovery" && isBackoff(data)) startRetry(view, backoffRetry(data));
+      else if (type === "session") {
         view.sessionId = data;
         view.guidance.bind(data);
         void restoreRuns();
@@ -7673,6 +7781,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   if (permissionSave) await permissionSave;
   await modelSave;
   await effort.savePromise;
+  if (followUp) await pluginChange;
   // A rejected change may have restored a more permissive preset.
   if (owner !== currentView || requestedPreset !== activePermissionPreset()) {
     followUp?.restore?.();
@@ -8036,6 +8145,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       ...(confirmFullAccess ? { confirmFullAccess: true } : {}),
       options,
     }, ({ type, data, at }) => {
+      if (!keepsRetry.has(type)) clearRetry(view);
       if (type === "agent_delta" || type === "agent_event") {
         if (view.activity.receive(type, data) && visible()) workbench.activity.progress(view.activity.agents);
       }
@@ -8155,13 +8265,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
             ? ` · ${Math.floor(data.elapsedMs / 1000)}s` : "";
           showThinking(activePending(), label + elapsed);
         } else if (data.phase === "retry") {
-          showThinking(activePending());
-          status.textContent = `Retrying in ${formatDuration(data.delayMs ?? 0)} · attempt ${Math.min(data.attempt + 1, data.maxAttempts)}/${data.maxAttempts}`;
-          status.dataset.state = "retry";
+          startRetry(view, requestRetry(data), label => showThinking(activePending(), label));
         } else if (data.phase === "request") {
           showThinking(activePending());
           status.textContent = data.attempt > 1
-            ? `Requesting again · attempt ${data.attempt}/${data.maxAttempts}`
+            ? `Retry ${data.attempt - 1}/${data.maxAttempts - 1} · requesting again…`
             : "Waiting for the model…";
           status.dataset.state = "active";
         }
@@ -8358,6 +8466,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           loop_guard_stop: "Stopping after repeated tool errors",
           steered: "Steering to next step",
         }[data.kind] ?? "";
+        if (isBackoff(data)) startRetry(view, backoffRetry(data), label => showThinking(activePending(), label));
         if (visible()) renderRunNote();
       } else if (type === "turn_limit") {
         view.maxTurns = data.maxTurns ?? 0;
@@ -8423,6 +8532,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }, view);
     if (!finished) throw new Error("The connection closed before the run ended.");
   } catch (error) {
+    clearRetry(view);
     if (["duplicate_request", "session_busy"].includes(error.code) && error.details?.runId) {
       view.recover = error.details.runId;
       status.textContent = "Checking run…";
@@ -8994,13 +9104,13 @@ $("default-provider").onchange = () => defaultModelChoices();
 $("defaults").onsubmit = async (event) => {
   event.preventDefault();
   try {
-    await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
+    const result = await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
     state.draftModel = null;
     state.permission = undefined;
     state.permissionConfirmedFullAccess = false;
     renderBoot();
     await loadRuntimeSettings();
-    notice("Run defaults saved.", "success");
+    savedNotice("Run defaults saved.", result);
   } catch (error) { notice(error.message); }
 };
 $("composer-settings").onsubmit = async (event) => {
@@ -9540,7 +9650,7 @@ const workbench = mountWorkbench({ $, el, button, statePanel, icon, request, hlj
     enterToSend: () => state.boot?.defaults.enterToSend,
     lock(active) {
       if (active) state.tracking++;
-      state.busy = active;
+      state.busy = state.reviewing = active;
       $("run-status").textContent = active ? "Reviewing changes…" : "";
       syncControls();
     },
@@ -9742,11 +9852,11 @@ function renderOnboardingSurface() {
     button("Continue setup", () => openOnboardingWizard({ start: firstIncompleteWizardStep() }), "primary"),
     button("Erste Schritte", () => openOnboardingChecklist(), "quiet-button"));
   host.replaceChildren(copy, actions);
-  for (const control of actions.children) control.disabled = !routeReady || settingsBusy() || state.picking || Boolean(permissionSave);
+  for (const control of actions.children) control.disabled = !routeReady || navigationLocked() || Boolean(permissionSave);
 }
 
 function canOpenSetup() {
-  return onboardingUi.ready && !settingsBusy() && !state.picking && !permissionSave &&
+  return onboardingUi.ready && !navigationLocked() && !permissionSave &&
     !onboardingUi.pending && !document.querySelector("dialog[open]");
 }
 
@@ -10538,7 +10648,7 @@ const desktopReady = reloadBoot().then(async () => {
   else updateRoute();
   onboardingUi.ready = true;
   syncControls();
-  if (state.boot.firstRun && !onboardingState()?.dismissed && !onboardingState()?.completedAt) openOnboardingWizard();
+  if (!runs.size && state.boot.firstRun && !onboardingState()?.dismissed && !onboardingState()?.completedAt) openOnboardingWizard();
 }).catch((error) => {
   if (!state.boot) renderBootFailure(error);
   notice(error.message);

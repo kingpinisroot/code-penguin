@@ -3380,7 +3380,10 @@ test("Sidechat keeps rejected drafts and isolates late replies after changing ch
 });
 
 test("concurrent normal chats keep approvals, guidance, streaming and Stop with their owners", threadBrowser, async t => {
-  const { evaluate, until, send } = await threadPage(t, async create => { await create("First"); });
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("First"); }, {
+    get: () => ({ defaults: { enterToSend: true, duringRunMode: "queue", queueAfterRun: true } }),
+    key: async () => undefined, keyStorage: () => false, save: async () => {},
+  });
   await evaluate('q(".session").click()');
   await until('q(".session-row[aria-current]")');
   await evaluate(`const original=window.fetch;
@@ -3416,7 +3419,7 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "n", modifiers: 2 });
   await until('q("#breadcrumb").textContent==="New chat" && !q("#runtime").disabled && q(".session-row.running")');
   assert.equal(await evaluate('requests.length'), 0);
-  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
+  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && !q("#add-hook").disabled'));
   await evaluate('q("#prompt").value="Second question"; q("#prompt").dispatchEvent(new Event("input"))');
   await until('!q("#send").disabled');
   await evaluate('q("#composer").requestSubmit()');
@@ -4193,13 +4196,18 @@ test("project switches leave the original run live and show its project indicato
   await evaluate('q("#projects [data-project=beta]").click()');
   await until('q("#workspace-name").textContent==="Beta" && !q("#runtime").disabled');
   await evaluate('emit("message",{role:"assistant",content:"Background text"})');
-  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
+  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && !q("#add-hook").disabled'));
+  await evaluate('q("#add-hook").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Add hook"');
+  assert.ok(await evaluate('q("#dialog [name=event]").value === "pre_tool" && q("#dialog [name=command]")'));
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
   await evaluate('q("#projects [data-project=alpha]").click()');
   await until('q(".session-row.running .session")?.disabled===false');
   await evaluate('q(".session-row.running .session").click()');
   await until('q("#messages").innerText.includes("Background text") && !q("#stop").hidden');
   await evaluate('emit("finished",{code:0});finish()');
-  await until('!q(".session-row.running") && !q("#add-hook").disabled');
+  await until('!q(".session-row.running") && q("#stop").hidden');
 });
 
 test("lost submission retries with the same ID and attaches to the accepted run", threadBrowser, async t => {
