@@ -66,14 +66,18 @@ function towards(color: string, endpoint: string, passes: (hex: string) => boole
 
 const surfaces = {
   // Canvas, sidebar, panel, hover, divider. Each pair is light then dark.
-  penguin: [["#fafbfc", "#f1f3f5", "#ffffff", "#e8ecef", "#dce1e5"], ["#121315", "#0d0e10", "#1b1d20", "#26292e", "#303338"]],
+  penguin: [["#f6f8f9", "#edf1f3", "#ffffff", "#e9eef1", "#d5dee3"], ["#0b0f12", "#080b0d", "#12171b", "#1a2126", "#26323a"]],
   slate: [["#f6f7fb", "#eceef6", "#ffffff", "#e6e8f4", "#d6d9e8"], ["#171820", "#11121a", "#21232e", "#303343", "#393d50"]],
   ocean: [["#f3fafc", "#e6f3f6", "#fcffff", "#dceff3", "#c8dfe6"], ["#091a20", "#061319", "#10262e", "#193740", "#28434d"]],
   sand: [["#faf7f1", "#f2ede4", "#fffefa", "#eee7da", "#ded6c9"], ["#1c1916", "#141310", "#27231f", "#36312b", "#443e36"]],
 };
+// Persisted preference keys stay stable. Light ink is white for all five presets.
 const accents = {
-  green: ["#006e86", "#71e1f7"], blue: ["#205fc2", "#86baff"], purple: ["#7041b4", "#c4a2ff"],
-  orange: ["#994502", "#ffba73"], rose: ["#b52557", "#ff98b6"],
+  green:  { light: "#007568", dark: "#5fe3c6", darkInk: "#04211b" }, // Aurora
+  blue:   { light: "#0b6a8a", dark: "#7fd4f0", darkInk: "#06222a" }, // Glacier
+  purple: { light: "#5c3fb8", dark: "#b9a4ff", darkInk: "#1e1433" }, // Twilight
+  orange: { light: "#9a5200", dark: "#ffc072", darkInk: "#2e1a02" }, // Ember
+  rose:   { light: "#b02a55", dark: "#ffa1b8", darkInk: "#331019" },
 };
 
 export function themeColors(systemColor: keyof typeof surfaces, accent: keyof typeof accents, dark: boolean, palette: ThemePalette) {
@@ -86,23 +90,49 @@ export function themeColors(systemColor: keyof typeof surfaces, accent: keyof ty
   const base = surface(palette.surface ?? panel);
   const raised = surface(palette.surface ? mix(base, ink, .06) : hover);
   const sidebar = surface(palette.background ? mix(canvas, "#000000", mode ? .22 : .04) : rail);
-  const seed = palette.accent ?? (accents[accent] ?? accents.green)[mode];
-  const selected = surface(mix(base, seed, .09));
-  const layers = [canvas, sidebar, base, raised, selected];
+  const standard = ramp === surfaces.penguin && !palette.background && !palette.surface;
+  const overlay = standard && mode ? "#1f272d" : base;
+  const scheme = mode ? "dark" : "light";
+  const preset = accents[accent] ?? accents.green;
+  const seed = palette.accent ?? preset[scheme];
+  const selected = surface(mix(base, seed, .12));
+  const layers = [canvas, sidebar, base, raised, overlay, selected];
   const readable = (color: string, ratio = 4.5) => towards(color, ink,
     hex => layers.every(layer => contrastRatio(hex, layer) >= ratio));
   const action = readable(seed);
+  const hoverAction = readable(mix(action, ink, .12));
+  const presetInk = mode ? preset.darkInk : "#ffffff";
+  const actionInk = !palette.accent && contrastRatio(presetInk, action) >= 4.5 &&
+    contrastRatio(presetInk, hoverAction) >= 4.5 ? presetInk : accentInk(action);
+  const divider = palette.background || palette.surface ? mix(base, ink, .16) : border;
+  // The dark control edge also has to clear 3:1 on overlays and selected rows.
+  const control = readable(mode ? "#687984" : "#74848e", 3);
+  const text = readable(palette.text ?? (mode ? "#e9eff3" : "#0d1418"));
+  const muted = readable(mode ? "#9aabb5" : "#4e606b");
+  const success = readable(mode ? "#86d9a7" : "#0e6e45");
+  const warning = readable(mode ? "#f0c97e" : "#7a5200");
+  const danger = readable(mode ? "#ff9c96" : "#ab2430");
+  const keyword = readable(accents.purple[scheme]);
+  const functionName = readable(accents.blue[scheme]);
+  // Reduce the tint when a custom surface leaves too little contrast for the text.
+  const tint = (color: string, amount: number, foreground = color) =>
+    towards(mix(base, color, amount), base, bg => contrastRatio(foreground, bg) >= 4.5);
+
   return {
-    scheme: mode ? "dark" : "light",
-    canvas, sidebar, surface: base, raised, overlay: base, "accent-surface": selected,
-    stroke: palette.background || palette.surface ? mix(base, ink, .16) : border,
-    "control-stroke": readable(border, 3),
-    text: readable(palette.text ?? (mode ? "#f1f3f5" : "#181b20")),
-    muted: readable(mode ? "#a2a8b1" : "#575f6b"),
-    accent: action, ink: accentInk(action),
-    "action-hover": readable(mix(action, ink, .14)),
-    bad: readable(mode ? "#ffaeb1" : "#b42332"), warn: readable(mode ? "#f6cc92" : "#855000"),
-    added: readable(mode ? "#88dba9" : "#167348"),
-    keyword: readable(mode ? "#cebbf6" : "#654196"), identifier: readable(mode ? "#a5d2f8" : "#234f9e"),
+    scheme, canvas, sidebar, surface: base, raised, overlay,
+    "window-bg": ramp === surfaces.penguin && !palette.background ? (mode ? "#121315" : "#fafbfc") : canvas,
+    border: divider, "border-control": control,
+    "border-strong": standard ? (mode ? "#3a4953" : "#a9b8c0") : mix(base, ink, .28),
+    text, "text-muted": muted, "text-faint": readable(mode ? "#6b7c86" : "#6e808b", 3),
+    accent: action, "accent-ink": actionInk, "accent-hover": hoverAction, "accent-surface": selected,
+    "selection-bg": tint(action, .28, text),
+    success, warning, danger, info: readable(mode ? "#7cc8ff" : "#1b5fa8"),
+    "syntax-keyword": keyword, "syntax-function": functionName,
+    "diff-add-bg": tint(success, .14), "diff-add-word": tint(success, .28),
+    "diff-del-bg": tint(danger, .14), "diff-del-word": tint(danger, .28),
+
+    // Also expose the original hex-valued API to the palette editor and its consumers.
+    stroke: divider, "control-stroke": control, muted, ink: actionInk, "action-hover": hoverAction,
+    bad: danger, warn: warning, added: success, keyword, identifier: text,
   };
 }
