@@ -67,6 +67,48 @@ boundary automatically, with permissions resolved again for the destination.
 
 See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundaries.
 
+### Composer attachments
+
+Every attachment reaches a run as an absolute path that `normalizeSources` in
+`src/desktop/server.ts` resolves (real path, regular file or folder, at most 16
+per message). The renderer never sends file bytes with a message.
+
+- **Dropped files and folders.** `penguinDesktop.getPathForFile(file)` and
+  `getPathsForFiles(files)` in `preload.cjs` return the paths Electron's
+  `webUtils.getPathForFile` reports. The composer checks them with
+  `POST /api/attachments` like picker selections.
+- **Pasted images.** `penguinDesktop.readClipboardImage()` asks the main
+  process to store the clipboard's PNG. It handles one call at a time, pauses
+  500 ms after each and answers `busy` in between. Browser clients send
+  `POST /api/attachments/pasted-image` with `{ dataUrl }`. Both store the
+  image through `src/desktop/pasted-images.ts`. Accepted types are PNG, JPEG,
+  GIF and WebP. The image must be nonempty and at most 10 MiB, and its
+  signature must match its declared type. PNGs over 24 megapixels are refused
+  from their header, without decoding. The endpoint takes 32 requests per minute
+  and process, then answers 429 `pasted_image_rate_limited`. Each image becomes a new `0600` file in
+  `$XDG_CACHE_HOME/code-penguin/pasted-images` (default
+  `~/.cache/code-penguin/pasted-images`, mode `0700`). That directory is outside
+  `PENGUIN_HOME` and `~/.config`, so the sandbox deny list does not drop these
+  attachments. Inside the directory, `normalizeSources` accepts only stored image
+  files of the allowed name, size and type. The model receives images up to
+  5 MiB inline (`src/llm/images.ts`). Larger ones stay attached by path only.
+  Vendor runtimes accept only attachments inside the workspace, so they refuse
+  pasted images.
+- **Cleanup.** `POST /api/attachments/pasted-image/discard` with `{ path }`
+  deletes an unsent pasted image. It acts only on stored files in that
+  directory. A run that accepts an image, or a conversation that saves it,
+  makes the file read-only (`0400`). Discard refuses such files, also after a
+  restart. This check is best-effort for drafts: the server does not know
+  which window holds an unsent image, so any client with the API token can
+  discard one if it knows the path. Images expire after 14 days once used and
+  after 3 days otherwise. At most 200 files and 500 MiB are kept, and the oldest
+  go first, used or not. The server prunes at startup and after each paste.
+- **Queued follow-ups.** Guidance (`POST /api/steer`) is text only and answers
+  `guidance_attachments_unsupported` when a request includes attachments. A
+  follow-up queued for after the run keeps its attachments in the composer.
+  It sends them with the next `POST /api/run` (`attachments`), with the same
+  limits as any other message.
+
 ## Desktop run recovery, approvals and trust
 
 Each desktop run streams through a per-run event log (`RunEventLog` in
@@ -215,6 +257,7 @@ from each conversation's next run.
 | `src/subagents/` | Isolated helper loops with bounded parallel execution |
 | `src/plugins/` | Local extension installation, grants, Claude Markdown compatibility and native hooks |
 | `src/desktop/` | Local authenticated API, persistent chat workbench and native settings interfaces |
+| `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
 

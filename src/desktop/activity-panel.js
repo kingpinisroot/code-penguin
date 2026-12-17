@@ -18,7 +18,8 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     body.replaceChildren();
     if (document.activeElement === document.body) {
       const selected = $("workbench").querySelector('.wb-top [aria-selected="true"]');
-      const fallback = [selected?.id === "tab-details" && selected, $("activity-toggle"), $("workbench-toggle"), selected, $("prompt")]
+      const fallback = [selected?.id === "tab-details" && selected, $("activity-toggle"), $("workbench-toggle"), selected,
+        $("pending-attachments"), $("prompt")]
         .find(node => node && !node.closest("[inert]") && node.checkVisibility({ visibilityProperty: true }));
       fallback?.focus();
     }

@@ -62,6 +62,8 @@ import { BROWSER_BUSY_REASON, browserUnavailableReason, type BrowserBindOptions,
 import { GUIDANCE_LIMITS, GuidanceQueue, type GuidanceUpdate } from "../core/guidance.js";
 import { PreviewError, WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
+import { checkPastedImagePath, decodeImageDataUrl, discardPastedImage, markPastedImagesUsed, PASTED_IMAGE_LIMITS, PastedImageError,
+  prunePastedImages, savePastedImage, takePastedImageRequest } from "./pasted-images.js";
 import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseStagedFlag, parseTreeDepth,
   resolveWorkspaceEntry, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
@@ -92,6 +94,7 @@ export { cleanProviderSelections, migrateProviderPreferences, updateModelPrefere
 import { normalizePalette, type ThemePalette } from "./theme.js";
 export { normalizePalette } from "./theme.js";
 export { browserProxy } from "./browser-network.js";
+export { PASTED_IMAGE_LIMITS, PastedImageError, discardPastedImage, pastedImageDirectory, pngDimensions, prunePastedImages, savePastedImage } from "./pasted-images.js";
 export { BROWSER_PARTITION, isAllowedBrowserRequest, isAllowedBrowserUrl, normalizeBrowserBounds, normalizeBrowserUrl } from "./browser-policy.js";
 export { BrowserAgent } from "../browser/agent.js";
 export { BROWSER_POOL_LIMITS, BrowserPool, PRIMARY_SLOT_ID, browserSlotLabel } from "../browser/pool.js";
@@ -190,7 +193,7 @@ main{max-width:34rem;padding:2rem;border:1px solid #2c3b47;border-radius:12px;ba
 </head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p></main></body></html>`);
 }
 
-async function bodyOf(request: IncomingMessage) {
+async function bodyOf(request: IncomingMessage, limitKiB = 512) {
   if (request.headers["content-type"]?.split(";")[0] !== "application/json") {
     throw new RequestError(415, "Use application/json.");
   }
@@ -198,7 +201,7 @@ async function bodyOf(request: IncomingMessage) {
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 512 * 1024) throw new RequestError(413, "Request exceeds 512 KiB.");
+    if (size > limitKiB * 1024) throw new RequestError(413, `Request exceeds ${limitKiB >= 1024 ? `${limitKiB / 1024} MiB` : `${limitKiB} KiB`}.`);
     chunks.push(chunk);
   }
   try {
@@ -228,6 +231,11 @@ async function normalizeSources(value: unknown, limit = 64, pathLimit = 4096, de
     const info = await stat(resolved);
     const kind = info.isDirectory() ? "folder" : info.isFile() ? "file" : undefined;
     if (!kind || (item.kind !== undefined && item.kind !== kind)) throw new RequestError(400, "Sources must be regular files or folders.");
+    // Pasted images (src/desktop/pasted-images.ts) must be stored image files of the allowed size and type.
+    try { await checkPastedImagePath(resolved); }
+    catch (error) {
+      throw new RequestError(400, error instanceof PastedImageError ? error.message : "This pasted image is no longer available.", "invalid_pasted_image");
+    }
     if (paths.has(resolved)) {
       if (deduplicate) continue;
       throw new RequestError(400, "A source was selected more than once.");
@@ -535,6 +543,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const pluginRegistry = new PluginRegistry(penguinHome);
   // Fold legacy per-workspace skill choices into the global store once.
   await migrateSkillActivation(penguinHome).catch(() => undefined);
+  // Expired pasted images (src/desktop/pasted-images.ts); never blocks startup.
+  void prunePastedImages().catch(() => undefined);
   const scope = { workspace, penguinHome };
   const sharedFlags = ["--json"];
   if (settings.profile) sharedFlags.push(`--profile=${settings.profile}`);
@@ -1134,6 +1144,34 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const attachments = await normalizeSources(input.attachments, 32, 1024, true);
       if (attachments.length > 16) throw new RequestError(400, "Attach up to 16 files or folders per message.");
       json(response, { attachments });
+      return;
+    }
+    // A pasted image (data URL) stored as a new private file; the reply is an
+    // attachment for POST /api/run. Electron pastes go through the preload's
+    // readClipboardImage() instead, which stores the image the same way.
+    if (pathname === "/api/attachments/pasted-image" && request.method === "POST") {
+      // Checked before the body is read: each request may carry 14 MiB.
+      if (!takePastedImageRequest()) {
+        throw new RequestError(429, "Too many pasted images. Try again in a minute.", "pasted_image_rate_limited",
+          { limit: PASTED_IMAGE_LIMITS.requestsPerMinute });
+      }
+      const input = await bodyOf(request, 14 * 1024); // 10 MiB as base64, plus the JSON around it
+      let stored;
+      try { stored = await savePastedImage(decodeImageDataUrl(input.dataUrl).bytes); }
+      catch (error) {
+        if (!(error instanceof PastedImageError)) throw error;
+        throw new RequestError(error.code === "too_large" ? 413 : error.code === "storage" ? 500 : 400, error.message, `pasted_image_${error.code}`);
+      }
+      const [attachment] = await normalizeSources([{ path: stored.path, name: stored.name, kind: "file" }], 1, 1024);
+      json(response, { attachment, mimeType: stored.mimeType, size: stored.size }, 201);
+      return;
+    }
+    // Remove a pasted image the user took off the draft before sending it.
+    // Only files in the pasted-image directory are ever deleted, and none that a
+    // run or conversation has taken (markPastedImagesUsed).
+    if (pathname === "/api/attachments/pasted-image/discard" && request.method === "POST") {
+      const input = await bodyOf(request);
+      json(response, { discarded: await discardPastedImage(input.path) });
       return;
     }
     if (pathname === "/api/attachments/preview" && request.method === "POST") {
@@ -2659,6 +2697,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const sessionWorkspace = project.workspace ?? workspace;
       const attachments = input.attachments === undefined ? [] : await normalizeSources(input.attachments, 16, 1024);
       const session = await createSession({ workspace: sessionWorkspace, penguinHome, title, model, projectId, attachments });
+      await markPastedImagesUsed(attachments.map((source) => source.path));
       json(response, { id: session.id, projectId, workspace: sessionWorkspace, attachments: session.attachments }, 201);
       return;
     }
@@ -2677,6 +2716,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         deleting = true;
         try { await updateSessionAttachments(session, attachments); }
         finally { deleting = false; }
+        await markPastedImagesUsed(attachments.map((source) => source.path));
         json(response, { attachments });
         return;
       }
@@ -3137,9 +3177,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     if (request.method === "POST" && pathname === "/api/steer") {
-      const { id, text, mode } = await bodyOf(request);
+      const { id, text, mode, attachments } = await bodyOf(request);
       if (mode !== undefined && mode !== "queue" && mode !== "steer") {
         throw new RequestError(400, "Choose queue or steer mode.", "invalid_guidance");
+      }
+      // Guidance is text only. A follow-up with attachments waits for the run
+      // to end and starts the next one (POST /api/run with `attachments`).
+      if (Array.isArray(attachments) ? attachments.length > 0 : attachments !== undefined) {
+        throw new RequestError(400, "Guidance cannot carry attachments. Queue the message for after this run.", "guidance_attachments_unsupported");
       }
       const priority = mode === "steer" ? "steer" : "queue";
       // Guidance only reaches the run it names, never another conversation's run.
@@ -3601,6 +3646,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         // The handoff is built from, and appended to, the transcript as of the lease.
         if (handoffFrom) runSession = current;
       }
+      // The run was accepted: its pasted images can no longer be discarded.
+      await markPastedImagesUsed(attachments.map((source) => source.path));
       if (response.destroyed) return;
       response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
       streaming = true;

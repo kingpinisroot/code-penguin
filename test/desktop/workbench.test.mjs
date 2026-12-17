@@ -5918,9 +5918,17 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
     await evaluate(`q("#tab-${name}").click()`);
     await until(`q("#tab-${name}").ariaSelected === "true"`);
   }
-  await until('q("#workbench-overflow").dataset.overflow === "true" && q("#workbench-overflow").classList.contains("overflowing")');
+  await until(`(() => {
+    const button = q("#workbench-overflow"), tabList = q("#workbench [role=tablist]");
+    if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
+        !button.checkVisibility({ visibilityProperty: true })) return false;
+    const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
+    return overflowing && button.dataset.overflow === String(overflowing) && button.classList.contains("overflowing");
+  })()`);
+  assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
   await evaluate('q("#workbench-overflow").click()');
   await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
+  await waitFor(() => evaluate('document.activeElement === q("#workbench-tabs button")'), "tab menu initial focus");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
     ["files", "diffs", "browser", "review", "sidechat", "artifacts", "drafts", "details"]);
@@ -5936,8 +5944,17 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
 
   await send("Page.reload");
   await until('q("#new")?.disabled === false');
-  await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click()');
-  await until('!q("#workbench").hidden && q("#tab-files").ariaSelected === "true" && q("#tab-diffs").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-diffs"');
+  await until(`!q("#workbench").hidden && q("#workbench").checkVisibility({ visibilityProperty: true }) &&
+    q("#tab-files").ariaSelected === "true" && q("#tab-diffs").classList.contains("pinned") &&
+    q("#workbench [role=tablist]").children[0].id === "tab-diffs"`);
+  await until(`(() => {
+    const button = q("#workbench-overflow"), tabList = q("#workbench [role=tablist]");
+    if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
+        !button || !button.checkVisibility({ visibilityProperty: true })) return false;
+    const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
+    return overflowing && button.dataset.overflow === String(overflowing) && button.classList.contains("overflowing");
+  })()`);
+  assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
   await evaluate('q("#workbench-overflow").click()');
   await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
   assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=diffs]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Diffs", "Pin Diffs"]);

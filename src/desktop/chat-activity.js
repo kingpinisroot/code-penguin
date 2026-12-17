@@ -224,3 +224,41 @@ export function conversationActivity(saved) {
   }
   return { sources, agents, truncated, receive };
 }
+
+// A bounded line diff. For very long answers show the changed middle as a
+// replacement instead of allocating a quadratic table in the renderer.
+export function responseDiff(before, after) {
+  if (before === after) return [];
+  const left = before.split("\n");
+  const right = after.split("\n");
+  const lines = [];
+  let i = 0, j = 0, m = left.length, n = right.length;
+  while (i < m && j < n && left[i] === right[j]) {
+    lines.push([" ", left[i++]]);
+    j++;
+  }
+  while (i < m && j < n && left[m - 1] === right[n - 1]) { m--; n--; }
+  const width = n - j + 1;
+  const cells = (m - i + 1) * width;
+  if (cells <= 500_000) {
+    const lengths = new Uint32Array(cells);
+    const start = i * width + j;
+    for (let a = m - 1; a >= i; a--) {
+      for (let b = n - 1; b >= j; b--) {
+        const pos = a * width + b - start;
+        lengths[pos] = left[a] === right[b] ? 1 + lengths[pos + width + 1]
+          : Math.max(lengths[pos + width], lengths[pos + 1]);
+      }
+    }
+    while (i < m && j < n) {
+      const pos = i * width + j - start;
+      if (left[i] === right[j]) { lines.push([" ", left[i++]]); j++; }
+      else if (lengths[pos + width] >= lengths[pos + 1]) lines.push(["-", left[i++]]);
+      else lines.push(["+", right[j++]]);
+    }
+  }
+  while (i < m) lines.push(["-", left[i++]]);
+  while (j < n) lines.push(["+", right[j++]]);
+  while (i < left.length) lines.push([" ", left[i++]]);
+  return lines;
+}

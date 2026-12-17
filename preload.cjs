@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 // Only the four numeric fields cross to the main process. Pass a plain object:
 // a DOMRect reaches this isolated world without its fields.
 const plainBounds = (bounds) => bounds === undefined ? undefined
@@ -12,6 +12,29 @@ contextBridge.exposeInMainWorld("penguinDesktop", {
   chooseSources: (kind, multiple, defaultPath) => ipcRenderer.invoke("choose-sources", kind, multiple, defaultPath),
   openWorkspace: (workspace) => ipcRenderer.invoke("open-workspace", workspace),
   copyCode: (text) => ipcRenderer.invoke("copy-code", text),
+  // Composer attachments. readClipboardImage() stores the clipboard image as a
+  // PNG (up to 10 MiB) and resolves to { ok: true, attachment: { name, path,
+  // kind: "file" }, mimeType, size, width, height } or { ok: false, code, error }
+  // with code "empty" | "too_large" | "unsupported_type" | "storage" | "busy" |
+  // "untrusted_sender". "busy" answers a call during or just after another one.
+  readClipboardImage: () => ipcRenderer.invoke("clipboard:read-image"),
+  hasClipboardImage: () => ipcRenderer.invoke("clipboard:has-image"),
+  // The real path of a dropped File (Electron webUtils), or "" for a File that
+  // is not on disk. Check it with POST /api/attachments before attaching.
+  getPathForFile: (file) => {
+    try { return webUtils.getPathForFile(file) || ""; } catch { return ""; }
+  },
+  // Pass an array ([...dataTransfer.files]); at most 16 paths are returned.
+  getPathsForFiles: (files) => {
+    const paths = [];
+    for (const file of Array.from(files ?? []).slice(0, 16)) {
+      try {
+        const path = webUtils.getPathForFile(file);
+        if (path) paths.push(path);
+      } catch { /* Not a File backed by the filesystem. */ }
+    }
+    return paths;
+  },
   showContextMenu: (options) => ipcRenderer.invoke("show-context-menu", options),
   onContextMenuAction: (callback) => ipcRenderer.on("context-menu-action", (_event, actionId) => callback(actionId)),
   // A click on an OS notification (approval needed, run finished or failed):

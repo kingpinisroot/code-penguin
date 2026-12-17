@@ -23,7 +23,7 @@ const endpoint = (id) => "/api/threads/" + encodeURIComponent(id);
 
 export function mountThreads(ui) {
   const { $, el, button, icon, field, modal, request, notice, state, activeProject, openSession,
-    refreshSessions, renderSessions, resetChat, runtimeLogo, runtimeNames } = ui;
+    refreshSessions, renderSessions, resetChat, clearChatDrafts, runtimeLogo, runtimeNames } = ui;
   const dialog = $("dialog");
   const hint = text => el("p", text, "muted");
   const visible = node => dialog.open && node.isConnected;
@@ -341,10 +341,7 @@ export function mountThreads(ui) {
           $("prompt").value = "";
           resetChat();
         }
-        for (const id of deleted) {
-          state.drafts.delete(id);
-          state.attachmentDrafts.delete(id);
-        }
+        for (const id of deleted) clearChatDrafts(id);
       } else {
         const result = await write(item.id, "", "PATCH", { archived: !item.archived, descendants: cascade });
         if (!item.archived && result.updated.includes(state.session?.id)) resetChat();

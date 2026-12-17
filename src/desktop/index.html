@@ -276,8 +276,8 @@
           </div>
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
-            <ul id="pending-attachments" class="attachment-list" aria-label="Attachments to send" hidden></ul>
-            <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <div id="pending-attachments" class="attachment-list" role="group" contenteditable="plaintext-only" aria-label="Message Code Penguin with context" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
+            <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason prompt-count" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
             <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Plugins, files and chats" hidden></div>
@@ -316,7 +316,12 @@
                 <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
                 <details id="attachment-menu">
                   <summary aria-label="More attachment options" title="More attachment options"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></summary>
-                  <div class="model-popover attachment-popover"><button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button><small id="attachment-reason" hidden></small></div>
+                  <div class="model-popover attachment-popover">
+                    <button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button>
+                    <button id="attach-image" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-copy"></use></svg>Paste image</button>
+                    <button id="attach-mention" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>Search context @</button>
+                    <small id="attachment-reason" hidden></small>
+                  </div>
                 </details>
               </div>
               <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
@@ -380,6 +385,9 @@
           </form>
           <div class="compose-meta">
             <span id="context-label">Context unavailable</span>
+            <span id="prompt-count">0 / 48000</span>
+            <span id="prompt-count-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
+            <button type="button" class="quiet-button" id="prompt-history" aria-label="Search prompt history" aria-haspopup="dialog">History</button>
             <span id="send-hint"></span>
             <button type="button" id="shortcuts-open" class="quiet-button" aria-label="Keyboard shortcuts">?</button>
             <span id="send-reason" hidden></span>
@@ -574,6 +582,7 @@
                   <label>While a run is active<select name="duringRunMode"><option value="queue">Queue — next step or after run</option><option value="steer">Steer — redirect active turn</option></select></label>
                 </div>
                 <label class="runtime-check"><input type="checkbox" name="queueAfterRun" checked> Queue follow-up messages when a runtime cannot steer mid-run</label>
+                <label class="runtime-check"><input type="checkbox" id="escape-interrupt"> Stop the active run with Escape in the composer (this device)</label>
                 <p class="muted">Queue waits for the next safe step or sends after the run completes. Steer redirects unstarted steps at the earliest safe boundary.</p>
                 <button type="submit" class="primary" disabled>Save input settings</button>
               </form>

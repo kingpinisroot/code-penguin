@@ -3,7 +3,7 @@ const reasons = {
   run_completed: "Run ended before delivery", run_failed: "Run failed",
 };
 
-export function guidanceQueue({ $, el, button, state, request, notice, announce, syncDraft, cards }) {
+export function guidanceQueue({ $, el, button, state, request, notice, announce, syncDraft, cards, snapshotPrompt, restorePrompt, contextFiles, discardUnusedPastes }) {
   // Unsent text stays local to the chat. Only the server's committed user
   // message belongs in the transcript.
   const tray = $("guidance");
@@ -24,15 +24,17 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     const index = followUps.indexOf(card);
     if (index >= 0) followUps.splice(index, 1);
     card.node.remove();
+    if (card.draft) discardUnusedPastes();
     show();
+  }
+  function summary(card) {
+    return el("p", [card.text, ...contextFiles(card.draft?.context ?? []).map(file => file.name)].filter(Boolean).join("\n"));
   }
   function restore(card) {
     if (state.busy || card.session !== state.session?.id) return;
-    const input = $("prompt");
-    if (input.value.trim()) return notice("Save or send your current draft before restoring this message.");
-    input.value = card.text;
-    input.dispatchEvent(new Event("input"));
-    input.focus();
+    const current = snapshotPrompt();
+    if (current.text.trim() || current.context.length) return notice("Save or send your current draft before restoring this message.");
+    restorePrompt(card.draft ?? { text: card.text });
     remove(card);
   }
   async function cancel(card) {
@@ -44,9 +46,9 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
       const line = el("div", undefined, "guidance-state");
       line.append(el("small", "Cancelled"));
       card.retry = button("Use as message", () => restore(card), "quiet-button");
-      card.retry.title = "Return this text to the composer after the run ends";
+      card.retry.title = "Return this message to the composer after the run ends";
       line.append(card.retry, button("Dismiss", () => remove(card), "quiet-button"));
-      card.node.replaceChildren(el("p", card.text), line);
+      card.node.replaceChildren(summary(card), line);
       show();
       if (!card.node.hidden) announce("Follow-up cancelled");
       return;
@@ -100,10 +102,10 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     } else {
       run.final.add(id);
       card.retry = button("Use as message", () => restore(card), "quiet-button");
-      card.retry.title = "Return this text to the composer after the run ends";
+      card.retry.title = "Return this message to the composer after the run ends";
       line.append(card.retry, button("Dismiss", () => remove(card), "quiet-button"));
     }
-    card.node.replaceChildren(el("p", card.text), line);
+    card.node.replaceChildren(summary(card), line);
     show();
     if (!card.node.hidden) {
       tray.scrollTop = tray.scrollHeight;
@@ -114,6 +116,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     const run = active;
     if (!run || run.submission || !state.steer) return;
     const priority = mode === "steer" ? "steer" : "queue";
+    const draft = snapshotPrompt();
     run.submission = text;
     if (run.mode === "queued") {
       // The cancellation ID arrives in either the stream or the POST reply.
@@ -134,8 +137,13 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
           status: run.closed ? "not_delivered" : "queued",
           reason: run.closed ? "run_completed" : undefined });
       } else notice("Sent to the running turn", "success");
-      if (state.session?.id === run.session && $("prompt").value.trim() === text) $("prompt").value = "";
-      else if (state.drafts.get(run.session)?.trim() === text) state.drafts.delete(run.session);
+      if (state.session?.id === run.session) {
+        const current = snapshotPrompt();
+        if (current.text === draft.text && !contextFiles(current.context).length) restorePrompt({ text: "" }, false);
+      } else if (state.drafts.get(run.session) === draft.text && !contextFiles(state.contextDrafts.get(run.session) ?? []).length) {
+        state.drafts.delete(run.session);
+        state.contextDrafts.delete(run.session);
+      }
     } catch (error) {
       notice(error.code === "guidance_queue_full" ? "Guidance queue full. Wait or cancel a queued message." : error.message);
     } finally {
@@ -147,7 +155,8 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     }
   }
   function queueAfterRun(sessionId, text) {
-    if (!sessionId || !text.trim()) return;
+    const draft = snapshotPrompt();
+    if (!sessionId || (!text.trim() && !contextFiles(draft.context).length)) return;
     if (followUps.filter((item) => item.session === sessionId && item.status === "queued").length >= 5) {
       notice("Follow-up queue is full (up to 5 messages).");
       return;
@@ -156,17 +165,16 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     const node = el("article", undefined, "guidance-message");
     node.dataset.guidanceId = id;
     node.dataset.status = "queued";
-    const card = { node, id, session: sessionId, text: text.trim(), status: "queued", afterRun: true };
+    const card = { node, id, session: sessionId, text: text.trim(), draft, status: "queued", afterRun: true };
     const line = el("div", undefined, "guidance-state");
     line.append(el("small", "Queued for after this run"));
     card.action = button("Cancel", () => cancel(card), "quiet-button");
     line.append(card.action);
-    node.replaceChildren(el("p", card.text), line);
+    node.replaceChildren(summary(card), line);
     cards.set(id, card);
     followUps.push(card);
     tray.append(node);
-    if (state.session?.id === sessionId && $("prompt").value.trim() === text.trim()) $("prompt").value = "";
-    else if (state.drafts.get(sessionId)?.trim() === text.trim()) state.drafts.delete(sessionId);
+    restorePrompt({ text: "" });
     show();
     if (!card.node.hidden) {
       tray.scrollTop = tray.scrollHeight;
@@ -176,7 +184,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
   }
   function peekFollowUp(sessionId) {
     const card = followUps.find((item) => item.session === sessionId && item.status === "queued");
-    return card ? { id: card.id, text: card.text } : null;
+    return card ? { id: card.id, text: card.text, draft: card.draft } : null;
   }
   function commitFollowUp(id) {
     const card = cards.get(id);
@@ -192,7 +200,7 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
     line.append(el("small", [stopped ? "Cancelled" : "Not delivered", detail].filter(Boolean).join(" · ")));
     card.retry = button("Use as message", () => restore(card), "quiet-button");
     line.append(card.retry, button("Dismiss", () => remove(card), "quiet-button"));
-    card.node.replaceChildren(el("p", card.text), line);
+    card.node.replaceChildren(summary(card), line);
   }
   function restoreFollowUp(id, reason = "Could not start follow-up") {
     const card = cards.get(id);
@@ -209,6 +217,9 @@ export function guidanceQueue({ $, el, button, state, request, notice, announce,
   }
   return {
     show, send, queueAfterRun, peekFollowUp, commitFollowUp, restoreFollowUp, failFollowUps,
+    clearSession(session) {
+      for (const card of cards.values()) if (card.session === session) remove(card);
+    },
     get sending() { return Boolean(active?.submission); },
     get mode() { return active?.mode; },
     start(id, mode) { active = { id, mode, session: state.session?.id, final: new Set() }; },

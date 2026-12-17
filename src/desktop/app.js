@@ -1,6 +1,7 @@
 import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
-import { activityDisclosures, activityIcons, appendActivity, conversationActivity, helperDetail, refreshActivity, sourceLink } from "./chat-activity.js";
+import { activityDisclosures, activityIcons, appendActivity, conversationActivity, helperDetail, refreshActivity, responseDiff, sourceLink } from "./chat-activity.js";
+import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
 import hljs from "highlight.js/lib/common";
@@ -71,7 +72,7 @@ const state = {
   boot: null, sessions: [], session: null, view: "chat", busy: false, operation: false, steer: false, tracking: 0, stopDeleting: null,
   draftModel: null, agents: new Map(), agentHistory: [],
   permissionConfirmedFullAccess: false,
-  attachmentDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
+  contextDrafts: new Map(), drafts: new Map(), picking: false, liveModel: null,
   commands: [], commandsKey: "", commandsLoading: false, commandsPending: "",
 };
 const modeOptions = [["default", "Default approvals"], ["plan", "Plan only"], ["accept-edits", "Accept edits"], ["bypass", "Bypass approvals"]];
@@ -148,6 +149,12 @@ const keymap = {
   alternate: ["Mod+Enter", "Switch between Queue and Steer for this message"],
   after: ["Alt+Enter", "Queue after run"],
   newline: ["Shift+Enter", "Insert a line break"],
+  cycle: ["Shift+Tab", "Cycle chat permissions in the composer"],
+  history: ["Mod+r", "Search prompt history", "prompt-history"],
+  older: ["ArrowUp", "Recall an earlier prompt on the first line"],
+  newer: ["ArrowDown", "Recall a newer prompt on the last line"],
+  stash: ["Mod+s", "Stash a draft or restore the latest stash"],
+  interrupt: ["Escape", "Stop the run from the composer when enabled in Chat input"],
   escape: ["Escape", "Close the active menu, dialog or workbench", "workbench-close"],
 };
 const shortcut = key => keymap[key][0].replace("Mod", /Mac/.test(navigator.platform) ? "⌘" : "Ctrl")
@@ -165,12 +172,14 @@ function matchesKey(event, key) {
 
 function showShortcuts() {
   const list = el("div", undefined, "shortcut-list");
+  const composerList = el("div", undefined, "shortcut-list composer-shortcuts");
+  const composerKeys = ["history", "cycle", "older", "newer", "stash", "interrupt"];
   for (const [key, [, label]] of Object.entries(keymap)) {
     if (key === "send" && !state.boot?.defaults.enterToSend) continue;
     const text = key === "alternate" && !state.boot?.defaults.enterToSend ? keymap.send[1] : label;
-    list.append(el("kbd", shortcut(key)), el("span", text));
+    (composerKeys.includes(key) ? composerList : list).append(el("kbd", shortcut(key)), el("span", text));
   }
-  modal("Keyboard shortcuts", "Done", () => {}, [list], "Run shortcuts depend on the active runtime and chat settings.");
+  modal("Keyboard shortcuts", "Done", () => {}, [list, el("strong", "In the composer"), composerList], "Run shortcuts depend on the active runtime and chat settings.");
   $("cancel").hidden = true;
 }
 
@@ -940,11 +949,14 @@ function syncControls() {
   $("new").disabled = navigationLocked() || !project;
   $("edit-attachments").disabled = runLocked || !state.session?.id;
   const picker = window.penguinDesktop?.chooseSources;
-  $("attach").disabled = $("attach-folder").disabled = runLocked || !project || !picker || state.picking;
+  $("attach").disabled = $("attach-folder").disabled = !project || !picker || state.picking;
+  $("attach-image").disabled = !project || state.picking || !window.penguinDesktop?.readClipboardImage;
+  $("attach-image").title = window.penguinDesktop?.readClipboardImage ? "Attach clipboard image" : "Paste directly into the message";
+  $("attach-mention").disabled = !project || state.picking || !(runtimeInfo()?.features.localTools || runtimeInfo()?.features.commands);
   $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
   $("insert-code").disabled = !project || state.picking;
   describeDisabled($("insert-code"), state.picking ? "Finish choosing attachments." : "Select a project first.");
-  for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = runLocked || state.picking;
+  for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
   $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
   for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
@@ -962,7 +974,7 @@ function syncControls() {
   }
   const locked = !booted ? "Loading settings." : "Wait for the current operation to finish.";
   $("attachment-reason").textContent = !project ? "Select a project first." : !picker ? "Attach files in the desktop app."
-    : state.picking ? "Finish choosing attachments." : runLocked ? "Wait for the run to finish to attach files." : "";
+    : state.picking ? "Finish choosing attachments." : "";
   $("attachment-reason").hidden = !$("attachment-reason").textContent;
   const desktop = "Available in the desktop app.";
   for (const node of document.querySelectorAll("#settings button, [data-edit], #add-mcp, #add-hook, #add-skill, #import-skill")) {
@@ -1010,18 +1022,28 @@ const canQueueAfterRun = () => Boolean(state.run && state.boot?.defaults?.queueA
 
 function sendAction(override) {
   if (!state.run) return "Send";
-  if (override === "after" || !state.steer) return "Queue after run";
+  if (override === "after" || !state.steer || pendingAttachments().length) return "Queue after run";
   if (guidance.mode !== "queued") return "Steer";
   const steer = state.boot.defaults.duringRunMode === "steer";
   return steer !== (override === "alternate") ? "Steer" : "Queue";
 }
 
 function syncDraft() {
+  syncPromptContext();
+  const length = $("prompt").value.length;
+  const limit = $("prompt").maxLength;
+  $("prompt-count").textContent = length + " / " + limit;
+  $("prompt-count").classList.toggle("near-limit", length >= limit * 0.9);
+  const countStatus = $("prompt-count-status");
+  const warning = length > limit ? `Message exceeds the ${limit} character limit.`
+    : length === limit ? `Message limit reached. ${limit} characters.`
+    : length >= limit * 0.9 ? `Message is at least 90% of the ${limit} character limit.` : "";
+  if (countStatus.textContent !== warning) countStatus.textContent = warning;
   const project = activeProject();
   const info = runtimeInfo();
   const missingModel = !providerRuntime() && vendorSelection()?.model && vendorModels().length && !$(activeRuntime() + "-model").value;
   const action = sendAction();
-  const canAlternate = state.run && state.steer && guidance.mode === "queued";
+  const canAlternate = action !== "Queue after run" && state.run && state.steer && guidance.mode === "queued";
   const enter = state.boot?.defaults.enterToSend;
   const key = enter ? "send" : "alternate";
   const verb = action === "Send" ? "send" + (info?.features.commands ? " · / for commands" : info?.steering ? " · Guidance available during turns" : "")
@@ -1031,20 +1053,21 @@ function syncDraft() {
   hint.replaceChildren();
   hint.append(el("kbd", shortcut(key)), " to " + verb);
   if (enter && canAlternate) hint.append(" · ", el("kbd", shortcut("alternate")), " " + sendAction("alternate"));
-  if (state.steer && canQueueAfterRun()) hint.append(" · ", el("kbd", shortcut("after")), " Queue after run");
+  if (state.steer && action !== "Queue after run" && canQueueAfterRun()) hint.append(" · ", el("kbd", shortcut("after")), " Queue after run");
   const blocked = !state.boot ? "Loading settings." : !project ? "Select a project first."
     : currentView.stopping ? "Stopping… Wait for the run to finish."
     : state.picking ? "Finish choosing attachments."
     : $("editing-message") ? "Finish editing your message first."
     : state.operation || (state.busy && !state.run) ? "Wait for the current operation to finish."
     : guidance.sending ? "Sending guidance…"
-    : state.run ? (!state.steer && !canQueueAfterRun() ? "Wait for the run to finish or enable follow-ups in Settings." : "")
+    : state.run ? (action === "Queue after run" && !canQueueAfterRun() ? "Wait for the run to finish or enable follow-ups in Settings." : "")
     : missingModel ? "Configure a model first." : !info?.installed ? "Runtime unavailable."
     : info.features.requiresWorkspace && !project.workspace ? "Select a workspace first."
     : providerRuntime() && (effort.saving || !(effort.data || effort.error)) ? "Waiting for model settings." : "";
   if ($("resume-run")) $("resume-run").disabled = Boolean(blocked);
-  const drafted = $("prompt").value.trim() || (!state.run && pendingAttachments().length);
-  const reason = blocked || (drafted ? "" : state.run ? "Enter a message." : "Enter a message or attach a file.");
+  const drafted = $("prompt").value.trim() || pendingAttachments().length;
+  const reason = blocked || (length > limit ? "Shorten your message to 48000 characters." : "")
+    || (drafted ? "" : state.run ? "Enter a message." : "Enter a message or attach a file.");
   const send = $("send");
   $("send-label").textContent = action;
   send.disabled = Boolean(reason);
@@ -1870,7 +1893,7 @@ function actionButton(action, sessionId, item) {
       if (quote.length + input.value.length > input.maxLength) return notice("This quote would exceed the message limit.", "warning");
       input.setRangeText(quote, 0, 0, "end");
       input.dispatchEvent(new Event("input"));
-      input.focus();
+      focusComposer();
     };
   } else if (action === "revert") {
     control.onclick = () => revertMessage(sessionId, item.eventIndex);
@@ -1897,8 +1920,54 @@ chatSize.observe($("scroll").querySelector(".chat-inner"));
 $("jump-latest").onclick = () => {
   $("scroll").scrollTop = $("scroll").scrollHeight;
   syncJump();
-  $("prompt").focus({ preventScroll: true });
+  focusComposer({ preventScroll: true });
 };
+
+let variantUndo;
+function compareVariants(sessionId, item) {
+  if (state.busy || state.operation || sessionId !== state.session?.id) return;
+  const { eventIndex, variants: { selected, count } } = item;
+  const events = state.session.events;
+  const alternatives = responseVariants(events).get(eventIndex)?.alternatives;
+  if (!alternatives || alternatives.size + 1 !== count) return notice("Reopen the chat to refresh the response list.", "warning");
+  const texts = [events[eventIndex].content ?? "", ...[...alternatives.values()].map(group => group.at(-1).event.content ?? "")];
+  const choices = texts.map((_, i) => [String(i + 1), "A" + (i + 1) + (i + 1 === selected ? " · current" : "")]);
+  const from = field("Compare from", "from", String(selected), { choices });
+  const to = field("Compare to", "to", String(selected === 1 ? 2 : selected - 1), { choices });
+  const controls = el("div", undefined, "fields");
+  controls.append(from, to);
+  const diff = el("pre", undefined, "variant-diff");
+  diff.id = "variant-diff";
+  diff.tabIndex = 0;
+  diff.ariaLabel = "Response text differences";
+  const summary = el("small", "", "muted");
+  summary.setAttribute("role", "status");
+  function refresh() {
+    const a = Number(from.querySelector("select").value);
+    const b = Number(to.querySelector("select").value);
+    const lines = responseDiff(texts[a - 1], texts[b - 1]);
+    const added = lines.filter(([sign]) => sign === "+").length;
+    const removed = lines.filter(([sign]) => sign === "-").length;
+    summary.textContent = lines.length ? `A${a} → A${b} · ${added} lines added · ${removed} removed` : "Identical response text";
+    diff.replaceChildren();
+    // Batch consecutive lines so a large pasted response stays cheap to display.
+    for (let i = 0; i < lines.length;) {
+      const sign = lines[i][0];
+      const group = [];
+      while (i < lines.length && lines[i][0] === sign) group.push(sign + " " + lines[i++][1]);
+      diff.append(el("span", group.join("\n"), sign === "+" ? "added" : sign === "-" ? "removed" : ""));
+    }
+    $("confirm").textContent = "Keep A" + b;
+  }
+  controls.onchange = refresh;
+  modal("Compare responses", "Keep", async form => {
+    const variant = Number(form.get("to"));
+    if (variant === selected) return;
+    if (state.session?.events !== events || state.operation || state.busy) throw new Error("Chat changed. Reopen the comparison.");
+    await showVariant(sessionId, eventIndex, variant, Math.sign(variant - selected), selected);
+  }, [controls, summary, diff], "Keep selects the second response for this chat. Workspace files stay unchanged.");
+  refresh();
+}
 
 function responseNavigation(sessionId, item) {
   const { selected, count } = item.variants;
@@ -1920,23 +1989,42 @@ function responseNavigation(sessionId, item) {
   indicator.setAttribute("role", "img");
   indicator.setAttribute("aria-label", `Response ${selected} of ${count}`);
   nav.append(arrow(-1, "left", "Previous response"), indicator, arrow(1, "right", "Next response"));
+  const compare = button("Compare", () => compareVariants(sessionId, item), "msg-action variant-action");
+  compare.ariaLabel = `Compare response A${selected} with other variants`;
+  compare.dataset.variantCompare = "";
+  compare.dataset.branchAction = "";
+  compare.disabled = state.busy;
+  nav.append(compare);
+  if (variantUndo?.sessionId === sessionId && variantUndo.eventIndex === item.eventIndex && variantUndo.variant === selected) {
+    const original = variantUndo.original;
+    const undo = button("Undo", () => showVariant(sessionId, item.eventIndex, original, Math.sign(original - selected)), "msg-action variant-action");
+    undo.title = "Return to A" + original;
+    undo.ariaLabel = `Undo selection of A${selected} and return to A${original}`;
+    undo.dataset.variantUndo = "";
+    undo.dataset.branchAction = "";
+    undo.disabled = state.busy;
+    nav.append(undo);
+  }
   return nav;
 }
 
-async function showVariant(sessionId, eventIndex, variant, step) {
+async function showVariant(sessionId, eventIndex, variant, step, original) {
   if (state.busy || state.session?.id !== sessionId) return;
   state.busy = true;
   state.tracking++;
   syncControls();
   try {
     const session = await request(`/api/sessions/${sessionId}/variants`, "PATCH", { eventIndex, variant });
+    variantUndo = original ? { sessionId, eventIndex, variant, original } : null;
     state.session = session;
     renderMessages(eventIndex);
     const selected = responseNode(eventIndex)?.querySelector(".response-variants span");
     if (selected && state.view === "chat") $("action-announcement").textContent = selected.ariaLabel;
     renderModel();
     renderBranchOrigin();
+    if (original) $("dialog").addEventListener("close", () => responseNode(eventIndex)?.querySelector("[data-variant-undo]")?.focus({ preventScroll: true }), { once: true });
   } catch (error) {
+    if (original) throw error;
     notice(error.message);
   } finally {
     state.busy = false;
@@ -2167,6 +2255,7 @@ function chatView(messages, status, timing, approval) {
   const view = { messages, status, timing, approval, activity: conversationActivity(), approvals: new Map(), steer: false };
   view.turns = conversationTurns(messages, el, assistantHeading);
   view.guidance = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
+    snapshotPrompt, restorePrompt, contextFiles, discardUnusedPastes,
     notice: (text, severity) => {
       if (!severity) runNotice(view, text);
       else if (view === currentView) notice(text, severity);
@@ -2226,6 +2315,7 @@ function mountConversation(session) {
   $("run-auto").value = autoDrafts.get(session?.id) ?? "";
   const view = live ?? newConversationView();
   if (old !== view) {
+    clearRecall();
     clearTimeout(announcementTimer);
     $("response-announcement").textContent = "";
     $("action-announcement").textContent = "";
@@ -2320,7 +2410,7 @@ async function focusRun(target, permissions = false) {
     if (deny) {
       deny.focus({ preventScroll: true });
       deny.closest("form").scrollIntoView({ block: "nearest" });
-    } else $("prompt").focus();
+    } else focusComposer();
   } catch (error) { notice(error.message); }
 }
 
@@ -2855,7 +2945,9 @@ function mentionRange() {
   if (end !== input.selectionEnd) return null;
   const match = /(?:^|\s)@([^\s@]{0,256})$/.exec(input.value.slice(0, end));
   if (!match) return null;
-  return { start: end - match[1].length - 1, end, query: match[1] };
+  const start = end - match[1].length - 1;
+  if (pendingContext().some(t => t.at < end && t.at + t.text.length > start)) return null;
+  return { start, end, query: match[1] };
 }
 
 function closeMentions() {
@@ -2866,7 +2958,7 @@ function closeMentions() {
   mentions.preferred = null;
   mentions.rows = [];
   $("mention-palette").hidden = true;
-  if (!slash.open) $("prompt").removeAttribute("aria-activedescendant");
+  if (!slash.open) promptEditor().removeAttribute("aria-activedescendant");
 }
 
 // Rank exact and prefix matches before substrings, then loose subsequences.
@@ -3171,7 +3263,7 @@ function insertComposerCommand(name) {
   if (prefix.length + input.value.length > input.maxLength) return notice("Shorten the draft before inserting a command.");
   input.value = prefix + input.value;
   input.dispatchEvent(new Event("input", { bubbles: true }));
-  input.focus();
+  focusComposer();
 }
 
 function paletteCommands() {
@@ -3586,28 +3678,31 @@ function renderMentionPalette(plugins, files, chats, note, preferred) {
   appendGroup("Chats", chats);
   if (note) nodes.push(el("p", note, "slash-note"));
   palette.replaceChildren(...nodes);
-  if (mentions.rows.length) $("prompt").setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
-  else $("prompt").removeAttribute("aria-activedescendant");
+  if (mentions.rows.length) promptEditor().setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
+  else promptEditor().removeAttribute("aria-activedescendant");
   palette.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
 }
 
-function updateMentions() {
+function updateMentions(explicitSearch = false) {
   const range = mentionRange();
   const projectId = state.session?.projectId ?? activeProject()?.id;
   const features = runtimeInfo()?.features;
   const sameMention = Boolean(range && mentions.range?.start === range.start);
   const previous = sameMention ? mentions.preferred ?? mentions.rows[mentions.active] : null;
+  const workspaceSearch = explicitSearch || (sameMention && mentions.workspaceSearch);
   const previousFiles = sameMention ? mentions.rows.filter(item => item.kind === "file") : [];
   closeMentions();
   if ((!features?.localTools && !features?.commands) || !range || slash.open || state.picking) return;
   const query = range.query.toLowerCase();
   const initialPlugins = features?.commands ? matchingMentionPlugins(query) : [];
-  // Workspace search needs a project and a settled run; plugins stay available while a turn runs.
-  const searchFiles = Boolean(projectId) && Boolean(features?.localTools) && !state.busy;
+  // A bare @ during a run opens plugins only. The context menu explicitly
+  // enables workspace search for this mention, including queued follow-ups.
+  const searchFiles = Boolean(projectId && features?.localTools && (!state.busy || workspaceSearch));
   if (!searchFiles && !initialPlugins.length) return;
   const palette = $("mention-palette");
   const generation = ++mentions.generation;
   const session = state.session?.id;
+  mentions.workspaceSearch = workspaceSearch;
   mentions.range = range;
   mentions.active = 0;
   if (previous) mentions.rows = [previous];
@@ -3647,20 +3742,10 @@ async function selectMention(item) {
   const original = input.value;
   closeMentions();
   if (!range || state.picking) return;
-  if (item.kind === "plugin") {
-    input.setRangeText(`@${item.id} `, range.start, range.end, "end");
-    updateCommandHint();
-    syncDraft();
-    input.focus();
-    return;
-  }
-  if (state.busy) {
-    notice("Wait for the current turn to finish before mentioning files.");
-    return;
-  }
   state.picking = true;
   syncControls();
   try {
+    if (item.kind === "plugin") return addMention(range, `@${item.id}`);
     const projectId = state.session?.projectId ?? activeProject()?.id;
     if (item.kind === "session") {
       const { messages } = await request("/api/mentions", "POST",
@@ -3688,23 +3773,15 @@ async function selectMention(item) {
           kind: "session", id: item.id, messageIndex: Number(form.get("message")),
           projectId, session: state.session?.id,
         });
-        input.setRangeText(`\n\n${excerpt}\n\n`, range.start, range.end, "end");
-        updateCommandHint();
-        input.focus();
-      }, [list], "Choose the exchange to quote. The excerpt is inserted as editable text.");
+        if (key !== composerKey() || original !== input.value) throw new Error("The draft changed. Select the excerpt again.");
+        addMention(range, `\n\n${excerpt}\n\n`, undefined, item.label);
+        $("dialog").addEventListener("close", () => focusComposer(), { once: true });
+      }, [list], "Choose the exchange to quote. Select the excerpt chip to edit its text.");
       return;
     }
     const { file } = await request("/api/mentions", "POST", { ...item, projectId, session: state.session?.id });
     if (key !== composerKey() || original !== input.value) return;
-    const attachments = pendingAttachments();
-    if (!attachments.some(({ path }) => path === file.path)) {
-      if (attachments.length >= 16) throw new Error("Attach up to 16 files or folders per message.");
-      state.attachmentDrafts.set(key, [...attachments, file]);
-    }
-    input.setRangeText(`@${item.path} `, range.start, range.end, "end");
-    updateCommandHint();
-    renderAttachmentDraft();
-    input.focus();
+    addMention(range, `@${item.path}`, file);
   } catch (error) { notice(error.message); }
   finally {
     state.picking = false;
@@ -3716,7 +3793,7 @@ function closeSlash() {
   slash.open = false;
   slash.items = [];
   $("slash-palette").hidden = true;
-  $("prompt").removeAttribute("aria-activedescendant");
+  promptEditor().removeAttribute("aria-activedescendant");
 }
 
 function updateSlash() {
@@ -3740,7 +3817,7 @@ function updateSlash() {
   slash.items = commandsFirst ? [...commands, ...skills] : [...skills, ...commands];
   slash.active = Math.max(0, slash.items.findIndex(item => item.name === previous));
   palette.replaceChildren();
-  input.removeAttribute("aria-activedescendant");
+  promptEditor().removeAttribute("aria-activedescendant");
   palette.hidden = false;
   if (!state.commands.length && state.commandsLoading) {
     palette.append(el("p", "Loading commands…", "slash-note"));
@@ -3778,7 +3855,7 @@ function updateSlash() {
     if (commandsFirst) appendSlashGroup("Commands", commands);
     appendSlashGroup("Skills", skills);
     if (!commandsFirst) appendSlashGroup("Commands", commands);
-    input.setAttribute("aria-activedescendant", "slash-option-" + slash.active);
+    promptEditor().setAttribute("aria-activedescendant", "slash-option-" + slash.active);
     palette.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
     palette.append(el("p", "Arrow keys to browse · Enter or Tab completes · Esc dismisses", "slash-note slash-foot"));
   }
@@ -3788,7 +3865,7 @@ function moveSlashActive(step) {
   if (!slash.items.length) return;
   const count = slash.items.length;
   slash.active = (slash.active + step + count) % count;
-  $("prompt").setAttribute("aria-activedescendant", `slash-option-${slash.active}`);
+  promptEditor().setAttribute("aria-activedescendant", `slash-option-${slash.active}`);
   [...$("slash-palette").querySelectorAll(".slash-item")].forEach((row, index) => {
     row.setAttribute("aria-selected", index === slash.active ? "true" : "false");
     if (index === slash.active) row.scrollIntoView({ block: "nearest" });
@@ -3800,12 +3877,13 @@ function completeSlash(command) {
   const caret = input.selectionStart ?? input.value.length;
   const before = input.value.slice(0, caret).replace(/(^|\s)\/[a-z0-9-]{0,63}(?::[a-z0-9-]{0,63})?$/i, `$1/${command.name} `);
   const after = input.value.slice(caret);
+  if (before.length + after.length > input.maxLength) return notice("This command would exceed the message limit.", "warning");
   input.value = before + after;
   input.setSelectionRange(before.length, before.length);
   closeSlash();
-  input.focus();
   syncDraft();
   updateCommandHint();
+  focusComposer();
 }
 
 function updateCommandHint() {
@@ -3924,7 +4002,6 @@ function renderChat() {
   renderBranchOrigin();
   renderSessions();
   renderSources();
-  renderAttachmentDraft();
   renderLoadedPlugins();
   renderModel();
   show("chat", { cancelRestore: false });
@@ -4096,7 +4173,7 @@ async function saveEditedMessage(sessionId, eventIndex, content, fork, form) {
   }
   if (state.session?.id === updated.id) {
     if (updated.continueSession) void runChat("", true);
-    else $("prompt").focus();
+    else focusComposer();
   }
 }
 
@@ -4115,7 +4192,7 @@ async function newChat(create = false) {
       if (state.session?.id !== session.id) return;
     } catch (error) { notice(error.message); return; }
   } else resetChat();
-  $("prompt").focus();
+  focusComposer();
 }
 
 function resetChat(previousKey = composerKey()) {
@@ -4123,8 +4200,7 @@ function resetChat(previousKey = composerKey()) {
   const openingFreshChat = previousKey === composerKey() && !state.session?.id;
   if (openingFreshChat) {
     state.draftModel = null;
-    state.attachmentDrafts.delete(previousKey);
-    state.drafts.delete(previousKey);
+    clearChatDrafts(previousKey);
     effort.drafts.delete(previousKey);
     for (const { id } of state.runtimes) vendorDrafts.delete(id + ":" + previousKey + ":0");
   } else if ($("prompt").value) {
@@ -4337,8 +4413,260 @@ function composerKey() {
   return state.session?.id ?? `draft:${activeProject()?.id ?? ""}`;
 }
 
-function pendingAttachments() {
-  return state.attachmentDrafts.get(composerKey()) ?? [];
+// Context offsets refer to the plain prompt. A picked file occupies no text,
+// while a mention carries its literal @ token through to the runtime.
+const inlinePrompt = $("pending-attachments");
+const chipTokens = new WeakMap();
+let renderedPrompt = "";
+let renderedKey;
+const pendingContext = () => state.contextDrafts.get(composerKey()) ?? [];
+// Files at a mention's leading edge must render before its text is consumed.
+const byPosition = (a, b) => a.at - b.at || a.text.length - b.text.length;
+function contextFiles(tokens) {
+  return [...new Map(tokens.filter(t => t.file).map(t => [t.file.path, t.file])).values()];
+}
+const pendingAttachments = () => contextFiles(pendingContext());
+const promptEditor = () => inlinePrompt.hidden ? $("prompt") : inlinePrompt;
+function snapshotPrompt() {
+  return { text: $("prompt").value, context: pendingContext() };
+}
+
+// Only paths created by this window and never sent are eligible. A draft can
+// move between the editor, history, a follow-up and a retry in the same turn.
+const unsentPastes = new Set();
+let discardScheduled = false;
+function discardUnusedPastes() {
+  if (!unsentPastes.size || discardScheduled) return;
+  discardScheduled = true;
+  queueMicrotask(() => {
+    discardScheduled = false;
+    const unused = new Set(unsentPastes);
+    function keep(context) {
+      for (const token of context ?? []) if (token.file) unused.delete(token.file.path);
+    }
+    for (const context of state.contextDrafts.values()) keep(context);
+    for (const drafts of promptStashes.values()) for (const draft of drafts) keep(draft.context);
+    keep(recall?.original.context);
+    for (const card of guidanceCards.values()) keep(card.draft?.context);
+    for (const view of runs.values()) keep(view.sentDraft?.context);
+    for (const failure of failedSends.values()) {
+      for (const file of failure.attachments) unused.delete(file.path);
+    }
+    for (const path of unused) {
+      unsentPastes.delete(path);
+      void request("/api/attachments/pasted-image/discard", "POST", { path }).catch(() => {
+        // The cache also expires files if cleanup is unavailable.
+      });
+    }
+  });
+}
+
+function clearChatDrafts(key) {
+  state.drafts.delete(key);
+  state.contextDrafts.delete(key);
+  promptStashes.delete(key);
+  if (recall?.key === key) clearRecall();
+  for (const failure of failedSends.values()) if (failure.key === key) removeFailure(failure);
+  guidance.clearSession(key);
+  discardUnusedPastes();
+}
+
+function setContext(tokens, key = composerKey()) {
+  const previous = state.contextDrafts.get(key);
+  if (tokens.length) state.contextDrafts.set(key, tokens);
+  else state.contextDrafts.delete(key);
+  if (unsentPastes.size && previous && previous !== tokens &&
+      previous.some(t => t.file && unsentPastes.has(t.file.path) && !tokens.some(next => next.file === t.file))) {
+    discardUnusedPastes();
+  }
+}
+
+function restorePrompt({ text, context = [] }, focus = true) {
+  $("prompt").value = text;
+  setContext(context);
+  closeMentions();
+  closeSlash();
+  renderAttachmentDraft();
+  updateSlash();
+  updateMentions();
+  updateCommandHint();
+  if (focus) focusComposer();
+}
+
+function editContext(tokens) {
+  setContext(tokens);
+  renderAttachmentDraft(false);
+  $("prompt").dispatchEvent(new Event("input"));
+  if (!codeComposer.open) focusComposer();
+}
+
+function focusComposer(options) {
+  const input = $("prompt");
+  const editor = promptEditor();
+  editor.focus(options);
+  if (editor !== inlinePrompt || document.activeElement !== inlinePrompt) return;
+  const selection = getSelection();
+  let at = input.selectionEnd;
+  for (const node of editor.childNodes) {
+    const token = chipTokens.get(node);
+    const length = token ? token.text.length : node.textContent.length;
+    if (at < length) {
+      if (token) selection.collapse(editor, [...editor.childNodes].indexOf(node));
+      else selection.collapse(node, at);
+      return;
+    }
+    at -= length;
+  }
+  selection.collapse(editor, editor.childNodes.length);
+}
+
+function renderAttachmentDraft(refresh = true) {
+  const input = $("prompt");
+  const focused = document.activeElement === promptEditor();
+  const tokens = pendingContext();
+  renderedKey = composerKey();
+  renderedPrompt = input.value;
+  inlinePrompt.replaceChildren();
+  inlinePrompt.hidden = !tokens.length;
+  input.hidden = !!tokens.length;
+  if (tokens.length) {
+    const context = { projectId: state.session?.projectId ?? activeProject()?.id };
+    let start = 0;
+    for (const token of tokens) {
+      inlinePrompt.append(input.value.slice(start, token.at));
+      const source = token.file ?? (token.excerpt ? { name: token.excerpt, kind: "session" } : { name: token.text, kind: "plugin" });
+      const chip = attachmentItem(source, context, () => {
+        if (state.picking) return;
+        const current = chipTokens.get(chip);
+        const remaining = pendingContext().filter(t => t !== current).map(t => t.at > current.at
+          ? { ...t, at: t.at - current.text.length } : t);
+        input.setRangeText("", current.at, current.at + current.text.length, "end");
+        editContext(remaining);
+        $("action-announcement").textContent = "Removed " + source.name;
+      });
+      if (token.excerpt) {
+        const expand = button(source.name, () => {
+          const current = chipTokens.get(chip);
+          input.setSelectionRange(current.at, current.at);
+          editContext(pendingContext().filter(t => t !== current));
+        }, "quiet-button attachment-name");
+        expand.ariaLabel = "Edit excerpt from " + source.name;
+        chip.title = expand.ariaLabel;
+        chip.querySelector(".attachment-name").replaceWith(expand);
+      }
+      chip.contentEditable = "false";
+      chip.dataset.kind = source.kind;
+      chipTokens.set(chip, token);
+      inlinePrompt.append(chip);
+      start = token.at + token.text.length;
+    }
+    inlinePrompt.append(input.value.slice(start));
+  }
+  if (focused) focusComposer({ preventScroll: true });
+  if (refresh) syncDraft();
+}
+
+// Keep the textarea API for slash commands, quotes and other programmatic
+// edits. Rebase intact chips around the changed range, dropping replaced mentions.
+function syncPromptContext() {
+  const value = $("prompt").value;
+  if (renderedKey !== composerKey()) return renderAttachmentDraft(false);
+  if (renderedPrompt === value && inlinePrompt.hidden === (pendingContext().length === 0)) return;
+  if (!pendingContext().length && inlinePrompt.hidden) { renderedPrompt = value; return; }
+  let left = 0, right = 0;
+  while (left < value.length && renderedPrompt[left] === value[left]) left++;
+  while (right < Math.min(value.length, renderedPrompt.length) - left &&
+    renderedPrompt.at(-1 - right) === value.at(-1 - right)) right++;
+  const delta = value.length - renderedPrompt.length;
+  const tokens = [];
+  for (const token of pendingContext()) {
+    if (token.at + token.text.length <= left) tokens.push(token);
+    else if (token.at >= renderedPrompt.length - right) tokens.push({ ...token, at: token.at + delta });
+    else if (!token.text) tokens.push({ ...token, at: left });
+  }
+  setContext(tokens);
+  renderAttachmentDraft(false);
+}
+
+const inlineBlocks = new Set(["DIV", "P", "LI", "OL", "UL", "PRE", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6"]);
+// Read only text and chips minted by this renderer, never pasted markup.
+function readInlinePrompt(edit) {
+  const selection = getSelection();
+  const input = $("prompt");
+  const tokens = [];
+  let text = "", anchor, focus;
+  function point(node, offset) {
+    if (selection.anchorNode === node && selection.anchorOffset === offset) anchor = text.length;
+    if (selection.focusNode === node && selection.focusOffset === offset) focus = text.length;
+  }
+  function visit(node) {
+    const token = chipTokens.get(node);
+    if (token) {
+      const current = { ...token, at: text.length };
+      tokens.push(current);
+      text += token.text;
+      if (edit) chipTokens.set(node, current);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      if (selection.anchorNode === node) anchor = text.length + selection.anchorOffset;
+      if (selection.focusNode === node) focus = text.length + selection.focusOffset;
+      text += node.data;
+    } else if (node.nodeName === "BR") {
+      if (node.nextSibling) text += "\n";
+    } else {
+      // Enter and IME edits can create sibling blocks. An empty block with
+      // a placeholder BR still represents a line, unlike an empty text node.
+      let previous;
+      point(node, 0);
+      node.childNodes.forEach((child, i) => {
+        if (child.nodeType === Node.TEXT_NODE && !child.data) {
+          point(child, 0);
+        } else {
+          if (previous && (inlineBlocks.has(previous.nodeName) || inlineBlocks.has(child.nodeName))) text += "\n";
+          visit(child);
+          previous = child;
+        }
+        point(node, i + 1);
+      });
+    }
+  }
+  visit(inlinePrompt);
+  if (edit) {
+    if (text.length > input.maxLength) {
+      renderAttachmentDraft();
+      return notice("Message too long. Use up to 48000 characters.", "warning");
+    }
+    renderedPrompt = input.value = text;
+    const removed = pendingContext().length - tokens.length;
+    if (removed > 0) $("action-announcement").textContent = removed === 1 ? "Context item removed" : removed + " context items removed";
+    setContext(tokens);
+  }
+  if (anchor !== undefined && focus !== undefined) {
+    const start = Math.min(anchor, focus), end = Math.max(anchor, focus);
+    if (input.selectionStart !== start || input.selectionEnd !== end) input.setSelectionRange(start, end);
+  }
+  if (edit) {
+    if (!tokens.length) renderAttachmentDraft(false);
+    input.dispatchEvent(new Event("input"));
+  }
+}
+
+inlinePrompt.oninput = () => readInlinePrompt(true);
+document.addEventListener("selectionchange", () => {
+  if (document.activeElement === inlinePrompt) readInlinePrompt(false);
+});
+
+function addMention(range, text, file, excerpt) {
+  const input = $("prompt");
+  const replacement = excerpt ? text : text + " ";
+  const delta = replacement.length - (range.end - range.start);
+  if (input.value.length + delta > input.maxLength) throw new Error("This mention would exceed the message limit.");
+  const files = pendingAttachments();
+  const duplicate = file && files.some(item => item.path === file.path);
+  if (file && !duplicate && files.length >= 16) throw new Error(attachmentLimit);
+  const tokens = pendingContext().map(t => t.at >= range.end ? { ...t, at: t.at + delta } : t);
+  if (!duplicate) tokens.push({ at: range.start, text, file, excerpt });
+  input.setRangeText(replacement, range.start, range.end, "end");
+  editContext(tokens.sort(byPosition));
 }
 
 function previewAttachment(file, context) {
@@ -4362,10 +4690,11 @@ function showBlobImage(image, blob) {
 }
 
 function attachmentItem(file, context, remove) {
-  const row = el("li", undefined, "attachment-chip");
+  const row = el(remove ? "span" : "li", undefined, "attachment-chip");
   const isArchive = /\.(?:zip|tar|gz|bz2|xz|7z|rar)$/i.test(file.name);
   const graphic = el("span", undefined, "attachment-graphic");
-  graphic.append(icon(file.kind === "folder" ? "folder" : isArchive ? "archive" : "file"));
+  const kindIcon = { plugin: "plugin", folder: "folder", session: "chat" }[file.kind];
+  graphic.append(icon(kindIcon ?? (isArchive ? "archive" : "file")));
   const label = el("span", file.name, "attachment-name");
   row.title = file.name;
   row.append(graphic, label);
@@ -4398,50 +4727,149 @@ function attachmentItem(file, context, remove) {
   return row;
 }
 
-function renderAttachmentDraft() {
-  const list = $("pending-attachments");
-  const files = pendingAttachments();
-  const context = { projectId: state.session?.projectId ?? activeProject()?.id };
-  list.replaceChildren(...files.map((file, index) => attachmentItem(file, context, () => {
-    const attachments = pendingAttachments().filter(({ id }) => id !== file.id);
-    if (attachments.length) state.attachmentDrafts.set(composerKey(), attachments);
-    else state.attachmentDrafts.delete(composerKey());
-    renderAttachmentDraft();
-    (list.querySelectorAll(".attachment-remove")[Math.min(index, attachments.length - 1)] ?? $("attach")).focus();
-  })));
-  list.hidden = !files.length;
-  syncDraft();
-}
+const attachmentLimit = "Attach up to 16 files or folders per message.";
 
-async function pickAttachments(kind) {
-  const choose = window.penguinDesktop?.chooseSources;
-  if (!choose || state.picking || state.busy || !activeProject()) return;
+async function addAttachments(read) {
+  $("attachment-menu").open = false;
+  if (state.picking || !activeProject()) return notice("Choose a project and finish the current selection first.", "warning");
+  closeSlash();
+  closeMentions();
   const key = composerKey();
   const existing = pendingAttachments();
-  state.attachmentDrafts.set(key, existing);
+  const input = $("prompt");
+  const original = input.value;
+  const at = input.selectionEnd;
+  const created = [];
+  function checkDraft() {
+    if (composerKey() !== key || input.value !== original || !sameAttachments(existing, pendingAttachments())) {
+      throw new Error("Draft changed. Add the attachments again.");
+    }
+  }
   state.picking = true;
-  $("attachment-menu").open = false;
   syncControls();
   try {
-    const paths = await choose(kind, true, activeProject()?.workspace);
-    if (!paths?.length) return;
-    const picked = [...new Set(paths)].filter((path) => !existing.some((file) => file.path === path));
-    if (!picked.length) return;
-    const { attachments } = await request("/api/attachments", "POST", {
-      attachments: [...existing, ...picked.map((path) => ({ kind, path }))],
-    });
-    if (state.attachmentDrafts.get(key) === existing) {
-      state.attachmentDrafts.set(key, attachments);
-    }
-    if (composerKey() === key) renderAttachmentDraft();
+    const sources = await read({ existing, created, checkDraft });
+    checkDraft();
+    if (!sources.length) return;
+    const picked = [...new Map(sources.map(file => [file.path, file])).values()]
+      .filter(file => !existing.some(old => old.path === file.path));
+    if (existing.length + picked.length > 16) throw new Error(attachmentLimit);
+    if (!picked.length) throw new Error("Already attached.");
+    const { attachments } = await request("/api/attachments", "POST", { attachments: [...existing, ...picked] });
+    checkDraft();
+    const added = attachments.filter(file => !existing.some(old => old.path === file.path));
+    if (!added.length) throw new Error("Already attached.");
+    clearRecall();
+    setContext([...pendingContext(), ...added.map(file => ({ at, file, text: "" }))].sort(byPosition));
+    renderAttachmentDraft();
+    const name = added.length === 1 ? added[0].name : added.length + " items";
+    notice(`Attached ${name} · ${attachments.length}/16`, "success");
   } catch (error) { notice(error.message); }
   finally {
+    for (const file of created) unsentPastes.add(file.path);
+    if (created.length) discardUnusedPastes();
     state.picking = false;
     syncControls();
-    if (composerKey() === key) $("attach").focus();
-    if (state.attachmentDrafts.get(key)?.length === 0) state.attachmentDrafts.delete(key);
+    if (composerKey() === key) focusComposer();
   }
 }
+
+function pickAttachments(kind) {
+  const choose = window.penguinDesktop?.chooseSources;
+  if (!choose) return;
+  return addAttachments(async () => (await choose(kind, true, activeProject().workspace) ?? []).map(path => ({ kind, path })));
+}
+
+async function clipboardImage({ existing, created }) {
+  if (existing.length >= 16) throw new Error(attachmentLimit);
+  const result = await window.penguinDesktop?.readClipboardImage?.();
+  if (!result?.attachment) throw new Error(result?.error || "No image available. Paste an image directly into the message.");
+  created.push(result.attachment);
+  return [result.attachment];
+}
+
+async function transferredSources(files, { existing, created, checkDraft }) {
+  const paths = new Set(existing.map(file => file.path));
+  const items = [];
+  for (const file of files) {
+    checkDraft();
+    const desktop = window.penguinDesktop;
+    const path = desktop?.getPathForFile?.(file) ?? desktop?.getPathsForFiles?.([file])?.[0];
+    if (path && paths.has(path)) continue;
+    if (existing.length + items.length >= 16) throw new Error(attachmentLimit);
+    if (path) {
+      paths.add(path);
+      items.push({ path });
+      continue;
+    }
+    if (!file.type.startsWith("image/")) throw new Error("Use the desktop app to attach local files and folders.");
+    if (file.size > 10 * 1024 * 1024) throw new Error("Paste an image up to 10 MiB.");
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("Could not read the image."));
+      reader.readAsDataURL(file);
+    });
+    checkDraft();
+    const { attachment } = await request("/api/attachments/pasted-image", "POST", { dataUrl });
+    created.push(attachment);
+    items.push(attachment);
+  }
+  if (!items.length && files.length) throw new Error("Already attached.");
+  return items;
+}
+
+const composer = $("composer");
+composer.addEventListener("dragover", event => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "copy";
+  composer.classList.add("drag-over");
+});
+composer.addEventListener("dragleave", event => {
+  if (!composer.contains(event.relatedTarget)) composer.classList.remove("drag-over");
+});
+composer.addEventListener("drop", event => {
+  composer.classList.remove("drag-over");
+  const files = Array.from(event.dataTransfer.files ?? []);
+  if (!files.length && !event.dataTransfer.types?.includes("Files")) return;
+  event.preventDefault();
+  if (!files.length) return notice("Could not read the dropped files.", "warning");
+  void addAttachments(selection => transferredSources(files, selection));
+});
+
+function multilineCode(text) {
+  const lines = text.trim().split("\n");
+  if (lines.length < 2) return false;
+  const syntax = /^\s*(?:import |export |(?:async )?(?:def|function) |class |(?:const|let|var) |#include |#!|SELECT |CREATE TABLE |<\/?[a-z]+[ >]|[\[{]\s*$)|(?:[;{}]|=>)\s*$/i;
+  const statement = /^\s*(?:[\w.]+\s*(?:\(|=(?!=))|(?:return|echo|print|from|git|npm|sudo)\s)/;
+  return lines.some(line => syntax.test(line)) || lines.filter(line => statement.test(line)).length >= 2;
+}
+
+composer.addEventListener("paste", event => {
+  if (![inlinePrompt, $("prompt")].includes(event.target) || !event.clipboardData) return;
+  const files = Array.from(event.clipboardData.files ?? []);
+  if (files.length) {
+    event.preventDefault();
+    const desktop = window.penguinDesktop;
+    if (files.length === 1 && files[0].type.startsWith("image/") && desktop?.readClipboardImage && !desktop.getPathForFile?.(files[0])) {
+      void addAttachments(clipboardImage);
+    } else void addAttachments(selection => transferredSources(files, selection));
+    return;
+  }
+  const text = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+  const input = $("prompt");
+  if (!text && window.penguinDesktop?.readClipboardImage && Array.from(event.clipboardData.types ?? []).some(type => type.startsWith("image/"))) {
+    event.preventDefault();
+    void addAttachments(clipboardImage);
+  } else if (!codeComposer.open && multilineCode(text) && !text.trim().startsWith("```")) {
+    event.preventDefault();
+    openCodeComposer({ initialCode: text });
+  } else if (text.length + input.value.length - (input.selectionEnd - input.selectionStart) > input.maxLength) {
+    event.preventDefault();
+    notice("Paste would exceed the 48000 character message limit.", "warning");
+  }
+});
 
 function sourceList(sources, empty, remove) {
   if (!sources.length) return el("p", empty, "empty-row");
@@ -6019,7 +6447,7 @@ function renderAgents() {
   if (!running.length && !state.agentHistory.length) {
     $("agent-history").append(statePanel("empty", "No delegated tasks yet",
       "Delegated tasks appear here as your chats run.",
-      "Start a chat", () => { show("chat"); $("prompt").focus(); }, { id: "agents-empty" }));
+      "Start a chat", () => { show("chat"); focusComposer(); }, { id: "agents-empty" }));
   }
 }
 
@@ -6279,7 +6707,8 @@ inbox.addEventListener("close", () => {
   // Native dialog focus restoration fails if the last decision hid the opener.
   if (document.activeElement !== document.body) return;
   if (!$("approval-inbox-open").hidden) $("approval-inbox-open").focus();
-  else (state.view === "chat" ? $("prompt") : $("run-cockpit-open")).focus();
+  else if (state.view === "chat") focusComposer();
+  else $("run-cockpit-open").focus();
 });
 
 function approvalPanels(view, id) {
@@ -6421,7 +6850,7 @@ function approve(data, view, expired, inInbox = false) {
     } finally {
       deciding.delete(data.id);
       if (returnToPrompt && view === currentView && state.view === "chat" && document.activeElement === document.body &&
-          !document.querySelector("dialog[open], :popover-open")) $("prompt").focus({ preventScroll: true });
+          !document.querySelector("dialog[open], :popover-open")) focusComposer({ preventScroll: true });
     }
   }
   const deny = button(input || elicitation ? "Decline" : "Deny", () => decide(false, false));
@@ -6911,6 +7340,7 @@ $("permission-picker").addEventListener("toggle", () => {
 function renderPermission() {
   const active = activePermissionPreset();
   const picker = $("permission-picker");
+  picker.firstElementChild.setAttribute("aria-keyshortcuts", ariaShortcut("cycle"));
   const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
   $("permission-label").textContent = label;
   picker.firstElementChild.setAttribute("aria-label", "Permissions for this chat: " + label);
@@ -7016,7 +7446,7 @@ $("run-auto").onkeydown = event => {
     event.preventDefault();
     if ($("run-auto").reportValidity()) {
       $("model-picker").open = false;
-      $("prompt").focus();
+      focusComposer();
     }
   }
 };
@@ -7088,11 +7518,12 @@ function sameAttachments(left, right) {
 
 function removeFailure(failure) {
   failedSends.delete(failure.id);
+  discardUnusedPastes();
   failure.node.remove();
   $("empty").hidden = Boolean($("messages").childElementCount);
 }
 
-function failedSend(key, id, prompt, attachments, error) {
+function failedSend(key, id, prompt, attachments, error, draft) {
   const node = el("article", undefined, "message user send-failure");
   const failure = { key, id, prompt, attachments, node };
   failedSends.set(id, failure);
@@ -7107,15 +7538,12 @@ function failedSend(key, id, prompt, attachments, error) {
       return;
     }
     if (action !== "discard" || (sameText && sameFiles)) {
-      input.value = action === "discard" ? "" : prompt;
-      if (action !== "discard" && attachments.length) state.attachmentDrafts.set(targetKey, attachments);
-      else state.attachmentDrafts.delete(targetKey);
-      renderAttachmentDraft();
+      restorePrompt(action === "discard" ? { text: "" } : draft, false);
       input.dispatchEvent(new Event("input"));
     }
     removeFailure(failure);
     if ($("alert").firstElementChild.textContent === error) $("alert").hidden = true;
-    input.focus();
+    focusComposer();
     if (action === "retry") submitDraft();
   }
   const actions = el("div", undefined, "row-actions");
@@ -7140,7 +7568,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     return notice("Finish editing your message first.", "warning");
   }
   const owner = currentView;
-  const initialDraft = $("prompt").value;
+  const initialDraft = snapshotPrompt();
   const requestedPreset = activePermissionPreset();
   if (permissionSave) await permissionSave;
   await modelSave;
@@ -7150,7 +7578,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     followUp?.restore?.();
     return;
   }
-  if (!continueSession && !followUp && initialDraft !== $("prompt").value) {
+  if (!continueSession && !followUp && (initialDraft.text !== $("prompt").value || !sameAttachments(contextFiles(initialDraft.context), pendingAttachments()))) {
     return notice("The draft changed while settings were saving. Review it before sending.", "warning");
   }
   const projectId = state.session?.projectId ?? activeProject()?.id;
@@ -7208,19 +7636,24 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     runtimeSelection = { provider: options.provider, model: options.model, effort: reasoning };
   const permission = full ? "full-access" : requestedPreset;
   const confirmFullAccess = confirmed === true || state.permissionConfirmedFullAccess === true;
-  const attachments = continueSession || followUp ? [] : pendingAttachments();
+  const draft = followUp?.draft ?? { ...initialDraft, text: initialDraft.text || prompt };
+  const attachments = continueSession ? [] : contextFiles(draft.context);
   let draftKey = composerKey();
-  const acceptAttachments = () => {
-    if (!attachments.length) return;
-    state.attachmentDrafts.delete(draftKey);
-    if (visible()) renderAttachmentDraft();
-  };
   const inheritDraft = () => {
     const key = view.sessionId;
     if (!key || key === draftKey) return;
-    const draft = state.attachmentDrafts.get(draftKey);
-    if (draft) state.attachmentDrafts.set(key, draft);
-    state.attachmentDrafts.delete(draftKey);
+    const stashes = promptStashes.get(draftKey);
+    if (stashes) {
+      promptStashes.set(key, stashes);
+      promptStashes.delete(draftKey);
+    }
+    const context = state.contextDrafts.get(draftKey);
+    if (context) state.contextDrafts.set(key, context);
+    if (state.drafts.has(draftKey)) {
+      state.drafts.set(key, state.drafts.get(draftKey));
+      state.drafts.delete(draftKey);
+    }
+    state.contextDrafts.delete(draftKey);
     for (const failure of failedSends.values()) if (failure.key === draftKey) failure.key = key;
     draftKey = key;
   };
@@ -7240,6 +7673,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     anchor.after(preview);
   }
   followUp?.commit?.();
+  view.sentDraft = continueSession ? null : draft;
   let optimistic;
   if (!continueSession) {
     for (const failure of failedSends.values()) {
@@ -7319,9 +7753,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   status.textContent = regenerating ? "Regenerating…" : "Starting…";
   status.dataset.state = "active";
   if (!continueSession && !followUp) {
-    $("prompt").value = "";
-    closeSlash();
-    updateCommandHint();
+    restorePrompt({ text: "" }, false);
   }
   $("empty").hidden = true;
   syncControls();
@@ -7707,7 +8139,6 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           if (!data.guidance?.id) {
             optimistic?.remove();
             sent = true;
-            acceptAttachments();
           }
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
@@ -7957,7 +8388,6 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           (attachments.length ? sameAttachments(item.attachments ?? [], attachments) : item.content === prompt))) {
           optimistic?.remove();
           sent = true;
-          acceptAttachments();
         }
         if (visible()) {
           const scroll = $("scroll");
@@ -7975,7 +8405,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       }
       if (state.view === "agents") await refreshAgents();
     } catch (error) { report(error.message); }
+    if (sent || view.completed || view.recover) {
+      for (const file of attachments) unsentPastes.delete(file.path);
+    }
     runs.delete(view.id ?? requestId);
+    discardUnusedPastes();
     view.running = view.reconnecting = false;
     if (!view.recover) void restoreRuns();
     view.stopping = false;
@@ -7987,10 +8421,16 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     });
     guidance.end(stopped);
     optimistic?.remove();
-    if (!sent && !continueSession && !view.recover && !deletingRun && !view.completed && !prompt.startsWith("/")) {
-      if (!stopped) failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.");
-      if (visible() && !$("prompt").value) $("prompt").value = prompt;
-      else if (!visible() && !state.drafts.has(draftKey)) state.drafts.set(draftKey, prompt);
+    if (!sent && !continueSession && !view.recover && !deletingRun && !view.completed && (attachments.length || !prompt.startsWith("/"))) {
+      const occupied = state.contextDrafts.has(draftKey) || (visible() ? $("prompt").value : state.drafts.has(draftKey));
+      if (!stopped || (occupied && draft.context.length)) {
+        failedSend(draftKey, requestId, prompt, attachments, view.error || "Delivery could not be confirmed. Check the chat before retrying.", draft);
+      }
+      if (!occupied && visible()) restorePrompt(draft, false);
+      else if (!occupied) {
+        state.drafts.set(draftKey, draft.text);
+        setContext(draft.context, draftKey);
+      }
     }
     if (view.recover) {
       if (visible()) state.busy = false;
@@ -8036,7 +8476,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
 function runFollowUp(view) {
   const next = view.guidance.peekFollowUp(view.sessionId);
   if (next) void runChat(next.text, false, undefined, false, {
-    id: next.id,
+    id: next.id, draft: next.draft,
     commit: () => view.guidance.commitFollowUp(next.id),
     restore: () => view.guidance.failFollowUps(view.sessionId, false, "Could not start follow-up"),
   });
@@ -8111,7 +8551,7 @@ $("breadcrumb-tab").onclick = () => $("tab-" + workbench.route.workbenchTab)?.fo
 $("workbench-back").onclick = () => {
   $("workbench-close").click();
   if (state.view !== "chat") show("chat");
-  $("prompt").focus();
+  focusComposer();
 };
 for (const item of $("sidebar").querySelectorAll("nav button[data-view]")) {
   item.ariaLabel = item.title = item.querySelector("span:last-of-type").textContent;
@@ -8238,7 +8678,7 @@ function closeCodeComposer(keepRaw = true, focusPrompt = true) {
   const dismissedAt = keepRaw && codeComposer.fromBackticks ? codeComposer.replaceStart : null;
   resetCodeComposer();
   codeComposer.dismissedAt = dismissedAt;
-  if (focusPrompt) $("prompt").focus();
+  if (focusPrompt) focusComposer();
 }
 
 function safeFenceFor(code) {
@@ -8259,14 +8699,18 @@ function insertCodeBlock() {
   const suffix = after && !after.startsWith("\n") ? "\n" : after ? "" : "\n";
   const body = rawCode.endsWith("\n") ? rawCode.slice(0, -1) : rawCode;
   const snippet = `${prefix}${fence}${lang}\n${body}\n${fence}${suffix}`;
+  if (input.value.length + snippet.length - (end - start) > input.maxLength) {
+    return notice("This code block would exceed the 48000 character message limit.", "warning");
+  }
   resetCodeComposer();
   input.setRangeText(snippet, start, end, "end");
   syncDraft();
   updateCommandHint();
-  input.focus();
+  focusComposer();
 }
 
 $("prompt").oninput = () => {
+  clearRecall();
   if (codeComposer.dismissedAt !== null && $("prompt").value.slice(codeComposer.dismissedAt, codeComposer.dismissedAt + 3) !== "```") {
     codeComposer.dismissedAt = null;
   }
@@ -8343,6 +8787,19 @@ $("delete-project").onclick = () => {
   const project = activeProject();
   modal("Delete project?", "Delete project", () => changeProject(`/api/projects/${project.id}`, "DELETE"), [],
     `Remove “${project.name}” from the project list. Its source files, notes and conversations remain on disk.`);
+};
+$("attach-image").onclick = () => void addAttachments(clipboardImage);
+$("attach-mention").onclick = () => {
+  $("attachment-menu").open = false;
+  const input = $("prompt");
+  const prefix = input.selectionStart && !/\s/.test(input.value[input.selectionStart - 1]) ? " @" : "@";
+  if (input.value.length + prefix.length > input.maxLength) return notice("Shorten the message before adding context.", "warning");
+  input.setRangeText(prefix, input.selectionStart, input.selectionEnd, "end");
+  syncDraft();
+  updateSlash();
+  updateCommandHint();
+  updateMentions(true);
+  focusComposer();
 };
 $("attach").onclick = () => void pickAttachments("file");
 $("attach-folder").onclick = () => void pickAttachments("folder");
@@ -8501,6 +8958,7 @@ function submitDraft(override) {
   closeMentions();
   resetCodeComposer();
   const prompt = $("prompt").value.trim();
+  clearRecall();
   const action = sendAction(override);
   if (action === "Queue after run") guidance.queueAfterRun(state.session.id, prompt);
   else if (action === "Send") void runChat(prompt);
@@ -8657,12 +9115,12 @@ document.addEventListener("keydown", (event) => {
     }
     if (slash.open) {
       closeSlash();
-      $("prompt").focus();
+      focusComposer();
       return;
     }
     if (mentions.range) {
       closeMentions();
-      $("prompt").focus();
+      focusComposer();
       return;
     }
   }
@@ -8676,18 +9134,193 @@ document.addEventListener("keydown", (event) => {
     $("workbench-close").click();
     return;
   }
+  if (matchesKey(event, "interrupt") && escapeInterrupt.checked && state.run && event.target === promptEditor()) {
+    event.preventDefault();
+    if (!event.repeat && !$("stop").disabled) $("stop").click();
+    return;
+  }
   if (matchesKey(event, "newChat")) { event.preventDefault(); if (!event.repeat) void newChat(true); }
   if (matchesKey(event, "search")) {
     event.preventDefault();
     if (!event.repeat) openCommandPalette();
   }
 });
+// Stashes stay in this window. Saved history comes from the current chat,
+// so restoring a prompt never silently shares files across projects.
+const promptStashes = new Map();
+let recall;
+function clearRecall() {
+  if (!recall) return;
+  recall = null;
+  discardUnusedPastes();
+}
+function stashPrompt(draft) {
+  const key = composerKey();
+  const items = promptStashes.get(key) ?? [];
+  promptStashes.set(key, [{ ...draft, stashed: true }, ...items].slice(0, 20));
+  if (items.length >= 20) discardUnusedPastes();
+}
+
+function promptHistory() {
+  const items = [...(promptStashes.get(composerKey()) ?? [])];
+  if (currentView.running && currentView.sentDraft) items.push(currentView.sentDraft);
+  const timeline = state.session?.timeline ?? state.session?.events ?? [];
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    const item = timeline[i];
+    if (item.role !== "user" || item.reverted || (!item.content && !item.attachments?.length)) continue;
+    const text = item.content ?? "";
+    items.push({ text, context: (item.attachments ?? []).map(file => ({ file, text: "", at: text.length })) });
+  }
+  return items;
+}
+
+function recallPrompt(direction) {
+  const input = $("prompt");
+  if (input.selectionStart !== input.selectionEnd || state.picking || codeComposer.open) return false;
+  if (direction < 0 && input.value.slice(0, input.selectionStart).includes("\n")) return false;
+  if (direction > 0 && input.value.slice(input.selectionEnd).includes("\n")) return false;
+  if (recall?.key !== composerKey()) clearRecall();
+  if (!recall) {
+    if (direction > 0) return false;
+    const items = promptHistory();
+    if (!items.length) return false;
+    recall = { key: composerKey(), original: snapshotPrompt(), items, index: -1 };
+  }
+  const index = Math.max(-1, Math.min(recall.items.length - 1, recall.index - direction));
+  const next = index < 0 ? recall.original : recall.items[index];
+  recall.index = index;
+  restorePrompt(next);
+  if (index < 0) clearRecall();
+  return true;
+}
+
+function openPromptHistory() {
+  if (state.picking || codeComposer.open) return notice("Finish inserting code or context first.", "warning");
+  closeMentions();
+  closeSlash();
+  const key = composerKey();
+  const items = promptHistory();
+  const search = el("input");
+  search.id = "prompt-history-search";
+  search.type = "search";
+  search.placeholder = "Search prompts and attachments";
+  search.ariaLabel = search.placeholder;
+  const list = el("select");
+  list.id = "prompt-history-list";
+  list.size = 6;
+  list.ariaLabel = "Prompts in this chat";
+  const preview = el("pre", "", "prompt-preview");
+  preview.id = "prompt-history-preview";
+  preview.setAttribute("aria-live", "polite");
+  preview.setAttribute("aria-atomic", "true");
+  search.setAttribute("aria-controls", list.id + " " + preview.id);
+  list.setAttribute("aria-controls", preview.id);
+  const describe = item => [item.text, ...contextFiles(item.context).map(file => file.name)].filter(Boolean).join("\n");
+  function update() {
+    const item = items[list.value];
+    preview.textContent = item ? describe(item) : items.length ? "No matching prompts." : "No messages or stashes in this chat yet.";
+  }
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    list.replaceChildren();
+    items.forEach((item, index) => {
+      const text = describe(item);
+      if (text.toLowerCase().includes(query)) list.add(new Option((item.stashed ? "Stashed · " : "") + text.slice(0, 160), String(index)));
+    });
+    list.selectedIndex = list.options.length ? 0 : -1;
+    update();
+  }
+  search.oninput = filter;
+  search.onkeydown = event => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    list.selectedIndex = Math.min(list.length - 1, Math.max(0, list.selectedIndex + (event.key === "ArrowDown" ? 1 : -1)));
+    update();
+  };
+  list.onchange = update;
+  list.ondblclick = () => $("dialog-form").requestSubmit();
+  filter();
+  modal("Prompt history", "Restore prompt", () => {
+    const item = items[list.value];
+    if (!item) throw new Error("Choose a prompt first.");
+    if (composerKey() !== key) throw new Error("Chat changed. Reopen prompt history.");
+    const current = snapshotPrompt();
+    if (current.text || current.context.length) stashPrompt(current);
+    clearRecall();
+    restorePrompt(item, false);
+    $("dialog").addEventListener("close", () => focusComposer(), { once: true });
+  }, [search, list, preview], "Restoring a prompt stashes your current draft in this window.");
+  search.focus();
+}
+
+$("prompt-history").onclick = openPromptHistory;
+for (const editor of [inlinePrompt, $("prompt")]) {
+  editor.setAttribute("aria-keyshortcuts", ["cycle", "history", "stash"].map(ariaShortcut).join(" "));
+}
+const escapeInterrupt = $("escape-interrupt");
+try { escapeInterrupt.checked = localStorage.getItem("penguin.escapeInterrupt") === "true"; } catch { /* Private window. */ }
+escapeInterrupt.onchange = () => {
+  try { localStorage.setItem("penguin.escapeInterrupt", String(escapeInterrupt.checked)); }
+  catch { notice("Escape preference applies only in this window.", "warning"); }
+};
+
+async function cyclePermission() {
+  const owner = currentView;
+  const runtime = activeRuntime();
+  // An earlier shortcut may start another save before this one resumes.
+  while (permissionSave && !state.busy && !state.operation) {
+    const preset = activePermissionPreset();
+    await permissionSave;
+    if (owner !== currentView || state.view !== "chat" || runtime !== activeRuntime() || $("dialog").open) return;
+    if (!permissionSave && preset !== activePermissionPreset()) return;
+  }
+  const options = [...$("permission-mode").querySelectorAll("[data-permission]")];
+  const next = options[(options.findIndex(option => option.ariaPressed === "true") + 1) % options.length];
+  if (!next || next.disabled || state.busy || state.operation) {
+    return notice(state.run ? "Permissions are locked until the run ends." : "Wait for the current operation to finish.", "warning");
+  }
+  // Delegate to the picker so Full Access follows the same confirmation flow.
+  next.click();
+  if ($("dialog").open) {
+    $("dialog").addEventListener("close", () => focusComposer(), { once: true });
+  } else {
+    focusComposer();
+    $("action-announcement").textContent = "Permissions · " + $("permission-label").textContent;
+  }
+}
+
 let composing = false;
 document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });
-$("prompt").addEventListener("keydown", (event) => {
+for (const editor of [inlinePrompt, $("prompt")]) editor.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.target !== editor) return;
   if (composing || event.isComposing || event.keyCode === 229 || (event.shiftKey && event.key === "Enter")) return;
   if (event.key === "Enter" && (event.altKey || event.ctrlKey || event.metaKey)) return;
+  const cycle = !mentions.range && !slash.open && matchesKey(event, "cycle");
+  if (cycle || matchesKey(event, "history") || matchesKey(event, "stash")) {
+    if (event.repeat || state.picking || codeComposer.open) return;
+    event.preventDefault();
+    closeMentions();
+    closeSlash();
+    if (cycle) return cyclePermission();
+    if (matchesKey(event, "history")) return openPromptHistory();
+    const draft = snapshotPrompt();
+    clearRecall();
+    if (draft.text || draft.context.length) {
+      stashPrompt(draft);
+      restorePrompt({ text: "" });
+      notice("Draft stashed. Press " + shortcut("stash") + " in an empty composer to restore it.", "success");
+    } else {
+      const item = promptStashes.get(composerKey())?.shift();
+      if (item) restorePrompt(item);
+      else notice("No stashed prompts in this chat.", "info");
+    }
+    return;
+  }
+  if (!mentions.range && !slash.open && (matchesKey(event, "older") || matchesKey(event, "newer"))) {
+    if (recallPrompt(event.key === "ArrowUp" ? -1 : 1)) event.preventDefault();
+    return;
+  }
   if (mentions.range) {
     if (event.key === "Escape") { event.preventDefault(); closeMentions(); return; }
     if (event.key === "Enter" || event.key === "Tab") {
@@ -8703,7 +9336,7 @@ $("prompt").addEventListener("keydown", (event) => {
       if (!count) return;
       mentions.preferred = null;
       mentions.active = (mentions.active + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
-      $("prompt").setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
+      promptEditor().setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
       [...$("mention-palette").querySelectorAll(".mention-item")].forEach((row, index) => {
         row.setAttribute("aria-selected", String(index === mentions.active));
         if (index === mentions.active) row.scrollIntoView({ block: "nearest" });
@@ -8732,7 +9365,7 @@ document.addEventListener("keydown", (event) => {
   const override = matchesKey(event, "after") ? "after" : matchesKey(event, "alternate") ? "alternate" : null;
   if (!override && (!matchesKey(event, "send") || !state.boot?.defaults.enterToSend)) return;
   const target = event.target instanceof Element ? event.target : document.activeElement;
-  const inPrompt = target === $("prompt");
+  const inPrompt = target === $("prompt") || target === inlinePrompt;
   if (document.querySelector("dialog[open], details.session-menu[open], details.artifact-menu[open], [role=dialog]:not([hidden])") ||
       transientMenus.some(menu => menu.open) || $("sidebar").classList.contains("open")) return;
   if (!inPrompt && (target.isContentEditable || target.closest(
@@ -8763,7 +9396,7 @@ document.addEventListener("click", (event) => {
 });
 
 const threads = mountThreads({ $, el, button, icon, field, modal, request, notice, state, activeProject, openSession,
-  refreshSessions, renderSessions, resetChat, runtimeLogo, runtimeNames, usageTable, tokenUsageTable, formatDuration });
+  refreshSessions, renderSessions, resetChat, clearChatDrafts, runtimeLogo, runtimeNames, usageTable, tokenUsageTable, formatDuration });
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
@@ -8804,8 +9437,8 @@ const workbench = mountWorkbench({ $, el, button, statePanel, icon, request, hlj
       }
       input.value = combined;
       input.dispatchEvent(new Event("input"));
-      input.focus();
       input.setSelectionRange(input.value.length - prompt.length, input.value.length - prompt.length);
+      focusComposer();
       notice("Review the proposed fix prompt and any existing draft or attachments before sending.", "info");
     },
   },
@@ -9701,7 +10334,7 @@ $("onboarding-checklist-reopen").onclick = () => {
 $("empty-setup-model").onclick = $("composer-setup-model").onclick = () => openOnboardingProviderDialog();
 $("empty-start-chat").onclick = () => {
   show("chat");
-  $("prompt").focus();
+  focusComposer();
 };
 $("empty-open-project").onclick = event => {
   event.stopPropagation();

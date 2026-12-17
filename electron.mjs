@@ -10,8 +10,8 @@ import { fileURLToPath } from "node:url";
 import {
   BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
   isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences,
-  storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
-  updateProviderProfile,
+  storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, PASTED_IMAGE_LIMITS, PastedImageError, performFileAction,
+  pngDimensions, savePastedImage, startDesktop, updateModelPreferences, updateProviderProfile,
 } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
@@ -1159,6 +1159,40 @@ else {
     ipcMain.handle("copy-code", (event, text) => {
       if (fromWindow(event) && typeof text === "string" && text.length <= 8 * 1024 * 1024) clipboard.writeText(text);
     });
+    // Paste a screenshot: the clipboard's PNG is stored as a new private file
+    // (src/desktop/pasted-images.ts), which checks its size and pixel count from
+    // the header. The renderer gets an attachment for POST /api/run, never raw
+    // bytes or a path of its choosing. getType() may decode the image on this
+    // thread and reports no size beforehand, so one read runs at a time with a
+    // pause after it: holding Ctrl+V cannot keep the main process busy.
+    let clipboardReading = false;
+    let clipboardReadyAt = 0;
+    ipcMain.handle("clipboard:read-image", async (event) => {
+      if (!fromWindow(event)) return { ok: false, code: "untrusted_sender", error: "Untrusted sender." };
+      if (clipboardReading || performance.now() < clipboardReadyAt) {
+        return { ok: false, code: "busy", error: "Still adding the previous image. Try again in a moment." };
+      }
+      clipboardReading = true;
+      try {
+        const item = (await clipboard.read()).find(({ types }) => types.includes("image/png"));
+        if (!item) return { ok: false, code: "empty", error: "The clipboard has no image." };
+        const blob = await item.getType("image/png");
+        if (blob.size > PASTED_IMAGE_LIMITS.maxBytes) {
+          return { ok: false, code: "too_large", error: "Pasted images can be up to 10 MiB." };
+        }
+        const bytes = Buffer.from(await blob.arrayBuffer());
+        const stored = await savePastedImage(bytes);
+        return { ok: true, attachment: { name: stored.name, path: stored.path, kind: "file" }, mimeType: stored.mimeType,
+          size: stored.size, ...pngDimensions(bytes) };
+      } catch (error) {
+        if (error instanceof PastedImageError) return { ok: false, code: error.code, error: error.message };
+        return { ok: false, code: "storage", error: "The pasted image could not be stored." };
+      } finally {
+        clipboardReading = false;
+        clipboardReadyAt = performance.now() + 500;
+      }
+    });
+    ipcMain.handle("clipboard:has-image", (event) => fromWindow(event) && clipboard.has("image/png"));
     ipcMain.handle("choose-workspace", async (event) => {
       if (!fromWindow(event)) return;
       const selection = await dialog.showOpenDialog(window, {
