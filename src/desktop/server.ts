@@ -73,7 +73,8 @@ import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, git
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
-import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, profileAdapter, refreshProviderModelList, type ProviderProfile } from "./providers.js";
+import { desktopModelDetails, desktopModelPrice, desktopPrices, desktopReasoningDefault, desktopReasoningMetadata, desktopReasoningOptions, desktopReasoningSource,
+  desktopTarget, disabledModelState, modelEnabled, ModelSettingsError, offeredPreferences, profileAdapter, refreshProviderModelList, type ProviderProfile, type Selection } from "./providers.js";
 import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
 import { handleSidechatRoute } from "./sidechat-api.js";
@@ -442,6 +443,27 @@ function desktopChatSettings(events: Session["events"], prefs: DesktopPreference
   return saved;
 }
 
+/** Refuse a new choice of a disabled model with a reason, before the generic "not in the list" check. */
+function assertModelEnabled(prefs: DesktopPreferences, provider: unknown, model: unknown): void {
+  const profile = prefs.providers?.find(({ id }) => id === provider);
+  if (profile && typeof model === "string" && profile.models.includes(model) && !modelEnabled(profile, model)) {
+    throw new RequestError(409, "This model is disabled. Enable it in the model settings or choose another model.", "model_disabled", { provider: profile.id, model });
+  }
+}
+
+/** Saved default and fallbacks an update had to change because their model was removed or disabled. */
+function selectionChanges(before: Selection | undefined, after: Selection | undefined) {
+  const pair = (selection: Selection | undefined) => selection?.provider && selection.model
+    ? { provider: selection.provider, model: selection.model } : null;
+  const from = pair(before);
+  const to = pair(after);
+  const removed = (before?.fallbacks ?? []).filter((item) =>
+    !(after?.fallbacks ?? []).some(({ provider, model }) => provider === item.provider && model === item.model));
+  const changed = from && (from.provider !== to?.provider || from.model !== to?.model);
+  return changed || removed.length
+    ? { ...(changed ? { default: { from, to } } : {}), ...(removed.length ? { removedFallbacks: removed } : {}) } : undefined;
+}
+
 interface DesktopProject { id: string; name: string; workspace: string | null; sources: SourceReference[] }
 
 /** A trust folder from a request: absolute, no `..`, and (when granting) an existing folder. */
@@ -452,6 +474,12 @@ async function normalizeTrustTarget(value: unknown, mustExist = true): Promise<s
 
 function trustError(error: unknown): unknown {
   return error instanceof ConfigError ? new RequestError(400, error.message, "invalid_path") : error;
+}
+
+/** Rejected model settings are a client error naming the field; anything else stays an internal error. */
+function modelSettingsError(error: unknown): unknown {
+  return error instanceof ModelSettingsError
+    ? new RequestError(400, error.message, "invalid_parameter", { parameter: error.field }) : error;
 }
 
 /** Server-side deadlines for host and runtime calls that can hang (desktop shell handlers, CLI probes). */
@@ -926,6 +954,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const activeProject = selectedProjectId ? projectById(selectedProjectId) : undefined;
     const activeWorkspace = activeProject?.workspace ?? workspace;
     const activePrefs = settings.preferences?.get(activeWorkspace) ?? prefs;
+    /** Without disabled models: what a new chat can use. `prefs` itself keeps them for management. */
+    const offeredPrefs = offeredPreferences(prefs);
     const requireProject = (id: string) => {
       const project = projectById(id);
       if (!project) throw new RequestError(404, "Project not found.");
@@ -945,15 +975,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // The scratch workspace is usable, but it is not a project the user chose.
       const projectChosen = projects.some((item) => !isScratch(item.workspace));
       const chosenActive = activeProject?.workspace && !isScratch(activeProject.workspace);
-      const selected = modelSelection(config, prefs);
-      const profile = prefs.providers?.find((item) => item.id === selected.provider);
+      const selected = modelSelection(config, offeredPrefs);
+      const profile = offeredPrefs.providers?.find((item) => item.id === selected.provider);
       const apiKeyEnv = config.model?.apiKeyEnv;
       const signals: OnboardingSignals = {
         project: projectChosen,
         // The selected model is usable, or a saved provider offers at least one model.
         model: (profile ? profile.models.includes(selected.model)
           : Boolean(config.model?.provider === selected.provider && apiKeyEnv && process.env[apiKeyEnv])) ||
-          Boolean(prefs.providers?.some((item) => item.models.length > 0)),
+          Boolean(offeredPrefs.providers?.some((item) => item.models.length > 0)),
         trust: Boolean(chosenActive && trusted),
         permissions: isPermissionPreset(activePrefs.defaults?.permissionPreset) || Boolean(activePrefs.defaults?.permission),
         "first-message": messaged,
@@ -978,7 +1008,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         ? { id: projectId, name: "Archived workspace", workspace: session.workspace, sources: [] }
         : requireProject(projectId));
       const runWorkspace = project.workspace || session?.workspace || workspace;
-      return { project, projectId, runWorkspace, runPrefs: settings.preferences?.get(runWorkspace) ?? prefs };
+      // `runPrefs` offers only enabled models, plus the one this chat already selected; `savedPrefs` has all of them.
+      const savedPrefs = settings.preferences?.get(runWorkspace) ?? prefs;
+      const runPrefs = offeredPreferences(savedPrefs, session && chatSettings(session.events).model);
+      return { project, projectId, runWorkspace, runPrefs, savedPrefs };
     };
     /**
      * Trust of one workspace, the persistent trust list, and what trust would
@@ -1397,7 +1430,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning")) {
       const sessionId = searchParams.get("session");
       const session = sessionId === null ? undefined : await sessionById(sessionId);
-      const { runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      const { runWorkspace, runPrefs, savedPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
       const config = await chatConfig(runWorkspace, runPrefs);
       if (pathname === "/api/mcp/catalog") {
         json(response, mcpCatalog(config.mcpServers ?? {}));
@@ -1405,8 +1438,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const saved = desktopChatSettings(session?.events ?? [], runPrefs);
         const selection = modelSelection(config, runPrefs, saved.model,
           searchParams.get("provider") ?? undefined, searchParams.get("model") ?? undefined);
-        assertModelSelection(runPrefs, selection.provider, selection.model);
-        const status = (reasoning = saved.reasoning ?? config.model?.reasoning) => reasoningStatus(selection.kind, selection.model, reasoning, selection.reasoningOptions);
+        // Settings can also inspect a disabled model by naming it.
+        assertModelSelection(savedPrefs, selection.provider, selection.model);
+        const profile = savedPrefs.providers?.find(({ id }) => id === selection.provider);
+        const modelDefault = desktopReasoningDefault(profile, selection.model);
+        const status = (reasoning = saved.reasoning ?? (modelDefault ? "default" : config.model?.reasoning)) => {
+          const current = reasoningStatus(selection.kind, selection.model, reasoning, selection.reasoningOptions);
+          const overrides = current.effective !== "default";
+          return { ...current,
+            // `resolved` is the mode requests use; `resolvedFrom` says which setting decided it.
+            modelDefault: modelDefault ?? "default", resolved: overrides ? current.effective : modelDefault ?? "default",
+            resolvedFrom: overrides ? (saved.reasoning || request.method === "PATCH" ? "chat" : "config") : modelDefault ? "model" : "provider",
+            ...(profile ? { metadata: desktopReasoningMetadata(profile, selection.model) } : {}),
+            disabledModel: disabledModelState(savedPrefs, selection) ?? null };
+        };
         if (request.method === "PATCH") {
           if (!session) throw new RequestError(400, "Choose a chat before saving its reasoning effort.");
           const { reasoning } = await bodyOf(request);
@@ -1580,16 +1625,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const current = segments.at(-1)!;
       // Preserve canonical event indexes without exposing vendor identifiers.
       const events = source.map(({ runtimeLink: _legacy, runtimeSegments: _private, ...event }) => event);
-      const { runPrefs, runWorkspace } = chatContext(undefined, session);
+      const { savedPrefs, runWorkspace } = chatContext(undefined, session);
+      const chosen = desktopChatSettings(source, savedPrefs);
+      const disabledModel = disabledModelState(savedPrefs, chosen.model);
       const newestFirst = [...segments].reverse();
       const timeline = chatTimeline(session.id, events).map((item) => {
         const owner = newestFirst.find((segment) => segment.startEventIndex <= item.eventIndex)!;
         return segmentMessage(item, events[item.eventIndex], owner.runtime, segments.length > 1, owner !== current);
       });
       return {
-        ...data, runtime: current.runtime, events, settings: desktopChatSettings(source, runPrefs),
+        ...data, runtime: current.runtime, events, settings: chosen,
+        // The chat's model was disabled after it was chosen: still usable here, with the model to switch to.
+        ...(disabledModel ? { disabledModel } : {}),
         runtimeSegments: segments.map(({ threadId: _private, ...segment }, index) => ({
-          ...segment, settings: desktopChatSettings(source.slice(segment.startEventIndex, segments[index + 1]?.startEventIndex), runPrefs),
+          ...segment, settings: desktopChatSettings(source.slice(segment.startEventIndex, segments[index + 1]?.startEventIndex), savedPrefs),
         })),
         timeline, activity: conversationActivity(timeline, events, subagentTranscripts.presence(session.id)),
         tokenUsage: summarizeTokenUsage(events),
@@ -2055,6 +2104,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // its configuration when it started.
       if (deleting) throw new RequestError(409, "Wait for the current operation to finish.");
       deleting = true;
+      let changedSelections: ReturnType<typeof selectionChanges>;
       try {
         let config: PenguinConfig | undefined;
         if (update.kind === "mcp" && typeof update.name === "string") {
@@ -2069,7 +2119,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (["hook", "removeHook"].includes(String(update.kind))) config = await chatConfig(activeWorkspace, activePrefs);
         // Saved defaults that remove the shell sandbox apply to every later
         // chat, so turning them on takes the same confirmation as a chat.
-        const savedDefaults = settings.preferences.get(activeWorkspace).defaults;
+        const savedDefaults = structuredClone(settings.preferences.get(activeWorkspace).defaults);
         if (update.kind === "permissionPreset" || update.kind === "desktopSandbox" ||
             (update.kind === "defaults" && update.permission !== undefined)) {
           // Compare effective access: a `custom` preset over a sandbox-off
@@ -2100,6 +2150,15 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             throw new RequestError(400, "Confirm Full Access before saving it as the default.", "full_access_unconfirmed");
           }
         }
+        // New defaults and fallbacks must be enabled models.
+        if (update.kind === "defaults") assertModelEnabled(prefs, update.provider, update.model);
+        if (update.kind === "providerFallbacks" && Array.isArray(update.fallbacks)) {
+          for (const target of update.fallbacks) assertModelEnabled(prefs, record(target).provider, record(target).model);
+        }
+        if (update.kind === "providerModelSettings" &&
+            !settings.preferences.get(activeWorkspace).providers?.some(({ id }) => id === update.id)) {
+          throw new RequestError(400, "Choose a saved provider.", "invalid_parameter", { parameter: "id" });
+        }
         let skillChoice: { id: string; enabled: boolean; revision?: string } | undefined;
         if (["skill", "toggleSkill", "removeSkill"].includes(String(update.kind))) {
           // Same rules as /api/skills: one global activation, and only the
@@ -2120,7 +2179,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             skillChoice = { id, enabled, revision: skillRevision({ name: update.name.trim(), instructions: update.instructions.trim() }) };
           }
         }
-        await settings.preferences.save(update, activeWorkspace, config);
+        try { await settings.preferences.save(update, activeWorkspace, config); }
+        catch (error) { throw modelSettingsError(error); }
+        if (["provider", "removeProvider", "providerModelSettings"].includes(String(update.kind))) {
+          changedSelections = selectionChanges(savedDefaults, offeredPreferences(settings.preferences.get(activeWorkspace)).defaults);
+        }
         if (skillChoice) await setSkillActivation(penguinHome, skillChoice.id, skillChoice.enabled, skillChoice.revision);
         if (update.kind === "removeSkill" && typeof update.id === "string") await clearSkillActivation(penguinHome, update.id.trim()).catch(() => undefined);
         // Adding a global server while a project is open enables it for that
@@ -2132,7 +2195,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         }
       } finally { deleting = false; }
       // Appearance and composer choices only affect the window.
-      json(response, { saved: true, ...(["appearance", "composer"].includes(String(update.kind)) ? {} : nextRun()) });
+      json(response, { saved: true, ...(changedSelections ? { selectionChanges: changedSelections } : {}),
+        ...(["appearance", "composer"].includes(String(update.kind)) ? {} : nextRun()) });
       return;
     }
     if (pathname === "/api/capabilities" && (request.method === "GET" || request.method === "PATCH")) {
@@ -2172,11 +2236,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!runtime) throw new RequestError(400, "Choose a supported runtime.");
       const sessionId = searchParams.get("session");
       const session = sessionId ? await sessionById(sessionId) : undefined;
-      const { project, runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      const { project, runWorkspace, runPrefs, savedPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
+      const listedPrefs = searchParams.get("includeDisabled") === "true"
+        // Every saved model, with the default resolved as a new choice would be.
+        ? { ...savedPrefs, defaults: runPrefs.defaults } : runPrefs;
       if (runtime.features.requiresWorkspace && !project.workspace) throw new RequestError(400, "Choose a workspace folder first.");
       const models = await withDeadline(runtime.models(runWorkspace, {
         configuration: session && chatSettings(session.events).runtimeConfiguration,
-        providers: async () => providerModels(await chatConfig(runWorkspace, runPrefs), runPrefs),
+        providers: async () => {
+          const config = await chatConfig(runWorkspace, runPrefs);
+          return providerModels(config, listedPrefs).map((model) => {
+            const profile = savedPrefs.providers?.find(({ id }) => id === model.provider);
+            return profile?.models.includes(model.id) ? { ...model, ...desktopModelDetails(profile, model.id, config.cost?.prices) } : model;
+          });
+        },
       }), HOST_CALL_LIMITS.runtimeModelsMs, `${runtime.label} did not list its models in time.`);
       json(response, { models, source: runtime.modelSource });
       return;
@@ -2360,7 +2433,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const config = await chatConfig(activeWorkspace, activePrefs);
       const trust = await trustView(activeWorkspace);
       const installed = await pluginRegistry.list();
-      const selectedModel = modelSelection(config, prefs);
+      const selectedModel = modelSelection(config, offeredPrefs);
+      const includeDisabled = searchParams.get("includeDisabled") === "true";
       const permissionPreset = activePermissionPreset(activePrefs, config);
       const permissionFallbackShell = permissionFallback(activePrefs, config);
       const resolvedPermission = resolvePermissionPreset(permissionPreset, permissionFallbackShell);
@@ -2389,16 +2463,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         capabilities: { openWorkspaceFolder: Boolean(settings.openWorkspaceFolder), activeCount: activeByRuntime[defaultRuntime.id], activeByRuntime },
         preferences: {
           providers: prefs.providers?.map((profile) => {
-            const { id, label, baseUrl, models, hasKey, modelPreferences } = profile;
+            const { id, label, baseUrl, hasKey, modelPreferences } = profile;
+            // Pickers read `models`; a provider stays listed with none of them enabled, so it can be managed.
+            const disabledModels = profile.models.filter((model) => !modelEnabled(profile, model));
+            const models = includeDisabled ? profile.models : profile.models.filter((model) => !disabledModels.includes(model));
             const protocol = profileAdapter(profile);
             // Per-model reasoning capabilities, so the picker can offer a thinking switch or effort levels.
             const reasoningByModel = Object.fromEntries(models.map((model) => {
               const { control, modes, reasoningSupported } = reasoningCapabilities(protocol, model, desktopReasoningOptions(profile, model));
               return [model, { control, modes, reasoningSupported, source: desktopReasoningSource(profile, model) }];
             }));
-            return { id, label, baseUrl, models, hasKey, modelPreferences, protocol, reasoningByModel };
+            const modelDetails = Object.fromEntries(models.map((model) => [model, desktopModelDetails(profile, model, config.cost?.prices)]));
+            return { id, label, baseUrl, models, disabledModels, hasKey, modelPreferences, protocol, reasoningByModel, modelDetails };
           }),
-          defaults: { ...prefs.defaults, permissionPreset },
+          defaults: { ...offeredPrefs.defaults, permissionPreset },
         },
         appearance: {
           theme: prefs.appearance?.theme ?? "system",
@@ -2424,9 +2502,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         },
         permissions: { default: config.permissions?.default, rules: config.permissions?.rules ?? [] },
         model: {
-          providerId: prefs.defaults?.provider,
+          providerId: offeredPrefs.defaults?.provider,
           provider: selectedModel.kind,
-          providerName: prefs.providers?.find((item) => item.id === prefs.defaults?.provider)?.label,
+          providerName: prefs.providers?.find((item) => item.id === offeredPrefs.defaults?.provider)?.label,
           requested: selectedModel.model,
           actual: null,
           contextWindow: selectedPreference?.discovered?.contextWindow ?? selectedPreference?.contextWindow ?? null,
@@ -2739,13 +2817,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           },
           // Exactly the described model: no fallback route, so another provider never answers silently.
           resolveModel: async (session, model: SidechatModel) => {
-            const { runWorkspace, runPrefs } = chatContext(undefined, session);
+            const { runWorkspace, runPrefs, savedPrefs } = chatContext(undefined, session);
             const config = await chatConfig(runWorkspace, runPrefs);
             const saved = chatSettings(session.events).model;
             if (saved?.connection && saved.provider === model.provider && saved.model === model.model) {
               return new ApplicationProviders(penguinHome, process.env).target(config, saved).resolve();
             }
-            const profile = runPrefs.providers?.find((item) => item.id === model.provider);
+            const profile = savedPrefs.providers?.find((item) => item.id === model.provider);
             if (profile) return desktopTarget(profile, model.model, settings.preferences?.key).resolve();
             const spec = config.model?.provider === model.provider ? { ...config.model, name: model.model, model: model.model }
               : { provider: model.provider, name: model.model, model: model.model };
@@ -2990,7 +3068,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               if (typeof selection.provider !== "string" || typeof selection.model !== "string") {
                 throw new RequestError(400, "Choose a provider and model.");
               }
-              const { runPrefs } = chatContext(undefined, session);
+              const { runPrefs, savedPrefs } = chatContext(undefined, session);
+              // Saving the chat's own model again is not a new choice.
+              if (!runPrefs.providers?.some(({ id, models }) => id === selection.provider && models.includes(String(selection.model)))) {
+                assertModelEnabled(savedPrefs, selection.provider, selection.model);
+              }
               assertModelSelection(runPrefs, selection.provider, selection.model);
               model = { provider: selection.provider, model: selection.model };
             }
@@ -3426,7 +3508,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         throw new RequestError(400, "The selected response has no preceding user message to regenerate.");
       }
     }
-    const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, requestedSession);
+    const { project, projectId, runWorkspace, runPrefs, savedPrefs } = chatContext(input.projectId, requestedSession);
     if (handoffFrom && runWorkspace !== requestedSession!.workspace) {
       throw new RequestError(400, "Restore the original workspace before switching.");
     }
@@ -3581,8 +3663,20 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const attachments = [...new Map([
       ...(requestedSession?.attachments ?? []), ...history.flatMap((message) => message.attachments ?? []), ...messageAttachments,
     ].map((source) => [source.path, source])).values()];
+    const { provider: namedProvider, model: namedModel } = record(input.options ?? {});
+    if (isChatRun && !runPrefs.providers?.some(({ id, models }) => id === namedProvider && models.includes(String(namedModel)))) {
+      assertModelEnabled(savedPrefs, namedProvider, namedModel);
+    }
+    // A model's own default mode is more specific than the configured one for all models; desktopTarget applies it.
+    const planned = modelSelection(config, runPrefs,
+      typeof namedProvider === "string" && namedProvider && typeof namedModel === "string" && namedModel
+        ? { provider: namedProvider, model: namedModel } : savedChat.model,
+      typeof namedProvider === "string" && namedProvider ? namedProvider : undefined,
+      typeof namedModel === "string" && namedModel ? namedModel : undefined);
+    const planConfig = desktopReasoningDefault(runPrefs.providers?.find(({ id }) => id === planned.provider), planned.model)
+      ? { ...config, model: { ...config.model, reasoning: undefined } } : config;
     const { argv, providerTarget, selected, runReasoning, runtimeSelection, permissionPreset, policy, approval, persistModel } =
-      await planRuntimeTurn({ runtime, input: planInput, config, runPrefs, savedChat, requestedSession, runWorkspace,
+      await planRuntimeTurn({ runtime, input: planInput, config: planConfig, runPrefs, savedChat, requestedSession, runWorkspace,
         workspaceSelected: Boolean(project.workspace), penguinHome, sharedFlags: await runFlags(runWorkspace), attachments, readOnlyCommand, isChatRun,
         key: settings.preferences?.key });
     const handoffFullAccess = policy === "full-access" ||
@@ -3631,7 +3725,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const send = (type: string, data?: unknown, stored?: unknown): number => {
       trackPhase(active, type, data);
       // Per-run token, context and cost figures for GET /api/runs (prices only from user configuration).
-      if (type === "model_usage") recordRunUsage(active, data, (provider, model) => priceFor(config.cost?.prices, provider, model));
+      if (type === "model_usage") {
+        const providerProfileId = (data as { providerProfileId?: unknown } | undefined)?.providerProfileId;
+        const profile = savedPrefs.providers?.find(({ id }) => id === providerProfileId);
+        recordRunUsage(active, data, (provider, model) => desktopModelPrice(profile, model) ?? priceFor(config.cost?.prices, provider, model));
+      }
       return log.push(type, data, stored === undefined ? data : stored);
     };
     let streaming = false;
@@ -3980,7 +4078,10 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         orchestratorMcp = { name: ORCHESTRATOR_MCP_NAME, url: `http://${host}${ORCHESTRATOR_MCP_PATH}`, token: registration.token,
           toolNames: [...ORCHESTRATOR_TOOL_NAMES, ...(orchestrator.tools?.specs.map(({ name }) => name) ?? [])] };
       }
-      const runOverrides = desktopOverrides(runPrefs);
+      // Prices saved on the models this run may use, for the cost stored with the run.
+      const runProfiles = providerTarget?.profileId ? [providerTarget, ...desktopFallbacks(runPrefs, providerTarget) ?? []]
+        .flatMap(({ profileId }) => savedPrefs.providers?.find(({ id }) => id === profileId) ?? []) : [];
+      const runOverrides = { ...desktopOverrides(runPrefs), cost: { prices: desktopPrices(runProfiles) } };
       // Penguin can authenticate harness-configured servers too. Vendor sharing
       // remains limited to explicit desktop assignments.
       const servers = runtime.mcp === "local" ? config.mcpServers : runPrefs.mcp;

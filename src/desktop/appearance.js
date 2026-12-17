@@ -13,7 +13,7 @@ function apply(node, appearance) {
   return colors;
 }
 
-export function mountAppearance({ $, state, request }) {
+export function mountAppearance({ $, state, request, onState = () => {} }) {
   const form = $("appearance");
   const status = $("appearance-status");
   const hex = $("palette-hex");
@@ -24,7 +24,7 @@ export function mountAppearance({ $, state, request }) {
   const partialHex = new Map();
   const hexError = "Enter a six-digit HEX color, e.g. #71e1f7.";
   let palette = {};
-  let saved, pending, timer, saving = false;
+  let saved, pending, timer, saving = false, writing = Promise.resolve();
 
   function draft() {
     return { ...Object.fromEntries(new FormData(form)), palette: { ...palette } };
@@ -68,9 +68,16 @@ export function mountAppearance({ $, state, request }) {
     preview();
   }
 
+  // An incomplete color is not saved, so it counts as an unsaved edit.
+  const settle = () => onState(partialHex.size ? "dirty" : "saved");
+
   // Serialize writes. Edits made during a request replace only its queued successor.
-  async function flush() {
-    if (saving || !pending) return;
+  function flush() {
+    clearTimeout(timer);
+    if (!saving && pending) writing = write();
+    return writing;
+  }
+  async function write() {
     const next = pending;
     pending = null;
     saving = true;
@@ -78,11 +85,16 @@ export function mountAppearance({ $, state, request }) {
       await request("/api/preferences", "PUT", { ...next, kind: "appearance" });
       saved = state.boot.appearance = next;
       apply(document.documentElement, saved);
-      if (!pending) report("Saved");
+      if (!pending) {
+        report("Saved");
+        settle();
+      }
     } catch (error) {
       if (!pending) {
         restore();
         report("Not saved. " + error.message);
+        // The last saved appearance is active again, so nothing is left to retry.
+        settle();
       }
     } finally {
       saving = false;
@@ -95,6 +107,7 @@ export function mountAppearance({ $, state, request }) {
     if (!state.boot?.native) return;
     pending = draft();
     if (status.textContent !== "Saving…") status.textContent = "Saving…";
+    onState("pending");
     clearTimeout(timer);
     timer = setTimeout(flush, 300);
   }
@@ -107,6 +120,7 @@ export function mountAppearance({ $, state, request }) {
       if (value && !/^#[0-9a-f]{6}$/.test(value)) {
         partialHex.set(key, hex.value);
         hex.setCustomValidity(hexError);
+        if (state.boot?.native && !pending && !saving) onState("dirty");
         return showError();
       }
       partialHex.delete(key);
@@ -133,10 +147,28 @@ export function mountAppearance({ $, state, request }) {
     apply(document.documentElement, saved);
     preview();
   };
-  return appearance => {
+  // Closing the window must not lose the edit the timer still holds.
+  addEventListener("beforeunload", () => void flush());
+  function render(appearance) {
     if (pending || saving) return;
     saved = { density: "normal", ...appearance, palette: normalizePalette(appearance.palette) };
     restore();
     if (!state.boot.native) status.textContent = "Preview only · Save in the desktop app";
+  }
+  /** Drop edits that were not sent yet and wait for a write that was. The next render shows the stored values. */
+  render.cancel = async () => {
+    const drop = () => { clearTimeout(timer); pending = null; partialHex.clear(); };
+    drop();
+    await writing;
+    drop();
+    status.textContent = "Saves automatically";
+    onState("saved");
   };
+  render.paletteChanged = () => Object.keys(palette).length > 0;
+  render.resetPalette = () => {
+    partialHex.clear();
+    palette = {};
+    changed();
+  };
+  return render;
 }

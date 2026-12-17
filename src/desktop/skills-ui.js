@@ -7,7 +7,7 @@ const reasons = {
   untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
 };
 
-export function mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus }) {
+export function mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus, statusChip, rendered }) {
   const list = $("skills-list");
   const path = id => "/api/skills/" + encodeURIComponent(id);
   const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
@@ -97,12 +97,9 @@ export function mountSkills({ $, el, button, statePanel, field, modal, request, 
       : skill.reason === "missing-permission" ? "permission-required"
       : skill.reason === "opt-in" ? "opt-in"
       : skill.state === "active" ? "active" : "unavailable");
-    const statusLabels = state.boot?.integrations?.statusLabels ?? {};
-    const reasonLabels = state.boot?.integrations?.reasonLabels ?? {};
-    const chip = el("span", statusLabels[statusKey] ?? (statusKey === "active" ? "Active" : skill.state),
-      "skill-status status-chip");
-    chip.dataset.status = statusKey;
-    chip.title = integration?.reasonLabel ?? reasonLabels[skill.reason] ?? reasons[skill.reason] ?? "";
+    const chip = statusChip(statusKey, integration?.reason ?? (statusKey === "active" ? undefined : skill.reason));
+    chip.classList.add("skill-status");
+    item.dataset.integrationStatus = statusKey;
     badge.after(chip);
     if (skill.description) main.append(el("span", skill.description, "skill-description"));
     const scopeLabel = skill.scope === "project" ? "This project only" : "Applies to all projects";
@@ -148,6 +145,7 @@ export function mountSkills({ $, el, button, statePanel, field, modal, request, 
       const { skills } = await request("/api/skills" + scope());
       if (version !== key) return;
       list.replaceChildren(...skills.map(row));
+      rendered();
       if (document.activeElement === document.body) restore();
       $("skills-empty").hidden = skills.length !== 0;
       if (!skills.length) {

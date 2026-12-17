@@ -587,9 +587,10 @@ test("composer keyboard shortcuts cycle permissions, stop with Escape when confi
     await evaluate('emitRun(1, "finished", { code: 0, stopped: true }); closeRun(1)');
     await until('!q(".session-row.running") && !q("#runtime").disabled');
 
+    await evaluate("window.beforeReload = true");
     await send("Page.reload");
-    await until('document.querySelector("#new")?.disabled === false');
-    assert.equal(await evaluate(`document.querySelector("#escape-interrupt").checked && localStorage.getItem("penguin.escapeInterrupt") === "true"`), true);
+    await until('!window.beforeReload && document.querySelector("#new")?.disabled === false');
+    await until('document.querySelector("#escape-interrupt")?.checked && localStorage.getItem("penguin.escapeInterrupt") === "true"');
   });
 
 test("response comparison renders a line diff, keeps the chosen variant and offers Undo",

@@ -12,7 +12,7 @@ import { reasoningLevels } from "../llm/reasoning.js";
 import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 import { latestModel, contextUsage, responseIdentity } from "./model-usage.js";
 import { mountAppearance } from "./appearance.js";
-import { mountSettings } from "./settings-ui.js";
+import { mountModelAtelier, mountSettings } from "./settings-ui.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -131,7 +131,11 @@ function pretty(value) {
 async function request(path, method = "GET", data, raw = false, signal) {
   const headers = { "X-Penguin-Token": token };
   if (data !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, signal, keepalive: method === "PUT" && path.startsWith("/api/view-state?"), body: data === undefined ? undefined : JSON.stringify(data) });
+  const body = data === undefined ? undefined : JSON.stringify(data);
+  // Settings flushed while the window closes must outlive the page. Browsers cap such bodies at 64 KB.
+  const keepalive = method === "PUT" && path.startsWith("/api/view-state?") ||
+    method !== "GET" && /^\/api\/(preferences|runtime\/settings)\b/.test(path) && (body?.length ?? 0) < 16_000;
+  const response = await fetch(path, { method, headers, signal, keepalive, body });
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
     const error = new Error(failure.error ?? reasonLabels[failure.entry?.reason] ?? `Request failed (${response.status})`);
@@ -148,6 +152,7 @@ const keymap = {
   search: ["Mod+k", "Search chats", "command-open"],
   quickOpen: ["Mod+p", "Quick Open", "quick-open"],
   detail: ["Mod+Shift+l", "Cycle transcript detail", "transcript-detail"],
+  settings: ["Mod+,", "Open settings"],
   shortcuts: ["?", "Keyboard shortcuts", "shortcuts-open"],
   send: ["Enter", "Send or use the selected run action"],
   alternate: ["Mod+Enter", "Switch between Queue and Steer for this message"],
@@ -174,7 +179,7 @@ function matchesKey(event, key) {
     (event.key === "?" || event.shiftKey === keys.includes("Shift"));
 }
 
-function showShortcuts() {
+function shortcutLists() {
   const list = el("div", undefined, "shortcut-list");
   const chatList = el("div", undefined, "shortcut-list");
   const composerList = el("div", undefined, "shortcut-list composer-shortcuts");
@@ -184,7 +189,11 @@ function showShortcuts() {
     const text = key === "alternate" && !state.boot?.defaults.enterToSend ? keymap.send[1] : label;
     (key === "detail" ? chatList : composerKeys.includes(key) ? composerList : list).append(el("kbd", shortcut(key)), el("span", text));
   }
-  modal("Keyboard shortcuts", "Done", () => {}, [list, el("strong", "In chat"), chatList, el("strong", "In the composer"), composerList], "Run shortcuts depend on the active runtime and chat settings.");
+  return [list, el("strong", "In chat"), chatList, el("strong", "In the composer"), composerList];
+}
+
+function showShortcuts() {
+  modal("Keyboard shortcuts", "Done", () => {}, shortcutLists(), "Run shortcuts depend on the active runtime and chat settings.");
   $("cancel").hidden = true;
 }
 
@@ -197,6 +206,7 @@ for (const [key, [, label, id]] of Object.entries(keymap)) {
   if (hint) hint.textContent = shortcut(key);
 }
 $("shortcuts-open").onclick = showShortcuts;
+$("sidebar").querySelector('[data-view="settings"]').setAttribute("aria-keyshortcuts", ariaShortcut("settings"));
 
 const detailLevels = ["Normal", "Thinking", "Verbose"];
 let transcriptDetail = "Normal";
@@ -233,6 +243,20 @@ function cycleDetailLevel() {
 displayDetailLevel();
 chatMenuAction(detailControl, cycleDetailLevel);
 
+const messageDurations = { normal: 1, long: 12 / 4.5, manual: Infinity };
+let messageDuration = "normal";
+try {
+  const saved = localStorage.getItem("penguin.messageDuration");
+  if (Object.hasOwn(messageDurations, saved)) messageDuration = saved;
+} catch { /* Private window. */ }
+$("message-duration").value = messageDuration;
+$("message-duration").onchange = () => {
+  messageDuration = $("message-duration").value;
+  try { localStorage.setItem("penguin.messageDuration", messageDuration); }
+  catch { return notice("Message duration applies only in this window.", "warning"); }
+  notice("Messages now stay this long.", "success");
+};
+
 function notice(message, severity = "error") {
   if (!message) return;
   if (severity === "error") {
@@ -245,7 +269,7 @@ function notice(message, severity = "error") {
   const tray = $("toasts");
   const toast = el("div", undefined, "toast");
   toast.dataset.severity = severity;
-  let remaining = severity === "warning" ? 8000 : 4500;
+  let remaining = (severity === "warning" ? 8000 : 4500) * messageDurations[messageDuration];
   let started;
   let timer;
   function dismiss() {
@@ -260,6 +284,7 @@ function notice(message, severity = "error") {
   }
   function resume() {
     if (timer || toast.matches(":hover, :focus-within")) return;
+    if (remaining === Infinity) return;
     started = performance.now();
     timer = setTimeout(dismiss, remaining);
   }
@@ -286,7 +311,8 @@ function savedNotice(message, result) {
 // Many settings save without a message of their own, so one note covers the
 // configuration pages until the runs that were active at the last save have ended.
 // Memory notes and chats are left out: their changes take effect at once.
-const configurationViews = new Set(["settings", "mcp", "hooks", "plugins", "skills", "files"]);
+const configurationViews = new Set(["settings", "integrations", "mcp", "hooks", "plugins", "skills", "files"]);
+const hubViews = new Set(["integrations", "mcp", "skills", "hooks", "plugins"]);
 let earlierRuns = [];
 async function markNextRun(result) {
   if (!appliesNextRun(result)) return;
@@ -303,10 +329,29 @@ function syncNextRunNote() {
     ? "Configuration saved · Applies to the next run. Active runs keep their earlier settings." : "";
   note.hidden = !text;
   if (note.lastElementChild.textContent !== text) note.lastElementChild.textContent = text;
+  // Saved changes are announced above. Before that, say what saving will do.
+  const banner = $("run-config-banner");
+  const active = runs.size && !text && configurationViews.has(state.view)
+    ? (runs.size === 1 ? "A run is active." : runs.size + " runs are active.") + " Changes apply to the next run." : "";
+  banner.hidden = !active;
+  if (banner.children[1].textContent !== active) banner.children[1].textContent = active;
 }
+$("run-config-banner").lastElementChild.onclick = () => {
+  const id = [...runs.values()].find(view => view.sessionId)?.sessionId;
+  if (id && id !== state.session?.id) void openSession(id);
+  else show("chat");
+};
 
 let runtimeSettings;
 let savingDefaultPermission = false;
+// Settings forms with their own Save button, and project drafts kept while another project is open.
+const manualForms = new Map();
+const projectDrafts = new Map();
+let projectFormOwner;
+const projectContextFields = () => {
+  const { instructions, loadInstructionFiles } = $("project-behavior").elements;
+  return { instructions: instructions.value, loadInstructionFiles: loadInstructionFiles.checked };
+};
 
 function syncDefaultPermission() {
   const select = $("default-permission-preset");
@@ -347,19 +392,56 @@ function describeSandboxEnforcement({ enforcement, diagnostic }) {
   }
 }
 
+/** Bind the project form to another project. A draft belongs to the project it was written for. */
+function claimProjectForm(project) {
+  if (projectFormOwner === project) return false;
+  if (projectFormOwner && settingsUi.locked("project-behavior")) projectDrafts.set(projectFormOwner, projectContextFields());
+  projectFormOwner = project;
+  settingsUi.setState("project-behavior", "saved");
+  return true;
+}
+
+// Runtime settings describe one project. Drop them when the selection changes, so
+// nothing can restore or save the previous project's values in the new one.
+function syncRuntimeProject() {
+  if (!claimProjectForm(activeProject()?.id)) return;
+  runtimeSettings = undefined;
+  for (const id of ["agent-settings", "prompt-settings", "project-behavior"]) $(id).querySelector("fieldset").disabled = true;
+  $("project-behavior").reset();
+  $("runtime-project-folder").textContent = "";
+  manualForms.get("project-behavior")?.rebase();
+  syncDefaultPermission();
+  // Opening Settings loads them otherwise.
+  if (state.view === "settings") void loadRuntimeSettings().catch((error) => notice(error.message));
+}
+
+/** `data` must describe the active project. */
 function renderRuntimeSettings(data) {
   runtimeSettings = data;
+  const project = activeProject()?.id;
+  claimProjectForm(project);
   for (const [form, values] of [
     [$("agent-settings"), data.agent], [$("prompt-settings"), data.agent],
     [$("project-behavior"), data.project],
   ]) {
+    form.querySelector("fieldset").disabled = form.id === "project-behavior" && !data.projectWorkspace;
+    // Fields with unsaved edits keep them until they are saved or discarded.
+    if (settingsUi.locked(form.id)) continue;
     for (const [name, value] of Object.entries(values)) {
       const field = form.elements.namedItem(name);
       if (!field) continue;
       if (field.type === "checkbox") field.checked = value;
       else field.value = Array.isArray(value) ? value.join("\n") : value;
     }
-    form.querySelector("fieldset").disabled = form.id === "project-behavior" && !data.projectWorkspace;
+    manualForms.get(form.id)?.rebase();
+  }
+  if (projectDrafts.has(project)) {
+    const draft = projectDrafts.get(project);
+    projectDrafts.delete(project);
+    const { instructions, loadInstructionFiles } = $("project-behavior").elements;
+    instructions.value = draft.instructions;
+    loadInstructionFiles.checked = draft.loadInstructionFiles;
+    manualForms.get("project-behavior").sync();
   }
   $("core-prompt-version").textContent = `Protected core prompt v${data.core.version}`;
   $("core-prompt").textContent = data.core.text;
@@ -382,19 +464,41 @@ function renderRuntimeSettings(data) {
   $("legacy-sandbox-policy").hidden = !data.sandbox.desktopMode;
   $("sandbox-diagnostic").textContent = describeSandboxEnforcement(data.sandbox);
   describeAgentSettings();
+  settingsUi.refresh();
 }
 
+// Several forms save into these settings, and every answer describes all of them.
+// Writes therefore run one after another (the server refuses overlapping ones),
+// and a load only counts when no write or newer load started after it.
+let runtimeWrites = Promise.resolve();
+let runtimeRevision = 0;
+let runtimeLoad = 0;
 async function loadRuntimeSettings() {
   const projectId = activeProject()?.id;
-  const data = await request(runtimeSettingsPath());
-  if (projectId === activeProject()?.id) renderRuntimeSettings(data);
+  const load = ++runtimeLoad;
+  const current = () => load === runtimeLoad && projectId === activeProject()?.id;
+  for (;;) {
+    let writes;
+    do { writes = runtimeWrites; await writes; } while (writes !== runtimeWrites);
+    if (!current()) return;
+    const revision = runtimeRevision;
+    const data = await request(runtimeSettingsPath());
+    if (!current()) return;
+    if (revision === runtimeRevision) return renderRuntimeSettings(data);
+  }
 }
 
-async function saveRuntimeSettings(field, values) {
+async function saveRuntimeSettings(field, values, { quiet = false } = {}) {
   const projectId = activeProject()?.id;
-  const data = await request(runtimeSettingsPath(), "PATCH", { [field]: values });
+  const path = runtimeSettingsPath();
+  runtimeRevision++;
+  const write = runtimeWrites.then(() => request(path, "PATCH", { [field]: values }));
+  runtimeWrites = write.catch(() => {});
+  const data = await write;
   if (projectId === activeProject()?.id) renderRuntimeSettings(data);
-  savedNotice("Settings saved.", data);
+  // The answer describes another project, but agent settings are shared between them.
+  else if (runtimeSettings) await loadRuntimeSettings().catch((error) => notice(error.message));
+  if (!quiet) savedNotice("Settings saved.", data);
 }
 
 const integrationTypes = new Map([["mcp", "mcp"], ["hooks", "hook"], ["plugins", "plugin"]]);
@@ -432,8 +536,12 @@ async function loadCapabilities(runtime = activeRuntime()) {
     const tab = button(label, () => loadCapabilities(id), "runtime-tab");
     tab.dataset.runtime = id;
     tab.prepend(runtimeLogo(id));
-    tab.append(el("small", `${counts[id] ?? 0} active`));
-    tab.title = "Active across all integrations";
+    const dot = el("i", undefined, "runtime-dot");
+    dot.dataset.state = counts[id] ? "active" : "off";
+    tab.append(dot);
+    dot.setAttribute("aria-hidden", "true");
+    tab.title = counts[id] ? "Has active integrations" : "No active integrations";
+    tab.setAttribute("aria-label", label + (counts[id] ? ", " + counts[id] + " active" : ", none active"));
     tab.setAttribute("aria-pressed", String(runtime === id));
     return tab;
   }));
@@ -589,7 +697,7 @@ function hashRoute() {
     projectId: params.get("projectId"), view,
     chatId: params.get("chatId") || (name === "chat" ? detail : null),
     settingsSection: params.get("settingsSection") || (name === "settings" ? detail : null),
-    anchor: params.get("anchor") || (name === "settings" && parts.length > 1 ? parts[1] : null),
+    anchor: params.get("anchor") || (name === "settings" && parts.length > 1 ? parts.slice(1, 3).join(".") : null),
     details: params.has("details") ? params.get("details") === "open" : undefined,
     workbenchTab: params.get("workbenchTab") || (name === "workbench" ? detail : null),
     filePath: params.get("filePath") || (name === "workbench" && parts.length > 1 ? parts.slice(1).join("/") : null),
@@ -598,7 +706,8 @@ function hashRoute() {
 
 const routeChatId = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 const routeSection = /^[a-z][a-z0-9-]{0,47}$/;
-const routeAnchor = /^[a-z0-9][a-z0-9-]{0,47}$/;
+// A row inside a setting adds a second part, such as reasoning.gpt-5.
+const routeAnchor = /^[a-z0-9][a-z0-9-]{0,47}(?:\.[a-z0-9][a-z0-9-]{0,95})?$/;
 
 function safeRouteFilePath(value) {
   if (typeof value !== "string" || !value || value.length > 1024 || /[\x00-\x1f\x7f]/.test(value)) return null;
@@ -663,9 +772,11 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   if (cancelRestore) workbench.dismissOverlay({ navigate: false });
   closeSidebar();
   for (const nav of document.querySelectorAll("[data-view]")) {
-    if (nav.dataset.view === name) nav.setAttribute("aria-current", "page");
+    if (nav.dataset.view === name || (nav.id === "integrations-open" && hubViews.has(name))) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
   }
+  $("integration-hub").hidden = !hubViews.has(name);
+  if (hubViews.has(name)) showHubCatalog(false);
   $("back-to-chat").hidden = name === "chat";
   syncNextRunNote();
   updateRoute(push && (changed || name === "chat"));
@@ -686,6 +797,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   if (name === "memory") void refreshMemory();
   if (name === "files") renderSources();
   if (name === "mcp" && !$("mcp-catalog").hidden && !catalogData) void loadMcpCatalog();
+  if (name === "settings" && state.boot) settingsUi.refresh();
   if (name === "settings" && state.boot) void loadEffectivePolicy();
   if (name === "settings" && state.boot) void loadRuntimeSettings().catch((error) => notice(error.message));
   if (name === "plugins" && !settingsBusy()) {
@@ -1004,7 +1116,7 @@ function syncControls() {
     control.disabled = settingsLocked;
     describeDisabled(control, "Wait for the current operation to finish.");
   }
-  for (const id of ["agent-settings", "prompt-settings", "project-behavior"]) {
+  for (const id of ["prompt-settings", "project-behavior"]) {
     $(id).querySelector("button[type=submit]").disabled = settingsLocked;
   }
   for (const toggle of document.querySelectorAll(".capability-toggle:not(#skills *)")) toggle.disabled = settingsLocked;
@@ -1059,13 +1171,19 @@ function syncControls() {
   for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
   $("discover").disabled = runLocked || !project || !state.boot?.mcp.some(item => !item.disabled && item.enabledInProject !== false);
-  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults button,#composer-settings button,[data-edit]")) {
+  for (const node of document.querySelectorAll("#add-mcp,#add-provider,#add-hook,#defaults [type=submit],#fallback-form [type=submit],[data-edit]")) {
     const local = node.matches("#add-project,#empty-add-project,#add-provider,#providers [data-edit]");
     node.disabled = (local ? navigationLocked() : settingsLocked) || !state.boot?.native ||
       (node.matches("#add-note,#import-note") && !project) ||
       (node.id === "edit-fallbacks" && !profiles().length);
   }
+  describeDisabled($("discover"), state.busy ? "Wait for this chat’s response to finish." : operating ? "Wait for the current operation to finish."
+    : !project ? "Select a project first." : "Enable an MCP server in this project first.");
   $("add-skill").disabled = $("import-skill").disabled = !state.boot?.native;
+  for (const control of document.querySelectorAll("[data-catalog-native]")) {
+    control.disabled = !state.boot?.native;
+    describeDisabled(control, "Available in the desktop app.");
+  }
   syncSessionControls(runLocked, runSafeLocked);
   for (const link of document.querySelectorAll('[data-open-view="memory"], [data-open-view="files"]')) {
     link.disabled = !project;
@@ -1250,6 +1368,12 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") hideSessionPreview();
 });
 
+// A re-render swaps the hovered row without a mouseleave, so also close once the pointer is elsewhere.
+document.addEventListener("mouseover", (event) => {
+  if (!sessionPreviewAnchor || sessionPreviewAnchor === document.activeElement) return;
+  if (!sessionPreviewAnchor.contains(event.target)) hideSessionPreview();
+});
+
 // Restore the same control in a keyed row, even when sorting moved the row.
 function rowFocus(list, attribute) {
   const active = document.activeElement;
@@ -1295,6 +1419,7 @@ function renderSessions() {
   const hadFocus = $("sessions").contains(focused);
   const focusedGroup = focused?.closest(".session-group")?.dataset.group;
   const restore = rowFocus($("sessions"), "data-session-id");
+  const previewId = sessionPreviewAnchor?.closest(".session-row")?.dataset.sessionId;
   hideSessionPreview();
   const { query, pinned, unread, archived } = chatFilters();
   // Give immediate feedback while the server searches beyond the first page.
@@ -1385,6 +1510,11 @@ function renderSessions() {
     (more || group?.querySelector("summary") || $("sessions")).focus({ preventScroll: true });
   }
   $("sessions").scrollTop = scrollTop;
+  // Background refreshes keep an open preview, and restoring focus must not reopen a dismissed one.
+  hideSessionPreview();
+  const previewed = previewId && items.find(item => item.id === previewId);
+  const anchor = previewed && $("sessions").querySelector(`[data-session-id="${CSS.escape(previewId)}"] .session`);
+  if (anchor?.getClientRects().length) showSessionPreview(anchor, previewed);
 }
 
 function sessionMenu(item) {
@@ -3754,13 +3884,24 @@ const integrationKinds = [
   { key: "plugins", label: "Plugins", icon: "plugin", description: "Installed extensions with explicit permissions." },
 ];
 
+const statusIcons = {
+  active: "check", "opt-in": "hand", "needs-trust": "shield", "permission-required": "shield", "needs-setup": "warning",
+  unavailable: "close", error: "close", "vendor-managed": "gear",
+};
+const attentionStatuses = ["needs-trust", "permission-required", "needs-setup", "unavailable"];
+
+// The one status label used everywhere. Icon, text and tooltip never rely on color alone.
 function statusChip(status, reason, label) {
   const key = status || "off";
-  const chip = el("span", label ?? (integrationStatusLabel(key) || key), "status-chip");
+  const name = label ?? (integrationStatusLabel(key) || key);
+  const chip = el("span", name, "status-chip");
   chip.dataset.status = key;
+  if (statusIcons[key]) chip.prepend(icon(statusIcons[key]));
   if (reason) {
     chip.dataset.reason = reason;
     chip.title = integrationReasonLabel(reason) || integrationReasonLabel(key) || reason;
+    chip.setAttribute("role", "img");
+    chip.ariaLabel = chip.title === name ? name : name + ": " + chip.title;
   }
   return chip;
 }
@@ -3835,66 +3976,94 @@ function integrationActionMeta(kind) {
     : { label: "Open plugins", run: () => { show("plugins"); showPluginView("catalog"); } };
 }
 
+function integrationSummary(kinds = integrationKinds) {
+  let total = 0, active = 0;
+  const attention = [];
+  for (const { key } of kinds) {
+    const { items = [], total: count = 0, counts = {} } = integrationGroupFor(key);
+    total += count;
+    active += counts.active ?? 0;
+    attention.push(...items.filter(item => attentionStatuses.includes(item.status)).map(item => ({ ...item, kind: key })));
+  }
+  return { total, active, attention };
+}
+
+// A plain sentence per page. Counts stay out of headers and the sidebar.
+function renderHubState() {
+  for (const host of document.querySelectorAll("[data-hub-state]")) {
+    const kind = host.dataset.hubState;
+    const meta = integrationKinds.find(({ key }) => key === kind);
+    const { total, active, attention } = integrationSummary(meta ? [meta] : undefined);
+    const noun = meta?.label ?? "Integrations";
+    if (attention.length) {
+      const pill = button("Needs attention", () => {
+        openIntegration(attention[0].kind, attention[0].id);
+      }, "attention-pill");
+      pill.prepend(icon("warning"));
+      pill.title = "Open " + attention[0].name;
+      host.replaceChildren(pill, el("span", attention.length === 1 ? attention[0].name + " needs an action before it can be used." : "Some entries need an action before they can be used."));
+    } else {
+      host.replaceChildren(el("span", !total ? noun + " are not configured yet."
+        : active ? noun + " are ready to use." : noun + " are configured but turned off."));
+    }
+  }
+  const pill = document.querySelector("[data-attention-pill]");
+  const { attention } = integrationSummary();
+  pill.hidden = !attention.length;
+  pill.textContent = attention.length ? "Needs attention" : "";
+}
+
+/** Share of each status as a ring. The list next to it says the same in words. */
+function statusRing(meta, counts, statuses) {
+  const total = statuses.reduce((sum, status) => sum + counts[status], 0);
+  const ring = el("div", undefined, "status-ring");
+  let position = 0;
+  const stops = statuses.map(status => {
+    const start = position;
+    position += counts[status] / total * 100;
+    const color = status === "active" ? "var(--success)" : status === "unavailable" ? "var(--danger)"
+      : attentionStatuses.includes(status) || status === "opt-in" ? "var(--warning)" : "var(--border-strong)";
+    return `${color} ${start.toFixed(2)}% ${position.toFixed(2)}%`;
+  });
+  if (total) ring.style.setProperty("--ring", `conic-gradient(${stops.join(", ")})`);
+  ring.setAttribute("aria-hidden", "true");
+  ring.append(icon(meta.icon));
+  return ring;
+}
+
 function renderIntegrationsOverview() {
   if (!state.boot) return;
   const statuses = integrationModel()?.statuses ?? integrationStatusOrder;
-  const totals = { total: 0, active: 0 };
-  let attention = false;
+  const { total, active, attention } = integrationSummary();
   for (const meta of integrationKinds) {
-    const group = integrationGroupFor(meta.key);
-    const counts = group.counts ?? {};
-    const active = counts.active ?? 0;
-    totals.total += group.total ?? 0;
-    totals.active += active;
-    attention ||= ["needs-trust", "permission-required", "needs-setup", "unavailable"].some(status => counts[status]);
-    for (const node of document.querySelectorAll(`[data-integration-count="${meta.key}"]`)) {
-      node.textContent = group.total ? `${active}/${group.total}` : "";
-      node.title = group.total ? `${active} active of ${group.total} ${meta.label.toLowerCase()}` : `No ${meta.label.toLowerCase()} configured`;
-    }
     const host = document.querySelector(`[data-settings-integration="${meta.key}"]`);
-    if (host) {
-      host.replaceChildren();
-      const shown = statuses.filter((status) => (counts[status] ?? 0) > 0).slice(0, 2);
-      for (const status of shown) {
-        const chip = statusChip(status, undefined, `${integrationStatusLabel(status) || status} · ${counts[status]}`);
-        host.append(chip);
-      }
-      if (shown.length) host.append(el("span", `${group.total ?? 0} total`, "integration-meta-total"));
-      else {
-        host.append(statusChip("off", undefined, `${integrationStatusLabel("off") || "Off"} · 0`));
-        host.append(el("span", "0 configured", "integration-meta-empty"));
-      }
-    }
+    if (!host) continue;
+    const own = integrationSummary([meta]);
+    host.replaceChildren(own.attention.length ? statusChip(own.attention[0].status)
+      : statusChip(own.active ? "active" : "off", undefined, own.active ? undefined : own.total ? undefined : "Not configured"));
   }
   const dot = $("integration-status");
-  dot.dataset.state = attention ? "attention" : totals.active ? "active" : "off";
-  dot.title = dot.ariaLabel = (attention ? "Needs attention · " : "") + totals.active + " active of " + totals.total + " configured";
-  const summary = $("settings-integrations-summary");
-  if (summary) {
-    summary.textContent = totals.total
-      ? `${totals.active} active of ${totals.total} configured across MCP servers, skills, hooks and plugins.`
-      : "No integrations are configured yet. Open a category to add or enable one.";
-  }
+  dot.dataset.state = attention.length ? "attention" : active ? "active" : "off";
+  dot.title = dot.ariaLabel = attention.length ? "Needs attention" : active ? "Active" : total ? "Off" : "Not configured";
+  $("settings-integrations-summary").textContent = !total ? "No integrations are configured yet. Open a category to add or enable one."
+    : attention.length ? "Some integrations need an action before they can be used." : "Configured integrations are ready.";
+  renderHubState();
   for (const host of document.querySelectorAll(".integrations-overview")) {
     const restore = rowFocus(host, "data-integration-kind");
-    const context = host.dataset.integrationContext;
-    const heading = el("h2", "Integrations");
-    const cards = integrationKinds.map((meta) => {
-      const group = integrationGroupFor(meta.key);
-      const counts = group.counts ?? {};
+    host.replaceChildren(...integrationKinds.map((meta) => {
+      const counts = integrationGroupFor(meta.key).counts ?? {};
+      const shown = statuses.filter((status) => (counts[status] ?? 0) > 0);
       const card = el("article", undefined, "integration-card");
       card.dataset.integrationKind = meta.key;
-      if (meta.key === context) card.dataset.current = "true";
       const head = el("header", undefined, "integration-card-head");
-      head.append(icon(meta.icon), el("strong", meta.label), el("span", `${group.total ?? 0} total`, "integration-card-total"));
+      const title = button(meta.label, () => show(meta.key), "integration-card-title");
+      title.setAttribute("aria-label", "Open " + meta.label);
+      head.append(statusRing(meta, counts, shown), title);
       const chips = el("div", undefined, "integration-card-chips");
-      const shown = statuses.filter((status) => (counts[status] ?? 0) > 0);
       if (shown.length) {
-        for (const status of shown) {
-          chips.append(statusChip(status, undefined, `${integrationStatusLabel(status) || status} · ${counts[status]}`));
-        }
+        chips.append(...shown.map(status => statusChip(status, undefined, `${integrationStatusLabel(status) || status} · ${counts[status]}`)));
       } else {
-        const chip = statusChip("off", undefined, integrationStatusLabel("off") || "Off");
+        const chip = statusChip("off", undefined, "Not configured");
         chip.title = "Nothing configured yet.";
         chips.append(chip);
       }
@@ -3902,12 +4071,86 @@ function renderIntegrationsOverview() {
       const action = button(actionMeta.label, actionMeta.run, "state-action");
       action.dataset.integrationAction = meta.key;
       action.disabled = state.boot.native && meta.key !== "skills" && settingsBusy();
-      card.append(head, chips, el("p", meta.description, "muted"), action);
+      card.append(head, el("p", meta.description, "muted"), chips, action);
       return card;
-    });
-    host.replaceChildren(heading, ...cards);
+    }));
     restore();
   }
+  $("hub-attention").hidden = !attention.length;
+  $("hub-attention-list").replaceChildren(...attention.map(item => {
+    const meta = integrationKinds.find(({ key }) => key === item.kind);
+    const row = el("div", undefined, "attention-row");
+    const copy = el("div");
+    copy.append(el("strong", item.name), el("small", meta.label + " · " + (item.reasonLabel || integrationReasonLabel(item.reason) || integrationStatusLabel(item.status))));
+    const trust = item.status === "needs-trust";
+    row.append(icon(meta.icon), copy, statusChip(item.status, item.reason),
+      button(trust ? "Review trust" : "Open", trust ? manageTrust : () => openIntegration(item.kind, item.id)));
+    return row;
+  }));
+  settingsUi.refresh();
+}
+
+// ---- Hub: one filter row per list, and one catalog for every kind -----------
+const hubFilters = new Map([["mcp", "all"], ["skills", "all"], ["hooks", "all"]]);
+const hubFilterOptions = [["all", "All"], ["active", "Active"], ["attention", "Needs attention"], ["off", "Off"]];
+function setHubFilter(view, value) {
+  hubFilters.set(view, value);
+  applyHubFilter(view);
+}
+function applyHubFilter(view) {
+  const host = document.querySelector(`[data-hub-filters="${view}"]`);
+  const rows = [...$(view).querySelectorAll("[data-integration-status]")];
+  const value = hubFilters.get(view);
+  const matches = status => value === "all" || (value === "attention" ? attentionStatuses.includes(status) || status === "opt-in"
+    : value === "off" ? ["off", "vendor-managed"].includes(status) : status === value);
+  let visible = 0;
+  for (const row of rows) {
+    row.hidden = !matches(row.dataset.integrationStatus);
+    if (!row.hidden) visible++;
+  }
+  host.hidden = rows.length < 2 && value === "all";
+  const focused = document.activeElement?.dataset?.hubFilter;
+  const within = host.contains(document.activeElement);
+  host.replaceChildren(...hubFilterOptions.map(([id, label]) => {
+    const chip = button(label, () => setHubFilter(view, id), "filter-chip");
+    chip.dataset.hubFilter = id;
+    chip.setAttribute("aria-pressed", String(id === value));
+    return chip;
+  }), ...(rows.length && !visible ? [el("span", "No entries match this filter.", "muted")] : []));
+  if (within) (host.querySelector(`[data-hub-filter="${focused}"]`) ?? host.querySelector('[aria-pressed="true"]'))?.focus();
+}
+
+function showHubCatalog(open) {
+  $("hub-overview").hidden = open;
+  $("hub-catalog").hidden = !open;
+  const overview = $("integration-hub").querySelector('[data-view="integrations"]');
+  if (open) {
+    overview.removeAttribute("aria-current");
+    $("hub-catalog-tab").setAttribute("aria-current", "page");
+  } else {
+    $("hub-catalog-tab").removeAttribute("aria-current");
+    if (state.view === "integrations") overview.setAttribute("aria-current", "page");
+  }
+}
+$("hub-catalog-tab").onclick = () => {
+  show("integrations");
+  showHubCatalog(true);
+};
+for (const host of document.querySelectorAll("[data-catalog-host]")) {
+  const entry = (symbol, title, description, label, run, native = false) => {
+    const card = el("article", undefined, "catalog-card");
+    const open = button(label, run);
+    if (native) open.dataset.catalogNative = "";
+    card.append(icon(symbol), el("strong", title), el("p", description, "muted"), open);
+    return card;
+  };
+  const plugins = view => () => { show("plugins"); showPluginView(view); };
+  host.replaceChildren(
+    entry("mcp", "MCP servers", "Hosted and local servers with their transport, sign-in and permissions.", "Browse MCP servers",
+      () => { show("mcp"); showMcpCatalog(true); }),
+    entry("plugin", "Plugins", "Skills, agents, hooks and servers bundled by their authors.", "Browse plugins", plugins("catalog")),
+    entry("claude", "Claude Code", "Review plugins already installed for Claude Code and import a copy.", "Import from Claude Code", plugins("claude")),
+    entry("skills", "Skill files", "Preview a SKILL.md from disk before enabling it.", "Import skill…", () => { show("skills"); importSkill(); }, true));
 }
 
 function mcpStepper(server) {
@@ -3941,8 +4184,64 @@ function mcpStepper(server) {
     step.append(el("span", label, "mcp-step-label"), statusChip(status, result?.reason));
     list.append(step);
   }
+  // Offer the fix on the first step that stops the server, and only there.
+  const blocked = [...list.children].find(step => step.dataset.status !== "active");
+  const fix = blocked && mcpStepAction(server, blocked.dataset.step, blocked.dataset.status);
+  if (fix) blocked.append(fix);
   return list;
 }
+
+function mcpStepAction(server, step, status) {
+  if (status === "needs-trust") return button("Review trust", manageTrust, "step-action");
+  if (!state.boot.native) return null;
+  const custom = (server.scope ?? (server.custom ? "project" : "config")) !== "config";
+  if (step === "server") return custom ? editorButton("Enable server", () =>
+    save({ kind: "toggleMcp", name: server.name }).catch(error => notice(error.message)), "step-action") : null;
+  if (step === "project" && ["opt-in", "off"].includes(status) && server.scope === "global" && activeProject()) {
+    return editorButton("Enable here", async event => {
+      event.currentTarget.disabled = true;
+      try {
+        await request("/api/capabilities", "PATCH", { runtime: "penguin", id: "mcp:" + server.name, projectId: activeProject().id, enabled: true });
+        await reloadBoot();
+      } catch (error) {
+        notice(error.message);
+        renderServers();
+        syncControls();
+      }
+    }, "step-action");
+  }
+  if (status === "needs-setup" && custom) return editorButton("Add credential…", () => mcpDialog(server), "step-action");
+  return null;
+}
+
+/** Availability of one server in every runtime, with the reason when it is not available. */
+function runtimeMatrix(server) {
+  const item = integrationItemFor("mcp", "mcp:" + server.name);
+  const entries = state.runtimes.filter(({ id }) => item?.runtimes?.[id]);
+  if (!entries.length) return null;
+  const details = el("details", undefined, "runtime-matrix");
+  details.open = openMatrices.has(server.name);
+  details.ontoggle = () => details.open ? openMatrices.add(server.name) : openMatrices.delete(server.name);
+  const table = el("table");
+  const body = el("tbody");
+  body.append(...entries.map(({ id, label }) => {
+    const { status, reason } = item.runtimes[id];
+    const row = el("tr");
+    row.dataset.runtime = id;
+    const name = el("th", label);
+    name.scope = "row";
+    name.prepend(runtimeLogo(id));
+    const cell = el("td");
+    cell.append(statusChip(status, reason));
+    row.append(name, cell, el("td", integrationReasonLabel(reason) || (status === "active" ? "Available to chats in this runtime" : ""), "muted"));
+    return row;
+  }));
+  table.append(el("caption", server.name + " in each runtime", "sr-only"), body);
+  details.append(el("summary", "Runtime availability"), table,
+    button("Change runtime access", () => { $("mcp").querySelector(".capability-panel")?.scrollIntoView({ block: "start" }); $("mcp").querySelector(".capability-panel .runtime-tab")?.focus({ preventScroll: true }); }, "quiet-button"));
+  return details;
+}
+const openMatrices = new Set();
 
 function paletteSymbol(item, fallback) {
   const ref = typeof item?.icon === "string" ? item.icon : "";
@@ -3978,6 +4277,10 @@ function focusIntegrationTarget(view, integrationId) {
 function openIntegration(view, integrationId) {
   if (!["mcp", "skills", "hooks", "plugins"].includes(view)) return;
   show(view);
+  if (view === "mcp") showMcpCatalog(false);
+  if (view === "plugins") showPluginView("installed");
+  // A filter must not hide the row this link points to.
+  if (hubFilters.has(view) && hubFilters.get(view) !== "all") setHubFilter(view, "all");
   if (focusIntegrationTarget(view, integrationId)) return;
   // Capability panels and skills render asynchronously after the view opens.
   let attempts = 0;
@@ -4013,7 +4316,7 @@ function paletteCommands() {
     const label = nav?.querySelector("span:last-of-type")?.textContent ?? $(view.id + "-title")?.textContent;
     if (label) add(view.id, label, () => show(view.id), "Go to view");
   }
-  for (const control of $("settings-categories").children) {
+  for (const control of $("settings-categories").querySelectorAll("[data-settings]")) {
     add("settings:" + control.dataset.settings, control.textContent.trim(), () => {
       selectSettings(control.dataset.settings);
       show("settings");
@@ -6077,20 +6380,77 @@ function importNote() {
   "Penguin copies the Markdown into this project's memory.");
 }
 
-const renderAppearance = mountAppearance({ $, state, request });
+const renderAppearance = mountAppearance({ $, state, request, onState: value => settingsUi.setState("appearance", value) });
 let settingsAnchor;
 function selectSettings(section, anchor, options) {
-  settingsAnchor = anchor ? { section, anchor } : null;
-  selectSettingsPanel(section, anchor, options);
+  const target = settingsUi.resolve(section, anchor);
+  settingsAnchor = target.anchor ? target : null;
+  settingsUi.select(target.section, target.anchor, options);
 }
-const { find: refreshSettingsSearch, select: selectSettingsPanel } = mountSettings({ $, show, button, el,
+async function copyText(value) {
+  if (window.penguinDesktop?.copyCode) await window.penguinDesktop.copyCode(value);
+  else await navigator.clipboard.writeText(value);
+}
+const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copyText, navigate: selectSettings,
   onNavigate: (push, restoring) => {
     if (settingsAnchor?.section !== selectedSection()?.dataset.settings) settingsAnchor = null;
     if (state.view !== "settings") return;
     if (!restoring) cancelRouteRestore();
     updateRoute(push);
   },
+  native: () => Boolean(state.boot?.native),
+  // Only the configuration file and the profile can be told apart for run defaults.
+  origin: id => {
+    const key = { "models.auto-continue": "autoContinue", "chat-input.enter-to-send": "enterToSend", "chat-input.during-run": "duringRunMode" }[id];
+    const raw = key && state.boot?.preferences.defaults?.[key];
+    return key && raw === undefined && state.boot && String(state.boot.defaults[key]) !== { autoContinue: "0", enterToSend: "true", duringRunMode: "queue" }[key]
+      ? "config" : undefined;
+  },
+  resets: { palette: () => renderAppearance.resetPalette(), paletteChanged: () => renderAppearance.paletteChanged() },
+  reveal: (section, anchor) => { if (section === "models") atelier.reveal(anchor); },
+  entities: settingsEntities,
+  facts: settingsFacts,
 });
+
+// Searchable things that live on settings pages but are not settings themselves.
+function settingsEntities() {
+  if (!state.boot) return [];
+  const integrations = integrationKinds.flatMap(({ key, label }) => (integrationGroupFor(key).items ?? []).map(item => ({
+    title: item.name ?? item.id, section: label + " · " + (integrationStatusLabel(item.status) || item.status),
+    terms: key + " integration", tags: [{ mcp: "mcp", skills: "skill", hooks: "hook", plugins: "plugin" }[key],
+      ...(attentionStatuses.includes(item.status) ? ["needs-attention"] : [])],
+    run: () => openIntegration(key, item.id),
+  })));
+  const trust = state.boot.trust && !state.boot.trust.trusted && activeProject()
+    ? [{ title: "Review project trust", section: "Project & Trust", terms: "trust", tags: ["needs-attention", "project"], run: () => selectSettings("workspace", "trust") }] : [];
+  return [...atelier.entities(), ...integrations, ...trust];
+}
+
+function settingsFacts() {
+  if (!state.boot) return { summary: [], attention: [] };
+  const { defaults: choice } = state.boot.preferences;
+  const profile = profiles().find(({ id }) => id === choice?.provider);
+  const model = profile && choice.model ? desktopModelName(profile, choice.model) : "";
+  const { total, active, attention } = integrationSummary();
+  const trust = state.boot.trust;
+  const project = activeProject();
+  const preset = permissionPresets.find(([id]) => id === defaultPermissionPreset())?.[1] ?? "Custom";
+  return {
+    summary: [
+      { key: "models", title: "Default model", value: model || "Not set", note: profile?.label ?? "Add a provider to start" },
+      { key: "security", title: "Permissions for new chats", value: preset },
+      { key: "workspace", title: "Project trust", value: !project ? "No project" : trust?.trusted ? "Trusted" : "Restricted", note: project ? displayText(project.name) : "" },
+      { key: "integrations", title: "Integrations", value: attention.length ? "Needs attention" : active ? "Ready" : total ? "Off" : "Not configured" },
+      { key: "interface", title: "Theme", value: { system: "System", light: "Light", dark: "Dark" }[state.boot.appearance.theme] ?? state.boot.appearance.theme },
+      { key: "agent", title: "Autonomy", value: $("autonomy-value").textContent || "Loading…" },
+    ],
+    attention: [
+      ...(!profiles().length ? [{ title: "Add a model provider", note: "Chats need one to run", run: () => selectSettings("models", "providers") }] : []),
+      ...(project && trust && !trust.trusted ? [{ title: "Review project trust", note: "Project settings are restricted", run: () => selectSettings("workspace", "trust") }] : []),
+      ...attention.slice(0, 5).map(item => ({ title: item.name, note: integrationStatusLabel(item.status), run: () => openIntegration(item.kind, item.id) })),
+    ],
+  };
+}
 
 const profiles = () => state.boot?.preferences.providers ?? [];
 function providerOptions(defaults = false) {
@@ -6165,6 +6525,7 @@ function renderReasoning() {
   summaryEffort();
   renderContextUsage();
   renderModelPicker();
+  atelier.renderChat();
 }
 
 function summaryEffort() {
@@ -6342,6 +6703,19 @@ function renderModel() {
   void loadReasoning();
 }
 
+function renderRunDefaults(draft) {
+  const { preferences, defaults: effective } = state.boot;
+  const values = draft ?? { provider: preferences.defaults?.provider ?? "", model: preferences.defaults?.model,
+    maxTurns: preferences.defaults?.maxTurns ?? "", autoContinue: effective.autoContinue ?? "0" };
+  choices($("default-provider"), providerOptions(true), values.provider ?? "");
+  $("default-provider").options[0].disabled = true;
+  defaultModelChoices(values.model);
+  const { maxTurns, autoContinue } = $("defaults").elements;
+  maxTurns.value = values.maxTurns;
+  autoContinue.value = values.autoContinue;
+  if (!draft) manualForms.get("defaults")?.rebase();
+}
+
 function renderBoot() {
   const data = state.boot;
   const project = activeProject();
@@ -6361,15 +6735,19 @@ function renderBoot() {
   $("provider").options[0].disabled = true;
   choices($("model"), modelOptions($("provider").value), state.draftModel?.model ?? data.preferences.defaults?.model);
   renderPermission();
-  choices($("default-provider"), providerOptions(true), data.preferences.defaults?.provider ?? "");
-  $("default-provider").options[0].disabled = true;
-  defaultModelChoices(data.preferences.defaults?.model);
-  $("defaults").elements.maxTurns.value = data.preferences.defaults?.maxTurns ?? "";
-  $("defaults").elements.autoContinue.value = data.defaults.autoContinue ?? "0";
+  syncRuntimeProject();
+  renderRunDefaults(settingsUi.locked("defaults") ? Object.fromEntries(new FormData($("defaults"))) : undefined);
   $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
-  $("composer-settings").elements.enterToSend.value = String(data.defaults.enterToSend);
-  $("composer-settings").elements.duringRunMode.value = data.defaults.duringRunMode ?? "queue";
-  $("composer-settings").elements.queueAfterRun.checked = data.defaults.queueAfterRun !== false;
+  if (!settingsUi.locked("composer-settings")) {
+    const { enterToSend, duringRunMode, queueAfterRun } = $("composer-settings").elements;
+    enterToSend.value = String(data.defaults.enterToSend);
+    duringRunMode.value = data.defaults.duringRunMode ?? "queue";
+    queueAfterRun.checked = data.defaults.queueAfterRun !== false;
+    if (!data.native) $("composer-settings").querySelector("[data-save-status]").textContent = "Preview only · Save in the desktop app";
+  }
+  $("settings-shortcuts").replaceChildren(...shortcutLists());
+  $("about-facts").replaceChildren(...usageTable([["Version", data.version], ["Saved keys", data.keyStorage ? "System keyring" : "Keyring unavailable"],
+    ["Surface", data.native ? "Desktop app" : "Browser preview · settings are read-only"]]).children);
   renderAppearance(data.appearance);
   renderTrust(data.trust);
   $("settings-runtimes").replaceChildren(...state.runtimes.map(runtime => {
@@ -6392,7 +6770,7 @@ function renderBoot() {
     return row;
   }));
   renderProviders();
-  refreshSettingsSearch();
+  settingsUi.find();
   renderPlugins();
   renderServers();
   void skills.load();
@@ -6404,6 +6782,7 @@ function renderBoot() {
   renderModel();
   void loadCommands();
   renderIntegrationsOverview();
+  renderSettingsDanger();
   renderOnboardingSurface();
   syncControls();
 }
@@ -6859,90 +7238,114 @@ async function testProviderConnection(profile, signal) {
     const ok = result?.ok === true && result.id === profile.id;
     const parts = [ok ? "Connection successful." : result?.error || "Connection failed."];
     if (Number.isFinite(result?.durationMs)) parts.push(`${Math.round(result.durationMs)} ms`);
-    if (ok && Array.isArray(result.models)) parts.push(`${result.models.length} model${result.models.length === 1 ? "" : "s"}`);
-    return { state: ok ? "active" : "error", text: parts.join(" · ") };
+    const models = ok && Array.isArray(result.models) ? result.models : undefined;
+    if (models) parts.push(`${models.length} model${models.length === 1 ? "" : "s"}`);
+    return { state: ok ? "active" : "error", text: parts.join(" · "), ...(models ? { models } : {}) };
   } catch (error) {
     return { state: error.status === 501 ? "unavailable" : "error", text: error.message || "Connection test failed." };
   }
 }
 
-function renderProviders() {
-  const restore = rowFocus($("providers"), "data-provider-id");
-  const container = $("providers");
-  container.replaceChildren(...profiles().map((profile) => {
-    const status = el("p", undefined, "provider-refresh-status");
-    status.setAttribute("role", "status");
-    const refresh = editorButton("Refresh model list", async () => {
-      if (state.operation) return;
-      state.operation = true;
-      syncControls();
-      status.dataset.state = "";
-      status.textContent = "Refreshing model list…";
-      let updated = false;
-      try {
-        const { models } = await request(`/api/providers/${encodeURIComponent(profile.id)}/models/refresh`, "POST");
-        await reloadBoot();
-        updated = true;
-        notice(`Refreshed ${profile.label}. ${models.length} model${models.length === 1 ? "" : "s"} available.`, "success");
-      } catch (error) { status.textContent = error.message; }
-      finally {
-        state.operation = false;
-        syncControls();
-        if (updated) $("providers").querySelector(`[data-provider-id="${CSS.escape(profile.id)}"] button`)?.focus();
-      }
-    });
-    const test = editorButton("Test connection", async () => {
-      if (state.operation || status.dataset.state === "loading") return;
-      status.textContent = "Testing connection…";
-      status.dataset.state = "loading";
-      const result = await testProviderConnection(profile);
-      if (!status.isConnected || status.dataset.state !== "loading") return;
-      status.textContent = result.text;
-      status.dataset.state = result.state;
-    });
-    const row = record(profile.label, profile.baseUrl || "Update the base URL to use this provider.",
-      [refresh, test, editorButton("Model settings", () => modelSettingsDialog(profile)),
-        editorButton("Edit", () => providerDialog(profile)), editorButton("Remove", () =>
-        modal("Remove provider?", "Remove provider", () => save({ kind: "removeProvider", id: profile.id }), [], profile.label), "danger")]);
-    row.dataset.providerId = profile.id;
-    row.firstElementChild.append(el("small", `${profile.models.join(", ")}${profile.hasKey ? " · Key saved" : ""}`), status);
-    return row;
-  }));
-  restore();
-  if (!profiles().length) {
-    container.append(statePanel("empty", "No providers configured",
-      "Add the providers and models you want available in chat.",
-      "Add provider…", () => providerDialog(undefined, { testOnSave: true }),
-      { disabled: !state.boot?.native, disabledTitle: "Available in the desktop app." }));
-  }
-}
+const atelier = mountModelAtelier({ $, el, button, icon, state, ui: settingsUi, request, save, saveDefaults: saveRunDefaults, notice, savedNotice, modal, field, editorButton,
+  profiles, modelPreference, desktopModelName, formatModelName, formatTokens, effortLabel, reasoningLevels, providerDialog, modelSettingsDialog,
+  testProviderConnection, statusChip, statePanel, reloadBoot, syncControls, settingsBusy: () => settingsBusy(), describeDisabled, modelFamilyLogo,
+  navigate: selectSettings,
+  // The current chat keeps its own model and reasoning; the strip drives the composer's controls.
+  chat() {
+    if (!state.session?.id || !providerRuntime()) return null;
+    const apply = (id, value) => {
+      $(id).value = value;
+      $(id).dispatchEvent(new Event("change"));
+    };
+    return {
+      title: displayText(state.session.title), provider: $("provider").value, model: $("model").value, data: effort.data, mode: $("reasoning-mode").value,
+      busy: Boolean(state.busy || state.operation || effort.saving),
+      setReasoning: mode => apply("reasoning-mode", mode),
+      setModel(provider, model) {
+        $("provider").value = provider;
+        choices($("model"), modelOptions(provider), model);
+        $("model").dispatchEvent(new Event("change"));
+      },
+      open() {
+        show("chat");
+        $("model-picker").open = true;
+        $("model-picker").firstElementChild.focus();
+      },
+    };
+  } });
+const renderProviders = () => atelier.render();
 
+const providerPresets = [
+  ["OpenAI", "https://api.openai.com/v1"], ["Anthropic", "https://api.anthropic.com/v1"], ["DeepSeek", "https://api.deepseek.com"],
+  ["OpenRouter", "https://openrouter.ai/api/v1"], ["Ollama", "http://localhost:11434/v1"], ["LM Studio", "http://localhost:1234/v1"],
+];
 function providerDialog(item, options = {}) {
   const id = item?.id ?? "profile-" + crypto.randomUUID();
-  const fields = [
-    field("Provider name", "label", item?.label, { required: true }),
-    field("Base URL", "baseUrl", item?.baseUrl, { type: "url", required: true, placeholder: "https://example.com/v1" }),
-    field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Optional for endpoints without authentication" }),
-    field("Model IDs", "models", item?.models.join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" }),
-  ];
+  const name = field("Provider name", "label", item?.label, { required: true });
+  const baseUrl = field("Base URL", "baseUrl", item?.baseUrl, { type: "url", required: true, placeholder: "https://example.com/v1" });
+  const apiKey = field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Optional for endpoints without authentication" });
+  const models = field("Model IDs", "models", item && [...item.models, ...(item.disabledModels ?? [])].join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" });
+  const inputs = [name, baseUrl, apiKey, models].map(wrap => wrap.lastElementChild);
+  const [nameInput, urlInput, , modelsInput] = inputs;
+  const test = field("Test the connection after saving", "testOnSave", options.testOnSave || !item, { type: "checkbox" });
+  test.prepend(test.lastElementChild);
+  if (options.onSaved) test.hidden = true;
+  const review = el("p", undefined, "muted");
+  const endpoint = [name, baseUrl];
+  if (!item) {
+    const presets = el("div", undefined, "provider-presets");
+    presets.setAttribute("role", "group");
+    presets.setAttribute("aria-label", "Fill in a known endpoint");
+    presets.append(...providerPresets.map(([label, url]) => button(label, () => {
+      // Replace values from another preset, never a name the user typed.
+      if (!nameInput.value.trim() || providerPresets.some(([preset]) => preset === nameInput.value)) nameInput.value = label;
+      urlInput.value = url;
+      sync();
+      $("dialog-body").querySelector('[name="key"]').focus();
+    }, "filter-chip")));
+    endpoint.unshift(presets);
+  }
+  const credentials = [apiKey];
   if (item?.hasKey) {
-    fields[2].append(el("small", "Enter a key for the new endpoint if you change the base URL.", "muted"));
+    apiKey.append(el("small", "Enter a key for the new endpoint if you change the base URL.", "muted"));
     const clear = field("Clear saved API key", "clearKey", false, { type: "checkbox" });
     clear.prepend(clear.lastElementChild);
-    fields.push(clear);
+    credentials.push(clear);
   }
+  const steps = [["Endpoint", endpoint, () => nameInput.value.trim() && urlInput.validity.valid],
+    ["Credentials", credentials, () => urlInput.validity.valid && urlInput.value], ["Models", [models], () => modelsInput.value.trim()],
+    ["Test and review", [review, test], () => nameInput.value.trim() && urlInput.validity.valid && modelsInput.value.trim()]];
+  const list = el("ol", undefined, "provider-steps");
+  list.append(...steps.map(([title, nodes], index) => {
+    const step = el("li");
+    const heading = el("div", undefined, "provider-step-title");
+    heading.append(el("span", String(index + 1).padStart(2, "0"), "row-index"), el("strong", title));
+    step.append(heading, ...nodes);
+    return step;
+  }));
+  function sync() {
+    steps.forEach(([, , ready], index) => { list.children[index].dataset.state = ready() ? "done" : "open"; });
+    const count = modelsInput.value.split("\n").filter(line => line.trim()).length;
+    const host = URL.canParse(urlInput.value) ? new URL(urlInput.value).host : "";
+    review.textContent = host && count ? `${nameInput.value.trim() || "This provider"} will use ${host} with ${count} model${count === 1 ? "" : "s"}.${!test.hidden && test.firstElementChild.checked ? " The connection is tested after saving, because the key is read from the keyring." : ""}`
+      : "Enter an endpoint and at least one model ID.";
+  }
+  list.oninput = sync;
+  sync();
   modal(item ? "Edit provider" : "Add provider", "Save provider", async (form) => {
-    await save({ ...Object.fromEntries(form), kind: "provider", id, clearKey: form.has("clearKey") });
+    const { testOnSave, ...values } = Object.fromEntries(form);
+    // The list shows disabled models too, so leaving one out removes it.
+    await save({ ...values, kind: "provider", id, clearKey: form.has("clearKey"), includeDisabled: true });
     const savedProfile = profiles().find((profile) => profile.id === id);
     if (!savedProfile) return;
     if (options.onSaved) options.onSaved(savedProfile);
-    else if (options.testOnSave) {
+    else if (testOnSave) {
       void testProviderConnection(savedProfile).then(result => {
         if (!profiles().includes(savedProfile)) return;
         notice(`${savedProfile.label} saved. ${result.text}`, result.state === "active" ? "success" : "warning");
       });
     }
-  }, fields, state.boot.keyStorage ? undefined : "Unlock a system keyring to save an API key.");
+  }, [list], state.boot.keyStorage ? undefined : "Unlock a system keyring to save an API key.");
 }
 
 function modelSettingsDialog(profile) {
@@ -7009,18 +7412,6 @@ function modelSettingsDialog(profile) {
   modal(`Models for ${profile.label}`, "Save model settings", (form) =>
     save({ ...Object.fromEntries(form), mode: controlInput.value, kind: "providerModelSettings", id: profile.id, levels: form.getAll("level") }),
     [model, id, name, contextWindow, maxTokens, control, detected, thinkingNote, levels]);
-}
-
-function editFallbacks() {
-  const targets = profiles().flatMap((profile) => profile.models.map((model) =>
-    [JSON.stringify({ provider: profile.id, model }), `${profile.label} / ${desktopModelName(profile, model)}`]));
-  const choices = [["", "None"], ...targets];
-  const saved = state.boot.preferences.defaults?.fallbacks ?? [];
-  const fields = Array.from({ length: 10 }, (_, index) =>
-    field(`Fallback ${index + 1}`, "fallback", saved[index] ? JSON.stringify(saved[index]) : "", { choices }));
-  modal("Provider fallback order", "Save fallback order", (form) =>
-    save({ kind: "providerFallbacks", fallbacks: form.getAll("fallback").filter(Boolean).map((value) => JSON.parse(value)) }),
-  fields, "The agent tries these models in order when its selected provider fails before displaying output.");
 }
 
 const httpAuthOptions = [["", "Browser OAuth or no credential"], ["bearer", "Bearer token"], ["basic", "Basic authentication"], ["api-key", "API key (X-API-Key)"], ["header", "Custom header"]];
@@ -7223,6 +7614,8 @@ function renderServers() {
     }
     heading.append(el("span", global ? "All projects" : scope === "project" ? "This project only" : "penguin.json", "mcp-scope"));
     copy.append(mcpStepper(server));
+    row.dataset.integrationStatus = integrationItemFor("mcp", "mcp:" + server.name)?.status ??
+      (server.disabled || server.enabledInProject === false ? "off" : "active");
     if (global) {
       if (!server.disabled) copy.append(projectMcpSwitch(server));
       copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
@@ -7238,8 +7631,11 @@ function renderServers() {
     }
     const shared = sharedMcpRuntimes(server).map(({ label }) => label);
     if (shared.length) copy.append(el("small", "Shared with " + shared.join(", ") + " · Manage project access in Runtime access above"));
+    const matrix = runtimeMatrix(server);
+    if (matrix) copy.append(matrix);
     return row;
   }));
+  applyHubFilter("mcp");
   restore();
   if (!state.boot.mcp.length) {
     const native = Boolean(state.boot.native);
@@ -7356,12 +7752,17 @@ function renderHooks() {
       editorButton("Remove", () => modal("Remove hook?", "Remove hook", () => save({ kind: "removeHook", event: hook.event, command: hook.command }), [], hook.command), "danger"),
     ]);
     const entry = integrationModel()?.hooks?.items?.[index];
+    const target = integrationGroupFor("hooks").items?.[index];
     const item = entry?.name === hook.event ? entry : null;
     const statusKey = item?.status ?? "active";
+    row.dataset.integrationStatus = statusKey;
+    // Attention lists and search link to this row.
+    if (target?.name === hook.event) row.dataset.integration = target.id;
     row.firstElementChild.append(el("code", hook.command), statusChip(statusKey, item?.reason ?? (statusKey === "needs-trust" ? "untrusted" : undefined)));
     return row;
   });
   container.replaceChildren(...rows);
+  applyHubFilter("hooks");
   empty.hidden = hooks.length > 0;
   if (!hooks.length) {
     empty.replaceChildren(statePanel("empty", "No hooks configured",
@@ -8392,6 +8793,60 @@ async function manageTrust() {
 
 $("review-trust").onclick = $("manage-trust").onclick = manageTrust;
 
+function renderSettingsDanger() {
+  const zones = [["security-danger", []], ["advanced-danger", []]].map(([id, rows]) => [$(id), rows]);
+  const { trust, native } = state.boot;
+  const workspace = activeProject()?.workspace;
+  const revoke = settingsUi.danger("Revoke trust for this project", trust?.trusted ? "Project code, hooks and servers stop loading from the next run. This revokes " + (trust.folder ?? workspace) + " and its subfolders."
+    : "This project is not trusted.", "Confirm revoke", async () => {
+    await request("/api/trust", "PATCH", { path: trust.folder ?? workspace, trusted: false, confirm: true });
+    await reloadBoot();
+    return "Trust revoked.";
+  });
+  revoke.start.disabled = !trust?.trusted || !workspace || trust.canRevoke === false;
+  describeDisabled(revoke.start, !workspace ? "Select a project folder first." : !trust?.trusted ? "This project is not trusted." : "This folder’s trust is managed outside the app.");
+  zones[0][1].push(revoke.row);
+  const reset = settingsUi.danger("Reset settings to defaults", "Resets appearance, chat input, agent behavior and instructions. Providers, keys, integrations, projects and chats are kept.",
+    "Reset settings", async () => {
+      // Drop waiting autosaves and let sent ones finish, so none can write the old values back.
+      await Promise.all([renderAppearance.cancel(), agentForm.cancel(), composerForm.cancel(), manualForms.get("prompt-settings").settled()]);
+      try {
+        await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
+        await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
+        await saveRuntimeSettings("agent", { autonomy: 50, communication: "adaptive", alwaysPlan: false, planComplex: true, clarifyEarly: true,
+          implementAfterConfirmation: true, confirmApproach: true, promptMode: "standard", customInstructions: "", workflowInstructions: "" }, { quiet: true });
+        // The instructions draft goes with the reset. Other pages are not reset and keep theirs.
+        restoreRuntimeForm("prompt-settings")();
+      } finally {
+        // Show what is stored, also after a partial reset.
+        await reloadBoot();
+        await loadRuntimeSettings();
+      }
+      return "Settings were reset.";
+    }, { word: "RESET" });
+  reset.start.disabled = !native;
+  describeDisabled(reset.start, "Available in the desktop app.");
+  zones[1][1].push(reset.row);
+  for (const [host, rows] of zones) if (!host.querySelector(".armed")) host.replaceChildren(...rows);
+}
+
+// An allow-list, so a new preference can never put a secret on the clipboard.
+$("copy-settings").onclick = async () => {
+  const { appearance, defaults, preferences, version } = state.boot;
+  const pick = (source, keys) => Object.fromEntries(keys.filter(key => source?.[key] !== undefined).map(key => [key, source[key]]));
+  const data = {
+    version, appearance,
+    defaults: pick(defaults, ["enterToSend", "duringRunMode", "queueAfterRun", "autoContinue"]),
+    run: pick(preferences.defaults, ["model", "maxTurns", "permissionPreset"]),
+    agent: pick(runtimeSettings?.agent, ["autonomy", "communication", "alwaysPlan", "planComplex", "clarifyEarly", "implementAfterConfirmation", "confirmApproach", "promptMode"]),
+    models: profiles().map(profile => ({ provider: profile.label, protocol: profile.protocol, models: profile.models })),
+  };
+  try {
+    await copyText(JSON.stringify(data, null, 2));
+    notice("Settings copied without keys, addresses or instructions.", "success");
+  } catch { notice("Could not copy the settings.", "warning"); }
+};
+
 function openChatPermissions() {
   show("chat");
   const picker = $("permission-picker");
@@ -8548,9 +9003,7 @@ function openSecuritySettings() {
   $("permission-picker").open = false;
   $("model-picker").open = false;
   show("settings");
-  $("settings-search").value = "";
-  refreshSettingsSearch();
-  document.querySelector('[data-settings="security"]').click();
+  selectSettings("security");
   const select = $("default-permission-preset");
   const target = select.disabled ? $("runtime-sandbox-summary") : select;
   target.focus({ preventScroll: true });
@@ -9668,8 +10121,7 @@ $("breadcrumb-area").onclick = () => {
   if (!$("workbench").hidden) $("workbench-close").click();
   if (state.view === "chat") return threads.picker();
   if (state.view === "settings") {
-    selectSettings("interface");
-    return $("settings-search").focus();
+    return settingsUi.openSearch();
   }
   const heading = $(state.view + "-title");
   heading?.focus();
@@ -10045,40 +10497,44 @@ $("provider").onchange = () => {
 $("model").onchange = () => void selectChatModel();
 $("autonomy").oninput = describeAgentSettings;
 $("prompt-settings").elements.promptMode.onchange = describeAgentSettings;
-const saveForm = (id, field, values) => {
-  $(id).onsubmit = async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const fieldset = form.querySelector("fieldset");
-    if (fieldset.disabled) return;
-    const data = values(form.elements);
-    const inlineError = form.querySelector("[data-save-error]");
-    if (inlineError) inlineError.textContent = "";
-    fieldset.disabled = true;
-    try { await saveRuntimeSettings(field, data); }
-    catch (error) {
-      if (inlineError) inlineError.textContent = error.message;
-      else notice(error.message);
-      fieldset.disabled = false;
-    }
+const agentFields = () => {
+  const fields = $("agent-settings").elements;
+  return {
+    autonomy: Number(fields.autonomy.value), communication: fields.communication.value,
+    alwaysPlan: fields.alwaysPlan.checked, planComplex: fields.planComplex.checked,
+    clarifyEarly: fields.clarifyEarly.checked, implementAfterConfirmation: fields.implementAfterConfirmation.checked,
+    confirmApproach: fields.confirmApproach.checked,
   };
 };
-saveForm("agent-settings", "agent", (fields) => ({
-  autonomy: Number(fields.autonomy.value), communication: fields.communication.value,
-  alwaysPlan: fields.alwaysPlan.checked, planComplex: fields.planComplex.checked,
-  clarifyEarly: fields.clarifyEarly.checked, implementAfterConfirmation: fields.implementAfterConfirmation.checked,
-  confirmApproach: fields.confirmApproach.checked,
+const agentForm = settingsUi.autosave("agent-settings", explicit => saveRuntimeSettings("agent", agentFields(), { quiet: !explicit }), { enabled: () => Boolean(runtimeSettings) });
+const restoreRuntimeForm = id => () => {
+  settingsUi.setState(id, "saved");
+  // Never restore values that were loaded for another project.
+  if (runtimeSettings && projectFormOwner === activeProject()?.id) renderRuntimeSettings(runtimeSettings);
+};
+manualForms.set("prompt-settings", settingsUi.manual("prompt-settings", {
+  restore: restoreRuntimeForm("prompt-settings"),
+  save() {
+    const { promptMode, customInstructions, workflowInstructions } = $("prompt-settings").elements;
+    return saveRuntimeSettings("agent", { promptMode: promptMode.value, customInstructions: customInstructions.value, workflowInstructions: workflowInstructions.value });
+  },
 }));
-saveForm("prompt-settings", "agent", (fields) => ({
-  promptMode: fields.promptMode.value, customInstructions: fields.customInstructions.value,
-  workflowInstructions: fields.workflowInstructions.value,
+manualForms.set("project-behavior", settingsUi.manual("project-behavior", {
+  restore: restoreRuntimeForm("project-behavior"),
+  async save() {
+    const owner = projectFormOwner;
+    if (!runtimeSettings || owner !== activeProject()?.id) throw new Error("The project changed. Reopen this page to edit its instructions.");
+    const sent = projectContextFields();
+    await saveRuntimeSettings("projectContext", sent);
+    // The project was switched while this was saved, and nothing was edited since.
+    if (JSON.stringify(projectDrafts.get(owner)) === JSON.stringify(sent)) projectDrafts.delete(owner);
+  },
 }));
-saveForm("project-behavior", "projectContext", (fields) => ({
-  instructions: fields.instructions.value, loadInstructionFiles: fields.loadInstructionFiles.checked,
-}));
-$("reset-prompt").onclick = () => {
-  saveRuntimeSettings("agent", { promptMode: "standard", customInstructions: "", workflowInstructions: "" })
-    .catch((error) => notice(error.message));
+$("reset-prompt").onclick = async () => {
+  try {
+    await saveRuntimeSettings("agent", { promptMode: "standard", customInstructions: "", workflowInstructions: "" });
+    restoreRuntimeForm("prompt-settings")();
+  } catch (error) { notice(error.message); }
 };
 $("probe-sandbox").onclick = async () => {
   const control = $("probe-sandbox");
@@ -10097,36 +10553,28 @@ $("probe-sandbox").onclick = async () => {
   finally { control.disabled = false; }
 };
 $("default-provider").onchange = () => defaultModelChoices();
-$("defaults").onsubmit = async (event) => {
-  event.preventDefault();
-  try {
-    const result = await save({ ...Object.fromEntries(new FormData(event.currentTarget)), kind: "defaults" });
-    state.draftModel = null;
-    state.permission = undefined;
-    state.permissionConfirmedFullAccess = false;
-    renderBoot();
-    await loadRuntimeSettings();
-    savedNotice("Run defaults saved.", result);
-  } catch (error) { notice(error.message); }
-};
-$("composer-settings").onsubmit = async (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  try {
-    await save({
-      kind: "composer",
-      enterToSend: form.elements.enterToSend.value,
-      duringRunMode: form.elements.duringRunMode.value,
-      queueAfterRun: String(form.elements.queueAfterRun.checked),
-    });
-    notice("Chat input settings saved.", "success");
-  } catch (error) { notice(error.message); }
-};
+async function saveRunDefaults(values) {
+  const result = await save({ ...values, kind: "defaults" });
+  state.draftModel = null;
+  state.permission = undefined;
+  state.permissionConfirmedFullAccess = false;
+  renderBoot();
+  await loadRuntimeSettings();
+  savedNotice("Run defaults saved.", result);
+}
+manualForms.set("defaults", settingsUi.manual("defaults", {
+  restore: () => renderRunDefaults(),
+  save: () => saveRunDefaults(Object.fromEntries(new FormData($("defaults")))),
+}));
+const composerForm = settingsUi.autosave("composer-settings", async explicit => {
+  const { enterToSend, duringRunMode, queueAfterRun } = $("composer-settings").elements;
+  await save({ kind: "composer", enterToSend: enterToSend.value, duringRunMode: duringRunMode.value, queueAfterRun: String(queueAfterRun.checked) });
+  if (explicit) notice("Chat input settings saved.", "success");
+});
 $("dialog").addEventListener("close", () => {
   for (const field of $("dialog-body").querySelectorAll('input[type="password"]')) field.value = "";
 });
 $("add-provider").onclick = () => providerDialog();
-$("edit-fallbacks").onclick = editFallbacks;
 $("install-plugin").onclick = installPlugin;
 for (const view of ["installed", "catalog", "claude"]) {
   $(`plugins-${view}-tab`).onclick = () => showPluginView(view);
@@ -10139,7 +10587,8 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-const skills = mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus,
+const skills = mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus, statusChip,
+  rendered: () => applyHubFilter("skills"),
   async changed() {
     state.commandsKey = "";
     void loadCommands();
@@ -10367,6 +10816,11 @@ document.addEventListener("keydown", (event) => {
   if (matchesKey(event, "interrupt") && escapeInterrupt.checked && state.run && event.target === promptEditor()) {
     event.preventDefault();
     if (!event.repeat && !$("stop").disabled) $("stop").click();
+    return;
+  }
+  if (matchesKey(event, "settings")) {
+    event.preventDefault();
+    if (!event.repeat && state.boot) settingsUi.openSearch();
     return;
   }
   if (matchesKey(event, "newChat")) { event.preventDefault(); if (!event.repeat) void newChat(true); }

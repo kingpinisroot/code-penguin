@@ -222,10 +222,12 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
       document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
       !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
+    // One dockyard entry replaces the four separate integration views.
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button")].map((item) => item.dataset.view)`),
-      ["mcp", "skills", "hooks", "plugins"]);
+      ["integrations"]);
     for (const view of ["mcp", "skills", "hooks", "plugins"]) {
-      await evaluate(`document.querySelector('#sidebar [data-view="${view}"]').click()`);
+      await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
+        document.querySelector('#integration-hub [data-view="${view}"]').click()`);
       assert.ok(await evaluate(`!document.getElementById("${view}").hidden`), view);
       assert.equal(await evaluate(`location.hash`), `#${view}`);
       // Chat stays reachable from the content area, not only from the sidebar.
@@ -235,15 +237,19 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     }
     await evaluate(`document.querySelector(".brand #new").click()`);
     assert.ok(await evaluate(`!document.querySelector("#chat").hidden && !document.querySelector("#empty").hidden`));
-    // View changes are addressable: Back returns to the previous section.
-    await evaluate(`document.querySelector('#sidebar [data-view="mcp"]').click()`);
+    // View changes are addressable: Back walks the dockyard entry and tab.
+    await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
+      document.querySelector('#integration-hub [data-view="mcp"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#mcp").hidden`), "mcp view before history back");
+    await evaluate(`history.back()`);
+    await waitFor(() => evaluate(`!document.querySelector("#integrations").hidden`), "history back to the dockyard");
     await evaluate(`history.back()`);
     await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "history back to chat");
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["interface", "agent", "models", "integrations", "workspace", "security"]);
+      ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+        "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
     assert.ok(await evaluate('document.querySelector("#default-permission-preset").disabled'));
@@ -256,7 +262,9 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
 
     await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     assert.ok(await evaluate(`document.querySelector("#agent-settings").offsetHeight > 0 &&
-      document.querySelector("#prompt-settings").offsetHeight > 0`));
+      document.querySelector("#prompt-settings").offsetHeight === 0`));
+    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
+    assert.ok(await evaluate(`document.querySelector("#prompt-settings").offsetHeight > 0`));
     await evaluate(`document.querySelector('[data-settings="workspace"]').click()`);
     const checkboxAlignment = () => evaluate(`(() => {
       const field = document.querySelector('#project-behavior input[type="checkbox"]');
@@ -582,6 +590,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     assert.match(await evaluate(`document.querySelector("#autonomy-value").textContent`), /85 · Autonomous/);
     await evaluate(`document.querySelector("#agent-settings").requestSubmit()`);
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Settings saved."`), "saved behavior");
+    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
     assert.ok(await evaluate(`document.querySelector("#prompt-settings").offsetHeight > 0`));
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
     await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
@@ -900,7 +909,8 @@ test("composer keeps attachments with their draft and sends a persisted image, f
         .then((response) => { window.__preferenceStatus = response.status; });`);
     await waitFor(() => evaluate(`window.__preferenceStatus !== "pending"`), "mid-run preference write");
     assert.equal(await evaluate(`window.__preferenceStatus`), 200);
-    await evaluate(`document.querySelector('#sidebar [data-view="mcp"]').click()`);
+    await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
+      document.querySelector('#integration-hub [data-view="mcp"]').click()`);
     assert.ok(await evaluate(`!document.querySelector("#mcp").hidden`));
         await evaluate(`document.querySelector(".session-row.running .session").click()`);
     await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "return to the running chat");
@@ -1653,7 +1663,8 @@ test("HTTP MCP browser sign-in uses a public client without a PAT and reports un
         const row = [...document.querySelectorAll("#servers .record")].find(r => r.textContent.startsWith(name));
         [...row.querySelectorAll("button")].find(b => b.textContent.startsWith(label)).click();
       };
-      q('#sidebar [data-view=mcp]').click();
+      q('#sidebar [data-view=integrations]').click();
+      q('#integration-hub [data-view=mcp]').click();
       act("other", "Sign in");
     `);
     await until(`q("#alert").textContent.includes("did not advertise OAuth")`);
@@ -2186,8 +2197,9 @@ test("AI Review streams real findings, restores history, drafts fixes and stops 
   await evaluate('q("#review-stop").click()');
   await until('q(".review-outcome")?.dataset.status === "cancelled" && !q("#new").disabled');
   assert.ok(await evaluate('q(".review-finding") && q("#review-saved").options.length === 2'));
+  await evaluate("window.beforeReload = true");
   await send("Page.reload");
-  await until('document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await until('!window.beforeReload && document.querySelector(".session") && !document.querySelector("#new").disabled');
   await evaluate('window.q = s => document.querySelector(s); q(".session").click(); if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#tab-review").click()');
   await until('q("#review-saved").options.length === 2 && q(".review-patch mark")');
   await evaluate(`const originalFetch = window.fetch;
@@ -2570,13 +2582,15 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     })()`));
     assert.equal(await evaluate("window.copied.trim()"), expected);
   }
+  await until('q(".artifact-menu summary")');
   await evaluate('q(".artifact-menu summary").click()');
   assert.ok(await evaluate('q(".artifact-menu[open] .save-artifact").getBoundingClientRect().width > 0'));
   await evaluate('q(".artifact-menu .save-artifact").click()');
   await until('q("#artifact-body .markdown h1")?.textContent === "Example"');
   assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,") && !q(".save-artifact")'));
+  await evaluate("window.beforeReload = true");
   await send("Page.reload");
-  await until('document.querySelector(".session")');
+  await until('!window.beforeReload && document.querySelector(".session")');
   await evaluate('document.querySelector(".session").click()');
   await until('document.querySelector(".markdown-card") && document.querySelector(".document-row")');
   assert.ok(await evaluate('!document.querySelector(".save-artifact, .artifact-menu:not([hidden])")'));
@@ -3111,6 +3125,7 @@ test("shortcut sheet documents the central keymap and restores focus", threadBro
     ["Ctrl+N", "New chat"],
     ["Ctrl+K", "Search chats"],
     ["Ctrl+P", "Quick Open"],
+    ["Ctrl+,", "Open settings"],
     ["?", "Keyboard shortcuts"],
     ["Enter", "Send or use the selected run action"],
     ["Ctrl+Enter", "Switch between Queue and Steer for this message"],
@@ -3128,6 +3143,7 @@ test("shortcut sheet documents the central keymap and restores focus", threadBro
     q("#command-open").title === "Command palette (Ctrl+K)" &&
     q(".chat-search kbd").textContent === "Ctrl+K" &&
     q("#quick-open").getAttribute("aria-keyshortcuts") === "Control+p Meta+p" &&
+    q('#sidebar [data-view=settings]').getAttribute("aria-keyshortcuts") === "Control+, Meta+," &&
     q("#shortcuts-open").getAttribute("aria-keyshortcuts") === "?" &&
     q("#shortcuts-open").title === "Keyboard shortcuts (?)"`));
   await evaluate('q("#confirm").focus(); q("#confirm").click()');
@@ -3975,7 +3991,12 @@ test("global MCP access is project-specific and automatic continuations are save
   assert.ok(configured.height > 0 && configured.height <= 22 && configured.width > configured.height);
   assert.deepEqual(configured, access);
   for (const runtime of ["antigravity", "opencode", "claude"]) {
-    assert.match(await evaluate(`q("#mcp .capability-tabs [data-runtime=${runtime}] small").textContent`), /^\d+ active$/);
+    assert.ok(await evaluate(`(() => {
+      const tab = q("#mcp .capability-tabs [data-runtime=${runtime}]");
+      const dot = tab.querySelector(".runtime-dot");
+      return Boolean(dot) && ["active", "off"].includes(dot.dataset.state) &&
+        tab.title === (dot.dataset.state === "active" ? "Has active integrations" : "No active integrations");
+    })()`), runtime);
   }
   let previous = ["antigravity"];
   for (const next of [["antigravity", "opencode"], ["opencode"], [], ["antigravity"]]) {
@@ -4885,7 +4906,7 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.ok(await evaluate(`ring("#prompt", ".composer") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
   assert.ok(await evaluate(`q("#send:disabled").getAttribute("aria-description") && !q("#guidance[aria-live], #draft-count[aria-live]")`));
   assert.ok(await evaluate('q("#chat-actions").open=true; ring("#usage-open")'));
-  await evaluate('q("[data-view=settings]").click()');
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
   await until('!q("#agent-settings fieldset").disabled');
   assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(18, 19, 21)");
   assert.ok(await evaluate(`ring("#settings-search") && ring("[name=theme]:checked", "[name=theme]:checked + span")`), "settings keyboard focus");
@@ -4925,12 +4946,215 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.equal(await evaluate('q("[name=theme]:checked").value'), "light");
   assert.equal(appearance.density, "compact");
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
-  for (const category of ["interface", "agent", "models", "integrations", "workspace", "security"]) {
+  for (const category of ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+    "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]) {
     assert.ok(await evaluate(`q("[data-settings=${category}]").click();
       q(".settings-detail").scrollWidth <= q(".settings-detail").clientWidth + 1`), category);
   }
   await evaluate('q("[data-settings=integrations]").click(); q("[data-open-view=skills]").click()');
   assert.ok(await evaluate('!q("#skills").hidden && document.activeElement === q("#skills-title")'));
+});
+
+test("Settings starts on Overview and deep links, modified scope, copy actions and reset stay addressable", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, create => create("Settings shell"), {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  }, `
+    window.copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: async text => { window.copied.push(text); } } });
+  `);
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#settings").hidden && q("[data-settings=overview]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=overview]").hidden');
+  assert.equal(await evaluate('q("#settings-page-title").textContent'), "Overview");
+  await evaluate('q("[data-settings=overview]").click()');
+  await until('q("#settings-index").textContent === "Start"');
+  assert.ok(await evaluate(`q("#settings-overview .overview-board") &&
+    [...q("#settings-overview").querySelectorAll(".overview-card")].length >= 3`), "overview cards");
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#settings-categories [role=group] .settings-group")].map(node => node.textContent)`),
+    ["General", "Intelligence", "Extensions", "Workspace", "System"]);
+
+  // Deep links address a page, an anchor and an old section name.
+  await evaluate('location.hash = "#settings/agent/autonomy"');
+  await until('q("[data-settings=agent]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=agent]").hidden');
+  assert.equal(await evaluate('q("#settings-page-title").textContent'), "Agent");
+  assert.equal(await evaluate('document.activeElement?.id'), "autonomy");
+  await until('location.hash.includes("settingsSection=agent") && location.hash.includes("anchor=autonomy")');
+  await evaluate('location.hash = "#settings/behavior/autonomy"');
+  await until('!q("[data-settings-panel=agent]").hidden && document.activeElement?.id === "autonomy"');
+
+  // A changed value is marked, filterable by scope and collects on Overview.
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = "85"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await until('q("[data-setting-id=\\"agent.autonomy\\"]").hasAttribute("data-modified")');
+  await until('q("#settings-scope-filter [data-scope-filter=modified]")');
+  await evaluate('q("#settings-scope-filter [data-scope-filter=modified]").click()');
+  assert.ok(await evaluate(`q("[data-setting-id=\\"agent.autonomy\\"]").closest(".section-block").classList.contains("scope-dimmed") === false`));
+  await evaluate('q("#settings-scope-filter [data-scope-filter=all]").click()');
+  await evaluate('q("[data-settings=overview]").click()');
+  await until('!q("[data-settings-panel=overview]").hidden && q("#settings-overview").textContent.includes("Changed from default")');
+  assert.ok(await evaluate(`[...q("#settings-overview").querySelectorAll(".overview-section button")].some(node => node.textContent.includes("Autonomy") && node.textContent.includes("Agent"))`));
+  await evaluate(`[...q("#settings-overview").querySelectorAll(".overview-section button")].find(node => node.textContent.includes("Autonomy")).click()`);
+  await until('!q("[data-settings-panel=agent]").hidden && document.activeElement?.id === "autonomy"');
+  await evaluate('q("#settings-search").value = "@modified"; q("#settings-search").dispatchEvent(new Event("input"))');
+  await until(`[...document.querySelectorAll("#settings-results button")].some(node => node.textContent.includes("Autonomy") && node.textContent.includes("Agent"))`);
+  assert.ok(await evaluate(`![...document.querySelectorAll("#settings-results button")].some(node => node.textContent.includes("Theme"))`));
+  await evaluate('q("#settings-search").value = ""; q("#settings-search").dispatchEvent(new Event("input"))');
+
+  // Copy link and setting ID from the per-setting menu.
+  await evaluate('q("[data-setting-id=\\"agent.autonomy\\"] .setting-menu").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Copy link").click()`);
+  await until('window.copied.length === 1');
+  assert.deepEqual(await evaluate("window.copied"), ["#settings/agent/autonomy"]);
+  assert.match(await evaluate('q("#toasts").textContent'), /Link copied\./);
+  await evaluate('q("[data-setting-id=\\"agent.autonomy\\"] .setting-menu").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Copy setting ID").click()`);
+  await until('window.copied.length === 2');
+  assert.deepEqual(await evaluate("window.copied"), ["#settings/agent/autonomy", "agent.autonomy"]);
+
+  // Per-setting reset restores the default and clears the modified mark.
+  await evaluate('q("[data-setting-id=\\"agent.autonomy\\"] .setting-menu").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].map(node => [node.textContent, node.disabled])`),
+    [["Reset to default", false], ["Copy link", false], ["Copy setting ID", false]]);
+  await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Reset to default").click()`);
+  await until('q("#autonomy").value === "50" && !q("[data-setting-id=\\"agent.autonomy\\"]").hasAttribute("data-modified")');
+  await until('q("#settings-save-state").dataset.state === "saved"');
+
+  // The scope chip explains where a value comes from.
+  await evaluate('q("#agent-settings [data-scope-chip=global]").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  assert.match(await evaluate('q("#setting-popover").textContent'), /Global scope/);
+  assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".provenance-chain li")].map(node => node.textContent)`),
+    ["Built-in default", "Configuration file", "Your profile"]);
+});
+
+test("Model Atelier keeps reasoning rows, filters disabled models, persists prices and routes fallbacks", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai", baseUrl: "https://example.com/v1",
+    models: ["graded", "switch", "plain", "retired"], modelPreferences: {
+      graded: { name: "Graded", discovered: { reasoning: { control: "reasoning_effort", levels: ["low", "medium", "high"] } } },
+      switch: { name: "Switch", reasoning: { control: "thinking.type", levels: ["none", "on"] } },
+      retired: { name: "Retired", enabled: false },
+    } };
+  const mysteryProfile = { id: "profile-mystery", label: "Mystery", adapter: "anthropic", baseUrl: "https://example.com/anthropic", models: ["mystery"] };
+  const prefs = { providers: [profile, mysteryProfile], defaults: { provider: "profile-test", model: "graded",
+    fallbacks: [{ provider: "profile-test", model: "switch" }] } };
+  const updates = [];
+  const { evaluate, until, url } = await threadPage(t, create => create("Atelier"), {
+    get: () => prefs, keyStorage: () => false, key: async () => undefined,
+    save: async update => {
+      updates.push(update);
+      const owner = update.id === "profile-mystery" ? mysteryProfile : profile;
+      if (update.kind === "providerModelSettings") owner.modelPreferences = updateModelPreferences(owner, update);
+      if (update.kind === "providerFallbacks") prefs.defaults.fallbacks = update.fallbacks;
+    },
+  });
+  const api = desktopApi(url);
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=models]").click()');
+  await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded]") && q("[data-model=retired]")');
+  assert.equal(await evaluate('q("#model-hero h2").textContent'), "Graded");
+  assert.match(await evaluate('q("#model-hero").textContent'), /Default model/);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#providers .model-card")].map(card => [card.dataset.model, card.dataset.enabled])`),
+    [["graded", "true"], ["switch", "true"], ["plain", "true"], ["retired", "false"], ["mystery", "true"]]);
+
+  // Disabled models stay manageable here but are filtered out of choices.
+  const boot = await api("/api/bootstrap");
+  const listed = boot.preferences.providers.find(({ id }) => id === "profile-test");
+  assert.deepEqual(listed.models, ["graded", "switch", "plain"]);
+  assert.deepEqual(listed.disabledModels, ["retired"]);
+  await evaluate('q("[data-view=chat]").click()');
+  await until('q("#model") && [...q("#model").options].length');
+  assert.ok(await evaluate(`![...q("#model").options].some(option => option.value === "retired")`));
+  await evaluate('q("[data-settings=models]").click()');
+  await until('!q("[data-settings-panel=models]").hidden');
+  await evaluate('[...document.querySelectorAll("#model-filters .filter-chip")].find(chip => chip.textContent === "Disabled").click()');
+  await until('document.querySelectorAll("#providers .model-card").length === 1 && q("#providers .model-card").dataset.model === "retired"');
+  await evaluate('[...document.querySelectorAll("#model-filters .filter-chip")].find(chip => chip.textContent === "All").click()');
+  await until('document.querySelectorAll("#providers .model-card").length === 5');
+
+  // Every card carries a reasoning row with a state, a source and a short action list.
+  const reasoning = await evaluate(`Object.fromEntries(["graded", "switch", "plain", "mystery"].map(model => {
+    const row = q("[data-model=" + model + "] .reasoning-row");
+    return [model, { state: row.dataset.reasoningState, value: row.querySelector(".reasoning-value").textContent,
+      source: row.querySelector(".source-badge").dataset.source, badge: row.querySelector(".source-badge").textContent,
+      chips: [...row.querySelectorAll(".mode-chip")].map(chip => [chip.dataset.mode ?? "", chip.textContent, chip.getAttribute("aria-pressed")]) }];
+  }))`);
+  assert.equal(reasoning.graded.state, "auto");
+  assert.equal(reasoning.graded.source, "discovered");
+  assert.equal(reasoning.graded.badge, "Reported");
+  assert.deepEqual(reasoning.graded.chips.map(([mode]) => mode), ["default", "low", "medium", "high"]);
+  assert.equal(reasoning.switch.state, "auto");
+  assert.equal(reasoning.switch.value, "Auto · On or off");
+  assert.equal(reasoning.switch.source, "configured");
+  assert.equal(reasoning.switch.badge, "Set by you");
+  assert.equal(reasoning.plain.state, "unknown");
+  assert.equal(reasoning.plain.source, "unknown");
+  assert.equal(reasoning.plain.badge, "Unverified");
+  assert.equal(reasoning.mystery.state, "unknown");
+  // An unknown model offers a short list of configuration actions, never a full matrix.
+  assert.ok(reasoning.mystery.chips.length <= 2, "at most two actions on an unknown reasoning row");
+
+  // Choosing an effort saves the model default.
+  await evaluate('q("[data-model=switch] .reasoning-row [data-mode=on]").click()');
+  await until('q("[data-model=switch] .reasoning-row [data-mode=on]").getAttribute("aria-pressed") === "true"');
+  assert.ok(updates.some(update => update.kind === "providerModelSettings" && update.model === "switch" && update.reasoning?.default === "on"));
+
+  // Prices are entered once and come back in the inspector and the pricing table.
+  await evaluate('q("[data-model=graded] .model-name").click()');
+  await until('q("#model-inspector").open && q("#model-inspector-title").textContent === "Graded"');
+  await evaluate(`(() => {
+    const form = q("#model-inspector-form");
+    const set = (name, value) => { const field = form.elements.namedItem(name); field.value = value; field.dispatchEvent(new Event("input", { bubbles: true })); };
+    set("input", "3"); set("output", "15"); set("read", "0.3"); set("write", "3.75"); set("currency", "USD");
+    form.requestSubmit();
+  })()`);
+  await until('!q("#model-inspector").open');
+  const priceUpdate = updates.findLast(update => update.kind === "providerModelSettings" && update.model === "graded" && update.pricing);
+  assert.deepEqual(priceUpdate.pricing, { input: "3", output: "15", cache: { read: "0.3", write: "3.75" }, currency: "USD" });
+  await evaluate('q("[data-model=graded] .model-name").click()');
+  await until('q("#model-inspector").open');
+  assert.deepEqual(await evaluate(`["input", "output", "read", "write", "currency"].map(name => q('#model-inspector-form [name="' + name + '"]').value)`),
+    ["3", "15", "0.3", "3.75", "USD"]);
+  await evaluate('q("#model-inspector-discard").click()');
+  await until('!q("#model-inspector").open');
+  await evaluate('q("[data-atelier-view=pricing]").click()');
+  await until('!q("#pricing-table").hidden && q("#pricing-table tbody tr")');
+  const priceRow = await evaluate(`(() => {
+    const row = [...q("#pricing-table").querySelectorAll("tbody tr")].find(node => node.textContent.includes("Graded"));
+    return [...row.querySelectorAll("td")].map(node => node.textContent);
+  })()`);
+  const expectedPrices = await evaluate(`[3, 15, 0.3, 3.75].map(value =>
+    new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(value))`);
+  assert.deepEqual(priceRow.slice(0, 4), expectedPrices);
+  assert.equal(priceRow[4], "Set by you");
+  await evaluate('q("[data-atelier-view=cards]").click()');
+
+  // Fallback routing reorders and saves the whole list.
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#fallback-list .fallback-row")].map(row => row.querySelector("strong").textContent)`), ["Switch"]);
+  await evaluate('q("#edit-fallbacks").click()');
+  await until('!q("#fallback-picker").hidden && q("#fallback-search")');
+  await evaluate('q("#fallback-search").value = "plain"; q("#fallback-search").dispatchEvent(new Event("input"))');
+  await until('[...document.querySelectorAll("#fallback-picker .fallback-choice")].length === 1');
+  await evaluate('q("#fallback-picker .fallback-choice").click()');
+  await until('document.querySelectorAll("#fallback-list .fallback-row").length === 2');
+  await evaluate(`[...document.querySelectorAll("#fallback-list .fallback-row")][1].querySelector('[aria-label^="Move up"]').click()`);
+  await until('[...document.querySelectorAll("#fallback-list .fallback-row")].map(row => row.querySelector("strong").textContent).join() === "Plain,Switch"');
+  await evaluate('q("#fallback-form [type=submit]").click()');
+  await waitFor(() => updates.some(update => update.kind === "providerFallbacks"), "fallback save");
+  assert.deepEqual(updates.find(update => update.kind === "providerFallbacks"),
+    { kind: "providerFallbacks", fallbacks: [{ provider: "profile-test", model: "plain" }, { provider: "profile-test", model: "switch" }] });
+  await until('[...document.querySelectorAll("#fallback-list .fallback-row")].map(row => row.querySelector("strong").textContent).join() === "Plain,Switch"');
+
+  // Re-enabling a model returns it to the picker.
+  await evaluate('q("[data-model=retired] .capability-toggle").click()');
+  await waitFor(() => updates.some(update => update.kind === "providerModelSettings" && update.model === "retired" && update.enabled === true), "enable saved model");
+  await until('q("[data-model=retired]").dataset.enabled === "true"');
+  const after = await api("/api/bootstrap");
+  assert.ok(after.preferences.providers.find(({ id }) => id === "profile-test").models.includes("retired"));
+
+  // A row-level deep link opens the owning card and focuses its reasoning control.
+  await evaluate('location.hash = "#settings/models/reasoning/graded"');
+  await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded] .reasoning-row") && document.activeElement?.dataset.mode === "default"');
 });
 
 test("compact workbench keeps all eight named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
@@ -5768,8 +5992,9 @@ test("command palette groups fuzzy results, modes, keyboard navigation, recents 
       { id: "chat:deleted-chat-id", label: "Deleted chat" },
     ]));
   })()`);
+  await evaluate("window.beforeReload = true");
   await send("Page.reload");
-  await until('q("#new")?.disabled === false');
+  await until('!window.beforeReload && q("#new")?.disabled === false');
   await ctrlK();
   await until('q("#command-palette").open && q("#command-query").value === ""');
   await waitFor(async () => (await recentIds()).length === 3, "recents restored after reload");
@@ -5827,10 +6052,10 @@ test("view state restores after reload and deep links cover chat, settings, work
   assert.equal(await evaluate('q("#breadcrumb-area").textContent'), "Settings");
   await until('q("#breadcrumb").textContent === "Security"');
   await evaluate('q("#breadcrumb-area").click()');
-  await until('!q(\'[data-settings-panel="interface"]\').hidden && document.activeElement === q("#settings-search")');
-  await until('q("#breadcrumb").textContent === "Interface"');
+  await until('!q(\'[data-settings-panel="overview"]\').hidden && document.activeElement === q("#settings-search")');
+  await until('q("#breadcrumb").textContent === "Overview"');
   await evaluate('q("#breadcrumb").click()');
-  assert.ok(await evaluate('document.activeElement === q(\'[data-settings="interface"]\')'));
+  assert.ok(await evaluate('document.activeElement === q(\'[data-settings="overview"]\')'));
 
   await evaluate(`location.hash = "#workbench/files/src/hello-world.ts?projectId=${projectId}&chatId=${ids.alpha}"`);
   await until(`!q("#workbench").hidden && q("#tab-files").ariaSelected === "true" &&
@@ -5849,8 +6074,9 @@ test("view state restores after reload and deep links cover chat, settings, work
   }, "saved workbench view state");
 
   await evaluate('history.replaceState(null, "", location.pathname)');
+  await evaluate('window.beforeReload = true');
   await send("Page.reload");
-  await until('q("#new")?.disabled === false');
+  await until('!window.beforeReload && q("#new")?.disabled === false');
   await until(`!q("#workbench").hidden && q("#tab-files").ariaSelected === "true" &&
     q(".wb-code")?.textContent.includes("export const hello") && q("#breadcrumb").textContent === "Alpha chat"`);
   await until('location.hash.includes("workbenchTab=files") && location.hash.includes("filePath=src%2Fhello-world.ts")');
@@ -5969,8 +6195,9 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await evaluate('q("#tab-files").click()');
   await until('q("#tab-files").ariaSelected === "true"');
 
+  await evaluate('window.beforeReload = true');
   await send("Page.reload");
-  await until('q("#new")?.disabled === false');
+  await until('!window.beforeReload && q("#new")?.disabled === false');
   await until(`!q("#workbench").hidden && q("#workbench").checkVisibility({ visibilityProperty: true }) &&
     q("#tab-files").ariaSelected === "true" && q("#tab-diffs").classList.contains("pinned") &&
     q("#workbench [role=tablist]").children[0].id === "tab-diffs"`);
@@ -6533,7 +6760,7 @@ test("onboarding does not open while a restored run is active", threadBrowser, a
   assert.ok(await evaluate('window.__restoredRunLists >= 1'));
 });
 
-test("Integrations overview cards, counts, MCP stepper, settings summary and links use bootstrap integration status", threadBrowser, async t => {
+test("Integrations dockyard overview cards, status dot, MCP stepper and runtime matrix, settings summary and links use bootstrap integration status", threadBrowser, async t => {
   const { evaluate, until, url } = await threadPage(t, async (create, { workspace, home }) => {
     await writeFile(join(home, "penguin.json"), JSON.stringify({
       version: 1,
@@ -6557,55 +6784,69 @@ test("Integrations overview cards, counts, MCP stepper, settings summary and lin
   const skillsTotal = boot.integrations.skills.total;
   const skillsActive = boot.integrations.skills.counts.active;
   assert.ok(skillsTotal >= 1 && skillsActive >= 1);
+  // The same attention rule the dockyard uses, kept in the test so expectations follow bootstrap data.
+  const attentionStatuses = ["needs-trust", "permission-required", "needs-setup", "unavailable"];
+  const kinds = ["mcp", "skills", "hooks", "plugins"];
+  const attentionOf = source => kinds.flatMap(kind => (source[kind].items ?? []).filter(item => attentionStatuses.includes(item.status)));
   const overviewContexts = await evaluate(`[...document.querySelectorAll(".integrations-overview")].map(host => {
     const cards = [...host.querySelectorAll(".integration-card")].map(card => ({
       kind: card.dataset.integrationKind,
-      current: card.dataset.current === "true",
-      total: card.querySelector(".integration-card-total")?.textContent,
+      title: card.querySelector(".integration-card-title")?.textContent,
       action: card.querySelector("[data-integration-action]")?.dataset.integrationAction,
+      ring: Boolean(card.querySelector(".status-ring")?.style.getPropertyValue("--ring")),
       chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
     }));
     return { context: host.dataset.integrationContext, cards };
   })`);
-  assert.deepEqual(overviewContexts.map(host => host.context).sort(), ["hooks", "mcp", "plugins", "skills"]);
+  assert.deepEqual(overviewContexts.map(host => host.context), ["overview"]);
   for (const host of overviewContexts) {
-    assert.deepEqual(host.cards.map(card => card.kind), ["mcp", "skills", "hooks", "plugins"]);
+    assert.deepEqual(host.cards.map(card => card.kind), kinds);
     for (const card of host.cards) {
       const group = boot.integrations[card.kind];
-      assert.equal(card.total, `${group.total} total`);
-      assert.equal(card.current, card.kind === host.context);
+      assert.equal(card.title, { mcp: "MCP servers", skills: "Skills", hooks: "Hooks", plugins: "Plugins" }[card.kind], `${host.context}/${card.kind}`);
       assert.equal(card.action, card.kind);
+      assert.equal(card.ring, group.total > 0, `${host.context}/${card.kind} ring`);
       const shown = boot.integrations.statuses.filter(status => (group.counts[status] ?? 0) > 0);
-      const expected = shown.length ? shown : ["off"];
-      assert.deepEqual(card.chips.map(chip => chip.status), expected, `${host.context}/${card.kind}`);
-      assert.equal(card.chips[0].label, shown.length
-        ? `${boot.integrations.statusLabels[shown[0]]} · ${group.counts[shown[0]]}`
-        : boot.integrations.statusLabels.off, `${host.context}/${card.kind}`);
+      assert.deepEqual(card.chips.map(chip => chip.status), shown.length ? shown : ["off"], `${host.context}/${card.kind}`);
+      if (shown.length) {
+        assert.deepEqual(card.chips.map(chip => chip.label),
+          shown.map(status => `${boot.integrations.statusLabels[status]} · ${group.counts[status]}`), `${host.context}/${card.kind}`);
+      } else {
+        assert.deepEqual(card.chips.map(chip => chip.label), ["Not configured"], `${host.context}/${card.kind}`);
+      }
     }
   }
-  const navCounts = () => evaluate(`Object.fromEntries([...document.querySelectorAll("[data-integration-count]")].map(node => [node.dataset.integrationCount, node.textContent]))`);
-  let counts = await navCounts();
-  assert.equal(counts.mcp, "1/2");
-  assert.equal(counts.skills, `${skillsActive}/${skillsTotal}`);
-  assert.equal(counts.hooks, "1/1");
+  // One dockyard entry with a status dot and no counts in the navigation.
+  const dockyard = () => evaluate(`(() => {
+    const dot = q("#integration-status");
+    const entry = q('#sidebar [data-view=integrations]');
+    return { state: dot.dataset.state, text: dot.textContent, title: dot.title,
+      entry: entry.textContent, hubCounts: document.querySelectorAll("[data-integration-count]").length };
+  })()`);
+  let dock = await dockyard();
+  const expectedDot = attentionOf(boot.integrations).length ? "attention"
+    : kinds.some(kind => boot.integrations[kind].counts.active) ? "active" : "off";
+  assert.equal(dock.state, expectedDot);
+  assert.equal(dock.text, "");
+  assert.equal(dock.hubCounts, 0);
+  assert.ok(!/\d/.test(dock.entry), "the dockyard entry carries no counts");
 
   await evaluate('q("[data-view=skills]").click()');
   await until('q("[data-skill=fixture-guide] [role=switch]")?.getAttribute("aria-checked") === "true"');
   await evaluate('q("[data-skill=fixture-guide] [role=switch]").click()');
-  await until(`q("[data-integration-count=skills]").textContent === "${skillsActive - 1}/${skillsTotal}" && q("[data-skill=fixture-guide] .status-chip")?.dataset.status === "off"`);
+  await until('q("[data-skill=fixture-guide] .status-chip")?.dataset.status === "off"');
   await waitFor(async () => {
     const fresh = await api("/api/bootstrap");
     return fresh.integrations.skills.counts.active === skillsActive - 1 && fresh.integrations.skills.counts.off === 1;
   }, "skill integration count update");
   boot = await api("/api/bootstrap");
-  counts = await navCounts();
-  assert.equal(counts.skills, `${skillsActive - 1}/${skillsTotal}`);
+  await until(`[...document.querySelectorAll('.integration-card[data-integration-kind="skills"] .status-chip')].some(chip => chip.dataset.status === "off")`);
+  dock = await dockyard();
+  assert.equal(dock.state, expectedDot);
   const skillCard = await evaluate(`(() => {
-    const card = document.querySelector('.integrations-overview[data-integration-context="plugins"] .integration-card[data-integration-kind="skills"]');
-    return { total: card.querySelector(".integration-card-total").textContent,
-      chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })) };
+    const card = document.querySelector('.integrations-overview[data-integration-context="overview"] .integration-card[data-integration-kind="skills"]');
+    return { chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })) };
   })()`);
-  assert.equal(skillCard.total, `${skillsTotal} total`);
   assert.ok(skillCard.chips.some(chip => chip.status === "off" && chip.label === "Off · 1"));
 
   await evaluate('q("[data-view=mcp]").click()');
@@ -6628,28 +6869,50 @@ test("Integrations overview cards, counts, MCP stepper, settings summary and lin
   assert.equal(steppers.docs.steps[1].label, "Active in this project");
   assert.match(steppers.docs.steps[2].label, /^Available in runtime /);
   assert.deepEqual(steppers.unused.steps.map(step => step.status), ["off", "off", "off"]);
+  // Every runtime the server knows gets a row, with the reason when it is not available.
+  const matrix = await evaluate(`(() => {
+    const node = q('#servers [data-server="docs"] .runtime-matrix');
+    if (!node) return null;
+    return { summary: node.querySelector("summary").textContent,
+      caption: node.querySelector("caption").textContent,
+      rows: [...node.querySelectorAll("tbody tr")].map(row => ({
+        runtime: row.dataset.runtime, name: row.querySelector("th").textContent.trim(),
+        status: row.querySelector(".status-chip")?.dataset.status,
+        detail: row.lastElementChild.textContent,
+      })) };
+  })()`);
+  assert.ok(matrix, "runtime matrix is shown for the MCP server");
+  assert.equal(matrix.summary, "Runtime availability");
+  assert.equal(matrix.caption, "docs in each runtime");
+  const runtimes = (await api("/api/runtimes")).descriptors.map(({ id }) => id);
+  assert.ok(matrix.rows.length >= 1);
+  const positions = matrix.rows.map(row => runtimes.indexOf(row.runtime));
+  assert.ok(positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1])),
+    "runtime matrix follows the runtime order");
+  for (const row of matrix.rows) {
+    assert.ok(row.name.length > 0, row.runtime);
+    assert.ok(row.status.length > 0, row.runtime);
+    assert.ok(row.detail.length > 0, row.runtime + " reason");
+  }
 
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=integrations]").click()');
   await until('!q("#settings").hidden && !q(\'[data-settings-panel="integrations"]\').hidden');
-  const groups = ["mcp", "skills", "hooks", "plugins"].map(kind => boot.integrations[kind]);
-  const total = groups.reduce((sum, group) => sum + group.total, 0);
-  const active = groups.reduce((sum, group) => sum + group.counts.active, 0);
+  const attention = attentionOf(boot.integrations);
   assert.equal(await evaluate('q("#settings-integrations-summary").textContent'),
-    `${active} active of ${total} configured across MCP servers, skills, hooks and plugins.`);
+    attention.length ? "Some integrations need an action before they can be used." : "Configured integrations are ready.");
   const meta = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-settings-integration]")].map(host => [
-    host.dataset.settingsIntegration, { chips: [...host.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
-      total: [...host.querySelectorAll("span")].find(span => /total|configured/.test(span.textContent))?.textContent ?? "" },
+    host.dataset.settingsIntegration, [...host.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
   ]))`);
-  assert.deepEqual(meta.mcp, { chips: [{ status: "active", label: "Active · 1" }, { status: "off", label: "Off · 1" }], total: "2 total" });
-  assert.equal(meta.skills.total, `${skillsTotal} total`);
-  assert.ok(meta.skills.chips.some(chip => chip.status === "off" && chip.label === "Off · 1"));
-  assert.deepEqual(meta.plugins, { chips: [{ status: "off", label: "Off · 0" }], total: "0 configured" });
+  assert.deepEqual(meta.mcp, [{ status: "active", label: "Active" }]);
+  assert.deepEqual(meta.skills, [{ status: "active", label: "Active" }]);
+  assert.deepEqual(meta.hooks, [{ status: "active", label: "Active" }]);
+  assert.deepEqual(meta.plugins, [{ status: "off", label: "Not configured" }]);
   for (const view of ["mcp", "skills", "hooks", "plugins"]) {
     await evaluate('q("[data-view=settings]").click(); q("[data-settings=integrations]").click()');
     await until('!q("#settings").hidden && !q(\'[data-settings-panel="integrations"]\').hidden');
     await evaluate(`q('#settings-integrations [data-open-view="${view}"]').click()`);
     await until(`!q("#${view}").hidden && location.hash === "#${view}"`);
-    assert.equal(await evaluate(`q('#sidebar [data-view="${view}"]').getAttribute("aria-current")`), "page");
+    assert.equal(await evaluate(`q('#integration-hub [data-view="${view}"]').getAttribute("aria-current")`), "page");
   }
 });
 
@@ -6827,8 +7090,9 @@ test("transcript detail cycles through Normal, Thinking and Verbose and persists
     level: "Verbose", label: "Transcript Verbose. Switch to Normal", reasoning: true, group: true, tool: true,
     saved: "Verbose", toasts: ["Transcript · Verbose"], toastCount: 1,
   });
+  await evaluate("window.beforeReload = true");
   await send("Page.reload");
-  await until('document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await until('!window.beforeReload && document.querySelector(".session") && !document.querySelector("#new").disabled');
   await evaluate('window.q = selector => document.querySelector(selector); void 0');
   assert.equal(await evaluate('q("#transcript-detail strong").textContent'), "Verbose");
   await evaluate('q(".session").click()');

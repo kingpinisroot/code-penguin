@@ -175,6 +175,21 @@ test("the workbench shows agent browser control and chat actions stay safe durin
   await until(`!q("#stop").hidden && q(".session-row.running")`);
   const id = await evaluate(`q(".session-row.running").dataset.sessionId`);
 
+  // Configuration changes during a run say they apply to the next run.
+  await evaluate(`q('[data-view="settings"]').click()`);
+  await until(`!q("#run-config-banner").hidden`);
+  assert.equal(await evaluate(`q("#run-config-banner").children[1].textContent`), "A run is active. Changes apply to the next run.");
+  await evaluate(`q("#run-config-banner button").click()`);
+  await until(`!q("#chat").hidden`);
+  await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="agent"]').click()`);
+  await until(`!q("#agent-settings fieldset").disabled`);
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = field.value === "85" ? "60" : "85";
+    field.dispatchEvent(new Event("input", { bubbles: true })); q("#agent-settings").requestSubmit(); })()`);
+  await until(`!q("#next-run-note").hidden && q("#next-run-note").textContent.includes("Applies to the next run")`);
+  assert.match(await evaluate(`q("#next-run-note").textContent`),
+    /Configuration saved · Applies to the next run\. Active runs keep their earlier settings\./);
+  await evaluate(`q('[data-view="chat"]').click()`);
+
   // Safe actions and new chats stay available during this run.
   assert.deepEqual(await evaluate(`["rename", "export", "delete", "thread-manage", "new"].map((key) => q("#" + key).disabled)`),
     [false, false, false, false, false]);

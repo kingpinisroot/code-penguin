@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { reasoningStatus } from "../../src/llm/reasoning.ts";
 import { desktopModelName, modelPreference } from "../../src/llm/model-names.ts";
-import { desktopReasoningOptions, desktopReasoningSource, desktopTarget, migrateProviderPreferences, refreshProviderModelList, updateModelPreferences, updateProviderProfile } from "../../src/desktop/providers.ts";
+import { responseCost } from "../../src/usage/cost.ts";
+import { cleanProviderSelections, desktopModelDetails, desktopModelPrice, desktopPrices, desktopReasoningDefault,
+  desktopReasoningMetadata, desktopReasoningOptions, desktopReasoningSource, desktopTarget, disabledModelState,
+  migrateProviderPreferences, modelEnabled, offeredPreferences, refreshProviderModelList, updateModelPreferences,
+  updateProviderProfile } from "../../src/desktop/providers.ts";
 
 test("provider migration keeps endpoint identities, encrypted keys, and real model selections", () => {
   const prefs = {
@@ -235,4 +239,245 @@ test("model preferences accept a thinking switch on compatible endpoints only", 
   assert.throws(() => updateModelPreferences(gateway, { model: "qwen-fixture", control: "reasoning_effort", levels: ["on"] }), /supported effort levels/);
   const messages = { id: "profile-messages", label: "Messages", baseUrl: "https://messages.local/v1/messages", models: ["claude-fixture"] };
   assert.throws(() => updateModelPreferences(messages, { model: "claude-fixture", mode: "thinking" }), /not available/);
+});
+
+test("model pricing is bounded, validated, merged on partial updates and cleared with null", () => {
+  const profile = { id: "profile-pricing", label: "Pricing", baseUrl: "https://pricing.local/v1", models: ["model-a"] };
+  for (const pricing of [
+    { input: -0.01, output: 1 }, { input: 1, output: 1_000_001 }, { input: "abc", output: 1 },
+    { input: Infinity, output: 1 }, { input: 1 }, { output: 1 }, { input: 1, output: 1, currency: "US" },
+    { input: 1, output: 1, cache: { read: -1 } }, { input: 1, output: 1, cache: { write: 1_000_001 } },
+    [1, 2], "3",
+  ]) {
+    assert.throws(() => updateModelPreferences(profile, { model: "model-a", pricing }), /price|currency/, JSON.stringify(pricing));
+  }
+  // Zero is a real rate, the upper bound is inclusive, and strings are numbers.
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", pricing: { input: "3.5", output: 0, currency: "eur" } });
+  assert.deepEqual(modelPreference(profile, "model-a").pricing, { currency: "EUR", input: 3.5, output: 0 });
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, pricing: { input: 1_000_000, output: 2 } });
+  assert.deepEqual(modelPreference(profile, "model-a").pricing, { currency: "EUR", input: 1_000_000, output: 2 });
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", pricing: { input: 1, output: 2, cache: { read: 0.5, write: 0.25 } } });
+  assert.deepEqual(modelPreference(profile, "model-a").pricing.cache, { read: 0.5, write: 0.25 });
+  // Null clears only the price, and a partial update keeps the rest of the entry.
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", name: "Model A" });
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, pricing: { input: 1, output: 2 } });
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, pricing: null });
+  assert.deepEqual(modelPreference(profile, "model-a"), { name: "Model A" });
+});
+
+test("model enabled and capability settings merge, clear and keep the fields they do not name", () => {
+  const profile = { id: "profile-caps", label: "Caps", baseUrl: "https://caps.local/v1", models: ["model-a"],
+    modelPreferences: { "model-a": { name: "A", capabilities: { tools: true, images: false } } } };
+  assert.equal(modelEnabled(profile, "model-a"), true);
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, capabilities: { cache: true } });
+  assert.deepEqual(modelPreference(profile, "model-a").capabilities, { tools: true, images: false, cache: true });
+  // A blank value returns one capability to unknown; null clears them all.
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, capabilities: { tool_calls: true, tools: null } });
+  assert.deepEqual(modelPreference(profile, "model-a").capabilities, { images: false, cache: true });
+  assert.throws(() => updateModelPreferences(profile, { model: "model-a", capabilities: { tools: "yes" } }), /must be true, false or empty/);
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, capabilities: null });
+  assert.deepEqual(modelPreference(profile, "model-a"), { name: "A" });
+  // Only `false` is stored; true removes it again.
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", enabled: false });
+  assert.equal(modelEnabled(profile, "model-a"), false);
+  assert.equal(modelPreference(profile, "model-a").enabled, false);
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", enabled: true });
+  assert.equal(modelPreference(profile, "model-a").enabled, undefined);
+  assert.equal(modelEnabled(profile, "model-a"), true);
+  assert.throws(() => updateModelPreferences(profile, { model: "model-a", enabled: null }), /whether the model is enabled/);
+  assert.throws(() => updateModelPreferences(profile, { model: "not-saved", enabled: false }), /Choose a saved model/);
+});
+
+test("reasoning defaults are saved only for supported modes and reported with their source", () => {
+  const profile = { id: "profile-reasoning", label: "Reasoning", baseUrl: "https://reasoning.local/v1", models: ["model-a"],
+    modelPreferences: { "model-a": { discovered: { reasoning: { control: "reasoning_effort",
+      levels: ["none", "low", "high"], reasoningSupported: true, toggle: true } } } } };
+  assert.deepEqual(desktopReasoningMetadata(profile, "model-a"), { supported: true, default: "default",
+    modes: ["default", "none", "low", "high"], toggle: { off: "none", on: "default" }, source: "discovered" });
+  assert.equal(desktopReasoningDefault(profile, "model-a"), undefined);
+  profile.modelPreferences = updateModelPreferences(profile, { model: "model-a", partial: true, reasoning: { default: "high" } });
+  assert.equal(modelPreference(profile, "model-a").reasoningDefault, "high");
+  assert.equal(desktopReasoningDefault(profile, "model-a"), "high");
+  assert.deepEqual(desktopReasoningMetadata(profile, "model-a").toggle, { off: "none", on: "high" });
+  assert.throws(() => updateModelPreferences(profile, { model: "model-a", partial: true, reasoning: { default: "max" } }),
+    /default reasoning mode this model supports/);
+  assert.throws(() => updateModelPreferences(profile, { model: "model-a", partial: true, reasoning: { default: "bogus" } }),
+    /supported default reasoning mode/);
+  // A configured reasoning control is reported as configured, never as discovered.
+  const configured = { id: "profile-configured", label: "Configured", baseUrl: "https://configured.local/v1", models: ["model-b"],
+    modelPreferences: { "model-b": { reasoning: { control: "reasoning_effort", levels: ["low", "medium"] } } } };
+  assert.deepEqual(desktopReasoningMetadata(configured, "model-b"), { supported: true, default: "default",
+    modes: ["default", "low", "medium"], source: "configured" });
+  configured.modelPreferences = updateModelPreferences(configured, { model: "model-b", partial: true, reasoning: null });
+  assert.equal(modelPreference(configured, "model-b"), undefined);
+});
+
+test("disabled models leave offered lists, defaults and fallbacks while a chat keeps its model", () => {
+  const a = { id: "profile-a", label: "A", baseUrl: "https://a.local/v1", models: ["a1", "a2"],
+    modelPreferences: { a1: { enabled: false }, a2: {} } };
+  const b = { id: "profile-b", label: "B", baseUrl: "https://b.local/v1", models: ["b1", "b2"],
+    modelPreferences: { b1: { enabled: false } } };
+  assert.equal(modelEnabled(a, "a1"), false);
+  assert.equal(modelEnabled(a, "a2"), true);
+  // Old preferences without enabled fields are returned unchanged.
+  const old = { providers: [{ id: "profile-old", label: "Old", baseUrl: "https://old.local/v1", models: ["x", "y"] }],
+    defaults: { provider: "profile-old", model: "y" } };
+  assert.equal(offeredPreferences(old), old);
+
+  const prefs = { providers: [a, b], defaults: { provider: "profile-a", model: "a1",
+    fallbacks: [{ provider: "profile-a", model: "a1" }, { provider: "profile-b", model: "b2" }] } };
+  const offered = offeredPreferences(prefs);
+  assert.deepEqual(offered.providers.map(({ id, models }) => [id, models]), [["profile-a", ["a2"]], ["profile-b", ["b2"]]]);
+  assert.deepEqual(offered.defaults, { provider: "profile-a", model: "a2", fallbacks: [{ provider: "profile-b", model: "b2" }] });
+  // The input is not mutated.
+  assert.deepEqual(prefs.providers[0].models, ["a1", "a2"]);
+  assert.deepEqual(prefs.defaults, { provider: "profile-a", model: "a1",
+    fallbacks: [{ provider: "profile-a", model: "a1" }, { provider: "profile-b", model: "b2" }] });
+  // A chat's earlier model is kept, listed last so it never becomes the default.
+  assert.deepEqual(offeredPreferences(prefs, { provider: "profile-a", model: "a1" }).providers[0].models, ["a2", "a1"]);
+
+  assert.deepEqual(disabledModelState(prefs, { provider: "profile-a", model: "a1" }), { enabled: false, status: "off",
+    reason: "disabled", provider: "profile-a", model: "a1", fallback: { provider: "profile-a", model: "a2", displayName: "A2" } });
+  assert.equal(disabledModelState(prefs, { provider: "profile-a", model: "a2" }), undefined);
+  // Without any enabled model in the chat's provider the fallback is null, and the default is dropped.
+  const exhausted = { providers: [{ ...a, modelPreferences: { a1: { enabled: false }, a2: { enabled: false } } }],
+    defaults: { provider: "profile-a", model: "a1" } };
+  assert.equal(disabledModelState(exhausted, { provider: "profile-a", model: "a1" }).fallback, null);
+  const cleaned = structuredClone(exhausted.defaults);
+  cleanProviderSelections(cleaned, exhausted.providers);
+  assert.deepEqual(cleaned, {});
+  assert.deepEqual(offeredPreferences(exhausted).defaults, {});
+});
+
+test("provider forms keep disabled models unless includeDisabled states the list is complete", () => {
+  const credentials = { encrypt: (key) => `enc:${key}`, decrypt: (encrypted) => encrypted.slice(4) };
+  const previous = { id: "profile-a", label: "A", baseUrl: "https://a.local/v1", models: ["m-a", "m-b", "m-c"], encrypted: "enc:key",
+    modelPreferences: { "m-a": { name: "A" }, "m-b": { enabled: false },
+      "m-c": { pricing: { currency: "USD", input: 1, output: 2 } } } };
+  const kept = updateProviderProfile({ id: "profile-a", label: "Renamed", baseUrl: "https://a.local/v1", models: "m-a\nm-c" },
+    previous, credentials);
+  assert.deepEqual(kept.models, ["m-a", "m-c", "m-b"]);
+  assert.deepEqual(modelPreference(kept, "m-b"), { enabled: false });
+  const complete = updateProviderProfile({ id: "profile-a", label: "Renamed", baseUrl: "https://a.local/v1",
+    models: "m-a\nm-c", includeDisabled: true }, previous, credentials);
+  assert.deepEqual(complete.models, ["m-a", "m-c"]);
+  assert.equal(modelPreference(complete, "m-b"), undefined);
+  // Another endpoint keeps the naming and enabled choice, not limits, prices or capabilities.
+  const moved = updateProviderProfile({ id: "profile-a", label: "Moved", baseUrl: "https://b.local/v1", models: "m-a\nm-b\nm-c" },
+    previous, credentials);
+  assert.deepEqual(modelPreference(moved, "m-a"), { name: "A" });
+  assert.deepEqual(modelPreference(moved, "m-b"), { enabled: false });
+  assert.equal(modelPreference(moved, "m-c"), undefined);
+});
+
+test("model details and cost estimates use only user-entered prices, without inventing one", () => {
+  const configPrices = {
+    "openai-compatible/model-a": { currency: "USD", inputPerMillion: 9, outputPerMillion: 9 },
+    "openai-compatible/model-b": { currency: "USD", inputPerMillion: 2, outputPerMillion: 8 },
+  };
+  const profile = { id: "profile-prices", label: "Prices", baseUrl: "https://prices.local/v1", models: ["model-a", "model-b", "model-c"],
+    modelPreferences: { "model-a": { pricing: { currency: "EUR", input: 1, output: 3 } }, "model-c": {} } };
+  const a = desktopModelDetails(profile, "model-a", configPrices);
+  assert.deepEqual([a.pricing, a.pricingSource], [{ currency: "EUR", input: 1, output: 3 }, "model"]);
+  const b = desktopModelDetails(profile, "model-b", configPrices);
+  assert.deepEqual([b.pricing, b.pricingSource], [{ currency: "USD", input: 2, output: 8 }, "config"]);
+  const c = desktopModelDetails(profile, "model-c", configPrices);
+  assert.deepEqual([c.pricing, c.pricingSource], [null, null]);
+  assert.equal(desktopModelPrice(profile, "model-c"), undefined);
+  assert.equal(desktopModelPrice(undefined, "model-a"), undefined);
+
+  const priceA = desktopModelPrice(profile, "model-a");
+  assert.deepEqual([priceA.currency, priceA.inputPerMillion, priceA.outputPerMillion, priceA.cachedInputPerMillion],
+    ["EUR", 1, 3, undefined]);
+  const tokens = { promptTokens: 1_000_000, completionTokens: 1_000_000 };
+  assert.deepEqual(responseCost(tokens, priceA), { amount: 4, currency: "EUR" });
+  assert.deepEqual(responseCost(tokens, undefined), { reason: "no-price" });
+  assert.deepEqual(responseCost({ ...tokens, cache: { readTokens: 10 } }, priceA), { reason: "unpriced-cache-tokens" });
+
+  // Discovered capabilities win over configured ones, and each value keeps its source.
+  const capable = { id: "profile-capable", label: "Capable", baseUrl: "https://capable.local/v1", models: ["cap-model"],
+    modelPreferences: { "cap-model": { discovered: { capabilities: { tools: true, images: false },
+      reasoning: { control: "reasoning_effort", levels: ["low", "high"] } },
+    capabilities: { tools: false, cache: true }, reasoning: { control: "reasoning_effort", levels: ["low"] } } } };
+  const detail = desktopModelDetails(capable, "cap-model");
+  assert.deepEqual(detail.capabilities, { reasoning: true, tools: true, images: false, cache: true });
+  assert.deepEqual(detail.capabilitySources, { reasoning: "discovered", tools: "discovered", images: "discovered", cache: "configured" });
+
+  // A model two profiles price differently is left out instead of guessed.
+  const twin = { ...profile, id: "profile-twin", modelPreferences: { "model-a": { pricing: { currency: "EUR", input: 2, output: 3 } } } };
+  assert.deepEqual(desktopPrices([profile, twin]), {});
+  const same = { ...profile, id: "profile-same" };
+  assert.deepEqual(desktopPrices([profile, same]), { "openai-compatible/model-a":
+    { currency: "EUR", inputPerMillion: 1, outputPerMillion: 3, cachedInputPerMillion: undefined, cacheWritePerMillion: undefined } });
+  assert.deepEqual(desktopPrices([]), {});
+});
+
+test("old preference shapes stay usable and damaged new fields are dropped on migration", () => {
+  const old = { providers: [{ id: "profile-old", label: "Old", baseUrl: "https://old.local/v1", models: ["old-model"],
+    modelPreferences: { "old-model": { name: "Old model", contextWindow: 4096, maxTokens: 512,
+      reasoning: { control: "reasoning_effort", levels: ["low"] } } } }],
+  defaults: { provider: "profile-old", model: "old-model" } };
+  const before = structuredClone(old);
+  assert.equal(migrateProviderPreferences(old), false);
+  assert.deepEqual(old, before);
+  assert.deepEqual(offeredPreferences(old), old);
+  assert.equal(desktopModelDetails(old.providers[0], "old-model").pricing, null);
+  assert.equal(modelEnabled(old.providers[0], "old-model"), true);
+
+  const damaged = { providers: [{ id: "profile-old", label: "Old", baseUrl: "https://old.local/v1", models: ["x"],
+    modelPreferences: { x: { name: "X", enabled: "no", pricing: { currency: "us", input: -1, output: 2 },
+      capabilities: { tools: "yes" }, reasoningDefault: "bogus" } } }], defaults: {} };
+  assert.equal(migrateProviderPreferences(damaged), true);
+  assert.deepEqual(damaged.providers[0].modelPreferences.x, { name: "X" });
+
+  const valid = { providers: [{ id: "profile-old", label: "Old", baseUrl: "https://old.local/v1", models: ["x"],
+    modelPreferences: { x: { enabled: false, pricing: { currency: "eur", input: 1, output: 2, cache: { read: 0.5 } },
+      capabilities: { tools: true, images: false }, reasoningDefault: "default" } } }], defaults: {} };
+  assert.equal(migrateProviderPreferences(valid), true);
+  assert.deepEqual(valid.providers[0].modelPreferences.x, { enabled: false,
+    pricing: { currency: "EUR", input: 1, output: 2, cache: { read: 0.5 } },
+    capabilities: { tools: true, images: false } });
+});
+
+test("model refresh replaces only discovered fields and keeps owner settings", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [
+    { id: "m-a", name: "Discovered A", context_length: 1000, capabilities: { tools: { supported: true } } },
+  ] }));
+  const profile = { id: "profile-refresh", label: "Refresh", baseUrl: "https://refresh.local/v1", models: ["m-a"],
+    modelPreferences: { "m-a": { enabled: false, pricing: { currency: "USD", input: 1, output: 2 }, capabilities: { images: true },
+      reasoningDefault: "high", reasoning: { control: "reasoning_effort", levels: ["low", "high"] },
+      discovered: { name: "Old", contextWindow: 5 } } } };
+  Object.assign(profile, await refreshProviderModelList(profile));
+  const saved = modelPreference(profile, "m-a");
+  assert.equal(saved.enabled, false);
+  assert.deepEqual(saved.pricing, { currency: "USD", input: 1, output: 2 });
+  assert.deepEqual(saved.capabilities, { images: true });
+  assert.equal(saved.reasoningDefault, "high");
+  assert.deepEqual(saved.reasoning, { control: "reasoning_effort", levels: ["low", "high"] });
+  assert.equal(saved.discovered.name, "Discovered A");
+  assert.equal(saved.discovered.contextWindow, 1000);
+  assert.deepEqual(saved.discovered.capabilities, { tools: true });
+});
+
+test("a thinking switch beside graded effort sends thinking.type only for off", async (t) => {
+  const observed = [];
+  t.mock.method(globalThis, "fetch", async (_url, request) => {
+    observed.push(JSON.parse(request.body));
+    return Response.json({ choices: [{ message: { content: "OK" } }] });
+  });
+  const profile = { id: "profile-both", label: "Both", baseUrl: "https://both.local/v1", models: ["both-model"],
+    modelPreferences: { "both-model": { discovered: { reasoning: { control: "reasoning_effort",
+      levels: ["none", "low", "high"], reasoningSupported: true, toggle: true } } } } };
+  const { provider } = await desktopTarget(profile, "both-model").resolve();
+  const messages = [{ role: "user", content: "Hello" }];
+  await provider.chat({ messages, reasoning: "none" });
+  assert.deepEqual(observed.at(-1).thinking, { type: "disabled" });
+  assert.ok(!Object.hasOwn(observed.at(-1), "reasoning_effort"));
+  await provider.chat({ messages, reasoning: "high" });
+  assert.equal(observed.at(-1).reasoning_effort, "high");
+  assert.ok(!Object.hasOwn(observed.at(-1), "thinking"));
+  // A chat that left the mode at `default` uses the model's saved default.
+  profile.modelPreferences["both-model"].reasoningDefault = "none";
+  await provider.chat({ messages, reasoning: "default" });
+  assert.deepEqual(observed.at(-1).thinking, { type: "disabled" });
 });

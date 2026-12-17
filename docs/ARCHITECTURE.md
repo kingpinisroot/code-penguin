@@ -187,7 +187,7 @@ With `?detect=1` (GET or PATCH) the response adds progress derived from real
 state: `{ detectedSteps, effectiveSteps, remainingSteps, complete, firstRun }`.
 `detectedSteps` are the suggested steps found done: `project` (a project other
 than the scratch workspace exists), `model` (the selected model is usable, or a
-saved provider lists a model), `trust` (the active, non-scratch project is
+saved provider lists an enabled model), `trust` (the active, non-scratch project is
 trusted), `permissions` (a permission preset or mode was chosen),
 `first-message` (a bounded scan of the 64 newest session files' first 64 KiB
 finds a user message). Detection only adds: `effectiveSteps` is the stored
@@ -414,6 +414,66 @@ tools only after receiving a complete turn and coalesces identical tool IDs
 within that turn. It rejects conflicting duplicate IDs. Switching providers does
 not rerun a completed tool turn. Partial output can still fail, and distinct
 tool IDs can represent separate requests for the same operation.
+
+### Model settings
+
+`modelPreferences[<model ID>]` of a desktop provider profile holds what is
+saved about one model (`DesktopModelPreference` in `src/desktop/providers.ts`):
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `contextWindow`, `maxTokens` | Display name and limits entered by the user |
+| `enabled` | Only `false` is stored; absent means enabled |
+| `pricing` | `{ currency, input, output, cache?: { read?, write? } }`, rates per million tokens, 0 to 1,000,000; `currency` defaults to `USD` |
+| `capabilities` | `{ reasoning?, tools?, images?, cache? }` booleans; absent means unknown, never "no" |
+| `reasoning` | Configured control: `{ control, levels, reasoningSupported?, toggle? }` |
+| `reasoningDefault` | Mode for chats that have not chosen one |
+| `discovered` | What the last model list refresh reported: `name`, `contextWindow`, `reasoning`, `capabilities` |
+
+`PUT /api/preferences` with `{ kind: "providerModelSettings", id, model, … }`
+changes them. An update with `enabled`, `pricing`, `capabilities`, `reasoning`
+or `partial: true` changes only the fields it names; any other update is the
+whole settings form, where a missing `name` or `mode` clears that setting.
+`null` clears `pricing`, `capabilities` (or one capability) and `reasoning`.
+`reasoning` takes `{ supported?, modes?, toggle?, default? }`. Unknown fields
+are dropped and invalid values rejected; invalid stored values are dropped when
+the preferences load. A model list refresh replaces only `discovered`.
+
+**Disabled models** are left out of pickers, defaults, fallbacks and the models
+offered to delegates (`offeredPreferences`). Choosing one is 409
+`model_disabled`. Saved defaults move to the provider's first enabled model and
+disabled fallbacks are removed; the response then carries `selectionChanges:
+{ default?: { from, to }, removedFallbacks? }`. A chat that selected the model
+earlier keeps using it: its `GET /api/sessions/:id` has `disabledModel:
+{ enabled, status, reason, provider, model, fallback }`, where `fallback` is the
+model to switch to, or `null`. `GET /api/bootstrap` and
+`GET /api/runtimes/penguin/models` list enabled models; `?includeDisabled=true`
+lists all. Bootstrap always names the others in `disabledModels`. Saving a
+provider form that omits a disabled model keeps it, unless the form sends
+`includeDisabled: true` to state that its list is complete.
+
+Bootstrap providers carry `modelDetails[<model ID>]`, and the runtime model list
+the same fields per row: `enabled`, `status` and `reason` in the integration
+status vocabulary (`active`, or `off` with `disabled`), limits, `pricing` with
+`pricingSource` (`model`, `config` or `null`), `capabilities` with
+`capabilitySources`, and `reasoning: { supported, default, modes, toggle?, source }`.
+`supported: null` means not reported. `source` is `discovered`, `configured` or
+`unknown`, which includes modes inferred from the model name. Where the provider
+reports a value, it wins over the configured one. `toggle: { off, on }` names
+the modes to send for a thinking switch. Beside graded effort, "off" is sent as
+`thinking.type: disabled` and an effort as the effort parameter alone.
+
+**Reasoning precedence**: the run's or chat's mode, then the model's
+`reasoningDefault`, then `model.reasoning` of the configuration, then the
+provider. `default` in a chat means the model's default. Every request applies
+the default of the model that answers it, so a fallback uses its own.
+`GET /api/reasoning` reports `modelDefault`, `resolved`, `resolvedFrom` (`chat`,
+`model`, `config`, `provider`), `metadata` and `disabledModel`.
+
+**Prices** are only ever entered by the user; prices in a provider's model list
+are ignored. A price on a model wins over `cost.prices` for cost estimates.
+Stored run costs know a provider only by its adapter, so when the run's profiles
+list one model at different prices that model stays unpriced there.
 
 ### Retries
 
