@@ -206,6 +206,7 @@ try {
 } catch { /* Private window. */ }
 const detailControl = $("transcript-detail");
 function displayDetailLevel() {
+  document.documentElement.dataset.transcript = transcriptDetail;
   detailControl.querySelector("strong").textContent = transcriptDetail;
   detailControl.ariaLabel = "Transcript " + transcriptDetail + ". Switch to " +
     detailLevels[(detailLevels.indexOf(transcriptDetail) + 1) % detailLevels.length];
@@ -218,7 +219,7 @@ function cycleDetailLevel() {
   const follow = followingChat(scroll);
   for (const view of new Set([currentView, ...runs.values()])) {
     for (const node of view.messages.querySelectorAll(".reasoning")) node.open = transcriptDetail !== "Normal";
-    for (const node of view.messages.querySelectorAll(".tool-group, .tool-batch, .tool-status")) {
+    for (const node of view.messages.querySelectorAll(".tool-group, .tool-batch, .tool-status, details.plugin-inclusions")) {
       node.open = transcriptDetail === "Verbose" || (node.classList.contains("tool-group") &&
         (node.classList.contains("running") || node.classList.contains("failed")));
     }
@@ -1120,7 +1121,7 @@ const canQueueAfterRun = () => Boolean(state.run && state.boot?.defaults?.queueA
 
 function sendAction(override) {
   if (!state.run) return "Send";
-  if (override === "after" || !state.steer || pendingAttachments().length) return "Queue after run";
+  if (override === "after" || !state.steer || pendingAttachments().length || attachedSkills(pendingContext()).length) return "Queue after run";
   if (guidance.mode !== "queued") return "Steer";
   const steer = state.boot.defaults.duringRunMode === "steer";
   return steer !== (override === "alternate") ? "Steer" : "Queue";
@@ -1130,6 +1131,7 @@ function syncDraft() {
   syncPromptContext();
   const length = $("prompt").value.length;
   const limit = $("prompt").maxLength;
+  $("prompt-count").hidden = length < limit * 0.8;
   $("prompt-count").textContent = length + " / " + limit;
   $("prompt-count").classList.toggle("near-limit", length >= limit * 0.9);
   const countStatus = $("prompt-count-status");
@@ -1176,8 +1178,15 @@ function syncDraft() {
   if (canQueueAfterRun()) keys.push("after");
   send.setAttribute("aria-keyshortcuts", keys.map(ariaShortcut).join(" "));
   describeDisabled(send, reason);
-  $("send-reason").textContent = reason;
-  $("send-reason").hidden = !reason;
+  const explanation = action === "Queue after run" && (pendingAttachments().length || attachedSkills(pendingContext()).length)
+    ? "Attachments and skills require a new turn." : "";
+  $("send-reason").textContent = reason || explanation;
+  $("send-reason").hidden = !reason && !explanation;
+  if (state.boot) {
+    projectContext();
+    scheduleDraftSave();
+    refreshQueueRail();
+  }
 }
 
 let sessionPreviewNode;
@@ -1674,10 +1683,10 @@ function frontMatterAsCode(source) {
 }
 
 /** Fill a Markdown surface with one fenced document; unchanged sources keep their DOM. */
-function fillMarkdownCard(card, source) {
+function fillMarkdownCard(card, source, streaming = false) {
   const raw = card.querySelector(":scope > .markdown-source");
   if (raw.textContent === source && card.querySelector(":scope > .markdown").hasChildNodes()) return;
-  card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source))).childNodes);
+  card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source)), streaming).childNodes);
   raw.textContent = source;
 }
 
@@ -1686,8 +1695,8 @@ function codeOnly(tokens) {
     tokens.every(token => token.type === "code" || token.type === "space");
 }
 
-function standaloneCode(tokens) {
-  const blocks = renderMarkdown(tokens);
+function standaloneCode(tokens, streaming = false) {
+  const blocks = renderMarkdown(tokens, streaming);
   blocks.className = "standalone-code";
   return blocks;
 }
@@ -1707,9 +1716,9 @@ function markdownKind(tokens) {
   return formatted ? "markdown" : "plain";
 }
 
-function proseBody(tokens, text) {
+function proseBody(tokens, text, streaming) {
   const kind = markdownKind(tokens);
-  return kind === "code" ? standaloneCode(tokens) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens);
+  return kind === "code" ? standaloneCode(tokens, streaming) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming);
 }
 
 /** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
@@ -1739,7 +1748,7 @@ function renderChatContent(container, text, assistant, streaming = false) {
   const tokens = marked.lexer(text);
   const segments = assistant ? chatSegments(tokens) : [];
   if (!segments.some(segment => segment.fence)) {
-    const body = proseBody(tokens, text);
+    const body = proseBody(tokens, text, streaming);
     if (streaming) container.replaceChildren(body);
     else container.append(body);
     return;
@@ -1751,10 +1760,10 @@ function renderChatContent(container, text, assistant, streaming = false) {
   const nodes = segments.map(segment => {
     if (segment.fence) {
       const card = reuse.shift() ?? markdownCard();
-      fillMarkdownCard(card, segment.fence.text);
+      fillMarkdownCard(card, segment.fence.text, streaming);
       return card;
     }
-    const node = proseBody(segment.prose, segment.prose.map(token => token.raw).join("").trim());
+    const node = proseBody(segment.prose, segment.prose.map(token => token.raw).join("").trim(), streaming);
     node.classList.add("document-prose");
     return node;
   });
@@ -1777,25 +1786,251 @@ function markdown(text) {
   return renderMarkdown(marked.lexer(text));
 }
 
-function renderMarkdown(tokens) {
+// Rebuild line spans from the highlighter DOM. Multi-line tokens keep their
+// classes across newlines, and neither the gutter nor the toolbar enters Copy.
+function codeLines(text, language, kind) {
+  const code = el("code");
+  const source = el("code", text);
+  if (kind === "code" && language && text.length < 100000 && hljs.getLanguage(language))
+    source.innerHTML = hljs.highlight(text, { language, ignoreIllegals: true }).value;
+  let line = el("span", undefined, "code-line");
+  code.append(line);
+  function visit(node, classes) {
+    if (node.nodeType !== Node.TEXT_NODE) {
+      for (const child of node.childNodes) visit(child, [classes, node.className].filter(Boolean).join(" "));
+      return;
+    }
+    node.data.split("\n").forEach((value, index) => {
+      if (index) {
+        line = el("span", undefined, "code-line");
+        code.append("\n", line);
+      }
+      if (value) line.append(classes ? el("span", value, classes) : value);
+    });
+  }
+  visit(source, "");
+  if (kind === "diff") {
+    let row = 1, removed = 0, headers = 0;
+    for (const item of code.children) {
+      const value = item.textContent;
+      const prefix = value[0];
+      // "--- a/file" and "+++ b/file" name the files. Alone, either is a change.
+      if (value.startsWith("--- ") && item.nextElementSibling?.textContent.startsWith("+++ ")) headers = 2;
+      const side = headers-- > 0 || value.startsWith("@@") ? "meta" : prefix === "+" ? "add" : prefix === "-" ? "remove" : "both";
+      item.dataset.side = side;
+      if (side === "remove") removed++;
+      else if (side !== "add") removed = 0;
+      const paired = side === "add" && removed;
+      item.style.setProperty("--diff-row", paired ? row - removed : row);
+      if (paired) removed--;
+      else row++;
+    }
+  }
+  return code;
+}
+
+// The transcript is rebuilt when a run ends. Keep what the reader changed.
+const codeViews = new Map();
+try { for (const entry of JSON.parse(sessionStorage.getItem("penguin.codeViews") || "[]")) codeViews.set(...entry); } catch { /* Private window. */ }
+function codeView(text, info) {
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash, 31) + text.charCodeAt(i) | 0;
+  const key = [state.session?.id, info, text.length, hash].join(":");
+  return { ...codeViews.get(key), save(change) {
+    Object.assign(this, change);
+    codeViews.delete(key);
+    codeViews.set(key, { wrap: this.wrap, split: this.split, collapsed: this.collapsed, height: this.height });
+    if (codeViews.size > 200) codeViews.delete(codeViews.keys().next().value);
+    try { sessionStorage.setItem("penguin.codeViews", JSON.stringify([...codeViews])); } catch { /* This window only. */ }
+  } };
+}
+
+// Keep terminal colors while showing only the first lines of an output.
+function firstLines(nodes, count) {
+  const lines = [];
+  for (const node of nodes) {
+    const copy = node.cloneNode(true);
+    const parts = copy.textContent.split("\n");
+    lines.push(copy);
+    if (parts.length > count) {
+      copy.textContent = parts.slice(0, count).join("\n");
+      break;
+    }
+    count -= parts.length - 1;
+  }
+  return lines;
+}
+
+function codeWindow(raw, info = "", streaming = false, output) {
+  const text = output ? raw.replace(/\n$/, "") : raw;
+  const [first, second] = info.trim().split(/\s+/);
+  const title = /^(?:file|path)=/.test(first) || first.includes(".") ? first : second;
+  const target = title ?? (/^(diff|patch)$/i.test(first) && /^\+\+\+ (?:b\/)?([^\s]+)/m.exec(text)?.[1]);
+  const path = target && target.replace(/^(?:file|path)=/, "").replace(/^["']|["']$/g, "");
+  const filename = path && /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[\w./-]+\.[\w-]+$/.test(path) ? path : "";
+  const language = (title === first ? filename.split(".").pop() : first).toLowerCase();
+  const lines = text.split("\n");
+  const diff = ["diff", "patch"].includes(language) || (!language && lines.some(line => /^[+-]/.test(line)) &&
+    lines.every(line => !line || /^(?:[+ -]|@@)/.test(line)));
+  const kind = output ? language : diff ? "diff" : ["log", "output"].includes(language) ? language : "code";
+  const block = el("div", undefined, "code-block shard");
+  Object.assign(block.dataset, { kind, language, state: streaming ? "streaming" : "ready" });
+  const head = el("div", undefined, "code-head");
+  head.append(codeLabel(language || (kind === "code" ? "" : kind)));
+  if (filename) head.append(el("span", filename, "code-title"));
+  head.append(el("span", streaming ? "Writing…" : lines.length + (lines.length === 1 ? " line" : " lines"), "code-meta"));
+  const actions = el("div", undefined, "code-actions");
+  actions.setAttribute("role", "group");
+  actions.ariaLabel = "Code actions";
+  head.append(actions);
+  const pre = output ?? el("pre");
+  pre.classList.add("code-viewport");
+  pre.tabIndex = 0;
+  pre.setAttribute("role", "region");
+  pre.ariaLabel = filename || language || kind;
+  block.append(head, pre);
+  const copy = copyIcon(() => raw, "Copy code");
+  copy.dataset.codeAction = "copy";
+  head.firstElementChild.after(copy);
+  function action(name, label, handler) {
+    const control = button(label, handler, "quiet-button");
+    control.dataset.codeAction = name;
+    actions.append(control);
+    return control;
+  }
+  const view = codeView(streaming ? "" : text, info);
+  function toggle(name, label, yes, no, key, initial = false) {
+    const control = action(name, label, () => {
+      view.save({ [key]: !view[key] });
+      set();
+    });
+    function set() {
+      block.dataset[name] = view[key] ? yes : no;
+      control.setAttribute("aria-pressed", String(view[key]));
+    }
+    view[key] ??= initial;
+    set();
+  }
+  toggle("wrap", "Wrap", "on", "off", "wrap", ["log", "output"].includes(kind));
+  if (streaming) {
+    block.dataset.collapsed = "false";
+    pre.append(el("code", text));
+    return block;
+  }
+  if (kind === "diff") toggle("diff", "Split", "split", "unified", "split");
+  if (filename) action("open", "Open", () => workbench.openFile(filename)).title = "Open in workbench";
+  if (!output && !["log", "output"].includes(kind)) {
+    const insert = run => {
+      if (codeComposer.open || state.picking || $("dialog").open) return notice("Finish the current edit first.", "warning");
+      if (run) {
+        const owner = composerKey();
+        modal("Review shell command", "Insert run request", () => {
+          if (owner !== composerKey()) throw new Error("Chat changed. Review the command again.");
+          const input = $("prompt");
+          const fence = safeFenceFor(text);
+          const request = "\nRun this command in the project workspace:\n" + fence + language + "\n" + text + "\n" + fence + "\n";
+          if (input.value.length + request.length > input.maxLength) throw new Error("Shorten the message first.");
+          input.setRangeText(request, input.value.length, input.value.length, "end");
+          syncDraft();
+          $("dialog").addEventListener("close", () => focusComposer(), { once: true });
+        }, [el("pre", text)], [activeProject()?.workspace, activePermissionPreset(), "Review and send from the composer."].filter(Boolean).join(" · "));
+      } else {
+        openCodeComposer({ initialCode: text, lang: language });
+        insertCodeBlock();
+      }
+    };
+    action("insert", "Insert", () => insert(false));
+    if (["bash", "sh", "shell", "zsh"].includes(language)) action("run", "Run…", () => insert(true)).title = "Review the command first. Nothing runs automatically.";
+  }
+  const grip = el("div", undefined, "code-resize");
+  grip.tabIndex = 0;
+  grip.setAttribute("role", "separator");
+  grip.setAttribute("aria-orientation", "horizontal");
+  grip.ariaLabel = "Resize code block";
+  block.append(grip);
+  const describeGrip = height => {
+    grip.setAttribute("aria-valuenow", Math.round(height));
+    grip.setAttribute("aria-valuemin", "64");
+    grip.setAttribute("aria-valuemax", Math.round(innerHeight * 0.7));
+  };
+  const resize = height => {
+    const value = Math.max(64, Math.min(innerHeight * 0.7, height));
+    pre.style.height = value + "px";
+    describeGrip(value);
+  };
+  const saveHeight = () => view.save({ height: parseFloat(pre.style.height) || undefined });
+  grip.title = "Drag to resize. Double-click to reset.";
+  grip.onfocus = () => describeGrip(pre.offsetHeight);
+  grip.onpointerdown = event => {
+    grip.setPointerCapture(event.pointerId);
+    const start = pre.offsetHeight - event.clientY;
+    grip.onpointermove = move => resize(start + move.clientY);
+  };
+  grip.onlostpointercapture = () => {
+    grip.onpointermove = null;
+    saveHeight();
+  };
+  grip.ondblclick = () => {
+    pre.style.height = "";
+    saveHeight();
+  };
+  grip.onkeydown = event => {
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    resize(pre.offsetHeight + (event.key === "ArrowUp" ? -24 : 24));
+    saveHeight();
+  };
+  const outputNodes = output ? [...pre.childNodes] : [];
+  let collapse;
+  function setCollapsed(collapsed) {
+    view.save({ collapsed });
+    display(collapsed);
+  }
+  const more = button("", () => {
+    setCollapsed(false);
+    // This button is now hidden. Continue in the code it revealed.
+    pre.focus({ preventScroll: true });
+  }, "quiet-button code-foot");
+  more.dataset.codeAction = "expand";
+  if (lines.length >= 12) {
+    collapse = action("collapse", "Collapse", () => setCollapsed(block.dataset.collapsed !== "true"));
+    block.append(more);
+  }
+  function display(collapsed) {
+    block.dataset.collapsed = String(collapsed);
+    const visible = collapsed ? (lines.length > 24 ? 24 : 1) : lines.length;
+    grip.hidden = collapsed;
+    more.hidden = !collapsed;
+    pre.style.height = !collapsed && view.height ? view.height + "px" : "";
+    if (collapse) {
+      collapse.textContent = collapsed ? "Expand" : "Collapse";
+      collapse.setAttribute("aria-expanded", String(!collapsed));
+      more.textContent = "Show " + (lines.length - visible) + " more lines";
+    }
+    if (!output) pre.replaceChildren(codeLines(collapsed ? lines.slice(0, visible).join("\n") : text, language, kind));
+    else if (collapsed) pre.replaceChildren(...firstLines(outputNodes, visible));
+    else pre.replaceChildren(...outputNodes);
+  }
+  display(lines.length >= 12 && (view.collapsed ?? lines.length > 24));
+  return block;
+}
+
+function renderMarkdown(tokens, streaming = false) {
   const body = el("div", undefined, "markdown");
-  const documentFragment = new DOMParser().parseFromString(marked.parser(tokens, { renderer }), "text/html").body;
+  const fences = [];
+  let codeIndex = 0;
+  const local = Object.create(renderer);
+  local.code = token => {
+    fences.push(token);
+    return "<pre><code></code></pre>";
+  };
+  const documentFragment = new DOMParser().parseFromString(marked.parser(tokens, { renderer: local }), "text/html").body;
   function clean(source) {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.textContent);
     if (!allowedTags.has(source.tagName)) return document.createTextNode(source.getAttribute?.("alt") ?? source.textContent);
     if (source.tagName === "PRE" && source.firstElementChild?.tagName === "CODE") {
-      const codeSource = source.firstElementChild;
-      const language = codeSource.className.match(/^language-([\w+#.-]{1,40})$/)?.[1];
-      const codeText = codeSource.textContent;
-      const block = el("div", undefined, "code-block");
-      const heading = el("div", undefined, "code-head");
-      heading.append(codeLabel(language), copyIcon(() => codeText, "Copy code"));
-      const pre = el("pre");
-      const code = el("code", codeText);
-      if (language && hljs.getLanguage(language)) code.innerHTML = hljs.highlight(codeText, { language, ignoreIllegals: true }).value;
-      pre.append(code);
-      block.append(heading, pre);
-      return block;
+      const token = fences[codeIndex++];
+      return codeWindow(token.text, token.lang, streaming);
     }
     const node = el(source.tagName.toLowerCase());
     if (source.tagName === "A") {
@@ -1824,7 +2059,10 @@ function activity(label, value, error = false) {
 // Tool streams are untrusted output. Only format standalone fenced code,
 // never interpret arbitrary stdout as a document or a collection of links.
 function toolResult(text) {
-  if (typeof text === "string" && /[\x1b\x9b\x9d]|\r(?!\n)/.test(text)) return ansiOutput(text, el);
+  if (typeof text === "string" && /[\x1b\x9b\x9d]|\r(?!\n)/.test(text)) {
+    const pre = ansiOutput(text, el);
+    return codeWindow(pre.textContent, "output", false, pre);
+  }
   if (typeof text === "string" && /^ {0,3}(?:```|~~~)/m.test(text)) {
     const tokens = marked.lexer(text);
     if (codeOnly(tokens)) {
@@ -1833,7 +2071,8 @@ function toolResult(text) {
       return blocks;
     }
   }
-  return el("pre", text, "tool-result");
+  const pre = el("pre", text, "tool-result");
+  return codeWindow(pre.textContent, "output", false, pre);
 }
 
 function activityStatus(display) {
@@ -1892,7 +2131,7 @@ function toolActivity(call = {}) {
       if (!text || (agent && (text === agent.summary || text === agent.error))) continue;
       texts.push(text);
       const result = toolResult(text);
-      result.dataset.stream = key;
+      (result.querySelector(".tool-result") ?? result).dataset.stream = key;
       output.append(el("h3", key), result);
       if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
     }
@@ -1928,7 +2167,7 @@ function toolActivity(call = {}) {
     elapsed.textContent = formatDuration(durationMs ?? spent ?? (lifecycle === "running" ? 0 : undefined)) || elapsed.textContent;
     if (content !== undefined && !screenshot) {
       const result = output.querySelector(".tool-result");
-      if (result) result.replaceWith(toolResult(pretty(content)));
+      if (result) (result.closest(".shard") ?? result).replaceWith(toolResult(pretty(content)));
       else output.append(el("h3", failed ? "Error" : "Result"), toolResult(pretty(content)));
     }
     refreshActivity(row, el, icon);
@@ -2025,18 +2264,117 @@ function modelIdentity(item, fallback) {
   return typeof raw === "string" ? raw : displayResponseIdentity(raw);
 }
 
+// A command or a started tool is evidence of use. Mentions, availability and
+// assistant proposals alone are not. Rebuild the same index on timeline replay.
+function pluginOwner({ command, name, args, display }) {
+  const plugins = (state.boot?.plugins ?? []).filter(plugin => plugin.kind === "penguin");
+  const namespace = value => /^([a-z0-9][a-z0-9-]*):[^:]+$/.exec(value)?.[1];
+  if (command) {
+    const id = namespace(command.name) ?? namespace(command.skillId);
+    if (id) return id;
+    return plugins.find(plugin => plugin.commands?.some(alias =>
+      alias.name === command.name && alias.skillId === command.skillId))?.id;
+  }
+  const skill = name === "loadSkill" && args?.id;
+  const agent = ["task", "delegate_task"].includes(name) && args?.agent;
+  const server = display?.mcp?.server ?? /^mcp__(.+?)__/.exec(name)?.[1];
+  if (!skill && !agent && !server) return;
+  const matches = plugins.filter(plugin =>
+    (skill && plugin.skills?.some(item => item.id === skill)) ||
+    (agent && plugin.agents?.some(item => item.name === agent)) ||
+    (server && plugin.mcpServers?.some(item => item.name === server)));
+  if (matches.length === 1) return matches[0].id;
+  if (!matches.length) return namespace(skill || agent);
+}
+
+function pluginCapability({ command, name, args, display }) {
+  if (command) return "command /" + command.name;
+  if (name === "loadSkill") return "skill " + args.id;
+  if (args?.agent) return "agent " + args.agent;
+  return display?.mcp ? "tool " + display.mcp.server + " / " + display.mcp.tool : "tool " + name;
+}
+
+// Finished vendor runs reuse their live rows, which carry no arguments.
+const pluginUses = new WeakMap();
+
+// One marker per plugin and turn, at the first use. Further uses raise its count.
+function includePlugin(turn, event, anchor, id = pluginOwner(event)) {
+  if (!id) return;
+  turn.plugins ??= new Map();
+  let use = turn.plugins.get(id);
+  if (!use) {
+    const plugin = state.boot.plugins.find(item => item.kind === "penguin" && item.id === id);
+    const label = plugin?.displayName || plugin?.name || id;
+    const chip = button("", () => {
+      show("plugins");
+      if (plugin) viewInstalledPlugin(id);
+    }, "command-chip plugin-inclusion");
+    chip.dataset.pluginId = id;
+    chip.dataset.label = label;
+    if (!plugin) chip.dataset.missing = "";
+    if (plugin?.iconUrl) prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
+    else chip.prepend(icon("plugin"));
+    if (event.command) chip.append(el("code", "@" + id));
+    const count = el("small", undefined, "inclusion-count");
+    chip.append(el("span", "Plugin loaded: " + label + (plugin ? "" : " (not installed)"), "chip-label"), count);
+    use = { chip, count, inMessage: anchor.classList.contains("user"), capabilities: new Set(), calls: new Set() };
+    turn.plugins.set(id, use);
+    if (use.inMessage) anchor.prepend(chip);
+    else placeInclusion(turn, chip, anchor);
+  }
+  use.calls.add(event.command ? "command" : event.id ?? event);
+  use.capabilities.add(pluginCapability(event));
+  use.chip.dataset.capabilities = use.chip.title = [...use.capabilities].join(" · ");
+  use.count.textContent = use.calls.size > 1 ? "×" + use.calls.size : "";
+}
+
+function placeInclusion(turn, chip, anchor) {
+  let row = turn.pluginList ?? anchor.nextElementSibling;
+  if (!row?.classList.contains("plugin-inclusions")) {
+    row = el("div", undefined, "plugin-inclusions");
+    anchor.after(row);
+  }
+  row.append(chip);
+  const chips = [...turn.plugins.values()].filter(use => !use.inMessage).map(use => use.chip);
+  if (!turn.pluginList && chips.length >= 4) {
+    // Four or more would outgrow the answer. Share one line at the first use.
+    const list = turn.pluginList = el("details", undefined, "plugin-inclusions");
+    list.open = transcriptDetail === "Verbose";
+    const summary = el("summary");
+    summary.append(icon("plugin"), el("span"), icon("right"));
+    list.append(summary);
+    const rows = new Set(chips.map(item => item.parentElement));
+    rows.values().next().value.before(list);
+    list.append(...chips);
+    for (const old of rows) old.remove();
+  }
+  if (turn.pluginList) turn.pluginList.querySelector("summary span").textContent = chips.length + " plugins loaded";
+}
+
+// Attached skills travel as text behind the message. See the send path in runChat.
+function splitAttachedSkills(content) {
+  const [text, ...parts] = (content ?? "").split(/\n\n\[Skill: ([a-z0-9][a-z0-9:-]*)\]\n/);
+  return { text, skills: parts.flatMap((id, index) => index % 2 ? [] : [{ id, instructions: parts[index + 1] }]) };
+}
+
+function appendUser(turns, item, session) {
+  const node = messageNode(item, session);
+  turns.user(item, node);
+  if (!node) return;
+  const turn = turns.resolve();
+  if (item.command) {
+    const owner = pluginOwner(item);
+    if (owner) includePlugin(turn, item, node, owner);
+    else node.prepend(commandChip(item.command));
+  }
+  for (const { id } of splitAttachedSkills(item.content).skills) {
+    includePlugin(turn, { id: "attached " + id, name: "loadSkill", args: { id } }, node);
+  }
+}
+
 function commandChip(command) {
   const chip = el("span", undefined, "command-chip");
   const name = typeof command.name === "string" ? command.name : "";
-  const plugin = name ? (state.boot?.plugins ?? []).find((item) => item.kind === "penguin" &&
-    (name.startsWith(item.id + ":") || (name === item.id && command.skillId === `${item.id}:${item.id}`))) : undefined;
-  if (plugin) {
-    if (plugin.iconUrl) prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
-    else chip.prepend(icon("plugin"));
-    chip.append(el("code", `@${plugin.id}`),
-      el("span", `Plugin loaded · ${plugin.displayName || plugin.name}`, "chip-label"));
-    return chip;
-  }
   if (name) chip.append(el("code", `/${name}`));
   const known = state.commands.find(({ name: candidate }) => candidate === name);
   if (known?.label) chip.append(el("span", known.label, "chip-label"));
@@ -2315,11 +2653,12 @@ function runtimeActivity(item) {
   return tool.row;
 }
 
-function appendSavedActivities(item, block) {
+function appendSavedActivities(item, block, turn) {
   // Saved runtime output has no per-output IDs or unambiguous delimiters.
   // Share one log across the rows, without guessing which lines belong to whom.
   const log = el("details", undefined, "tool-log");
-  log.append(el("summary", "Saved run output"), ansiOutput(item.content ?? "", el));
+  const pre = ansiOutput(item.content ?? "", el);
+  log.append(el("summary", "Saved run output"), codeWindow(pre.textContent, "log", false, pre));
   let group;
   for (const { id, display } of item.activities) {
     const tool = toolActivity({ id, display });
@@ -2334,6 +2673,7 @@ function appendSavedActivities(item, block) {
       }, "quiet-button"));
     }
     group = appendActivity(block, tool.row, el, icon);
+    includePlugin(turn, { id, display }, group);
   }
   if (item.content && item.activities.length > 1) group.append(log);
   const warning = storageNotice(item);
@@ -2343,7 +2683,7 @@ function appendSavedActivities(item, block) {
 function messageNode(item, session = state.session, completed = false) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
-  if (!hasBody && !isAssistant && !item.attachments?.length) return null;
+  if (!hasBody && !isAssistant && !item.command && !item.attachments?.length) return null;
   if (isAssistant && !hasBody && !item.reasoning && !item.variants) return null;
   const isHandoff = session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
     && item.content?.startsWith("Conversation hand-off from ");
@@ -2358,7 +2698,6 @@ function messageNode(item, session = state.session, completed = false) {
       item0.append(el("small", "Guidance delivered", "guidance-delivered"));
     }
     if (session?.events?.[item.eventIndex]?.injected) item0.append(el("small", "Manually added", "muted"));
-    if (item.command) item0.append(commandChip(item.command));
     if (item.attachments?.length) {
       const list = el("ul", undefined, "attachment-list");
       list.setAttribute("aria-label", "Message attachments");
@@ -2366,7 +2705,17 @@ function messageNode(item, session = state.session, completed = false) {
       item0.append(list);
     }
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
-    if (hasBody) renderChatContent(item0, item.content, isAssistant);
+    if (hasBody) {
+      const { text, skills } = isAssistant ? { text: item.content, skills: [] } : splitAttachedSkills(item.content);
+      renderChatContent(item0, text, isAssistant);
+      for (const skill of skills) {
+        const details = el("details", undefined, "attached-skill");
+        const summary = el("summary");
+        summary.append(icon("skills"), el("span", "Skill attached · " + skill.id));
+        details.append(summary, el("pre", skill.instructions, "skill-instructions"));
+        item0.append(details);
+      }
+    }
   }
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
@@ -2480,6 +2829,99 @@ function chatView(messages, status, timing, approval) {
 }
 let currentView = chatView($("messages"), $("run-status"), $("run-timing"), $("approval"));
 let { turns, guidance } = currentView;
+
+// Server guidance belongs to a run. Local follow-ups share a queue across
+// view teardown, with the same cancellation and attachment lifecycle.
+const followUps = guidanceQueue({ $, el, button, state, request, syncDraft, cards: guidanceCards,
+  snapshotPrompt, restorePrompt, contextFiles, discardUnusedPastes, notice,
+  announce: message => { $("action-announcement").textContent = message; } });
+
+function queuedFor(session) {
+  return [...guidanceCards.values()].filter(card => card.afterRun && card.session === session && card.status === "queued")
+    .sort((left, right) => (left.order ?? Infinity) - (right.order ?? Infinity));
+}
+
+let draggedCard;
+function reorderQueue(card, other, after) {
+  const queue = queuedFor(card.session).filter(item => item !== card);
+  queue.splice(queue.indexOf(other) + (after ? 1 : 0), 0, card);
+  queue.forEach((item, index) => { item.order = index; });
+  if (after) other.node.after(card.node);
+  else other.node.before(card.node);
+  refreshQueueRail();
+}
+
+function queueControls(card) {
+  const controls = el("span", undefined, "queue-controls");
+  function move(delta, control, opposite) {
+    const queue = queuedFor(card.session);
+    const other = queue[queue.indexOf(card) + delta];
+    if (!other) return;
+    reorderQueue(card, other, delta > 0);
+    // Moving the card drops focus, and the end of the queue disables a button.
+    (control.disabled ? opposite : control).focus();
+    $("action-announcement").textContent = "Moved to " + (queue.indexOf(card) + delta + 1) + " of " + queue.length;
+  }
+  const grip = el("span", "⠿", "queue-grip");
+  grip.ariaHidden = "true";
+  grip.title = "Drag to reorder";
+  grip.draggable = true;
+  grip.ondragstart = event => {
+    draggedCard = card;
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", card.text);
+    event.dataTransfer.setDragImage(card.node, 0, 0);
+  };
+  grip.ondragend = () => { draggedCard = undefined; };
+  card.node.ondragover = event => {
+    if (!draggedCard || draggedCard.session !== card.session || draggedCard.status !== "queued") return;
+    event.preventDefault();
+    if (draggedCard === card) return;
+    const { top, height } = card.node.getBoundingClientRect();
+    const queue = queuedFor(card.session);
+    const after = event.clientY > top + height / 2;
+    if (queue.indexOf(draggedCard) - queue.indexOf(card) !== (after ? 1 : -1)) reorderQueue(draggedCard, card, after);
+  };
+  card.node.ondrop = event => { if (draggedCard) event.preventDefault(); };
+  const edit = button("Edit", () => {
+    if (state.picking || codeComposer.open) return notice("Finish inserting code or context first.", "warning");
+    const draft = snapshotPrompt();
+    if (draft.text || draft.context.length) {
+      stashPrompt(draft);
+      notice("Draft stashed · Open History to restore it.", "info");
+    }
+    followUps.commitFollowUp(card.id);
+    restorePrompt(card.draft);
+  });
+  const up = button("↑", () => move(-1, up, down));
+  up.ariaLabel = "Move up";
+  const down = button("↓", () => move(1, down, up));
+  down.ariaLabel = "Move down";
+  const send = button("Send now", () => runFollowUp(currentView, card));
+  controls.append(grip, edit, up, down, send);
+  card.action.before(controls);
+  return card.queue = { controls, up, down, send };
+}
+
+function refreshQueueRail() {
+  const rail = $("queue-rail");
+  const items = queuedFor(state.session?.id);
+  rail.hidden = !items.length;
+  rail.textContent = items.length + "/5 queued" + (state.run ? " after run" : " · Send when ready");
+  for (const [index, card] of items.entries()) {
+    card.order = index;
+    const { up, down, send } = card.queue?.controls.isConnected ? card.queue : queueControls(card);
+    up.disabled = index === 0;
+    down.disabled = index === items.length - 1;
+    send.disabled = Boolean(state.busy || state.operation || state.picking || card.starting);
+    send.title = state.busy ? "Wait for the running turn to finish" : "Send this follow-up";
+  }
+}
+$("queue-rail").onclick = () => {
+  const collapsed = $("guidance").classList.toggle("queue-collapsed");
+  $("queue-rail").setAttribute("aria-expanded", String(!collapsed));
+};
+new MutationObserver(refreshQueueRail).observe($("guidance"), { childList: true, subtree: true, attributes: true, attributeFilter: ["data-status"] });
 
 // Announce milestones only. Timers, token deltas and background conversations
 // must never turn the transcript into a stream of screen-reader announcements.
@@ -2692,6 +3134,7 @@ function updateTimers() {
   }
   for (const timer of document.querySelectorAll(".approval-countdown")) {
     const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
+    timer.style.setProperty("--time-left", Math.min(1, seconds * 1000 / Number(timer.dataset.duration)));
     if (seconds) {
       timer.textContent = "Auto-deny in " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
     } else if (timer.textContent !== "Expired") {
@@ -2700,7 +3143,7 @@ function updateTimers() {
       if (actions.contains(document.activeElement)) panel.querySelector(".approval-links button")?.focus();
       for (const control of actions.children) control.disabled = true;
       timer.textContent = "Expired";
-      panel.querySelector(".approval-error").textContent = "This request expired.";
+      panel.querySelector(".approval-error").textContent = "This request expired. Ask the agent to try again.";
     }
   }
 }
@@ -2832,7 +3275,7 @@ async function finishRestored(view) {
       } catch (error) { runNotice(view, error.message); }
     }
   }
-  if (view.id !== id || !view.guidance.peekFollowUp(view.sessionId)) return;
+  if (view.id !== id || !followUps.peekFollowUp(view.sessionId)) return;
   // A registry poll can observe completion before the stream delivers its
   // final event. Only launch queued work after a confirmed successful run.
   let outcome = view.outcome;
@@ -2846,7 +3289,7 @@ async function finishRestored(view) {
   const selected = view === currentView && state.session?.id === view.sessionId;
   if (selected && !deleting && outcome?.code === 0 && !outcome.stopped && !outcome.paused) {
     runFollowUp(view);
-  } else view.guidance.failFollowUps(view.sessionId, outcome?.stopped ?? stopped, selected ? undefined : "Switched chats");
+  } else if (selected || stopped || outcome?.code) followUps.failFollowUps(view.sessionId, outcome?.stopped ?? stopped);
 }
 
 let registryTimer;
@@ -3083,7 +3526,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       continue;
     }
     if (item.role === "user") {
-      turns.user(item, messageNode(item));
+      appendUser(turns, item, state.session);
       reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: item.content, changes: [] });
       previousTimestamp = item.timestamp;
       continue;
@@ -3099,12 +3542,15 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
         const rows = activities.get(activityKey(item));
         if (rows && !item.display) {
-          for (const row of rows) appendActivity(block, row, el, icon);
+          for (const row of rows) {
+            const group = appendActivity(block, row, el, icon);
+            if (pluginUses.has(row)) includePlugin(turn, pluginUses.get(row), group);
+          }
           const warning = storageNotice(item);
           if (warning) block.append(warning);
         } else if (item.activities?.length) {
-          appendSavedActivities(item, block);
-        } else appendActivity(block, runtimeActivity(item), el, icon);
+          appendSavedActivities(item, block, turn);
+        } else includePlugin(turn, { id: item.id, display: item.display }, appendActivity(block, runtimeActivity(item), el, icon));
         continue;
       }
       let tool = openTools.get(item.toolCallId);
@@ -3112,6 +3558,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
         tool = toolActivity({ id: item.toolCallId, name: item.name ?? item.display?.title });
         appendActivity(block, tool.row, el, icon);
       }
+      includePlugin(turn, { ...tool.call, id: item.toolCallId, display: item.display }, tool.row.closest(".tool-group"));
       finishTool(tool, item.content, item.changes, item.display);
       const warning = storageNotice(item);
       if (warning) block.append(warning);
@@ -3136,6 +3583,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       }
       for (const call of item.toolCalls ?? []) {
         const tool = toolActivity(call);
+        tool.call = call;
         openTools.set(call.id, tool);
         appendActivity(block, tool.row, el, icon);
       }
@@ -4185,6 +4633,208 @@ async function selectMention(item) {
   }
 }
 
+const skillGroups = new Map([
+  ["penguin", "Yours"], ["builtin", "Built-in"], ["plugin", "Plugin"],
+  ["project", "This project"], ["config", "Configured"], ["other", "Discovered"],
+]);
+// Every plugin gets its own group. Discovered locations share one.
+function skillGroup({ source }) {
+  if (source.kind === "plugin") return "Plugin: " + source.label.replace(/^Plugin: /, "");
+  return skillGroups.get(source.kind) ?? skillGroups.get("other");
+}
+const groupOrder = label => {
+  const index = [...skillGroups.values()].indexOf(label.replace(/^Plugin: .*/, "Plugin"));
+  return index < 0 ? skillGroups.size : index;
+};
+function skillStatus(skill) {
+  const integration = integrationItemFor("skills", "skill:" + skill.id);
+  if (integration) return statusChip(integration.status, integration.reason);
+  const status = skill.state === "active" ? "active" : skill.state === "untrusted" ? "needs-trust"
+    : { "missing-permission": "permission-required", "opt-in": "opt-in" }[skill.reason] ?? (skill.enabled ? "unavailable" : "off");
+  return statusChip(status, skill.reason ?? (skill.state === "conflict" ? "conflict" : undefined));
+}
+const skillScope = project => "?projectId=" + encodeURIComponent(project);
+const readSkill = (id, project) => request("/api/skills/" + encodeURIComponent(id) + skillScope(project));
+
+function openSkillPicker(tab = "skills", preferred) {
+  const picker = $("skill-picker");
+  const search = $("skill-search");
+  const list = $("skill-results");
+  const project = state.session?.projectId ?? activeProject()?.id;
+  const key = composerKey();
+  const input = $("prompt");
+  const plugins = state.boot.plugins.filter(plugin => plugin.kind === "penguin");
+  let catalog, error, renders = 0;
+  $("attachment-menu").open = false;
+  closeSlash();
+  closeMentions();
+  if (!project || state.picking || codeComposer.open) return notice("Finish choosing context and select a project first.", "warning");
+
+  function insert(text, skill, leading = false) {
+    if (key !== composerKey() || state.picking) return picker.close();
+    const start = leading ? 0 : input.selectionStart;
+    const end = leading ? (/^\s*\/[\w:-]+\s*/.exec(input.value)?.[0].length ?? 0) : input.selectionEnd;
+    try {
+      addMention({ start, end }, text, undefined, undefined, skill);
+      picker.close();
+      focusComposer();
+    } catch (error) { notice(error.message, "warning"); }
+  }
+
+  // The search field stays focused. It points at the selected row of this grid.
+  function select(row) {
+    const previous = list.querySelector("[data-selected]");
+    if (previous) {
+      delete previous.dataset.selected;
+      previous.setAttribute("aria-selected", "false");
+    }
+    if (!row) return search.removeAttribute("aria-activedescendant");
+    row.dataset.selected = "";
+    row.setAttribute("aria-selected", "true");
+    search.setAttribute("aria-activedescendant", row.id);
+    row.scrollIntoView({ block: "nearest" });
+  }
+
+  function result(group, item, chip, source) {
+    const row = el("article", undefined, "picker-result");
+    row.dataset.id = item.id;
+    row.id = "picker-row-" + renders + "-" + list.querySelectorAll(".picker-result").length;
+    row.setAttribute("role", "row");
+    row.setAttribute("aria-selected", "false");
+    const title = el("strong", item.displayName || item.name);
+    prependPluginIcon(title, item.iconUrl, "slash-icon", tab === "skills" ? "skills" : "plugin");
+    chip.classList.add("picker-status");
+    const detail = el("div");
+    detail.append(title, el("code", item.id), chip, el("small", source), el("p", item.description));
+    const actions = el("div", undefined, "picker-actions");
+    for (const cell of [detail, actions]) cell.setAttribute("role", "gridcell");
+    row.append(detail, actions);
+    group.append(row);
+    return actions;
+  }
+
+  function section(label, items, add) {
+    const group = el("section", undefined, "picker-group");
+    group.setAttribute("role", "rowgroup");
+    group.ariaLabel = label;
+    const heading = el("h3", label + " · " + items.length, "palette-group");
+    heading.ariaHidden = "true";
+    group.append(heading);
+    list.append(group);
+    for (const item of items) add(group, item);
+  }
+
+  function skillRow(group, skill) {
+    const command = state.commands.find(item => item.kind === "skill" && item.skillId === skill.id);
+    const chip = skillStatus(skill);
+    const actions = result(group, skill, chip, [skill.source.label, command ? "/" + command.name : "No slash command",
+      skill.invocation === "explicit" ? "Slash command only" : "", skill.state === "active" ? "" : chip.title].filter(Boolean).join(" · "));
+    const inspect = button("Inspect", async () => {
+      inspect.disabled = true;
+      try {
+        const { skill: detail } = await readSkill(skill.id, project);
+        if (!picker.open || !inspect.isConnected) return;
+        modal(skill.name, "Done", () => {}, [el("p", detail.description), el("pre", detail.instructions, "skill-instructions")], skill.source.label);
+        $("cancel").hidden = true;
+      } catch (error) { actions.append(el("small", error.message)); }
+      finally { inspect.disabled = false; }
+    });
+    const insertSkill = button("Insert", () => insert("/" + command.name, { id: skill.id, name: skill.name, command: true }, true));
+    const attach = button("Attach", () => insert("[Skill: " + skill.id + "]",
+      { id: skill.id, name: skill.name, revision: skill.revision }));
+    const unavailable = skill.state !== "active" || !runtimeInfo()?.features.commands;
+    insertSkill.disabled = unavailable || !command;
+    attach.disabled = unavailable || skill.invocation === "explicit";
+    insertSkill.title = insertSkill.disabled ? "No active slash command for this runtime" : "Insert /" + command.name;
+    attach.title = attach.disabled ? "Requires an active, model-invocable skill" : "Include instructions in the next message";
+    actions.append(inspect, insertSkill, attach);
+  }
+
+  function render() {
+    picker.dataset.tab = tab;
+    const isSkills = tab === "skills";
+    for (const control of picker.querySelectorAll("[data-tab]")) control.setAttribute("aria-pressed", String(control.dataset.tab === tab));
+    $("picker-manage").textContent = isSkills ? "Manage skills" : "Manage plugins";
+    renders++;
+    const kept = list.querySelector("[data-selected]")?.dataset.id ?? preferred;
+    list.replaceChildren();
+    select();
+    const loading = isSkills && !catalog && !error;
+    list.setAttribute("aria-busy", String(loading));
+    $("skill-status").textContent = loading ? "Loading skills…" : "";
+    if (isSkills && !catalog) {
+      return list.append(error ? statePanel("error", "Could not load skills", error, "Retry", load)
+        : statePanel("loading", "Loading skills…", "Fetching available skills for this project."));
+    }
+    const items = rankedMatches(isSkills ? catalog : plugins, search.value.trim().toLowerCase(),
+      item => [item.id, item.name, item.displayName, item.description, item.source?.label, item.source?.kind, ...(item.tags ?? [])]);
+    const query = search.value.trim();
+    $("skill-status").textContent = items.length + " " + (items.length === 1 ? tab.slice(0, -1) : tab);
+    if (!items.length) list.append(query ? statePanel("empty", "No match for “" + query + "”", "Try a name, ID, source or tag.", "Clear search", () => {
+      search.value = "";
+      render();
+      search.focus();
+    }) : statePanel("empty", "No " + tab + " yet", "Add one to use it in this chat.", $("picker-manage").textContent, $("picker-manage").onclick));
+    if (isSkills) {
+      const groups = new Map();
+      for (const skill of items) {
+        const label = skillGroup(skill);
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(skill);
+      }
+      for (const [label, skills] of [...groups].sort(([a], [b]) => groupOrder(a) - groupOrder(b))) section(label, skills, skillRow);
+    } else if (items.length) section("Installed plugins", items, (group, plugin) => {
+      const active = plugin.enabled && !plugin.error;
+      const actions = result(group, plugin, statusChip(plugin.error ? "unavailable" : active ? "active" : "off"),
+        [plugin.version && "Version " + plugin.version, plugin.skills?.length && plugin.skills.length + " skills",
+          plugin.agents?.length && plugin.agents.length + " agents", plugin.mcpServers?.length && plugin.mcpServers.length + " MCP servers"].filter(Boolean).join(" · "));
+      const mention = button("Mention", () => insert("@" + plugin.id));
+      mention.disabled = !active || !runtimeInfo()?.features.commands;
+      actions.append(mention, button("Details", () => { picker.close(); show("plugins"); viewInstalledPlugin(plugin.id); }));
+    });
+    const rows = [...list.querySelectorAll(".picker-result")];
+    select(rows.find(row => row.dataset.id === kept) ?? rows[0]);
+  }
+  search.value = "";
+  search.oninput = render;
+  search.onkeydown = event => {
+    if (event.isComposing || !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    const rows = [...list.querySelectorAll(".picker-result")];
+    const index = rows.findIndex(row => row.hasAttribute("data-selected"));
+    if (index < 0) return;
+    if (event.key === "Enter") {
+      const buttons = rows[index].querySelectorAll(".picker-actions button");
+      const primary = tab === "skills" && !event.ctrlKey && !event.metaKey && !buttons[1].disabled ? buttons[1] : buttons[0];
+      return primary?.click();
+    }
+    const next = rows[(index + (event.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length];
+    preferred = next.dataset.id;
+    select(next);
+  };
+  for (const control of picker.querySelectorAll("[data-tab]")) control.onclick = () => {
+    tab = control.dataset.tab;
+    search.value = "";
+    render();
+    search.focus();
+  };
+  $("picker-close").onclick = () => picker.close();
+  $("picker-manage").onclick = () => { picker.close(); show(tab); };
+  function load() {
+    error = undefined;
+    render();
+    request("/api/skills" + skillScope(project)).then(data => { catalog = data.skills; }, reason => { error = reason.message; })
+      .finally(() => { if (picker.open && search.oninput === render && tab === "skills") render(); });
+  }
+  picker.onclose = () => { if (state.view === "chat") focusComposer(); };
+  picker.showModal();
+  search.focus();
+  load();
+}
+
+$("attach-skill").onclick = () => openSkillPicker();
+$("attach-plugin").onclick = () => openSkillPicker("plugins");
+
 function closeSlash() {
   slash.open = false;
   slash.items = [];
@@ -4205,7 +4855,7 @@ function updateSlash() {
   const previous = slash.items[slash.active]?.name;
   slash.open = true;
   const filtered = rankedMatches(state.commands.filter(({ name, pluginId }) =>
-    !pluginId && (runtimeInfo()?.features.commands || (name === "continue" && state.session))),
+    !pluginId && !name.includes(":") && (runtimeInfo()?.features.commands || (name === "continue" && state.session))),
     query, command => [command.name, command.label]);
   const skills = filtered.filter((item) => item.kind === "skill");
   const commands = filtered.filter((item) => item.kind !== "skill");
@@ -4302,7 +4952,7 @@ function updateCommandHint() {
     const primary = pluginCommands.find((item) => item.name === `${plugin.id}:${plugin.id}`)
       ?? pluginCommands.find((item) => item.name === plugin.id)
       ?? (pluginCommands.length === 1 ? pluginCommands[0] : undefined);
-    const chip = el("span", undefined, "command-chip");
+    const chip = button("", () => openSkillPicker("plugins", plugin.id), "command-chip");
     prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
     chip.append(el("code", `@${plugin.id}`), el("span", plugin.displayName || plugin.name, "chip-label"));
     hint.replaceChildren(chip);
@@ -4319,7 +4969,8 @@ function updateCommandHint() {
   }
   const name = match[1].toLowerCase();
   const command = state.commands.find((item) => item.name === name);
-  const chip = el("span", undefined, "command-chip");
+  const chip = command?.skillId ? button("", () => openSkillPicker("skills", command.skillId), "command-chip")
+    : el("span", undefined, "command-chip");
   chip.append(el("code", `/${name}`));
   hint.replaceChildren(chip);
   hint.hidden = false;
@@ -4359,46 +5010,12 @@ function renderBranchOrigin() {
   }
 }
 
-function renderLoadedPlugins() {
-  const host = $("loaded-plugins");
-  if (!host) return;
-  const project = activeProject();
-  const loaded = project
-    ? (state.boot?.plugins ?? [])
-      .filter((plugin) => plugin.kind === "penguin" && plugin.enabled && !plugin.error)
-      .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name))
-    : [];
-  if (!loaded.length) {
-    host.hidden = true;
-    host.replaceChildren();
-    return;
-  }
-  const label = el("span", "Loaded:", "loaded-plugins-label");
-  const pills = loaded.map((plugin) => {
-    const chip = el("button", undefined, "loaded-plugin-pill");
-    chip.type = "button";
-    chip.dataset.pluginId = plugin.id;
-    chip.title = plugin.description || `${plugin.displayName || plugin.name} is active`;
-    if (plugin.iconUrl) prependPluginIcon(chip, plugin.iconUrl, "plugin-icon");
-    else chip.prepend(icon("plugin"));
-    chip.append(el("span", plugin.displayName || plugin.name));
-    chip.onclick = () => {
-      show("plugins");
-      viewInstalledPlugin(plugin.id);
-    };
-    return chip;
-  });
-  host.replaceChildren(label, ...pills);
-  host.hidden = false;
-}
-
 function renderChat() {
   mountConversation(state.session);
   syncControls();
   renderBranchOrigin();
   renderSessions();
   renderSources();
-  renderLoadedPlugins();
   renderModel();
   show("chat", { cancelRestore: false });
   $("scroll").scrollTop = $("scroll").scrollHeight;
@@ -4824,6 +5441,7 @@ function contextFiles(tokens) {
   return [...new Map(tokens.filter(t => t.file).map(t => [t.file.path, t.file])).values()];
 }
 const pendingAttachments = () => contextFiles(pendingContext());
+const attachedSkills = context => context.filter(token => token.skill && !token.skill.command);
 const promptEditor = () => inlinePrompt.hidden ? $("prompt") : inlinePrompt;
 function snapshotPrompt() {
   return { text: $("prompt").value, context: pendingContext() };
@@ -4865,7 +5483,7 @@ function clearChatDrafts(key) {
   promptStashes.delete(key);
   if (recall?.key === key) clearRecall();
   for (const failure of failedSends.values()) if (failure.key === key) removeFailure(failure);
-  guidance.clearSession(key);
+  followUps.clearSession(key);
   discardUnusedPastes();
 }
 
@@ -4932,7 +5550,8 @@ function renderAttachmentDraft(refresh = true) {
     let start = 0;
     for (const token of tokens) {
       inlinePrompt.append(input.value.slice(start, token.at));
-      const source = token.file ?? (token.excerpt ? { name: token.excerpt, kind: "session" } : { name: token.text, kind: "plugin" });
+      const source = token.skill ? { name: token.skill.command ? token.text : token.skill.name, kind: "skill" }
+        : token.file ?? (token.excerpt ? { name: token.excerpt, kind: "session" } : { name: token.text, kind: "plugin" });
       const chip = attachmentItem(source, context, () => {
         if (state.picking) return;
         const current = chipTokens.get(chip);
@@ -4942,6 +5561,12 @@ function renderAttachmentDraft(refresh = true) {
         editContext(remaining);
         $("action-announcement").textContent = "Removed " + source.name;
       });
+      if (token.skill || source.kind === "plugin") {
+        const reopen = button(source.name, () => openSkillPicker(token.skill ? "skills" : "plugins",
+          token.skill?.id ?? token.text.slice(1)), "quiet-button attachment-name");
+        reopen.title = "Browse " + source.kind + "s";
+        chip.querySelector(".attachment-name").replaceWith(reopen);
+      }
       if (token.excerpt) {
         const expand = button(source.name, () => {
           const current = chipTokens.get(chip);
@@ -5053,7 +5678,7 @@ document.addEventListener("selectionchange", () => {
   if (document.activeElement === inlinePrompt) readInlinePrompt(false);
 });
 
-function addMention(range, text, file, excerpt) {
+function addMention(range, text, file, excerpt, skill) {
   const input = $("prompt");
   const replacement = excerpt ? text : text + " ";
   const delta = replacement.length - (range.end - range.start);
@@ -5061,8 +5686,9 @@ function addMention(range, text, file, excerpt) {
   const files = pendingAttachments();
   const duplicate = file && files.some(item => item.path === file.path);
   if (file && !duplicate && files.length >= 16) throw new Error(attachmentLimit);
-  const tokens = pendingContext().map(t => t.at >= range.end ? { ...t, at: t.at + delta } : t);
-  if (!duplicate) tokens.push({ at: range.start, text, file, excerpt });
+  const tokens = pendingContext().filter(t => !t.text || t.at >= range.end || t.at + t.text.length <= range.start)
+    .map(t => t.at >= range.end ? { ...t, at: t.at + delta } : t);
+  if (!duplicate) tokens.push({ at: range.start, text, file, excerpt, skill });
   input.setRangeText(replacement, range.start, range.end, "end");
   editContext(tokens.sort(byPosition));
 }
@@ -5091,10 +5717,11 @@ function attachmentItem(file, context, remove) {
   const row = el(remove ? "span" : "li", undefined, "attachment-chip");
   const isArchive = /\.(?:zip|tar|gz|bz2|xz|7z|rar)$/i.test(file.name);
   const graphic = el("span", undefined, "attachment-graphic");
-  const kindIcon = { plugin: "plugin", folder: "folder", session: "chat" }[file.kind];
+  const kindIcon = { skill: "skills", plugin: "plugin", folder: "folder", session: "chat" }[file.kind];
   graphic.append(icon(kindIcon ?? (isArchive ? "archive" : "file")));
-  const label = el("span", file.name, "attachment-name");
-  row.title = file.name;
+  const label = el("span", file.name + (file.missing ? " · Missing" : ""), "attachment-name");
+  row.title = file.missing ? "File not found. Remove it or attach it again." : file.name;
+  if (file.missing) row.dataset.missing = "";
   row.append(graphic, label);
   if (remove) {
     const control = button("", remove, "quiet-button attachment-remove");
@@ -5222,13 +5849,21 @@ composer.addEventListener("dragover", event => {
   if (!event.dataTransfer.types.includes("Files")) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = "copy";
+  const count = event.dataTransfer.items?.length;
+  composer.dataset.drop = state.picking || !activeProject() ? "Choose a project and finish the current selection first"
+    : (count ? "Drop to attach " + count + (count === 1 ? " item" : " items") : "Drop files or folders here") +
+      " · " + pendingAttachments().length + "/16 attached";
   composer.classList.add("drag-over");
 });
 composer.addEventListener("dragleave", event => {
-  if (!composer.contains(event.relatedTarget)) composer.classList.remove("drag-over");
+  if (!composer.contains(event.relatedTarget)) {
+    composer.classList.remove("drag-over");
+    delete composer.dataset.drop;
+  }
 });
 composer.addEventListener("drop", event => {
   composer.classList.remove("drag-over");
+  delete composer.dataset.drop;
   const files = Array.from(event.dataTransfer.files ?? []);
   if (!files.length && !event.dataTransfer.types?.includes("Files")) return;
   event.preventDefault();
@@ -5262,7 +5897,11 @@ composer.addEventListener("paste", event => {
     void addAttachments(clipboardImage);
   } else if (!codeComposer.open && multilineCode(text) && !text.trim().startsWith("```")) {
     event.preventDefault();
-    openCodeComposer({ initialCode: text });
+    const lang = /^(?:import |export |const |let |function )/m.test(text) ? "javascript"
+      : /^(?:def |from \S+ import )/m.test(text) ? "python"
+      : /^(?:#!.*sh|npm |git )/m.test(text) ? "bash" : "";
+    openCodeComposer({ initialCode: text, lang });
+    $("action-announcement").textContent = "Pasted code · Review before inserting.";
   } else if (text.length + input.value.length - (input.selectionEnd - input.selectionStart) > input.maxLength) {
     event.preventDefault();
     notice("Paste would exceed the 48000 character message limit.", "warning");
@@ -5755,7 +6394,6 @@ function renderBoot() {
   renderProviders();
   refreshSettingsSearch();
   renderPlugins();
-  renderLoadedPlugins();
   renderServers();
   void skills.load();
   renderHooks();
@@ -5779,7 +6417,9 @@ async function reloadBoot() {
     if (state.boot?.projectId !== boot.projectId || !server || server.disabled ||
         server.transport !== "http" || server.url !== state.boot?.mcp.find((item) => item.name === name)?.url) stopOAuth(name);
   }
+  const initialBoot = !state.boot;
   state.boot = boot;
+  if (initialBoot) restoreSavedDrafts();
   state.runtimes = runtime.descriptors;
   for (const { id, label } of state.runtimes) runtimeNames[id] = label;
   state.catalog = null;
@@ -5914,7 +6554,6 @@ async function refreshIntegrationCounts() {
   renderIntegrationsOverview();
   const focused = document.activeElement?.closest("[data-plugin]")?.dataset.plugin;
   renderPlugins();
-  renderLoadedPlugins();
   if (focused) installedRow(focused)?.focus({ preventScroll: true });
   return true;
 }
@@ -7142,6 +7781,7 @@ function approve(data, view, expired, inInbox = false) {
   if (Number.isFinite(data.expiresAt)) {
     const countdown = el("span", undefined, "approval-countdown");
     countdown.dataset.expiresAt = data.expiresAt;
+    countdown.dataset.duration = Math.max(1000, data.expiresAt - (Number.isFinite(data.createdAt) ? data.createdAt : Date.now() + clockOffset));
     meta.append(countdown);
   }
   if (inInbox) panel.append(el("strong", runTitle(runSummaries.find(run => run.id === view.id) ?? data)));
@@ -7165,7 +7805,7 @@ function approve(data, view, expired, inInbox = false) {
     const badge = el("strong", formatModelName(risk.level) + " risk · " + risk.summary, "approval-risk");
     badge.dataset.level = risk.level;
     panel.append(badge);
-    if (risk.command) panel.append(el("pre", [risk.cwd, "$ " + risk.command].filter(Boolean).join("\n")));
+    if (risk.command) panel.append(el("pre", [risk.cwd, "$ " + risk.command].filter(Boolean).join("\n"), "approval-command"));
     if (risk.paths?.length) panel.append(el("p", risk.paths.join(", ") + (risk.pathsTruncated ? " …" : "")));
     if (risk.diffStat) {
       const { files, additions, deletions } = risk.diffStat;
@@ -7191,7 +7831,36 @@ function approve(data, view, expired, inInbox = false) {
       for (const [key, field] of Object.entries(schema.properties)) {
         fields.set(key, schemaField(panel, key, field, schema.required?.includes(key) ?? false));
       }
-    } else panel.append(el("pre", pretty(args)));
+    } else {
+      // Only preview live input. Fold the raw arguments once the preview
+      // already shows every one of them unchanged.
+      const shown = new Set();
+      if (!inInbox && !data.redacted && !data.truncated) {
+        if (risk?.command && risk.command === args.command) shown.add("command");
+        if (risk?.cwd && risk.command) for (const key of ["cwd", "workdir"]) if (args[key] === risk.cwd) shown.add(key);
+        if (!risk?.pathsTruncated) for (const key of ["path", "filePath"]) if (risk?.paths?.includes(args[key])) shown.add(key);
+        const diff = typeof args.patch === "string" ? args.patch :
+          typeof args.oldString === "string" && typeof args.newString === "string"
+            ? "-" + args.oldString.replaceAll("\n", "\n-") + "\n+" + args.newString.replaceAll("\n", "\n+") : "";
+        if (diff && diff.length <= 48000) {
+          const preview = el("pre", undefined, "approval-diff");
+          preview.append(codeLines(diff, "diff", "diff"));
+          panel.append(preview);
+          for (const key of typeof args.patch === "string" ? ["patch"] : ["oldString", "newString"]) shown.add(key);
+        }
+        if (!risk?.command && typeof args.command === "string") {
+          panel.append(el("pre", args.command, "approval-command"));
+          shown.add("command");
+        }
+      }
+      const raw = el("pre", pretty(args), "approval-arguments");
+      const keys = Object.keys(args);
+      if (keys.length && !hiddenContent && keys.every(key => shown.has(key))) {
+        const details = el("details", undefined, "approval-raw");
+        details.append(el("summary", "Show arguments"), raw);
+        panel.append(details);
+      } else panel.append(raw);
+    }
   } catch (error) {
     valid = false;
     panel.append(el("p", error.message));
@@ -7205,6 +7874,10 @@ function approve(data, view, expired, inInbox = false) {
   instruction.setAttribute("aria-label", instruction.placeholder);
   instruction.maxLength = 32768;
   if (!input && !elicitation && !denyOnly) {
+    instruction.oninput = () => {
+      const deny = controls.querySelector('[data-action="deny"]');
+      if (deny) deny.textContent = instruction.value.trim() ? "Deny with instruction" : "Deny";
+    };
     panel.append(instruction);
     if (data.requester) {
       panel.append(el("small", `The ${data.requester} requested approval. Your instruction goes only to the lead agent.`, "muted"));
@@ -7991,11 +8664,35 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const owner = currentView;
   const initialDraft = snapshotPrompt();
   const requestedPreset = activePermissionPreset();
+  // Persist only references. Recheck activation and the exact revision at send time.
+  let expanded = prompt;
+  const references = continueSession ? [] : attachedSkills(followUp?.draft?.context ?? initialDraft.context);
+  if (references.length) {
+    if (owner.readingSkills) return;
+    owner.readingSkills = true;
+    try {
+      const project = state.session?.projectId ?? activeProject()?.id;
+      const unique = [...new Map(references.map(({ skill }) => [skill.id, skill])).values()];
+      const details = await Promise.all(unique.map(skill => readSkill(skill.id, project)));
+      for (const [index, { skill: detail }] of details.entries()) {
+        const skill = unique[index];
+        if (detail.state !== "active" || detail.invocation === "explicit" || detail.revision !== skill.revision)
+          throw new Error("Skill changed or unavailable. Reattach " + skill.name + " before sending.");
+        expanded += "\n\n[Skill: " + detail.id + "]\n" + detail.instructions;
+        if (expanded.length > $("prompt").maxLength) throw new Error("Skill instructions exceed the message limit. Remove a skill or shorten your message.");
+      }
+    } catch (error) {
+      followUp?.restore?.();
+      return notice(error.message);
+    } finally { owner.readingSkills = false; }
+  }
   if (permissionSave) await permissionSave;
   await modelSave;
   await effort.savePromise;
   if (followUp) await pluginChange;
   // A rejected change may have restored a more permissive preset.
+  if (followUp?.id && guidanceCards.get(followUp.id)?.status !== "queued") return;
+  if (owner !== currentView && followUp?.id) return;
   if (owner !== currentView || requestedPreset !== activePermissionPreset()) {
     followUp?.restore?.();
     return;
@@ -8314,6 +9011,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     if (!tool || tool.turn !== turn || (start && tool.finished)) {
       tool = toolActivity(call);
       tool.turn = turn;
+      tool.call = call;
       toolCalls.set(call.id, tool);
       append(tool.row, turn);
     }
@@ -8350,7 +9048,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }
     const runPath = regenerating ? `/api/sessions/${previous.id}/regenerate` : "/api/run";
     await stream(runPath, {
-      clientRequestId: requestId, prompt, session: previous?.id, projectId, continueSession, runtime, runtimeSelection,
+      clientRequestId: requestId, prompt: expanded, session: previous?.id, projectId, continueSession, runtime, runtimeSelection,
       ...(attachments.length ? { attachments } : {}),
       ...(reasoning ? { reasoning, persistReasoning: !effort.error } : {}),
       ...(regenerating ? { eventIndex: regenerateAt } : {}),
@@ -8511,6 +9209,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         }
         tool.finished = done;
         liveActivities.set(key, queue);
+        if (data.display?.mcp) {
+          const use = { id: data.id ?? tool.row, name: data.name, display: data.display };
+          pluginUses.set(tool.row, use);
+          includePlugin(turns.resolve(data.turnId), use, tool.row.closest(".tool-group"));
+        }
         if (display) tool.update(display);
         else tool.set(data.status, data.error || data.output, /failed|error/i.test(data.status));
         status.textContent = `${data.name} · ${display ? activityStatus(display) : data.status}`;
@@ -8564,19 +9267,20 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
           const follow = visible() && followingChat(scroll);
-          turns.user(data, messageNode(data, view.session));
+          appendUser(turns, data, view.session);
           if (follow) scroll.scrollTop = scroll.scrollHeight;
           status.textContent = "Waiting for the model…";
         } else if (data.role === "tool") {
           const turn = turns.resolve(data.turnId);
           if (info.session === "vendor") {
-            if (!runtimeRows.length && data.activities?.length) appendSavedActivities(data, preview ?? turns.assistant(turn, runtime));
+            if (!runtimeRows.length && data.activities?.length) appendSavedActivities(data, preview ?? turns.assistant(turn, runtime), turn);
             else if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
             else if (data.id) {
               for (const row of runtimeRows.splice(0)) row.dataset.activityKey = activityKey(data);
             }
           } else {
             const tool = getTool({ id: data.toolCallId, name: data.name ?? data.display?.title }, turn);
+            includePlugin(turn, { ...tool.call, display: data.display }, tool.row.closest(".tool-group"));
             if (!tool.finished || data.display) finishTool(tool, data.content, data.changes, data.display);
             else workbench.artifact(tool.row, data.changes);
             const warning = storageNotice(data);
@@ -8606,6 +9310,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       } else if (type === "tool_start") {
         activePending()?.stage.querySelector(".thinking")?.remove();
         const tool = getTool(data, turns.resolve(data.turnId), true);
+        includePlugin(tool.turn, { ...tool.call, ...data }, tool.row.closest(".tool-group"));
         if (data.display) tool.update(data.display);
         else {
           tool.describe(data.args);
@@ -8808,7 +9513,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         // never a previous identical prompt or an unrelated guidance message.
         if (!sent && !continueSession && view.session.timeline?.some(item =>
           item.eventIndex >= firstNewEvent && item.role === "user" && !item.guidance &&
-          (attachments.length ? sameAttachments(item.attachments ?? [], attachments) : item.content === prompt))) {
+          (attachments.length ? sameAttachments(item.attachments ?? [], attachments) : item.content === expanded))) {
           optimistic?.remove();
           sent = true;
         }
@@ -8862,8 +9567,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }
     renderSessions();
     if (!visible()) {
-      if (view.sessionId && !deletingRun && !view.recover) {
-        view.guidance.failFollowUps(view.sessionId, stopped, stopped ? undefined : "Switched chats");
+      if (view.sessionId && !deletingRun && !view.recover && !view.completed) {
+        followUps.failFollowUps(view.sessionId, stopped);
       }
       syncControls();
       return;
@@ -8890,18 +9595,23 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       if (view.completed) {
         runFollowUp(view);
       } else {
-        view.guidance.failFollowUps(view.sessionId, stopped);
+        followUps.failFollowUps(view.sessionId, stopped);
       }
     }
   }
 }
 
-function runFollowUp(view) {
-  const next = view.guidance.peekFollowUp(view.sessionId);
-  if (next) void runChat(next.text, false, undefined, false, {
+function runFollowUp(view, next = queuedFor(view.sessionId)[0]) {
+  if (!next || next.starting || next.session !== state.session?.id || next.status !== "queued") return;
+  next.starting = true;
+  refreshQueueRail();
+  void runChat(next.text, false, undefined, false, {
     id: next.id, draft: next.draft,
-    commit: () => view.guidance.commitFollowUp(next.id),
-    restore: () => view.guidance.failFollowUps(view.sessionId, false, "Could not start follow-up"),
+    commit: () => followUps.commitFollowUp(next.id),
+    restore: () => followUps.failFollowUps(view.sessionId, false, "Could not start follow-up"),
+  }).finally(() => {
+    next.starting = false;
+    refreshQueueRail();
   });
 }
 
@@ -9158,6 +9868,7 @@ function openCodeComposer({ start, end, initialCode = "", lang = "", fromBacktic
   codeComposer.fromBackticks = Boolean(fromBackticks);
   $("code-composer-lang").value = lang;
   $("code-composer-input").value = initialCode;
+  updateCodeCount();
   $("code-composer").hidden = false;
   $("insert-code").setAttribute("aria-expanded", "true");
   $("code-composer-input").focus();
@@ -9213,6 +9924,11 @@ $("prompt").oninput = () => {
     openCodeComposer({ start: fence.start, end: fence.end, fromBackticks: true });
   }
 };
+function updateCodeCount() {
+  const count = $("code-composer-input").value.split("\n").length;
+  $("code-composer-count").textContent = count + (count === 1 ? " line" : " lines");
+}
+$("code-composer-input").addEventListener("input", updateCodeCount);
 $("code-composer-input").addEventListener("keydown", (event) => {
   if (event.key === "Escape") { event.preventDefault(); closeCodeComposer(true); return; }
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); insertCodeBlock(); return; }
@@ -9450,7 +10166,7 @@ function submitDraft(override) {
   const prompt = $("prompt").value.trim();
   clearRecall();
   const action = sendAction(override);
-  if (action === "Queue after run") guidance.queueAfterRun(state.session.id, prompt);
+  if (action === "Queue after run") followUps.queueAfterRun(state.session.id, prompt);
   else if (action === "Send") void runChat(prompt);
   else void guidance.send(prompt, action.toLowerCase());
   return true;
@@ -9502,9 +10218,27 @@ function contextSnapshot() {
   return { provider, model, latest, matching, catalogWindow, metadata, usage: contextUsage(metadata) };
 }
 
+function projectContext(snapshot = contextSnapshot()) {
+  const { usage, catalogWindow } = snapshot;
+  const limit = usage?.window ?? catalogWindow;
+  const files = pendingAttachments();
+  const extra = Math.ceil($("prompt").value.length / 4) + files.reduce((total, file) =>
+    total + (file.size ? Math.ceil(file.size / 4) : file.kind === "folder" ? 2000 : 500), 0) +
+    attachedSkills(pendingContext()).length * 500;
+  const fraction = limit ? ((usage?.tokens ?? 0) + extra) / limit : 0;
+  const indicator = $("context-indicator");
+  indicator.dataset.pressure = fraction >= .95 ? "critical" : fraction >= .8 ? "high" : fraction >= .6 ? "medium" : "low";
+  indicator.style.setProperty("--context-projected", Math.min(1, fraction) * 100 + "%");
+  const label = $("context-projection");
+  label.textContent = extra ? " → ~" + (limit ? Math.ceil(fraction * 100) + "%" : formatTokens.format(extra) + " draft tokens") : "";
+  label.title = "Estimated from draft characters and attachment sizes. Unknown sizes use a rough allowance.";
+  return extra;
+}
+
 function renderContextUsage() {
   if (!state.boot) return;
-  const { matching, latest, catalogWindow, usage } = contextSnapshot();
+  const snapshot = contextSnapshot();
+  const { matching, latest, catalogWindow, usage } = snapshot;
   const label = usage ? `${usage.source === "estimated" ? "~" : ""}${Math.round(usage.utilization * 100)}% · ${formatTokens.format(usage.tokens)} / ${formatTokens.format(usage.window)}`
     : matching && Number.isFinite(latest.contextTokens) ? `${formatTokens.format(latest.contextTokens)} tokens · limit not configured`
     : catalogWindow ? `Context limit ${formatTokens.format(catalogWindow)}` : "Context unavailable";
@@ -9515,6 +10249,7 @@ function renderContextUsage() {
   indicator.setAttribute("aria-label", indicator.title);
   indicator.style.setProperty("--context-progress", usage ? `${Math.min(1, usage.utilization) * 100}%` : "0%");
   indicator.disabled = false;
+  projectContext(snapshot);
 }
 
 $("context-indicator").onclick = () => {
@@ -9526,6 +10261,7 @@ $("context-indicator").onclick = () => {
     ["Model", model || "Not selected"],
     ["Last request context", count !== undefined ? `${formatTokens.format(count)} tokens`
       : matching ? "Count unavailable" : "No request for this model yet"],
+    ["Draft estimate", "~" + formatTokens.format(projectContext()) + " additional tokens"],
     ["Context limit", usage ? formatTokens.format(usage.window)
       : catalogWindow ? formatTokens.format(catalogWindow) : "Not configured"],
     ["Utilization", usage ? `${Math.round(usage.utilization * 100)}%` : "Unavailable"],
@@ -9639,9 +10375,115 @@ document.addEventListener("keydown", (event) => {
     if (!event.repeat) openCommandPalette();
   }
 });
-// Stashes stay in this window. Saved history comes from the current chat,
-// so restoring a prompt never silently shares files across projects.
+// Session IDs are unique. Unsent new chats use draft:<projectId>. Store
+// references only, never clipboard bytes, expanded skills or approval data.
 const promptStashes = new Map();
+const draftStore = "penguin.draft.v1";
+let draftTimer;
+let draftWarning = false;
+// When each draft last changed, and which ones came from an earlier window.
+const draftTimes = new Map();
+const restoredDrafts = new Map();
+function restoreSavedDrafts() {
+  let requeued = 0;
+  try {
+    const saved = JSON.parse(localStorage.getItem(draftStore) || "[]");
+    function valid(draft) {
+      return typeof draft?.text === "string" && Array.isArray(draft.context) &&
+        draft.context.every(token => Number.isInteger(token?.at) && token.at >= 0 &&
+          typeof token.text === "string" && draft.text.slice(token.at, token.at + token.text.length) === token.text &&
+          (!token.file || (typeof token.file.path === "string" && typeof token.file.name === "string")));
+    }
+    for (const [key, draft] of saved) {
+      if (typeof key !== "string" || !valid(draft)) continue;
+      if (draft.text) state.drafts.set(key, draft.text);
+      if (draft.context.length) state.contextDrafts.set(key, draft.context);
+      if (Array.isArray(draft.stashes)) {
+        const stashes = draft.stashes.filter(valid);
+        requeued += stashes.filter(item => item.queued).length;
+        if (stashes.length) promptStashes.set(key, stashes.map(({ queued, ...item }) => item));
+      }
+      if (draft.text || draft.context.length) restoredDrafts.set(key, { text: draft.text, at: draft.updatedAt });
+      draftTimes.set(key, { content: JSON.stringify([draft.text, draft.context]), at: draft.updatedAt });
+    }
+    $("prompt").value = state.drafts.get(composerKey()) ?? "";
+    state.drafts.delete(composerKey());
+  } catch { /* Local storage may be unavailable or from an older client. */ }
+  // A queue never sends by itself after a restart.
+  if (requeued) notice(requeued + (requeued === 1 ? " queued follow-up is" : " queued follow-ups are") + " now stashed · Open History to restore.", "info");
+}
+
+function refreshRestoredDraft() {
+  const key = composerKey();
+  const draft = restoredDrafts.get(key);
+  if (draft && draft.text !== $("prompt").value) restoredDrafts.delete(key);
+  const note = $("draft-restored");
+  note.hidden = !restoredDrafts.has(key);
+  if (note.hidden) return;
+  const minutes = Math.floor((Date.now() - draft.at) / 60000);
+  note.firstElementChild.textContent = "Draft restored" + (!Number.isFinite(minutes) ? "" : minutes < 1 ? " · just now"
+    : minutes < 60 ? " · " + minutes + " min ago" : minutes < 1440 ? " · " + Math.floor(minutes / 60) + " h ago"
+    : " · " + Math.floor(minutes / 1440) + " d ago");
+  if (draft.checked) return;
+  draft.checked = true;
+  // Only references were saved. Say which files are gone before sending.
+  for (const token of pendingContext()) {
+    if (!token.file) continue;
+    const { path, kind } = token.file;
+    request("/api/attachments", "POST", { attachments: [{ path, kind }] }).catch(error => {
+      if (error.status !== 400 && error.status !== 404) return;
+      token.file.missing = true;
+      if (composerKey() === key && pendingContext().some(item => item.file === token.file)) renderAttachmentDraft(false);
+    });
+  }
+}
+$("draft-discard").onclick = () => {
+  restoredDrafts.delete(composerKey());
+  restorePrompt({ text: "" });
+  $("action-announcement").textContent = "Draft discarded";
+};
+
+function scheduleDraftSave() {
+  const count = promptStashes.get(composerKey())?.length;
+  $("stash-count").textContent = count ? " · " + count + " stashed" : "";
+  refreshRestoredDraft();
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveDrafts, 400);
+}
+
+function saveDrafts() {
+  if (!state.boot) return;
+  const current = composerKey();
+  const keys = new Set([...promptStashes.keys(), ...state.contextDrafts.keys(), ...state.drafts.keys(),
+    ...[...guidanceCards.values()].filter(card => card.afterRun).map(card => card.session)]);
+  keys.delete(current);
+  keys.add(current);
+  const saved = [];
+  function reference({ text, context, stashed, queued }) {
+    return { text, stashed, queued, context: context.map(({ at, text, excerpt, file, skill }) =>
+      ({ at, text, excerpt, skill, file: file && { path: file.path, id: file.id, name: file.name, kind: file.kind } })) };
+  }
+  for (const key of keys) {
+    const text = key === current ? $("prompt").value : state.drafts.get(key) ?? "";
+    const draft = reference({ text, context: state.contextDrafts.get(key) ?? [] });
+    const queued = queuedFor(key).map(card => ({ ...card.draft, stashed: true, queued: true }));
+    const stashes = [...queued, ...promptStashes.get(key) ?? []].slice(0, 20).map(reference);
+    if (!text && !draft.context.length && !stashes.length) {
+      draftTimes.delete(key);
+      continue;
+    }
+    const content = JSON.stringify([draft.text, draft.context]);
+    if (draftTimes.get(key)?.content !== content) draftTimes.set(key, { content, at: Date.now() });
+    saved.push([key, { ...draft, stashes, updatedAt: draftTimes.get(key).at }]);
+  }
+  try {
+    localStorage.setItem(draftStore, JSON.stringify(saved.slice(-200)));
+  } catch {
+    if (!draftWarning) notice("Drafts could not be saved on this device.", "warning");
+    draftWarning = true;
+  }
+}
+window.addEventListener("pagehide", saveDrafts);
 let recall;
 function clearRecall() {
   if (!recall) return;

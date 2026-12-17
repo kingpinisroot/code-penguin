@@ -272,7 +272,6 @@
         <div class="composer-wrap">
           <button type="button" id="jump-latest" hidden>Jump to latest ↓</button>
           <div id="handoff-hint" class="muted" role="status" hidden></div>
-          <div id="loaded-plugins" class="loaded-plugins" role="status" hidden></div>
           <div id="run-note" role="status" hidden></div>
           <template id="resume-controls">
             <form class="autonomy-strip paused">
@@ -284,6 +283,7 @@
             </form>
           </template>
           <div id="approval"></div>
+          <button type="button" class="quiet-button" id="queue-rail" aria-expanded="true" aria-controls="guidance" hidden></button>
           <div id="guidance" role="region" aria-label="Run guidance" hidden></div>
           <div id="model-setup-banner" class="state-panel model-setup-banner" data-state="empty" hidden>
             <div class="state-copy"><strong class="state-title">No model is configured yet.</strong><p class="state-text">Connect a provider and model to start a conversation.</p></div>
@@ -315,6 +315,7 @@
                   <option value="markdown"></option>
                   <option value="diff"></option>
                 </datalist>
+                <small id="code-composer-count"></small>
                 <div class="code-composer-actions">
                   <button id="code-composer-cancel" type="button">Cancel</button>
                   <button id="code-composer-insert" type="button" class="primary">Insert block</button>
@@ -330,8 +331,10 @@
               <div class="attach-actions">
                 <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
                 <details id="attachment-menu">
-                  <summary aria-label="More attachment options" title="More attachment options"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></summary>
+                  <summary id="picker-open" aria-label="Add skills, plugins or context" title="Add skills, plugins or context">+</summary>
                   <div class="model-popover attachment-popover">
+                    <button id="attach-skill" type="button" aria-haspopup="dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Browse skills…</button>
+                    <button id="attach-plugin" type="button" aria-haspopup="dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins…</button>
                     <button id="attach-folder" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use></svg>Attach folders</button>
                     <button id="attach-image" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-copy"></use></svg>Paste image</button>
                     <button id="attach-mention" type="button"><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg>Search context @</button>
@@ -399,10 +402,11 @@
             </div>
           </form>
           <div class="compose-meta">
-            <span id="context-label">Context unavailable</span>
-            <span id="prompt-count">0 / 48000</span>
+            <span><span id="context-label">Context unavailable</span><span id="context-projection"></span></span>
+            <span id="prompt-count" hidden>0 / 48000</span>
             <span id="prompt-count-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
-            <button type="button" class="quiet-button" id="prompt-history" aria-label="Search prompt history" aria-haspopup="dialog">History</button>
+            <button type="button" class="quiet-button" id="prompt-history" aria-label="Search prompt history" aria-haspopup="dialog">History<span id="stash-count"></span></button>
+            <span id="draft-restored" role="status" hidden><span></span> <button type="button" class="quiet-button" id="draft-discard">Discard</button></span>
             <span id="send-hint"></span>
             <button type="button" id="shortcuts-open" class="quiet-button" aria-label="Keyboard shortcuts">?</button>
             <span id="send-reason" hidden></span>
@@ -955,6 +959,16 @@ SOFTWARE.</pre>
         <button type="button" id="onboarding-checklist-complete" class="primary">Mark setup complete</button>
       </footer>
     </div>
+  </dialog>
+  <dialog id="skill-picker" aria-label="Add skills and plugins">
+    <header>
+      <button type="button" data-tab="skills">Skills</button>
+      <button type="button" data-tab="plugins">Plugins</button>
+      <button type="button" id="picker-close" class="quiet-button">Close</button>
+    </header>
+    <input id="skill-search" type="search" role="combobox" aria-label="Search skills and plugins" aria-expanded="true" aria-haspopup="grid" aria-controls="skill-results" placeholder="Search by name, ID, source or description…" autocomplete="off" spellcheck="false">
+    <div id="skill-results" role="grid" aria-label="Skills and plugins"></div>
+    <footer><small id="skill-status" role="status"></small><small class="picker-keys"><kbd>↑</kbd> <kbd>↓</kbd> choose · <kbd>Enter</kbd> insert · <kbd>Esc</kbd> close</small><button type="button" id="picker-manage"></button></footer>
   </dialog>
   <dialog id="dialog" aria-labelledby="dialog-title">
     <form id="dialog-form">

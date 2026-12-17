@@ -3291,7 +3291,9 @@ test("notices keep errors in the alert and route status messages to severity toa
         controller.close();
       } }));
     };
-    q("#prompt").value = "/goal"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit();`);
+    q("#prompt").value = "/goal"; q("#prompt").dispatchEvent(new Event("input"));`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until(`q("#toasts .toast[data-severity=info]")?.textContent.includes("Command result ready.")`);
   assert.ok(await evaluate(`q("#toasts .toast[data-severity=info] use")?.getAttribute("href") === "#i-chat"`));
   await until('!q("#runtime").disabled');
@@ -5353,16 +5355,21 @@ test("plugin loaded UI, / skills vs @ plugins separation, and backtick code comp
   await appendSessionEvent(session, { type: "user", role: "user", content: "Review the release",
     command: { name: "egm:egm", skillId: "egm:egm" } });
   await evaluate('q("[data-view=chat]").click(); q(".session").click()');
-  await until('!q("#loaded-plugins").hidden && loaded("#messages .message.user .command-chip img.slash-icon")');
-  assert.match(await evaluate('q("#loaded-plugins")?.textContent ?? ""'), /Elephant-Goldfish Model/);
+  await until('loaded("#messages .message.user .plugin-inclusion img.slash-icon")');
+  assert.equal(await evaluate('q("#loaded-plugins")'), null, "persistent #loaded-plugins strip must be absent");
+  assert.match(await evaluate('q("#messages .message.user .plugin-inclusion")?.textContent ?? ""'), /Plugin loaded: Elephant-Goldfish Model/);
   assert.deepEqual(await evaluate(`(() => {
     const node = q("#messages .message.user .command-chip");
     return {
       code: node.querySelector("code")?.textContent,
       label: node.querySelector(".chip-label")?.textContent,
       icon: node.querySelector("img.slash-icon")?.naturalWidth > 0,
+      pluginInclusion: node.classList.contains("plugin-inclusion"),
+      hasCount: !!node.querySelector(".inclusion-count"),
+      count: node.querySelector(".inclusion-count")?.textContent,
     };
-  })()`), { code: "@egm", label: "Plugin loaded · Elephant-Goldfish Model", icon: true });
+  })()`), { code: "@egm", label: "Plugin loaded: Elephant-Goldfish Model", icon: true,
+    pluginInclusion: true, hasCount: true, count: "" });
 
   // "/" no longer lists plugin commands; plugins are loaded from "@" only.
   await evaluate('q("#prompt").value = "/"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');

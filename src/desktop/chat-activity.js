@@ -119,7 +119,9 @@ export function testSummary(output) {
 // Group only adjacent calls in the same assistant block. Keep each row and
 // its listeners intact as queued calls acquire their display and finish.
 export function appendActivity(block, row, el, icon, live = false) {
+  // Plugin markers follow the group that used them and do not split it.
   let group = block.lastElementChild;
+  while (group?.classList.contains("plugin-inclusions")) group = group.previousElementSibling;
   if (!group?.classList.contains("tool-group")) {
     group = el("details", undefined, "tool-group");
     group.open = live || row.open;
@@ -148,6 +150,7 @@ export function refreshActivity(row, el, icon) {
     failed.length && failed.length + " failed", stopped.length && stopped.length + " stopped"].filter(Boolean).join(" · ");
   group.classList.toggle("running", !!active.length);
   group.classList.toggle("failed", !!failed.length);
+  if (failed.length) group.open = true;
 
   // Only fold completed runs. Never bury a pending approval or failure.
   if (row.dataset.state !== "completed" || row.parentElement !== group) return;

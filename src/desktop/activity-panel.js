@@ -697,7 +697,8 @@ function mountReviews(options, history, layout) {
     const commands = rows.filter(row => row.dataset.category === "command").length;
     const duration = formatDuration(end - start);
     const artifacts = changeFiles(changes);
-    const summary = el("details", undefined, "turn-summary");
+    const plugins = [...section.querySelectorAll(".plugin-inclusion")];
+    const summary = el("details", undefined, "turn-summary turn-receipt");
     const heading = el("summary");
     const label = el("span");
     heading.append(icon("right"), label);
@@ -711,6 +712,7 @@ function mountReviews(options, history, layout) {
     if (Number.isFinite(start) && Number.isFinite(end)) {
       activity.append(el("small", new Date(start).toLocaleTimeString() + " – " + new Date(end).toLocaleTimeString()));
     }
+    if (plugins.length) activity.append(el("small", "Plugins · " + plugins.map(chip => chip.dataset.label).join(", ")));
     function fill() {
       if (!summary.open || activity.querySelector("button")) return;
       for (const row of rows) {
@@ -741,10 +743,9 @@ function mountReviews(options, history, layout) {
       // Only checkpoints count each omitted file once.
       const omitted = checkpoints.length === 1 && checkpoints[0].omittedFiles;
       const totals = omitted ? { files: files.size + omitted } : undefined;
-      // A plain answer already shows its duration in the header.
-      const parts = [work, files.size && fileCount([...files.values()], partial, totals)].filter(Boolean);
-      summary.hidden = !parts.length;
-      if (!parts.length) return;
+      const parts = [work, files.size && fileCount([...files.values()], partial, totals),
+        plugins.length && plugins.length + (plugins.length === 1 ? " plugin" : " plugins")].filter(Boolean);
+      if (!parts.length) parts.push("Details");
       const reverted = [...files.keys()].filter(path => sources(path).length &&
         sources(path).every(item => undone.has(keyOf(item.id, path)))).length;
       label.textContent = [...parts, reverted && reverted + " undone", duration].filter(Boolean).join(" · ");
