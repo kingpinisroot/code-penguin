@@ -233,6 +233,79 @@ the app. Granting trust over HTTP needs `confirm: true`; the root and home
 folders cannot be trusted. Runs read trust when they start, so a change applies
 from each conversation's next run.
 
+## Turn checkpoints
+
+A turn checkpoint holds the files one conversation turn changed, as they were
+before the turn. `TurnCheckpointRecorder` and `TurnCheckpointStore` in
+`src/desktop/workbench.ts` record and restore them. They are separate from
+`penguin checkpoint` (`src/checkpoints/`), which captures a whole workspace.
+
+**Recording.** The recorder wraps the native runtime of desktop chat runs. On
+`tool_start` of `writeFile`, `editFile` and `applyPatch` (the tools that report
+`changes` artifacts) it reads every target before the tool runs. After an
+approval wait it reads them again. When the call ends it compares. The first
+state seen in a turn is the turn's "before". The state when the turn ends is
+its "after", so later shell or helper edits to a recorded file are included,
+and so are your own edits to it during the turn. Files that end the turn
+unchanged are dropped. No tool is run again, and a recording error never
+affects the run.
+
+A turn begins with a user message or delivered guidance; `turnId` matches the
+stream and timeline. Continuing or regenerating a turn adds a separate
+checkpoint with the same `turnId`. Not recorded: files only shell commands, MCP
+tools or helper agents changed, external runtimes, and `/api/tool` calls.
+
+**Restoring.** `POST /api/checkpoints/:id/restore` returns files to their state
+**before** the turn, including permission bits. Files the turn created are
+removed; folders stay. It works on a file only while the file still holds what
+the turn left, so it never overwrites later work. To go back several turns,
+restore the newest checkpoint first. Every path is resolved inside the
+workspace again, checked against the current sandbox deny list and refused if
+any component is a symlink. Writes are atomic and check the target's identity.
+The conversation must be idle; its run lease is held meanwhile.
+
+A restore that changed at least one file appends a `meta` event with
+`checkpointRestore: { checkpointId, turnId, eventIndex, restored, restoredCount, skipped, skippedCount }`.
+Earlier events and their indexes stay as they are, and the record survives
+message edits. The model does not see it: tell the agent if the next turn
+depends on restored files.
+
+**Storage.** `PENGUIN_HOME/turn-checkpoints/<sessionId>/<checkpointId>/` holds
+`manifest.json` and `files/<sha256>` (directories `0700`, files `0600`, written
+to a temporary file and renamed, the manifest last). Snapshots are unredacted
+so they can be restored. Files the sandbox denies are never read. Hashes are
+checked before a snapshot is used. The folder is deleted with its conversation.
+While a checkpoint is open its folder carries an `.active` marker naming the
+capturing process; pruning skips it and reserves quota for it. Reads during a
+single tool call are capped at 16 MiB in total: larger files are recorded with
+`size_limit` and cannot be undone from that checkpoint.
+
+| Limit (`CHECKPOINT_LIMITS`) | Value |
+| --- | --- |
+| Checkpoints per conversation / in total | 50 / 1,000 |
+| Snapshot bytes in total / per checkpoint | 512 MiB / 64 MiB |
+| Largest file | 10 MiB |
+| Files per checkpoint | 200 (more are counted in `omittedFiles`, with `truncated: true`) |
+| Age | 30 days |
+| Diff source / diff per file / diffs per response | 1 MiB / 64 KiB / 256 KiB |
+
+Cleanup runs at startup, before a turn's first snapshot and after each run. It
+removes expired and incomplete checkpoints and those of deleted conversations,
+then the oldest until the limits hold, with room reserved for running turns.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/sessions/:id/checkpoints` | `{ checkpoints }`, newest last. Each has `id`, `sessionId`, `turnId`, `eventIndex`, `createdAt`, `files: [{ path, status, additions, deletions, binary?, restorable, reason? }]`, `totals: { files, additions, deletions }`, `truncated?`, `omittedFiles?` and `superseded?` (the turn's user message was edited or replaced since). Counts are net over the turn. |
+| `GET /api/checkpoints/:id` | `{ checkpoint, files }`; each file adds a redacted unified `diff`. A cut diff has `truncated: true` and ends with `[diff truncated: N bytes omitted]`. A file without a diff has `omitted` (`binary`, `too_large`, `diff_limit`, `unavailable`) and a bracketed note as `diff`. |
+| `POST /api/checkpoints/:id/restore` | Body `{ confirm: true, paths? }` (default: every file). `{ restored, skipped: [{ path, reason }], session }`. Reasons: `already_restored`, `changed_since`, `unsafe_path`, `snapshot_missing`, `write_failed`, and the file's `reason`: `too_large`, `size_limit` (checkpoint full), `unreadable`, `not_captured`. |
+
+Errors: 404 `checkpoint_not_found` (unknown or expired); 400
+`confirmation_required`, `invalid_parameter` or `path_not_in_checkpoint`
+(nothing restored); 409 `session_busy`, `busy`, `workspace_changed` (the chat now
+uses another folder) or `restore_conflict` (no file could be restored;
+`details.skipped` says why); 500 `audit_failed` (files were restored, as
+`details` lists, but the record could not be saved).
+
 ## Modules
 
 | Module | Responsibility |
@@ -257,6 +330,7 @@ from each conversation's next run.
 | `src/subagents/` | Isolated helper loops with bounded parallel execution |
 | `src/plugins/` | Local extension installation, grants, Claude Markdown compatibility and native hooks |
 | `src/desktop/` | Local authenticated API, persistent chat workbench and native settings interfaces |
+| `src/desktop/workbench.ts` | Workspace files, Git status and diffs, turn checkpoints with diff and restore |
 | `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
@@ -292,6 +366,8 @@ from each conversation's next run.
    records, checkpoints, and model turns have hard limits. Checkpoint rewind
    deletes uncaptured files only when the manifest records a complete,
    nonempty capture. Checkpoints exclude default and configured denied paths.
+   Restoring a turn checkpoint needs `confirm: true` and skips files that
+   changed since the turn.
 8. **Separate network owners.** Bubblewrap controls subprocess networking.
    HTTP MCP uses application `fetch()` and reports application networking as
    partial; `sandbox.network` does not constrain those requests. External MCP

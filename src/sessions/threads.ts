@@ -760,7 +760,8 @@ function descendantsOf(id: string, summaries: readonly ThreadSummary[]): string[
  *  - "detach": forks/branches survive and are marked `parentSessionDeleted`.
  *  - "delete": every descendant branch is deleted as well.
  * Nothing is deleted if any affected thread has an active run. Run lease files
- * are removed with their sessions; workspace checkpoints are not touched.
+ * and turn checkpoints are removed with their sessions; workspace checkpoints
+ * (`penguin checkpoint`) and workspace files are not touched.
  */
 export async function deleteThread(options: { id: string; descendants: DescendantPolicy; penguinHome?: string }):
   Promise<{ deleted: string[]; detached: string[] }> {

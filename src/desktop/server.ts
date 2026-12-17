@@ -32,7 +32,7 @@ import { modelPreference } from "../llm/model-names.js";
 import { isReasoningMode, reasoningCapabilities, reasoningStatus } from "../llm/reasoning.js";
 import { MEMORY_DIRECTORY } from "../memory/index.js";
 import { MemoryFileManager } from "../memory/filesystem.js";
-import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
+import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appendSessionEvent, chatSettings, createSession, createSessionBranch, deleteSession, editSessionMessage, recordCheckpointRestore, exportSessionMarkdown, isResponseAnchor, listSessions, loadSession, messagesFromEvents, redactSecretsInString, redactStreamingReasoning, renameSession, runtimeLink, selectResponseVariant, summarizeTokenUsage, updateSessionAttachments, redactPayloadDetailed, PAYLOAD_TRUNCATED_MARKER, type ChatSettings, type Session, type SessionMessage } from "../sessions/index.js";
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
@@ -64,8 +64,8 @@ import { PreviewError, WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
 import { checkPastedImagePath, decodeImageDataUrl, discardPastedImage, markPastedImagesUsed, PASTED_IMAGE_LIMITS, PastedImageError,
   prunePastedImages, savePastedImage, takePastedImageRequest } from "./pasted-images.js";
-import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseStagedFlag, parseTreeDepth,
-  resolveWorkspaceEntry, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
+import { assertSafeToOpen, gitBlame, gitChangeset, gitDiff, gitDirectoryFor, gitLog, gitStatus, parseCheckpointRestore, parseStagedFlag,
+  parseTreeDepth, resolveWorkspaceEntry, TurnCheckpointRecorder, TurnCheckpointStore, WorkbenchError, workspaceFile, workspacePreview, workspaceTree, type WorkbenchScope } from "./workbench.js";
 import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-watch.js";
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
@@ -765,6 +765,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // storage, beside transcripts and project memory, never inside them.
   const artifactStore = new ArtifactStore(penguinHome);
   const subagentTranscripts = new SubagentTranscriptStore(penguinHome);
+  // File snapshots of the turns native runs changed (docs/ARCHITECTURE.md, "Turn checkpoints").
+  const turnCheckpoints = new TurnCheckpointStore(penguinHome);
+  void turnCheckpoints.prune().catch(() => undefined);
   // Per-run bearer tokens for the loopback delegation MCP endpoint.
   const orchestrators = new OrchestratorRegistry();
   // Per-run slots of the loopback proxy that serves shared local MCP servers to ACP runtimes.
@@ -2819,6 +2822,48 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } finally { deleting = false; }
       return;
     }
+    const checkpointsRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/checkpoints$/i);
+    if (request.method === "GET" && checkpointsRoute) {
+      const session = await sessionById(checkpointsRoute[1]);
+      json(response, { checkpoints: await turnCheckpoints.list(session.id, session.events) });
+      return;
+    }
+    const checkpointRoute = pathname.match(/^\/api\/checkpoints\/([A-Za-z0-9._-]{1,128})(\/restore)?$/);
+    if (checkpointRoute && request.method === "GET" && !checkpointRoute[2]) {
+      const checkpoint = await turnCheckpoints.find(checkpointRoute[1]);
+      json(response, await turnCheckpoints.detail(checkpoint, (await sessionById(checkpoint.sessionId)).events));
+      return;
+    }
+    if (checkpointRoute && request.method === "POST" && checkpointRoute[2]) {
+      const { paths } = parseCheckpointRestore(await bodyOf(request));
+      const { sessionId } = await turnCheckpoints.find(checkpointRoute[1]);
+      sessionGuard(sessionId);
+      let payload: unknown;
+      deleting = true;
+      try {
+        // The lease keeps a run of this conversation (in any window) from editing the same files meanwhile.
+        const release = await claimSession(sessionId, randomUUID());
+        try {
+          const session = await sessionById(sessionId);
+          const checkpoint = await turnCheckpoints.find(checkpointRoute[1]);
+          const { runWorkspace, runPrefs } = chatContext(undefined, session);
+          const config = await chatConfig(runWorkspace, runPrefs);
+          const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false, "workspace-write");
+          const result = await turnCheckpoints.restore(checkpoint, { workspace: runWorkspace, paths,
+            isDenied: (file) => sandbox.isToolPathDenied(file), assertWritable: (file) => sandbox.validateWritePath(file) });
+          if (result.restored.length) {
+            try { await recordCheckpointRestore(session, checkpoint, result); }
+            catch {
+              throw new RequestError(500, "The files were restored, but the conversation could not record it.", "audit_failed", { ...result });
+            }
+          }
+          payload = { ...result, session: sessionPayload(session) };
+        } finally { await release(); }
+      } finally { deleting = false; }
+      // Answered once the lease is free, so an immediate next restore is not refused as busy.
+      json(response, payload);
+      return;
+    }
     const usageRoute = pathname.match(/^\/api\/sessions\/([a-z0-9][a-z0-9-]{0,127})\/usage$/i);
     if (request.method === "GET" && usageRoute) {
       const session = await sessionById(usageRoute[1]);
@@ -3839,8 +3884,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       cleanupStdioProxies = proxied.cleanup;
       runSecrets.push(...proxied.secrets);
       orchestrator?.addSecrets(proxied.secrets);
+      // Snapshots of the files each turn changes, for GET /api/sessions/:id/checkpoints. Native chat runs only:
+      // external runtimes write files themselves and report no change artifacts.
+      let continuedAt = continueSession && runSession ? Math.min(regenerateAt ?? Infinity, runSession.events.length) - 1 : -1;
+      while (continuedAt >= 0 && (runSession!.events[continuedAt].type !== "user" || runSession!.events[continuedAt].reverted)) continuedAt--;
+      const checkpoints = isChatRun && runtime.id === defaultRuntime.id ? new TurnCheckpointRecorder({
+        store: turnCheckpoints, workspace: runWorkspace, isDenied: (file) => sandbox.isToolPathDenied(file), sessionId: () => active.sessionId,
+        turn: continuedAt >= 0 ? { eventIndex: continuedAt, timestamp: runSession!.events[continuedAt].timestamp } : undefined,
+      }) : undefined;
       terminal = await runRuntimeChat({
-        runtime, policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
+        runtime: checkpoints?.observe(runtime) ?? runtime, policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
         handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
           settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
         signal: abort.signal, prompt, attachments, messageAttachments, selection: runtimeSelection,

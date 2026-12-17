@@ -6759,3 +6759,780 @@ test("shared state panels cover chat, workbench files, plugins, MCP and skills e
       text: "Fixture boot failure", action: "Retry" });
   assert.equal(await evaluate('q("#empty").hidden'), true);
 });
+
+test("transcript detail cycles through Normal, Thinking and Verbose and persists the level", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Detail levels");
+    const stamp = n => `2026-01-02T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Explain", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(1),
+      reasoning: "**Because** it matters.", tool_calls: [{ id: "cmd", name: "bash", args: { command: "false" } }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: JSON.stringify({ exitCode: 0, stdout: "ok" }),
+      tool_call_id: "cmd", timestamp: stamp(2) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Done.", timestamp: stamp(3) });
+  });
+  const state = () => evaluate(`(() => ({
+    level: q("#transcript-detail strong").textContent,
+    label: q("#transcript-detail").getAttribute("aria-label"),
+    reasoning: q(".reasoning").open,
+    group: q(".tool-group").open,
+    tool: q(".tool-status").open,
+    saved: localStorage.getItem("penguin.transcriptDetail"),
+    toasts: [...document.querySelectorAll("#toasts [data-transcript]")].map(node => node.textContent),
+    toastCount: document.querySelectorAll("#toasts .toast").length,
+  }))()`);
+  await evaluate('q(".session").click()');
+  await until('q(".tool-status") && q(".reasoning")');
+  assert.deepEqual(await state(), {
+    level: "Normal", label: "Transcript Normal. Switch to Thinking", reasoning: false, group: false, tool: false,
+    saved: null, toasts: [], toastCount: 0,
+  });
+  await evaluate('q("#chat-actions").open = true; q("#transcript-detail").click(); q("#chat-actions").open = false');
+  await until('q("#transcript-detail strong").textContent === "Thinking"');
+  assert.deepEqual(await state(), {
+    level: "Thinking", label: "Transcript Thinking. Switch to Verbose", reasoning: true, group: false, tool: false,
+    saved: "Thinking", toasts: ["Transcript · Thinking"], toastCount: 1,
+  });
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "L", code: "KeyL", windowsVirtualKeyCode: 76, modifiers: 10 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "L", code: "KeyL", windowsVirtualKeyCode: 76, modifiers: 10 });
+  await until('q("#transcript-detail strong").textContent === "Verbose"');
+  assert.deepEqual(await state(), {
+    level: "Verbose", label: "Transcript Verbose. Switch to Normal", reasoning: true, group: true, tool: true,
+    saved: "Verbose", toasts: ["Transcript · Verbose"], toastCount: 1,
+  });
+  await send("Page.reload");
+  await until('document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await evaluate('window.q = selector => document.querySelector(selector); void 0');
+  assert.equal(await evaluate('q("#transcript-detail strong").textContent'), "Verbose");
+  await evaluate('q(".session").click()');
+  await until('q(".tool-status") && q(".reasoning")');
+  assert.deepEqual(await state(), {
+    level: "Verbose", label: "Transcript Verbose. Switch to Normal", reasoning: true, group: true, tool: true,
+    saved: "Verbose", toasts: [], toastCount: 0,
+  });
+  await evaluate('q("#transcript-detail").click()');
+  await until('q("#transcript-detail strong").textContent === "Normal"');
+  assert.ok(await evaluate(`!q(".reasoning").open && !q(".tool-group").open && !q(".tool-status").open &&
+    localStorage.getItem("penguin.transcriptDetail") === "Normal" &&
+    document.querySelectorAll("#toasts [data-transcript]").length === 1 &&
+    q("#toasts [data-transcript]").textContent === "Transcript · Normal"`));
+});
+
+test("tool cards track lifecycle, elapsed time and separate stdout from stderr", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Live tools"); });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Live tools"');
+  await evaluate(`const original = window.fetch;
+    window.fetch = (path, opts) => {
+      if (path !== "/api/run") return original(path, opts);
+      return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.finish = () => { emit("finished", { code: 0 }); c.close(); };
+        emit("started", { id: "run-tools" });
+        emit("turn_start", { turnId: "s:0", cause: "prompt" });
+        emit("message", { turnId: "s:0", role: "user", content: "Run tools" });
+        emit("message_start", { turnId: "s:0", responseId: "r1" });
+      } }));
+    };
+    q("#prompt").value = "Run tools";
+    q("#prompt").dispatchEvent(new Event("input")); void 0`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q(".pending-stage")');
+  await evaluate(`const calls = [
+      { id: "ok", name: "bash", args: { command: "npm test" } },
+      { id: "fail", name: "bash", args: { command: "false" } },
+      { id: "stop", name: "bash", args: { command: "sleep 1" } },
+    ];
+    emit("message", { turnId: "s:0", role: "assistant", responseId: "r1", content: "Running", toolCalls: calls })`);
+  await until('document.querySelectorAll(".tool-status").length === 3');
+  const state = id => evaluate(`(() => {
+    const row = q('[data-call-id="${id}"]');
+    const elapsed = row.querySelector(".tool-elapsed");
+    const card = row.querySelector(".test-card");
+    return {
+      state: row.dataset.state, lifecycle: row.dataset.lifecycle, text: row.querySelector(".tool-state").textContent,
+      elapsed: elapsed.textContent, ticking: "startedAt" in elapsed.dataset,
+      streams: [...row.querySelectorAll(".tool-output [data-stream]")].map(node => [node.dataset.stream, node.textContent]),
+      tests: row.querySelector(".test-summary").textContent,
+      card: card?.dataset.result ?? null, cardTitle: card?.querySelector("strong")?.textContent ?? null,
+      cardNumbers: card?.querySelector("span")?.textContent ?? null,
+      cardDuration: card?.querySelector("small")?.textContent ?? null,
+    };
+  })()`);
+  const pending = { state: "queued", lifecycle: "pending", text: "Queued", elapsed: "", ticking: false,
+    streams: [], tests: "", card: null, cardTitle: null, cardNumbers: null, cardDuration: null };
+  for (const id of ["ok", "fail", "stop"]) assert.deepEqual(await state(id), pending, id);
+  await evaluate('emit("tool_start", { turnId: "s:0", id: "ok", name: "bash", args: { command: "npm test" } })');
+  await until('q(\'[data-call-id="ok"]\').dataset.lifecycle === "running"');
+  let ok = await state("ok");
+  assert.equal(ok.state, "running");
+  assert.equal(ok.ticking, true);
+  assert.match(ok.elapsed, /^\d+ ms$/);
+  await waitFor(async () => (await state("ok")).elapsed !== "0 ms", "running tool elapsed timer");
+  assert.ok(await evaluate('q(\'[data-call-id="ok"] .tool-elapsed\').dataset.startedAt'));
+  await evaluate(`emit("tool_end", { turnId: "s:0", id: "ok", tool: "bash", display: {
+      title: "Bash", summary: "Ran tests", status: "completed", category: "command", command: "npm test",
+      exitCode: 0, durationMs: 2500,
+      stdout: "ℹ tests 1\\nℹ pass 1\\nℹ fail 0\\nℹ duration_ms 1200\\n",
+      stderr: "warning: deprecation\\n",
+    } })`);
+  await until('q(\'[data-call-id="ok"]\').dataset.lifecycle === "success"');
+  ok = await state("ok");
+  assert.deepEqual(ok, {
+    state: "completed", lifecycle: "success", text: "Completed · exit 0", elapsed: "2.5 s", ticking: false,
+    streams: [["stdout", "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ duration_ms 1200\n"], ["stderr", "warning: deprecation\n"]],
+    tests: "1 passed · 0 failed", card: "passed", cardTitle: "Tests passed",
+    cardNumbers: "1 passed · 0 failed", cardDuration: "1.2 s",
+  });
+  assert.ok(await evaluate(`!q('[data-call-id="ok"]').innerText.includes("warning: deprecation")`));
+  await evaluate('emit("tool_start", { turnId: "s:0", id: "fail", name: "bash", args: { command: "false" } })');
+  await until('q(\'[data-call-id="fail"]\').dataset.lifecycle === "running"');
+  await evaluate('emit("tool_end", { turnId: "s:0", id: "fail", tool: "bash", result: { exitCode: 1, stdout: "partial out\\n", stderr: "boom\\n" } })');
+  await until('q(\'[data-call-id="fail"]\').dataset.lifecycle === "error"');
+  const fail = await state("fail");
+  assert.equal(fail.state, "failed");
+  assert.equal(fail.text, "Failed · exit 1");
+  assert.equal(fail.ticking, false);
+  assert.match(fail.elapsed, /^\d+ ms$|^\d+\.\d s$/);
+  assert.deepEqual(fail.streams, [["stdout", "partial out\n"], ["stderr", "boom\n"]]);
+  assert.equal(fail.card, null);
+  await evaluate('emit("tool_start", { turnId: "s:0", id: "stop", name: "bash", args: { command: "sleep 1" } })');
+  await until('q(\'[data-call-id="stop"]\').dataset.lifecycle === "running"');
+  await evaluate('emit("tool_end", { turnId: "s:0", id: "stop", tool: "bash", result: { exitCode: 130 } })');
+  await until('q(\'[data-call-id="stop"]\').dataset.lifecycle === "cancelled"');
+  const stop = await state("stop");
+  assert.equal(stop.state, "stopped");
+  assert.equal(stop.text, "Stopped · exit 130");
+  await evaluate("finish()");
+});
+
+test("test summary cards recognize node:test, Vitest, Jest, pytest, cargo, Bun, Mocha and Playwright output", threadBrowser, async t => {
+  const runners = [
+    { id: "node", exitCode: 1, stdout: "ℹ tests 4\nℹ pass 2\nℹ fail 1\nℹ skipped 1\nℹ duration_ms 1234\n",
+      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "1.2 s" },
+    { id: "vitest", exitCode: 0, stdout: " Test Files  1 passed (1)\n      Tests  3 passed | 1 skipped (4)\n   Duration  1.50s (transform 10ms, setup 0ms)\n",
+      result: "passed", title: "Tests passed", numbers: "3 passed · 0 failed · 1 skipped", duration: "1.5 s" },
+    { id: "jest", exitCode: 1, stdout: "Tests:       1 failed, 2 passed, 1 skipped, 3 total\nTime:        0.75 s\n",
+      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "750 ms" },
+    { id: "pytest", exitCode: 1, stdout: "===== 2 failed, 5 passed, 1 skipped in 3.20s =====\n",
+      result: "failed", title: "Tests failed", numbers: "5 passed · 2 failed · 1 skipped", duration: "3.2 s" },
+    { id: "cargo", exitCode: 1, stdout: "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.50s\n" +
+      "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
+      result: "failed", title: "Tests failed", numbers: "3 passed · 2 failed · 1 skipped", duration: "750 ms" },
+    { id: "bun", exitCode: 1, stdout: " 4 pass\n 1 fail\n 2 skip\n",
+      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: null },
+    { id: "mocha", exitCode: 1, stdout: "  4 passing (1.5s)\n  1 failing\n  2 pending\n",
+      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: "1.5 s" },
+    { id: "playwright", exitCode: 1, stdout: "  6 passed (2.5m)\n  1 failed\n  1 skipped\n",
+      result: "failed", title: "Tests failed", numbers: "6 passed · 1 failed · 1 skipped", duration: "2m 30s" },
+  ];
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Test runners");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Run all suites" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "",
+      tool_calls: runners.map(runner => ({ id: runner.id, name: "bash", args: { command: "run " + runner.id } })) });
+    for (const runner of runners) {
+      await appendSessionEvent(session, { type: "tool", role: "tool", tool_call_id: runner.id,
+        content: JSON.stringify({ exitCode: runner.exitCode, stdout: runner.stdout }) });
+    }
+  });
+  await evaluate('q(".session").click()');
+  await until(`document.querySelectorAll(".test-card").length === ${runners.length}`);
+  for (const runner of runners) {
+    const card = await evaluate(`(() => {
+      const row = q('[data-call-id="${runner.id}"]');
+      const card = row.querySelector(".test-card");
+      return { result: card.dataset.result, title: card.querySelector("strong").textContent,
+        numbers: card.querySelector("span").textContent, duration: card.querySelector("small")?.textContent ?? null,
+        summary: row.querySelector(".test-summary").textContent };
+    })()`);
+    assert.deepEqual(card, { result: runner.result, title: runner.title, numbers: runner.numbers,
+      duration: runner.duration, summary: runner.numbers }, runner.id);
+  }
+});
+
+test("turn summaries expand to tool activity and turn diffs review with Keep, Undo and Open in Diffs", threadBrowser, async t => {
+  let sessionId;
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Reviewed turn");
+    sessionId = session.id;
+    const stamp = n => `2026-01-03T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Update app", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(1),
+      reasoning: "Check the change.", tool_calls: [
+        { id: "edit", name: "editFile", args: { path: "src/app.js" } },
+        { id: "cmd", name: "bash", args: { command: "npm test" } },
+      ] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit", timestamp: stamp(2),
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: "src/app.js", status: "modified", patch: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "tool", role: "tool", tool_call_id: "cmd", timestamp: stamp(3),
+      content: JSON.stringify({ exitCode: 0, stdout: "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ duration_ms 1200\n" }) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Updated.", timestamp: "2026-01-03T12:00:05.500Z" });
+  });
+  const checkpointId = "cp-turn01-111111111111";
+  const checkpoint = {
+    id: checkpointId, sessionId, turnId: `${sessionId}:0`, eventIndex: 0,
+    createdAt: "2026-01-03T12:00:06.000Z",
+    files: [
+      { path: "src/app.js", status: "modified", additions: 1, deletions: 1, restorable: true },
+      { path: "assets/big.bin", status: "added", additions: 0, deletions: 0, binary: true, restorable: false, reason: "too_large" },
+    ],
+    totals: { files: 2, additions: 1, deletions: 1 },
+  };
+  const detail = { checkpoint, files: [
+    { ...checkpoint.files[0], diff: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n" },
+    { ...checkpoint.files[1], diff: "[no diff: binary file]\n", omitted: "binary" },
+  ] };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.cpRequests = [];
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      if (url === "/api/sessions/${sessionId}/checkpoints" && method === "GET") {
+        window.cpRequests.push(["list"]);
+        return Response.json({ checkpoints: ${JSON.stringify([checkpoint])} });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") {
+        window.cpRequests.push(["detail", decodeURIComponent(detailMatch[1])]);
+        return Response.json(${JSON.stringify(detail)});
+      }
+      const restoreMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)\\/restore$/);
+      if (restoreMatch && method === "POST") {
+        const body = JSON.parse(opts.body);
+        window.cpRequests.push(["restore", decodeURIComponent(restoreMatch[1]), body]);
+        return Response.json({ restored: body.paths ?? [], skipped: [] });
+      }
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate('q(".session").click()');
+  await until('q(".turn-summary") && q(\'.review-file[data-path="src/app.js"] .undo-change:not(:disabled)\')');
+  assert.equal(await evaluate('q(".turn-summary > summary > span").textContent'),
+    "1 command · 2 files changed +1 −1 · 5.5 s");
+  assert.equal(await evaluate('q(".turn-summary").open'), false);
+  await evaluate('q(".turn-summary > summary").click()');
+  await until('q(".turn-summary").open && document.querySelectorAll(".turn-activity button").length === 2');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".turn-activity button")].map(button => [button.textContent, button.dataset.lifecycle])`),
+    [["Edited src/app.js · 1 file · Completed", "success"], ["Ran npm test · Completed · exit 0", "success"]]);
+  await evaluate('document.querySelectorAll(".turn-activity button")[1].click()');
+  assert.ok(await evaluate(`q('[data-call-id="cmd"]').open && q(".tool-group").open &&
+    document.activeElement === q('[data-call-id="cmd"] > summary')`));
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".turn-changes .review-file")].map(node => node.dataset.path)'),
+    ["src/app.js", "assets/big.bin"]);
+  const actions = await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const binary = q('.review-file[data-path="assets/big.bin"]');
+    return {
+      keep: file.querySelector(".keep-change").textContent,
+      keepPressed: file.querySelector(".keep-change").getAttribute("aria-pressed"),
+      undoDisabled: file.querySelector(".undo-change").disabled,
+      openDiff: Boolean(file.querySelector(".open-turn-diff")),
+      binaryUndo: binary.querySelector(".undo-change").disabled,
+      binaryUndoTitle: binary.querySelector(".undo-change").title,
+      binaryNote: binary.querySelector(".review-actions small")?.textContent ?? "",
+      binaryStatus: binary.querySelector("summary small")?.textContent ?? "",
+    };
+  })()`);
+  assert.deepEqual(actions, {
+    keep: "Keep", keepPressed: "false", undoDisabled: false, openDiff: true,
+    binaryUndo: true, binaryUndoTitle: "Cannot undo · too large to save",
+    binaryNote: "Cannot undo · too large to save", binaryStatus: "added",
+  });
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .keep-change\').click()');
+  assert.deepEqual(await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const keep = file.querySelector(".keep-change");
+    return [keep.textContent, keep.getAttribute("aria-pressed"), file.querySelector(".review-state").textContent,
+      file.querySelector("summary").classList.contains("kept")];
+  })()`), ["Kept", "true", "Kept", true]);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .keep-change\').click()');
+  assert.deepEqual(await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const keep = file.querySelector(".keep-change");
+    return [keep.textContent, keep.getAttribute("aria-pressed"), file.querySelector(".review-state").textContent,
+      file.querySelector("summary").classList.contains("kept")];
+  })()`), ["Keep", "false", "", false]);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] > summary\').click()');
+  await until('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\')');
+  const patch = await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\').textContent');
+  assert.match(patch, /-old/);
+  assert.match(patch, /\+new/);
+  assert.ok(await evaluate('cpRequests.some(request => request[0] === "detail" && request[1] === "cp-turn01-111111111111")'));
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .open-turn-diff\').click()');
+  await until('!q("#workbench").hidden && !q("#panel-diffs").hidden && q("#panel-diffs .wb-patch")?.textContent.includes("+new")');
+  assert.match(await evaluate('q("#panel-diffs .wb-path").textContent'), /^Turn diff · src\/app\.js/);
+  await evaluate('q("#workbench-close").click()');
+  await until('q("#workbench").hidden');
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .undo-change\').click()');
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog-title").textContent'), "Restore files from before this turn?");
+  assert.equal(await evaluate('q("#confirm").textContent'), "Restore file");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".restore-paths li")].map(item => [item.firstChild.textContent, item.querySelector("small").textContent])'),
+    [["src/app.js", "Will be reverted"]]);
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && q(\'.review-file[data-path="src/app.js"] .undo-change\').textContent === "Undone"');
+  assert.deepEqual(await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const feedback = q(".turn-summary .review-feedback");
+    return {
+      undoDisabled: file.querySelector(".undo-change").disabled,
+      undoTitle: file.querySelector(".undo-change").title,
+      keepDisabled: file.querySelector(".keep-change").disabled,
+      state: file.querySelector(".review-state").textContent,
+      undone: file.querySelector("summary").classList.contains("undone"),
+      feedback: feedback.textContent,
+      severity: feedback.dataset.severity,
+      restore: cpRequests.filter(request => request[0] === "restore").at(-1)[2],
+    };
+  })()`), {
+    undoDisabled: true, undoTitle: "This file is back to how it was before the turn", keepDisabled: true,
+    state: "Undone", undone: true, feedback: "Restored src/app.js", severity: "success",
+    restore: { paths: ["src/app.js"], confirm: true },
+  });
+});
+
+test("checkpoint history lists turns, selects files, shows nested diffs and reports skipped restore reasons", threadBrowser, async t => {
+  let sessionId;
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Checkpoint history");
+    sessionId = session.id;
+    const stamp = n => `2026-01-04T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "First edit", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(1),
+      tool_calls: [{ id: "e1", name: "editFile", args: { path: "a.txt" } }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "e1", timestamp: stamp(2),
+      changes: { version: 1, tool: "editFile", toolCallId: "e1", omittedFiles: 0, files: [
+        { path: "a.txt", status: "modified", patch: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Second edit", timestamp: stamp(3) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(4),
+      tool_calls: [{ id: "e2", name: "editFile", args: { path: "b.txt" } }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "e2", timestamp: stamp(5),
+      changes: { version: 1, tool: "editFile", toolCallId: "e2", omittedFiles: 0, files: [
+        { path: "b.txt", status: "modified", patch: "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n-old\n+new one\n+new two\n",
+          additions: 2, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "All set.", timestamp: stamp(6) });
+  });
+  const firstId = "cp-first1-aaaaaaaaaaaa";
+  const secondId = "cp-second-bbbbbbbbbbbb";
+  const first = {
+    id: firstId, sessionId, turnId: `${sessionId}:0`, eventIndex: 0, createdAt: "2026-01-04T12:00:02.000Z", superseded: true,
+    files: [{ path: "a.txt", status: "modified", additions: 1, deletions: 1, restorable: true }],
+    totals: { files: 1, additions: 1, deletions: 1 },
+  };
+  const second = {
+    id: secondId, sessionId, turnId: `${sessionId}:3`, eventIndex: 3, createdAt: "2026-01-04T12:00:06.000Z",
+    files: [
+      { path: "b.txt", status: "modified", additions: 2, deletions: 1, restorable: true },
+      { path: "c.txt", status: "added", additions: 1, deletions: 0, restorable: true },
+      { path: "big.bin", status: "added", additions: 0, deletions: 0, binary: true, restorable: false, reason: "too_large" },
+    ],
+    totals: { files: 3, additions: 3, deletions: 1 },
+  };
+  const details = {
+    [firstId]: { checkpoint: first, files: [
+      { ...first.files[0], diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n" },
+    ] },
+    [secondId]: { checkpoint: second, files: [
+      { ...second.files[0], diff: "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n-old\n+new one\n+new two\n" },
+      { ...second.files[1], diff: "--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+created\n" },
+      { ...second.files[2], diff: "[no diff: binary file]\n", omitted: "binary" },
+    ] },
+  };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.cpRequests = [];
+    window.cpRestoreQueue = [
+      { status: 200, body: { restored: ["b.txt"], skipped: [{ path: "c.txt", reason: "changed_since" }] } },
+    ];
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      if (url === "/api/sessions/${sessionId}/checkpoints" && method === "GET") {
+        window.cpRequests.push(["list"]);
+        return Response.json({ checkpoints: ${JSON.stringify([first, second])} });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") {
+        const id = decodeURIComponent(detailMatch[1]);
+        window.cpRequests.push(["detail", id]);
+        return Response.json(${JSON.stringify(details)}[id]);
+      }
+      const restoreMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)\\/restore$/);
+      if (restoreMatch && method === "POST") {
+        const body = JSON.parse(opts.body);
+        window.cpRequests.push(["restore", decodeURIComponent(restoreMatch[1]), body]);
+        const next = window.cpRestoreQueue.shift() ?? { status: 200, body: { restored: body.paths ?? [], skipped: [] } };
+        return Response.json(next.body, { status: next.status });
+      }
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate('q(".session").click()');
+  await until('!q("#activity-toggle").hidden && document.querySelectorAll("#checkpoint-history .checkpoint").length === 2');
+  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#activity-panel").hidden && !q("#checkpoint-history").hidden');
+  await evaluate('q("#checkpoint-history > summary").click()');
+  await until('q("#checkpoint-history").open');
+  assert.equal(await evaluate('q("#checkpoint-history > summary small").textContent'), "2");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#checkpoint-history .checkpoint")].map(node => node.dataset.checkpointId)'),
+    [secondId, firstId]);
+  const headings = await evaluate(`[...document.querySelectorAll("#checkpoint-history .checkpoint")].map(node => ({
+    title: node.querySelector("summary strong").textContent,
+    meta: node.querySelector("summary small").textContent,
+  }))`);
+  assert.equal(headings[0].title, "Second edit");
+  assert.match(headings[0].meta, /3 files changed \+3 −1/);
+  assert.match(headings[1].meta, /Message edited since/);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] > summary').click()`);
+  await until(`document.querySelectorAll('.checkpoint[data-checkpoint-id="${secondId}"] .checkpoint-file').length === 3`);
+  assert.deepEqual(await evaluate(`[...q('.checkpoint[data-checkpoint-id="${secondId}"]').querySelectorAll(".checkpoint-file")].map(row => ({
+    path: row.querySelector(".review-file").dataset.path,
+    disabled: row.querySelector("input").disabled,
+    title: row.querySelector("input").title,
+    state: row.querySelector(".review-state")?.textContent ?? "",
+  }))`), [
+    { path: "b.txt", disabled: false, title: "", state: "" },
+    { path: "c.txt", disabled: false, title: "", state: "" },
+    { path: "big.bin", disabled: true, title: "Cannot restore · too large to save", state: "Cannot restore · too large to save" },
+  ]);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="b.txt"] > summary').click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="b.txt"] .turn-patch .wb-patch')`);
+  assert.match(await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="b.txt"] .turn-patch .wb-patch').textContent`),
+    /-old[\s\S]*\+new one/);
+  assert.ok(await evaluate('cpRequests.some(request => request[0] === "detail" && request[1] === "cp-second-bbbbbbbbbbbb")'));
+  assert.equal(await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').disabled`), true);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .select-all').click()`);
+  assert.deepEqual(await evaluate(`(() => {
+    const item = q('.checkpoint[data-checkpoint-id="${secondId}"]');
+    return {
+      boxes: [...item.querySelectorAll(".checkpoint-file input")].map(box => box.checked),
+      submit: item.querySelector(".restore-selected").textContent,
+      submitDisabled: item.querySelector(".restore-selected").disabled,
+      all: item.querySelector(".select-all").textContent,
+    };
+  })()`), { boxes: [true, true, false], submit: "Restore selected (2)", submitDisabled: false, all: "Clear selection" });
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] input[aria-label="Restore c.txt"]').click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').textContent === "Restore selected (1)"`);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] input[aria-label="Restore c.txt"]').click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').textContent === "Restore selected (2)"`);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').click()`);
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog-title").textContent'), "Restore files from before this turn?");
+  assert.equal(await evaluate('q("#confirm").textContent'), "Restore 2 files");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".restore-paths li")].map(item => [item.firstChild.textContent, item.querySelector("small").textContent])'),
+    [["b.txt", "Will be reverted"], ["c.txt", "Will be deleted"]]);
+  await evaluate('q("#confirm").click()');
+  await until(`!q("#dialog").open && q('.checkpoint[data-checkpoint-id="${secondId}"] .review-feedback')?.textContent.includes("Skipped c.txt")`);
+  assert.deepEqual(await evaluate(`(() => {
+    const item = q('.checkpoint[data-checkpoint-id="${secondId}"]');
+    const feedback = item.querySelector(".review-feedback");
+    const restored = item.querySelector('.review-file[data-path="b.txt"] > summary .review-state');
+    return {
+      feedback: feedback.textContent,
+      severity: feedback.dataset.severity,
+      restoredState: restored?.textContent ?? "",
+      restore: cpRequests.filter(request => request[0] === "restore").at(-1)[2],
+      toast: [...document.querySelectorAll("#toasts .toast")].some(node => node.textContent.includes("Skipped c.txt (changed since this turn)")),
+    };
+  })()`), {
+    feedback: "Restored b.txt · Skipped c.txt (changed since this turn)", severity: "warning",
+    restoredState: "Restored", restore: { paths: ["b.txt", "c.txt"], confirm: true }, toast: true,
+  });
+  assert.equal(await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="c.txt"] > summary .review-state')`), null);
+});
+
+test("checkpoint history and review surfaces recover from 404 and 500 responses and report 409 conflicts", threadBrowser, async t => {
+  let errorId, missingId;
+  const { evaluate, until } = await threadPage(t, async create => {
+    const errorSession = await create("Error chat");
+    errorId = errorSession.id;
+    await appendSessionEvent(errorSession, { type: "user", role: "user", content: "Change app" });
+    await appendSessionEvent(errorSession, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "edit", name: "editFile", args: { path: "src/app.js" } }] });
+    await appendSessionEvent(errorSession, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit",
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: "src/app.js", status: "modified", patch: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(errorSession, { type: "assistant", role: "assistant", content: "Changed." });
+    const missingSession = await create("Missing chat");
+    missingId = missingSession.id;
+    await appendSessionEvent(missingSession, { type: "user", role: "user", content: "Gone checkpoint" });
+    await appendSessionEvent(missingSession, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "edit", name: "editFile", args: { path: "missing.txt" } }] });
+    await appendSessionEvent(missingSession, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit",
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: "missing.txt", status: "modified", patch: "--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-a\n+b\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(missingSession, { type: "assistant", role: "assistant", content: "Done." });
+  });
+  const checkpointId = "cp-error1-cccccccccccc";
+  const checkpoint = {
+    id: checkpointId, sessionId: errorId, turnId: `${errorId}:0`, eventIndex: 0,
+    createdAt: "2026-01-05T12:00:00.000Z",
+    files: [{ path: "src/app.js", status: "modified", additions: 1, deletions: 1, restorable: true }],
+    totals: { files: 1, additions: 1, deletions: 1 },
+  };
+  const detail = { checkpoint, files: [
+    { ...checkpoint.files[0], diff: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n" },
+  ] };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.cpMock = {
+      listStatus: { ${JSON.stringify(errorId)}: 500, ${JSON.stringify(missingId)}: 404 },
+      detailStatus: 404,
+      restoreQueue: [],
+      requests: [],
+    };
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      const listMatch = url.match(/^\\/api\\/sessions\\/([^/]+)\\/checkpoints$/);
+      if (listMatch && method === "GET") {
+        const sessionId = decodeURIComponent(listMatch[1]);
+        cpMock.requests.push(["list", sessionId]);
+        const status = cpMock.listStatus[sessionId] ?? 200;
+        if (status === 404) return Response.json({ code: "not_found", error: "Chat not found" }, { status });
+        if (status !== 200) return Response.json({ code: "internal_error", error: "Checkpoint store unreadable" }, { status });
+        return Response.json({ checkpoints: sessionId === ${JSON.stringify(errorId)} ? ${JSON.stringify([checkpoint])} : [] });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") {
+        const id = decodeURIComponent(detailMatch[1]);
+        cpMock.requests.push(["detail", id]);
+        if (cpMock.detailStatus !== 200) {
+          return Response.json({ code: "checkpoint_not_found", error: "This checkpoint does not exist or has expired." },
+            { status: cpMock.detailStatus });
+        }
+        return Response.json(${JSON.stringify(detail)});
+      }
+      const restoreMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)\\/restore$/);
+      if (restoreMatch && method === "POST") {
+        const body = JSON.parse(opts.body);
+        cpMock.requests.push(["restore", decodeURIComponent(restoreMatch[1]), body]);
+        const next = cpMock.restoreQueue.shift() ?? { status: 200, body: { restored: body.paths ?? [], skipped: [] } };
+        return Response.json(next.body, { status: next.status });
+      }
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.querySelector("span")?.textContent === "Error chat").click()`);
+  await until('!q("#checkpoint-history").hidden && q("#checkpoint-history").textContent.includes("Checkpoint history unavailable")');
+  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#activity-panel").hidden');
+  assert.ok(await evaluate(`q("#checkpoint-history").textContent.includes("Checkpoint history unavailable") &&
+    [...q("#checkpoint-history").querySelectorAll("button")].some(button => button.textContent === "Retry")`));
+  await evaluate(`cpMock.listStatus[${JSON.stringify(errorId)}] = 200`);
+  await evaluate(`[...q("#checkpoint-history").querySelectorAll("button")].find(button => button.textContent === "Retry").click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${checkpointId}"]') &&
+    !q('.review-file[data-path="src/app.js"] .undo-change').disabled`);
+  assert.deepEqual(await evaluate('cpMock.requests.filter(request => request[0] === "list").map(request => request[1])'),
+    [errorId, errorId]);
+  await evaluate('q("#workbench-close").click()');
+  await until('q("#workbench").hidden');
+  await evaluate('q(".turn-summary > summary").click()');
+  await until('q(".turn-summary").open && q(\'.review-file[data-path="src/app.js"]\')');
+  await evaluate('q(\'.review-file[data-path="src/app.js"] > summary\').click()');
+  await until('q(\'.review-file[data-path="src/app.js"] .turn-patch .danger\')');
+  assert.equal(await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .danger\').textContent'),
+    "This checkpoint does not exist or has expired.");
+  assert.equal(await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-action\').textContent'), "Retry");
+  await evaluate('cpMock.detailStatus = 200');
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-action\').click()');
+  await until('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\')');
+  const patch = await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\').textContent');
+  assert.match(patch, /-old/);
+  assert.match(patch, /\+new/);
+  await evaluate(`cpMock.restoreQueue.push({ status: 409, body: {
+    code: "restore_conflict",
+    error: "No file could be restored: the files changed since this turn or have no snapshot.",
+    details: { skipped: [{ path: "src/app.js", reason: "changed_since" }] },
+  } })`);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .undo-change\').click()');
+  await until('q("#dialog").open');
+  await evaluate('q("#confirm").click()');
+  await until('q("#dialog").open && !q("#dialog-error").hidden');
+  assert.equal(await evaluate('q("#dialog-error").textContent'),
+    "Nothing restored · Skipped src/app.js (changed since this turn)");
+  assert.equal(await evaluate('q("#confirm").disabled'), false);
+  assert.equal(await evaluate('q("#cancel").disabled'), false);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+  assert.deepEqual(await evaluate(`(() => {
+    const feedback = q(".turn-summary .review-feedback");
+    const undo = q('.review-file[data-path="src/app.js"] .undo-change');
+    return { feedback: feedback.textContent, severity: feedback.dataset.severity,
+      undo: undo.textContent, disabled: undo.disabled };
+  })()`), {
+    feedback: "Nothing restored · Skipped src/app.js (changed since this turn)", severity: "warning", undo: "Undo", disabled: false,
+  });
+  await evaluate(`cpMock.restoreQueue.push({ status: 500, body: {
+    code: "audit_failed",
+    error: "The files were restored, but the conversation could not record it.",
+    details: { restored: ["src/app.js"], skipped: [] },
+  } })`);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .undo-change\').click()');
+  await until('q("#dialog").open');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  await until('q(".turn-summary .review-feedback").textContent.includes("could not record it")');
+  assert.deepEqual(await evaluate(`(() => {
+    const feedback = q(".turn-summary .review-feedback");
+    const undo = q('.review-file[data-path="src/app.js"] .undo-change');
+    return {
+      feedback: feedback.textContent, severity: feedback.dataset.severity,
+      undo: undo.textContent, disabled: undo.disabled,
+      toast: [...document.querySelectorAll("#toasts .toast")].some(node => node.textContent.includes("could not record it")),
+    };
+  })()`), {
+    feedback: "Restored src/app.js · The files were restored, but the conversation could not record it.",
+    severity: "warning", undo: "Undone", disabled: true, toast: true,
+  });
+  await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.querySelector("span")?.textContent === "Missing chat").click()`);
+  await until(`cpMock.requests.some(request => request[0] === "list" && request[1] === ${JSON.stringify(missingId)}) &&
+    q("#breadcrumb").textContent === "Missing chat"`);
+  await delay(120);
+  assert.equal(await evaluate('q("#checkpoint-history").hidden'), true);
+  assert.equal(await evaluate('q("#activity-panel").textContent.includes("Checkpoint history unavailable")'), false);
+  assert.deepEqual(await evaluate(`(() => {
+    const undo = q('.turn-summary .review-file[data-path="missing.txt"] .undo-change');
+    return { disabled: undo.disabled, title: undo.title };
+  })()`), { disabled: true, title: "No checkpoint for this file" });
+});
+
+test("new transcript review and checkpoint surfaces fit narrow 320, 390 and 700 layouts", threadBrowser, async t => {
+  const longPath = "deeply/nested/source/directory/with-a-long-component-name/FileNameThatIsLongEnough.ts";
+  let sessionId;
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Narrow review");
+    sessionId = session.id;
+    const stamp = n => `2026-01-06T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Review layout", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Checking", timestamp: stamp(1),
+      reasoning: "Short reason.", tool_calls: [
+        { id: "cmd", name: "bash", args: { command: "npm test -- --configuration=very-long-command-line-option-value-for-wrapping" } },
+        { id: "edit", name: "editFile", args: { path: longPath } },
+      ] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", tool_call_id: "cmd", timestamp: stamp(2),
+      content: JSON.stringify({ exitCode: 0, stdout: "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ skipped 1\nℹ duration_ms 1200\n" }) });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit", timestamp: stamp(3),
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: longPath, status: "modified", patch: "--- a/long\n+++ b/long\n@@ -1 +1 @@\n-old-value\n+new-value\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "All done.", timestamp: stamp(4) });
+  });
+  const checkpointId = "cp-layout-dddddddddddd";
+  const checkpoint = {
+    id: checkpointId, sessionId, turnId: `${sessionId}:0`, eventIndex: 0,
+    createdAt: "2026-01-06T12:00:05.000Z",
+    files: [
+      { path: longPath, status: "modified", additions: 1, deletions: 1, restorable: true },
+      { path: "other/file with spaces.txt", status: "added", additions: 1, deletions: 0, restorable: true },
+    ],
+    totals: { files: 2, additions: 2, deletions: 1 },
+  };
+  const detail = { checkpoint, files: checkpoint.files.map((file, index) => ({
+    ...file, diff: index === 0
+      ? "--- a/long\n+++ b/long\n@@ -1 +1 @@\n-old-value\n+new-value\n"
+      : "--- /dev/null\n+++ b/spaces\n@@ -0,0 +1 @@\n+spaced\n",
+  })) };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      if (url === "/api/sessions/${sessionId}/checkpoints" && method === "GET") {
+        return Response.json({ checkpoints: ${JSON.stringify([checkpoint])} });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") return Response.json(${JSON.stringify(detail)});
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate('q(".session").click()');
+  await until('q(".turn-summary") && !q("#activity-toggle").hidden');
+  await evaluate('q(".turn-summary > summary").click()');
+  await until('q(".turn-summary").open && q(".turn-changes .review-file")');
+  await evaluate('q(".turn-changes .review-file > summary").click()');
+  await until('q(".turn-changes .review-file .turn-patch .wb-patch")');
+  await evaluate('q("#transcript-detail").click()');
+  await until('q("#transcript-detail strong").textContent === "Thinking"');
+  await evaluate('q("#transcript-detail").click()');
+  await until('q("#transcript-detail strong").textContent === "Verbose" && q(".tool-status[open]") && q(".test-card")');
+  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#activity-panel").hidden && !q("#checkpoint-history").hidden');
+  await evaluate('q("#checkpoint-history > summary").click()');
+  await until(`q("#checkpoint-history .checkpoint")`);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${checkpointId}"] > summary').click()`);
+  await until(`document.querySelectorAll('.checkpoint[data-checkpoint-id="${checkpointId}"] .checkpoint-file').length === 2`);
+  await evaluate(`[...document.querySelectorAll('.checkpoint[data-checkpoint-id="${checkpointId}"] .checkpoint-file .review-file')]
+    .find(node => node.dataset.path === ${JSON.stringify(longPath)}).querySelector("summary").click()`);
+  await until(`[...document.querySelectorAll('.checkpoint[data-checkpoint-id="${checkpointId}"] .checkpoint-file .review-file')]
+    .find(node => node.dataset.path === ${JSON.stringify(longPath)}).querySelector(".turn-patch .wb-patch")`);
+  await evaluate('q("#workbench-close").click()');
+  await until('q("#workbench").hidden');
+  for (const width of [700, 390, 320]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 780, deviceScaleFactor: 1, mobile: false });
+    await until(`innerWidth === ${width}`);
+    await delay(60);
+    const chat = await evaluate(`(() => {
+      const visible = node => node.getClientRects().length > 0;
+      const inView = node => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1; };
+      const selectors = [".chat-turn", ".turn-summary", ".turn-summary > summary", ".turn-summary .review-file",
+        ".turn-summary .review-actions", ".review-actions .wb-action", ".tool-status", ".tool-status > summary",
+        ".tool-status .tool-output", ".test-card"];
+      const nodes = selectors.flatMap(selector => [...document.querySelectorAll(selector)]).filter(visible);
+      return {
+        docOverflow: document.documentElement.scrollWidth - innerWidth,
+        scrollOverflow: q("#scroll").scrollWidth - q("#scroll").clientWidth,
+        bad: nodes.filter(node => !inView(node)).map(node => (node.className || node.tagName) + ":" + Math.round(node.getBoundingClientRect().right)),
+        testSummaryOrder: getComputedStyle(q(".tool-status > summary .test-summary")).order,
+        testCardWidth: q(".test-card").getBoundingClientRect().width,
+        overflowing: [...document.querySelectorAll(".turn-summary, .turn-summary .review-file, .tool-status, .test-card")]
+          .filter(node => node.getClientRects().length && node.scrollWidth > node.clientWidth + 1)
+          .map(node => [node.className, node.scrollWidth - node.clientWidth]),
+      };
+    })()`);
+    assert.ok(chat.docOverflow <= 1, `document overflow at ${width}: ${chat.docOverflow}`);
+    assert.ok(chat.scrollOverflow <= 1, `chat scroll overflow at ${width}: ${chat.scrollOverflow}`);
+    assert.deepEqual(chat.bad, [], `chat elements outside viewport at ${width}`);
+    assert.deepEqual(chat.overflowing, [], `new chat surfaces overflow at ${width}`);
+    assert.ok(chat.testCardWidth > 0);
+    if (width <= 390) assert.equal(chat.testSummaryOrder, "1", `test summary wraps at ${width}`);
+    await evaluate('q("#workbench-toggle").click()');
+    await until('!q("#workbench").hidden');
+    if (await evaluate('q("#activity-panel").hidden')) await evaluate('q("#tab-details").click()');
+    await until('!q("#activity-panel").hidden');
+    await delay(60);
+    const details = await evaluate(`(() => {
+      const panel = q("#activity-panel");
+      const bounds = panel.getBoundingClientRect();
+      const visible = node => node.getClientRects().length > 0;
+      const inPanel = node => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1; };
+      const selectors = [".panel-section", ".checkpoint-list", ".checkpoint", ".checkpoint-file",
+        ".checkpoint-list .review-file", ".checkpoint-actions", ".checkpoint-actions .wb-action",
+        ".checkpoint-list .review-actions", ".checkpoint-list .review-actions .wb-action"];
+      const nodes = selectors.flatMap(selector => [...panel.querySelectorAll(selector)]).filter(visible);
+      return {
+        panelOverflow: panel.scrollWidth - panel.clientWidth,
+        workbenchOverflow: q("#workbench").scrollWidth - q("#workbench").clientWidth,
+        docOverflow: document.documentElement.scrollWidth - innerWidth,
+        bad: nodes.filter(node => !inPanel(node)).map(node => (node.className || node.tagName) + ":" + Math.round(node.getBoundingClientRect().right)),
+        minActionHeight: Math.min(...[...panel.querySelectorAll(".review-actions .wb-action, .checkpoint-actions .wb-action")]
+          .map(node => node.getBoundingClientRect().height)),
+      };
+    })()`);
+    assert.ok(details.panelOverflow <= 1, `details overflow at ${width}: ${details.panelOverflow}`);
+    assert.ok(details.workbenchOverflow <= 1, `workbench overflow at ${width}: ${details.workbenchOverflow}`);
+    assert.ok(details.docOverflow <= 1, `details document overflow at ${width}: ${details.docOverflow}`);
+    assert.deepEqual(details.bad, [], `details elements outside panel at ${width}`);
+    if (width <= 560) assert.ok(details.minActionHeight >= 31.5, `touch action height at ${width}: ${details.minActionHeight}`);
+    await evaluate('q("#workbench-close").click()');
+    await until('q("#workbench").hidden');
+  }
+});

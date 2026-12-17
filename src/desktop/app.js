@@ -1,6 +1,6 @@
 import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
-import { activityDisclosures, activityIcons, appendActivity, conversationActivity, helperDetail, refreshActivity, responseDiff, sourceLink } from "./chat-activity.js";
+import { activityDisclosures, activityIcons, ansiOutput, appendActivity, conversationActivity, elapsedTime, helperDetail, refreshActivity, responseDiff, sourceLink, testSummary, toolLifecycle } from "./chat-activity.js";
 import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
@@ -144,6 +144,7 @@ const keymap = {
   newChat: ["Mod+n", "New chat", "new"],
   search: ["Mod+k", "Search chats", "command-open"],
   quickOpen: ["Mod+p", "Quick Open", "quick-open"],
+  detail: ["Mod+Shift+l", "Cycle transcript detail", "transcript-detail"],
   shortcuts: ["?", "Keyboard shortcuts", "shortcuts-open"],
   send: ["Enter", "Send or use the selected run action"],
   alternate: ["Mod+Enter", "Switch between Queue and Steer for this message"],
@@ -172,14 +173,15 @@ function matchesKey(event, key) {
 
 function showShortcuts() {
   const list = el("div", undefined, "shortcut-list");
+  const chatList = el("div", undefined, "shortcut-list");
   const composerList = el("div", undefined, "shortcut-list composer-shortcuts");
   const composerKeys = ["history", "cycle", "older", "newer", "stash", "interrupt"];
   for (const [key, [, label]] of Object.entries(keymap)) {
     if (key === "send" && !state.boot?.defaults.enterToSend) continue;
     const text = key === "alternate" && !state.boot?.defaults.enterToSend ? keymap.send[1] : label;
-    (composerKeys.includes(key) ? composerList : list).append(el("kbd", shortcut(key)), el("span", text));
+    (key === "detail" ? chatList : composerKeys.includes(key) ? composerList : list).append(el("kbd", shortcut(key)), el("span", text));
   }
-  modal("Keyboard shortcuts", "Done", () => {}, [list, el("strong", "In the composer"), composerList], "Run shortcuts depend on the active runtime and chat settings.");
+  modal("Keyboard shortcuts", "Done", () => {}, [list, el("strong", "In chat"), chatList, el("strong", "In the composer"), composerList], "Run shortcuts depend on the active runtime and chat settings.");
   $("cancel").hidden = true;
 }
 
@@ -192,6 +194,40 @@ for (const [key, [, label, id]] of Object.entries(keymap)) {
   if (hint) hint.textContent = shortcut(key);
 }
 $("shortcuts-open").onclick = showShortcuts;
+
+const detailLevels = ["Normal", "Thinking", "Verbose"];
+let transcriptDetail = "Normal";
+try {
+  const saved = localStorage.getItem("penguin.transcriptDetail");
+  if (detailLevels.includes(saved)) transcriptDetail = saved;
+} catch { /* Private window. */ }
+const detailControl = $("transcript-detail");
+function displayDetailLevel() {
+  detailControl.querySelector("strong").textContent = transcriptDetail;
+  detailControl.ariaLabel = "Transcript " + transcriptDetail + ". Switch to " +
+    detailLevels[(detailLevels.indexOf(transcriptDetail) + 1) % detailLevels.length];
+}
+function cycleDetailLevel() {
+  transcriptDetail = detailLevels[(detailLevels.indexOf(transcriptDetail) + 1) % detailLevels.length];
+  try { localStorage.setItem("penguin.transcriptDetail", transcriptDetail); } catch { /* Private window. */ }
+  displayDetailLevel();
+  const scroll = $("scroll");
+  const follow = followingChat(scroll);
+  for (const view of new Set([currentView, ...runs.values()])) {
+    for (const node of view.messages.querySelectorAll(".reasoning")) node.open = transcriptDetail !== "Normal";
+    for (const node of view.messages.querySelectorAll(".tool-group, .tool-batch, .tool-status")) {
+      node.open = transcriptDetail === "Verbose" || (node.classList.contains("tool-group") &&
+        (node.classList.contains("running") || node.classList.contains("failed")));
+    }
+  }
+  if (follow) scroll.scrollTop = scroll.scrollHeight;
+  // Cycling past a level must not stack one toast per step.
+  $("toasts").querySelector("[data-transcript]")?.remove();
+  notice("Transcript · " + transcriptDetail, "success");
+  $("toasts").lastElementChild.dataset.transcript = "";
+}
+displayDetailLevel();
+chatMenuAction(detailControl, cycleDetailLevel);
 
 function notice(message, severity = "error") {
   if (!message) return;
@@ -1251,8 +1287,17 @@ function sessionMenu(item) {
   return menu;
 }
 
+function chatMenuAction(control, action) {
+  control.onclick = () => {
+    const menu = control.closest("details");
+    menu.open = false;
+    menu.querySelector("summary").focus({ preventScroll: true });
+    action();
+  };
+}
+
 function renderChatMenu(body, item, header = false) {
-  const focused = body.contains(document.activeElement) ? document.activeElement.dataset.chatAction : null;
+  const focused = body.contains(document.activeElement) ? document.activeElement : null;
   const entries = [];
   function add(id, label, action, symbol, runSafe = false, hint = "") {
     const control = (header && body.querySelector("#" + id)) || button(label);
@@ -1265,16 +1310,13 @@ function renderChatMenu(body, item, header = false) {
       control.dataset.deleteChat = item.id;
       control.classList.add("danger");
     }
-    control.onclick = () => {
-      const menu = body.closest("details");
-      menu.open = false;
-      menu.querySelector("summary").focus({ preventScroll: true });
-      action();
-    };
+    chatMenuAction(control, action);
     entries.push(control);
   }
   add("rename", "Rename chat", () => renameSession(item), "edit", true);
   add("thread-manage", "Chat details", () => threads.manage(item.id), "chat", true, "Tags, usage and chat actions");
+  // Applies to every chat, so it is no chat action and only in the header.
+  if (header) entries.push(detailControl);
   add("usage-open", "View usage", () => item.id === state.session?.id ? showUsage() : threads.usage(item.id), "usage", true);
   add("pin-chat", item.pinned ? "Unpin chat" : "Pin chat", async () => {
     try {
@@ -1292,7 +1334,8 @@ function renderChatMenu(body, item, header = false) {
   add("archive-chat", item.archived ? "Restore chat" : "Archive chat", () => threads.manage(item.id, "archive"), "archive");
   add("delete", "Delete chat", () => threads.manage(item.id, "delete"), "trash");
   body.replaceChildren(...entries);
-  if (focused) entries.find(control => control.dataset.chatAction === focused)?.focus({ preventScroll: true });
+  if (focused) entries.find(control => control === focused ||
+    (focused.dataset.chatAction && control.dataset.chatAction === focused.dataset.chatAction))?.focus({ preventScroll: true });
 }
 
 function renameSession(item) {
@@ -1654,6 +1697,7 @@ function activity(label, value, error = false) {
 // Tool streams are untrusted output. Only format standalone fenced code,
 // never interpret arbitrary stdout as a document or a collection of links.
 function toolResult(text) {
+  if (typeof text === "string" && /[\x1b\x9b\x9d]|\r(?!\n)/.test(text)) return ansiOutput(text, el);
   if (typeof text === "string" && /^ {0,3}(?:```|~~~)/m.test(text)) {
     const tokens = marked.lexer(text);
     if (codeOnly(tokens)) {
@@ -1678,6 +1722,10 @@ function toolActivity(call = {}) {
   const documentTool = name === "artifactWrite" || name === "proposeMemory";
   const screenshot = name === "browserScreenshot" || call.display?.title === "browserScreenshot";
   const status = el("span", "Queued", "tool-state");
+  const elapsed = el("small", undefined, "tool-elapsed");
+  const tests = el("span", undefined, "test-summary");
+  row.open = transcriptDetail === "Verbose";
+  row.dataset.lifecycle = "pending";
   const output = el("div", undefined, "tool-output");
   const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
   const badge = el("small", undefined, "tool-server");
@@ -1689,7 +1737,7 @@ function toolActivity(call = {}) {
   row.dataset.state = "queued";
   row.dataset.category = row.dataset.repeat = fallback;
   row.append(el("summary"), output);
-  row.firstElementChild.append(icon(activityIcons[fallback]), label, badge, status, icon("right"));
+  row.firstElementChild.append(icon(activityIcons[fallback]), label, badge, tests, status, elapsed, icon("right"));
 
   // The assistant proposes calls before tool_start. Wait for the safe display
   // before showing arguments. Legacy events without one still have a fallback.
@@ -1709,9 +1757,48 @@ function toolActivity(call = {}) {
       output.append(el("h3", "Arguments"), el("pre", pretty(safe)));
     }
   }
-  function set(text, content, failed = false, detail) {
+  function showStreams(streams, agent) {
+    const texts = [];
+    for (const key of ["stdout", "stderr", "output"]) {
+      const stream = streams[key];
+      const text = typeof stream === "string" ? stream : stream?.text;
+      if (!text || (agent && (text === agent.summary || text === agent.error))) continue;
+      texts.push(text);
+      const result = toolResult(text);
+      result.dataset.stream = key;
+      output.append(el("h3", key), result);
+      if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
+    }
+    tests.replaceChildren();
+    tests.title = "";
+    if (row.dataset.category !== "command") return;
+    const counts = testSummary(texts.join("\n"));
+    if (!counts) return;
+    const totals = () => [el("span", counts.passed + " passed", "wb-plus"), " · ",
+      el("span", counts.failed + " failed", counts.failed ? "wb-minus" : undefined),
+      ...(counts.skipped ? [" · " + counts.skipped + " skipped"] : [])];
+    tests.append(...totals());
+    tests.title = "Tests · " + tests.textContent;
+    const card = el("div", undefined, "test-card");
+    card.dataset.result = counts.failed ? "failed" : "passed";
+    const numbers = el("span");
+    numbers.append(...totals());
+    card.append(icon(counts.failed ? "warning" : "check"), el("strong", counts.failed ? "Tests failed" : "Tests passed"), numbers);
+    if (Number.isFinite(counts.durationMs)) card.append(el("small", formatDuration(counts.durationMs)));
+    output.prepend(card);
+  }
+  function set(text, content, failed = false, detail, durationMs) {
     status.textContent = [text, detail].filter(Boolean).join(" · ");
     row.dataset.state = failed ? "failed" : text.toLowerCase();
+    row.dataset.lifecycle = toolLifecycle(row.dataset.state);
+    const spent = elapsedTime(elapsed);
+    const { lifecycle } = row.dataset;
+    delete elapsed.dataset.elapsedMs;
+    if (lifecycle === "running") elapsed.dataset.startedAt ??= String(Date.now() - (spent ?? 0));
+    else delete elapsed.dataset.startedAt;
+    // Waiting for approval pauses the timer.
+    if (lifecycle === "pending" && spent !== undefined) elapsed.dataset.elapsedMs = String(spent);
+    elapsed.textContent = formatDuration(durationMs ?? spent ?? (lifecycle === "running" ? 0 : undefined)) || elapsed.textContent;
     if (content !== undefined && !screenshot) {
       const result = output.querySelector(".tool-result");
       if (result) result.replaceWith(toolResult(pretty(content)));
@@ -1747,13 +1834,9 @@ function toolActivity(call = {}) {
     const state = activityStatus(display);
     const text = display.timedOut ? "Timed out" : state[0].toUpperCase() + state.slice(1);
     set(text, undefined, state === "failed" && !display.timedOut,
-      Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome);
-    for (const key of ["stdout", "stderr", "output"]) {
-      const stream = display[key];
-      if (!stream || (agent && (stream.text === agent.summary || stream.text === agent.error))) continue;
-      output.append(el("h3", key), toolResult(stream.text));
-      if (stream.truncated) output.append(el("small", "Output shortened · " + stream.bytes + " bytes reported"));
-    }
+      Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome,
+      display.durationMs ?? agent?.durationMs);
+    showStreams(display, agent);
     if (agent) {
       const targetId = agent.id || call.id;
       output.append(helperDetail(el, { ...agent, status: state }, formatDuration,
@@ -1784,7 +1867,7 @@ function toolActivity(call = {}) {
     }, "quiet-button");
     label.replaceChildren(label.title || title + (documentTitle || result.draftId || result.artifactId), " ", go);
   }
-  return { row, describe, bash, set, update, documentResult, showCapture: screenshot && showCapture };
+  return { row, describe, bash, set, update, showStreams, documentResult, showCapture: screenshot && showCapture };
 }
 
 function finishTool(tool, content, changes, display) {
@@ -1792,8 +1875,9 @@ function finishTool(tool, content, changes, display) {
   else {
     tool.describe();
     const { label, detail, output } = toolOutcome(content, tool.bash);
-    const result = tool.bash && output !== undefined ? output || undefined : content;
-    tool.set(label, result, label === "Failed", tool.showCapture ? undefined : detail);
+    const streams = tool.bash && output !== undefined;
+    tool.set(label, streams ? undefined : content, label === "Failed", tool.showCapture ? undefined : detail);
+    if (streams) tool.showStreams(typeof content === "string" ? JSON.parse(content) : content);
     if (tool.showCapture) tool.showCapture(content, detail);
   }
   tool.documentResult(content);
@@ -1834,6 +1918,7 @@ function commandChip(command) {
 
 function reasoningBlock(text, { interrupted = false, streaming = false } = {}) {
   const details = el("details", undefined, "reasoning");
+  details.open = transcriptDetail !== "Normal";
   details.dataset.state = interrupted ? "interrupted" : streaming ? "streaming" : "completed";
   const summary = el("summary");
   summary.append(icon("reason"), el("span", interrupted ? "Reasoning (interrupted)" : "Reasoning"), icon("right"));
@@ -2107,7 +2192,7 @@ function appendSavedActivities(item, block) {
   // Saved runtime output has no per-output IDs or unambiguous delimiters.
   // Share one log across the rows, without guessing which lines belong to whom.
   const log = el("details", undefined, "tool-log");
-  log.append(el("summary", "Saved run output"), el("pre", item.content));
+  log.append(el("summary", "Saved run output"), ansiOutput(item.content ?? "", el));
   let group;
   for (const { id, display } of item.activities) {
     const tool = toolActivity({ id, display });
@@ -2425,6 +2510,9 @@ function updateTimers() {
   const now = Date.now() + clockOffset;
   for (const timer of document.querySelectorAll(".run-duration")) {
     timer.textContent = formatDuration(Math.max(0, now - Number(timer.dataset.startedAt)));
+  }
+  for (const timer of document.querySelectorAll(".tool-elapsed[data-started-at]")) {
+    timer.textContent = formatDuration(Math.max(0, Date.now() - Number(timer.dataset.startedAt)));
   }
   for (const timer of document.querySelectorAll(".approval-countdown")) {
     const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
@@ -2788,7 +2876,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
   const models = savedModels(state.session?.events ?? []);
   currentView.activity = conversationActivity(state.session?.activity);
-  workbench.activity.sync(state.session?.id, currentView.activity);
+  const reviews = new Map();
   const restoreActivity = activityDisclosures($("messages"));
   const activities = new Map();
   for (const row of $("messages").querySelectorAll("[data-activity-key]")) {
@@ -2818,11 +2906,17 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     }
     if (item.role === "user") {
       turns.user(item, messageNode(item));
+      reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: item.content, changes: [] });
       previousTimestamp = item.timestamp;
       continue;
     }
     const turn = turns.resolve(item.turnId);
     const block = turns.assistant(turn, item.runtime, modelIdentity(item, models.get(item.eventIndex)));
+    const review = reviews.get(turn) ?? { changes: [], eventIndex: item.eventIndex };
+    reviews.set(turn, review);
+    review.section = turn.section;
+    review.end = Date.parse(item.timestamp);
+    if (item.changes) review.changes.push(item.changes);
     if (item.role === "tool") {
       if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
         const rows = activities.get(activityKey(item));
@@ -2870,6 +2964,11 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
   }
+  const records = [...reviews.values()];
+  if (currentView.running && !currentView.finished && !currentView.completed && !stopped) records.pop();
+  currentView.activity.turns = records.filter(record => record.section);
+  currentView.activity.restores = state.session?.events?.flatMap(event => event.checkpointRestore ?? []);
+  workbench.activity.sync(state.session?.id, currentView.activity);
   restoreActivity();
   for (const failure of failedSends.values()) {
     if (failure.key === composerKey()) $("messages").append(failure.node);
@@ -3274,6 +3373,7 @@ function paletteCommands() {
   if (!$("new").disabled) add("new", "New chat", () => newChat(true), shortcut("newChat"), "new-chat");
   if (!$("thread-picker-open").disabled) add("browse", "Browse chats", threads.picker, "Search and filter", "archive");
   add("keys", "Keyboard shortcuts", showShortcuts, "?");
+  if (state.view === "chat") add("detail", "Cycle transcript detail · " + transcriptDetail, cycleDetailLevel, shortcut("detail"), "details");
   for (const view of document.querySelectorAll("main > .view")) {
     const nav = document.querySelector('[data-view="' + view.id + '"]');
     if (nav?.disabled) continue;
@@ -9091,6 +9191,11 @@ transientMenus.forEach(trackDisclosure);
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
   if (event.key === "Escape" && document.querySelector(":popover-open")) return;
+  if (state.view === "chat" && matchesKey(event, "detail")) {
+    event.preventDefault();
+    if (!event.repeat) cycleDetailLevel();
+    return;
+  }
   if (matchesKey(event, "shortcuts") && !event.target.isContentEditable &&
       !event.target.closest?.("input,textarea,select,[role=textbox]")) {
     event.preventDefault();
@@ -9413,6 +9518,19 @@ const workbench = mountWorkbench({ $, el, button, statePanel, icon, request, hlj
   syncProject: () => changeProject(),
   chat: {
     stream, toolActivity, reasoningBlock,
+    // Every run in this project can edit the same files, whichever chat it belongs to.
+    canRestore: id => state.session?.id === id && !state.busy && !state.operation &&
+      ![...runs.values()].some(run => run.sessionId === id || !run.projectId || run.projectId === activeProject()?.id),
+    restored(session) {
+      if (session?.id === state.session?.id && session?.timeline) {
+        const scroll = $("scroll");
+        const top = scroll.scrollTop;
+        state.session = currentView.session = session;
+        renderMessages();
+        scroll.scrollTop = top;
+      }
+      void refreshSessions();
+    },
     selection() {
       if (!providerRuntime() || state.session?.settings?.model) return;
       const provider = $("provider").value;

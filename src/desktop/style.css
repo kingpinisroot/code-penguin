@@ -2876,3 +2876,120 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .variant-diff .removed { background: color-mix(in srgb, #e25151 18%, transparent); }
 #prompt-history-list { width: 100%; height: auto; padding: 4px; }
 #prompt-history-list option { padding: 5px; text-overflow: ellipsis; overflow: hidden; }
+
+/* Transcript detail, tool lifecycle and review */
+#transcript-detail strong { margin-inline-start: auto; color: var(--accent); font-size: 12px; }
+.tool-status { container: tool / inline-size; }
+.tool-status > summary > svg { flex: none; }
+.tool-status > summary .tool-state { border-radius: 999px; line-height: 1.4; }
+.tool-status[data-lifecycle="pending"] .tool-state { color: var(--warn); }
+.tool-status[data-lifecycle="cancelled"] .tool-state { color: var(--muted); }
+.tool-elapsed, .test-summary {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.test-summary { border-inline-start: 1px solid var(--stroke); padding-inline-start: 7px; }
+.tool-elapsed:empty, .test-summary:empty { display: none; }
+.tool-output [data-stream] { border-inline-start: 2px solid var(--stroke); padding-inline-start: 8px; }
+.tool-output [data-stream="stderr"] { border-color: var(--warn); }
+.test-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-block: 2px 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--stroke);
+  border-radius: 7px;
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+}
+.test-card svg { flex: none; color: var(--added); }
+.test-card[data-result="failed"] { border-color: color-mix(in srgb, var(--bad) 40%, var(--stroke)); }
+.test-card[data-result="failed"] svg { color: var(--bad); }
+.test-card strong { font-weight: 550; }
+.test-card small { margin: 0 0 0 auto; color: var(--muted); }
+.ansi-bold { font-weight: 700; }
+.ansi-0 { color: var(--muted); }
+.ansi-1 { color: var(--bad); }
+.ansi-2 { color: var(--added); }
+.ansi-3 { color: var(--warn); }
+.ansi-4, .ansi-5, .ansi-6 { color: var(--accent); }
+.ansi-7 { color: var(--text); }
+@container tool (max-width: 470px) {
+  .tool-status > summary:has(.test-summary:not(:empty)) { flex-wrap: wrap; }
+  .tool-status > summary .test-summary { order: 1; flex-basis: 100%; padding-inline-start: 22px; border: 0; }
+}
+@container tool (max-width: 300px) {
+  .tool-status > summary .tool-server { display: none; }
+}
+.turn-summary, .checkpoint-list { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.turn-summary { margin-block-start: -8px; }
+:is(.turn-summary, .review-file, .checkpoint-list .checkpoint) > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 7px;
+  width: 100%;
+  min-height: 30px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+:is(.turn-summary, .review-file, .checkpoint-list .checkpoint) > summary::-webkit-details-marker { display: none; }
+:is(.turn-summary, .review-file, .checkpoint-list .checkpoint) > summary > svg { flex: none; width: var(--icon-small); height: var(--icon-small); }
+:is(.turn-summary, .review-file, .checkpoint-list .checkpoint)[open] > summary > svg { transform: rotate(90deg); }
+:is(.turn-summary, .checkpoint-list .checkpoint) > summary > span { flex: 1; min-width: 0; }
+:is(.turn-summary, .review-file) > summary:hover { background: var(--raised); color: var(--text); }
+.turn-summary[open] { background: var(--surface); border-radius: 8px; padding: 4px; }
+.turn-activity { display: grid; grid-template-columns: minmax(0, 1fr); }
+.turn-activity small { padding: 4px 8px; }
+.turn-activity button { text-align: left; min-height: 26px; padding: 4px 8px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.turn-activity [data-lifecycle="error"] { color: var(--bad); }
+.turn-changes > strong { display: block; padding: 10px 8px 5px; font-size: 12px; }
+.review-file, .checkpoint { min-width: 0; border-top: 1px solid var(--hairline); }
+.review-file > summary { color: var(--text); }
+.review-file > summary .review-path { flex: 0 1 auto; min-width: 0; }
+.review-file > summary small { color: var(--muted); font-size: 11px; }
+.review-file > summary .review-state:empty { display: none; }
+.review-file > summary.kept .review-state { color: var(--added); }
+.review-file > summary.undone .review-path { color: var(--muted); text-decoration: line-through; }
+.review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px 8px 8px; }
+.review-actions .open-turn-diff { order: 1; margin-inline-start: auto; }
+.review-actions button[aria-pressed="true"] { color: var(--added); }
+.review-actions .undo-change:enabled { color: var(--bad); }
+.turn-patch { color: var(--text); }
+.turn-patch:empty { display: none; }
+.turn-patch > .danger { padding: 4px 8px; }
+.turn-patch .wb-meta { flex-wrap: wrap; }
+.turn-patch .wb-patch { max-height: min(45dvh, 400px); padding-inline: 0; }
+.review-note { display: block; padding: 6px 8px; }
+.review-feedback:not(:empty) { margin: 4px 8px; padding: 6px 8px; border-radius: 6px; background: var(--raised); color: var(--text); }
+.review-feedback[data-severity="warning"] { color: var(--warn); }
+.checkpoint-list > p { padding: 4px 8px; }
+.checkpoint-list .checkpoint > summary { color: var(--text); }
+.checkpoint-list .checkpoint > summary strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.checkpoint-list .checkpoint > summary small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
+.checkpoint-file { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: start; }
+.checkpoint-file input { width: 16px; height: 16px; margin: 7px 4px; accent-color: var(--accent); }
+.checkpoint-list .wb-action { width: auto; padding: 5px 8px; color: var(--text); }
+.checkpoint-list .wb-action:disabled { color: var(--muted); }
+.checkpoint-actions { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 10px 24px; }
+.restore-paths { max-height: 36dvh; overflow: auto; padding-inline-start: 20px; overflow-wrap: anywhere; }
+.restore-paths small { display: block; color: var(--muted); }
+@media (max-width: 560px) {
+  .turn-summary[open] { padding: 2px; }
+  .review-actions .wb-action, .checkpoint-list .wb-action { min-height: 32px; }
+  .turn-patch .wb-patch { font-size: 11px; }
+}
+@media (forced-colors: active) {
+  .review-actions button[aria-pressed="true"] { outline: 2px solid; outline-offset: -3px; }
+}

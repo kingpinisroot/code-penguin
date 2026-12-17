@@ -207,7 +207,22 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
     rememberTabs();
   }
   const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, markdown, reveal, closeDetails,
-    toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock });
+    toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock,
+    notice, modal: documents.modal, patch, canRestore: chat.canRestore,
+    restored(session) {
+      chat.restored(session);
+      void activity.git(project);
+      for (const name of ["files", "diffs"]) {
+        if (active === name && !panel.hidden) views[name].refresh();
+        else views[name].invalidate();
+      }
+    },
+    openDiff(path, patches) {
+      reveal("diffs");
+      views.diffs.navigate({ kind: "turn", path, patches });
+      $("diffs-expand").focus({ preventScroll: true });
+    },
+  });
   const sidechat = mountSidechat({ $, el, button, request, markdown, chat, presence: activity.sidechat });
   const docs = mountDocuments({ $, el, button, icon, request, markdown, notice, reveal, ...documents });
   const views = { files: explorer("files"), diffs: explorer("diffs"), review: ai };
@@ -480,7 +495,7 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
       dirty = false;
       actions.replaceChildren();
       viewer.hidden = false;
-      const title = { log: "History", blame: "Blame", changes: "Changeset" }[kind];
+      const title = { log: "History", blame: "Blame", changes: "Changeset", turn: "Turn diff" }[kind];
       pathLabel.textContent = pathLabel.title = [title, path, view.revision?.slice(0, 8)].filter(Boolean).join(" · ");
       if (kind === "changes" && !view.expanded) view.expanded = new Set();
       if (path) {
@@ -491,7 +506,12 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
         }
         fileActions(path);
       }
-      if (kind === "diff") {
+      if (kind === "turn") {
+        showList(false);
+        const snapshot = el("div", undefined, "wb-review");
+        for (const part of view.patches) snapshot.append(patch(part));
+        content.append(snapshot);
+      } else if (kind === "diff") {
         void loadInto(content, "git/diff", { path, staged }, patch);
       } else if (kind !== "file") {
         review.page(content, view, navigate);
@@ -663,7 +683,7 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
       navigate(current);
     }
     $(`${name}-refresh`).onclick = () => refresh();
-    return { load, reset, navigate, refresh, release, close, get path() { return current?.path; }, invalidate() { dirty = true; } };
+    return { load, reset, navigate, refresh, release, close, get path() { return current?.path; }, get kind() { return current?.kind; }, invalidate() { dirty = true; } };
   }
 
   function source({ language, content, lineCount, size, eol }) {
@@ -718,7 +738,9 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
   return {
     reveal, openFile, dismissOverlay,
     get route() {
-      return panel.hidden ? {} : { workbenchTab: active, filePath: views[active]?.path };
+      // A turn diff is a snapshot. A reload would open the Git diff of its path instead.
+      const view = views[active];
+      return panel.hidden ? {} : { workbenchTab: active, filePath: view?.kind === "turn" ? undefined : view?.path };
     },
     restore(name, path) {
       suppressNavigation = true;

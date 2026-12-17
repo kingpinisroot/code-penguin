@@ -25,6 +25,8 @@ export const SIDECHATS_DIR_NAME = "sidechats";
 export const ARTIFACTS_DIR_NAME = "artifacts";
 /** Helper-agent transcripts (src/subagents/transcript.ts), one `<sessionId>/` folder per conversation, deleted with it. */
 export const SUBAGENT_TRANSCRIPTS_DIR_NAME = "subagent-transcripts";
+/** Turn checkpoints (src/desktop/workbench.ts), one `<sessionId>/` folder per conversation, deleted with it. */
+export const TURN_CHECKPOINTS_DIR_NAME = "turn-checkpoints";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -46,6 +48,17 @@ export interface ChatSettings {
   compactFocus?: string | null;
 }
 
+/** Paths are bounded; the counts are complete. */
+export interface CheckpointRestoreRecord {
+  checkpointId: string;
+  turnId: string;
+  eventIndex: number;
+  restored: string[];
+  restoredCount: number;
+  skipped: Array<{ path: string; reason: string }>;
+  skippedCount: number;
+}
+
 export interface SessionEvent {
   type: SessionEventType;
   role?: "user" | "assistant" | "tool" | "system";
@@ -57,6 +70,8 @@ export interface SessionEvent {
   command?: { name: string; skillId?: string };
   /** A user message that was queued guidance during a native run. */
   guidance?: { id: string };
+  /** Audit record of files a user restored from a turn checkpoint (`meta` events only). */
+  checkpointRestore?: CheckpointRestoreRecord;
   chatSettings?: ChatSettings;
   runtimeSegments?: RuntimeLink[];
   runtimeHandoff?: boolean;
@@ -1115,8 +1130,9 @@ export async function writeSessionEvents(
     const events = creating ? [] : [...existing, ...saved];
     const usage = buildUsage(events);
     const metaRecord = JSON.parse(lines[0]);
-    // Variant selections and compaction boundaries are maintenance: they keep updatedAt (ordering and unread state).
-    const isSelectionOnly = saved.length === 1 && (saved[0].variantSelection || saved[0].compaction) && !saved[0].runUsage;
+    // Variant selections, compaction boundaries and checkpoint restores are maintenance: they keep updatedAt (ordering and unread state).
+    const isSelectionOnly = saved.length === 1 && (saved[0].variantSelection || saved[0].compaction || saved[0].checkpointRestore) &&
+      !saved[0].runUsage;
     const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
       ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
     // The header is a materialized index. Rebuild it from the canonical events on every write.
@@ -1177,8 +1193,9 @@ export async function editSessionMessage(session: Session, index: number, conten
       ? original.command : undefined };
     tail = events.slice(index + 1).filter((event) => {
       const variant = event.responseVariant ?? event.variantSelection;
-      // Chat settings and review results describe the chat and workspace, not the edited turn.
-      return variant ? variant.eventIndex < index : event.type === "meta" && Boolean(event.chatSettings || event.review);
+      // Chat settings, review results and checkpoint restores describe the chat and workspace, not the edited turn.
+      return variant ? variant.eventIndex < index
+        : event.type === "meta" && Boolean(event.chatSettings || event.review || event.checkpointRestore);
     });
     return events.slice(0, index);
   });
@@ -1225,6 +1242,25 @@ export async function appendSessionEvent(
     timestamp: String((typedEvent as Record<string, unknown>).timestamp ?? nowIso()),
   };
   return appendToFile(session, ev);
+}
+
+/** Longest JSON kept per path list of a restore record; the counts stay complete. */
+const CHECKPOINT_RECORD_BYTES = 20 * 1024;
+
+/** Append the audit record of a checkpoint restore. Earlier events and their indexes stay as they are. */
+export async function recordCheckpointRestore(session: Session, checkpoint: { id: string; turnId: string; eventIndex: number },
+  result: { restored: readonly string[]; skipped: ReadonlyArray<{ path: string; reason: string }> }): Promise<void> {
+  const bounded = <T>(items: readonly T[]): T[] => {
+    let bytes = 0;
+    const end = items.findIndex((item) => (bytes += Buffer.byteLength(JSON.stringify(item)) + 1) > CHECKPOINT_RECORD_BYTES);
+    return items.slice(0, end < 0 ? items.length : end);
+  };
+  const record: CheckpointRestoreRecord = {
+    checkpointId: checkpoint.id, turnId: checkpoint.turnId, eventIndex: checkpoint.eventIndex,
+    restored: bounded(result.restored), restoredCount: result.restored.length,
+    skipped: bounded(result.skipped), skippedCount: result.skipped.length,
+  };
+  await appendSessionEvent(session, { type: "meta", checkpointRestore: record });
 }
 
 export async function loadSession(options: LoadSessionOptions): Promise<Session> {
@@ -1457,4 +1493,6 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
   await fsPromises.rm(path.join(home, ARTIFACTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
   // And its helper transcripts, which are only read through it.
   await fsPromises.rm(path.join(home, SUBAGENT_TRANSCRIPTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
+  // And the file snapshots of its turns. Leftovers are removed by the next checkpoint cleanup.
+  await fsPromises.rm(path.join(home, TURN_CHECKPOINTS_DIR_NAME, id), { recursive: true, force: true }).catch(() => undefined);
 }
