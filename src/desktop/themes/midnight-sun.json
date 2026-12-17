@@ -1,0 +1,25 @@
+{
+  "id": "midnight-sun",
+  "name": "Midnight Sun",
+  "appearance": "dark",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#1c1916",
+    "surface": "#27231f",
+    "text": "#f5eee4",
+    "accent": "#ffc072"
+  },
+  "overrides": {
+    "sidebar": "#141310",
+    "raised": "#36312b",
+    "overlay": "#3a352e",
+    "window-bg": "#181512",
+    "border": "#443e36",
+    "border-strong": "#62594e",
+    "border-control": "#92887b",
+    "text-muted": "#bdb09f",
+    "text-faint": "#948a7c",
+    "accent-ink": "#2e1a02",
+    "warning": "#f2d16b"
+  }
+}

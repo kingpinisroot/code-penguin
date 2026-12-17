@@ -10,6 +10,113 @@ export function normalizePalette(input: unknown): ThemePalette {
   }));
 }
 
+/**
+ * A theme file: one appearance, seed colors and optional semantic overrides.
+ * This is the only theme schema; bundled, catalog and imported themes all use
+ * it. Themes are data: there is no CSS field, and unknown fields are refused.
+ */
+export interface ThemeDefinition {
+  id: string;
+  name: string;
+  appearance: "light" | "dark";
+  author?: string;
+  /** Same roles as the custom palette. `text` defaults to the appearance's neutral text. */
+  seeds: { background: string; surface: string; accent: string; text?: string };
+  overrides?: Partial<Record<ThemeRole, string>>;
+}
+
+/** Semantic roles a theme may set itself. Every other role is derived; component tokens are not accepted. */
+export const THEME_ROLES = ["sidebar", "raised", "overlay", "window-bg", "border", "border-strong", "border-control",
+  "text-muted", "text-faint", "accent-ink", "accent-hover", "accent-surface", "selection-bg",
+  "success", "warning", "danger", "info", "syntax-keyword", "syntax-string", "syntax-number", "syntax-function",
+  "syntax-comment", "syntax-identifier"] as const;
+export type ThemeRole = typeof THEME_ROLES[number];
+
+export const THEME_LIMITS = Object.freeze({
+  idChars: 63, nameChars: 60, authorChars: 80,
+  /** One theme as JSON, in an import and on disk. */
+  bytes: 16 * 1024,
+  /** Imported themes kept in PENGUIN_HOME/themes. */
+  installed: 64,
+});
+
+/** Preference values that can never be theme IDs. */
+const RESERVED_THEME_IDS = new Set(["auto", "system", "light", "dark"]);
+
+/** A theme that does not match the schema; `field` is the path of the offending value. */
+export class ThemeError extends Error {
+  constructor(message: string, readonly field: string) { super(message); }
+}
+
+export function isThemeId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,62}$/.test(value) && !RESERVED_THEME_IDS.has(value);
+}
+
+function fields(value: unknown, allowed: readonly string[], path: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ThemeError(`${path || "The theme"} must be a JSON object.`, path);
+  const unknown = Object.keys(value).find((key) => !allowed.includes(key));
+  if (unknown !== undefined) {
+    const name = unknown.slice(0, 64);
+    throw new ThemeError(`Unknown theme field "${path ? `${path}.` : ""}${name}".`, path ? `${path}.${name}` : name);
+  }
+  return value as Record<string, unknown>;
+}
+
+function label(value: unknown, field: string, limit: number): string {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text || text.length > limit || /[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(text)) {
+    throw new ThemeError(`Theme ${field} must be 1 to ${limit} printable characters.`, field);
+  }
+  return text;
+}
+
+function colorMap(input: Record<string, unknown>, roles: readonly string[], path: string): Record<string, string> {
+  const colors: Record<string, string> = {};
+  for (const role of roles) {
+    if (!Object.hasOwn(input, role)) continue;
+    const color = input[role];
+    if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) {
+      throw new ThemeError(`Theme color "${path}.${role}" must be a six-digit HEX color.`, `${path}.${role}`);
+    }
+    colors[role] = color.toLowerCase();
+  }
+  return colors;
+}
+
+/**
+ * Validate a theme and return its normalized form (known fields only, lower
+ * case colors, stable key order). Text on the background and ink on the accent
+ * must reach WCAG AA as written; weaker pairs are repaired by `themeColors`
+ * and reported by `auditTheme`.
+ */
+export function parseTheme(input: unknown): ThemeDefinition {
+  const theme = fields(input, ["id", "name", "appearance", "author", "seeds", "overrides"], "");
+  if (!isThemeId(theme.id)) {
+    throw new ThemeError("Theme id must be 1 to 63 lowercase letters, digits or hyphens, and not auto, system, light or dark.", "id");
+  }
+  if (theme.appearance !== "light" && theme.appearance !== "dark") throw new ThemeError("Theme appearance must be light or dark.", "appearance");
+  const seeds = colorMap(fields(theme.seeds, PALETTE_ROLES, "seeds"), PALETTE_ROLES, "seeds") as ThemeDefinition["seeds"];
+  for (const role of ["background", "surface", "accent"] as const) {
+    if (!seeds[role]) throw new ThemeError(`Theme color "seeds.${role}" is required.`, `seeds.${role}`);
+  }
+  const overrides = theme.overrides === undefined ? {} : colorMap(fields(theme.overrides, THEME_ROLES, "overrides"), THEME_ROLES, "overrides");
+  // The resolver picks light or dark text from the background, so the two must agree.
+  if ((accentInk(seeds.background) === "#ffffff") !== (theme.appearance === "dark")) {
+    throw new ThemeError(`The background does not suit a ${theme.appearance} theme.`, "seeds.background");
+  }
+  if (seeds.text && contrastRatio(seeds.text, seeds.background) < 4.5) {
+    throw new ThemeError("Theme text needs a contrast of at least 4.5:1 on the background.", "seeds.text");
+  }
+  if (overrides["accent-ink"] && contrastRatio(overrides["accent-ink"], seeds.accent) < 4.5) {
+    throw new ThemeError("Theme accent ink needs a contrast of at least 4.5:1 on the accent.", "overrides.accent-ink");
+  }
+  return {
+    id: theme.id, name: label(theme.name, "name", THEME_LIMITS.nameChars), appearance: theme.appearance,
+    ...(theme.author === undefined ? {} : { author: label(theme.author, "author", THEME_LIMITS.authorChars) }),
+    seeds, ...(Object.keys(overrides).length ? { overrides } : {}),
+  };
+}
+
 function channels(hex: string): number[] {
   return [1, 3, 5].map((position) => parseInt(hex.slice(position, position + 2), 16) / 255);
 }
@@ -80,59 +187,117 @@ const accents = {
   rose:   { light: "#b02a55", dark: "#ffa1b8", darkInk: "#331019" },
 };
 
-export function themeColors(systemColor: keyof typeof surfaces, accent: keyof typeof accents, dark: boolean, palette: ThemePalette) {
+/** Theme overrides that only make sense with the theme's own color for a palette role. */
+const DEPENDENT_ROLES: Record<keyof ThemePalette, readonly ThemeRole[]> = {
+  background: ["sidebar", "window-bg"],
+  surface: ["raised", "overlay", "border", "border-strong", "accent-surface", "selection-bg"],
+  text: ["syntax-identifier"],
+  accent: ["accent-ink", "accent-hover", "accent-surface", "selection-bg"],
+};
+
+/**
+ * Resolve every semantic color. Precedence, strongest first:
+ * 1. `custom`: the user's own palette roles;
+ * 2. `applied`: the applied theme's seeds and overrides. It also decides light or dark,
+ *    and is ignored when a custom background belongs to the opposite mode;
+ * 3. the `systemColor` and `accent` presets in the `dark` or light mode.
+ * Contrast repair applies last, whatever the source.
+ */
+export function themeColors(systemColor: keyof typeof surfaces, accent: keyof typeof accents, dark: boolean, custom: ThemePalette,
+  applied?: ThemeDefinition | null) {
+  // Surfaces and text of a dark theme are no use on a custom light background, and the reverse.
+  const theme = applied && custom.background && (accentInk(custom.background) === "#ffffff") !== (applied.appearance === "dark")
+    ? undefined : applied;
   const ramp = surfaces[systemColor] ?? surfaces.penguin;
+  const palette: ThemePalette = { ...theme?.seeds, ...custom };
+  const set: ThemeDefinition["overrides"] = { ...theme?.overrides };
+  for (const role of PALETTE_ROLES) if (custom[role]) for (const dependent of DEPENDENT_ROLES[role]) delete set[dependent];
   const canvas = palette.background ?? ramp[Number(dark)][0];
   const ink = accentInk(canvas);
   const mode = Number(ink === "#ffffff");
   const [, rail, panel, hover, border] = ramp[mode];
   const surface = (color: string) => towards(color, canvas, hex => contrastRatio(hex, ink) >= 4.5);
   const base = surface(palette.surface ?? panel);
-  const raised = surface(palette.surface ? mix(base, ink, .06) : hover);
-  const sidebar = surface(palette.background ? mix(canvas, "#000000", mode ? .22 : .04) : rail);
+  const raised = surface(set.raised ?? (palette.surface ? mix(base, ink, .06) : hover));
+  const sidebar = surface(set.sidebar ?? (palette.background ? mix(canvas, "#000000", mode ? .22 : .04) : rail));
   const standard = ramp === surfaces.penguin && !palette.background && !palette.surface;
-  const overlay = standard && mode ? "#1f272d" : base;
+  const overlay = surface(set.overlay ?? (standard && mode ? "#1f272d" : base));
+  const windowBackground = surface(set["window-bg"] ??
+    (ramp === surfaces.penguin && !palette.background ? (mode ? "#121315" : "#fafbfc") : canvas));
   const scheme = mode ? "dark" : "light";
   const preset = accents[accent] ?? accents.green;
   const seed = palette.accent ?? preset[scheme];
-  const selected = surface(mix(base, seed, .12));
-  const layers = [canvas, sidebar, base, raised, overlay, selected];
+  const selected = surface(set["accent-surface"] ?? mix(base, seed, .12));
+  const layers = [canvas, sidebar, base, raised, overlay, selected, ...(set["window-bg"] ? [windowBackground] : [])];
   const readable = (color: string, ratio = 4.5) => towards(color, ink,
     hex => layers.every(layer => contrastRatio(hex, layer) >= ratio));
   const action = readable(seed);
-  const hoverAction = readable(mix(action, ink, .12));
-  const presetInk = mode ? preset.darkInk : "#ffffff";
-  const actionInk = !palette.accent && contrastRatio(presetInk, action) >= 4.5 &&
+  const hoverAction = readable(set["accent-hover"] ?? mix(action, ink, .12));
+  const presetInk = set["accent-ink"] ?? (mode ? preset.darkInk : "#ffffff");
+  const actionInk = (set["accent-ink"] || !palette.accent) && contrastRatio(presetInk, action) >= 4.5 &&
     contrastRatio(presetInk, hoverAction) >= 4.5 ? presetInk : accentInk(action);
-  const divider = palette.background || palette.surface ? mix(base, ink, .16) : border;
+  const divider = set.border ?? (palette.background || palette.surface ? mix(base, ink, .16) : border);
   // The dark control edge also has to clear 3:1 on overlays and selected rows.
-  const control = readable(mode ? "#687984" : "#74848e", 3);
+  const control = readable(set["border-control"] ?? (mode ? "#687984" : "#74848e"), 3);
   const text = readable(palette.text ?? (mode ? "#e9eff3" : "#0d1418"));
-  const muted = readable(mode ? "#9aabb5" : "#4e606b");
-  const success = readable(mode ? "#86d9a7" : "#0e6e45");
-  const warning = readable(mode ? "#f0c97e" : "#7a5200");
-  const danger = readable(mode ? "#ff9c96" : "#ab2430");
-  const keyword = readable(accents.purple[scheme]);
-  const functionName = readable(accents.blue[scheme]);
+  const muted = readable(set["text-muted"] ?? (mode ? "#9aabb5" : "#4e606b"));
+  const success = readable(set.success ?? (mode ? "#86d9a7" : "#0e6e45"));
+  const warning = readable(set.warning ?? (mode ? "#f0c97e" : "#7a5200"));
+  const danger = readable(set.danger ?? (mode ? "#ff9c96" : "#ab2430"));
+  const keyword = readable(set["syntax-keyword"] ?? accents.purple[scheme]);
+  const functionName = readable(set["syntax-function"] ?? accents.blue[scheme]);
+  const identifier = set["syntax-identifier"] ? readable(set["syntax-identifier"]) : text;
   // Reduce the tint when a custom surface leaves too little contrast for the text.
+  const legible = (background: string, foreground: string) =>
+    towards(background, base, bg => contrastRatio(foreground, bg) >= 4.5);
   const tint = (color: string, amount: number, foreground = color) =>
-    towards(mix(base, color, amount), base, bg => contrastRatio(foreground, bg) >= 4.5);
+    legible(mix(base, color, amount), foreground);
 
   return {
     scheme, canvas, sidebar, surface: base, raised, overlay,
-    "window-bg": ramp === surfaces.penguin && !palette.background ? (mode ? "#121315" : "#fafbfc") : canvas,
+    "window-bg": windowBackground,
     border: divider, "border-control": control,
-    "border-strong": standard ? (mode ? "#3a4953" : "#a9b8c0") : mix(base, ink, .28),
-    text, "text-muted": muted, "text-faint": readable(mode ? "#6b7c86" : "#6e808b", 3),
+    "border-strong": set["border-strong"] ?? (standard ? (mode ? "#3a4953" : "#a9b8c0") : mix(base, ink, .28)),
+    text, "text-muted": muted, "text-faint": readable(set["text-faint"] ?? (mode ? "#6b7c86" : "#6e808b"), 3),
     accent: action, "accent-ink": actionInk, "accent-hover": hoverAction, "accent-surface": selected,
-    "selection-bg": tint(action, .28, text),
-    success, warning, danger, info: readable(mode ? "#7cc8ff" : "#1b5fa8"),
+    "selection-bg": set["selection-bg"] ? legible(set["selection-bg"], text) : tint(action, .28, text),
+    success, warning, danger, info: readable(set.info ?? (mode ? "#7cc8ff" : "#1b5fa8")),
     "syntax-keyword": keyword, "syntax-function": functionName,
+    "syntax-string": set["syntax-string"] ? readable(set["syntax-string"]) : success,
+    "syntax-number": set["syntax-number"] ? readable(set["syntax-number"]) : warning,
+    "syntax-comment": set["syntax-comment"] ? readable(set["syntax-comment"]) : muted,
+    "syntax-identifier": identifier,
     "diff-add-bg": tint(success, .14), "diff-add-word": tint(success, .28),
     "diff-del-bg": tint(danger, .14), "diff-del-word": tint(danger, .28),
 
     // Also expose the original hex-valued API to the palette editor and its consumers.
     stroke: divider, "control-stroke": control, muted, ink: actionInk, "action-hover": hoverAction,
-    bad: danger, warn: warning, added: success, keyword, identifier: text,
+    bad: danger, warn: warning, added: success, keyword, identifier,
   };
+}
+
+export interface ThemeAudit {
+  /** WCAG AA pairs of the colors as displayed. */
+  pairs: Array<{ role: string; on: string; ratio: number; required: number; pass: boolean }>;
+  /** Every pair passes. */
+  aa: boolean;
+  /** Seeds and overrides shown in a repaired color because the written one was too weak. */
+  adjusted: string[];
+}
+
+/** Contrast of text, muted text, accent and accent ink for a theme without user customization. */
+export function auditTheme(theme: ThemeDefinition): ThemeAudit {
+  const colors = themeColors("penguin", "green", theme.appearance === "dark", {}, theme);
+  const shown = colors as Record<string, string>;
+  const pair = (role: string, on: string) => {
+    const ratio = contrastRatio(shown[role], shown[on]);
+    return { role, on, ratio: Math.floor(ratio * 100) / 100, required: 4.5, pass: ratio >= 4.5 };
+  };
+  const pairs = [...["text", "text-muted", "accent"].flatMap((role) => ["canvas", "sidebar", "surface", "raised"].map((on) => pair(role, on))),
+    pair("accent-ink", "accent"), pair("accent-ink", "accent-hover")];
+  const adjusted = [
+    ...Object.entries(theme.seeds).filter(([role, color]) => shown[role === "background" ? "canvas" : role] !== color).map(([role]) => `seeds.${role}`),
+    ...Object.entries(theme.overrides ?? {}).filter(([role, color]) => shown[role] !== color).map(([role]) => `overrides.${role}`),
+  ];
+  return { pairs, aa: pairs.every(({ pass }) => pass), adjusted };
 }

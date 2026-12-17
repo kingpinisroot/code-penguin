@@ -1,0 +1,25 @@
+{
+  "id": "deep-core",
+  "name": "Deep Core",
+  "appearance": "dark",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#091a20",
+    "surface": "#10262e",
+    "text": "#e3f1f5",
+    "accent": "#7fd4f0"
+  },
+  "overrides": {
+    "sidebar": "#061319",
+    "raised": "#193740",
+    "overlay": "#1c3c46",
+    "window-bg": "#07161b",
+    "border": "#28434d",
+    "border-strong": "#3e5f6b",
+    "border-control": "#75909b",
+    "text-muted": "#9ebac4",
+    "text-faint": "#7391a0",
+    "accent-ink": "#06222a",
+    "syntax-function": "#5fe3c6"
+  }
+}

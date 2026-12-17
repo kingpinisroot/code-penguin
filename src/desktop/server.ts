@@ -84,6 +84,7 @@ import { handleArtifactRoute } from "./artifacts-api.js";
 import { MemoryDraftStore, type MemoryDraft } from "./memory-drafts.js";
 import { draftView, handleMemoryDraftRoute } from "./memory-drafts-api.js";
 import { handleSkillRoute } from "./skills-api.js";
+import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
 import { desktopTools, externalDesktopTools, type DesktopToolBinding } from "./agent-tools.js";
 import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
@@ -822,6 +823,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   const memoryDrafts = new MemoryDraftStore(penguinHome);
   // View state per project and the onboarding checklist (PENGUIN_HOME/desktop-ui-state.json).
   const uiState = new UiStateStore(penguinHome);
+  const themes = new ThemeStore(penguinHome);
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
     if (!projectId) return;
@@ -1949,6 +1951,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
 
     const configOptions = async () => ({ workspace: activeWorkspace, penguinHome, profile: settings.profile, trustProject: await trustFor(activeWorkspace) });
+    /** The harness configuration, after checking that a desktop MCP server may use this name. */
+    const mcpNameConfig = async (name: string) => {
+      if (name.toLowerCase() === ORCHESTRATOR_MCP_NAME) {
+        throw new RequestError(400, "This MCP server name is reserved by Code Penguin.");
+      }
+      const config = await loadConfig(await configOptions());
+      if (Object.hasOwn(config.mcpServers ?? {}, name)) {
+        throw new RequestError(409, "This name is already used by a harness MCP server.");
+      }
+      return config;
+    };
     if (pathname === "/api/skills/import" && request.method === "POST") {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to import skills.");
       const input = await bodyOf(request);
@@ -2107,15 +2120,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       let changedSelections: ReturnType<typeof selectionChanges>;
       try {
         let config: PenguinConfig | undefined;
-        if (update.kind === "mcp" && typeof update.name === "string") {
-          if (update.name.trim().toLowerCase() === ORCHESTRATOR_MCP_NAME) {
-            throw new RequestError(400, "This MCP server name is reserved by Code Penguin.");
-          }
-          config = await loadConfig(await configOptions());
-          if (Object.hasOwn(config.mcpServers ?? {}, update.name.trim())) {
-            throw new RequestError(409, "This name is already used by a harness MCP server.");
-          }
-        }
+        if (update.kind === "mcp" && typeof update.name === "string") config = await mcpNameConfig(update.name.trim());
         if (["hook", "removeHook"].includes(String(update.kind))) config = await chatConfig(activeWorkspace, activePrefs);
         // Saved defaults that remove the shell sandbox apply to every later
         // chat, so turning them on takes the same confirmation as a chat.
@@ -2452,6 +2457,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         : [undefined, await uiState.onboarding()];
       const progress = await onboardingProgressFor(onboarding, { config, trusted: trust.trusted });
       const palette = normalizePalette(prefs.appearance?.palette);
+      const theme = await themes.active();
       json(response, {
         version: VERSION, workspace: activeWorkspace, projectId: selectedProjectId, profile: settings.profile, trustProject: trust.trusted,
         trust,
@@ -2484,6 +2490,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           systemColor: prefs.appearance?.systemColor ?? "penguin",
           ...(prefs.appearance?.density === "compact" ? { density: "compact" } : {}),
           ...(Object.keys(palette).length ? { palette } : {}),
+          // The applied theme ranks below `palette` and above accent, systemColor and the light/dark mode (see themeColors).
+          ...(theme ? { activeThemeId: theme.id, activeTheme: theme } : {}),
         },
         keyStorage: settings.preferences?.keyStorage(),
         defaults: {
@@ -2731,6 +2739,38 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       deleting = true;
       try { return await action(); } finally { deleting = false; }
     };
+    if (pathname.startsWith("/api/themes") && await handleThemeRoute(request, response, pathname, { themes, body: bodyOf, json, exclusive })) return;
+    if (pathname.startsWith("/api/catalog") && await handleCatalogRoute(request, response, pathname, {
+      themes, body: bodyOf, json, exclusive, nextRun,
+      state: async () => ({
+        providers: prefs.providers ?? [], skills: activePrefs.skills ?? [], plugins: await pluginRegistry.list(),
+        mcpServers: (await chatConfig(activeWorkspace, activePrefs)).mcpServers ?? {},
+      }),
+      install: {
+        // Unlike adding a server by hand, this grants no project: each project opts in.
+        mcp: async (name, setup) => {
+          if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save settings.");
+          const config = await mcpNameConfig(name);
+          if (Object.hasOwn(activePrefs.mcp ?? {}, name)) {
+            throw new RequestError(409, `You already have an MCP server named "${name}".`, "mcp_name_taken", { name });
+          }
+          await settings.preferences.save({ kind: "mcp", name, ...setup, catalogId: name }, activeWorkspace, config);
+        },
+        skill: async (skill) => {
+          if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save settings.");
+          if ((await skillCatalogFor(selectedProjectId ?? null)).skills.some(({ id }) => id === skill.id)) {
+            throw new RequestError(409, `Another skill already uses the ID "${skill.id}".`, "skill_exists", { id: skill.id });
+          }
+          await settings.preferences.save({ kind: "skill", ...skill, enabled: "true" }, activeWorkspace);
+        },
+        plugin: async (catalogId) => {
+          const { signal, cleanup } = requestAbort();
+          try { await installPluginFromSource(pluginRegistry, { catalogId }, { cloneImpl: settings.pluginInstaller?.cloneImpl, signal }); }
+          catch (error) { pluginError(error); }
+          finally { cleanup(); }
+        },
+      },
+    })) return;
     if (pathname.startsWith("/api/sessions/") && /\/artifacts(?:\/[^/]+)?$/i.test(pathname) &&
         await handleArtifactRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           store: artifactStore, sessionById, body: bodyOf, json,

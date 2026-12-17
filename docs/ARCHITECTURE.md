@@ -333,6 +333,8 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/plugins/` | Local extension installation, grants, Claude Markdown compatibility and native hooks |
 | `src/desktop/` | Local authenticated API, persistent chat workbench and native settings interfaces |
 | `src/desktop/workbench.ts` | Workspace files, Git status and diffs, turn checkpoints with diff and restore |
+| `src/desktop/theme.ts` | Theme schema, color resolution and contrast audit, shared by server and renderer |
+| `src/desktop/catalog.ts` | Theme storage, the bundled local catalog and their routes |
 | `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
@@ -527,6 +529,66 @@ Desktop provider defaults and appearance persist in desktop preferences.
 The appearance editor stores validated HEX values for background, surface,
 text and accent. Its HSB controls edit the same colors. The saved custom
 palette applies to the selected light, dark or system mode.
+
+### Themes and the local catalog
+
+A theme is a JSON file with one schema (`parseTheme` in `src/desktop/theme.ts`):
+
+```json
+{
+  "id": "deep-core", "name": "Deep Core", "appearance": "dark", "author": "Code Penguin",
+  "seeds": { "background": "#091a20", "surface": "#10262e", "text": "#e3f1f5", "accent": "#7fd4f0" },
+  "overrides": { "sidebar": "#061319", "accent-ink": "#06222a" }
+}
+```
+
+`author`, `seeds.text` and `overrides` are optional. Overrides accept only the
+semantic roles in `THEME_ROLES`. Unknown fields are refused, including `css`:
+themes cannot carry styles. The background must suit the `appearance`, and text
+on the background and ink on the accent need 4.5:1 as written. Other weak pairs
+are repaired for display and listed in `contrast.adjusted`. Themes shipped with
+the app must pass without any repair; this is checked when the server loads.
+
+`themeColors` resolves every color, strongest source first: the custom palette,
+the applied theme, then the accent, system color and light/dark presets. A
+custom palette role also drops the theme overrides that depend on it, and a
+custom background of the opposite mode turns the theme off. Density is separate.
+With no theme applied, colors are the same as before themes existed.
+
+Eight themes are bundled from `src/desktop/themes/`. Imported themes are stored
+in `PENGUIN_HOME/themes/<id>.json` (folder 0700, files 0600, up to 64 themes of
+16 KiB). They are validated on every read, and damaged or linked files are
+skipped. The applied ID is `ui.theme` in the user's `penguin.json`; a project
+cannot set it. Bootstrap adds `appearance.activeThemeId` and
+`appearance.activeTheme` while a theme is applied.
+
+| Route | Result |
+| --- | --- |
+| `GET /api/themes` | `{ themes, activeThemeId }`; each theme has its definition plus `builtin`, `installed`, `active` and `contrast: { aa, adjusted }` |
+| `POST /api/themes/apply { id }` | `{ activeThemeId, theme }`; `id: null` returns to the presets |
+| `POST /api/themes/import { data }` | 201 `{ theme }`; `data` is the object or its JSON text; 409 `theme_exists` or `theme_limit` |
+| `GET /api/themes/:id/export` | the theme file itself |
+| `DELETE /api/themes/:id` | `{ id, removed }`; 403 `theme_protected` for bundled themes, 409 `theme_active` for the applied one |
+
+The catalog (`src/desktop/catalog.ts`) is the bundled, read-only
+`src/desktop/catalog/index.json` plus the bundled themes. The index is validated
+when the server loads, so a bad entry fails at startup. `GET /api/catalog`
+returns `{ categories, entries }`. `installed` is derived from current settings
+and never stored. Reading the catalog uses no network.
+
+`POST /api/catalog/install { kind, id }` uses an adapter for each kind:
+
+- **theme**: imports the theme if needed and applies it.
+- **mcp**: saves a global server through the same name checks and preferences
+  store as the MCP settings. No project is granted access; each one opts in.
+  Servers that need an API key, a binary or local files are not listed.
+- **skill**: saves the bundled instructions as a user skill.
+- **plugin**: runs the existing plugin installer. This clones the plugin's
+  repository, so it is the only install that uses the network
+  (`requiresNetwork: true`). The plugin starts disabled with no permissions.
+- **model**: saves nothing. A model needs a provider and usually an API key, so
+  the response is `action: "configure"` with the provider name, base URL and
+  model ID for the provider form.
 
 ## Testing
 

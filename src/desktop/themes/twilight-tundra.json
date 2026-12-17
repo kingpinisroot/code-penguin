@@ -1,0 +1,25 @@
+{
+  "id": "twilight-tundra",
+  "name": "Twilight Tundra",
+  "appearance": "dark",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#171820",
+    "surface": "#21232e",
+    "text": "#eceef8",
+    "accent": "#b9a4ff"
+  },
+  "overrides": {
+    "sidebar": "#11121a",
+    "raised": "#303343",
+    "overlay": "#333647",
+    "window-bg": "#14151c",
+    "border": "#393d50",
+    "border-strong": "#565b75",
+    "border-control": "#8489a3",
+    "text-muted": "#acb0c8",
+    "text-faint": "#878ca6",
+    "accent-ink": "#1e1433",
+    "syntax-keyword": "#ffa1b8"
+  }
+}

@@ -1,0 +1,334 @@
+{
+  "schemaVersion": 1,
+  "categories": [
+    {
+      "id": "theme",
+      "name": "Themes"
+    },
+    {
+      "id": "model",
+      "name": "Models"
+    },
+    {
+      "id": "mcp",
+      "name": "MCP servers"
+    },
+    {
+      "id": "plugin",
+      "name": "Plugins"
+    },
+    {
+      "id": "skill",
+      "name": "Skills"
+    }
+  ],
+  "entries": [
+    {
+      "kind": "theme",
+      "id": "polar-contrast",
+      "name": "Polar Contrast",
+      "description": "A high-contrast dark theme with bright text and strong borders.",
+      "icon": "PC",
+      "version": "1.0.0",
+      "author": "Code Penguin",
+      "tags": [
+        "dark",
+        "high-contrast"
+      ],
+      "theme": {
+        "id": "polar-contrast",
+        "name": "Polar Contrast",
+        "appearance": "dark",
+        "author": "Code Penguin",
+        "seeds": {
+          "background": "#050708",
+          "surface": "#0b0e10",
+          "text": "#ffffff",
+          "accent": "#7dffe0"
+        },
+        "overrides": {
+          "sidebar": "#020304",
+          "raised": "#151a1d",
+          "overlay": "#1a2024",
+          "window-bg": "#050708",
+          "border": "#4a5a64",
+          "border-strong": "#7c909c",
+          "border-control": "#9fb3bf",
+          "text-muted": "#cbd7dd",
+          "text-faint": "#9fb0ba",
+          "accent-ink": "#001a14"
+        }
+      }
+    },
+    {
+      "kind": "theme",
+      "id": "rose-firn",
+      "name": "Rose Firn",
+      "description": "A warm light theme with a rose accent on pale snow.",
+      "icon": "RF",
+      "version": "1.0.0",
+      "author": "Code Penguin",
+      "tags": [
+        "light",
+        "warm"
+      ],
+      "theme": {
+        "id": "rose-firn",
+        "name": "Rose Firn",
+        "appearance": "light",
+        "author": "Code Penguin",
+        "seeds": {
+          "background": "#fbf6f7",
+          "surface": "#ffffff",
+          "text": "#1f1216",
+          "accent": "#a82550"
+        },
+        "overrides": {
+          "sidebar": "#f4ebed",
+          "raised": "#f2e5e8",
+          "overlay": "#ffffff",
+          "window-bg": "#fdfafa",
+          "border": "#e4d3d7",
+          "border-strong": "#c5aab1",
+          "border-control": "#8c757b",
+          "text-muted": "#67545a",
+          "text-faint": "#836f75",
+          "accent-ink": "#ffffff"
+        }
+      }
+    },
+    {
+      "kind": "model",
+      "id": "claude-opus-5-5",
+      "name": "Claude Opus 5.5",
+      "description": "Anthropic's Opus model for complex coding and long agent runs.",
+      "icon": "CO",
+      "version": "1.0.0",
+      "author": "Anthropic",
+      "tags": [
+        "anthropic"
+      ],
+      "model": {
+        "providerName": "Anthropic",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "modelId": "claude-opus-5-5"
+      }
+    },
+    {
+      "kind": "model",
+      "id": "claude-sonnet-5-5",
+      "name": "Claude Sonnet 5.5",
+      "description": "Anthropic's Sonnet model for everyday coding.",
+      "icon": "CS",
+      "version": "1.0.0",
+      "author": "Anthropic",
+      "tags": [
+        "anthropic"
+      ],
+      "model": {
+        "providerName": "Anthropic",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "modelId": "claude-sonnet-5-5"
+      }
+    },
+    {
+      "kind": "model",
+      "id": "claude-haiku-5-5",
+      "name": "Claude Haiku 5.5",
+      "description": "Anthropic's Haiku model for quick, small tasks.",
+      "icon": "CH",
+      "version": "1.0.0",
+      "author": "Anthropic",
+      "tags": [
+        "anthropic"
+      ],
+      "model": {
+        "providerName": "Anthropic",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "modelId": "claude-haiku-5-5"
+      }
+    },
+    {
+      "kind": "model",
+      "id": "deepseek-chat",
+      "name": "DeepSeek Chat",
+      "description": "DeepSeek's general chat model through its OpenAI-compatible API.",
+      "icon": "DS",
+      "version": "1.0.0",
+      "author": "DeepSeek",
+      "tags": [
+        "deepseek"
+      ],
+      "model": {
+        "providerName": "DeepSeek",
+        "baseUrl": "https://api.deepseek.com",
+        "modelId": "deepseek-chat"
+      }
+    },
+    {
+      "kind": "mcp",
+      "id": "linear",
+      "name": "Linear",
+      "description": "Find, create and update Linear issues, projects and comments.",
+      "icon": "LI",
+      "version": "1.0.0",
+      "author": "Linear",
+      "tags": [
+        "issues",
+        "oauth"
+      ]
+    },
+    {
+      "kind": "mcp",
+      "id": "notion",
+      "name": "Notion",
+      "description": "Search, read and update Notion pages, databases and comments.",
+      "icon": "NO",
+      "version": "1.0.0",
+      "author": "Notion",
+      "tags": [
+        "documents",
+        "oauth"
+      ]
+    },
+    {
+      "kind": "mcp",
+      "id": "sentry",
+      "name": "Sentry",
+      "description": "Search errors, analyze performance and triage Sentry issues.",
+      "icon": "SE",
+      "version": "1.0.0",
+      "author": "Sentry",
+      "tags": [
+        "errors",
+        "oauth"
+      ]
+    },
+    {
+      "kind": "mcp",
+      "id": "context7",
+      "name": "Context7",
+      "description": "Fetch up-to-date, version-specific library documentation.",
+      "icon": "C7",
+      "version": "1.0.0",
+      "author": "Upstash",
+      "tags": [
+        "documentation"
+      ]
+    },
+    {
+      "kind": "mcp",
+      "id": "playwright",
+      "name": "Playwright",
+      "description": "Drive a browser and inspect pages using Playwright.",
+      "icon": "PW",
+      "version": "1.0.0",
+      "author": "Microsoft",
+      "tags": [
+        "browser",
+        "local"
+      ]
+    },
+    {
+      "kind": "mcp",
+      "id": "sequential-thinking",
+      "name": "Sequential Thinking",
+      "description": "Break a problem into an explicit, revisable sequence of steps.",
+      "icon": "ST",
+      "version": "1.0.0",
+      "author": "Model Context Protocol",
+      "tags": [
+        "reasoning",
+        "local"
+      ]
+    },
+    {
+      "kind": "plugin",
+      "id": "superpowers",
+      "name": "Superpowers",
+      "description": "Structured engineering workflows with planning, subagents and TDD.",
+      "icon": "SP",
+      "version": "1.0.0",
+      "author": "Obra",
+      "tags": [
+        "workflow"
+      ]
+    },
+    {
+      "kind": "plugin",
+      "id": "code-review",
+      "name": "Code Review",
+      "description": "Pull request review with parallel agents and scored findings.",
+      "icon": "CR",
+      "version": "1.0.0",
+      "author": "Anthropic",
+      "tags": [
+        "review"
+      ]
+    },
+    {
+      "kind": "plugin",
+      "id": "security-guidance",
+      "name": "Security Guidance",
+      "description": "Warns about risky patterns while files are edited.",
+      "icon": "SG",
+      "version": "1.0.0",
+      "author": "Anthropic",
+      "tags": [
+        "security"
+      ]
+    },
+    {
+      "kind": "plugin",
+      "id": "frontend-design",
+      "name": "Frontend Design",
+      "description": "Distinctive, production-grade interfaces with deliberate typography and layout.",
+      "icon": "FD",
+      "version": "1.0.0",
+      "author": "Anthropic",
+      "tags": [
+        "design"
+      ]
+    },
+    {
+      "kind": "skill",
+      "id": "write-tests",
+      "name": "Write Tests",
+      "description": "Add focused tests for a behavior change and prove they can fail.",
+      "icon": "WT",
+      "version": "1.0.0",
+      "author": "Code Penguin",
+      "tags": [
+        "testing"
+      ],
+      "instructions": "Add tests for the behavior the user names.\n1. Read the code under test and the nearest existing tests. Match their framework, helpers and naming.\n2. List the cases worth covering: the normal path, boundaries, invalid input and each bug being fixed.\n3. Test observable behavior, not private details. Avoid sleeps, network access and shared state.\n4. Run the targeted tests. For a bug fix, confirm the new test fails without the fix.\n5. Report which cases are covered and which you left out, with the reason."
+    },
+    {
+      "kind": "skill",
+      "id": "release-notes",
+      "name": "Release Notes",
+      "description": "Turn the changes since the last release into clear notes for users.",
+      "icon": "RN",
+      "version": "1.0.0",
+      "author": "Code Penguin",
+      "tags": [
+        "git",
+        "writing"
+      ],
+      "instructions": "Write release notes for the range the user names, or since the latest tag.\n1. Read the commit log and the relevant diffs. Do not rely on commit subjects alone.\n2. Group the changes as Added, Changed, Fixed and Removed. Leave out internal refactoring with no visible effect.\n3. Describe each change by what the user can now do or no longer needs to do, in one sentence.\n4. Put breaking changes first, with the migration step.\n5. Never invent a change. Mark anything you could not confirm from the code."
+    },
+    {
+      "kind": "skill",
+      "id": "explain-code",
+      "name": "Explain Code",
+      "description": "Explain how a piece of code works, with references to the source.",
+      "icon": "EX",
+      "version": "1.0.0",
+      "author": "Code Penguin",
+      "tags": [
+        "learning"
+      ],
+      "instructions": "Explain the code the user points to.\n1. Read it together with its callers and the types it uses before you answer.\n2. Start with its purpose in one or two sentences.\n3. Walk through the main path in execution order and cite file paths with line numbers.\n4. Name the non-obvious parts: invariants, error handling, concurrency and side effects.\n5. Separate what the code shows from what you infer. Do not change any files."
+    }
+  ]
+}

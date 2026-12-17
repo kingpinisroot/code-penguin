@@ -1,0 +1,24 @@
+{
+  "id": "arctic-obsidian",
+  "name": "Arctic Obsidian",
+  "appearance": "dark",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#0b0f12",
+    "surface": "#12171b",
+    "text": "#e9eff3",
+    "accent": "#5fe3c6"
+  },
+  "overrides": {
+    "sidebar": "#080b0d",
+    "raised": "#1a2126",
+    "overlay": "#1f272d",
+    "window-bg": "#121315",
+    "border": "#26323a",
+    "border-strong": "#3a4953",
+    "border-control": "#687984",
+    "text-muted": "#9aabb5",
+    "text-faint": "#6b7c86",
+    "accent-ink": "#04211b"
+  }
+}

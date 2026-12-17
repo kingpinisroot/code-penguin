@@ -1,0 +1,25 @@
+{
+  "id": "whiteout",
+  "name": "Whiteout",
+  "appearance": "light",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#f6f7fb",
+    "surface": "#ffffff",
+    "text": "#12141f",
+    "accent": "#5c3fb8"
+  },
+  "overrides": {
+    "sidebar": "#eceef6",
+    "raised": "#e6e8f4",
+    "overlay": "#ffffff",
+    "window-bg": "#f9fafd",
+    "border": "#d6d9e8",
+    "border-strong": "#adb2ca",
+    "border-control": "#777c95",
+    "text-muted": "#545a73",
+    "text-faint": "#70758e",
+    "accent-ink": "#ffffff",
+    "syntax-keyword": "#b02a55"
+  }
+}

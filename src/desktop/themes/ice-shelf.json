@@ -1,0 +1,24 @@
+{
+  "id": "ice-shelf",
+  "name": "Ice Shelf",
+  "appearance": "light",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#f6f8f9",
+    "surface": "#ffffff",
+    "text": "#0d1418",
+    "accent": "#007568"
+  },
+  "overrides": {
+    "sidebar": "#edf1f3",
+    "raised": "#e9eef1",
+    "overlay": "#ffffff",
+    "window-bg": "#fafbfc",
+    "border": "#d5dee3",
+    "border-strong": "#a9b8c0",
+    "border-control": "#74848e",
+    "text-muted": "#4e606b",
+    "text-faint": "#6e808b",
+    "accent-ink": "#ffffff"
+  }
+}

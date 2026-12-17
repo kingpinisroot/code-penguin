@@ -7,6 +7,7 @@ import { DEFAULT_DENY_PATHS } from "../sandbox/manager.js";
 import type { SandboxNetwork } from "../sandbox/index.js";
 import { DEFAULT_AGENT, readRuntimeSettings, type AgentSettings, type ProjectContext } from "../runtime/settings.js";
 import { resolveToolPath } from "../tools/fsutil.js";
+import { withFileLock } from "../util/fileLock.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
@@ -168,6 +169,7 @@ export interface TelemetryConfig {
 }
 
 export interface UiConfig {
+  /** Applied desktop theme ID, or "auto" for none. The desktop reads it from user configuration only. */
   theme?: string;
   verbose?: boolean;
   /** Whether Enter sends the message (false = Ctrl+Enter required) */
@@ -934,6 +936,19 @@ export async function saveUserConfig(
   await fsPromises.chmod(tmp, 0o600);
   await fsPromises.rename(tmp, file);
   return file;
+}
+
+/** Save the applied desktop theme (`ui.theme`); undefined clears it. Other user settings are kept. */
+export async function saveUserTheme(penguinHome: string, theme: string | undefined): Promise<void> {
+  await fsPromises.mkdir(penguinHome, { recursive: true });
+  await withFileLock(`${path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME)}.lock`, async () => {
+    const config = await readUserSettings(penguinHome);
+    const { theme: _previous, ...ui } = config.ui ?? {};
+    if (theme !== undefined) config.ui = { ...ui, theme };
+    else if (Object.keys(ui).length) config.ui = ui;
+    else delete config.ui;
+    await saveUserConfig(penguinHome, config);
+  });
 }
 
 export async function saveProjectConfig(
