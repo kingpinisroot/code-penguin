@@ -133,7 +133,19 @@ export function mountActivityPanel(options) {
   const toggle = $("activity-toggle");
   const empty = el("p", "Changes, helpers and sources will appear here as you work.", "muted");
   panel.append(empty);
+  const tab = $("tab-details");
+  let entries = 0;
+  function markRead() {
+    tab.classList.remove("has-updates");
+    tab.removeAttribute("aria-description");
+  }
   function layout() {
+    const count = (current?.agents.size ?? 0) + (current?.sources.size ?? 0) + Number(!changes.node.hidden);
+    if (count > entries && panel.hidden) {
+      tab.classList.add("has-updates");
+      tab.setAttribute("aria-description", "New chat details");
+    } else if (!count) markRead();
+    entries = count;
     toggle.hidden = !panel.querySelector(".panel-section:not([hidden])");
     empty.hidden = !toggle.hidden;
   }
@@ -226,6 +238,8 @@ export function mountActivityPanel(options) {
   function sync(id, activity, force = false) {
     if (owner === id && current === activity && !force) return;
     if (owner !== id) {
+      markRead();
+      entries = activity.agents.size + activity.sources.size + Number(!changes.node.hidden);
       chat.dismiss();
       more.ariaExpanded = "false";
       subagents.node.open = false;
@@ -269,7 +283,7 @@ export function mountActivityPanel(options) {
   }
 
   return {
-    sync, git, dismissOverlay: chat.dismiss,
+    sync, git, markRead, dismissOverlay: chat.dismiss,
     openAgent(id) {
       if (!owner || !current?.agents?.size) return false;
       const targetId = current.agents.has(id)

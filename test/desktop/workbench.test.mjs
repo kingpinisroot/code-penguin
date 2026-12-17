@@ -1447,7 +1447,11 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click("#menu");
     await until("!snapshot.visible");
     await click("#menu");
+    await until("q('#workbench').hidden && !snapshot.visible");
+    assert.ok(await evaluate("q('#workbench').hidden && !snapshot.visible"), "closing the sidebar leaves the workbench dismissed");
+    await click("#workbench-toggle");
     await until("snapshot.visible");
+    await until(exactBounds("show"));
     await evaluate(`q('#browser-url').value = 'localhost:5173'; q('#browser-toolbar').requestSubmit()`);
     await until(`q('#browser-url').value === 'http://localhost:5173/'`);
     await evaluate(`emitState({...snapshot, canGoBack:true, canGoForward:true, title:'Example'})`);
@@ -4690,8 +4694,10 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   await until('q("#draft-count").textContent==="3" && card("Old")');
   assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
-    ["tab-files", "tab-diffs", "tab-browser", "tab-review", "tab-sidechat", "tab-artifacts", "tab-drafts", "tab-details"]);
-  assert.ok(await evaluate('new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===1'), "tabs share one row");
+    ["tab-files", "tab-diffs", "tab-review", "tab-browser", "tab-artifacts", "tab-sidechat", "tab-drafts", "tab-details"]);
+  assert.ok(await evaluate(`q("#workbench").offsetWidth < 620 &&
+    new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===2`),
+    "tabs use two rows in a dock below 620 px");
   assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
   assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
   await evaluate('card("Tests").querySelector(".primary").click();q("#dialog textarea").value="Edited";q("#confirm").click()');
@@ -4935,6 +4941,11 @@ test("compact workbench keeps all eight named tabs, keyboard resizing and reduce
     await send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key });
   };
+  await key("ArrowLeft");
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 420);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 760, deviceScaleFactor: 1, mobile: false });
+  await until('innerWidth === 1280');
+  await evaluate('q("#workbench-splitter").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); q("#workbench-splitter").focus()');
   await key("ArrowLeft");
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
   assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify("penguin-workbench-width:" + projectId)})`), "464");
@@ -5635,9 +5646,10 @@ test("command palette groups fuzzy results, modes, keyboard navigation, recents 
   await evaluate('q(\'#command-modes [data-prefix="?"]\').click()');
   await until('q("#command-query").value === "?" && q("#command-modes [data-prefix=\\"?\\"]").ariaPressed === "true"');
   state = await palette();
-  assert.deepEqual(state.pressed, ["false", "false", "false", "true"]);
+  assert.deepEqual(state.pressed, ["false", "false", "false", "false", "false", "false", "false", "true"]);
   assert.deepEqual(state.groups.map(group => group.heading), ["Choose a mode or type its prefix"]);
-  assert.deepEqual(state.options.map(option => option.label), ["> Commands", "@ Files", "# Chats", "Keyboard shortcuts"]);
+  assert.deepEqual(state.options.map(option => option.label),
+    ["> Commands", "@ Files", "# Chats", "/ Skills", ": Settings", "! Runs", "~ Projects", "Keyboard shortcuts"]);
 
   await evaluate('q(\'#command-modes [data-prefix="#"]\').click()');
   await query("#hello");
@@ -5939,7 +5951,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await waitFor(() => evaluate('document.activeElement === q("#workbench-tabs button")'), "tab menu initial focus");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["files", "diffs", "browser", "review", "sidechat", "artifacts", "drafts", "details"]);
+    ["files", "diffs", "review", "browser", "artifacts", "sidechat", "drafts", "details"]);
   await evaluate('q("#workbench-tabs [data-pin=diffs]").click()');
   await until('q("#tab-diffs").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-diffs"');
   await waitFor(() => evaluate('document.activeElement?.dataset.pin === "diffs" && q("#workbench-tabs [data-pin=diffs]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=diffs]").ariaLabel === "Pin Diffs" && q("#workbench-tabs [data-pin=diffs]").title === "Pin Diffs"'), "pin control keeps focus and pressed state");
@@ -5968,7 +5980,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=diffs]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Diffs", "Pin Diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["diffs", "files", "browser", "review", "sidechat", "artifacts", "drafts", "details"]);
+    ["diffs", "files", "review", "browser", "artifacts", "sidechat", "drafts", "details"]);
   assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "true");
 });
 

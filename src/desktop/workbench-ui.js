@@ -26,7 +26,7 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate, browserHost }) {
+export function mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate, browserHost }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -35,6 +35,7 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
   const scrim = $("workbench-scrim");
   const main = document.querySelector("main");
   const sidebar = $("sidebar");
+  const shell = sidebar.closest(".shell");
   const notifications = document.querySelector(".notifications");
   const tabs = [...panel.querySelectorAll('.wb-top [role="tab"]')];
   const tabList = tabs[0].parentElement;
@@ -59,9 +60,12 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
   }
   function arrangeTabs() {
     // Keep every tab in the focus order, even when only the icons fit.
+    let group;
     for (const name of [...pinned, ...names.filter(name => !pinned.includes(name))]) {
       const tab = $("tab-" + name);
       tab.classList.toggle("pinned", pinned.includes(name));
+      tab.toggleAttribute("data-group-start", group !== tab.dataset.group);
+      group = tab.dataset.group;
       tabList.append(tab);
     }
     syncOverflow();
@@ -198,9 +202,22 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
     setOpen(true);
     $(`tab-${name}`).focus();
   }
-  let openedForDetails = false;
+  let openedForDetails = false, splitRequested = false;
+  const previousTab = () => recent.find(name => name !== "details") ?? "files";
+  function setSplit(enabled) {
+    splitRequested = enabled;
+    try {
+      if (project) localStorage.setItem("penguin-details-split:" + project.id, String(enabled));
+    } catch { /* Keep the choice in this window. */ }
+  }
+  $("details-back").onclick = () => reveal(previousTab());
+  $("details-split").onclick = () => {
+    setSplit(!splitRequested);
+    reveal(splitRequested ? previousTab() : "details");
+  };
   function closeDetails() {
-    const previous = recent.find(name => name !== "details") ?? "files";
+    const previous = previousTab();
+    if (panel.classList.contains("details-split")) setSplit(false);
     if (!openedForDetails) return reveal(previous);
     setOpen(false);
     active = previous;
@@ -276,43 +293,45 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
   // Leave native modal dialogs outside the inert background so they can stack.
   function syncOverlay() {
     const modal = !panel.hidden && (overlay.matches || fullscreen);
-    scrim.hidden = !modal || fullscreen || sheet.matches;
-    main.inert = sidebar.inert = modal;
-    // Keep alerts inside the active dialog's accessibility tree and Tab order.
-    const parent = modal ? panel : document.body;
-    if (notifications.parentElement !== parent) parent.append(notifications);
+    scrim.hidden = !modal || fullscreen;
+    if (modal && sidebar.classList.contains("open")) $("menu").click();
     if (modal) {
       panel.setAttribute("role", "dialog");
       panel.ariaModal = "true";
-      if (sidebar.classList.contains("open")) $("menu").click();
-      if ((!panel.contains(document.activeElement) || !document.activeElement.checkVisibility()) &&
-          !document.querySelector("dialog[open], :popover-open")) {
-        $("tab-" + active).focus({ preventScroll: true });
-      }
     } else {
       panel.removeAttribute("role");
       panel.removeAttribute("aria-modal");
     }
+    syncModalBackground();
+    if (modal && (!panel.contains(document.activeElement) || !document.activeElement.checkVisibility()) &&
+        !document.querySelector("dialog[open], :popover-open")) {
+      $("tab-" + active).focus({ preventScroll: true });
+    }
   }
   notifications.addEventListener("click", event => {
-    if (main.inert && event.target.closest("button")) syncOverlay();
+    if (!event.target.closest("button")) return;
+    if (panel.ariaModal === "true") syncOverlay();
+    else if (sidebar.ariaModal === "true" && !event.target.checkVisibility()) $("search").focus();
   });
-  panel.addEventListener("keydown", event => {
-    if (event.key !== "Tab" || event.defaultPrevented || !main.inert) return;
-    const stops = [...panel.querySelectorAll("button, input, select, textarea, a[href], summary, iframe, [contenteditable], [tabindex]")]
+  function trapFocus(event) {
+    if (event.key !== "Tab" || event.defaultPrevented || event.currentTarget.ariaModal !== "true") return;
+    const stops = [...event.currentTarget.querySelectorAll("button, input, select, textarea, a[href], summary, iframe, [contenteditable], [tabindex]")]
       .filter(node => (node.tabIndex >= 0 || (node.isContentEditable && !node.hasAttribute("tabindex"))) &&
         !node.matches(":disabled") && !node.closest("[inert]") && node.checkVisibility({ visibilityProperty: true }));
     if (document.activeElement === (event.shiftKey ? stops[0] : stops.at(-1))) {
       event.preventDefault();
       (event.shiftKey ? stops.at(-1) : stops[0]).focus();
     }
-  });
+  }
+  panel.addEventListener("keydown", trapFocus);
+  sidebar.addEventListener("keydown", trapFocus);
   window.addEventListener("resize", syncOverlay);
   scrim.onclick = () => setOpen(false);
 
   function setBrowserFullscreen(on) {
     fullscreen = Boolean(on);
     panel.classList.toggle("browser-fullscreen", fullscreen);
+    stageWidth.resize();
     syncOverlay();
     fullscreenButton.ariaPressed = String(fullscreen);
     fullscreenButton.title = fullscreenButton.ariaLabel = fullscreen ? "Exit full screen" : "Full screen browser";
@@ -339,20 +358,14 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
   function activate(name, explicit = true) {
     if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
     if (name !== "details") openedForDetails = false;
+    if (name === "details") splitRequested = false;
     if (name === browserTab) markBrowserPending(false);
     active = name;
     recent = [name, ...recent.filter(item => item !== name)].slice(0, 4);
     rememberTabs();
     if (fullscreen && name !== browserTab) setBrowserFullscreen(false);
-    for (const tab of tabs) {
-      const selected = tab.id === `tab-${name}`;
-      tab.ariaSelected = String(selected);
-      tab.tabIndex = selected ? 0 : -1;
-      if (selected) tab.scrollIntoView({ block: "nearest", inline: "nearest" });
-      $(tab.getAttribute("aria-controls")).hidden = !selected;
-    }
-    $("activity-toggle").ariaExpanded = String(name === "details");
-    sidechat.visible(name === "sidechat");
+    stageWidth.resize();
+    tabList.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     views[name]?.load();
     docs.activate(name);
     browser.layout();
@@ -380,6 +393,7 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
     else {
       if (tabMenu.matches(":popover-open")) tabMenu.hidePopover();
       if (fullscreen) setBrowserFullscreen(false);
+      delete panel.dataset.selected;
       sidechat.visible(false);
       views.files.release();
       browser.layout();
@@ -410,7 +424,60 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
       ordered[next].click();
     };
   });
-  const restoreWidth = installSplitter(panel, $("workbench-splitter"), main, browser.layout);
+  // Split needs 480 px for chat, 400 for the primary dock and 320 for Details
+  // after subtracting the sidebar (1480 px total with the default expanded sidebar).
+  const available = () => innerWidth - main.offsetLeft - 480;
+  const canSplit = () => innerWidth >= 1280 && available() >= 720;
+  function showStage(width) {
+    const splitAvailable = canSplit();
+    const split = splitRequested && splitAvailable && !fullscreen;
+    const details = active === "details" || split;
+    const selected = active;
+    panel.style.width = overlay.matches ? "" : (width + (split ? 320 : 0)) + "px";
+    panel.classList.toggle("details-split", split);
+    panel.classList.toggle("details-sheet", details && sheet.matches);
+    panel.dataset.mode = sheet.matches ? "sheet" : overlay.matches ? "drawer" : "dock";
+    $("details-split").hidden = !splitAvailable;
+    $("details-split").ariaPressed = String(split);
+    $("details-split").textContent = split ? "Unsplit" : "Split";
+    $("details-back").hidden = split || openedForDetails;
+    if (panel.hidden) return;
+    for (const tab of tabs) {
+      const current = tab.id === "tab-" + selected;
+      tab.ariaSelected = String(current);
+      tab.tabIndex = current ? 0 : -1;
+      $(tab.getAttribute("aria-controls")).hidden = !current && !(split && tab.id === "tab-details");
+    }
+    if (panel.contains(document.activeElement) && (document.activeElement.closest("[hidden]") ||
+        (panel.dataset.selected !== selected && document.activeElement.matches('[role="tab"]')))) {
+      $("tab-" + selected).focus({ preventScroll: true });
+    }
+    $("activity-toggle").ariaExpanded = String(details);
+    if (details) activity.markRead();
+    if (panel.dataset.selected !== selected) sidechat.visible(selected === "sidechat");
+    panel.dataset.selected = selected;
+    browser.layout();
+  }
+  const stageWidth = installSplitter(panel, $("workbench-splitter"), {
+    initial: 440, direction: -1, apply: showStage,
+    limits() {
+      const wide = innerWidth >= 1280;
+      const extra = splitRequested && canSplit() ? 320 : 0;
+      const min = extra ? 400 : wide ? 420 : 360;
+      const max = overlay.matches ? 420 : Math.min(wide ? 560 : 420, available() - extra);
+      return { min, max };
+    },
+  });
+  const sidebarWidth = installSplitter(sidebar, $("sidebar-splitter"), {
+    initial: 280, direction: 1, limits: () => ({ min: 248, max: 320 }),
+    apply(width) {
+      shell.style.setProperty("--sidebar-width", width + "px");
+      stageWidth.resize();
+    },
+  });
+  sidebarWidth.restore("penguin-sidebar-width");
+  window.addEventListener("resize", () => stageWidth.resize());
+  new ResizeObserver(() => stageWidth.resize()).observe(sidebar);
 
   // The pending node belongs to a single request. Closing a preview, refreshing
   // a list or switching projects detaches it, including nested folder requests.
@@ -740,15 +807,16 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
     get route() {
       // A turn diff is a snapshot. A reload would open the Git diff of its path instead.
       const view = views[active];
-      return panel.hidden ? {} : { workbenchTab: active, filePath: view?.kind === "turn" ? undefined : view?.path };
+      return panel.hidden ? {} : { workbenchTab: active, details: splitRequested || active === "details", filePath: view?.kind === "turn" ? undefined : view?.path };
     },
-    restore(name, path) {
+    restore(name, path, details) {
       suppressNavigation = true;
       try {
         if (!names.includes(name)) {
           if (!panel.hidden) setOpen(false);
           return;
         }
+        if (details !== undefined) splitRequested = details && name !== "details";
         active = name;
         setOpen(true);
         if (name === "files" || name === "diffs") {
@@ -764,8 +832,11 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
       project = next;
       if (!changed) return;
       closeQuickOpen();
-      restoreWidth(project?.id);
       restoreTabs();
+      splitRequested = false;
+      try { splitRequested = active !== "details" && localStorage.getItem("penguin-details-split:" + project?.id) === "true"; }
+      catch { /* Storage can be disabled. */ }
+      stageWidth.restore(project?.id && "penguin-workbench-width:" + project.id, "workbench-width");
       docs.project(next);
       review.reset();
       for (const view of Object.values(views)) view.reset();
@@ -794,63 +865,59 @@ export function mountWorkbench({ $, el, button, statePanel, icon, request, hljs,
   };
 }
 
-function installSplitter(panel, handle, main, layout) {
-  const defaultWidth = 440;
-  let preferred = defaultWidth, key;
+// Save only explicit edits. A smaller window must never replace a preferred width.
+function installSplitter(panel, handle, { initial, direction, limits, apply }) {
+  let preferred = initial, key, offset, startWidth;
   handle.title = "Drag to resize · Double-click to reset";
-  let offset = 0;
   function resize(value = preferred) {
-    // Leave a clickable strip of scrim, or reserve the chat's minimum width.
-    const max = overlay.matches ? innerWidth - 80 : innerWidth - main.offsetLeft - 430;
-    const min = Math.min(336, max);
+    const { min, max } = limits();
     const width = Math.round(Math.max(min, Math.min(max, value)));
-    panel.style.width = `${width}px`;
     handle.ariaValueMin = String(min);
     handle.ariaValueMax = String(max);
     handle.ariaValueNow = String(width);
-    layout();
+    apply(width);
   }
-  function save() {
-    preferred = Number(handle.ariaValueNow);
-    try { if (key) localStorage.setItem(key, String(preferred)); } catch { /* Keep this window's preference. */ }
+  function save(value = Number(handle.ariaValueNow)) {
+    preferred = value;
+    try { if (key) localStorage.setItem(key, String(preferred)); } catch { /* Storage is optional. */ }
   }
   handle.ondblclick = () => {
-    resize(defaultWidth);
-    save();
+    save(initial);
+    resize();
   };
-  handle.onpointerdown = (event) => {
+  handle.onpointerdown = event => {
     if (event.button !== 0) return;
-    offset = panel.getBoundingClientRect().left - event.clientX;
+    startWidth = Number(handle.ariaValueNow);
+    offset = startWidth - direction * event.clientX;
     handle.setPointerCapture(event.pointerId);
     panel.classList.add("resizing");
-    layout();
   };
-  handle.onpointermove = (event) => {
-    if (handle.hasPointerCapture(event.pointerId)) resize(innerWidth - event.clientX - offset);
+  handle.onpointermove = event => {
+    if (handle.hasPointerCapture(event.pointerId)) resize(direction * event.clientX + offset);
   };
   handle.onlostpointercapture = () => {
     panel.classList.remove("resizing");
-    save();
-    layout();
+    if (Number(handle.ariaValueNow) !== startWidth) save();
   };
-  handle.onkeydown = (event) => {
+  handle.onkeydown = event => {
     const width = Number(handle.ariaValueNow);
-    const next = { ArrowLeft: width + 24, ArrowRight: width - 24, Home: 0, End: innerWidth }[event.key];
+    const next = { ArrowLeft: width - 24 * direction, ArrowRight: width + 24 * direction, Home: 0, End: innerWidth }[event.key];
     if (next === undefined) return;
     event.preventDefault();
     resize(next);
-    save();
+    if (Number(handle.ariaValueNow) !== width) save();
   };
-  window.addEventListener("resize", () => resize());
-  resize();
-  return projectId => {
-    key = projectId && "penguin-workbench-width:" + projectId;
-    preferred = defaultWidth;
-    try {
-      const saved = key && Number(localStorage.getItem(key) ?? localStorage.getItem("workbench-width"));
-      if (Number.isFinite(saved) && saved > 0) preferred = saved;
-    } catch { /* Storage can be disabled. */ }
-    resize();
+  return {
+    resize,
+    restore(storageKey, legacyKey) {
+      key = storageKey;
+      preferred = initial;
+      try {
+        const saved = key && Number(localStorage.getItem(key) ?? (legacyKey && localStorage.getItem(legacyKey)));
+        if (Number.isFinite(saved) && saved > 0) preferred = saved;
+      } catch { /* Storage can be disabled. */ }
+      resize();
+    },
   };
 }
 

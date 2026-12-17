@@ -520,34 +520,50 @@ function saveView(id) {
   void request(viewEndpoint(id), "PUT", pending.value).catch(() => { /* Older servers still support hash links. */ });
 }
 
+function sessionInProject(project) {
+  const session = state.session;
+  return session && project && (!session.projectId || session.projectId === project.id) ? session : null;
+}
+
 function updateRoute(push = false) {
   if (!state.boot) return;
   const project = activeProject();
-  const sessionInProject = state.session && project && (!state.session.projectId || state.session.projectId === project.id) ? state.session : null;
-  const { workbenchTab, filePath } = workbench.route;
+  const session = sessionInProject(project);
+  const { workbenchTab, filePath, details } = workbench.route;
   const section = selectedSection();
-  $("breadcrumb-project").textContent = project?.name || "Projects";
-  $("breadcrumb-project").title = "Choose project · " + (project?.name ?? "Projects");
+  $("breadcrumb-project").textContent = displayText(project?.name) || "Projects";
+  $("breadcrumb-project").title = "Choose project · " + $("breadcrumb-project").textContent;
   $("breadcrumb-area").textContent = document.querySelector(`[data-view="${state.view}"] span:last-of-type`)?.textContent ??
     $(state.view + "-title")?.textContent ?? "Chat";
   const leaf = $("breadcrumb");
-  leaf.textContent = state.view === "chat" ? displayText(sessionInProject?.title) :
+  leaf.textContent = state.view === "chat" ? displayText(session?.title) :
     state.view === "settings" ? (section?.textContent?.trim() ?? "") : "";
   leaf.title = leaf.textContent;
   leaf.hidden = !leaf.textContent;
   const tab = $("breadcrumb-tab");
   tab.hidden = !workbenchTab;
   const tabLabel = workbenchTab ? ($("tab-" + workbenchTab)?.ariaLabel ?? $("tab-" + workbenchTab)?.getAttribute("aria-label")) : "";
-  tab.textContent = workbenchTab ? [tabLabel, filePath].filter(Boolean).join(" › ") : "";
+  const stage = $("breadcrumb-stage");
+  if (stage.dataset.tab !== (workbenchTab || "")) {
+    stage.dataset.tab = workbenchTab || "";
+    stage.title = stage.ariaLabel = tabLabel;
+    stage.replaceChildren(el("span", tabLabel));
+    if (workbenchTab) stage.append($("tab-" + workbenchTab).querySelector("svg").cloneNode(true));
+  }
+  $("breadcrumb-file").hidden = !filePath;
+  $("breadcrumb-file").textContent = filePath ? " › " + filePath : "";
+  $("breadcrumb-file").title = filePath || "";
   tab.title = tab.textContent;
   if (!routeReady || restoringRoute || routeSaveHold || (state.operation && state.session?.projectId && project?.id !== state.session.projectId)) return;
 
-  const value = { view: state.view, chatId: sessionInProject?.id ?? null, settingsSection: section?.dataset?.settings ?? null,
+  const value = { view: state.view, chatId: session?.id ?? null, settingsSection: section?.dataset?.settings ?? null,
     workbenchTab: workbenchTab ?? null, filePath: filePath ?? null };
   const params = new URLSearchParams();
   if (value.chatId) params.set("chatId", value.chatId);
   if (state.view === "settings") params.set("settingsSection", value.settingsSection);
   if (workbenchTab) params.set("workbenchTab", workbenchTab);
+  if (details) params.set("details", "open");
+  if (state.view === "settings" && settingsAnchor?.section === value.settingsSection) params.set("anchor", settingsAnchor.anchor);
   if (filePath) params.set("filePath", filePath);
   if (params.size && project) params.set("projectId", project.id);
   const hash = "#" + state.view + (params.size ? "?" + params : "");
@@ -573,10 +589,15 @@ function hashRoute() {
     chatId: params.get("chatId") || (name === "chat" ? detail : null),
     settingsSection: params.get("settingsSection") || (name === "settings" ? detail : null),
     anchor: params.get("anchor") || (name === "settings" && parts.length > 1 ? parts[1] : null),
+    details: params.has("details") ? params.get("details") === "open" : undefined,
     workbenchTab: params.get("workbenchTab") || (name === "workbench" ? detail : null),
     filePath: params.get("filePath") || (name === "workbench" && parts.length > 1 ? parts.slice(1).join("/") : null),
   };
 }
+
+const routeChatId = /^[a-z0-9][a-z0-9-]{0,127}$/i;
+const routeSection = /^[a-z][a-z0-9-]{0,47}$/;
+const routeAnchor = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
 function safeRouteFilePath(value) {
   if (typeof value !== "string" || !value || value.length > 1024 || /[\x00-\x1f\x7f]/.test(value)) return null;
@@ -599,7 +620,7 @@ async function restoreRoute(route, { restoreWorkbench = true, keepWorkbenchWhenM
     }
     if (generation !== routeGeneration) return;
     const projectId = activeProject()?.id;
-    if (route.chatId && /^[a-z0-9][a-z0-9-]{0,127}$/i.test(route.chatId) &&
+    if (route.chatId && routeChatId.test(route.chatId) &&
         (route.chatId !== state.session?.id || (state.session?.projectId && state.session.projectId !== projectId))) {
       const session = await openSession(route.chatId, undefined, {
         expectedProjectId: projectId, fromRoute: true,
@@ -609,17 +630,17 @@ async function restoreRoute(route, { restoreWorkbench = true, keepWorkbenchWhenM
       if (!session) return;
     } else if (route.view === "chat" && !route.chatId && state.session && !navigationLocked()) resetChat();
     if (generation !== routeGeneration) return;
+    const view = $(route.view)?.classList.contains("view") ? route.view : "chat";
+    if (view !== state.view) show(view, { push: false, cancelRestore: false });
     if (route.settingsSection) {
-      const anchor = typeof route.anchor === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(route.anchor) ? route.anchor : undefined;
+      const anchor = typeof route.anchor === "string" && routeAnchor.test(route.anchor) ? route.anchor : undefined;
       selectSettings(route.settingsSection, anchor, { restoring: true });
     }
     if (restoreWorkbench) {
       const filePath = safeRouteFilePath(route.filePath);
-      const tab = route.workbenchTab ?? (filePath ? "files" : null);
-      if (tab || !keepWorkbenchWhenMissing) workbench.restore(tab, filePath);
+      const tab = route.workbenchTab ?? (filePath ? "files" : route.details ? "details" : null);
+      if (tab || !keepWorkbenchWhenMissing || route.details === false) workbench.restore(tab, filePath, route.details);
     }
-    const view = $(route.view)?.classList.contains("view") ? route.view : "chat";
-    if (view !== state.view) show(view, { push: false, cancelRestore: false });
   } catch (error) { notice(error.message); }
   finally {
     if (generation === routeGeneration) {
@@ -639,6 +660,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   void loadCapabilities();
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
   if (cancelRestore) workbench.dismissOverlay({ navigate: false });
+  closeSidebar();
   for (const nav of document.querySelectorAll("[data-view]")) {
     if (nav.dataset.view === name) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
@@ -655,8 +677,6 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   $("chat-actions").open = false;
   $("project-picker").open = false;
   $("model-picker").open = false;
-  $("sidebar").classList.remove("open");
-  $("menu").setAttribute("aria-expanded", "false");
   if (name === "agents") {
     renderAgents();
     if (!state.busy) void loadAgents();
@@ -1239,9 +1259,32 @@ function rowFocus(list, attribute) {
   };
 }
 
+function runFailed(outcome) {
+  return outcome?.error || ["Run failed", "Run interrupted", "Cancelled"].includes(outcome?.status);
+}
+
+function sessionStatus(item) {
+  const running = runFor(item.id);
+  if (running?.pendingApprovals) return "approval";
+  if (running) return "running";
+  const outcome = outcomes.get(item.id);
+  if (runFailed(outcome)) return "error";
+  if (!item.unread) return "";
+  return outcome?.status === "Completed" ? "done" : "unread";
+}
+
+function updateBeacon() {
+  const approval = Number($("approval-count").textContent) || [...runs.values()].some(view => view.pendingApprovals);
+  const failed = currentView.error || [...runs.values()].some(view => view.error) || [...outcomes.values()].some(runFailed);
+  const running = runs.size || Number($("run-count").textContent);
+  shell.querySelector(".titlebar").dataset.beacon = approval ? "approval" : failed ? "error" : running ? "running" : "idle";
+}
+
 function renderSessions() {
   const scrollTop = $("sessions").scrollTop;
-  const hadFocus = $("sessions").contains(document.activeElement);
+  const focused = document.activeElement;
+  const hadFocus = $("sessions").contains(focused);
+  const focusedGroup = focused?.closest(".session-group")?.dataset.group;
   const restore = rowFocus($("sessions"), "data-session-id");
   hideSessionPreview();
   const { query, pinned, unread, archived } = chatFilters();
@@ -1252,44 +1295,86 @@ function renderSessions() {
     if (sidebarMatches) return sidebarMatches.has(item.id);
     const text = [item.title, item.id, ...(item.tags ?? []), item.preview?.firstPrompt, item.preview?.lastMessage].join(" ").toLowerCase();
     return words.every(word => text.includes(word));
-  })
-    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
-  $("sessions").replaceChildren(...items.map((item) => {
+  });
+  const groups = new Map(["Needs you", "Running", "Unread", "Pinned", "Today", "Yesterday", "Earlier", "Archived"]
+    .map(name => [name, []]));
+  const now = Date.now();
+  const day = new Date(now);
+  const today = day.setHours(0, 0, 0, 0);
+  const yesterday = day.setDate(day.getDate() - 1);
+  for (const item of items) {
+    const status = sessionStatus(item);
+    const updated = Date.parse(item.updatedAt);
+    const name = archived ? "Archived" : status === "approval" ? "Needs you" : status === "running" ? "Running"
+      : item.unread ? "Unread" : item.pinned ? "Pinned" : updated >= today ? "Today" : updated >= yesterday ? "Yesterday" : "Earlier";
     const row = el("div", undefined, "session-row");
     row.dataset.sessionId = item.id;
     const open = button("", () => {
       rememberSearch();
       void openSession(item.id);
     }, "session");
-    open.append(el("span", displayText(item.title || "New chat")), el("small", new Date(item.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })));
+    const minutes = Math.max(0, Math.floor((now - updated) / 60000));
+    const time = el("small", !Number.isFinite(updated) ? "—" : minutes < 1 ? "now" : minutes < 60 ? minutes + "m" : minutes < 1440 ?
+      Math.floor(minutes / 60) + "h" : Math.floor(minutes / 1440) + "d");
+    if (Number.isFinite(updated)) time.title = new Date(updated).toLocaleString();
+    open.append(el("span", displayText(item.title || "New chat")), time);
     if (item.pinned) open.prepend(icon("pin"));
-    if (item.unread) {
-      row.classList.add("unread");
-      open.setAttribute("aria-label", "Unread · " + displayText(item.title || "New chat"));
+    if (status) {
+      row.dataset.status = status;
+      const label = { approval: "Approval needed", running: "Running", unread: "Unread", error: "Run failed or stopped", done: "Completed · Unread" };
+      open.setAttribute("aria-label", label[status] + " · " + displayText(item.title || "New chat"));
     }
+    if (status === "unread") row.classList.add("unread");
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
     if (item.parentSessionId) open.prepend(icon("fork"));
     open.addEventListener("mouseenter", () => showSessionPreview(open, item));
     open.addEventListener("mouseleave", hideSessionPreview);
     open.addEventListener("focus", () => showSessionPreview(open, item));
     open.addEventListener("blur", hideSessionPreview);
-    const running = runFor(item.id);
     open.disabled = navigationLocked();
-    if (running?.pendingApprovals) {
-      open.lastElementChild.textContent = "Approval needed";
-      row.classList.add("awaiting");
-    }
-    if (running) row.classList.add("running");
+    if (status === "approval") row.classList.add("awaiting");
+    if (status === "approval" || status === "running") row.classList.add("running");
     row.append(open, sessionMenu(item));
-    return row;
-  }));
+    groups.get(name).push(row);
+  }
+  const previous = new Map([...$("sessions").querySelectorAll(".session-group")].map(group => [group.dataset.group, group]));
+  const sections = [];
+  for (const [name, rows] of groups) {
+    if (!rows.length) continue;
+    const group = el("details", undefined, "session-group");
+    group.dataset.group = name;
+    group.open = Boolean(query || pinned || unread || archived || name === "Needs you" || name === "Running"
+      || (previous.get(name)?.open ?? name !== "Earlier"));
+    group.toggleAttribute("data-expanded", Boolean(previous.get(name)?.hasAttribute("data-expanded")));
+    const heading = el("summary", name);
+    heading.append(el("small", rows.length));
+    group.append(heading, ...rows);
+    if (name === "Unread" && rows.length > 5 && !query && !unread && !previous.get(name)?.hasAttribute("data-expanded")) {
+      const extra = rows.slice(5);
+      for (const row of extra) row.hidden = true;
+      const more = button("+" + extra.length + " more", () => {
+        group.setAttribute("data-expanded", "");
+        for (const row of extra) row.hidden = false;
+        more.remove();
+        extra[0].querySelector(".session").focus();
+      }, "quiet-button show-all");
+      group.append(more);
+    }
+    sections.push(group);
+  }
+  $("sessions").replaceChildren(...sections);
+  updateBeacon();
   if (state.moreThreads) $("sessions").append(button("Browse all chats…", threads.picker, "quiet-button"));
   if (!items.length) $("sessions").append(el("p", query || pinned || unread || archived ? "No matching chats." : "No conversations yet.", "muted"));
   const selected = state.sessions.find(item => item.id === state.session?.id) ?? state.session;
   if (selected) renderChatMenu($("chat-actions").querySelector(".action-menu"), selected, true);
   syncSessionControls(state.busy || state.operation, navigationLocked());
   restore();
-  if (hadFocus && document.activeElement === document.body) $("sessions").focus({ preventScroll: true });
+  if (hadFocus && document.activeElement === document.body) {
+    const group = sections.find(section => section.dataset.group === focusedGroup);
+    const more = focused.matches(".show-all") && group?.querySelector(".show-all");
+    (more || group?.querySelector("summary") || $("sessions")).focus({ preventScroll: true });
+  }
   $("sessions").scrollTop = scrollTop;
 }
 
@@ -2624,6 +2709,7 @@ function updateRunCount(id, count) {
   const counter = $(id);
   if (counter.textContent === String(count)) return;
   counter.textContent = count;
+  updateBeacon();
   $("run-announcement").textContent = "Running conversations · " + $("run-count").textContent +
     ". Pending approvals · " + $("approval-count").textContent + ".";
 }
@@ -3305,12 +3391,14 @@ function renderIntegrationsOverview() {
   if (!state.boot) return;
   const statuses = integrationModel()?.statuses ?? integrationStatusOrder;
   const totals = { total: 0, active: 0 };
+  let attention = false;
   for (const meta of integrationKinds) {
     const group = integrationGroupFor(meta.key);
     const counts = group.counts ?? {};
     const active = counts.active ?? 0;
     totals.total += group.total ?? 0;
     totals.active += active;
+    attention ||= ["needs-trust", "permission-required", "needs-setup", "unavailable"].some(status => counts[status]);
     for (const node of document.querySelectorAll(`[data-integration-count="${meta.key}"]`)) {
       node.textContent = group.total ? `${active}/${group.total}` : "";
       node.title = group.total ? `${active} active of ${group.total} ${meta.label.toLowerCase()}` : `No ${meta.label.toLowerCase()} configured`;
@@ -3330,6 +3418,9 @@ function renderIntegrationsOverview() {
       }
     }
   }
+  const dot = $("integration-status");
+  dot.dataset.state = attention ? "attention" : totals.active ? "active" : "off";
+  dot.title = dot.ariaLabel = (attention ? "Needs attention · " : "") + totals.active + " active of " + totals.total + " configured";
   const summary = $("settings-integrations-summary");
   if (summary) {
     summary.textContent = totals.total
@@ -3465,6 +3556,8 @@ function paletteCommands() {
   if (!$("new").disabled) add("new", "New chat", () => newChat(true), shortcut("newChat"), "new-chat");
   if (!$("thread-picker-open").disabled) add("browse", "Browse chats", threads.picker, "Search and filter", "archive");
   add("keys", "Keyboard shortcuts", showShortcuts, "?");
+  add("toggle-stage", "Toggle workbench", () => $("workbench-toggle").click(), "Layout", "workbench");
+  add("toggle-sidebar", "Toggle sidebar", () => $("menu").click(), "Layout", "panel");
   if (state.view === "chat") add("detail", "Cycle transcript detail · " + transcriptDetail, cycleDetailLevel, shortcut("detail"), "details");
   for (const view of document.querySelectorAll("main > .view")) {
     const nav = document.querySelector('[data-view="' + view.id + '"]');
@@ -3506,14 +3599,14 @@ function paletteHit(kind, item, commands) {
       sublabel: sublabel || displayText(item.sublabel), symbol: paletteSymbol(item, "chat"),
       run: () => insertComposerCommand(name) };
   }
-  if (kind === "threads" && /^[a-z0-9][a-z0-9-]{0,127}$/i.test(chatId ?? "")) {
+  if (kind === "threads" && routeChatId.test(chatId ?? "")) {
     return { id: "chat:" + chatId, kind: "chat", chatId, label, sublabel, symbol: paletteSymbol(item, "chat") };
   }
   if (kind === "files" && typeof filePath === "string" && filePath) {
     return { id: "file:" + filePath, kind: "file", filePath, label, sublabel, symbol: paletteSymbol(item, "file") };
   }
-  if (kind === "settings" && typeof settingsSection === "string" && /^[a-z][a-z0-9-]{0,47}$/.test(settingsSection)) {
-    const safeAnchor = typeof anchor === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(anchor) ? anchor : null;
+  if (kind === "settings" && typeof settingsSection === "string" && routeSection.test(settingsSection)) {
+    const safeAnchor = typeof anchor === "string" && routeAnchor.test(anchor) ? anchor : null;
     const id = "action:settings:" + settingsSection + (safeAnchor ? ":" + safeAnchor : "");
     return { id, kind: "settings", settingsSection, anchor: safeAnchor, label, sublabel,
       symbol: paletteSymbol(item, "gear"), run() {
@@ -3569,13 +3662,12 @@ function mountCommandPalette() {
     const symbol = typeof entry.symbol === "string" && /^[a-z0-9-]+$/.test(entry.symbol) ? entry.symbol : null;
     if (id.startsWith("chat:") || entry.kind === "chat") {
       const chatId = id.startsWith("chat:") ? id.slice(5) : (typeof entry.chatId === "string" ? entry.chatId : "");
-      if (!/^[a-z0-9][a-z0-9-]{0,127}$/i.test(chatId)) return null;
+      if (!routeChatId.test(chatId)) return null;
       return { id: "chat:" + chatId, kind: "chat", chatId, label, sublabel: "", symbol: symbol ?? "chat" };
     }
     if (id.startsWith("file:") || entry.kind === "file") {
-      const filePath = typeof entry.filePath === "string" ? entry.filePath : id.slice(5);
-      if (!filePath || filePath.length > 1024 || /^([/\\]|[A-Za-z]:)/.test(filePath) ||
-          filePath.split(/[\\/]/).some(part => part === "." || part === "..")) return null;
+      const filePath = safeRouteFilePath(typeof entry.filePath === "string" ? entry.filePath : id.slice(5));
+      if (!filePath) return null;
       return { id: "file:" + filePath, kind: "file", filePath, label, sublabel, symbol: symbol ?? "file" };
     }
     if (entry.kind === "command" || id.startsWith("action:/")) {
@@ -3588,8 +3680,8 @@ function mountCommandPalette() {
       const parsed = typeof entry.settingsSection === "string" ? [entry.settingsSection, entry.anchor ?? ""]
         : id.slice("action:settings:".length).split(":");
       const [section, anchor] = parsed;
-      if (!/^[a-z][a-z0-9-]{0,47}$/.test(section ?? "")) return null;
-      const safeAnchor = typeof anchor === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(anchor) ? anchor : null;
+      if (!routeSection.test(section ?? "")) return null;
+      const safeAnchor = typeof anchor === "string" && routeAnchor.test(anchor) ? anchor : null;
       return { id: "action:settings:" + section + (safeAnchor ? ":" + safeAnchor : ""), kind: "settings",
         settingsSection: section, anchor: safeAnchor, label, sublabel, symbol: symbol ?? "gear",
         run() {
@@ -3625,7 +3717,7 @@ function mountCommandPalette() {
         return { id, kind: "workbench", label, sublabel, symbol: symbol ?? "workbench",
           run: () => workbench.reveal(name) };
       }
-      if (/^[a-z][a-z0-9-]{0,47}$/.test(action) && $(action)?.matches("main > .view")) {
+      if (routeSection.test(action) && $(action)?.matches("main > .view")) {
         if (document.querySelector('[data-view="' + action + '"]')?.disabled) return null;
         return { id, kind: "view", view: action, label, sublabel, symbol: symbol ?? "right",
           run: () => show(action) };
@@ -3633,12 +3725,104 @@ function mountCommandPalette() {
     }
     return null;
   }
-  function choose(item) {
+  function projects() {
+    const rows = (state.boot?.projects ?? []).filter(project => project.active || (state.boot.native && !navigationLocked())).map(project => ({
+      id: "project:" + project.id, kind: "project", label: displayText(project.name), symbol: "folder",
+      sublabel: project.active ? "Current project" : displayText(project.workspace),
+      run: () => {
+        if (project.active) return show("chat");
+        void changeProject("/api/projects/active", "PUT", { id: project.id }).catch(error => notice(error.message));
+      },
+    }));
+    if (!$("add-project").disabled) rows.push({ id: "action:add-project", label: "New project…", symbol: "folder", run: () => $("add-project").click() });
+    if (activeProject()) rows.push({ id: "action:trust", label: "Review project trust", symbol: "shield", run: manageTrust });
+    return rows;
+  }
+  function liveActions() {
+    return [
+      ...inboxItems.map(item => ({ id: "approval:" + item.id, label: "Approval · " + displayText(item.tool),
+        sublabel: runTitle(item), symbol: "shield", run: () => focusRun({ ...item, approvalId: item.id }) })),
+      ...runSummaries.map(run => ({ id: "run:" + run.id, label: runTitle(run),
+        sublabel: runPhase(run), symbol: "usage", run: () => focusRun(run) })),
+      { id: "action:inbox", label: "Approval inbox", symbol: "shield", run: () => $("approval-inbox-open").click() },
+      { id: "action:cockpit", label: "Running conversations", symbol: "usage", run: () => {
+        workbench.dismissOverlay();
+        $("run-cockpit-open").click();
+      } },
+    ];
+  }
+  function context() {
+    const scope = $("command-scope");
+    scope.replaceChildren();
+    function segment(label, prefix) {
+      if (!label) return;
+      if (scope.childElementCount) scope.append("›");
+      scope.append(button(label, () => setQuery(prefix), "quiet-button"));
+    }
+    const project = activeProject();
+    segment(displayText(project?.name) || "Projects", "~");
+    segment(state.view === "chat" ? displayText(sessionInProject(project)?.title) || "Chats" : $("breadcrumb-area").textContent,
+      state.view === "settings" ? ":" : state.view === "chat" ? "#" : ">");
+    segment($("breadcrumb-stage").textContent, ">Workbench");
+    segment(displayText(workbench.route.filePath), "@");
+  }
+  async function copyLink(item) {
+    const id = item.id;
+    const params = new URLSearchParams();
+    const noLink = () => { status.textContent = "No link for this item."; };
+    if (typeof id !== "string") return noLink();
+    const project = activeProject();
+    const projectId = id.startsWith("project:") ? id.slice(8) : project?.id;
+    if (projectId !== undefined) {
+      if (typeof projectId !== "string" || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(projectId)) return noLink();
+      params.set("projectId", projectId);
+    }
+    let view = "chat";
+    if (id.startsWith("chat:")) {
+      const chatId = id.slice(5);
+      if (!routeChatId.test(chatId)) return noLink();
+      params.set("chatId", chatId);
+    } else if (id.startsWith("file:") || id.startsWith("action:tab-")) {
+      const chatId = sessionInProject(project)?.id;
+      if (chatId !== undefined) {
+        if (typeof chatId !== "string" || !routeChatId.test(chatId)) return noLink();
+        params.set("chatId", chatId);
+      }
+      const tab = id.startsWith("file:") ? "files" : id.slice(11);
+      if (!$("tab-" + tab)?.matches('.wb-top [role="tab"]')) return noLink();
+      params.set("workbenchTab", tab);
+      if (tab === "details") params.set("details", "open");
+      if (id.startsWith("file:")) {
+        const path = safeRouteFilePath(id.slice(5));
+        if (!path) return noLink();
+        params.set("filePath", path);
+      }
+    } else if (id.startsWith("action:settings:")) {
+      view = "settings";
+      const [, , section, anchor, extra] = id.split(":");
+      if (!routeSection.test(section) || (anchor !== undefined && !routeAnchor.test(anchor)) || extra !== undefined) return noLink();
+      params.set("settingsSection", section);
+      if (anchor) params.set("anchor", anchor);
+    } else if (id.startsWith("action:") && $(id.slice(7))?.matches("main > .view")) view = id.slice(7);
+    else if (!id.startsWith("project:")) return noLink();
+    const link = "#" + view + (params.size ? "?" + params : "");
+    try {
+      if (window.penguinDesktop?.copyCode) await window.penguinDesktop.copyCode(link);
+      else await navigator.clipboard.writeText(link);
+      status.textContent = "Link copied.";
+    } catch { status.textContent = "Could not copy the link."; }
+  }
+  function choose(item, secondary = false) {
     if (!item) return;
     if (item.prefix) return setQuery(item.prefix);
-    const { id, label } = item;
-    saveRecent(storageKey(), [recentRecord(item), ...recentItems(storageKey()).filter(entry => entry?.id !== id)]);
+    const { id } = item;
+    if (!/^(run|approval):/.test(id)) {
+      const record = item.kind === "project" ? { id, label: item.label } : recentRecord(item);
+      saveRecent(storageKey(), [record, ...recentItems(storageKey()).filter(entry => entry?.id !== id)]);
+    }
     dialog.close();
+    if (secondary && id.startsWith("chat:")) return threads.manage(id.slice(5));
+    if (secondary && id.startsWith("file:")) return workbench.openFile(id.slice(5), true);
     if (item.run) item.run();
     else if (id.startsWith("file:")) workbench.openFile(id.slice(5));
     else if (id.startsWith("chat:")) void openSession(id.slice(5));
@@ -3709,27 +3893,37 @@ function mountCommandPalette() {
     for (const mode of modes) mode.ariaPressed = String(prefix === mode.dataset.prefix);
     const rank = rows => rankedMatches(rows, query, item => [item.label, item.sublabel]);
     const groups = [];
+    if (prefix === "~" || prefix === "!") {
+      results.ariaBusy = "false";
+      return render([[prefix === "~" ? "Projects" : "Runs and approvals", rank(prefix === "~" ? projects() : liveActions())]], query);
+    }
     if (prefix === "?") {
-      const help = modes.slice(0, 3).map(mode => ({ id: mode.dataset.prefix, prefix: mode.dataset.prefix,
-        label: mode.dataset.prefix + " " + mode.textContent.trim().replace(/^[>@#?]\s*/, ""), symbol: "search" }));
+      const help = modes.filter(mode => mode.dataset.prefix !== "?").map(mode => ({
+        id: mode.dataset.prefix, prefix: mode.dataset.prefix, label: mode.textContent.trim(), symbol: "search" }));
       help.push({ id: "action:keys", label: "Keyboard shortcuts", symbol: "right", run: showShortcuts });
       results.ariaBusy = "false";
       return render([["Choose a mode or type its prefix", rank(help)]], query);
     }
     const commands = paletteCommands();
-    const chats = state.sessions.filter(item => !item.archived).map(item => ({ id: "chat:" + item.id,
-      kind: "chat", chatId: item.id, label: displayText(item.title || "New chat"), symbol: "chat",
-      sublabel: displayText(item.tags?.join(" · ")) }));
+    const chats = state.sessions.filter(item => !item.archived).map(item => {
+      const status = sessionStatus(item);
+      return { id: "chat:" + item.id, kind: "chat", chatId: item.id, label: displayText(item.title || "New chat"),
+        symbol: "chat", sublabel: displayText(item.tags?.join(" · ")), status,
+        statusLabel: { running: "Running", approval: "Approval", unread: "Unread", error: "Failed", done: "Completed" }[status] };
+    });
     if (!prefix && !query) {
-      const available = new Map([...commands, ...chats].map(item => [item.id, item]));
+      const available = new Map([...commands, ...chats, ...projects(), ...liveActions()].map(item => [item.id, item]));
       const recent = storedRecents().map(entry => available.get(entry?.id) ?? recentPaletteItem(entry)).filter(Boolean);
       groups.push(["Recent", recent]);
     }
     const actions = rank(commands);
+    if (prefix === "/") groups.push(["Skills and commands", actions.filter(item => item.id.startsWith("action:/"))]);
+    if (prefix === ":") groups.push(["Settings", actions.filter(item => item.id.startsWith("action:settings:"))]);
     if (!prefix || prefix === ">") groups.push(["Commands", prefix ? actions : actions.slice(0, 6)]);
     if (!prefix || prefix === "#") groups.push(["Chats", rank(chats).slice(0, prefix ? 40 : 6)]);
     const projectId = activeProject()?.id;
-    const load = projectId && (query || prefix === "#" || prefix === ">");
+    const kinds = { "@": "files", "#": "threads", ">": "commands", "/": "commands,integrations", ":": "settings" };
+    const load = projectId && (query || (prefix && prefix !== "@"));
     render(groups, query, load ? "Searching…" : prefix === "@" ? "Type a file name or path." : "");
     results.ariaBusy = String(Boolean(load));
     if (!load) return;
@@ -3737,16 +3931,17 @@ function mountCommandPalette() {
     const { signal } = controller;
     timer = setTimeout(async () => {
       const params = new URLSearchParams({ q: query, projectId, limit: prefix ? 40 : 10 });
-      if (prefix) params.set("kinds", { "@": "files", "#": "threads", ">": "commands" }[prefix]);
+      if (prefix) params.set("kinds", kinds[prefix]);
       const search = () => request("/api/search?" + params, "GET", undefined, false, signal);
       try {
         const data = await search();
         if (signal.aborted || projectId !== activeProject()?.id) return;
         const headings = { files: "Files", threads: "Chats", commands: "Commands", settings: "Settings", integrations: "Integrations" };
         for (const group of data.groups) {
-          const heading = headings[group.kind];
+          const heading = prefix === "/" ? "Skills and commands" : headings[group.kind];
           if (!heading || group.error) continue;
           let items = group.items.map(item => paletteHit(group.kind, item, commands)).filter(Boolean);
+          if (prefix === "/" && group.kind === "integrations") items = items.filter(item => item.view === "skills");
           // The file index matches whole terms. For abbreviations, ask for a
           // bounded set of candidates, then require the letters in order.
           if (prefix === "@" && !items.length && query.length > 1 && !/[\s/\\]/.test(query)) {
@@ -3783,7 +3978,15 @@ function mountCommandPalette() {
     if (event.isComposing || event.keyCode === 229) return;
     const next = { ArrowDown: selected + 1, ArrowUp: selected - 1 }[event.key];
     if (next !== undefined) { event.preventDefault(); select(next); }
-    if (event.key === "Enter") { event.preventDefault(); if (!event.repeat) choose(options[selected]?.item); }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (!event.repeat) choose(options[selected]?.item, event.ctrlKey || event.metaKey);
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" &&
+        input.selectionStart === input.selectionEnd && options[selected]) {
+      event.preventDefault();
+      void copyLink(options[selected].item);
+    }
   };
   dialog.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
@@ -3804,20 +4007,21 @@ function mountCommandPalette() {
   };
   dialog.onclose = () => { if (!dialog.open) { cancel(); results.ariaBusy = "false"; } };
   for (const mode of modes) mode.onclick = () => {
-    const value = input.value.replace(/^[>@#?]/, "");
+    const value = input.value.slice(modes.some(item => input.value.startsWith(item.dataset.prefix)) ? 1 : 0);
     setQuery((mode.ariaPressed === "true" ? "" : mode.dataset.prefix) + value);
   };
   $("command-close").onclick = () => dialog.close();
   refreshCommandPalette = () => { if (dialog.open && input.value === "") update(); };
-  function open() {
+  function open(prefix) {
     workbench.exitBrowserFullscreen();
     hideSessionPreview();
     const fromSidebar = document.activeElement === $("search") || document.activeElement === $("command-open");
     workbench.activity.dismissOverlay();
     dialog.showModal();
-    setQuery(fromSidebar && $("search").value ? "#" + $("search").value : "");
+    context();
+    setQuery(prefix ?? (fromSidebar && $("search").value ? "#" + $("search").value : ""));
   }
-  $("command-open").onclick = open;
+  $("command-open").onclick = () => open();
   $("command-open").setAttribute("aria-keyshortcuts", ariaShortcut("search"));
   $("command-open").title = "Command palette (" + shortcut("search") + ")";
   return open;
@@ -5235,8 +5439,14 @@ function importNote() {
 }
 
 const renderAppearance = mountAppearance({ $, state, request });
-const { find: refreshSettingsSearch, select: selectSettings } = mountSettings({ $, show, button, el,
+let settingsAnchor;
+function selectSettings(section, anchor, options) {
+  settingsAnchor = anchor ? { section, anchor } : null;
+  selectSettingsPanel(section, anchor, options);
+}
+const { find: refreshSettingsSearch, select: selectSettingsPanel } = mountSettings({ $, show, button, el,
   onNavigate: (push, restoring) => {
+    if (settingsAnchor?.section !== selectedSection()?.dataset.settings) settingsAnchor = null;
     if (state.view !== "settings") return;
     if (!restoring) cancelRouteRestore();
     updateRoute(push);
@@ -5507,7 +5717,7 @@ function renderBoot() {
   $("composer").hidden = !project;
   $("send-hint").hidden = !project;
   renderProjects(data.projects ?? []);
-  $("version").textContent = `Code Penguin ${data.version}`;
+  $("version").textContent = `v${data.version}`;
   choices($("provider"), providerOptions(), state.draftModel?.provider ?? data.preferences.defaults?.provider);
   $("provider").options[0].disabled = true;
   choices($("model"), modelOptions($("provider").value), state.draftModel?.model ?? data.preferences.defaults?.model);
@@ -6922,6 +7132,7 @@ function approve(data, view, expired, inInbox = false) {
     // A click aimed at the drawer must not decide any newly exposed request.
     chatDecisionAfter = performance.now() + 500;
     workbench.dismissOverlay();
+    closeSidebar();
   }
   const panel = el("form", undefined, "approval");
   panel.dataset.requestId = data.id;
@@ -7435,6 +7646,8 @@ function trustDescription(trust) {
 function renderTrust(trust) {
   $("trust-banner").hidden = !trust || trust.trusted;
   $("settings-trust").textContent = trustDescription(trust);
+  $("project-trust").textContent = trust?.trusted ? "Trusted" : "Review trust";
+  $("project-trust").title = trustDescription(trust);
 }
 
 async function manageTrust() {
@@ -8736,7 +8949,8 @@ addEventListener("hashchange", () => {
 });
 $("breadcrumb-project").onclick = event => {
   event.stopPropagation();
-  if (getComputedStyle($("menu")).display !== "none" && !$("sidebar").classList.contains("open")) $("menu").click();
+  if (shell.dataset.sidebar !== "expanded") openSidebar(event);
+  $("project-shelf").open = true;
   $("project-picker").open = true;
   $("workspace").focus();
 };
@@ -8757,7 +8971,10 @@ $("breadcrumb").onclick = () => {
     selectedSection().focus();
   } else if (state.session) threads.manage(state.session.id);
 };
-$("breadcrumb-tab").onclick = () => $("tab-" + workbench.route.workbenchTab)?.focus();
+$("breadcrumb-tab").onclick = event => {
+  if (event.target === $("breadcrumb-file")) openCommandPalette("@");
+  else $("tab-" + workbench.route.workbenchTab)?.focus();
+};
 $("workbench-back").onclick = () => {
   $("workbench-close").click();
   if (state.view !== "chat") show("chat");
@@ -8766,19 +8983,82 @@ $("workbench-back").onclick = () => {
 for (const item of $("sidebar").querySelectorAll("nav button[data-view]")) {
   item.ariaLabel = item.title = item.querySelector("span:last-of-type").textContent;
 }
-$("menu").onclick = () => {
-  const expanded = $("sidebar").classList.toggle("open");
-  $("menu").ariaExpanded = String(expanded);
-  if (expanded) $("workspace").focus();
-  else $("project-picker").open = false;
-};
+const shell = $("sidebar").closest(".shell");
 const wideSidebar = matchMedia("(min-width: 1280px)");
-$("workspace").addEventListener("click", () => {
-  if (!wideSidebar.matches && !$("sidebar").classList.contains("open")) $("menu").click();
-});
-wideSidebar.addEventListener("change", () => {
-  if ($("sidebar").classList.contains("open")) $("menu").click();
-});
+const drawerSidebar = matchMedia("(max-width: 1024px)");
+let sidebarOpener;
+function syncModalBackground() {
+  const sidebar = $("sidebar");
+  const workbenchModal = $("workbench").ariaModal === "true";
+  const modal = workbenchModal || sidebar.ariaModal === "true";
+  const main = document.querySelector("main");
+  if (main.inert && !modal && $("approval")?.childElementCount) chatDecisionAfter = performance.now() + 500;
+  sidebar.inert = workbenchModal;
+  shell.querySelector(".titlebar").inert = main.inert = modal;
+  // Keep alerts inside the active dialog's accessibility tree and Tab order.
+  const notifications = document.querySelector(".notifications");
+  const parent = workbenchModal ? $("workbench") : modal ? sidebar : document.body;
+  if (notifications.parentElement !== parent) parent.append(notifications);
+}
+let preferRail = false;
+try { preferRail = localStorage.getItem("penguin-sidebar-mode") === "rail"; } catch { /* Optional preference. */ }
+function closeSidebar() {
+  const sidebar = $("sidebar");
+  const expanded = wideSidebar.matches && !preferRail;
+  const focused = document.activeElement;
+  const wasOpen = sidebar.classList.contains("open");
+  shell.dataset.sidebar = expanded ? "expanded" : drawerSidebar.matches ? "drawer" : "rail";
+  $("menu").ariaExpanded = String(expanded);
+  if (wasOpen) {
+    sidebar.classList.remove("open");
+    sidebar.removeAttribute("role");
+    sidebar.removeAttribute("aria-modal");
+    $("project-picker").open = false;
+    $("sidebar-scrim").hidden = true;
+    syncModalBackground();
+  }
+  const lostSplitter = focused === $("sidebar-splitter") && !expanded;
+  const lostDrawer = wasOpen && (sidebar.contains(focused) || focused === document.body);
+  if ((lostSplitter || lostDrawer) && $("workbench").ariaModal !== "true") {
+    const target = sidebarOpener?.checkVisibility() ? sidebarOpener : $("menu");
+    target.focus({ preventScroll: true });
+  }
+  sidebarOpener = null;
+}
+function openSidebar(event) {
+  const dismissingWorkbench = $("workbench").ariaModal === "true";
+  workbench.dismissOverlay({ navigate: false });
+  if (dismissingWorkbench) updateRoute();
+  const sidebar = $("sidebar");
+  sidebarOpener = event.currentTarget;
+  sidebar.classList.add("open");
+  $("menu").ariaExpanded = "true";
+  if (drawerSidebar.matches) {
+    $("sidebar-scrim").hidden = false;
+    sidebar.setAttribute("role", "dialog");
+    sidebar.ariaModal = "true";
+    syncModalBackground();
+  }
+  $("search").focus();
+}
+$("menu").onclick = event => {
+  if ($("sidebar").classList.contains("open")) return closeSidebar();
+  if (!wideSidebar.matches) return openSidebar(event);
+  preferRail = !preferRail;
+  try { localStorage.setItem("penguin-sidebar-mode", preferRail ? "rail" : "expanded"); } catch { /* Optional preference. */ }
+  closeSidebar();
+};
+wideSidebar.addEventListener("change", closeSidebar);
+drawerSidebar.addEventListener("change", closeSidebar);
+closeSidebar();
+$("sidebar-scrim").onclick = closeSidebar;
+$("rail-chats").onclick = openSidebar;
+$("rail-project").onclick = $("breadcrumb-project").onclick;
+$("project-trust").onclick = manageTrust;
+$("filter-chats").onclick = () => {
+  $("chat-filters").hidden = !$("chat-filters").hidden;
+  $("filter-chats").ariaExpanded = String(!$("chat-filters").hidden);
+};
 $("new").onclick = () => newChat();
 $("search").oninput = () => searchSidebar();
 $("search").onchange = () => rememberSearch();
@@ -9340,8 +9620,7 @@ document.addEventListener("keydown", (event) => {
     }
   }
   if (event.key === "Escape" && $("sidebar").classList.contains("open")) {
-    $("menu").click();
-    $("menu").focus();
+    closeSidebar();
     return;
   }
   if (matchesKey(event, "escape") && !$("workbench").hidden) {
@@ -9605,7 +9884,8 @@ document.addEventListener("click", (event) => {
     if (slash.open) closeSlash();
     closeMentions();
   }
-  if ($("sidebar").classList.contains("open") && !$("sidebar").contains(event.target) && !$("menu").contains(event.target)) {
+  if ($("sidebar").classList.contains("open") && !$("sidebar").contains(event.target) && !$("menu").contains(event.target) &&
+      !event.composedPath().includes($("command-palette"))) {
     $("menu").click();
   }
 });
@@ -9616,7 +9896,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
+const workbench = mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
   browserHost: { element: $("browser-viewport"), tab: "browser" },
   onNavigate: push => { cancelRouteRestore(); updateRoute(push); },
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,
@@ -9887,8 +10167,9 @@ function focusOnboardingStep() {
 function restoreSetupFocus(opener) {
   if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
   if (document.activeElement === document.body) {
-    const target = $("prompt").getClientRects().length ? $("prompt") : $("onboarding-checklist-open");
-    target.focus({ preventScroll: true });
+    const target = [$("prompt"), $("onboarding-checklist-open"), $("menu")]
+      .find(control => !control.disabled && !control.closest("[inert]") && control.checkVisibility());
+    target?.focus({ preventScroll: true });
   }
 }
 
@@ -10631,14 +10912,14 @@ const desktopReady = reloadBoot().then(async () => {
     const collapsed = Boolean(state && typeof state === "object" &&
       "workbenchTab" in state && !state.workbenchTab && !state.filePath);
     if (saved && !collapsed) {
-      if (!hashed.workbenchTab && !hashed.filePath) {
+      if (!hashed.workbenchTab && !hashed.filePath && hashed.details === undefined) {
         hashed.workbenchTab = saved.workbenchTab;
         hashed.filePath = saved.filePath;
       } else if (hashed.workbenchTab && !hashed.filePath && saved.workbenchTab === hashed.workbenchTab) {
         hashed.filePath = saved.filePath;
       }
     }
-    const restoreWorkbench = Boolean(hashed.workbenchTab || hashed.filePath);
+    const restoreWorkbench = Boolean(hashed.workbenchTab || hashed.filePath || hashed.details);
     await restoreRoute(hashed, { restoreWorkbench });
   }
   else if (focused?.sessionId && focused.projectId === activeProject()?.id && !state.session) await openSession(focused.sessionId);
