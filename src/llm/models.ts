@@ -40,12 +40,20 @@ function normalizeDeclaredLevel(level: unknown): unknown {
 
 function discoverReasoning(model: Record<string, unknown>, messages: boolean): ModelReasoningOptions | undefined {
   const capabilities = object(model.capabilities);
-  const effort = object(capabilities?.effort) ?? object(capabilities?.reasoning_effort);
+  const effort = object(capabilities?.effort) ?? object(capabilities?.reasoning_effort) ?? object(model.effort);
   const parameters = Array.isArray(model.supported_parameters) ? model.supported_parameters : undefined;
   const toggle = object(capabilities?.thinking)?.toggleable === true;
-  const graded = model.supported_reasoning_efforts ?? model.reasoning_efforts ?? effort?.levels;
+  const graded = model.supported_reasoning_efforts ?? model.reasoning_efforts ?? effort?.levels ?? effort?.supported_levels;
   const control: ReasoningControl = messages ? "output_config.effort"
     : parameters?.includes("reasoning") && !parameters.includes("reasoning_effort") ? "reasoning.effort" : "reasoning_effort";
+  const gateway = object(model.reasoning);
+  if (!messages && gateway && ("supported_efforts" in gateway || "mandatory" in gateway)) {
+    // OpenRouter: null accepts every effort, and only a mandatory model cannot be switched off.
+    const efforts = gateway.supported_efforts === null ? reasoningLevels("reasoning.effort")
+      : Array.isArray(gateway.supported_efforts) ? gateway.supported_efforts : [];
+    return { control: "reasoning.effort", reasoningSupported: true, levels: reasoningLevels("reasoning.effort")
+      .filter((level) => level === "none" ? gateway.mandatory !== true : efforts.includes(level)) };
+  }
   const allowed = reasoningLevels(control);
   if (!messages && toggle && Array.isArray(graded)) {
     // A switch and graded effort side by side: `none` is the switch's off position.

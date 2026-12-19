@@ -3,7 +3,7 @@ import { ConfigError, PROVIDER_ALIASES, createConfiguredProvider, endpointAdapte
 import { desktopModelName, modelPreference as catalogPreference, type ModelCatalog } from "../llm/model-names.js";
 import { MODEL_CAPABILITIES, type ModelCapabilities, type ModelReasoningOptions } from "../llm/models.js";
 import type { ProviderTarget } from "../llm/routing.js";
-import { isReasoningMode, reasoningCapabilities, reasoningLevels, type ReasoningMode } from "../llm/reasoning.js";
+import { documentedReasoning, isReasoningMode, reasoningCapabilities, reasoningLevels, type ReasoningMode } from "../llm/reasoning.js";
 import type { ModelPrice } from "../config/index.js";
 import { priceFor } from "../usage/cost.js";
 import type { IntegrationReason, IntegrationStatus } from "./integrations.js";
@@ -42,8 +42,8 @@ export interface ModelReasoningMetadata {
   modes: ReasoningMode[];
   /** Modes to send for the two positions of an on/off switch. */
   toggle?: { off: ReasoningMode; on: ReasoningMode };
-  /** `unknown` includes modes inferred from the model name. */
-  source: "discovered" | "configured" | "unknown";
+  /** `documented`: from the provider's API documentation. `unknown` includes modes inferred from the model name. */
+  source: "discovered" | "documented" | "configured" | "unknown";
 }
 
 export interface ProviderProfile extends Omit<ModelCatalog, "modelPreferences"> {
@@ -328,22 +328,30 @@ export function profileAdapter(profile: ProviderProfile) {
   catch { return "openai-compatible"; }
 }
 
+/** Reasoning options the provider itself states, in its model list or its API documentation. They win over manual ones. */
+function statedReasoning(profile: ProviderProfile | undefined, model: string):
+  { options: ModelReasoningOptions; source: "advertised" | "documented" } | undefined {
+  const advertised = modelPreference(profile, model)?.discovered?.reasoning;
+  const documented = profile && documentedReasoning(profile.baseUrl, model);
+  if (!advertised || advertised.levelsUnknown) return documented && { options: documented, source: "documented" };
+  // DeepSeek's model list names the effort levels but not that thinking can be switched off.
+  const off = advertised.levels.length && documented?.levels.includes("none") && !advertised.levels.includes("none");
+  return { options: off ? { ...advertised, levels: ["none", ...advertised.levels] } : advertised, source: "advertised" };
+}
+
 export function desktopReasoningOptions(profile: ProviderProfile | undefined, model: string): ModelReasoningOptions | undefined {
   const choice = modelPreference(profile, model);
-  const advertised = choice?.discovered?.reasoning;
-  return advertised && !advertised.levelsUnknown ? advertised : choice?.reasoning ?? advertised;
+  return statedReasoning(profile, model)?.options ?? choice?.reasoning ?? choice?.discovered?.reasoning;
 }
 
 /**
  * Where the effort levels shown in the picker came from. Manual levels are a
  * user declaration, not a provider capability, and the UI must say so.
  */
-export function desktopReasoningSource(profile: ProviderProfile | undefined, model: string): "advertised" | "manual" | "heuristic" {
+export function desktopReasoningSource(profile: ProviderProfile | undefined, model: string): "advertised" | "documented" | "manual" | "heuristic" {
   const choice = modelPreference(profile, model);
-  const advertised = choice?.discovered?.reasoning;
-  if (advertised && !advertised.levelsUnknown) return "advertised";
-  if (choice?.reasoning) return "manual";
-  return advertised ? "advertised" : "heuristic";
+  return statedReasoning(profile, model)?.source
+    ?? (choice?.reasoning ? "manual" : choice?.discovered?.reasoning ? "advertised" : "heuristic");
 }
 
 /** The saved default mode of a model, while the model still supports it. */
@@ -364,7 +372,7 @@ export function desktopReasoningMetadata(profile: ProviderProfile, model: string
   return {
     supported: reasoningSupported ?? null, default: preferred ?? "default", modes,
     ...(on && modes.includes("none") ? { toggle: { off: "none" as const, on } } : {}),
-    source: source === "advertised" ? "discovered" : source === "manual" ? "configured" : "unknown",
+    source: source === "advertised" ? "discovered" : source === "documented" ? source : source === "manual" ? "configured" : "unknown",
   };
 }
 
@@ -373,16 +381,18 @@ export function desktopModelDetails(profile: ProviderProfile, model: string, con
   const choice = modelPreference(profile, model);
   const reasoning = desktopReasoningMetadata(profile, model);
   const discovered: ModelCapabilities = { ...choice?.discovered?.capabilities,
-    ...(reasoning.supported !== null && reasoning.source === "discovered" ? { reasoning: reasoning.supported } : {}) };
+    ...(reasoning.supported !== null && (reasoning.source === "discovered" || reasoning.source === "documented")
+      ? { reasoning: reasoning.supported } : {}) };
   const declared: ModelCapabilities = { ...choice?.capabilities,
     ...(reasoning.supported !== null && reasoning.source === "configured" ? { reasoning: reasoning.supported } : {}) };
   const capabilities: ModelCapabilities = {};
-  const capabilitySources: Partial<Record<keyof ModelCapabilities, "discovered" | "configured">> = {};
+  const capabilitySources: Partial<Record<keyof ModelCapabilities, "discovered" | "documented" | "configured">> = {};
   for (const name of MODEL_CAPABILITIES) {
     const value = discovered[name] ?? declared[name];
     if (value === undefined) continue;
     capabilities[name] = value;
-    capabilitySources[name] = discovered[name] === undefined ? "configured" : "discovered";
+    capabilitySources[name] = discovered[name] === undefined ? "configured"
+      : name === "reasoning" && reasoning.source === "documented" ? "documented" : "discovered";
   }
   const shared = choice?.pricing ? undefined : priceFor(configPrices, profileAdapter(profile), model);
   return {
@@ -467,9 +477,8 @@ export function updateModelPreferences(profile: ProviderProfile, input: Record<s
   if (!profile.models.includes(model)) throw new ModelSettingsError("model", "Choose a saved model.");
   const preference = modelPreference(profile, model);
   const partial = input.partial === true || PARTIAL_FIELDS.some((field) => Object.hasOwn(input, field));
-  const advertised = preference?.discovered?.reasoning;
   const configured = input.reasoning === undefined ? undefined
-    : reasoningFields(input.reasoning, Boolean(advertised && !advertised.levelsUnknown));
+    : reasoningFields(input.reasoning, Boolean(statedReasoning(profile, model)));
   const update: Record<string, unknown> = { ...input, ...(configured?.mode ? { control: undefined } : {}), ...configured };
   const name = providerField(update.name ?? (partial ? preference?.name : undefined) ?? "", 160, "Display name", "name");
   if (/[\x00-\x1f\x7f]/.test(name) || (secret && name.includes(secret))) {

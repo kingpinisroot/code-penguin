@@ -312,6 +312,50 @@ test("reasoning defaults are saved only for supported modes and reported with th
   assert.equal(modelPreference(configured, "model-b"), undefined);
 });
 
+test("documented reasoning is used on the provider's own API and not for its namesakes", () => {
+  const deepseek = { id: "profile-deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", models: ["deepseek-chat"] };
+  assert.deepEqual(desktopReasoningOptions(deepseek, "deepseek-chat"),
+    { control: "reasoning_effort", levels: ["none", "low", "high", "max"], reasoningSupported: true });
+  assert.equal(desktopReasoningSource(deepseek, "deepseek-chat"), "documented");
+  assert.deepEqual(desktopReasoningMetadata(deepseek, "deepseek-chat"),
+    { supported: true, default: "default", modes: ["default", "none", "low", "high", "max"], source: "documented" });
+  assert.equal(reasoningStatus("deepseek", "deepseek-chat", "high", desktopReasoningOptions(deepseek, "deepseek-chat")).effective, "high");
+  assert.equal(desktopModelDetails(deepseek, "deepseek-chat").capabilitySources.reasoning, "documented");
+
+  // A deepseek-named model on another host is not DeepSeek's API: no guessed effort levels.
+  const gateway = { id: "profile-gateway", label: "Gateway", baseUrl: "https://gateway.example/v1", models: ["deepseek/deepseek-v3.2"] };
+  assert.equal(desktopReasoningOptions(gateway, "deepseek/deepseek-v3.2"), undefined);
+  assert.equal(desktopReasoningSource(gateway, "deepseek/deepseek-v3.2"), "heuristic");
+  assert.deepEqual(desktopReasoningMetadata(gateway, "deepseek/deepseek-v3.2"),
+    { supported: null, default: "default", modes: ["default"], source: "unknown" });
+});
+
+test("SubQ's documented effort wins over manual settings and never offers none", () => {
+  const savant = { id: "profile-subq", label: "SubQ", baseUrl: "https://api.subq.ai/v1", models: ["subq-savant-1.4"],
+    modelPreferences: { "subq-savant-1.4": { reasoning: { control: "reasoning_effort", levels: ["none", "minimal", "medium", "xhigh"] } } } };
+  assert.deepEqual(desktopReasoningOptions(savant, "subq-savant-1.4"),
+    { control: "reasoning_effort", levels: ["low", "high", "max"], reasoningSupported: true });
+  assert.equal(desktopReasoningSource(savant, "subq-savant-1.4"), "documented");
+  assert.deepEqual(desktopReasoningMetadata(savant, "subq-savant-1.4").modes, ["default", "low", "high", "max"]);
+  assert.equal(desktopReasoningMetadata(savant, "subq-savant-1.4").modes.includes("none"), false);
+  // Nothing is documented for this model, so no options are invented.
+  const snap = { ...savant, models: ["subq-snap-latest"] };
+  assert.equal(desktopReasoningOptions(snap, "subq-snap-latest"), undefined);
+  assert.equal(desktopReasoningSource(snap, "subq-snap-latest"), "heuristic");
+});
+
+test("an advertised DeepSeek effort list gains none only on DeepSeek's own API", () => {
+  const advertised = { control: "reasoning_effort", levels: ["low", "high", "max"] };
+  const own = { id: "profile-own", label: "Own", baseUrl: "https://api.deepseek.com/v1", models: ["deepseek-flash"],
+    modelPreferences: { "deepseek-flash": { discovered: { reasoning: advertised } } } };
+  assert.deepEqual(desktopReasoningOptions(own, "deepseek-flash").levels, ["none", "low", "high", "max"]);
+  assert.equal(desktopReasoningSource(own, "deepseek-flash"), "advertised");
+  assert.equal(desktopReasoningMetadata(own, "deepseek-flash").source, "discovered");
+  const elsewhere = { ...own, baseUrl: "https://gateway.example/v1" };
+  assert.deepEqual(desktopReasoningOptions(elsewhere, "deepseek-flash").levels, ["low", "high", "max"]);
+  assert.equal(desktopReasoningMetadata(elsewhere, "deepseek-flash").source, "discovered");
+});
+
 test("disabled models leave offered lists, defaults and fallbacks while a chat keeps its model", () => {
   const a = { id: "profile-a", label: "A", baseUrl: "https://a.local/v1", models: ["a1", "a2"],
     modelPreferences: { a1: { enabled: false }, a2: {} } };

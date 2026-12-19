@@ -459,9 +459,11 @@ the same fields per row: `enabled`, `status` and `reason` in the integration
 status vocabulary (`active`, or `off` with `disabled`), limits, `pricing` with
 `pricingSource` (`model`, `config` or `null`), `capabilities` with
 `capabilitySources`, and `reasoning: { supported, default, modes, toggle?, source }`.
-`supported: null` means not reported. `source` is `discovered`, `configured` or
-`unknown`, which includes modes inferred from the model name. Where the provider
-reports a value, it wins over the configured one. `toggle: { off, on }` names
+`supported: null` means not reported. `source` is `discovered`, `documented`
+(from the provider's API documentation, for hosts whose model list leaves the
+options out), `configured` or `unknown`, which includes modes inferred from the
+model name. Options the provider states win over configured ones. A model behind
+a gateway never inherits the options of the original provider. `toggle: { off, on }` names
 the modes to send for a thinking switch. Beside graded effort, "off" is sent as
 `thinking.type: disabled` and an effort as the effort parameter alone.
 

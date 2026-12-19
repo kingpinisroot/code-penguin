@@ -37,3 +37,23 @@ test("a thinking switch beside graded effort keeps both positions", async () => 
   assert.deepEqual(models["thinking-parameter"].reasoning,
     { control: "thinking.type", levels: ["none", "on"], reasoningSupported: true });
 });
+
+test("DeepSeek effort rows and OpenRouter reasoning objects yield only the advertised levels", async () => {
+  const models = await discover([
+    { id: "deepseek-flash", name: "DeepSeek-V4.1-Flash", context_window: 1048576,
+      effort: { supported_levels: ["low", "high", "max"], default_level: "high" } },
+    { id: "gateway-mandatory", reasoning: { supported_efforts: ["high", "medium", "low", "minimal"], mandatory: true } },
+    { id: "gateway-optional", reasoning: { supported_efforts: ["high", "medium", "low", "minimal"], mandatory: false } },
+    { id: "gateway-any-mandatory", reasoning: { supported_efforts: null, mandatory: true } },
+    { id: "gateway-any-optional", reasoning: { supported_efforts: null, mandatory: false } },
+  ]);
+  assert.deepEqual(models["deepseek-flash"].reasoning,
+    { control: "reasoning_effort", levels: ["low", "high", "max"], reasoningSupported: undefined });
+  assert.equal(models["deepseek-flash"].contextWindow, 1048576);
+  assert.deepEqual(models["gateway-mandatory"].reasoning,
+    { control: "reasoning.effort", reasoningSupported: true, levels: ["minimal", "low", "medium", "high"] });
+  assert.deepEqual(models["gateway-optional"].reasoning.levels, ["none", "minimal", "low", "medium", "high"]);
+  // A null effort list means every effort; only a mandatory model cannot be switched off.
+  assert.deepEqual(models["gateway-any-mandatory"].reasoning.levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(models["gateway-any-optional"].reasoning.levels, ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+});

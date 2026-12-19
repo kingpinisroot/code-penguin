@@ -26,9 +26,25 @@ const OPENAI_EFFORT_MODEL = /^(?:o3(?:-mini)?|o4-mini|gpt-5(?:-mini|-nano)?)(?:-
 const OPENAI_NONE_EFFORT_MODEL = /^(?:gpt-5\.[1-9]\d*|gpt-6(?:\.\d+)?)(?:-\d{4}-\d{2}-\d{2})?$/;
 const ANTHROPIC_EFFORT_MODEL = /^claude-(?:opus|sonnet)-(?:4-[6-9]|[5-9](?:-\d+)?)(?:-\d{8})?$/;
 
-/** DeepSeek models toggle thinking with `thinking.type`; they have no graded effort. */
-function isDeepSeek(provider: string, model: string): boolean {
-  return provider === "deepseek" || (provider === "openai-compatible" && /(?:^|\/)deepseek/i.test(model));
+/** DeepSeek's own API: thinking is on by default, graded, and `none` switches it off. */
+const DEEPSEEK_REASONING: ReasoningOptions = { control: "reasoning_effort", levels: ["none", "low", "high", "max"], reasoningSupported: true };
+
+/**
+ * Reasoning options from the API documentation of a provider whose model list
+ * leaves them out. Keyed by host: the same model behind a gateway may ignore
+ * or reject them. Aliases that run as another level are left out.
+ * https://api-docs.deepseek.com/guides/thinking_mode
+ * https://docs.subq.ai/endpoints/chat-completions-api/
+ */
+export function documentedReasoning(baseUrl: string, model: string): ReasoningOptions | undefined {
+  let host: string;
+  try { host = new URL(baseUrl).hostname; } catch { return undefined; }
+  if (host === "api.deepseek.com") return DEEPSEEK_REASONING;
+  // Savant always reasons: `none` is refused with a 400.
+  if (host === "api.subq.ai" && /^subq-savant(?:-|$)/.test(model)) {
+    return { control: "reasoning_effort", levels: ["low", "high", "max"], reasoningSupported: true };
+  }
+  return undefined;
 }
 
 export function reasoningCapabilities(provider: string, model: string, options?: ReasoningOptions) {
@@ -43,8 +59,8 @@ export function reasoningCapabilities(provider: string, model: string, options?:
     return { control: "reasoning_effort" as ReasoningControl,
       modes: ["default", "none", "low", "medium", "high", "xhigh"] as ReasoningMode[], reasoningSupported: true };
   }
-  if (isDeepSeek(provider, model)) {
-    return { control: "thinking.type" as ReasoningControl, modes: ["default", "none", "on"] as ReasoningMode[], reasoningSupported: true };
+  if (provider === "deepseek") {
+    return { control: DEEPSEEK_REASONING.control, modes: ["default", ...DEEPSEEK_REASONING.levels] as ReasoningMode[], reasoningSupported: true };
   }
   const control: ReasoningControl | null = provider === "openai" && OPENAI_EFFORT_MODEL.test(model)
     ? "reasoning_effort"

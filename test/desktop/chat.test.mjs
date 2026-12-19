@@ -596,7 +596,7 @@ test("model selection routes, explicit run models and /model default persist per
   assert.deepEqual((await details(existing.id)).settings.model, { provider: "profile-fixture", model: "gamma" });
 });
 
-test("desktop DeepSeek runs send the thinking toggle as thinking.type", { timeout: 20_000 }, async (t) => {
+test("desktop runs send a declared thinking switch as thinking.type", { timeout: 20_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-deepseek-toggle-"));
   const previous = process.env.PENGUIN_HOME;
   const home = join(root, "home");
@@ -625,13 +625,14 @@ test("desktop DeepSeek runs send the thinking toggle as thinking.type", { timeou
   await once(provider, "listening");
   t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
   const profile = { id: "profile-deepseek", label: "DeepSeek",
-    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["deepseek-chat"] };
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["deepseek-chat", "toggle-chat"],
+    modelPreferences: { "toggle-chat": { reasoning: { control: "thinking.type", levels: ["none", "on"] } } } };
   const projects = [{ id: "one", workspace, name: "DeepSeek project", sources: [] }];
   const { url, server } = await startDesktop({
     cwd: workspace,
     preferences: {
       get: () => ({ projects, activeProjectId: "one", providers: [profile],
-        defaults: { provider: profile.id, model: "deepseek-chat" } }),
+        defaults: { provider: profile.id, model: "toggle-chat" } }),
       key: async () => "fixture-key", keyStorage: () => false, save: async () => {},
     },
   });
@@ -641,8 +642,12 @@ test("desktop DeepSeek runs send the thinking toggle as thinking.type", { timeou
   const send = (path, method = "GET", data) => fetch(origin + path, { method, headers, body: JSON.stringify(data) });
 
   const boot = await (await send("/api/bootstrap")).json();
-  assert.deepEqual(boot.preferences.providers[0].reasoningByModel["deepseek-chat"],
-    { control: "thinking.type", modes: ["default", "none", "on"], reasoningSupported: true, source: "heuristic" });
+  assert.deepEqual(boot.preferences.providers[0].reasoningByModel, {
+    // A deepseek name alone is no longer a guess.
+    "deepseek-chat": { control: null, modes: ["default"], source: "heuristic" },
+    // A declared switch still works.
+    "toggle-chat": { control: "thinking.type", modes: ["default", "none", "on"], reasoningSupported: true, source: "manual" },
+  });
   const created = await (await send("/api/sessions", "POST", { projectId: "one", title: "DeepSeek toggle" })).json();
   const run = async (input) => {
     const response = await send("/api/run", "POST", { session: created.id, ...input });

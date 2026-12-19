@@ -968,6 +968,8 @@ function pickerModelRows() {
 
 function pickerEffortRows() {
   const control = $(providerRuntime() ? "reasoning-mode" : activeRuntime() + "-effort");
+  // "Auto" alone is no choice.
+  if (control.options.length < 2 && (!providerRuntime() || effort.data)) return [];
   return Array.from(control.options, ({ value, textContent }) => ({
     key: value, name: textContent, selected: control.value === value,
     apply: () => {
@@ -6745,7 +6747,7 @@ function renderReasoning() {
     data.reasoningSource === "manual" ? "Effort levels are manually configured, not verified by the provider." :
     data.reasoningSource === "heuristic" && data.modes.length > 1 ? "Effort levels are inferred from the model name, not verified." :
     data.modes.length > 1 ? "" : data.reasoningSupported === false ? "This model reports no reasoning support." :
-    data.reasoningSupported ? "This model manages its effort." : "Manual effort support is unverified.");
+    data.reasoningSupported ? "This model manages its own reasoning." : "The provider does not report reasoning options for this model. You can set them in Settings · Models.");
   status.hidden = !status.textContent;
   syncReasoningControls(true);
   summaryEffort();

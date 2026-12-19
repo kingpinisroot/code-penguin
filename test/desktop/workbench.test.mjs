@@ -1230,7 +1230,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     assert.ok(await evaluate('!window.submission && !catalogPath.includes("session=")'));
     await visible('#effort-choices [data-effort="high"]');
     await click('#model-choices [data-model="second"]');
-    assert.equal(await evaluate('document.querySelector("#effort-choices").innerText.trim()'), "Auto");
+    assert.equal(await evaluate('document.querySelector("#effort-choices").innerText.trim()'), "No reasoning options.");
     assert.ok(await evaluate('!document.querySelector("#antigravity-effort").disabled'));
     await evaluate("window.signedOut = true");
     await click("#runtime-tabs [data-runtime=penguin]");
@@ -3702,9 +3702,10 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('!q(".session-row.running") && !q("#runtime").disabled');
 });
 
-test("provider rows show reasoning ranges and DeepSeek thinking switches save in chat and Model settings", threadBrowser, async t => {
+test("provider rows show only known reasoning options and thinking switches save in chat and Model settings", threadBrowser, async t => {
   const profile = { id: "profile-test", label: "Fixture", adapter: "openai-compatible", baseUrl: "https://example.com/v1",
-    models: ["deepseek-chat", "graded", "custom"], modelPreferences: {
+    models: ["switched", "graded", "custom", "deepseek-chat"], modelPreferences: {
+      switched: { reasoning: { control: "thinking.type", levels: ["none", "on"] } },
       graded: { name: "Very long model name ".repeat(6), discovered: {
         reasoning: { control: "reasoning_effort", levels: ["none", "low", "medium", "high", "xhigh"] },
       } },
@@ -3725,12 +3726,17 @@ test("provider rows show reasoning ranges and DeepSeek thinking switches save in
     ["Off · On", "Auto, Off, On"], ["Off–XHigh", "Auto, Off, Low, Medium, High, Extra High"],
   ]);
   assert.ok(await evaluate(`q("#model-choices").scrollWidth <= q("#model-choices").clientWidth`));
-  assert.match(await evaluate('q("#reasoning-status").textContent'), /Thinking can be switched On or Off/);
+  assert.match(await evaluate('q("#reasoning-status").textContent'), /Thinking can be switched On or Off for this model\. Manually configured/);
   for (const [mode, label] of [["none", "Off"], ["on", "On"]]) {
     await evaluate(`q('#effort-choices [data-effort="${mode}"]').click()`);
     await until(`!q("#reasoning-mode").disabled && q("#reasoning-mode").value === "${mode}"`);
     assert.equal(await evaluate('q("#model-picker summary").dataset.effort'), label);
   }
+  // A familiar name behind a gateway is no reason to offer options.
+  await evaluate(`q('#model-choices [data-model$=":deepseek-chat"]').click()`);
+  await until('q("#effort-choices").textContent === "No reasoning options."');
+  assert.match(await evaluate('q("#picker-note").textContent'), /^On is unavailable for this model\. Switched to Auto\./);
+  assert.equal(await evaluate('q("#model-picker summary").dataset.effort'), "");
   await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="models"]').click();
     const openModels = () => [...document.querySelectorAll("#providers button")].find(b => b.textContent === "Model settings").click();
     const mode = () => q('#dialog-form select[name="mode"]');
@@ -4294,7 +4300,8 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
 
 test("native progress, safe pause and controlled resume stay with their chat", threadBrowser, async t => {
   const profile = { id: "profile-test", label: "Fixture", adapter: "openai-compatible", baseUrl: "https://example.com/v1",
-    models: ["deepseek-chat"], modelPreferences: { "deepseek-chat": { name: "DeepSeek" } } };
+    models: ["deepseek-chat"], modelPreferences: { "deepseek-chat": { name: "DeepSeek",
+      reasoning: { control: "thinking.type", levels: ["none", "on"] } } } };
   const { evaluate, until, send } = await threadPage(t, async create => {
     await create("First");
     await create("Other");

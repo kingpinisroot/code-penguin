@@ -798,6 +798,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
 
 const reasoningSources = {
   discovered: ["Reported", "The provider reports these reasoning options."],
+  documented: ["Documented", "From the provider's API documentation."],
   configured: ["Set by you", "Configured by you. The provider does not confirm it."],
   unknown: ["Unverified", "Neither reported by the provider nor configured. Options may be inferred from the model name."],
 };
@@ -1022,7 +1023,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       row.append(modeChips(item, reasoning.modes, reasoning.default, mode => setReasoning(item, mode), "Reasoning for " + item.name));
       return row;
     }
-    if (reasoning.source === "discovered") return row;
+    if (["discovered", "documented"].includes(reasoning.source)) return row;
     const group = el("div", undefined, "mode-chips");
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", "Configure reasoning for " + item.name);
@@ -1468,7 +1469,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     discardArmed = false;
     const saved = modelPreference(item.profile, item.id) ?? {};
     const advertised = saved.discovered?.reasoning;
-    const reported = Boolean(advertised && !advertised.levelsUnknown);
+    const reported = Boolean(advertised && !advertised.levelsUnknown) || item.reasoning.source === "documented";
     $("model-inspector-title").textContent = item.name;
     $("model-inspector-id").textContent = item.profile.label + " · " + item.id;
     $("model-inspector-error").textContent = "";
@@ -1495,7 +1496,7 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       : configured.control === "thinking.type" ? "toggle" : "levels";
     const support = field("Support", "support", initial, { choices: [["automatic", "Automatic"], ...(anthropic ? [] : [["toggle", "On/off switch"]]), ["levels", "Effort levels"], ["unsupported", "Not supported"]] });
     support.lastElementChild.disabled = reported;
-    if (reported) support.append(el("small", "Reported by the provider, so it cannot be changed here.", "muted"));
+    if (reported) support.append(el("small", "Stated by the provider, so it cannot be changed here.", "muted"));
     const levels = el("div", undefined, "inspector-levels");
     levels.append(...reasoningLevels(anthropic ? "output_config.effort" : "reasoning_effort").map(level => {
       const choice = field(effortLabel(level), "level", graded ? configured.levels.includes(level) : ["low", "medium", "high"].includes(level), { type: "checkbox" });
