@@ -8,6 +8,7 @@ import {
   createRunOrchestrator, handleOrchestratorMcpRequest, insideDelegate, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_TOOL_NAMES, parseDelegateArgs, policySecurity,
 } from "../../src/desktop/orchestrator.ts";
+import { DEFAULT_AGENT } from "../../src/runtime/settings.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
 
 const model = (id, extra = {}) => ({ id, name: id, efforts: [], ...extra });
@@ -96,6 +97,27 @@ test("capabilities list targets, honour search and report unavailable runtimes w
   assert.deepEqual(searched.targets.map(({ runtime }) => runtime), ["opencode"]);
   assert.deepEqual(searched.targets[0].models.map(({ id }) => id), ["opencode/model-44"]);
   await assert.rejects(orchestrator.capabilities({ search: "x", policy: "full-access" }), /does not accept "policy"/);
+});
+
+test("delegates follow the lead's saved settings, and external ones get no custom text", async (t) => {
+  const agentSettings = { ...DEFAULT_AGENT, autonomy: 7, promptMode: "advanced", customInstructions: "PRIVATE-CUSTOM", workflowInstructions: "PRIVATE-WORKFLOW" };
+  const projectContext = { instructions: "PRIVATE-PROJECT", loadInstructionFiles: false };
+  const codex = fakeRuntime("codex", "Codex");
+  const helper = fakeSubagents();
+  const { orchestrator } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, subagents: helper.subagents,
+    context: { agentSettings, projectContext, penguinHome: "/home/fixture" } });
+  await orchestrator.delegate({ task: "external", target: { runtime: "codex" } });
+  assert.equal(codex.turns[0].prompt, "external");
+  assert.equal(codex.turns[0].policy, "workspace-write");
+  assert.match(codex.turns[0].preferences, /Autonomy 7\/100/);
+  assert.doesNotMatch(JSON.stringify(codex.turns[0]), /PRIVATE-/);
+
+  // An external lead has no native context of its own, so the run's settings apply.
+  const target = { provider: "faik", model: "gpt-6.2-sol" };
+  await orchestrator.delegate({ task: "native", target });
+  const { options } = helper.calls[0];
+  assert.deepEqual([options.agentSettings, options.projectContext, options.penguinHome], [agentSettings, projectContext, "/home/fixture"]);
+  assert.equal(options.permissionEngine, SECURITY.permissionEngine);
 });
 
 test("a Penguin delegate runs the requested provider model with the parent's security and no delegation of its own", async (t) => {

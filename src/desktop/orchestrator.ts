@@ -34,6 +34,7 @@ import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeEvent
   RuntimeModel, RuntimeOrchestrator, RuntimePolicy, RuntimeSelection, RuntimeId,
   RuntimeToolset } from "../runtime/agent.js";
 import { EXTERNAL_RUNTIME_IDS } from "../runtime/agent.js";
+import { externalAgentPreferences } from "../runtime/prompt.js";
 import { isDesktopTool, isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, orchestratorInstructions, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS } from "../runtime/orchestrator-tools.js";
 import { redactEvent, redactSecretsInString, redactStreamingReasoning } from "../sessions/index.js";
@@ -161,6 +162,8 @@ export interface OrchestratorOptions {
    */
   sharedMcp?(runtime: AgentRuntime, signal: AbortSignal): Promise<{ servers: RuntimeMcpHttpServer[]; secrets: string[];
     cleanup?(): Promise<void> }>;
+  /** The lead run's saved settings, for delegates of an external lead (a native lead passes its own). */
+  context?: Pick<HostToolParent, "agentSettings" | "projectContext" | "penguinHome">;
   /** Penguin delegate security when the lead is an external runtime. */
   nativeSecurity?(): Promise<NativeChildSecurity>;
   /** Test hook: the Penguin helper runner. */
@@ -734,8 +737,8 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const loopOptions: SubagentLoopOptions = {
       workspace: options.workspace, provider, model,
       ...(reasoning ? { reasoning } : sameAsParent && parent?.reasoning ? { reasoning: parent.reasoning } : {}),
-      sources: parent?.sources, memoryDirectory: parent?.memoryDirectory, agentSettings: parent?.agentSettings,
-      projectContext: parent?.projectContext, penguinHome: parent?.penguinHome, temperature: parent?.temperature,
+      sources: parent?.sources, memoryDirectory: parent?.memoryDirectory, agentSettings: (parent ?? options.context)?.agentSettings,
+      projectContext: (parent ?? options.context)?.projectContext, penguinHome: (parent ?? options.context)?.penguinHome, temperature: parent?.temperature,
       ...(sameAsParent && parent?.maxTokens !== undefined ? { maxTokens: parent.maxTokens } : {}),
       permissionMode: security.permissionMode, permissionEngine: security.permissionEngine, sandboxManager: security.sandboxManager,
       hookManager: security.hookManager, memoryManager: security.memoryManager, allowedTools: parent?.allowedTools,
@@ -782,6 +785,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const terminal = await runtime.run({
       cwd: options.workspace, threadId: undefined, policy: options.policy, selection,
       prompt: args.task, attachments: [],
+      ...(options.context?.agentSettings ? { preferences: externalAgentPreferences(options.context.agentSettings) } : {}),
       mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),
       // Depth one: the delegate gets no delegation tools of its own.
       orchestratorMcp: undefined, orchestrator: undefined,

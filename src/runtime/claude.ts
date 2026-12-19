@@ -219,6 +219,7 @@ async function catalogModels(cwd: string): Promise<RuntimeModel[]> {
 async function userMessage(turn: RuntimeTurn) {
   const content: RpcObject[] = [{ type: "text", text: turn.prompt }];
   for (const skill of turn.skills ?? []) content.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}` });
+  if (turn.preferences) content.push({ type: "text", text: turn.preferences });
   if (turn.orchestratorMcp) content.push({ type: "text", text: ORCHESTRATOR_HINT });
   let bytesLeft = 20 * 1024 * 1024;
   for (const attachment of turn.attachments) {

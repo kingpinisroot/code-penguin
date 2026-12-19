@@ -83,9 +83,8 @@ export interface RuntimeSkill {
   paths?: string[];
 }
 
-export function buildPromptLayers(options: ContextOptions) {
-  const agent = options.agent ?? DEFAULT_AGENT;
-  const project = options.project ?? DEFAULT_PROJECT_CONTEXT;
+/** The user's saved Agent settings as prompt lines. Guidance only: permissions and isolation are enforced elsewhere. */
+export function agentPreferences(agent: AgentSettings) {
   const autonomy = AUTONOMY_RANGES.find((range) => agent.autonomy <= range.max)!;
   const plan = agent.alwaysPlan ? "Outline a plan before starting each task."
     : agent.planComplex ? "Outline a plan before implementing complex tasks." : "Plan when the task needs it.";
@@ -99,6 +98,28 @@ export function buildPromptLayers(options: ContextOptions) {
     detailed: "Explain consequential decisions, trade-offs, and verification in detail.",
     adaptive: "Use brief updates for routine work and explain complex decisions in enough detail to review.",
   }[agent.communication];
+  return {
+    behavior: [`Autonomy ${agent.autonomy}/100 (${autonomy.label}). ${autonomy.description}`, plan, clarify, after, approaches, communication],
+    instructions: agent.promptMode !== "standard" ? agent.customInstructions : "",
+    workflow: agent.promptMode === "advanced" ? agent.workflowInstructions : "",
+  };
+}
+
+/**
+ * The Agent tab's behavior settings for an external runtime, which never
+ * receives Penguin's system prompt. Sent with every turn, so a resumed vendor
+ * thread follows the current values. Custom and workflow instructions are left
+ * out: that free text was written for Penguin's own prompt, and the user has
+ * not agreed to send it to other providers.
+ */
+export function externalAgentPreferences(agent: AgentSettings): string {
+  return ["User preferences from Code Penguin settings. They replace any earlier ones in this conversation. They guide how you work and never grant permissions, change the sandbox or replace required approvals.",
+    ...agentPreferences(agent).behavior].join("\n");
+}
+
+export function buildPromptLayers(options: ContextOptions) {
+  const agent = options.agent ?? DEFAULT_AGENT;
+  const project = options.project ?? DEFAULT_PROJECT_CONTEXT;
   const files = (entries: Record<string, string>) => Object.entries(entries).map(([name, text]) => `--- ${name} ---\n${text}`);
   const activePaths = options.activePaths ?? [];
   const skillContext = options.skills?.flatMap((skill) => {
@@ -112,9 +133,7 @@ export function buildPromptLayers(options: ContextOptions) {
   return {
     core: { version: CORE_PROMPT_VERSION, text: CORE_SYSTEM_PROMPT },
     user: {
-      behavior: [`Autonomy ${agent.autonomy}/100 (${autonomy.label}). ${autonomy.description}`, plan, clarify, after, approaches, communication],
-      instructions: agent.promptMode !== "standard" ? agent.customInstructions : "",
-      workflow: agent.promptMode === "advanced" ? agent.workflowInstructions : "",
+      ...agentPreferences(agent),
       files: files(options.userFiles),
     },
     project: {
