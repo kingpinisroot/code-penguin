@@ -139,3 +139,96 @@ test("guidance the run can no longer deliver is reported with the reason", async
   assert.equal(result.stopReason, "aborted");
   assert.deepEqual(stopped.statuses(), [["g1", "queued"], ["g1", "cancelled", "run_stopped"]]);
 });
+
+test("steer priority skips unstarted tool calls in the current batch and starts the next turn", async (t) => {
+  const dir = await workspace(t);
+  await import("node:fs/promises").then(({ writeFile }) => writeFile(join(dir, "kept.txt"), "hello"));
+  const { guidance, updates, statuses } = queue();
+  assert.equal(guidance.hasSteerPending(), false);
+  const requests = [];
+  const executedTools = [];
+  let turn = 0;
+  const result = await runAgentLoop({
+    prompt: "inspect workspace", workspace: dir, permissionMode: "bypass", guidance,
+    ui: {
+      onEvent(event) {
+        if (event.type === "tool_start" && event.data.id === "t1") {
+          assert.deepEqual(guidance.submit("Stop scanning and read only kept.txt", "steer"),
+            { accepted: true, id: "g1", position: 1 });
+          assert.equal(guidance.hasSteerPending(), true);
+        }
+        if (event.type === "tool_end") executedTools.push(event.data.id);
+      },
+    },
+    provider: {
+      id: "scripted",
+      async chat(request) {
+        requests.push(roles(request.messages));
+        if (turn++ === 0) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "t1", name: "listFiles", args: { path: "." } },
+              { id: "t2", name: "readFile", args: { path: "kept.txt" } },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        return { content: "Steered response.", toolCalls: [], finishReason: "stop" };
+      },
+    },
+  });
+  assert.equal(result.finalContent, "Steered response.");
+  assert.equal(updates[0].priority, "steer");
+  assert.deepEqual(executedTools, ["t1"]);
+  assert.equal(requests.length, 2);
+  const skippedMsg = requests[1].find((line) => line.startsWith("tool:") && /notRun|steered/i.test(line));
+  assert.ok(skippedMsg, "skipped tool message must still close the tool call");
+  assert.equal(requests[1].at(-1), "user:Stop scanning and read only kept.txt");
+  assert.deepEqual(statuses(), [["g1", "queued"], ["g1", "delivered"]]);
+});
+
+test("steer guidance cannot be cancelled once tool calls were skipped for it", async (t) => {
+  const dir = await workspace(t);
+  await import("node:fs/promises").then(({ writeFile }) => writeFile(join(dir, "kept.txt"), "hello"));
+  const { guidance, statuses } = queue();
+  let cancelResult;
+  const requests = [];
+  let turn = 0;
+  const result = await runAgentLoop({
+    prompt: "inspect workspace", workspace: dir, permissionMode: "bypass", guidance,
+    ui: {
+      onEvent(event) {
+        if (event.type === "tool_start" && event.data.id === "t1") {
+          guidance.submit("Only kept.txt matters", "steer");
+        }
+      },
+    },
+    onMessage(message) {
+      if (message.role === "tool" && message.toolCallId === "t2") {
+        cancelResult = guidance.cancel("g1");
+      }
+    },
+    provider: {
+      id: "scripted",
+      async chat(request) {
+        requests.push(roles(request.messages));
+        if (turn++ === 0) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "t1", name: "listFiles", args: { path: "." } },
+              { id: "t2", name: "readFile", args: { path: "kept.txt" } },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        return { content: "Redirected.", toolCalls: [], finishReason: "stop" };
+      },
+    },
+  });
+  assert.equal(result.finalContent, "Redirected.");
+  assert.equal(cancelResult, "delivering");
+  assert.equal(requests[1].at(-1), "user:Only kept.txt matters");
+  assert.deepEqual(statuses(), [["g1", "queued"], ["g1", "delivered"]]);
+});

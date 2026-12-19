@@ -1,0 +1,25 @@
+{
+  "id": "glacier-bay",
+  "name": "Glacier Bay",
+  "appearance": "light",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#f3fafc",
+    "surface": "#fcffff",
+    "text": "#0a1d23",
+    "accent": "#0b6a8a"
+  },
+  "overrides": {
+    "sidebar": "#e6f3f6",
+    "raised": "#dceff3",
+    "overlay": "#fcffff",
+    "window-bg": "#eef7fa",
+    "border": "#c8dfe6",
+    "border-strong": "#97b8c3",
+    "border-control": "#64828d",
+    "text-muted": "#42606b",
+    "text-faint": "#5f7c87",
+    "accent-ink": "#ffffff",
+    "syntax-function": "#007568"
+  }
+}

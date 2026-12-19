@@ -23,7 +23,7 @@ Tests: `test/desktop/memory-drafts.test.mjs`, `test/desktop/agent-tools-run.test
   - A taken name returns `memory_conflict` with a suggested free name, and the existing file is left unchanged.
 - **Per project.** Drafts belong to one project ID. A draft is never visible, accepted or dismissed through another project.
 - **Bound to the folder.** Each draft records the project's folder at proposal time. If the project later points elsewhere, the draft is `stale` and Accept returns `workspace_changed`. If the folder no longer exists, Accept returns `workspace_missing` and nothing is created.
-- **Redaction.** Recognizable secrets in the title, content and reason are redacted when the draft is recorded.
+- **Redaction.** Recognizable secrets in the title, content and reason are redacted when the draft is recorded, and so are the credentials the run itself uses.
 - **Separate from `memoryWrite`.** The existing `memoryWrite` tool is unchanged: it writes memory directly when permissions allow, and it needs approval unless the permission mode accepts edits. Drafts are the reviewable path; see Known gaps.
 
 ## Storage
@@ -112,9 +112,9 @@ proposeMemory({ title, content, reason })
 → { draftId, status: "pending", duplicate: boolean, note: "…unchanged until the user accepts it." }
 ```
 
-- **Availability.** Same as `artifactWrite`: native Penguin desktop chat runs, including plan mode. It is not offered to helpers or vendor runtimes.
-- **Permissions.** Allowed by default; permission rules can deny it or require approval.
-- **Model guidance.** The description tells the model to propose durable project facts only, never secrets or conversation summaries, and not to repeat dismissed suggestions.
+- **Availability.** Same as `artifactWrite`: desktop chat runs of every runtime, including plan mode and Read Only. It is not offered to helpers or delegates. Codex threads started before this version do not have it.
+- **Permissions.** Allowed by default. For native runs, permission rules can deny it or require approval. External runtimes have no approval prompt for it, so either rule withholds it.
+- **Model guidance.** The agent is told to propose durable project facts on its own, without being asked, and only a few per task. It must not propose secrets, guesses, task progress, known facts or dismissed suggestions. Native runs get this in the system prompt; external runtimes get it in the tool description and the MCP server's instructions.
 - **Errors.** Failures return a tool error starting with the stable code, for example `recently_dismissed: …`.
 
 ## Events
@@ -132,4 +132,3 @@ proposeMemory({ title, content, reason })
 ## Known gaps
 
 - The `memoryWrite` tool still exists. In accept-edits or bypass mode the agent can write memory directly through it. A setting that routes all agent memory writes through drafts would be a separate change.
-- Drafts are not offered to Codex or Antigravity runs.

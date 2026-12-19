@@ -1,9 +1,14 @@
-// Desktop tools for native chat runs: artifactWrite and proposeMemory.
+// Desktop tools for chat runs: artifactWrite and proposeMemory. Native runs get
+// them as host tools; external runtimes through the run's orchestrator
+// (externalDesktopTools), with the user's permission rules applied here.
 // Both write only application-managed records that the user reviews. See
 // src/desktop/ARTIFACTS_CONTRACT.md and src/desktop/MEMORY_DRAFTS_CONTRACT.md.
 // A top-level run also gets the delegation tools (orchestrator_capabilities,
 // delegate_task) when it has an orchestrator; see src/desktop/orchestrator.ts.
+import { randomUUID } from "node:crypto";
 import type { HostToolProvider } from "../core/loop.js";
+import type { PermissionEngine } from "../permissions/engine.js";
+import type { RuntimeToolset } from "../runtime/agent.js";
 import type { ToolSpec } from "../tools/types.js";
 import { ARTIFACT_LIMITS, type Artifact, type ArtifactStore } from "./artifacts.js";
 import { MEMORY_DRAFT_LIMITS, type MemoryDraft, type MemoryDraftStore } from "./memory-drafts.js";
@@ -34,8 +39,8 @@ export const ARTIFACT_TOOL_SPEC: ToolSpec = Object.freeze({
 export const MEMORY_DRAFT_TOOL_SPEC: ToolSpec = Object.freeze({
   name: "proposeMemory",
   description: "Propose a project memory note for the user to review. This does not save anything: the note is written to project " +
-    "memory only if the user accepts it. Propose durable facts about this project, such as conventions, architecture decisions or " +
-    "recurring commands, that would help in future conversations. Never include secrets, credentials or personal data, and do not " +
+    "memory only if the user accepts it. Use it on your own initiative, without being asked, when you learn a durable fact about this " +
+    "project, such as a convention, an architecture decision or a recurring command, that would help in future conversations. Never include secrets, credentials or personal data, and do not " +
     "propose conversation summaries. Do not propose a note again after the user dismissed it. " +
     `At most ${MEMORY_DRAFT_LIMITS.perRun} proposals per run.`,
   inputSchema: {
@@ -61,6 +66,8 @@ export interface DesktopToolBinding {
   drafts: MemoryDraftStore;
   onArtifact(action: "created" | "updated", artifact: Artifact, toolCallId: string): void;
   onDraft(draft: MemoryDraft, duplicate: boolean, toolCallId: string): void;
+  /** Removes this run's secrets from text that is stored; general patterns are always redacted. */
+  scrub?(text: string): string;
   /**
    * The run's orchestrator. Only top-level runs pass one; without it the
    * delegation tools are not offered.
@@ -74,15 +81,35 @@ function toolFailure(error: unknown): never {
   throw error;
 }
 
-/** Tools for one native chat run. Counters are per run. */
+/**
+ * The same tools for an external runtime's lead model. There is no approval
+ * prompt on this path, so a tool with a deny or ask rule is withheld.
+ */
+export function externalDesktopTools(binding: Omit<DesktopToolBinding, "orchestrator">, permissions: Pick<PermissionEngine, "checkTool">,
+  signal: AbortSignal): RuntimeToolset {
+  const tools = desktopTools(binding);
+  const allowed = (name: string, args?: Record<string, unknown>) => permissions.checkTool(name, args, true) === "allow";
+  return {
+    specs: tools.specs.filter(({ name }) => allowed(name)),
+    async call(name, args, callId) {
+      if (!allowed(name, args)) throw new Error("A permission rule does not allow this tool.");
+      return tools.execute(name, args, { signal, callId: callId ?? `call-${randomUUID()}` } as Parameters<typeof tools.execute>[2]);
+    },
+  };
+}
+
+/** Tools for one chat run. Counters are per run. */
 export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
   let created = 0;
   let proposed = 0;
   return {
     specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC,
       ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC] : [])],
-    async execute(name, args, { signal, callId, parent }) {
+    async execute(name, input, { signal, callId, parent }) {
       if (signal?.aborted) throw new Error("Run stopped");
+      const { scrub } = binding;
+      const args = scrub && (name === "artifactWrite" || name === "proposeMemory")
+        ? Object.fromEntries(Object.entries(input).map(([key, value]) => [key, typeof value === "string" ? scrub(value) : value])) : input;
       try {
         if (binding.orchestrator && name === ORCHESTRATOR_CAPABILITIES_TOOL_SPEC.name) return await binding.orchestrator.capabilities(args);
         if (binding.orchestrator && name === DELEGATE_TASK_TOOL_SPEC.name) {
@@ -103,6 +130,8 @@ export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
           if (created >= ARTIFACT_LIMITS.createsPerRun) {
             throw new RequestError(409, `A run can create ${ARTIFACT_LIMITS.createsPerRun} artifacts. Update an existing one instead.`, "run_artifact_limit");
           }
+          const same = await binding.artifacts.identical(sessionId, args);
+          if (same) return { artifactId: same.id, action: "unchanged", revision: same.revision, title: same.title, bytes: same.bytes };
           const artifact = await binding.artifacts.create(sessionId, args, { kind: "agent", runId: binding.runId, toolCallId: callId });
           created += 1;
           binding.onArtifact("created", artifact, callId);

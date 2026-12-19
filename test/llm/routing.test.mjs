@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAgentLoop } from "../../src/core/loop.ts";
-import { retryProviderRequest, routeProviders } from "../../src/llm/routing.ts";
+import { PROVIDER_RETRY, isRetryableProviderError, providerRetryDelay, retryProviderRequest, routeProviders } from "../../src/llm/routing.ts";
 import { AnthropicProvider } from "../../src/llm/anthropic.ts";
 import { OpenAICompatibleProvider } from "../../src/llm/openaiCompatible.ts";
 import { ProviderHttpError, ProviderNetworkError, ProviderResponseError } from "../../src/llm/errors.ts";
@@ -166,6 +166,90 @@ test("stream transport errors retry before output and never replay a displayed d
     stream.error(new TypeError("disconnected"));
   } }), ProviderNetworkError);
   assert.equal(attempts, 1);
+});
+
+test("the shared retry policy retries five times with capped exponential backoff and Retry-After", async () => {
+  assert.deepEqual(PROVIDER_RETRY, { retries: 5, baseMs: 1_000, maxDelayMs: 15_000 });
+  // The providers use the shared defaults instead of their old short linear backoff.
+  assert.equal(new OpenAICompatibleProvider({ baseUrl: "https://example.test" }).maxRetries, 5);
+  assert.equal(new OpenAICompatibleProvider({ baseUrl: "https://example.test" }).retryDelayMs, 1_000);
+  assert.equal(new AnthropicProvider({ baseUrl: "https://example.test" }).maxRetries, 5);
+  assert.equal(new AnthropicProvider({ baseUrl: "https://example.test" }).retryDelayMs, 1_000);
+
+  // A default request is attempted once and retried at most five times (six attempts).
+  const waits = [];
+  let attempts = 0;
+  await assert.rejects(retryProviderRequest(async () => {
+    attempts++;
+    throw new ProviderNetworkError("offline");
+  }, PROVIDER_RETRY.retries, PROVIDER_RETRY.baseMs, undefined, async (ms) => { waits.push(ms); }),
+  /gave up after 6 attempts/);
+  assert.equal(attempts, 6);
+  assert.equal(waits.length, 5);
+  const bases = [1_000, 2_000, 4_000, 8_000, 15_000];
+  for (const [index, wait] of waits.entries()) {
+    const base = bases[index];
+    const jitter = Math.floor(base * 0.15);
+    assert.ok(wait >= base - jitter && wait <= (base === 15_000 ? base : base + jitter),
+      `wait ${index}: ${wait} should be around ${base / 1000}s and never exceed 15s`);
+    assert.ok(wait <= PROVIDER_RETRY.maxDelayMs);
+  }
+
+  // Explicit Delays are exact below the jitter threshold and the cap always holds.
+  assert.equal(providerRetryDelay(0, 0), 0);
+  assert.equal(providerRetryDelay(3, 10), 80);
+  for (let index = 0; index < 200; index++) {
+    assert.ok(providerRetryDelay(4, 1_000) <= PROVIDER_RETRY.maxDelayMs);
+    assert.ok(providerRetryDelay(9, 1_000) <= PROVIDER_RETRY.maxDelayMs);
+  }
+  assert.equal(providerRetryDelay(0, 1_000, new ProviderHttpError(429, "slow", 60_000)), 15_000,
+    "Retry-After is capped at 15 seconds");
+  assert.equal(providerRetryDelay(0, 1_000, new ProviderHttpError(429, "slow", 4_000)), 4_000);
+});
+
+test("only network, timeout, interrupted stream, 408, 429 and 5xx failures are retryable", () => {
+  for (const error of [
+    new ProviderNetworkError("reset"), new ProviderResponseError("stream ended", undefined, true),
+    new ProviderHttpError(408, ""), new ProviderHttpError(429, ""), new ProviderHttpError(500, ""),
+    new ProviderHttpError(502, ""), new ProviderHttpError(503, ""), new ProviderHttpError(529, ""),
+    new DOMException("idle", "TimeoutError"),
+  ]) assert.equal(isRetryableProviderError(error), true, String(error));
+  for (const error of [
+    new ProviderHttpError(400, ""), new ProviderHttpError(401, ""), new ProviderHttpError(403, ""),
+    new ProviderHttpError(404, ""), new ProviderHttpError(422, ""), new ProviderHttpError(425, ""),
+    new ProviderResponseError("bad json"), new Error("bug"), { status: 503 },
+  ]) assert.equal(isRetryableProviderError(error), false, String(error));
+
+  // A credential failure reaches the caller after one attempt, with no wait.
+  let attempts = 0;
+  let waited = false;
+  return assert.rejects(retryProviderRequest(async () => {
+    attempts++;
+    throw new ProviderHttpError(401, "invalid api key");
+  }, 5, 1_000, undefined, async () => { waited = true; }), /HTTP 401/).then(() => {
+    assert.equal(attempts, 1);
+    assert.equal(waited, false);
+  });
+});
+
+test("retry status carries nextRetryAt and Stop ends the wait immediately", async () => {
+  const controller = new AbortController();
+  const statuses = [];
+  let attempts = 0;
+  const started = Date.now();
+  await assert.rejects(retryProviderRequest(async () => {
+    attempts++;
+    throw new ProviderNetworkError("offline");
+  }, 5, 5_000, controller.signal, undefined, (status) => {
+    statuses.push(status);
+    if (status.phase === "retry") controller.abort();
+  }), (error) => error?.name === "AbortError" || error?.code === "ABORT_ERR");
+  assert.equal(attempts, 1, "no further request starts after Stop");
+  const retry = statuses.find(({ phase }) => phase === "retry");
+  assert.ok(retry);
+  assert.equal(retry.maxAttempts, 6);
+  assert.ok(retry.nextRetryAt >= started + retry.delayMs);
+  assert.ok(Date.now() - started < 1_000, "Stop did not wait for the backoff");
 });
 
 test("model discovery uses the configured credential and supports Anthropic pagination", async () => {

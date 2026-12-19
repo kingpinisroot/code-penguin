@@ -125,10 +125,21 @@ test("matchers see original string values with quotes before JSON escaping", asy
   assert.equal((await manager.run("pre_tool", { args: { command: 'ls "file name"' } })).allowed, true);
 });
 
-test("an invalid matcher regex is rejected when hooks are loaded", async () => {
+test("an invalid or unsafe matcher regex is rejected when hooks are loaded", async () => {
   const manager = hostHooks();
   await assert.rejects(
     manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "[" })]),
+    /Invalid hook matcher/,
+  );
+  for (const unsafe of ["(a+)+$", "(a|aa)+$", "(\\w+)\\1", "(?:a+)*", "(a{1,5}){1,5}"]) {
+    await assert.rejects(
+      manager.loadHooks([hook("pre_tool", "deny", [], { matcher: unsafe })]),
+      /Invalid hook matcher.*unsafe regex/i,
+      unsafe,
+    );
+  }
+  await assert.rejects(
+    manager.loadHooks([hook("pre_tool", "deny", [], { matcher: "a++" })]),
     /Invalid hook matcher/,
   );
 });

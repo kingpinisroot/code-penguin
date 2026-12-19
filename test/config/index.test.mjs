@@ -14,6 +14,13 @@ import {
   DEFAULT_CONFIG,
   ConfigError,
   untrustedProjectSettings,
+  TRUSTED_PROJECTS_FILE_NAME,
+  TRUST_LIMITS,
+  normalizeTrustFolder,
+  projectTrust,
+  readTrustedProjects,
+  setProjectTrust,
+  trustFromEnvironment,
 } from "../../src/config/index.ts";
 
 const tmpDirs = [];
@@ -346,4 +353,106 @@ test("untrusted project config cannot set model.maxTokens and reports it as igno
   assert.equal(untrusted.model.maxTokens, undefined);
   const trusted = await loadConfig({ penguinHome: home, workspace, trustProject: true });
   assert.equal(trusted.model.maxTokens, 99999);
+});
+
+test("normalizeTrustFolder validates existing folders and refuses root, home and files", async () => {
+  const home = tmpDir();
+  const parent = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const folder = path.join(parent, "project");
+  await fs.mkdir(folder, { recursive: true });
+  const file = path.join(folder, "note.txt");
+  await fs.writeFile(file, "hello");
+  const root = path.parse(process.cwd()).root;
+
+  assert.equal(await normalizeTrustFolder(folder), await fs.realpath(folder));
+  // A folder inside the OS temp directory is fine; its root is not.
+  const insideTemp = tmpDir("penguin-config-inside-temp-");
+  await fs.mkdir(insideTemp, { recursive: true });
+  assert.equal(await normalizeTrustFolder(insideTemp), await fs.realpath(insideTemp));
+  const tempRoot = os.tmpdir();
+  const realTempRoot = await fs.realpath(tempRoot).catch(() => tempRoot);
+  const homeParent = path.dirname(os.homedir());
+  for (const input of [
+    undefined, null, 42, "", "relative/folder", `${folder}${path.sep}..${path.sep}project`,
+    `${folder}\0suffix`, path.join(parent, "missing"), file, root, os.homedir(), homeParent, tempRoot, realTempRoot,
+  ]) {
+    await assert.rejects(normalizeTrustFolder(input, true), (error) => {
+      assert.equal(error.name, "ConfigError");
+      assert.equal(error.path, "trust");
+      return true;
+    }, JSON.stringify(input));
+  }
+  const missing = path.join(parent, "missing");
+  assert.equal(await normalizeTrustFolder(missing, false), path.resolve(missing));
+  await assert.rejects(normalizeTrustFolder("relative", false), { name: "ConfigError", path: "trust" });
+  await assert.rejects(normalizeTrustFolder(`${parent}${path.sep}..${path.sep}${path.basename(parent)}`, false), { name: "ConfigError", path: "trust" });
+  assert.equal(TRUST_LIMITS.folders > 0 && TRUST_LIMITS.pathLength > 0, true);
+});
+
+test("project trust persists owner-only, matches folders and parents, and treats damage as untrusted", async () => {
+  const home = tmpDir();
+  const parent = tmpDir();
+  const folder = path.join(parent, "project");
+  const nested = path.join(folder, "src", "nested");
+  const sibling = path.join(parent, "other");
+  await fs.mkdir(nested, { recursive: true });
+  await fs.mkdir(sibling, { recursive: true });
+  const realFolder = await fs.realpath(folder);
+  const before = await projectTrust(home, folder, { env: {} });
+  assert.deepEqual(before, {
+    workspace: realFolder, trusted: false, source: null, folder: null, environment: false, canRevoke: false,
+  });
+  assert.deepEqual(await readTrustedProjects(home), []);
+
+  const stamp = new Date("2026-01-02T03:04:05Z");
+  const saved = await setProjectTrust(home, folder, true, () => stamp);
+  assert.deepEqual(saved, [{ path: realFolder, trustedAt: stamp.toISOString() }]);
+  const file = path.join(home, TRUSTED_PROJECTS_FILE_NAME);
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")), {
+    version: 1, folders: [{ path: realFolder, trustedAt: stamp.toISOString() }],
+  });
+  // Re-saving the same folder does not duplicate it.
+  const again = await setProjectTrust(home, folder, true, () => new Date("2026-02-01T00:00:00Z"));
+  assert.equal(again.length, 1);
+  assert.equal(again[0].path, realFolder);
+
+  assert.deepEqual(await projectTrust(home, folder, { env: {} }), {
+    workspace: realFolder, trusted: true, source: "folder", folder: realFolder, environment: false, canRevoke: true,
+  });
+  const nestedReal = await fs.realpath(nested);
+  assert.deepEqual(await projectTrust(home, nested, { env: {} }), {
+    workspace: nestedReal, trusted: true, source: "parent", folder: realFolder, environment: false, canRevoke: true,
+  });
+  const siblingReal = await fs.realpath(sibling);
+  assert.equal((await projectTrust(home, sibling, { env: {} })).trusted, false);
+
+  // Environment or launcher trust covers every workspace and cannot be revoked from the app.
+  for (const value of ["1", "true", "YES"]) {
+    assert.equal(trustFromEnvironment({ PENGUIN_TRUST_PROJECT: value }), true);
+    const state = await projectTrust(home, sibling, { env: { PENGUIN_TRUST_PROJECT: value } });
+    assert.equal(state.trusted, true);
+    assert.equal(state.source, "environment");
+    assert.equal(state.environment, true);
+    assert.equal(state.canRevoke, false);
+  }
+  for (const value of [undefined, "", "0", "no"]) assert.equal(trustFromEnvironment({ PENGUIN_TRUST_PROJECT: value }), false);
+  const forced = await projectTrust(home, sibling, { forced: true });
+  assert.equal(forced.trusted, true);
+  assert.equal(forced.source, "environment");
+  assert.equal(forced.environment, true);
+  assert.equal(forced.canRevoke, false);
+
+  // Revoking removes the folder; a damaged list trusts nothing.
+  assert.deepEqual(await setProjectTrust(home, folder, false), []);
+  assert.equal((await projectTrust(home, folder, { env: {} })).trusted, false);
+  await fs.writeFile(file, "{ not json");
+  assert.deepEqual(await readTrustedProjects(home), []);
+  await fs.writeFile(file, JSON.stringify({ version: 1, folders: [
+    { path: "relative/path" }, { path: `${folder}${path.sep}..${path.sep}project` }, { path: realFolder },
+  ] }));
+  assert.deepEqual((await readTrustedProjects(home)).map(({ path }) => path), [realFolder]);
+  await fs.writeFile(file, JSON.stringify({ version: 1, folders: "not-an-array" }));
+  assert.deepEqual(await readTrustedProjects(home), []);
 });

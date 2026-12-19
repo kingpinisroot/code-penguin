@@ -361,3 +361,26 @@ test("Task and Agent calls report helper lifecycle events", async (t) => {
   assert.equal(unfinished.status, "failed");
   assert.match(unfinished.error, /ended the turn while this helper agent was still running/);
 });
+
+test("Claude Code receives and auto-approves the run's desktop tools only when they are advertised", async () => {
+  const mcp = { ...orchestratorMcp, toolNames: [...orchestratorMcp.toolNames, "artifactWrite", "proposeMemory"] };
+  const args = claudeArgs({ policy: "read-only", orchestratorMcp: mcp }, { id: ID, resume: false }, "/tmp/x/mcp.json");
+  assert.deepEqual(args.slice(-4), ["--mcp-config", "/tmp/x/mcp.json", "--allowedTools",
+    "mcp__penguin_orchestrator__orchestrator_capabilities,mcp__penguin_orchestrator__delegate_task," +
+    "mcp__penguin_orchestrator__artifactWrite,mcp__penguin_orchestrator__proposeMemory"]);
+  const turn = { cwd: "/work", policy: "read-only", signal: new AbortController().signal, canEdit: async () => true,
+    approve: async () => false, orchestratorMcp: mcp };
+  for (const tool of ["artifactWrite", "proposeMemory"]) {
+    const allowed = await claudePermission(turn, { tool_name: `mcp__penguin_orchestrator__${tool}`, input: { title: "T" } });
+    assert.equal(allowed.behavior, "allow", tool);
+  }
+  const limited = { ...orchestratorMcp, toolNames: ["orchestrator_capabilities"] };
+  for (const tool of ["artifactWrite", "proposeMemory"]) {
+    const denied = await claudePermission({ ...turn, orchestratorMcp: limited },
+      { tool_name: `mcp__penguin_orchestrator__${tool}`, input: {} });
+    assert.equal(denied.behavior, "deny", `${tool} is not advertised by this turn`);
+  }
+  const lookalike = await claudePermission(turn,
+    { tool_name: "mcp__penguin_orchestrator_x__artifactWrite", input: { title: "T" } });
+  assert.equal(lookalike.behavior, "deny");
+});

@@ -20,7 +20,7 @@ import { defineRuntime, type RuntimeModel, type RuntimeOrchestratorMcp, type Run
 import { inside } from "./acp.js";
 import { ClaudeControlError, claudeTransport, type ClaudeTransport } from "./claude-protocol.js";
 import { CLAUDE_SIGN_IN, claudeStream, claudeTerminal } from "./claude-stream.js";
-import { isOrchestratorTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
+import { isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
 import { array, object, runtimeAbort, runtimeExecutable, string, type RpcObject } from "./rpc.js";
 
 export const CLAUDE_MODEL_PROBE = Object.freeze({ timeoutMs: 20_000, cacheMs: 60_000, maxEntries: 32 });
@@ -47,7 +47,7 @@ export function claudePermissionArgs(policy: RuntimePolicy): string[] {
 /** Claude Code's names for the delegation tools of a turn's orchestrator server. */
 export function claudeOrchestratorTools(orchestrator: RuntimeOrchestratorMcp | undefined): string[] {
   if (!orchestrator || orchestrator.name !== ORCHESTRATOR_MCP_NAME) return [];
-  return orchestrator.toolNames.filter((tool) => isOrchestratorTool(tool)).map((tool) => `mcp__${orchestrator.name}__${tool}`);
+  return orchestrator.toolNames.filter((tool) => isRunTool(tool)).map((tool) => `mcp__${orchestrator.name}__${tool}`);
 }
 
 /** The full argument list for one turn. `mcpConfig` is the delegation server file (see writeMcpConfig). */

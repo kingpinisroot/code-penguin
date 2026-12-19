@@ -18,6 +18,8 @@ import type { PermissionPreset } from "./permissions.js";
 const TRACKED_SUBAGENTS = 100;
 const LIFECYCLE = new Set(["agent_started", "agent_delta", "agent_event", "agent_finished"]);
 const FINISHED = new Set(["completed", "failed", "stopped"]);
+/** Native loop notices that belong to the current conversation turn (self-healing recovery and safe pause). */
+const TURN_NOTICES = new Set(["recovery", "run_paused"]);
 
 /**
  * A helper an external runtime reported during this turn: an OpenCode child
@@ -122,11 +124,12 @@ export async function runRuntimeChat(options: {
     }
     return redacted.slice(0, redacted.length - withheld);
   }
-  function scrubValue(value: unknown, streaming = false): unknown {
-    if (typeof value === "string") return scrub(value, streaming);
-    if (Array.isArray(value)) return value.map((item) => scrubValue(item, streaming));
+  function scrubValue(value: unknown, streaming = false, patterns = false): unknown {
+    const clean = (text: string) => patterns ? redactSecretsInString(scrub(text, streaming)) : scrub(text, streaming);
+    if (typeof value === "string") return clean(value);
+    if (Array.isArray(value)) return value.map((item) => scrubValue(item, streaming, patterns));
     if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrub(key, streaming), scrubValue(item, streaming)]));
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [clean(key), scrubValue(item, streaming, patterns)]));
     }
     return value;
   }
@@ -452,8 +455,12 @@ export async function runRuntimeChat(options: {
     onEvent(event) {
       if (event.type === "notice") {
         if (!(options.signal.aborted && event.name === "error")) {
-          const data = typeof event.data === "string" ? redactSecretsInString(scrub(event.data)) : scrubValue(event.data);
-          send(event.name, data);
+          const data = scrubValue(event.data, false, true);
+          if (TURN_NOTICES.has(event.name) && plain(data)) {
+            // Live recovery and pause state, attached to the conversation turn for the UI.
+            ensureTurn();
+            send(event.name, { ...data, turnId });
+          } else send(event.name, data);
         }
       } else if (event.type === "status") send("run_status", scrubValue(event.status, true));
       else if (event.type === "start") {
@@ -462,6 +469,8 @@ export async function runRuntimeChat(options: {
         legacyTextLen = 0;
         ensureTurn();
         send("message_start", { responseId: options.responseId(event.turn), sessionId, role: "assistant", turnId });
+        // Per-model-turn progress: the live turn counter for this run.
+        send("turn_progress", { turn: event.turn, responseId: options.responseId(event.turn), sessionId: sessionId ?? null, turnId });
       } else if (event.type === "preview" && sessionId) {
         const view = chatMessage(sessionId, redactEvent(event.event), 0, false);
         if (!view) return;

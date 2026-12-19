@@ -99,6 +99,38 @@ test("reasoning effort maps to supported provider models and falls back without 
   assert.deepEqual(reasoningCapabilities("openai-compatible", "o3-mini").modes, ["default"]);
 });
 
+test("a fallback from DeepSeek to official OpenAI never sends reasoning_content", async (t) => {
+  const server = await startServer((request, res) => {
+    if (request.url.startsWith("/deepseek")) sendJson(res, 503, { error: "Service unavailable" });
+    else sendJson(res, 200, completion("Fallback answer"));
+  });
+  t.after(() => server.close());
+  const deepseek = new OpenAICompatibleProvider({ id: "deepseek", baseUrl: `${server.baseUrl}/deepseek`, apiKey: "fixture", maxRetries: 0 });
+  const openai = new OpenAICompatibleProvider({ id: "openai", baseUrl: `${server.baseUrl}/openai`, apiKey: "fixture", maxRetries: 0 });
+  const messages = [
+    { role: "user", content: "Fix the bug." },
+    { role: "assistant", content: "", reasoning: "Inspect the file first.", toolCalls: [{ id: "c1", name: "readFile", args: { path: "a.ts" } }] },
+    { role: "tool", content: "{\"ok\":true}", toolCallId: "c1" },
+  ];
+  const primary = { id: "deepseek", model: "deepseek-reasoner", resolve: async () => ({ provider: deepseek, model: "deepseek-reasoner" }) };
+  const fallback = { id: "openai", model: "gpt-4o-mini", resolve: async () => ({ provider: openai, model: "gpt-4o-mini" }) };
+  const response = await routeProviders(primary, [fallback]).chat({ messages });
+  assert.equal(response.content, "Fallback answer");
+  const [first, second] = server.requests;
+  assert.ok(first.url.startsWith("/deepseek"));
+  assert.equal(first.body.messages[1].reasoning_content, "Inspect the file first.", "DeepSeek keeps the reasoning roundtrip");
+  assert.ok(second.url.startsWith("/openai"));
+  assert.ok(!second.raw.includes("reasoning_content"), "official OpenAI never receives reasoning_content");
+  assert.equal(second.body.messages[1].tool_calls[0].id, "c1");
+
+  // OpenAI-compatible and Ollama endpoints keep replaying reasoning.
+  for (const id of ["openai-compatible", "ollama"]) {
+    const provider = new OpenAICompatibleProvider({ id, baseUrl: `${server.baseUrl}/${id}`, apiKey: "fixture", maxRetries: 0 });
+    await provider.chat({ messages, model: "fixture" });
+    assert.equal(server.requests.at(-1).body.messages[1].reasoning_content, "Inspect the file first.", id);
+  }
+});
+
 test("OpenAI-compatible: sends the normalized request shape", async (t) => {
   const server = await startServer((request, res) => {
     sendJson(res, 200, {
@@ -792,4 +824,25 @@ test("onStatus alone does not switch a request to streaming", async () => {
   assert.ok(!Object.hasOwn(body, "stream"));
   await provider.chat({ messages: [{ role: "user", content: "hi" }], onReasoningDelta: () => {} });
   assert.equal(body.stream, true);
+});
+
+test("openai-compatible adapter pointing at api.openai.com strips reasoning_content on wire messages", async () => {
+  let body;
+  const provider = new OpenAICompatibleProvider({
+    id: "openai-compatible",
+    baseUrl: "https://api.openai.com/v1",
+    fetchImpl: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return new Response(JSON.stringify(completion("ok")), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  await provider.chat({
+    model: "gpt-4o",
+    messages: [
+      { role: "user", content: "inspect" },
+      { role: "assistant", content: "", reasoning: "hidden step", toolCalls: [{ id: "c1", name: "listFiles", args: { path: "." } }] },
+      { role: "tool", content: "[]", toolCallId: "c1" },
+    ],
+  });
+  assert.equal(Object.hasOwn(body.messages[1], "reasoning_content"), false);
 });

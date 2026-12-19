@@ -14,8 +14,16 @@ import {
   updateSessionAttachments,
   summarizeTokenUsage,
   boundedToolCalls,
+  redactSecretsInString,
+  redactPayload,
+  redactPayloadDetailed,
+  REDACTED_PAYLOAD_LIMITS,
+  PAYLOAD_TRUNCATED_MARKER,
+  PAYLOAD_OMITTED_KEY,
   redactStreamingReasoning,
   StreamingRedactor,
+  messagesFromEvents,
+  writeSessionEvents,
 } from "../../src/sessions/index.ts";
 
 const tmpDirs = [];
@@ -554,4 +562,233 @@ test("boundedToolCalls preserves short fields, scales to 250+ parallel calls, ha
   const serialized = JSON.stringify(secretEvent.event);
   assert.ok(Buffer.byteLength(serialized) <= EVENT_LIMIT);
   assert.doesNotMatch(serialized, /sk-cutsecret/);
+});
+
+const OMITTED_REASONING = "[reasoning omitted: session size limit]";
+
+test("assistant reasoning is restored into session messages, except the omission marker", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  await appendSessionEvent(session, { type: "user", role: "user", content: "Read it" });
+  await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", reasoning: "Check the file first.",
+    tool_calls: [{ id: "c1", name: "readFile", args: { path: "a" } }] });
+  await appendSessionEvent(session, { type: "tool", role: "tool", content: "a", tool_call_id: "c1" });
+  await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Done", reasoning: OMITTED_REASONING });
+  await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Also", reasoning: "" });
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const assistants = loaded.messages.filter(({ role }) => role === "assistant");
+  assert.equal(assistants[0].reasoning, "Check the file first.");
+  assert.ok(!Object.hasOwn(assistants[1], "reasoning"));
+  assert.ok(!Object.hasOwn(assistants[2], "reasoning"));
+  assert.ok(messagesFromEvents([{ type: "user", role: "user", content: "x", reasoning: "not for users" }]).every((m) => !m.reasoning));
+});
+
+/** Distinct, secret-free filler so redaction never rewrites it. */
+const filler = (seed, bytes) => {
+  const unit = `Step ${seed}: consider the plan. `;
+  return unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
+};
+
+test("over the session size limit, older reasoning is pruned first and the active turn keeps its reasoning", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  // About 24.5 MiB of older reasoning in one batch write.
+  await writeSessionEvents(session, () => Array.from({ length: 420 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: `answer ${index}`, reasoning: filler(index, 60 * 1024), timestamp: new Date().toISOString(),
+  })));
+  const active = filler("active", 60 * 1024);
+  const saved = await writeSessionEvents(session, () => Array.from({ length: 12 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: `current ${index}`, reasoning: `${active}${index}`, timestamp: new Date().toISOString(),
+  })));
+  assert.ok(saved.every(({ event }, index) => event.reasoning === `${active}${index}`));
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const reasoning = loaded.events.filter(({ type }) => type === "assistant").map(({ reasoning: text }) => text);
+  const pruned = reasoning.filter((text) => text === OMITTED_REASONING).length;
+  assert.ok(pruned > 0 && pruned < 420, `pruned ${pruned}`);
+  // Oldest first: the pruned events are exactly the leading ones.
+  assert.ok(reasoning.slice(0, pruned).every((text) => text === OMITTED_REASONING));
+  assert.ok(reasoning.slice(pruned).every((text) => text !== OMITTED_REASONING));
+  assert.equal(reasoning.at(-1), `${active}11`);
+  assert.deepEqual(loaded.events.slice(-12).map(({ reasoning: text }) => text), saved.map(({ event }) => event.reasoning));
+  assert.equal(session.events.filter(({ reasoning: text }) => text === OMITTED_REASONING).length, pruned);
+  const { size } = await fs.stat(session.filePath);
+  assert.ok(size <= 25 * 1024 * 1024);
+});
+
+test("the new events' reasoning is pruned only when older events cannot free enough room", async () => {
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  // Older answers without reasoning fill the session almost to the limit.
+  await writeSessionEvents(session, () => Array.from({ length: 405 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: filler(index, 63 * 1024), timestamp: new Date().toISOString(),
+  })));
+  const saved = await writeSessionEvents(session, () => [
+    { type: "assistant", role: "assistant", content: "now", reasoning: filler("new", 60 * 1024), timestamp: new Date().toISOString() },
+  ]);
+  assert.equal(saved[0].event.reasoning, OMITTED_REASONING);
+  await assert.rejects(writeSessionEvents(session, () => Array.from({ length: 5 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: filler(index, 63 * 1024), timestamp: new Date().toISOString(),
+  }))), /exceeds 26214400 bytes/);
+});
+
+test("redactSecretsInString redacts JSON-quoted keys cleanly and short reasoning is skipped during size pruning", async () => {
+  const jsonInput = JSON.stringify({ api_key: "my-secret-key-12345", password: "pw-secret-value-1", ok: true });
+  const redacted = redactSecretsInString(jsonInput);
+  assert.doesNotMatch(redacted, /my-secret-key-12345|pw-secret-value-1/);
+  assert.deepEqual(JSON.parse(redacted), { api_key: "[redacted]", password: "[redacted]", ok: true });
+
+  const home = tmpDir();
+  const session = await makeSession(home, tmpDir());
+  // Leading event has tiny reasoning shorter than OMITTED_REASONING; second event has big reasoning.
+  await writeSessionEvents(session, () => [
+    { type: "assistant", role: "assistant", content: "tiny", reasoning: "ok", timestamp: new Date().toISOString() },
+    ...Array.from({ length: 420 }, (_, index) => ({
+      type: "assistant", role: "assistant", content: `answer ${index}`, reasoning: filler(index, 60 * 1024), timestamp: new Date().toISOString(),
+    })),
+  ]);
+  await writeSessionEvents(session, () => Array.from({ length: 12 }, (_, index) => ({
+    type: "assistant", role: "assistant", content: `current ${index}`, reasoning: filler(`active-${index}`, 60 * 1024), timestamp: new Date().toISOString(),
+  })));
+  const loaded = await loadSession({ id: session.id, penguinHome: home });
+  const assistants = loaded.events.filter(({ type }) => type === "assistant");
+  assert.equal(assistants[0].reasoning, "ok", "tiny reasoning shorter than marker is preserved instead of growing the line");
+  assert.equal(assistants[1].reasoning, OMITTED_REASONING, "larger older reasoning is pruned first");
+});
+
+test("redactPayload drops secret-looking keys, environment and header values and known run secrets", () => {
+  const result = redactPayload({
+    path: "a.txt",
+    content: "ok",
+    apiKey: "raw-secret",
+    Authorization: "Bearer raw-token",
+    password: "pw",
+    env: { HOME: "/home/me", API_TOKEN: "t" },
+    headers: { "X-Test": "1", Cookie: "c=1" },
+    cookies: { session: "cookie-value" },
+    secrets: ["literal"],
+    nested: { token: "tok", note: "keep", command: "uses run-secret-token now" },
+    note: "prefix run-secret-token suffix and sk-1234567890abcdef",
+    list: [{ apiKey: "z", safe: "yes" }],
+  }, ["run-secret-token"]);
+
+  assert.deepEqual(result, {
+    path: "a.txt",
+    content: "ok",
+    apiKey: "[redacted]",
+    Authorization: "[redacted]",
+    password: "[redacted]",
+    env: { HOME: "[redacted]", API_TOKEN: "[redacted]" },
+    headers: { "X-Test": "[redacted]", Cookie: "[redacted]" },
+    cookies: { session: "[redacted]" },
+    secrets: ["[redacted]"],
+    nested: { token: "[redacted]", note: "keep", command: "uses [redacted] now" },
+    note: "prefix [redacted] suffix and [redacted]",
+    list: [{ apiKey: "[redacted]", safe: "yes" }],
+  });
+  assert.deepEqual(redactPayload({
+    headers: [{ name: "Authorization", value: "Bearer hidden" }],
+    pairs: [{ key: "X-Test", value: "secret" }],
+  }, []), {
+    headers: [{ name: "Authorization", value: "[redacted]" }],
+    pairs: [{ key: "X-Test", value: "secret" }],
+  });
+  const headerMap = redactPayload({ headers: [{ name: "Authorization", value: "Bearer hidden" }, "raw"] }, []);
+  assert.deepEqual(headerMap, { headers: [{ name: "Authorization", value: "[redacted]" }, "[redacted]"] });
+  assert.doesNotMatch(JSON.stringify(result), /raw-secret|raw-token|cookie-value|run-secret-token|sk-1234567890abcdef/);
+});
+
+test("redactPayload bounds strings, entries, depth and total size", () => {
+  const long = "x".repeat(REDACTED_PAYLOAD_LIMITS.stringChars + 50);
+  const longResult = redactPayloadDetailed({ long });
+  const truncated = longResult.value.long;
+  assert.equal(longResult.truncated, true);
+  assert.ok(truncated.endsWith(PAYLOAD_TRUNCATED_MARKER));
+  assert.equal(truncated.length, REDACTED_PAYLOAD_LIMITS.stringChars + PAYLOAD_TRUNCATED_MARKER.length);
+
+  const omitted = 25 + 1;
+  const many = Object.fromEntries(Array.from({ length: REDACTED_PAYLOAD_LIMITS.entries + 25 }, (_, index) => [`k${index}`, index]));
+  const boundedObject = redactPayload(many);
+  assert.equal(Object.keys(boundedObject).length, REDACTED_PAYLOAD_LIMITS.entries);
+  assert.equal(boundedObject[PAYLOAD_OMITTED_KEY], `[${omitted} more keys omitted]`);
+  const manyResult = redactPayloadDetailed(Array.from({ length: REDACTED_PAYLOAD_LIMITS.entries + 25 }, (_, index) => index));
+  assert.equal(manyResult.truncated, true);
+  assert.equal(manyResult.value.length, REDACTED_PAYLOAD_LIMITS.entries);
+  assert.equal(manyResult.value.at(-1), `[${omitted} more entries omitted]`);
+  assert.equal(redactPayload(Array.from({ length: REDACTED_PAYLOAD_LIMITS.entries + 25 }, (_, index) => index)).length,
+    REDACTED_PAYLOAD_LIMITS.entries);
+
+  let deep = { leaf: "kept" };
+  for (let index = 0; index < REDACTED_PAYLOAD_LIMITS.depth + 2; index++) deep = { child: deep };
+  const out = redactPayload(deep);
+  assert.ok(JSON.stringify(out).includes("[nested value omitted]"));
+
+  const huge = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`field${index}`, "y".repeat(2000)]));
+  const bounded = redactPayload(huge);
+  assert.equal(bounded.truncated, true);
+  assert.equal(typeof bounded.preview, "string");
+  assert.ok(bounded.preview.length <= REDACTED_PAYLOAD_LIMITS.stringChars);
+  assert.ok(bounded.preview.endsWith(PAYLOAD_TRUNCATED_MARKER));
+});
+
+test("redactPayload removes secret-looking keys whatever their value type while keeping token counts and prose", () => {
+  const out = redactPayload({
+    apiKey: 987654321,
+    dbPassword: 42,
+    token: { value: "hidden-token-value" },
+    password: ["hidden-password-value"],
+    maxTokens: 4096,
+    input_tokens: 1234,
+    note: "Password: Use a strong one",
+  });
+  const text = JSON.stringify(out);
+  assert.doesNotMatch(text, /987654321|hidden-token-value|hidden-password-value/);
+  assert.equal(out.apiKey, "[redacted]");
+  assert.equal(out.dbPassword, "[redacted]");
+  assert.equal(out.token, "[redacted]");
+  assert.equal(out.password, "[redacted]");
+  assert.equal(out.maxTokens, 4096);
+  assert.equal(out.input_tokens, 1234);
+  assert.equal(out.note, "Password: Use a strong one");
+});
+
+test("redactPayload redacts specific secret key spellings, value maps and name/value pairs", () => {
+  const out = redactPayload({
+    "x-api-key": "x-api-key-secret",
+    dbPassword: "db-password-secret",
+    private_key: "private-key-secret",
+    cookie: "cookie-secret-value",
+    envVars: { API_TOKEN: "env-token-value", PATH: "/usr/bin" },
+    request_headers: { Authorization: "Bearer header-secret", "X-Trace": "trace-value" },
+    config: { name: "Authorization", value: "Basic dXNlcjpwYXNz" },
+    other: { name: "X-Test", value: "plain" },
+  });
+  assert.deepEqual(out, {
+    "x-api-key": "[redacted]",
+    dbPassword: "[redacted]",
+    private_key: "[redacted]",
+    cookie: "[redacted]",
+    envVars: { API_TOKEN: "[redacted]", PATH: "[redacted]" },
+    request_headers: { Authorization: "[redacted]", "X-Trace": "[redacted]" },
+    config: { name: "Authorization", value: "[redacted]" },
+    other: { name: "X-Test", value: "plain" },
+  });
+});
+
+test("redactSecretsInString and redactPayload scrub credential patterns in command strings", () => {
+  const command = [
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "Authorization: Basic dXNlcjpwYXNz",
+    "https://user:pass@host/api",
+    "--password x",
+    "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+  ].join(" ");
+  const redacted = redactSecretsInString(command);
+  assert.doesNotMatch(redacted, /wJalrXUtnFEMI|dXNlcjpwYXNz|user:pass|--password x|ghp_1234567890/);
+  assert.match(redacted, /AWS_SECRET_ACCESS_KEY=\[redacted\]/);
+  assert.match(redacted, /Authorization: Basic \[redacted\]/);
+  assert.match(redacted, /https:\/\/user:\[redacted\]@host\/api/);
+  assert.match(redacted, /--password \[redacted\]/);
+  assert.equal(redactPayload({ command }).command, redacted);
+  assert.equal(redactSecretsInString("Password: Use a strong one"), "Password: Use a strong one");
+  assert.equal(redactPayload({ note: "Password: Use a strong one" }).note, "Password: Use a strong one");
 });

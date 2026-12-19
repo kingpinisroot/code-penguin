@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { runAgentLoop } from "../../src/core/loop.ts";
+import { runAgentLoop, SUBAGENT_EVENT_LIMITS } from "../../src/core/loop.ts";
 import { PermissionEngine } from "../../src/permissions/engine.ts";
 import { NullUI } from "../../src/ui/index.ts";
 
@@ -299,7 +299,7 @@ async function trackedRun(spawn, { signal } = {}) {
 
 test("tracked helpers report start and finish with timing, status and a bounded summary", async () => {
   const { agents, events } = await trackedRun(async (def) => ({
-    name: def.name, output: "Done. " + "x".repeat(5000), toolsUsed: ["grep"], summary: "s", success: true, turns: 2,
+    name: def.name, output: "Done. " + "x".repeat(SUBAGENT_EVENT_LIMITS.summary + 500), toolsUsed: ["grep"], summary: "s", success: true, turns: 2,
   }));
   assert.deepEqual(agents.map(({ type }) => type), ["agent_started", "agent_finished"]);
   const [started, finished] = agents.map(({ data }) => data);
@@ -309,7 +309,7 @@ test("tracked helpers report start and finish with timing, status and a bounded 
   assert.equal(finished.startedAt, started.startedAt);
   assert.ok(Date.parse(finished.finishedAt) >= Date.parse(started.startedAt));
   assert.equal(typeof finished.durationMs, "number");
-  assert.equal(finished.summary.length, 4000);
+  assert.equal(finished.summary.length, SUBAGENT_EVENT_LIMITS.summary);
   assert.equal(finished.summaryTruncated, true);
   // The saved tool result carries the duration, so reloaded history can show it.
   const end = events.find(({ type, data }) => type === "tool_end" && data.id === "call-9").data;

@@ -1,4 +1,6 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, session, shell, WebContentsView } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, safeStorage, session, shell, Tray,
+  WebContentsView } from "electron";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
@@ -8,8 +10,8 @@ import { fileURLToPath } from "node:url";
 import {
   BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
   isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences,
-  storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, performFileAction, startDesktop, updateModelPreferences,
-  updateProviderProfile,
+  storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, PASTED_IMAGE_LIMITS, PastedImageError, performFileAction,
+  pngDimensions, savePastedImage, startDesktop, updateModelPreferences, updateProviderProfile,
 } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
@@ -324,12 +326,33 @@ app.commandLine.appendSwitch("class", "code-penguin");
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   let window;
-  app.on("second-instance", () => { if (window?.isMinimized()) window.restore(); window?.focus(); });
+  // A second launch also brings back a window hidden to the tray.
+  app.on("second-instance", () => { if (window?.isMinimized()) window.restore(); window?.show(); window?.focus(); });
   app.on("window-all-closed", () => app.quit());
 
   async function main() {
     await app.whenReady();
     let desktop;
+    // Quitting stops every run first: abort, wait (bounded) for each run's
+    // cleanup to end its host commands and MCP servers, then quit for real.
+    // Without this, detached process groups and stdio MCP children outlive the app.
+    let quitState = "running";
+    // Set once the tray exists (see below); before-quit refreshes it to disable run actions.
+    let refreshTray;
+    app.on("before-quit", (event) => {
+      if (quitState === "ready") return;
+      event.preventDefault();
+      if (quitState === "stopping") return;
+      quitState = "stopping";
+      refreshTray?.(true);
+      const current = desktop;
+      // Hard cap in case shutdown itself hangs: the app always quits.
+      const deadline = new Promise((resolve) => setTimeout(resolve, 15_000));
+      void Promise.race([current?.shutdown?.(10_000).catch(() => undefined), deadline]).finally(() => {
+        quitState = "ready";
+        app.quit();
+      });
+    });
     const store = join(app.getPath("userData"), "preferences.json");
     const penguinHome = penguinHomeFromEnv();
     let prefs;
@@ -604,7 +627,18 @@ else {
           next.defaults = { ...next.defaults, sandbox };
         } else if (update.kind === "composer") {
           if (!["true", "false"].includes(update.enterToSend)) throw new Error("Choose a send shortcut.");
-          next.defaults = { ...next.defaults, enterToSend: update.enterToSend === "true" };
+          const patch = { enterToSend: update.enterToSend === "true" };
+          if (update.duringRunMode !== undefined) {
+            if (!["queue", "steer"].includes(update.duringRunMode)) throw new Error("Choose queue or steer mode.");
+            patch.duringRunMode = update.duringRunMode;
+          }
+          if (update.queueAfterRun !== undefined) {
+            if (!["true", "false", true, false].includes(update.queueAfterRun)) {
+              throw new Error("Invalid after-run queue setting.");
+            }
+            patch.queueAfterRun = update.queueAfterRun === true || update.queueAfterRun === "true";
+          }
+          next.defaults = { ...next.defaults, ...patch };
         } else if (update.kind === "providerFallbacks") {
           if (!Array.isArray(update.fallbacks) || update.fallbacks.length > 10) throw new Error("Choose up to 10 fallback models.");
           const seen = new Set();
@@ -861,13 +895,192 @@ else {
     window.webContents.session.setPermissionCheckHandler(() => false);
     window.once("ready-to-show", () => window.show());
 
+    // OS notifications for approvals and finished runs, only while the window
+    // is not focused. Bodies never contain request arguments (see
+    // DesktopNotification in src/desktop/server.ts). A click focuses the window
+    // and tells the renderer which run to show.
+    const shownNotifications = new Set();
+    const notifyRun = (note) => {
+      if (!Notification.isSupported() || window.isDestroyed() || window.isFocused()) return;
+      const item = new Notification({ title: String(note.title ?? "Code Penguin").slice(0, 120),
+        body: String(note.body ?? "").slice(0, 240), silent: note.kind !== "approval" });
+      // Keep a reference until the notification is gone, or a click may never arrive.
+      shownNotifications.add(item);
+      const forget = () => shownNotifications.delete(item);
+      item.on("close", forget);
+      item.on("click", () => {
+        forget();
+        focusRun({ kind: note.kind, runId: note.runId, sessionId: note.sessionId ?? null, projectId: note.projectId ?? null });
+      });
+      item.show();
+      refreshTray?.();
+    };
+
+    const showWindow = () => {
+      if (window.isDestroyed()) return;
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+    };
+    // Bring the window back and tell the renderer which run to show (preload onFocusRun).
+    // `kind` is "approval", "finished" or "failed" from notifications, "run" from the tray.
+    const focusRun = (target) => {
+      showWindow();
+      if (window.isDestroyed()) return;
+      window.webContents.send("desktop:focus-run", { kind: String(target.kind ?? "run"), runId: String(target.runId ?? ""),
+        sessionId: target.sessionId ?? null, projectId: target.projectId ?? null });
+    };
+
+    // Tray: open the window, see running conversations and waiting approvals,
+    // stop every run, quit. Labels are run labels the server already redacted.
+    // A tray is optional: where the desktop has no status area it is skipped.
+    let tray;
+    const runState = () => {
+      try { return { active: desktop?.runs.list() ?? [], pending: desktop?.runs.pendingApprovals?.() ?? [] }; }
+      catch { return { active: [], pending: [] }; }
+    };
+    const confirmBox = async (options) => {
+      // A hidden window cannot host a modal dialog.
+      const parent = !window.isDestroyed() && window.isVisible() ? window : undefined;
+      const { response } = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options);
+      return response;
+    };
+    const stopAllRuns = async () => {
+      const { active } = runState();
+      if (!active.length || quitState !== "running") return;
+      // Stop exactly the runs the dialog names: a run started while it is open is not stopped unseen.
+      const ids = active.map((run) => run.id);
+      const count = active.length;
+      const response = await confirmBox({ type: "warning", buttons: ["Cancel", count === 1 ? "Stop run" : `Stop ${count} runs`],
+        defaultId: 0, cancelId: 0, noLink: true, title: "Stop conversations",
+        message: count === 1 ? "Stop the running conversation?" : `Stop all ${count} running conversations?`,
+        detail: "Finished work is kept in the chat history. Open requests are denied." }).catch(() => 0);
+      if (response === 1 && quitState === "running") {
+        try {
+          if (desktop?.runs.stop) desktop.runs.stop(ids);
+        } catch { /* the server is gone */ }
+      }
+      refreshTray?.(true);
+    };
+    const quitFromTray = async () => {
+      const { active } = runState();
+      if (active.length && quitState === "running") {
+        const count = active.length;
+        const response = await confirmBox({ type: "warning", buttons: ["Cancel", count === 1 ? "Stop run and quit" : "Stop runs and quit"],
+          defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
+          message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
+          detail: "Quitting stops them. Finished work is kept in the chat history." }).catch(() => 0);
+        if (response !== 1) return;
+      }
+      app.quit();
+    };
+    let trayKey = "";
+    refreshTray = (force = false) => {
+      if (!tray || tray.isDestroyed()) return;
+      const { active, pending } = runState();
+      const key = JSON.stringify([quitState, active.map((run) => [run.id, run.label, run.status, run.pendingApprovals]),
+        pending.map(({ id }) => id)]);
+      if (!force && key === trayKey) return;
+      trayKey = key;
+      const running = quitState === "running";
+      const oldest = pending[0];
+      const runItems = active.slice(0, 6).map((run) => ({
+        label: `${run.pendingApprovals ? "⏸ " : "• "}${String(run.label || "Untitled conversation").slice(0, 60)}`,
+        click: () => focusRun({ kind: run.pendingApprovals ? "approval" : "run", runId: run.id, sessionId: run.sessionId ?? null,
+          projectId: run.projectId ?? null }),
+      }));
+      tray.setContextMenu(Menu.buildFromTemplate([
+        { label: "Open Code Penguin", click: showWindow },
+        { type: "separator" },
+        { label: !running ? "Stopping conversations…" : active.length ? `${active.length} ${active.length === 1 ? "conversation" : "conversations"} running`
+          : "No conversations running", enabled: false },
+        ...(pending.length ? [{
+          label: `${pending.length} ${pending.length === 1 ? "request waits" : "requests wait"} for approval`,
+          click: () => focusRun({ kind: "approval", runId: oldest.runId, sessionId: oldest.sessionId ?? null, projectId: oldest.projectId ?? null }),
+        }] : []),
+        ...runItems,
+        ...(active.length > runItems.length ? [{ label: `+${active.length - runItems.length} more`, enabled: false }] : []),
+        { type: "separator" },
+        { label: active.length === 1 ? "Stop run" : "Stop all runs", enabled: running && active.length > 0, click: () => void stopAllRuns() },
+        { label: "Quit Code Penguin", enabled: running, click: () => void quitFromTray() },
+      ]));
+      tray.setToolTip(active.length ? `Code Penguin: ${active.length} running${pending.length ? `, ${pending.length} waiting for approval` : ""}`
+        : "Code Penguin");
+    };
+    try {
+      const image = existsSync(icon) ? nativeImage.createFromPath(icon) : undefined;
+      if (image && !image.isEmpty()) {
+        const size = process.platform === "darwin" ? 18 : 32;
+        tray = new Tray(image.resize({ width: size, height: size, quality: "best" }));
+        tray.on("click", showWindow);
+        refreshTray(true);
+        // Counts change with run events; a cheap poll keeps the menu current without hooks into every event.
+        const trayTimer = setInterval(() => refreshTray(), 2_000);
+        trayTimer.unref?.();
+        app.once("will-quit", () => { clearInterval(trayTimer); if (!tray.isDestroyed()) tray.destroy(); });
+      }
+    } catch {
+      tray = undefined;
+    }
+
+    // Whether the tray icon is actually on screen. macOS and Windows always show it; on Linux
+    // it appears only when a StatusNotifier host is registered (GNOME without an AppIndicator
+    // extension has none, and Electron's icon is then invisible). Unknown counts as hidden.
+    const trayShown = () => {
+      if (!tray || tray.isDestroyed()) return Promise.resolve(false);
+      if (process.platform !== "linux") return Promise.resolve(true);
+      return new Promise((resolveShown) => {
+        try {
+          execFile("gdbus", ["call", "--session", "--dest", "org.kde.StatusNotifierWatcher", "--object-path", "/StatusNotifierWatcher",
+            "--method", "org.freedesktop.DBus.Properties.Get", "org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered"],
+          { timeout: 1_500, windowsHide: true }, (error, stdout) => resolveShown(!error && /<true>/.test(String(stdout))));
+        } catch { resolveShown(false); }
+      });
+    };
+
+    // Closing the window stops every run. Ask first while conversations run.
+    let closeConfirmed = false;
+    window.on("close", (event) => {
+      // Once quitting has begun (or finished) the runs are already being stopped and the
+      // server may be closed: never offer "Keep running" then, or quit could be cancelled.
+      if (closeConfirmed || quitState !== "running") return;
+      let active = [];
+      try { active = desktop?.runs.list() ?? []; } catch { active = []; }
+      if (!active.length) return;
+      event.preventDefault();
+      const waiting = active.reduce((sum, run) => sum + (run.pendingApprovals ?? 0), 0);
+      const count = active.length;
+      // With a visible tray icon, the window can hide while runs continue; the icon brings it back.
+      // Without one a hidden window could not be reached again, so it is never offered.
+      void trayShown().then((canHide) => window.isDestroyed() ? { response: 0, canHide } : dialog.showMessageBox(window, {
+        type: "warning", buttons: ["Keep running", count === 1 ? "Stop run and close" : "Stop runs and close",
+          ...(canHide ? ["Hide to tray"] : [])],
+        defaultId: 0, cancelId: 0, noLink: true, title: "Conversations are still running",
+        message: count === 1 ? "A conversation is still running." : `${count} conversations are still running.`,
+        detail: `Closing Code Penguin stops ${count === 1 ? "it" : "them"}. Finished work is kept in the chat history.` +
+          (waiting ? ` ${waiting === 1 ? "One request is" : `${waiting} requests are`} waiting for your decision.` : "") +
+          (canHide ? " Hide to tray keeps them running; notifications and the tray icon bring the window back." : ""),
+      }).then(({ response }) => ({ response, canHide }))).then(({ response, canHide }) => {
+        if (window.isDestroyed()) return;
+        if (response === 2 && canHide && tray && !tray.isDestroyed()) { window.hide(); refreshTray?.(true); return; }
+        if (response !== 1) return;
+        closeConfirmed = true;
+        window.close();
+      }).catch(() => undefined);
+    });
+
     let workbenchBrowser;
+    // Opened when no project was chosen. It stays a usable project; the server
+    // reports `firstRun` in /api/bootstrap so the UI can offer setup instead.
+    const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
     const open = async (workspace, register = false) => {
       refreshProjectPrefs();
       const previous = desktop;
       desktop = await startDesktop({
         cwd: workspace,
+        scratchWorkspace: scratch,
         preferences,
+        notify: (note) => notifyRun(note),
         // Native runs drive the workbench browser through this pool, one slot per concurrent run.
         browser: () => workbenchBrowser?.pool,
         async openWorkspaceFolder(directory) {
@@ -904,7 +1117,6 @@ else {
     };
     const flag = process.argv.indexOf("--workspace");
     const openScratch = async () => {
-      const scratch = join(homedir(), ".local", "share", "code-penguin", "workspaces", "scratch");
       await mkdir(scratch, { recursive: true, mode: 0o700 });
       await open(scratch, !prefs.projects.some((item) => item.workspace === scratch) ||
         prefs.projects.some((item) => item.id === prefs.activeProjectId && item.workspace === homedir()));
@@ -947,6 +1159,40 @@ else {
     ipcMain.handle("copy-code", (event, text) => {
       if (fromWindow(event) && typeof text === "string" && text.length <= 8 * 1024 * 1024) clipboard.writeText(text);
     });
+    // Paste a screenshot: the clipboard's PNG is stored as a new private file
+    // (src/desktop/pasted-images.ts), which checks its size and pixel count from
+    // the header. The renderer gets an attachment for POST /api/run, never raw
+    // bytes or a path of its choosing. getType() may decode the image on this
+    // thread and reports no size beforehand, so one read runs at a time with a
+    // pause after it: holding Ctrl+V cannot keep the main process busy.
+    let clipboardReading = false;
+    let clipboardReadyAt = 0;
+    ipcMain.handle("clipboard:read-image", async (event) => {
+      if (!fromWindow(event)) return { ok: false, code: "untrusted_sender", error: "Untrusted sender." };
+      if (clipboardReading || performance.now() < clipboardReadyAt) {
+        return { ok: false, code: "busy", error: "Still adding the previous image. Try again in a moment." };
+      }
+      clipboardReading = true;
+      try {
+        const item = (await clipboard.read()).find(({ types }) => types.includes("image/png"));
+        if (!item) return { ok: false, code: "empty", error: "The clipboard has no image." };
+        const blob = await item.getType("image/png");
+        if (blob.size > PASTED_IMAGE_LIMITS.maxBytes) {
+          return { ok: false, code: "too_large", error: "Pasted images can be up to 10 MiB." };
+        }
+        const bytes = Buffer.from(await blob.arrayBuffer());
+        const stored = await savePastedImage(bytes);
+        return { ok: true, attachment: { name: stored.name, path: stored.path, kind: "file" }, mimeType: stored.mimeType,
+          size: stored.size, ...pngDimensions(bytes) };
+      } catch (error) {
+        if (error instanceof PastedImageError) return { ok: false, code: error.code, error: error.message };
+        return { ok: false, code: "storage", error: "The pasted image could not be stored." };
+      } finally {
+        clipboardReading = false;
+        clipboardReadyAt = performance.now() + 500;
+      }
+    });
+    ipcMain.handle("clipboard:has-image", (event) => fromWindow(event) && clipboard.has("image/png"));
     ipcMain.handle("choose-workspace", async (event) => {
       if (!fromWindow(event)) return;
       const selection = await dialog.showOpenDialog(window, {

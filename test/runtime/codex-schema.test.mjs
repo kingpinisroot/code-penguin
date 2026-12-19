@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { codexRuntime } from "../../src/runtime/codex.ts";
 import { codexRequest } from "../../src/runtime/codex-interactions.ts";
 import { ORCHESTRATOR_TOOL_SPECS } from "../../src/runtime/orchestrator-tools.ts";
+import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -206,4 +207,57 @@ test("Codex item/tool/call fails closed on non-object arguments and inactive tur
   assert.equal(called, false, "invalid arguments never reach orchestrator handlers");
   const inactive = await codexRequest(turn, "item/tool/call", { tool: "orchestrator_capabilities", arguments: {} }, false, new Map());
   assert.equal(inactive.success, false);
+});
+
+test("Codex dynamic tools include the desktop tools of the turn and fail closed when one is not offered", async (t) => {
+  const cwd = await codexFixture(t);
+  const calls = [];
+  const tools = {
+    specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC],
+    async call(name, args, callId) {
+      calls.push([name, args, callId]);
+      return { artifactId: "art_test", action: "created" };
+    },
+  };
+  const orchestrator = {
+    capabilities: async () => ({ targets: [] }),
+    delegate: async () => ({}),
+    tools,
+  };
+  const result = await codexRuntime.run(codexTurn(cwd, "desktop tools", { orchestrator }));
+  assert.equal(result.state, "completed", result.error);
+  const [start] = (await readFile(join(cwd, "thread-start.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(start.dynamicTools.map(({ name }) => name),
+    ["orchestrator_capabilities", "delegate_task", "artifactWrite", "proposeMemory"]);
+  const artifactSpec = start.dynamicTools.find(({ name }) => name === "artifactWrite");
+  assert.equal(artifactSpec.type, "function");
+  assert.equal(artifactSpec.inputSchema.additionalProperties, false);
+
+  const turn = codexTurn(cwd, "x", { orchestrator });
+  const created = await codexRequest(turn, "item/tool/call",
+    { tool: "artifactWrite", arguments: { title: "Plan", content: "Body" }, callId: "call-7" }, true, new Map());
+  assert.equal(created.success, true);
+  assert.deepEqual(calls, [["artifactWrite", { title: "Plan", content: "Body" }, "call-7"]]);
+  assert.deepEqual(JSON.parse(created.contentItems[0].text), { artifactId: "art_test", action: "created" });
+  const proposed = await codexRequest(turn, "item/tool/call",
+    { tool: "proposeMemory", arguments: { title: "T", content: "C", reason: "R" } }, true, new Map());
+  assert.equal(proposed.success, true);
+  assert.deepEqual(calls.at(-1), ["proposeMemory", { title: "T", content: "C", reason: "R" }, undefined]);
+
+  // Only the tools attached to this turn are callable, and an inactive or tool-less turn refuses them.
+  const partial = { ...orchestrator, tools: { specs: [ARTIFACT_TOOL_SPEC], call: tools.call } };
+  const notOffered = await codexRequest(codexTurn(cwd, "x", { orchestrator: partial }), "item/tool/call",
+    { tool: "proposeMemory", arguments: {} }, true, new Map());
+  assert.equal(notOffered.success, false);
+  assert.match(notOffered.contentItems[0].text, /not available/);
+  const noTools = { capabilities: async () => ({}), delegate: async () => ({}) };
+  for (const [active, policyTurn] of [[true, codexTurn(cwd, "x", { orchestrator: noTools })],
+    [false, codexTurn(cwd, "x", { orchestrator })]]) {
+    const refused = await codexRequest(policyTurn, "item/tool/call", { tool: "artifactWrite", arguments: {} }, active, new Map());
+    assert.equal(refused.success, false);
+    assert.match(refused.contentItems[0].text, /not available/);
+  }
+  const badArgs = await codexRequest(turn, "item/tool/call", { tool: "artifactWrite", arguments: [] }, true, new Map());
+  assert.equal(badArgs.success, false);
+  assert.match(badArgs.contentItems[0].text, /must be an object/);
 });

@@ -1,18 +1,26 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { approvalCacheKey, createRunApprovalCache } from "../../src/desktop/approval-cache.ts";
+import { approvalCacheKey, approvalRisk, createRunApprovalCache } from "../../src/desktop/approval-cache.ts";
 
 const bash = (command, tool = "bash", extra = {}) => ({ tool, args: { command, ...extra }, reason: "", turn: 1 });
 
-test("only allowlisted inspection commands are remembered by executable within caller and cwd scope", () => {
-  assert.equal(approvalCacheKey(bash("ls -la src")), "caller:lead\0execute-bin:bash\0cwd:\0net:\0bin:ls");
-  assert.equal(approvalCacheKey(bash("  ls   ")), approvalCacheKey(bash("ls -R")));
+test("commands are remembered verbatim within caller and cwd scope, including inspection binaries", () => {
+  assert.equal(approvalCacheKey(bash("ls -la src")), "caller:lead\0execute-exact:bash\0cwd:\0net:\0cmd:ls -la src");
+  // Two invocations of the same inspection binary are no longer grouped by executable.
+  assert.notEqual(approvalCacheKey(bash("  ls   ")), approvalCacheKey(bash("ls -R")));
+  assert.equal(approvalCacheKey(bash("  ls   ")), "caller:lead\0execute-exact:bash\0cwd:\0net:\0cmd:ls");
   for (const cmd of ["cat a.txt", "head -n 5 a.txt", "tail -f log", "wc -l a", "stat a", "grep foo bar"]) {
-    assert.match(approvalCacheKey(bash(cmd)), /^caller:lead\0execute-bin:bash\0cwd:\0net:\0bin:/, cmd);
+    assert.equal(approvalCacheKey(bash(cmd)), `caller:lead\0execute-exact:bash\0cwd:\0net:\0cmd:${cmd}`, cmd);
+    assert.match(approvalCacheKey(bash(cmd)), /^caller:lead\0execute-exact:bash\0cwd:\0net:\0cmd:/, cmd);
   }
   // Cwd differences stay isolated even for inspection commands.
   assert.notEqual(approvalCacheKey(bash("ls", "bash", { cwd: "/w1" })), approvalCacheKey(bash("ls", "bash", { cwd: "/w2" })));
+  assert.equal(approvalCacheKey(bash("ls", "bash", { cwd: "/w1" })),
+    "caller:lead\0execute-exact:bash\0cwd:/w1\0net:\0cmd:ls");
   // A path or quotes narrow back to exact command.
   assert.notEqual(approvalCacheKey(bash("/bin/ls -la")), approvalCacheKey(bash("ls -la")));
   assert.notEqual(approvalCacheKey(bash("'ls' -la")), approvalCacheKey(bash("ls -la")));
@@ -21,12 +29,22 @@ test("only allowlisted inspection commands are remembered by executable within c
   const del1 = approvalCacheKey({ ...bash("ls", "Codex (delegate): bash"), scope: "delegate:d-1" });
   const del2 = approvalCacheKey({ ...bash("ls", "Codex (delegate): bash"), scope: "delegate:d-2" });
   const sub1 = approvalCacheKey({ ...bash("ls"), scope: "subagent:s-1" });
-  assert.equal(del1, "caller:delegate:d-1\0execute-bin:Codex (delegate): bash\0cwd:\0net:\0bin:ls");
+  assert.equal(del1, "caller:delegate:d-1\0execute-exact:Codex (delegate): bash\0cwd:\0net:\0cmd:ls");
   assert.equal(new Set([lead, del1, del2, sub1]).size, 4);
-  // Runtimes that show the command in the title keep their scope without pinning the command.
+  // Runtimes that show the command in the title keep their scope, while the command itself stays exact.
   const acp = (command) => approvalCacheKey({ tool: `Run \`${command}\``, args: { kind: "execute", input: { command } }, reason: "", turn: 1 });
-  assert.equal(acp("ls -la"), "caller:lead\0execute-bin:Run `<cmd>`\0cwd:\0net:\0bin:ls");
-  assert.equal(acp("ls -la"), acp("ls src"));
+  assert.equal(acp("ls -la"), "caller:lead\0execute-exact:Run `<cmd>`\0cwd:\0net:\0cmd:ls -la");
+  assert.notEqual(acp("ls -la"), acp("ls src"));
+  assert.equal(acp("ls -la"), acp("ls -la"));
+});
+
+test("remembered command keys pin the full command and cwd", () => {
+  const first = approvalCacheKey(bash("cat notes.txt", "bash", { cwd: "/w/one" }));
+  assert.equal(first, "caller:lead\0execute-exact:bash\0cwd:/w/one\0net:\0cmd:cat notes.txt");
+  assert.notEqual(first, approvalCacheKey(bash("cat other.txt", "bash", { cwd: "/w/one" })));
+  assert.notEqual(first, approvalCacheKey(bash("cat notes.txt", "bash", { cwd: "/w/two" })));
+  assert.equal(first, approvalCacheKey(bash("  cat notes.txt  ", "bash", { cwd: "/w/one" })));
+  assert.notEqual(approvalCacheKey(bash("cat notes.txt")), approvalCacheKey(bash("cat notes.txt more")));
 });
 
 test("git, npm, shell syntax, globs, network contexts and mutating/unknown commands are remembered only verbatim", () => {
@@ -101,6 +119,99 @@ test("other tools scope lazy MCP and fetch origins safely; multi-scope grants an
   );
   assert.equal(approvalCacheKey({ tool: "WebFetch", args: { input: { url: "file:///etc/passwd" } }, reason: "", turn: 1 }), undefined);
   assert.equal(approvalCacheKey({ tool: "WebFetch", args: { input: {} }, reason: "", turn: 1 }), undefined);
+});
+
+test("approvalRisk flags hidden-content when redaction or truncation changed the shown command", () => {
+  const workspace = "/work";
+  const redacted = approvalRisk({
+    kind: "tool", tool: "bash",
+    args: { command: "echo $(id) [redacted]" },
+    rawArgs: { command: "echo $(id) sk-live-secret-1234" },
+    workspace,
+  });
+  assert.equal(redacted.level, "high");
+  assert.ok(redacted.signals.includes("hidden-content"));
+  assert.ok(redacted.signals.includes("shell-syntax"));
+  assert.doesNotMatch(JSON.stringify(redacted), /sk-live-secret-1234/);
+
+  const truncated = approvalRisk({
+    kind: "tool", tool: "bash",
+    args: { command: "echo ok …[truncated]" },
+    rawArgs: { command: "echo ok …[truncated]" },
+    workspace,
+  });
+  assert.equal(truncated.level, "high");
+  assert.ok(truncated.signals.includes("hidden-content"));
+
+  const overlong = approvalRisk({
+    kind: "tool", tool: "bash",
+    args: { command: `echo ${"a".repeat(2100)}` },
+    rawArgs: { command: `echo ${"a".repeat(2100)}` },
+    workspace,
+  });
+  assert.equal(overlong.level, "high");
+  assert.ok(overlong.signals.includes("hidden-content"));
+
+  const emptied = approvalRisk({
+    kind: "tool", tool: "bash",
+    args: { command: "" },
+    rawArgs: { command: "echo hi" },
+    workspace,
+  });
+  assert.equal(emptied.level, "high");
+  assert.ok(emptied.signals.includes("hidden-content"));
+  assert.equal("command" in emptied, false);
+});
+
+test("approvalRisk recognizes long and combined rm options as destructive", () => {
+  const workspace = "/work";
+  for (const command of ["rm --recursive --force build", "rm --force --recursive build", "rm -r --force build", "rm --force -r build"]) {
+    const risk = approvalRisk({ kind: "tool", tool: "bash", args: { command }, workspace });
+    assert.equal(risk.level, "high", command);
+    assert.ok(risk.signals.includes("destructive-command"), command);
+  }
+});
+
+test("approvalRisk resolves symlinks so a workspace link to outside is outside-workspace", () => {
+  const root = mkdtempSync(join(tmpdir(), "penguin-risk-symlink-"));
+  try {
+    const workspace = join(root, "workspace");
+    const outside = join(root, "outside");
+    mkdirSync(workspace);
+    mkdirSync(outside);
+    writeFileSync(join(outside, "data.txt"), "x");
+    symlinkSync(join(outside, "data.txt"), join(workspace, "link.txt"));
+    symlinkSync(outside, join(workspace, "linkdir"));
+
+    for (const target of ["link.txt", "linkdir/data.txt"]) {
+      const risk = approvalRisk({ kind: "tool", tool: "writeFile", args: { path: target }, workspace });
+      assert.equal(risk.level, "high", target);
+      assert.ok(risk.signals.includes("outside-workspace"), target);
+    }
+    const command = approvalRisk({ kind: "tool", tool: "bash", args: { command: "cat linkdir/data.txt" }, workspace });
+    assert.equal(command.level, "high");
+    assert.ok(command.signals.includes("outside-workspace"));
+    const inside = approvalRisk({ kind: "tool", tool: "writeFile", args: { path: "notes.txt" }, workspace });
+    assert.equal(inside.signals.includes("outside-workspace"), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("approvalRisk rates sensitive or outside-workspace command path arguments high", () => {
+  const workspace = "/work";
+  const sshKey = approvalRisk({ kind: "tool", tool: "bash", args: { command: "cat ~/.ssh/id_rsa" }, workspace });
+  assert.equal(sshKey.level, "high");
+  assert.ok(sshKey.signals.includes("sensitive-path"));
+
+  const tree = approvalRisk({ kind: "tool", tool: "bash", args: { command: "tree -o ~/.bashrc" }, workspace });
+  assert.equal(tree.level, "high");
+  assert.ok(tree.signals.includes("outside-workspace"));
+
+  const uniq = approvalRisk({ kind: "tool", tool: "bash", args: { command: "uniq a ~/.profile" }, workspace });
+  assert.equal(uniq.level, "high");
+  assert.ok(uniq.signals.includes("outside-workspace"));
+  assert.equal(uniq.signals.includes("read-only-command"), false);
 });
 
 test("a run cache is bounded, in memory and never shared between runs", () => {

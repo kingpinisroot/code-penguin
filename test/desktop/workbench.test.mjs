@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore, MemoryDraftStore, startDesktop } from "../../dist/desktop/server.mjs";
 import { contrastRatio } from "../../src/desktop/theme.ts";
 import { updateModelPreferences } from "../../src/desktop/providers.ts";
 import { ORCHESTRATOR_HINT } from "../../src/runtime/orchestrator-tools.ts";
 import { appendSessionEvent, createSession, loadSession, runtimeLink, runtimeSegments } from "../../src/sessions/index.ts";
+import { updateThreadMetadata } from "../../src/sessions/threads.ts";
 
 const executable = process.env.PENGUIN_TEST_BROWSER;
 
@@ -25,23 +27,25 @@ async function waitFor(check, description) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function browserPage(t, profile, switches = []) {
-  const child = spawn(executable, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
-    "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0",
-    `--user-data-dir=${profile}`, "--window-size=1200,760", ...switches, "about:blank"], { stdio: "ignore" });
-  const exited = once(child, "exit");
-  t.after(async () => { child.kill(); await exited; });
-  const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
-    .catch(() => "")).split("\n")[0], "browser debugger");
-  const page = await waitFor(async () => {
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
-  }, "Chromium page target");
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
+const BROWSER_FLAGS = [
+  "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+  "--disable-background-networking", "--disable-component-update", "--disable-extensions",
+  "--disable-sync", "--disable-crash-reporter", "--disable-breakpad", "--no-pings",
+  "--no-first-run", "--no-default-browser-check", "--renderer-process-limit=2",
+  "--remote-debugging-port=0",
+];
+
+async function connectCdp(wsUrl) {
+  const socket = new WebSocket(wsUrl);
   await once(socket, "open");
-  t.after(() => socket.close());
   let next = 0;
   const calls = new Map();
+  const rejectAll = (message) => {
+    for (const { reject } of calls.values()) reject(new Error(message));
+    calls.clear();
+  };
+  socket.addEventListener("close", () => rejectAll("Browser CDP connection closed"));
+  socket.addEventListener("error", () => rejectAll("Browser CDP connection failed"));
   socket.addEventListener("message", ({ data }) => {
     const event = JSON.parse(data);
     if (!calls.has(event.id)) return;
@@ -51,6 +55,10 @@ async function browserPage(t, profile, switches = []) {
     else resolve(event.result);
   });
   const send = (method, params = {}) => new Promise((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) {
+      reject(new Error("Browser CDP socket is not open"));
+      return;
+    }
     const id = ++next;
     calls.set(id, { resolve, reject });
     socket.send(JSON.stringify({ id, method, params }));
@@ -60,7 +68,128 @@ async function browserPage(t, profile, switches = []) {
     if (exceptionDetails) throw new Error(result.description ?? exceptionDetails.text);
     return result.value;
   };
-  return { send, evaluate };
+  const close = () => {
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
+  };
+  return { send, evaluate, close };
+}
+
+async function launchBrowser(profile, switches = []) {
+  const detached = process.platform !== "win32";
+  const child = spawn(executable, [
+    ...BROWSER_FLAGS, `--user-data-dir=${profile}`, "--window-size=1200,760", ...switches, "about:blank",
+  ], { stdio: "ignore", detached });
+  let exitedFlag = false;
+  const exited = once(child, "exit").then(() => { exitedFlag = true; });
+  const killGroup = (signal) => {
+    if (!child.pid) return;
+    // Kill the whole process group so wrapper scripts like /usr/bin/brave-browser
+    // cannot orphan their browser/renderer/crashpad children after child.kill().
+    if (detached) {
+      try { process.kill(-child.pid, signal); } catch { /* ESRCH */ }
+    }
+    try { child.kill(signal); } catch { /* already gone */ }
+  };
+  const onProcessExit = () => killGroup("SIGKILL");
+  process.once("exit", onProcessExit);
+  let browserCdp = null;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    process.off("exit", onProcessExit);
+    if (browserCdp) {
+      await Promise.race([browserCdp.send("Browser.close").catch(() => {}), delay(1500)]);
+      browserCdp.close();
+    }
+    if (!exitedFlag) await Promise.race([exited, delay(2000)]);
+    if (!exitedFlag) {
+      killGroup("SIGTERM");
+      await Promise.race([exited, delay(1500)]);
+    }
+    killGroup("SIGKILL");
+    await Promise.race([exited, delay(500)]);
+  };
+  try {
+    const port = await waitFor(async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")
+      .catch(() => "")).split("\n")[0], "browser debugger");
+    const version = await waitFor(async () => {
+      const info = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json().catch(() => null);
+      return info?.webSocketDebuggerUrl ? info : null;
+    }, "browser WebSocket endpoint");
+    browserCdp = await connectCdp(version.webSocketDebuggerUrl);
+    return { port, send: browserCdp.send, close, child, get alive() { return !closed && !exitedFlag; } };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+let sharedBrowserState = null;
+
+async function getSharedBrowser() {
+  if (sharedBrowserState) {
+    const current = await sharedBrowserState.catch(() => null);
+    if (current?.browser.alive) return current;
+    sharedBrowserState = null;
+  }
+  const promise = (async () => {
+    const profile = await mkdtemp(join(tmpdir(), "penguin-shared-browser-"));
+    try {
+      const browser = await launchBrowser(profile);
+      once(browser.child, "exit").then(() => {
+        if (sharedBrowserState === promise) sharedBrowserState = null;
+      });
+      return { browser, profile };
+    } catch (error) {
+      await rm(profile, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+      throw error;
+    }
+  })();
+  sharedBrowserState = promise;
+  return promise;
+}
+
+after(async () => {
+  const pending = sharedBrowserState;
+  sharedBrowserState = null;
+  if (!pending) return;
+  const state = await pending.catch(() => null);
+  if (!state) return;
+  await state.browser.close();
+  await rm(state.profile, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+});
+
+async function browserPage(t, profile, switches = []) {
+  if (switches.length > 0) {
+    const browser = await launchBrowser(profile, switches);
+    t.after(() => browser.close());
+    const page = await waitFor(async () => {
+      const targets = await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json();
+      return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+    }, "Chromium page target");
+    const cdp = await connectCdp(page.webSocketDebuggerUrl);
+    t.after(() => cdp.close());
+    return { send: cdp.send, evaluate: cdp.evaluate };
+  }
+  const { browser } = await getSharedBrowser();
+  const { browserContextId } = await browser.send("Target.createBrowserContext");
+  let targetId;
+  let cdp;
+  t.after(async () => {
+    cdp?.close();
+    if (targetId) await browser.send("Target.closeTarget", { targetId }).catch(() => {});
+    await browser.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
+  });
+  ({ targetId } = await browser.send("Target.createTarget", {
+    url: "about:blank", browserContextId, width: 1200, height: 760,
+  }));
+  const page = await waitFor(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json();
+    return targets.find((target) => target.id === targetId && target.webSocketDebuggerUrl);
+  }, "Chromium incognito page target");
+  cdp = await connectCdp(page.webSocketDebuggerUrl);
+  return { send: cdp.send, evaluate: cdp.evaluate };
 }
 
 test("Settings keeps behavior and read-only sandbox diagnostics without duplicated policy controls",
@@ -93,10 +222,100 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
       document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
       !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
-    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button")].map((item) => item.dataset.view)`),
-      ["mcp", "skills", "hooks", "plugins"]);
+    // One dockyard entry replaces the four separate integration views; a
+    // disclosure beside it links straight to each hub target.
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button[data-view]")].map((item) => item.dataset.view)`),
+      ["integrations"]);
+    // The toggle sits in the sidebar, which starts as a rail in this window.
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
+    await waitFor(() => evaluate(`document.querySelector("#sidebar").classList.contains("open")`), "sidebar open for integration links");
+    const integrationLinks = () => evaluate(`(() => {
+      const toggle = document.querySelector("#integrations-toggle");
+      const links = document.querySelector("#integration-links");
+      const items = [...(links?.querySelectorAll("[data-hub-target]") ?? [])];
+      return {
+        expanded: toggle?.getAttribute("aria-expanded"),
+        controls: toggle?.getAttribute("aria-controls"),
+        hidden: links?.hidden,
+        visible: items.filter((item) => item.getClientRects().length > 0).length,
+        targets: items.map((item) => item.dataset.hubTarget),
+      };
+    })()`);
+    const collapsedLinks = await integrationLinks();
+    assert.deepEqual({ expanded: collapsedLinks.expanded, controls: collapsedLinks.controls,
+      hidden: collapsedLinks.hidden, visible: collapsedLinks.visible },
+    { expanded: "false", controls: "integration-links", hidden: true, visible: 0 });
+    await evaluate(`document.querySelector("#integrations-toggle").click()`);
+    const expandedLinks = await integrationLinks();
+    assert.equal(expandedLinks.expanded, "true");
+    assert.equal(expandedLinks.hidden, false);
+    assert.equal(expandedLinks.visible, expandedLinks.targets.length);
+    assert.deepEqual([...expandedLinks.targets].sort(), [...await evaluate(
+      `[...document.querySelectorAll("#integration-hub nav [data-view]")].map((item) => item.dataset.view)`), "catalog"].sort());
+    await evaluate(`document.querySelector("#integrations-toggle").click()`);
+    assert.deepEqual(await integrationLinks(), collapsedLinks);
+
+    // A link opens its hub view directly, and the Catalog keeps its toolbar above the results.
+    await evaluate(`document.querySelector("#integrations-toggle").click();
+      document.querySelector('#integration-links [data-hub-target="catalog"]').click()`);
+    await waitFor(() => evaluate(`!document.querySelector("#hub-catalog").hidden &&
+      document.querySelector("#hub-overview").hidden &&
+      document.querySelector("#hub-catalog-tab").getAttribute("aria-current") === "page" &&
+      document.querySelector('#integration-links [data-hub-target="catalog"]').getAttribute("aria-current") === "page"`),
+    "catalog from the sidebar link");
+    await waitFor(() => evaluate(`document.querySelector("#hub-catalog .catalog-item")`), "hub catalog entries");
+    assert.ok(await evaluate(`(() => {
+      const tools = document.querySelector("#hub-catalog .catalog-tools");
+      const list = document.querySelector("#hub-catalog .catalog-list");
+      if (!tools || !list) return false;
+      const toolbar = tools.getBoundingClientRect();
+      const results = list.getBoundingClientRect();
+      return Boolean(tools.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+        toolbar.bottom <= results.top + 1 &&
+        Boolean(tools.querySelector(".catalog-search")) && Boolean(tools.querySelector(".catalog-tabs"));
+    })()`), "hub catalog toolbar above its results");
+    const hubEntries = () => evaluate(`document.querySelectorAll("#hub-catalog .catalog-item").length`);
+    const hubTotal = await hubEntries();
+    assert.ok(hubTotal > 1);
+    await evaluate(`(() => {
+      const search = document.querySelector("#hub-catalog .catalog-search");
+      search.value = "deepseek";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(async () => (await hubEntries()) === 1, "hub catalog search");
+    assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-item").dataset.catalogEntry`), "model.deepseek-chat");
+    assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-count").textContent`), "1 entry");
+    await evaluate(`(() => {
+      const search = document.querySelector("#hub-catalog .catalog-search");
+      search.value = "";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(async () => (await hubEntries()) === hubTotal, "hub catalog search cleared");
+
+    // The toolbar and the sidebar links wrap instead of overflowing a narrow window.
+    const wideWidth = await evaluate("innerWidth");
+    await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 700, deviceScaleFactor: 1, mobile: false });
+    await waitFor(() => evaluate("innerWidth === 480"), "narrow hub");
+    assert.ok(await evaluate(`(() => {
+      const tools = document.querySelector("#hub-catalog .catalog-tools");
+      const list = document.querySelector("#hub-catalog .catalog-list");
+      return tools.scrollWidth <= tools.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1 &&
+        tools.getBoundingClientRect().bottom <= list.getBoundingClientRect().top + 1;
+    })()`), "hub catalog fits 480px");
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+      if (document.querySelector("#integration-links").hidden) document.querySelector("#integrations-toggle").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#sidebar").classList.contains("open") &&
+      document.querySelector("#integration-links").getClientRects().length > 0`), "narrow sidebar links");
+    assert.ok(await evaluate(`(() => {
+      const links = document.querySelector("#integration-links");
+      return links.scrollWidth <= links.clientWidth + 1;
+    })()`), "integration links fit the narrow sidebar");
+    await evaluate(`document.querySelector("#sidebar-scrim").click()`);
+    await send("Emulation.clearDeviceMetricsOverride");
+    await waitFor(() => evaluate(`innerWidth === ${wideWidth}`), "restored window");
     for (const view of ["mcp", "skills", "hooks", "plugins"]) {
-      await evaluate(`document.querySelector('#sidebar [data-view="${view}"]').click()`);
+      await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
+        document.querySelector('#integration-hub [data-view="${view}"]').click()`);
       assert.ok(await evaluate(`!document.getElementById("${view}").hidden`), view);
       assert.equal(await evaluate(`location.hash`), `#${view}`);
       // Chat stays reachable from the content area, not only from the sidebar.
@@ -106,15 +325,19 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     }
     await evaluate(`document.querySelector(".brand #new").click()`);
     assert.ok(await evaluate(`!document.querySelector("#chat").hidden && !document.querySelector("#empty").hidden`));
-    // View changes are addressable: Back returns to the previous section.
-    await evaluate(`document.querySelector('#sidebar [data-view="mcp"]').click()`);
+    // View changes are addressable: Back walks the dockyard entry and tab.
+    await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
+      document.querySelector('#integration-hub [data-view="mcp"]').click()`);
     await waitFor(() => evaluate(`!document.querySelector("#mcp").hidden`), "mcp view before history back");
+    await evaluate(`history.back()`);
+    await waitFor(() => evaluate(`!document.querySelector("#integrations").hidden`), "history back to the dockyard");
     await evaluate(`history.back()`);
     await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "history back to chat");
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["interface", "agent", "models", "integrations", "workspace", "security"]);
+      ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+        "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
     assert.ok(await evaluate('document.querySelector("#default-permission-preset").disabled'));
@@ -127,7 +350,9 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
 
     await evaluate(`document.querySelector('[data-settings="agent"]').click()`);
     assert.ok(await evaluate(`document.querySelector("#agent-settings").offsetHeight > 0 &&
-      document.querySelector("#prompt-settings").offsetHeight > 0`));
+      document.querySelector("#prompt-settings").offsetHeight === 0`));
+    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
+    assert.ok(await evaluate(`document.querySelector("#prompt-settings").offsetHeight > 0`));
     await evaluate(`document.querySelector('[data-settings="workspace"]').click()`);
     const checkboxAlignment = () => evaluate(`(() => {
       const field = document.querySelector('#project-behavior input[type="checkbox"]');
@@ -239,7 +464,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     for (let index = 0; index < 24; index++) {
       await createSession({ workspace, penguinHome: home, projectId, model: "fixture", title: `Saved conversation ${index}` });
     }
-    const session = await createSession({ workspace, penguinHome: home, projectId, model: "fixture", title: "Workbench fixture" });
+    const session = await createSession({ workspace, penguinHome: home, projectId, model: "fixture", title: "Workbench fixture",
+      attachments: [{ id: "fixture-note", name: "note.txt", path: join(workspace, "note.txt"), kind: "file" }] });
     await appendSessionEvent(session, { type: "user", role: "user", content: "Short user message." });
     await appendSessionEvent(session, {
       type: "assistant", role: "assistant",
@@ -248,6 +474,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       reasoning: "Original reasoning.",
       responseModel: { actualModel: "fixture-original", modelSource: "reported" },
     });
+    await updateThreadMetadata(session, { tags: ["release"] });
 
     let appearance;
     const profile = { id: "profile-fixture", label: "Fixture provider", adapter: "openai", baseUrl: endpoint + "/v1",
@@ -289,6 +516,41 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       search.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll(".session-row .session span")].map((node) => node.textContent)`), ["Workbench fixture"]);
+    await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseenter"))`);
+    await waitFor(() => evaluate(`document.querySelector(".session-preview")?.textContent.includes("Original answer.")`), "session hover preview");
+    const preview = await evaluate(`(() => {
+      const card = document.querySelector(".session-preview");
+      return {
+        role: card.getAttribute("role"),
+        title: card.querySelector("strong")?.textContent,
+        byline: card.querySelector(".session-preview-role")?.textContent,
+        body: card.querySelector("p")?.textContent,
+        meta: [...card.querySelectorAll(".session-preview-meta span")].map(node => node.textContent),
+      };
+    })()`);
+    assert.deepEqual({ ...preview, body: undefined }, {
+      role: "tooltip",
+      title: "Workbench fixture",
+      byline: "Assistant",
+      body: undefined,
+      meta: ["release", "1 attachment"],
+    });
+    assert.match(preview.body, /^Original answer\./);
+    await evaluate(`document.querySelector(".session-row .session").dispatchEvent(new MouseEvent("mouseleave"))`);
+    assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+      document.querySelector(".session-row .session").focus()`);
+    await waitFor(() => evaluate(`!!document.querySelector(".session-preview")`), "session focus preview");
+    await evaluate(`document.querySelector(".session-row .session").blur()`);
+    assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
+    await evaluate(`document.querySelector(".session-row .session").focus();
+      document.querySelector("#scroll").dispatchEvent(new Event("scroll"))`);
+    assert.equal(await evaluate(`document.querySelector(".session-preview")`), null);
+    assert.ok(await evaluate(`(() => {
+      const prompt = document.querySelector("#prompt");
+      return !prompt.placeholder.includes(String.fromCharCode(96).repeat(3)) &&
+        prompt.placeholder.includes("@ plugins, files & sessions") && Boolean(document.querySelector("#insert-code"));
+    })()`));
     await evaluate(`document.querySelector("#search").value = "";
       document.querySelector("#search").dispatchEvent(new Event("input", { bubbles: true }));
       const prompt = document.querySelector("#prompt");
@@ -307,7 +569,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       mode.value = "high";
       mode.dispatchEvent(new Event("change")); })()`);
     await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "high" && !document.querySelector("#reasoning-mode").disabled`), "saved chat effort");
-    await evaluate(`document.querySelector("#project-picker").open = true`);
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+      document.querySelector("#project-picker").open = true`);
     for (const selector of ["#scroll", "#sessions", "#project-menu"]) {
       const scroll = await evaluate(`(() => {
         const node = document.querySelector("${selector}");
@@ -318,7 +581,8 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
       assert.equal(scroll[1], true, selector);
       assert.ok(scroll[2] > 0, selector);
     }
-    await evaluate(`document.querySelector("#project-picker").open = false; document.querySelector("#scroll").scrollTop = 0`);
+    await evaluate(`document.querySelector("#project-picker").open = false; document.querySelector("#scroll").scrollTop = 0;
+      if (document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
     const bounds = () => evaluate(`[".titlebar", "#scroll", ".composer-wrap"].map(selector => {
       const {x,y,width,height} = document.querySelector(selector).getBoundingClientRect();
       return [x,y,width,height];
@@ -414,6 +678,7 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     assert.match(await evaluate(`document.querySelector("#autonomy-value").textContent`), /85 · Autonomous/);
     await evaluate(`document.querySelector("#agent-settings").requestSubmit()`);
     await waitFor(() => evaluate(`document.querySelector("#alert span").textContent === "Settings saved."`), "saved behavior");
+    await evaluate(`document.querySelector('[data-settings="prompt"]').click()`);
     assert.ok(await evaluate(`document.querySelector("#prompt-settings").offsetHeight > 0`));
     assert.match(await evaluate(`document.querySelector("#core-prompt").textContent`), /Permissions and isolation are enforced by the runtime/);
     await evaluate(`document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true; document.querySelector("#probe-sandbox").click()`);
@@ -522,10 +787,18 @@ test("workbench uses thin scrollbars and keeps live reasoning on navigable respo
     await evaluate(`(() => { const mode = document.querySelector("#reasoning-mode");
       mode.value = "low"; mode.dispatchEvent(new Event("change")); })()`);
     await waitFor(() => evaluate(`document.querySelector("#reasoning-mode").value === "low" && !document.querySelector("#reasoning-mode").disabled`), "saved low effort");
-    await evaluate(`document.querySelector('[aria-label="Edit this message"]').click();
-      document.querySelector('#dialog-form textarea[name="content"]').value = "Edited in this chat.";
-      document.querySelector("#dialog-form").requestSubmit();`);
+    await evaluate(`document.querySelector('[aria-label="Edit this message"]').click()`);
+    await waitFor(() => evaluate(`Boolean(document.querySelector("#editing-message textarea[name=content]")) &&
+      document.querySelector("#editing-message").closest(".message.user") ===
+        document.querySelector('[aria-label="Edit this message"]').closest(".message.user") &&
+      document.activeElement === document.querySelector("#editing-message textarea")`), "inline message editor");
+    await evaluate(`(() => {
+      const form = document.querySelector("#editing-message");
+      form.querySelector('textarea[name="content"]').value = "Edited in this chat.";
+      form.requestSubmit();
+    })()`);
     await waitFor(() => evaluate(`!document.querySelector("#runtime").disabled &&
+      !document.querySelector("#editing-message") &&
       document.querySelector(".message.user").textContent.includes("Edited in this chat.") &&
       document.querySelector(".message.assistant .assistant-response > .chat-text")?.textContent.includes("Alternative answer.")`), "edited chat response");
     assert.equal(await evaluate(`document.querySelectorAll(".session-row").length`), chatsBeforeEdit);
@@ -666,7 +939,7 @@ test("composer keeps attachments with their draft and sends a persisted image, f
     await mention("@note", "Filenote.txt");
     await waitFor(async () => (await pending()).includes("note.txt"), "file mention attached");
     await click('#pending-attachments button[aria-label="Remove note.txt"]');
-    await mention("@Other", "Conversation excerptOther chat");
+    await mention("@Other", "Chat excerptOther chat");
     await waitFor(() => evaluate(`document.querySelector("#dialog-title").textContent.includes("Reference from Other chat")`), "reference picker");
     assert.ok(await evaluate(`document.querySelector(".excerpt-choice input:checked") !== null`));
     await click("#confirm");
@@ -724,16 +997,42 @@ test("composer keeps attachments with their draft and sends a persisted image, f
         .then((response) => { window.__preferenceStatus = response.status; });`);
     await waitFor(() => evaluate(`window.__preferenceStatus !== "pending"`), "mid-run preference write");
     assert.equal(await evaluate(`window.__preferenceStatus`), 200);
-    await evaluate(`document.querySelector('#sidebar [data-view="mcp"]').click()`);
+    await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
+      document.querySelector('#integration-hub [data-view="mcp"]').click()`);
     assert.ok(await evaluate(`!document.querySelector("#mcp").hidden`));
         await evaluate(`document.querySelector(".session-row.running .session").click()`);
     await waitFor(() => evaluate(`!document.querySelector("#chat").hidden`), "return to the running chat");
 
     finish.resolve();
     await waitFor(idle, "finished attachment send");
+    const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+    const full = new Intl.NumberFormat();
     await waitFor(() => evaluate(`${get("#context-label")}.textContent.startsWith("13%")`), "reported context usage");
     assert.equal(await evaluate(`${get("#context-label")}.textContent`),
-      await evaluate(`(() => { const f = new Intl.NumberFormat(); return \`13% · \${f.format(1024)} / \${f.format(8192)}\`; })()`));
+      `13% · ${compact.format(1024)} / ${compact.format(8192)}`);
+    assert.equal(await evaluate(`${get("#context-label")}.title`),
+      `13% · ${full.format(1024)} / ${full.format(8192)}`);
+    assert.ok((await evaluate(`${get("#context-indicator")}.title`)).includes(`${full.format(1024)} / ${full.format(8192)}`));
+    assert.ok(await evaluate(`Boolean(${get(".compose-meta #context-indicator")}) &&
+      !${get(".composer-controls #context-indicator")}`), "context indicator sits in the compose meta row");
+    assert.equal(await evaluate(`${get("#context-projection")}.textContent`), "");
+    await evaluate(`(() => {
+      const input = ${get("#prompt")};
+      input.value = "abc";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(await evaluate(`${get("#context-projection")}.textContent`), "");
+    await evaluate(`(() => {
+      const input = ${get("#prompt")};
+      input.value = "a".repeat(400);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(() => evaluate(`${get("#context-projection")}.textContent === " → ~14%"`), "projected context percentage");
+    await evaluate(`(() => {
+      const input = ${get("#prompt")};
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
     assert.match(await evaluate(`${get("#run-timing")}.textContent`), /\d/);
     await click("#context-indicator");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Context usage");
@@ -891,7 +1190,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     const skill = '#skills [data-skill="fixture-guide"]';
     await visible(skill + ' [aria-checked="true"]');
     assert.equal(await evaluate('document.querySelectorAll("#skills .capability-panel, #skills [data-skill=fixture-guide]").length'), 1);
-    assert.match(await evaluate(`${get(skill)}.innerText`), /penguin.json[\s\S]*Applies to all projects/);
+    assert.match(await evaluate('document.querySelector("#skills [data-source=config]").innerText'), /penguin.json[\s\S]*All projects/);
     await click(skill + ' .skill-main');
     await visible(".skill-instructions");
     assert.equal(await evaluate('document.querySelector(".skill-instructions").textContent'), "Review changes.");
@@ -931,7 +1230,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     assert.ok(await evaluate('!window.submission && !catalogPath.includes("session=")'));
     await visible('#effort-choices [data-effort="high"]');
     await click('#model-choices [data-model="second"]');
-    assert.equal(await evaluate('document.querySelector("#effort-choices").innerText.trim()'), "Auto");
+    assert.equal(await evaluate('document.querySelector("#effort-choices").innerText.trim()'), "No reasoning options.");
     assert.ok(await evaluate('!document.querySelector("#antigravity-effort").disabled'));
     await evaluate("window.signedOut = true");
     await click("#runtime-tabs [data-runtime=penguin]");
@@ -1244,7 +1543,8 @@ test("right workbench previews files and both Git columns and keeps native brows
       q("#browser-fullscreen use").getAttribute("href") === "#i-minimize" &&
       getComputedStyle(q("#browser-fullscreen svg")).transform === "none" &&
       getComputedStyle(q("#browser-go svg")).transform !== "none"`));
-    await evaluate(`window.escapeKey = () => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await evaluate(`window.escapeKey = () => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       q("#browser-url").focus(); escapeKey(); q("#model-picker").open = true; escapeKey()`);
     assert.ok(await evaluate('!q("#model-picker").open && q("#workbench").classList.contains("browser-fullscreen")'));
     await evaluate("escapeKey()");
@@ -1270,7 +1570,11 @@ test("right workbench previews files and both Git columns and keeps native brows
     await click("#menu");
     await until("!snapshot.visible");
     await click("#menu");
+    await until("q('#workbench').hidden && !snapshot.visible");
+    assert.ok(await evaluate("q('#workbench').hidden && !snapshot.visible"), "closing the sidebar leaves the workbench dismissed");
+    await click("#workbench-toggle");
     await until("snapshot.visible");
+    await until(exactBounds("show"));
     await evaluate(`q('#browser-url').value = 'localhost:5173'; q('#browser-toolbar').requestSubmit()`);
     await until(`q('#browser-url').value === 'http://localhost:5173/'`);
     await evaluate(`emitState({...snapshot, canGoBack:true, canGoForward:true, title:'Example'})`);
@@ -1472,7 +1776,8 @@ test("HTTP MCP browser sign-in uses a public client without a PAT and reports un
         const row = [...document.querySelectorAll("#servers .record")].find(r => r.textContent.startsWith(name));
         [...row.querySelectorAll("button")].find(b => b.textContent.startsWith(label)).click();
       };
-      q('#sidebar [data-view=mcp]').click();
+      q('#sidebar [data-view=integrations]').click();
+      q('#integration-hub [data-view=mcp]').click();
       act("other", "Sign in");
     `);
     await until(`q("#alert").textContent.includes("did not advertise OAuth")`);
@@ -1580,22 +1885,34 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed, preferences, initScript) {
+async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
+  const previousHome = process.env.HOME;
+  const previousCodexHome = process.env.CODEX_HOME;
   const home = process.env.PENGUIN_HOME = join(root, "home");
+  // Skill discovery reads HOME/CODEX_HOME directly, not PENGUIN_HOME.
+  process.env.HOME = home;
+  process.env.CODEX_HOME = join(home, ".codex");
   t.after(async () => {
     if (previous === undefined) delete process.env.PENGUIN_HOME;
     else process.env.PENGUIN_HOME = previous;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
   await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
-  const { url, server } = await startDesktop({ cwd: workspace, preferences });
+  const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
-  const until = expression => waitFor(() => evaluate(expression), expression);
+  // A navigation drops the query in flight. The next one reads the new page.
+  const until = expression => waitFor(() => evaluate(expression).catch(error => {
+    if (error.message !== "Inspected target navigated or closed") throw error;
+  }), expression);
   if (initScript) {
     await send("Page.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
@@ -1617,7 +1934,29 @@ async function threadPage(t, seed, preferences, initScript) {
     await evaluate('q("#confirm").click()');
     await until('!q("#dialog").open');
   }
-  return { send, evaluate, until, browse, submit };
+  // Page.reload resolves before the old document is gone. A marker on the old
+  // window tells the two apart, then the condition waits for the app itself.
+  async function reload(ready = 'q("#new")?.disabled === false') {
+    await evaluate("window.__penguinReloading = true");
+    await send("Page.reload");
+    await until(`window.__penguinReloading === undefined && document.readyState === "complete"`);
+    await evaluate("window.q = s => document.querySelector(s); void 0");
+    await until(ready);
+  }
+  return { root, workspace, home, url, send, evaluate, until, reload, browse, submit };
+}
+
+function desktopApi(url) {
+  const parsed = new URL(url);
+  const token = parsed.hash.slice(1);
+  return async (path, method = "GET", data) => {
+    const response = await fetch(new URL(path, url), {
+      method,
+      headers: { "X-Penguin-Token": token, Origin: parsed.origin, ...(data === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    return response.json();
+  };
 }
 
 test("browser sessions follow chat selection, keep background agents hidden and close only idle run tabs", threadBrowser, async t => {
@@ -1980,7 +2319,7 @@ test("AI Review streams real findings, restores history, drafts fixes and stops 
   assert.match(JSON.stringify(calls[0]), /Focus on edge cases/);
   assert.match(await evaluate('q("#review-saved").value && q("#review-saved").textContent'), /Audit/);
   assert.match(await evaluate('q("#review-results").textContent'), /1 rejected/);
-  assert.match(await evaluate('q("#review-results").textContent'), /binary.bin · skipped · binary/);
+  assert.match(await evaluate('q("#review-results").textContent'), /1 of 2 files reviewed · 1 skipped[\s\S]*Reviewed1app\.js[\s\S]*Binary files1binary\.bin/);
   assert.ok(await evaluate('!q(".review-finding img") && q(".review-finding h3").textContent.includes("<img")'));
   assert.match(await evaluate('q(".review-patch mark").textContent'), /changed = 2;[\s\S]*check\(changed\)/);
   await evaluate('q(".review-fix").click()');
@@ -1992,9 +2331,10 @@ test("AI Review streams real findings, restores history, drafts fixes and stops 
   await evaluate('q("#review-stop").click()');
   await until('q(".review-outcome")?.dataset.status === "cancelled" && !q("#new").disabled');
   assert.ok(await evaluate('q(".review-finding") && q("#review-saved").options.length === 2'));
+  await evaluate("window.beforeReload = true");
   await send("Page.reload");
-  await until('document.querySelector(".session") && !document.querySelector("#new").disabled');
-  await evaluate('window.q = s => document.querySelector(s); q(".session").click(); q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('!window.beforeReload && document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await evaluate('window.q = s => document.querySelector(s); q(".session").click(); if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#tab-review").click()');
   await until('q("#review-saved").options.length === 2 && q(".review-patch mark")');
   await evaluate(`const originalFetch = window.fetch;
     window.fetch = (url, opts) => {
@@ -2059,7 +2399,7 @@ test("AI Review handles stale pages, busy and skipped runs, partial output and s
   await until('!q("#review-run").disabled');
   assert.deepEqual(await evaluate("pages"), [null, "opaque", null, "opaque"]);
   assert.ok(await evaluate('q(".wb-top").scrollWidth <= q(".wb-top").clientWidth && q(".review-scroll").scrollWidth <= q(".review-scroll").clientWidth'));
-  for (const message of ["Another window", "binary", "Not saved", "Provider failed"]) {
+  for (const message of ["Another window", "Binary files", "Not saved", "Provider failed"]) {
     await evaluate('q("#review-run").click()');
     await until(`!q("#review-run").disabled && q("#panel-review").textContent.includes("${message}")`);
     if (message === "Not saved") {
@@ -2193,12 +2533,19 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
     emit("tool_start",{...bash,turnId:"s:0"});
     emit("tool_start",{turnId:"s:0",id:"browser",name:"browserNavigate",args:{url:"http://localhost:9000"}})`);
   await until('tool("shell")?.dataset.state === "running" && tool("browser")');
+  // One closed line names the current work. Its calls and reasoning stay one click away.
+  await evaluate('window.activity=tool("shell").closest(".tool-group"); window.heading=()=>activity.querySelector("summary").textContent');
+  assert.ok(await evaluate('!activity.open && activity.classList.contains("running") && tool("browser").closest(".tool-group") === activity'));
+  assert.match(await evaluate('heading()'), /and 1 more.* · 2 tool calls$/);
+  await evaluate('activity.querySelector("summary").click()');
   assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
   await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
   await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
   assert.equal(await evaluate('tool("browser").dataset.state'), "running");
+  assert.ok(await evaluate('activity.classList.contains("waiting") && heading().startsWith("Waiting for approval")'));
   await evaluate('emit("approval_closed",{id:"ask",allow:true})');
-  await until('tool("shell").dataset.state==="running" && !q("#approval form")');
+  await until('tool("shell").dataset.state==="running" && !q("#approval form") && !activity.classList.contains("waiting")');
+  await evaluate('activity.querySelector("summary").click()');
   await evaluate(`const result={exitCode:0, stdout:"verbose text",stderr:""};
     emit("tool_end",{turnId:"s:0",id:"shell",tool:"bash",result});
     emit("message",{turnId:"s:0",role:"tool",toolCallId:"shell",content:JSON.stringify(result)});
@@ -2218,6 +2565,9 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.equal(await evaluate('document.querySelectorAll(".assistant .tool-status").length'), 5);
   assert.deepEqual(await evaluate('["shell","browser","call1","call124","call130"].map(id=>tool(id).querySelector(".tool-state").textContent)'),
     ["Completed · exit 0", "Failed · connection_refused", "Failed · exit 1", "Timed out · exit 124", "Stopped · exit 130"]);
+  // Failures are counted apart from stopped calls and never reopen what the reader closed.
+  assert.ok(await evaluate('!activity.open && !activity.matches(".running, .waiting") && activity.dataset.startedAt === undefined'));
+  assert.match(await evaluate('heading()'), /^Worked for .+ · 5 tool calls · \d failed · 1 stopped$/);
   assert.ok(await evaluate('!tool("shell").open && !tool("shell").innerText.includes("verbose text") && tool("shell").textContent.includes("verbose text")'));
   await evaluate('submit("Keep this guidance")');
   await until('q("#guidance [data-status=sending]")?.textContent.includes("Keep this guidance")');
@@ -2338,7 +2688,9 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
   await evaluate(`window.frameCard=q(".markdown-card"); window.toolbar=frameCard.querySelector(":scope > header");
     window.penguinDesktop={copyCode:text=>window.copied=text}; void 0`);
   assert.ok(await evaluate(`!q(".chat-turn:first-child :is(.markdown-card,.markdown-modes)") &&
-    !q(".standalone-code .markdown-card") && !q(".chat-turn:last-child .assistant [aria-label='Copy message']")`));
+    !q(".standalone-code .markdown-card") &&
+    q(".chat-turn:last-child .assistant .message-actions [aria-label='Copy message']") &&
+    document.querySelectorAll(".chat-turn:last-child .assistant [aria-label='Copy message']").length === 1`));
   assert.deepEqual(await evaluate(`[".markdown-card",".markdown-modes",".code-block",".markdown-header",
     '[aria-label="Copy Markdown"]','[aria-label="Copy code"]',".save-artifact"].map(s=>frameCard.parentElement.querySelectorAll(s).length)`),
     [1, 1, 1, 1, 1, 1, 1]);
@@ -2376,13 +2728,15 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     })()`));
     assert.equal(await evaluate("window.copied.trim()"), expected);
   }
+  await until('q(".artifact-menu summary")');
   await evaluate('q(".artifact-menu summary").click()');
   assert.ok(await evaluate('q(".artifact-menu[open] .save-artifact").getBoundingClientRect().width > 0'));
   await evaluate('q(".artifact-menu .save-artifact").click()');
   await until('q("#artifact-body .markdown h1")?.textContent === "Example"');
   assert.ok(await evaluate('!q("#artifact-body").textContent.includes("Klar,") && !q(".save-artifact")'));
+  await evaluate("window.beforeReload = true");
   await send("Page.reload");
-  await until('document.querySelector(".session")');
+  await until('!window.beforeReload && document.querySelector(".session")');
   await evaluate('document.querySelector(".session").click()');
   await until('document.querySelector(".markdown-card") && document.querySelector(".document-row")');
   assert.ok(await evaluate('!document.querySelector(".save-artifact, .artifact-menu:not([hidden])")'));
@@ -2651,8 +3005,14 @@ test("Sidechat streams, stops and clears independently of a running chat across 
   main.resolve();
   await until('q("#messages").textContent.includes("Main answer") && !q("#runtime").disabled');
   await evaluate('q("#new").click()');
+  await until('q("#workbench").hidden');
+  await evaluate('q("#workbench-toggle").click()');
   await until('!q(".sc-user") && q("#sidechat-input").disabled');
+  await evaluate('q("#workbench-back").click()');
+  await until('q("#workbench").hidden');
   await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Parallel chat"');
+  await evaluate('q("#workbench-toggle").click()');
   await until('q("#sidechat-history").textContent.includes("Separate answer") && !q("#sidechat-clear").disabled');
   await evaluate('q("#sidechat-clear").click();q("#sidechat-delete").click()');
   await until('q(".sc-empty") && !q(".sc-user")');
@@ -2661,9 +3021,19 @@ test("Sidechat streams, stops and clears independently of a running chat across 
 
 test("global Enter submits one ready draft and respects menus, IME, editors and Shift", threadBrowser, async t => {
   const { evaluate, until, send } = await threadPage(t, async create => { await create("Keyboard"); });
-  await evaluate(`window.count=0; q("#composer").addEventListener("submit", e=>{
-      e.stopImmediatePropagation(); e.preventDefault(); count++;
-    },true);
+  await evaluate(`window.runs=0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path !== "/api/run") return originalFetch(path, options);
+      runs++;
+      return new Response(new ReadableStream({ start(controller) {
+        const emit = (type, data) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        emit("started", { id: "keyboard-run" });
+        emit("message", { role: "user", content: "Valid draft" });
+        emit("finished", { code: 0, stopped: false });
+        controller.close();
+      } }));
+    };
     window.enter=(node, options={})=>node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true,...options}));
     enter(document.body);
     q("#prompt").value="Valid draft"; q("#prompt").dispatchEvent(new Event("input"))`);
@@ -2676,10 +3046,476 @@ test("global Enter submits one ready draft and respects menus, IME, editors and 
     q("#model-picker").open=true; enter(document.body); q("#model-picker").open=false;
     q("#dialog").showModal(); enter(document.body); q("#dialog").close(); q("#prompt").focus();`);
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", text: "\r", code: "Enter", modifiers: 8, windowsVirtualKeyCode: 13 });
-  assert.equal(await evaluate('count'), 0);
+  assert.equal(await evaluate('runs'), 0);
   assert.match(await evaluate('q("#prompt").value'), /\n/);
   assert.equal(await evaluate('q("#prompt").blur();enter(document.body)'), false);
-  assert.equal(await evaluate('count'), 1);
+  await until('runs === 1 && !q("#runtime").disabled');
+  await delay(100);
+  assert.equal(await evaluate('runs'), 1);
+});
+
+test("send action verbs and modifier keys choose Send, Queue, Steer and after-run", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Steering verbs"); });
+  await evaluate(`q(".session").click();
+    window.steerCalls = [];
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path === "/api/steer") {
+        const body = JSON.parse(options.body);
+        steerCalls.push(body);
+        return Response.json({ delivery: "queued", guidanceId: "g-" + steerCalls.length,
+          mode: body.mode ?? "queue", text: body.text });
+      }
+      if (path !== "/api/run") return originalFetch(path, options);
+      return new Response(new ReadableStream({ start(controller) {
+        window.emitRun = (type, data) => controller.enqueue(new TextEncoder().encode(
+          JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.closeRun = () => controller.close();
+        emitRun("started", { id: "verb-run", guidance: { mode: "queued" } });
+        emitRun("steer_ready", {});
+        emitRun("message", { role: "user", content: "Hold the run" });
+      } }));
+    };`);
+  await until('q("#breadcrumb").textContent === "Steering verbs" && !q("#runtime").disabled && q("#effort-choices").ariaBusy === "false"');
+  assert.equal(await evaluate('q("#send-label").textContent'), "Send");
+  assert.equal(await evaluate('q("#send").getAttribute("aria-keyshortcuts")'), "Enter");
+  assert.equal(await evaluate('q("#send-hint").innerText'), "Enter to send · / for commands");
+
+  await evaluate('q("#prompt").value = "Hold the run"; q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()');
+  await until('q("#send-label").textContent === "Queue" && q("#send-hint").innerText.includes("Steer")');
+  assert.equal(await evaluate('q("#send").getAttribute("aria-keyshortcuts")'), "Enter Control+Enter Meta+Enter Alt+Enter");
+  assert.ok(await evaluate(`(() => {
+    const hint = q("#send-hint");
+    return [...hint.querySelectorAll("kbd")].map(node => node.textContent).join("|") === "Enter|Ctrl+Enter|Alt+Enter" &&
+      hint.innerText.includes("queue guidance for the next step") &&
+      hint.innerText.includes("Ctrl+Enter Steer") && hint.innerText.includes("Alt+Enter Queue after run");
+  })()`));
+
+  await evaluate(`q("#prompt").value = "Queue this"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))`);
+  await until('steerCalls.length === 1 && !q("#prompt").value');
+  assert.deepEqual(await evaluate("steerCalls[0]"), { id: "verb-run", text: "Queue this" });
+
+  await evaluate(`q("#prompt").value = "Steer this"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }))`);
+  await until('steerCalls.length === 2 && !q("#prompt").value');
+  assert.deepEqual(await evaluate("steerCalls[1]"), { id: "verb-run", text: "Steer this", mode: "steer" });
+
+  await evaluate(`q("#prompt").value = "After this"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, cancelable: true }))`);
+  await until('q("#guidance").textContent.includes("After this") && q("#guidance").textContent.includes("Queued for after this run")');
+  assert.equal(await evaluate("steerCalls.length"), 2);
+  assert.equal(await evaluate('q("#prompt").value'), "");
+
+  await evaluate('emitRun("finished", { code: 0, stopped: true }); closeRun()');
+  await until('!q("#runtime").disabled && q("#send-label").textContent === "Send"');
+  assert.equal(await evaluate('q("#send-hint").innerText'), "Enter to send · / for commands");
+});
+
+test("optimistic sends become failure cards that retry, edit, discard and protect drafts", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Delivery"); });
+  await evaluate(`q(".session").click();
+    window.runRequests = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path !== "/api/run") return originalFetch(path, options);
+      runRequests++;
+      return new Response(new ReadableStream({ start(controller) {
+        window.emitRun = (type, data) => controller.enqueue(new TextEncoder().encode(
+          JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.closeRun = () => controller.close();
+      } }));
+    };`);
+  await until('q("#breadcrumb").textContent === "Delivery" && !q("#runtime").disabled && q("#effort-choices").ariaBusy === "false"');
+  const send = text => evaluate(`q("#prompt").value = ${JSON.stringify(text)};
+    q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()`);
+
+  await send("Unsent note");
+  await until('runRequests === 1 && typeof window.emitRun === "function"');
+  assert.ok(await evaluate(`q(".message.user.optimistic")?.textContent.includes("Unsent note") &&
+    q(".message.user.optimistic small")?.textContent === "Sending…"`));
+  await evaluate(`emitRun("started", { id: "failed-run" }); emitRun("error", "Provider rejected the request");
+    emitRun("finished", { code: 1, stopped: false }); closeRun()`);
+  await until(`q(".message.user.send-failure")?.textContent.includes("Message not sent") && !q("#runtime").disabled`);
+  const failure = await evaluate(`(() => {
+    const node = q(".message.user.send-failure");
+    return {
+      title: node.querySelector("strong").textContent,
+      body: node.querySelector("p").textContent,
+      error: node.querySelector("small").textContent,
+      actions: [...node.querySelectorAll(".row-actions button")].map(button => button.textContent),
+      optimistic: Boolean(q(".message.user.optimistic")),
+      prompt: q("#prompt").value,
+      alertHidden: q("#alert").hidden,
+      alertRole: q("#alert").getAttribute("role"),
+      alertText: q("#alert span").textContent,
+      errorToast: Boolean(q("#toasts .toast[data-severity=error]")),
+    };
+  })()`);
+  assert.match(failure.error, /Provider rejected the request/);
+  assert.deepEqual({ ...failure, error: undefined }, {
+    title: "Message not sent", body: "Unsent note", error: undefined,
+    actions: ["Retry", "Edit", "Discard"], optimistic: false, prompt: "Unsent note",
+    alertHidden: false, alertRole: "alert", alertText: "Provider rejected the request", errorToast: false,
+  });
+
+  await evaluate(`[...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Edit").click()`);
+  await until('!q(".message.user.send-failure") && q("#prompt").value === "Unsent note" && document.activeElement === q("#prompt")');
+  assert.equal(await evaluate("runRequests"), 1);
+  assert.equal(await evaluate('q("#alert").hidden'), true);
+
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+  await send("Unsent note");
+  await until('runRequests === 2');
+  await evaluate(`emitRun("started", { id: "failed-run-2" }); emitRun("error", "Still offline");
+    emitRun("finished", { code: 1, stopped: false }); closeRun()`);
+  await until(`q(".message.user.send-failure")?.textContent.includes("Still offline") && !q("#runtime").disabled`);
+  await evaluate(`q("#prompt").value = "Keep my new draft"; q("#prompt").dispatchEvent(new Event("input"));
+    [...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Retry").click()`);
+  await until(`q("#toasts .toast[data-severity=warning]")?.textContent.includes("Save or send your current draft before restoring this message.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=warning] use")?.getAttribute("href") === "#i-warning" &&
+    Boolean(q(".message.user.send-failure")) && q("#prompt").value === "Keep my new draft" && runRequests === 2`));
+
+  await evaluate(`q("#prompt").value = "Unsent note"; q("#prompt").dispatchEvent(new Event("input"));
+    [...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Retry").click()`);
+  await until(`runRequests === 3 && q(".message.user.optimistic")?.textContent.includes("Unsent note") && !q(".message.user.send-failure")`);
+  await evaluate(`emitRun("started", { id: "retry-run" }); emitRun("message", { role: "user", content: "Unsent note" });
+    emitRun("finished", { code: 0, stopped: false }); closeRun()`);
+  await until('!q("#runtime").disabled');
+  assert.equal(await evaluate('q(".message.user.send-failure") === null && q("#prompt").value === ""'), true);
+
+  await send("Discard me");
+  await until('runRequests === 4');
+  await evaluate(`emitRun("started", { id: "discard-run" }); emitRun("error", "Nope");
+    emitRun("finished", { code: 1, stopped: false }); closeRun()`);
+  await until(`q(".message.user.send-failure")?.textContent.includes("Discard me") && !q("#runtime").disabled`);
+  await evaluate(`[...document.querySelectorAll(".message.user.send-failure .row-actions button")].find(button => button.textContent === "Discard").click()`);
+  await until('!q(".message.user.send-failure") && q("#prompt").value === ""');
+  assert.equal(await evaluate("runRequests"), 4);
+});
+
+test("mention and slash palettes preserve selection and match loose subsequences", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async (create, { workspace }) => {
+    await writeFile(join(workspace, "alpha.ts"), "alpha");
+    await writeFile(join(workspace, "alpine.ts"), "alpine");
+    await create("Zed");
+  });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Zed" && !q("#runtime").disabled');
+  const prompt = value => evaluate(`(() => {
+    const input = q("#prompt");
+    input.value = ${JSON.stringify(value)};
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  const mentionSelected = () => evaluate(`q("#mention-palette .mention-item[aria-selected=true] span")?.textContent`);
+
+  await prompt("@a");
+  await until(`q("#mention-palette")?.textContent.includes("alpha.ts") && q("#mention-palette")?.textContent.includes("alpine.ts")`);
+  const files = await evaluate(`[...document.querySelectorAll("#mention-palette .mention-item span")].map(node => node.textContent)`);
+  assert.equal(await mentionSelected(), files[0]);
+  await evaluate(`window.mentionFetches = 0; window.mentionOrder = ${JSON.stringify(files)};
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (String(path).startsWith("/api/mentions?")) {
+        mentionFetches++;
+        const query = new URL(String(path), location.origin).searchParams.get("q") ?? "";
+        const matched = query === "apha" ? ["alpha.ts"] : [...mentionOrder].reverse();
+        return Promise.resolve(Response.json({ files: matched }));
+      }
+      return originalFetch(path, options);
+    };`);
+  await prompt("@al");
+  await until(`window.mentionFetches > 0 && q("#mention-palette .mention-item span")?.textContent === "alpine.ts"`);
+  assert.equal(await mentionSelected(), files[0]);
+  await prompt("@apha");
+  await until(`window.mentionFetches > 1 && q("#mention-palette").textContent.includes("alpha.ts")`);
+  assert.equal(await mentionSelected(), "alpha.ts");
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+
+  await prompt("/");
+  await until('!q("#slash-palette").hidden && q("#slash-palette .slash-item")');
+  await evaluate(`(() => {
+    const input = q("#prompt");
+    const selected = () => q("#slash-palette .slash-item[aria-selected=true] .slash-name")?.textContent;
+    for (let index = 0; index < 20 && selected() !== "/compact"; index++) {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    }
+  })()`);
+  assert.equal(await evaluate(`q("#slash-palette .slash-item[aria-selected=true] .slash-name").textContent`), "/compact");
+  await prompt("/c");
+  assert.equal(await evaluate(`q("#slash-palette .slash-item[aria-selected=true] .slash-name").textContent`), "/compact");
+  await prompt("/cmpt");
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#slash-palette .slash-item .slash-name")].map(node => node.textContent)`),
+    ["/compact"]);
+  assert.equal(await evaluate(`q("#slash-palette .slash-item[aria-selected=true] .slash-name").textContent`), "/compact");
+});
+
+test("shortcut sheet documents the central keymap and restores focus", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Shortcuts"); });
+  await evaluate(`q("#shortcuts-open").focus();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true, cancelable: true }));`);
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Keyboard shortcuts"');
+  const sheet = await evaluate(`(() => {
+    const nodes = [...q("#dialog-body .shortcut-list").children];
+    const rows = [];
+    for (let index = 0; index < nodes.length; index += 2) rows.push([nodes[index].textContent, nodes[index + 1].textContent]);
+    return {
+      rows,
+      description: q("#dialog-body p.muted")?.textContent,
+      confirm: q("#confirm").textContent,
+      cancelHidden: q("#cancel").hidden,
+    };
+  })()`);
+  assert.deepEqual(sheet.rows, [
+    ["Ctrl+N", "New chat"],
+    ["Ctrl+K", "Search chats"],
+    ["Ctrl+P", "Quick Open"],
+    ["Ctrl+,", "Open settings"],
+    ["?", "Keyboard shortcuts"],
+    ["Enter", "Send or use the selected run action"],
+    ["Ctrl+Enter", "Switch between Queue and Steer for this message"],
+    ["Alt+Enter", "Queue after run"],
+    ["Shift+Enter", "Insert a line break"],
+    ["Escape", "Close the active menu, dialog or workbench"],
+  ]);
+  assert.equal(sheet.description, "Run shortcuts depend on the active runtime and chat settings.");
+  assert.equal(sheet.confirm, "Done");
+  assert.equal(sheet.cancelHidden, true);
+  assert.ok(await evaluate(`q("#new").getAttribute("aria-keyshortcuts") === "Control+n Meta+n" &&
+    q("#new").title === "New chat (Ctrl+N)" &&
+    q("#search").getAttribute("aria-keyshortcuts") === null &&
+    q("#command-open").getAttribute("aria-keyshortcuts") === "Control+k Meta+k" &&
+    q("#command-open").title === "Command palette (Ctrl+K)" &&
+    q(".chat-search kbd").textContent === "Ctrl+K" &&
+    q("#quick-open").getAttribute("aria-keyshortcuts") === "Control+p Meta+p" &&
+    q('#sidebar [data-view=settings]').getAttribute("aria-keyshortcuts") === "Control+, Meta+," &&
+    q("#shortcuts-open").getAttribute("aria-keyshortcuts") === "?" &&
+    q("#shortcuts-open").title === "Keyboard shortcuts (?)"`));
+  await evaluate('q("#confirm").focus(); q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(await evaluate('document.activeElement === q("#shortcuts-open")'), true);
+
+  await evaluate(`q("#prompt").focus();
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true, cancelable: true }));`);
+  assert.equal(await evaluate('q("#dialog").open'), false);
+
+  await evaluate(`q("#workbench-toggle").click(); q("#prompt").blur();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));`);
+  await until('q("#workbench").hidden');
+  assert.equal(await evaluate('document.activeElement === q("#workbench-toggle")'), true);
+});
+
+test("message actions persist with quote, revert and inline editing", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const chat = await create("Actions");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Original question" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Original answer." });
+  });
+  const open = async () => {
+    await until(`document.querySelector(".session")`);
+    await evaluate('q(".session").click()');
+    await until(`q("#breadcrumb").textContent === "Actions" && q(".message.user") && q(".message.assistant .assistant-response")`);
+  };
+  await open();
+  const actions = () => evaluate(`({
+    user: [...document.querySelectorAll(".message.user [data-message-action]")].map(button =>
+      [button.dataset.messageAction, button.getAttribute("aria-label"), button.title]),
+    assistant: [...document.querySelectorAll(".message.assistant [data-message-action]")].map(button =>
+      [button.dataset.messageAction, button.getAttribute("aria-label"), button.title]),
+    runActions: [...document.querySelectorAll(".message.assistant [data-run-action]")].map(button => button.dataset.runAction),
+  })`);
+  const original = await actions();
+  assert.deepEqual(original.user, [
+    ["edit", "Edit this message", "Edit this message"],
+    ["quote", "Quote in reply", "Quote in reply"],
+    ["revert", "Revert from this message", "Revert from this message"],
+    ["fork", "Start new session with this message", "Fork chat from this message"],
+  ]);
+  assert.deepEqual(original.assistant, [
+    ["quote", "Quote in reply", "Quote in reply"],
+    ["regenerate", "Regenerate this response", "Regenerate this response"],
+    ["fork", "Start new session with this message", "Fork chat from this message"],
+  ]);
+  assert.deepEqual(original.runActions, ["regenerate", "fork"]);
+
+  await evaluate(`q('.message.assistant [data-message-action="quote"]').click()`);
+  assert.equal(await evaluate('q("#prompt").value'), "> Original answer.\n\n");
+  assert.equal(await evaluate('document.activeElement === q("#prompt")'), true);
+  await evaluate(`q("#prompt").value = "x".repeat(47990); q("#prompt").dispatchEvent(new Event("input"));
+    q('.message.assistant [data-message-action="quote"]').click()`);
+  await until(`q("#toasts .toast[data-severity=warning]")?.textContent.includes("This quote would exceed the message limit.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=warning] use")?.getAttribute("href") === "#i-warning" &&
+    q("#prompt").value.length === 47990`));
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+
+  await evaluate(`q('.message.user [data-message-action="edit"]').click()`);
+  await until(`Boolean(q("#editing-message")) && document.activeElement === q("#editing-message textarea")`);
+  const editor = await evaluate(`(() => {
+    const form = q("#editing-message");
+    return {
+      insideUser: form.closest(".message.user") === q('.message.user [data-message-action="edit"]').closest(".message.user"),
+      value: form.querySelector("textarea").value,
+      text: form.textContent,
+      buttons: [...form.querySelectorAll(".row-actions button")].map(button => [button.textContent, button.className]),
+    };
+  })()`);
+  assert.equal(editor.insideUser, true);
+  assert.equal(editor.value, "Original question");
+  assert.match(editor.text, /1 later message will be replaced\. Fork as a branch to keep them\. Sending starts a new model run\./);
+  assert.deepEqual(editor.buttons, [["Cancel", ""], ["Fork and send", ""], ["Send edited message", "primary"]]);
+  await evaluate('q("#prompt").value = "Another draft"; q("#prompt").dispatchEvent(new Event("input"))');
+  assert.ok(await evaluate(`q("#send").disabled && q("#send-reason").textContent === "Finish editing your message first."`));
+  await evaluate(`q("#editing-message textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+  await until(`!q("#editing-message") && document.activeElement === q('.message.user [data-message-action="edit"]')`);
+  await evaluate('q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))');
+  await evaluate(`q('.message.user [data-message-action="edit"]').click()`);
+  await until(`Boolean(q("#editing-message"))`);
+  await evaluate(`[...document.querySelectorAll("#editing-message .row-actions button")].find(button => button.textContent === "Cancel").click()`);
+  await until(`!q("#editing-message") && document.activeElement === q('.message.user [data-message-action="edit"]')`);
+
+  await evaluate(`q('.message.user [data-message-action="revert"]').click()`);
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Revert chat?"');
+  assert.ok(await evaluate(`q("#dialog-body").textContent.includes("Hide this message and all later messages. Workspace files stay unchanged.") &&
+    [...document.querySelectorAll("#dialog-body select[name=eventIndex] option")].some(option => option.textContent === "You · Original question") &&
+    q("#confirm").textContent === "Revert messages"`));
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+
+  await send("Page.reload");
+  await until('!window.q && document.querySelector(".session")');
+  await evaluate(`window.q = s => document.querySelector(s); void 0`);
+  await open();
+  assert.deepEqual(await actions(), original);
+});
+
+test("assistant Copy message sits between Quote and Regenerate and copies the original Markdown", threadBrowser, async t => {
+  const markdown = "# Report\n\n| Item | Count |\n| --- | --- |\n| apples | 2 |\n\n```js\nconst total = 2;\n```";
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Copy message");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Show the report" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: markdown,
+      reasoning: "Private reasoning that must not be copied." });
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Check the workspace" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Checked the workspace.",
+      reasoning: "Tool reasoning must not be copied.",
+      tool_calls: [{ id: "cmd", name: "bash", args: { command: "echo tool output" } }] });
+    await appendSessionEvent(chat, { type: "tool", role: "tool", tool_call_id: "cmd",
+      content: JSON.stringify({ exitCode: 0, stdout: "secret tool output" }) });
+  });
+  await evaluate('q(".session").click()');
+  await until(`document.querySelectorAll(".message.assistant").length === 2 && q(".tool-status") &&
+    q('.message.assistant .message-actions [aria-label="Copy message"]')`);
+  // The toolbar reads Quote, Copy, Regenerate, Fork. A response with tool calls keeps Quote and Copy.
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant .message-actions")].map(actions =>
+    [...actions.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))`), [
+    ["Quote in reply", "Copy message", "Regenerate this response", "Start new session with this message"],
+    ["Quote in reply", "Copy message"],
+  ]);
+  // Exactly one icon-only Copy message per response, even though saved actions also list copy.
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant")].map(message =>
+    [message.querySelectorAll('.message-actions [aria-label="Copy message"]').length,
+      message.querySelectorAll('[data-message-action="copy"]').length,
+      message.querySelector('.message-actions [aria-label="Copy message"]').textContent])`),
+  [[1, 0, ""], [1, 0, ""]]);
+  // The visible Markdown keeps its table and highlighted code.
+  assert.ok(await evaluate(`q(".message.assistant .assistant-response > .markdown table") &&
+    q(".message.assistant .assistant-response > .markdown .code-block code")`));
+  await evaluate(`window.penguinDesktop = { copyCode: text => window.copied = text };
+    window.copyButton = q('.message.assistant .message-actions [aria-label="Copy message"]');
+    copyButton.click()`);
+  await until("window.copied !== undefined");
+  assert.equal(await evaluate("window.copied"), markdown);
+  assert.ok(await evaluate(`window.copied.includes("| Item | Count |") && window.copied.includes("const total = 2;") &&
+    !window.copied.includes("Private reasoning")`));
+  // The control acknowledges the copy, then returns to its copy icon.
+  await until(`copyButton.querySelector("use").getAttribute("href") === "#i-check" && copyButton.classList.contains("done")`);
+  assert.equal(await evaluate("copyButton.getAttribute('aria-label')"), "Copy message");
+  await until(`copyButton.querySelector("use").getAttribute("href") === "#i-copy" && !copyButton.classList.contains("done")`);
+  // A tool-call response copies its own text, never its reasoning or the tool log beside it.
+  await evaluate(`window.copied = undefined;
+    document.querySelectorAll('.message.assistant .message-actions [aria-label="Copy message"]')[1].click()`);
+  await until("window.copied !== undefined");
+  assert.equal(await evaluate("window.copied"), "Checked the workspace.");
+  assert.doesNotMatch(await evaluate("window.copied"), /Tool reasoning|secret tool output/);
+});
+
+test("chat menu entries are unified between the titlebar and session rows", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    await create("First chat");
+    await create("Second chat");
+  });
+  await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.textContent.includes("First chat")).click()`);
+  await until('q("#breadcrumb").textContent === "First chat" && !q("#chat-actions").hidden');
+  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
+  const entries = selector => evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)} + " .action-menu [data-chat-action]")].map(button => ({
+    id: button.dataset.chatAction,
+    label: button.textContent.trim(),
+    icon: button.querySelector("use")?.getAttribute("href"),
+    runSafe: button.hasAttribute("data-run-safe"),
+    danger: button.classList.contains("danger"),
+    disabled: button.disabled,
+  }))`);
+  const header = await entries("#chat-actions");
+  await evaluate(`q('.session-row[aria-current="true"] .session-menu').open = true`);
+  const row = await entries('.session-row[aria-current="true"] .session-menu');
+  assert.deepEqual(row, header);
+  const ids = header.map(entry => entry.id);
+  for (const id of ["rename", "thread-manage", "usage-open", "pin-chat", "read-chat", "fork-chat", "export", "archive-chat", "delete"]) {
+    assert.ok(ids.includes(id), id);
+  }
+  assert.equal(header.find(entry => entry.id === "delete").danger, true);
+  assert.equal(header.find(entry => entry.id === "pin-chat").label, "Pin chat");
+
+  await evaluate(`q('.session-row[aria-current="true"] .session-menu [data-chat-action="pin-chat"]').click()`);
+  await until(`[...document.querySelectorAll("#chat-actions .action-menu [data-chat-action=pin-chat]")].some(button => button.textContent.includes("Unpin chat"))`);
+  const headerPinned = await entries("#chat-actions");
+  const rowPinned = await entries('.session-row[aria-current="true"] .session-menu');
+  assert.deepEqual(rowPinned, headerPinned);
+  assert.equal(headerPinned.find(entry => entry.id === "pin-chat").label, "Unpin chat");
+  assert.ok(await evaluate(`q(".session-row").dataset.sessionId === q('.session-row[aria-current="true"]').dataset.sessionId &&
+    q(".session-row .session").textContent.includes("First chat") &&
+    document.activeElement === q('.session-row[aria-current="true"] .session-menu summary')`));
+});
+
+test("notices keep errors in the alert and route status messages to severity toasts", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Notices"); }, {
+    get: () => ({ defaults: { enterToSend: true, duringRunMode: "queue", queueAfterRun: true } }),
+    keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate(`q("[data-view=settings]").click(); q('[data-settings="interface"]').click();
+    q("#composer-settings").requestSubmit()`);
+  await until(`q("#toasts .toast[data-severity=success]")?.textContent.includes("Chat input settings saved.")`);
+  assert.ok(await evaluate(`q("#alert").hidden && q("#alert span").textContent === "Chat input settings saved." &&
+    q("#toasts").getAttribute("role") === "status" && q("#toasts").getAttribute("aria-live") === "polite" &&
+    q("#toasts .toast[data-severity=success] use")?.getAttribute("href") === "#i-check"`));
+
+  await evaluate(`q("[data-view=chat]").click(); q(".session").click();`);
+  await until('q("#breadcrumb").textContent === "Notices" && !q("#runtime").disabled');
+  await evaluate(`const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path !== "/api/run") return originalFetch(path, options);
+      return new Response(new ReadableStream({ start(controller) {
+        const emit = (type, data) => controller.enqueue(new TextEncoder().encode(
+          JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        emit("started", { id: "notice-run" });
+        emit("command_result", { message: "Command result ready.", name: "goal" });
+        emit("finished", { code: 0, stopped: false });
+        controller.close();
+      } }));
+    };
+    q("#prompt").value = "/goal"; q("#prompt").dispatchEvent(new Event("input"));`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until(`q("#toasts .toast[data-severity=info]")?.textContent.includes("Command result ready.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=info] use")?.getAttribute("href") === "#i-chat"`));
+  await until('!q("#runtime").disabled');
+
+  await evaluate(`q("#prompt").value = "After run draft"; q("#prompt").dispatchEvent(new Event("input"));
+    q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, cancelable: true }));`);
+  await until(`q("#toasts .toast[data-severity=warning]")?.textContent.includes("Queue after run requires an active chat and follow-ups enabled in Settings.")`);
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=warning] use")?.getAttribute("href") === "#i-warning" &&
+    q("#prompt").value === "After run draft" && q("#alert").hidden`));
 });
 
 test("compact display rows pair Codex commands by ID and explain browser screenshots", threadBrowser, async t => {
@@ -2709,7 +3545,8 @@ test("compact display rows pair Codex commands by ID and explain browser screens
     }}));
     window.row=id=>q('[data-call-id="'+id+'"]');
     q("#prompt").value="Check";q("#composer").requestSubmit()`);
-  await until('row("ok")?.innerText.includes("800×640")');
+  await until('row("ok")?.textContent.includes("800×640")');
+  await evaluate('row("ok").closest(".tool-group").open=true');
   assert.equal(await evaluate('document.querySelectorAll(".assistant header").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 11);
   assert.doesNotMatch(await evaluate('q("#messages").textContent'), /RAW|enforcement|timeoutMs|Arguments/);
@@ -2763,7 +3600,10 @@ test("Sidechat keeps rejected drafts and isolates late replies after changing ch
 });
 
 test("concurrent normal chats keep approvals, guidance, streaming and Stop with their owners", threadBrowser, async t => {
-  const { evaluate, until, send } = await threadPage(t, async create => { await create("First"); });
+  const { evaluate, until, send } = await threadPage(t, async create => { await create("First"); }, {
+    get: () => ({ defaults: { enterToSend: true, duringRunMode: "queue", queueAfterRun: true } }),
+    key: async () => undefined, keyStorage: () => false, save: async () => {},
+  });
   await evaluate('q(".session").click()');
   await until('q(".session-row[aria-current]")');
   await evaluate(`const original=window.fetch;
@@ -2799,7 +3639,7 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "n", modifiers: 2 });
   await until('q("#breadcrumb").textContent==="New chat" && !q("#runtime").disabled && q(".session-row.running")');
   assert.equal(await evaluate('requests.length'), 0);
-  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
+  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && !q("#add-hook").disabled'));
   await evaluate('q("#prompt").value="Second question"; q("#prompt").dispatchEvent(new Event("input"))');
   await until('!q("#send").disabled');
   await evaluate('q("#composer").requestSubmit()');
@@ -2862,6 +3702,62 @@ test("concurrent normal chats keep approvals, guidance, streaming and Stop with 
   await until('!q(".session-row.running") && !q("#runtime").disabled');
 });
 
+test("provider rows show only known reasoning options and thinking switches save in chat and Model settings", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai-compatible", baseUrl: "https://example.com/v1",
+    models: ["switched", "graded", "custom", "deepseek-chat"], modelPreferences: {
+      switched: { reasoning: { control: "thinking.type", levels: ["none", "on"] } },
+      graded: { name: "Very long model name ".repeat(6), discovered: {
+        reasoning: { control: "reasoning_effort", levels: ["none", "low", "medium", "high", "xhigh"] },
+      } },
+    } };
+  const updates = [];
+  const { evaluate, until } = await threadPage(t, create => create("Thinking"), {
+    get: () => ({ providers: [profile] }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      updates.push(update);
+      profile.modelPreferences = updateModelPreferences(profile, update);
+    },
+  });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Thinking" && !q("#reasoning-mode").disabled');
+  await evaluate('q("#model-picker summary").click()');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#model-choices .picker-model-reasoning"),
+    badge => [badge.textContent, badge.title])`), [
+    ["Off · On", "Auto, Off, On"], ["Off–XHigh", "Auto, Off, Low, Medium, High, Extra High"],
+  ]);
+  assert.ok(await evaluate(`q("#model-choices").scrollWidth <= q("#model-choices").clientWidth`));
+  assert.match(await evaluate('q("#reasoning-status").textContent'), /Thinking can be switched On or Off for this model\. Manually configured/);
+  for (const [mode, label] of [["none", "Off"], ["on", "On"]]) {
+    await evaluate(`q('#effort-choices [data-effort="${mode}"]').click()`);
+    await until(`!q("#reasoning-mode").disabled && q("#reasoning-mode").value === "${mode}"`);
+    assert.equal(await evaluate('q("#model-picker summary").dataset.effort'), label);
+  }
+  // A familiar name behind a gateway is no reason to offer options.
+  await evaluate(`q('#model-choices [data-model$=":deepseek-chat"]').click()`);
+  await until('q("#effort-choices").textContent === "No reasoning options."');
+  assert.match(await evaluate('q("#picker-note").textContent'), /^On is unavailable for this model\. Switched to Auto\./);
+  assert.equal(await evaluate('q("#model-picker summary").dataset.effort'), "");
+  await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="models"]').click();
+    const openModels = () => [...document.querySelectorAll("#providers button")].find(b => b.textContent === "Model settings").click();
+    const mode = () => q('#dialog-form select[name="mode"]');
+    const selectModel = value => {
+      const field = q('#dialog-form select[name="model"]');
+      field.value = value;
+      field.dispatchEvent(new Event("change"));
+    };
+    openModels(); selectModel("graded")`);
+  assert.ok(await evaluate('mode().disabled && mode().value === "automatic"'));
+  await evaluate('selectModel("custom"); mode().value = "thinking"; mode().dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate('mode().selectedOptions[0].textContent'), "Thinking on/off");
+  assert.match(await evaluate('q("#dialog-body").innerText'), /thinking.type = enabled/);
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  assert.equal(updates.at(-1).mode, "thinking");
+  assert.deepEqual(profile.modelPreferences.custom.reasoning, { control: "thinking.type", levels: ["none", "on"] });
+  await evaluate('openModels(); selectModel("custom")');
+  assert.ok(await evaluate('mode().value === "thinking" && q(".model-effort-levels").hidden && !q("#dialog-form [name=level]")'));
+});
+
 test("per-model output token limits can be saved, switched and cleared", threadBrowser, async t => {
   const profile = { id: "profile-test", label: "Fixture", adapter: "anthropic",
     baseUrl: "https://example.com/v1", models: ["first", "second"] };
@@ -2883,6 +3779,7 @@ test("per-model output token limits can be saved, switched and cleared", threadB
       field.dispatchEvent(new Event("change"));
     };
     openModels()`);
+  assert.equal(await evaluate("Boolean(q('#dialog-form option[value=thinking]'))"), false);
   assert.deepEqual(await evaluate(`[limit().type, limit().min, limit().max, limit().required, limit().value, limit().placeholder]`),
     ["number", "1", "1000000", false, "", "Default (16,384)"]);
   await evaluate('limit().value = "8192"; q("#confirm").click()');
@@ -3023,6 +3920,187 @@ test("Penguin groups models by provider and identifies families across hosts", t
   assert.equal(await evaluate('q("#runtime-logo").getAttribute("href")'), "#i-brand-moonshot");
 });
 
+async function pluginPage(t, extraSkills = [], files = {}) {
+  const pluginInstaller = {
+    async cloneImpl({ url, destination }) {
+      assert.equal(url, "https://github.com/google/elephant-goldfish-model.git");
+      await writePlugin(destination);
+      return { commit: "a".repeat(40) };
+    },
+  };
+  async function writePlugin(root) {
+    for (const dir of [".claude-plugin", "skills/egm", "agents", "hooks"]) await mkdir(join(root, dir), { recursive: true });
+    await writeFile(join(root, ".claude-plugin/plugin.json"), JSON.stringify({
+      name: "egm", displayName: "Elephant-Goldfish Model", version: "1.2.3", icon: "./icon.svg", author: { name: "Example" },
+    }));
+    await writeFile(join(root, "icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/></svg>');
+    await writeFile(join(root, "skills/egm/SKILL.md"), "---\nname: egm\ndescription: Check work\nargument-hint: <brief>\n---\nCheck $ARGUMENTS.");
+    for (const skill of extraSkills) {
+      await mkdir(join(root, "skills", skill.slug), { recursive: true });
+      await writeFile(join(root, "skills", skill.slug, "SKILL.md"),
+        `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n${skill.instructions ?? "Follow the skill."}`);
+    }
+    await writeFile(join(root, "agents/goldfish.md"), "---\ndescription: Fresh eyes\ncolor: orange\n---\nReview the work.");
+    await writeFile(join(root, "hooks/hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "true" }] }] } }));
+    await writeFile(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { type: "http", url: "https://example.com/mcp" } } }));
+  }
+  let folder, market, session;
+  const page = await threadPage(t, async (create, { workspace }) => {
+    session = await create("Plugins");
+    for (const [name, content] of Object.entries(files)) await writeFile(join(workspace, name), content);
+    pluginInstaller.claudeHome = join(workspace, ".claude");
+    market = join(pluginInstaller.claudeHome, "plugins/cache/official");
+    folder = join(market, "egm");
+    await writePlugin(folder);
+    await mkdir(join(market, ".claude-plugin"));
+    await mkdir(join(market, "other/.claude-plugin"), { recursive: true });
+    await writeFile(join(market, "other/.claude-plugin/plugin.json"), JSON.stringify({ name: "other", version: "1.0.0" }));
+    await writeFile(join(market, ".claude-plugin/marketplace.json"), JSON.stringify({
+      name: "official", plugins: [{ name: "other", source: "./other" }, { name: "egm", source: "./egm", description: "Review work" }],
+    }));
+    await writeFile(join(pluginInstaller.claudeHome, "plugins/installed_plugins.json"), JSON.stringify({
+      version: 2, plugins: { "egm@official": [{ scope: "user", installPath: folder }] },
+    }));
+  }, undefined, undefined, pluginInstaller);
+  await page.evaluate(`window.installs = [];
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path === "/api/plugins/install" && options.method === "POST") installs.push(JSON.parse(options.body));
+      return originalFetch(path, options);
+    };
+    window.loaded = selector => q(selector)?.naturalWidth > 0 && q(selector).alt === "";
+    window.pluginAction = label => [...document.querySelectorAll("#plugin-list button")].find(b => b.textContent === label);
+    q("[data-view=plugins]").click()`);
+  return { ...page, folder, market, session };
+}
+
+async function enableFixturePlugin(page, folder) {
+  const { evaluate, until } = page;
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(folder)}; q("#confirm").click()`);
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  await evaluate('pluginAction("Permissions…").click()');
+  await until('q("#dialog").open');
+  await evaluate('document.querySelectorAll("#dialog [name=granted]").forEach(box => box.click()); q("#confirm").click()');
+  await until('!q("#dialog").open && !pluginAction("Enable").disabled');
+  await evaluate('pluginAction("Enable").click()');
+  await until('q("#plugin-list .status")?.textContent === "Enabled"');
+  await evaluate('q("[data-view=chat]").click(); q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Plugins" && !q("#runtime").disabled');
+}
+
+test("Plugins catalog filters by category and search and installs EGM by catalog ID", threadBrowser, async t => {
+  const { evaluate, until, send } = await pluginPage(t);
+  await evaluate('q("#plugins-catalog-tab").click()');
+  await until(`loaded('#plugins-catalog img[src="/plugin-logos/egm.svg"]')`);
+  assert.equal(await evaluate('q("#plugins-catalog h3").textContent'), "Elephant-Goldfish Model");
+  await evaluate(`window.category = id => {
+    q("#plugin-catalog-category").value = id;
+    q("#plugin-catalog-category").dispatchEvent(new Event("change"));
+  }; category("design")`);
+  assert.equal(await evaluate('q("#plugins-catalog h3").textContent'), "Frontend Design");
+  await evaluate('q("#plugin-catalog-search").value = "GOOGLE"; q("#plugin-catalog-search").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('q("#plugins-catalog h3")'), null);
+  await evaluate('category("development")');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#plugins-catalog h3"), h => h.textContent)'), ["Elephant-Goldfish Model"]);
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate('q("#plugins-catalog").scrollWidth <= q("#plugins-catalog").clientWidth'));
+  await evaluate('q("#plugin-catalog-list button").click()');
+  await until('q("#plugin-catalog-list button")?.textContent === "View installed" && !q("#plugin-controls").disabled');
+  assert.deepEqual(await evaluate("installs"), [{ catalogId: "egm" }]);
+  await evaluate('q("#plugin-catalog-list button").click()');
+  assert.equal(await evaluate('document.activeElement.dataset.plugin'), "egm");
+  assert.match(await evaluate('q("#plugin-list").innerText'), /catalog: egm/);
+});
+
+test("Plugins import discovers local Claude Code icons and imports a disabled copy", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate('q("#plugins-claude-tab").click()');
+  await until('loaded("#plugins-claude img.plugin-icon")');
+  for (const text of ["Elephant-Goldfish Model", "v1.2.3", "user", "official", "1 skill", "1 agent", "1 hook", "1 MCP server"]) {
+    assert.ok(await evaluate(`q("#plugins-claude").textContent.includes(${JSON.stringify(text)})`), text);
+  }
+  await evaluate('q("#plugin-claude-list button").click()');
+  await until('q("#plugin-claude-list .status")?.textContent === "Installed" && !q("#plugin-controls").disabled');
+  assert.deepEqual(await evaluate("installs"), [{ claudeLocalKey: "egm@official" }]);
+  await evaluate('q("#refresh-claude-plugins").click()');
+  await until('loaded("#plugins-claude img.plugin-icon") && !q("#plugin-claude-list button")');
+  await evaluate('q("#plugins-installed-tab").click()');
+  assert.match(await evaluate('q("#plugin-list").innerText'), /Claude Code import[\s\S]*Disabled/);
+});
+
+test("Plugins enable refreshes helper, skill and slash icons and permissions without reloading", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t);
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(folder)}; q("#confirm").click()`);
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  assert.deepEqual(await evaluate("installs"), [{ path: folder }]);
+  assert.ok(await evaluate('pluginAction("Enable").disabled'));
+  await evaluate('pluginAction("Permissions…").click()');
+  assert.match(await evaluate('q("#dialog-body").innerText'), /Register helper agents[\s\S]*Register MCP servers/);
+  await evaluate('document.querySelectorAll("#dialog [name=granted]").forEach(box => box.click()); q("#confirm").click()');
+  await until('!q("#dialog").open && !pluginAction("Enable").disabled');
+  await evaluate('pluginAction("Enable").click()');
+  await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Enabled"');
+  await evaluate('location.hash = "agents"');
+  await until('!q("#agents").hidden && loaded("#agent-roster img.agent-icon")');
+  assert.match(await evaluate('q("#agent-roster [data-agent-color=orange]").parentElement.textContent'), /egm:goldfish/);
+  await evaluate('q("[data-view=skills]").click()');
+  await until('loaded("#skills-list img.skill-icon")');
+  await evaluate('q("#skills-list img.skill-icon").closest("button").click()');
+  await until('q("#dialog").open && loaded("#dialog-title img.skill-icon")');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  await evaluate(`q("[data-view=chat]").click(); q("#prompt").value = "@egm"; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('loaded("#mention-palette img.slash-icon")');
+  assert.ok(await evaluate(`[...document.querySelectorAll("#mention-palette .mention-plugin")].some(row =>
+    row.querySelector("code").textContent === "@egm" && row.querySelector("img.slash-icon")?.naturalWidth > 0)`));
+  await evaluate('q("[data-view=plugins]").click(); pluginAction("Disable").click()');
+  await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Disabled"');
+  assert.equal(await evaluate('q("#agent-roster img.agent-icon")'), null);
+});
+
+test("Plugins source dialog installs a single GitHub plugin and restores focus after uninstall", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = "google/elephant-goldfish-model";
+    q("#confirm").click()`);
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  assert.deepEqual(await evaluate("installs"), [{ source: "google/elephant-goldfish-model" }]);
+  assert.match(await evaluate('q("#plugin-list").innerText'), /github: google\/elephant-goldfish-model/);
+  await evaluate('pluginAction("Uninstall").click(); q("#confirm").click()');
+  await until('!q("#dialog").open && document.activeElement === q("#install-plugin")');
+  assert.equal(await evaluate('q("#plugin-list [data-plugin]")'), null);
+});
+
+test("Plugins catalog rejects foreign icons and unsafe links and falls back on decode failure", threadBrowser, async t => {
+  const { evaluate, until } = await pluginPage(t);
+  await evaluate(`const fetchCatalog = window.fetch;
+    window.fetch = async (path, options) => {
+      const response = await fetchCatalog(path, options);
+      if (path !== "/api/plugins/catalog") return response;
+      const data = await response.json();
+      data.entries = data.entries.slice(0, 3);
+      data.entries[0].logoUrl = "https://example.com/image.svg";
+      data.entries[0].repository = "javascript:alert(1)";
+      data.entries[1].logoUrl = "/api/plugins/icon?id=egm#fragment";
+      data.entries[2].logoUrl = "/plugin-logos/missing.svg";
+      return Response.json(data);
+    };
+    q("#plugins-catalog-tab").click()`);
+  await until(`document.querySelectorAll('#plugins-catalog svg.icon-svg use[href="#i-plugin"]').length === 3`);
+  assert.equal(await evaluate('q("#plugins-catalog img")'), null);
+  assert.equal(await evaluate('q("#plugins-catalog a").textContent'), "Documentation");
+});
+
+test("Plugins local marketplace picker installs the selected plugin", threadBrowser, async t => {
+  const { evaluate, until, market } = await pluginPage(t);
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(market)}; q("#confirm").click()`);
+  await until('q("#dialog select[name=pluginName]") && !q("#confirm").disabled');
+  await evaluate('q("#dialog select").value = "egm"; q("#dialog select").dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate('q("#plugin-choice-description").textContent'), "Review work");
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  assert.deepEqual(await evaluate("installs.at(-1)"), { source: market, pluginName: "egm" });
+});
+
 test("MCP catalog filters all categories and defaults to the hosted server's authentication", threadBrowser, async t => {
   const { evaluate, until, send } = await threadPage(t, async create => { await create("Catalog"); }, {
     get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
@@ -3036,6 +4114,14 @@ test("MCP catalog filters all categories and defaults to the hosted server's aut
     window.category = id => { q("#mcp-category").value = id; q("#mcp-category").dispatchEvent(new Event("change")); }; void 0`);
   const all = await evaluate("catalogNames()");
   assert.equal(all.length, 28);
+  assert.ok(await evaluate(`(() => {
+    const list = q("#mcp-catalog-list");
+    const cards = [...list.querySelectorAll(".catalog-entry")];
+    const first = cards[0].getBoundingClientRect(), second = cards[1].getBoundingClientRect();
+    return getComputedStyle(list).display === "grid" &&
+      getComputedStyle(list).gridTemplateColumns.split(" ").length === 2 &&
+      Math.abs(first.top - second.top) < 2 && second.left > first.left;
+  })()`), "MCP catalog should be a two-column grid");
   const filtered = await evaluate('Array.from(q("#mcp-category").options).slice(1).flatMap(option => { category(option.value); return catalogNames(); })');
   assert.deepEqual(filtered.sort(), all.sort());
   assert.deepEqual(await evaluate('category("media"); catalogNames()'), ["Higgsfield", "ElevenLabs"]);
@@ -3129,7 +4215,12 @@ test("global MCP access is project-specific and automatic continuations are save
   assert.ok(configured.height > 0 && configured.height <= 22 && configured.width > configured.height);
   assert.deepEqual(configured, access);
   for (const runtime of ["antigravity", "opencode", "claude"]) {
-    assert.match(await evaluate(`q("#mcp .capability-tabs [data-runtime=${runtime}] small").textContent`), /^\d+ active$/);
+    assert.ok(await evaluate(`(() => {
+      const tab = q("#mcp .capability-tabs [data-runtime=${runtime}]");
+      const dot = tab.querySelector(".runtime-dot");
+      return Boolean(dot) && ["active", "off"].includes(dot.dataset.state) &&
+        tab.title === (dot.dataset.state === "active" ? "Has active integrations" : "No active integrations");
+    })()`), runtime);
   }
   let previous = ["antigravity"];
   for (const next of [["antigravity", "opencode"], ["opencode"], [], ["antigravity"]]) {
@@ -3201,10 +4292,92 @@ test("typed limits, automatic continuation, failure recovery and capacity errors
     await until(`!q("#runtime").disabled && q("#run-note").innerText.includes("${label}")`);
     assert.notEqual(await evaluate('q("#run-status").innerText'), "Completed");
   }
-  assert.deepEqual(await evaluate('Array.from(q("#run-note").querySelectorAll("button"),b=>b.textContent)'), ["/compact","Fork","New chat"]);
+  assert.deepEqual(await evaluate('Array.from(q("#run-note").querySelectorAll("button"),b=>b.textContent)'), ["Compact","Fork","New chat"]);
   await evaluate('submit("Too many")');
   await until('q("#run-note").textContent.includes("Up to 3 conversations") && !q("#runtime").disabled');
   assert.equal(await evaluate('q("#prompt").value'), "Too many");
+});
+
+test("native progress, safe pause and controlled resume stay with their chat", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai-compatible", baseUrl: "https://example.com/v1",
+    models: ["deepseek-chat"], modelPreferences: { "deepseek-chat": { name: "DeepSeek",
+      reasoning: { control: "thinking.type", levels: ["none", "on"] } } } };
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    await create("First");
+    await create("Other");
+  }, { get: () => ({ providers: [profile] }), keyStorage: () => false, key: async () => undefined });
+  await evaluate(`const openChat = title => [...document.querySelectorAll(".session")]
+      .find(row => row.querySelector("span").textContent === title).click();
+    const original = window.fetch, prompts = [], pauses = [], changes = [];
+    window.fetch = (path, opts) => {
+      if (path === "/api/pause") {
+        pauses.push([opts.method, JSON.parse(opts.body)]);
+        return Response.json({ pausing: true });
+      }
+      if (path.startsWith("/api/reasoning?") && opts.method === "PATCH") changes.push(JSON.parse(opts.body));
+      if (path !== "/api/run") return original(path, opts);
+      const body = JSON.parse(opts.body);
+      prompts.push(body.prompt);
+      return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({type, data, at: Date.now()}) + "\\n"));
+        window.finish = reason => {
+          emit("result", {stopReason: reason});
+          emit("finished", {code: reason === "loop-guard" ? 1 : 0, paused: reason === "paused"});
+          c.close();
+        };
+        emit("started", {id: "native-" + prompts.length, sessionId: body.session, canPause: true,
+          model: {provider: "profile-test", model: "deepseek-chat"}, reasoning: prompts.length === 1 ? "on" : "none"});
+        emit("message", {role: "user", content: body.prompt});
+        emit("turn_progress", {turn: 3});
+      }}));
+    };
+    openChat("First")`);
+  await until('q("#breadcrumb").textContent === "First" && !q("#reasoning-mode").disabled');
+  await evaluate('q("#prompt").value = "Start"; q("#composer").requestSubmit()');
+  await until('q("#safe-pause") && q("#run-note").innerText.includes("Turn 3")');
+  assert.match(await evaluate('q(".autonomy-strip").innerText'), /DeepSeek · On/);
+  assert.doesNotMatch(await evaluate('q(".autonomy-strip").innerText'), /Turn 3\/|Auto-continue/);
+  await evaluate(`emit("turn_limit", {action:"continued",maxTurns:6,autoContinued:1,autoContinueLimit:2});
+    emit("recovery", {kind:"provider_backoff"})`);
+  await until('q(".autonomy-strip .recovery")?.textContent === "Retrying provider"');
+  assert.match(await evaluate('q(".autonomy-strip").innerText'), /Turn 3\/6[\s\S]*Auto-continue 1\/2/);
+  await evaluate('q("#safe-pause").click()');
+  await until('q("#safe-pause").disabled && q("#safe-pause").textContent === "Pausing…"');
+  assert.deepEqual(await evaluate("pauses"), [["POST", { id: "native-1" }]]);
+  assert.ok(await evaluate('!q("#stop").disabled && !q("#stop").hidden'));
+  await evaluate('openChat("Other")');
+  await until('q("#breadcrumb").textContent === "Other" && !q(".autonomy-strip")');
+  await evaluate('emit("run_paused", {turns:3,skippedToolCalls:2}); finish("paused")');
+  await until('!q(".session-row.running")');
+  assert.equal(await evaluate('q("#run-note").hidden'), true);
+  await evaluate('openChat("First")');
+  await until('q(".autonomy-strip.paused") && !q("#resume-run").disabled && !q("#resume-reasoning").hidden');
+  assert.match(await evaluate('q(".autonomy-strip").innerText'), /Paused safely[\s\S]*3 turns · 2 actions skipped/);
+  assert.deepEqual(await evaluate('Array.from(q("#resume-reasoning").options, option => option.textContent)'), ["Auto", "Off", "On"]);
+  await evaluate('q("#resume-reasoning").value="none"; q("#resume-reasoning").dispatchEvent(new Event("change"))');
+  await until('!q("#resume-run").disabled && q("#reasoning-mode").value === "none"');
+  assert.deepEqual(await evaluate("changes"), [{ reasoning: "none" }]);
+  await evaluate('q("#prompt").value="A draft"; q("#resume-run").click()');
+  await until('q("#alert").innerText.includes("current draft")');
+  assert.deepEqual(await evaluate('prompts'), ["Start"]);
+  await evaluate('q("#prompt").value=""; q("#resume-run").click()');
+  await until('q("#safe-pause") && !q("#safe-pause").disabled');
+  assert.deepEqual(await evaluate('prompts'), ["Start", "/continue"]);
+  assert.doesNotMatch(await evaluate('q(".autonomy-strip").innerText'), /Retrying|Auto-continue|Pausing/);
+  await evaluate('finish("paused")');
+  await until('q("#resume-run") && !q("#resume-run").disabled');
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate('q("#run-note").scrollWidth <= q("#run-note").clientWidth'));
+  await evaluate('q(".paused input").value="  Review the changes  "; q("#resume-run").click()');
+  await until('q("#safe-pause") && prompts.length === 3');
+  assert.equal(await evaluate('prompts.at(-1)'), "Review the changes");
+  await evaluate('finish("loop-guard")');
+  await until('q("#run-note").innerText.includes("repeated identical tool errors")');
+  await evaluate('q("#run-note button").click()');
+  await until('prompts.length === 4 && q("#safe-pause")');
+  assert.equal(await evaluate('prompts.at(-1)'), "/continue");
+  await evaluate('finish("complete")');
+  await until('q("#run-note").hidden && q("#stop").hidden');
 });
 
 test("renderer reload recovers run identity, approval count and refreshed transcript", threadBrowser, async t => {
@@ -3217,7 +4390,8 @@ test("renderer reload recovers run identity, approval count and refreshed transc
     const original=window.fetch;
     window.fetch=(path,opts)=>{
       if(path==="/api/runs") return Response.json({limit:3,runs:active?[{
-        id:"restored",kind:"chat",sessionId:${JSON.stringify(saved.id)},steering:"queued",pendingApprovals:1
+        id:"restored",kind:"chat",sessionId:${JSON.stringify(saved.id)},steering:"queued",pendingApprovals:1,
+        canPause:true,pauseRequested:true,startedAt:Date.now()-4000
       }]:[]});
       if(path==="/api/steer"||path==="/api/stop"){
         controls.push(JSON.parse(opts.body));
@@ -3230,6 +4404,7 @@ test("renderer reload recovers run identity, approval count and refreshed transc
   await until('window.active && q(".session-row.running.awaiting")');
   await evaluate('q(".session").click()');
   await until('!q("#stop").hidden && q("#run-note").innerText.includes("Approval details")');
+  assert.ok(await evaluate('q("#safe-pause").disabled && q("#safe-pause").textContent === "Pausing…"'));
   await evaluate('q("#prompt").value="New instruction";q("#composer").requestSubmit()');
   await until('q("#guidance [data-status=queued]")');
   await appendSessionEvent(saved, { type: "user", role: "user", content: "Saved while running" });
@@ -3273,13 +4448,18 @@ test("project switches leave the original run live and show its project indicato
   await evaluate('q("#projects [data-project=beta]").click()');
   await until('q("#workspace-name").textContent==="Beta" && !q("#runtime").disabled');
   await evaluate('emit("message",{role:"assistant",content:"Background text"})');
-  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && q("#add-hook").disabled'));
+  assert.ok(await evaluate('q("#stop").hidden && !q("#messages").textContent && !q("#add-hook").disabled'));
+  await evaluate('q("#add-hook").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Add hook"');
+  assert.ok(await evaluate('q("#dialog [name=event]").value === "pre_tool" && q("#dialog [name=command]")'));
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
   await evaluate('q("#projects [data-project=alpha]").click()');
   await until('q(".session-row.running .session")?.disabled===false');
   await evaluate('q(".session-row.running .session").click()');
   await until('q("#messages").innerText.includes("Background text") && !q("#stop").hidden');
   await evaluate('emit("finished",{code:0});finish()');
-  await until('!q(".session-row.running") && !q("#add-hook").disabled');
+  await until('!q(".session-row.running") && q("#stop").hidden');
 });
 
 test("lost submission retries with the same ID and attaches to the accepted run", threadBrowser, async t => {
@@ -3298,7 +4478,9 @@ test("lost submission retries with the same ID and attaches to the accepted run"
       if(path==="/api/stop"){window.stopped=JSON.parse(opts.body);return Response.json({stopping:true});}
       return original(path,opts);
     };
-    q("#prompt").value="Once";q("#composer").requestSubmit()`);
+    q("#prompt").value="Once";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
   await until('!q("#stop").hidden && q(".session-row.running")');
   const ids = await evaluate("attempts.map(item=>item.clientRequestId)");
   assert.equal(ids.length, 2);
@@ -3307,6 +4489,380 @@ test("lost submission retries with the same ID and attaches to the accepted run"
   await evaluate('q("#stop").click()');
   await until('window.stopped?.id==="accepted"');
   assert.equal(await evaluate('q("#prompt").value'), "");
+});
+
+test("approval inbox shows countdown, batch, risk and shortcuts with deny instructions", threadBrowser, async t => {
+  let first;
+  let second;
+  const initScript = `
+    window.inboxItems = [];
+    window.activeRuns = [];
+    window.decisions = [];
+    window.penguinDesktop = { onFocusRun(callback) { window.focusRunCallback = callback; return () => {}; } };
+    const originalFetch = window.fetch;
+    window.fetch = async (path, options = {}) => {
+      if (path === "/api/approvals") return Response.json({ approvals: window.inboxItems, timeoutMs: 300000, now: Date.now() });
+      if (path === "/api/approval") {
+        const decision = JSON.parse(options.body);
+        window.decisions.push(decision);
+        window.inboxItems = window.inboxItems.filter(item => item.id !== decision.id);
+        const instruction = window.nextInstruction;
+        delete window.nextInstruction;
+        return Response.json({ decided: true, id: decision.id, runId: decision.runId, allow: decision.allow,
+          ...(instruction ? { instruction } : {}) });
+      }
+      if (path === "/api/runs") {
+        const active = (window.activeRuns || []).map(run => ({ ...run,
+          pendingApprovals: window.inboxItems.filter(item => item.runId === run.id).length }));
+        return Response.json({ limit: 3, runs: active, pendingApprovals: window.inboxItems.length, now: Date.now() });
+      }
+      return originalFetch(path, options);
+    };`;
+  const { evaluate, until } = await threadPage(t, async create => {
+    first = await create("First chat");
+    second = await create("Second chat");
+  }, undefined, initScript);
+  const expiry = await evaluate("Date.now()") + 125000;
+  const approvals = [
+    { id: "approval-a", runId: "run-7", sessionId: first.id, kind: "approval", tool: "bash",
+      args: { command: "rm -rf build" }, summary: "Run rm -rf build", canRemember: true, redacted: true,
+      risk: { level: "high", action: "execute", summary: "Delete build directory", command: "rm -rf build",
+        cwd: "/workspace", signals: ["destructive-command"] },
+      createdAt: Date.now(), expiresAt: expiry, batchIndex: 1, batchCount: 3 },
+    { id: "approval-b", runId: "run-7", sessionId: first.id, kind: "approval", tool: "editFile",
+      args: { path: "src/a.ts" }, summary: "Edit two files", canRemember: true, redacted: true,
+      risk: { level: "medium", action: "edit", summary: "Edit 2 files", paths: ["src/a.ts", "src/b.ts"],
+        pathsTruncated: true, diffStat: { files: 2, additions: 5, deletions: 3 }, signals: ["outside-workspace"] },
+      createdAt: Date.now(), expiresAt: expiry, batchIndex: 2, batchCount: 3 },
+    { id: "approval-c", runId: "run-7", sessionId: first.id, kind: "approval", tool: "readFile",
+      args: { path: "note.txt" }, summary: "Read note.txt", canRemember: true, redacted: true, truncated: true,
+      createdAt: Date.now(), expiresAt: expiry, batchIndex: 3, batchCount: 3 },
+  ];
+  await evaluate(`window.activeRuns = [{ id: "run-7", kind: "chat", sessionId: ${JSON.stringify(first.id)},
+      steering: "queued", pendingApprovals: 3, canPause: true, pauseRequested: false, startedAt: Date.now() - 5000,
+      stopRequested: false, runtime: "penguin", model: { provider: "fixture", model: "deepseek-chat" },
+      permissionPreset: "workspace-write", phase: "approval", guidance: { mode: "queued", pending: 0, items: [] } }];
+    window.inboxItems = ${JSON.stringify(approvals)};
+    window.dispatchEvent(new Event("focus"));`);
+  await until('!q("#approval-inbox-open").hidden && q("#approval-count").textContent === "3"');
+  assert.equal(await evaluate('q("#approval-inbox-open").getAttribute("aria-label")'), "Approval inbox · 3 pending");
+  await evaluate('q("#approval-inbox-open").click()');
+  await until('q("#approval-inbox").open && q("#approval-list").querySelectorAll(".approval").length === 3');
+  assert.ok(await evaluate(`document.activeElement === document.querySelector('[data-request-id="approval-a"] [data-action="deny"]')`));
+  const firstPanel = await evaluate(`(() => {
+    const panel = document.querySelector('[data-request-id="approval-a"]');
+    return {
+      title: panel.querySelector("strong").textContent,
+      batch: panel.querySelector(".approval-batch").textContent,
+      countdown: panel.querySelector(".approval-countdown").textContent,
+      risk: panel.querySelector(".approval-risk").textContent,
+      level: panel.querySelector(".approval-risk").dataset.level,
+      command: panel.querySelector("pre").textContent,
+      small: [...panel.querySelectorAll(":scope > small.muted")].map(node => node.textContent),
+      instruction: panel.querySelector(".approval-instruction")?.placeholder,
+      shortcuts: [...panel.querySelectorAll("[aria-keyshortcuts]")].map(node => [node.textContent, node.getAttribute("aria-keyshortcuts")]),
+      links: [...panel.querySelectorAll(".approval-links button")].map(node => node.textContent),
+    };
+  })()`);
+  assert.equal(firstPanel.title, "First chat");
+  assert.equal(firstPanel.batch.trim(), "1 of 3");
+  assert.match(firstPanel.countdown, /^Auto-deny in \d+:\d{2}$/);
+  assert.equal(firstPanel.risk, "High risk · Delete build directory");
+  assert.equal(firstPanel.level, "high");
+  assert.equal(firstPanel.command, "/workspace\n$ rm -rf build");
+  assert.ok(firstPanel.small.includes("Sensitive values are redacted."));
+  assert.ok(firstPanel.small.some(text => text.includes("D · Deny") && text.includes("A · Allow once") && text.includes("Shift+A · Allow for this run")));
+  assert.equal(firstPanel.instruction, "Deny with instruction (optional)");
+  assert.deepEqual(firstPanel.shortcuts, [["Deny", "D"], ["Allow for this run", "Shift+A"], ["Allow once", "A"]]);
+  assert.deepEqual(firstPanel.links, ["Open chat", "Change permissions for this chat"]);
+  await waitFor(() => evaluate(`document.querySelector('[data-request-id="approval-a"] .approval-countdown').textContent !== ${JSON.stringify(firstPanel.countdown)}`),
+    "approval countdown to tick");
+  const richRisk = await evaluate(`document.querySelector('[data-request-id="approval-b"]').textContent`);
+  assert.match(richRisk, /Medium risk · Edit 2 files/);
+  assert.match(richRisk, /src\/a\.ts, src\/b\.ts …/);
+  assert.match(richRisk, /2 files · \+5 \/ −3/);
+  assert.match(await evaluate(`document.querySelector('[data-request-id="approval-c"]').textContent`), /Redacted · Some details were truncated\./);
+  assert.equal(await evaluate(`document.querySelector('[data-request-id="approval-c"] .approval-batch').textContent`), "3 of 3");
+  // Letters typed into the instruction field are not decisions.
+  await evaluate(`const input = document.querySelector('[data-request-id="approval-a"] .approval-instruction');
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true, cancelable: true }))`);
+  assert.equal(await evaluate("decisions.length"), 0);
+  // D denies with the instruction and warns when the run could not take it.
+  await evaluate(`document.querySelector('[data-request-id="approval-a"] .approval-instruction').value = "Use a temp directory instead";
+    window.nextInstruction = { status: "not_delivered", reason: "run_closed" };
+    const deny = document.querySelector('[data-request-id="approval-a"] [data-action="deny"]');
+    deny.focus();
+    deny.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true, cancelable: true }))`);
+  await until(`decisions.length === 1 && !document.querySelector('[data-request-id="approval-a"]')`);
+  assert.deepEqual(await evaluate("decisions[0]"), {
+    id: "approval-a", runId: "run-7", allow: false, remember: false, instruction: "Use a temp directory instead",
+  });
+  await until(`[...document.querySelectorAll("#toasts .toast")].some(node => node.dataset.severity === "warning" &&
+    node.textContent.includes("could not accept your instruction"))`);
+  assert.equal(await evaluate('q("#approval-count").textContent'), "2");
+  assert.ok(await evaluate(`document.activeElement === document.querySelector('[data-request-id="approval-b"] [data-action="deny"]')`));
+  // A allows once; Shift+A allows for this run (remember scoped to the run).
+  await evaluate(`const accept = document.querySelector('[data-request-id="approval-b"] [data-action="allow"]');
+    accept.focus();
+    accept.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true }))`);
+  await until(`decisions.length === 2 && !document.querySelector('[data-request-id="approval-b"]')`);
+  assert.deepEqual(await evaluate("decisions[1]"), { id: "approval-b", runId: "run-7", allow: true, remember: false });
+  await evaluate(`const always = document.querySelector('[data-request-id="approval-c"] [data-action="allow-run"]');
+    always.focus();
+    always.dispatchEvent(new KeyboardEvent("keydown", { key: "A", shiftKey: true, bubbles: true, cancelable: true }))`);
+  await until(`decisions.length === 3 && !document.querySelector('[data-request-id="approval-c"]')`);
+  assert.deepEqual(await evaluate("decisions[2]"), { id: "approval-c", runId: "run-7", allow: true, remember: true });
+  await until(`q("#approval-list").textContent.includes("No pending approvals.") && q("#approval-inbox-open").hidden &&
+    q("#approval-count").textContent === "0"`);
+  assert.ok(await evaluate('document.activeElement === q("#approval-inbox-close")'));
+  // An expired approval disables its decision buttons, but its chat links still work.
+  await evaluate(`window.activeRuns = [...window.activeRuns, { id: "run-8", kind: "chat", sessionId: ${JSON.stringify(second.id)},
+      steering: null, pendingApprovals: 0, canPause: false, pauseRequested: false, startedAt: Date.now() - 1000,
+      stopRequested: false, runtime: "penguin", model: { provider: "fixture", model: "deepseek-chat" },
+      permissionPreset: "read-only", phase: "responding", guidance: { mode: null, pending: 0, items: [] } }];
+    window.inboxItems = [{ id: "approval-d", runId: "run-8", sessionId: ${JSON.stringify(second.id)},
+      kind: "approval", tool: "readFile", args: { path: "note.txt" }, summary: "Read note.txt", createdAt: Date.now(),
+      expiresAt: Date.now() + 500, batchIndex: 1, batchCount: 1 }];
+    window.dispatchEvent(new Event("focus"));`);
+  await until(`document.querySelector('[data-request-id="approval-d"] .approval-countdown')?.textContent === "Expired"`);
+  assert.ok(await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .row-actions button')].every(node => node.disabled)`));
+  assert.equal(await evaluate('q("#approval-count").textContent'), "1");
+  await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .approval-links button')]
+    .find(node => node.textContent.includes("Change permissions")).click()`);
+  await until(`!q("#approval-inbox").open && q("#permission-picker").open && q("#breadcrumb").textContent === "Second chat"`);
+  await until(`q("#effective-policy")?.textContent.startsWith("Effective policy · ") && /\\d+ rules/.test(q("#effective-policy").textContent)`);
+  assert.match(await evaluate('q("#effective-policy").textContent'), /Default approvals[\s\S]*Untrusted workspace/);
+  await evaluate('q("#permission-picker").open = false');
+  await evaluate(`[...document.querySelectorAll(".session-row .session")].find(node => node.textContent.includes("First chat")).click()`);
+  await until('q("#breadcrumb").textContent === "First chat"');
+  await evaluate('q("#approval-inbox-open").click()');
+  await until(`q("#approval-inbox").open && document.querySelector('[data-request-id="approval-d"]')`);
+  await evaluate(`[...document.querySelectorAll('[data-request-id="approval-d"] .approval-links button')]
+    .find(node => node.textContent === "Open chat").click()`);
+  await until(`!q("#approval-inbox").open && q("#breadcrumb").textContent === "Second chat"`);
+});
+
+test("run cockpit lists telemetry and jumps, steers and stops runs", threadBrowser, async t => {
+  let first;
+  let second;
+  const initScript = `
+    window.activeRuns = [];
+    window.steerBodies = [];
+    window.stopBodies = [];
+    window.penguinDesktop = { onFocusRun(callback) { window.focusRunCallback = callback; return () => {}; } };
+    const originalFetch = window.fetch;
+    window.fetch = async (path, options = {}) => {
+      if (path === "/api/runs") return Response.json({ limit: 3, runs: window.activeRuns, pendingApprovals: 0, now: Date.now() });
+      if (path === "/api/approvals") return Response.json({ approvals: [], timeoutMs: 300000, now: Date.now() });
+      if (path === "/api/steer") {
+        window.steerBodies.push(JSON.parse(options.body));
+        return Response.json({ steered: true, delivery: "queued", guidanceId: "g", position: 1 });
+      }
+      if (path === "/api/stop") {
+        const body = JSON.parse(options.body);
+        window.stopBodies.push(body);
+        window.activeRuns = window.activeRuns.map(run => run.id === body.id ? { ...run, stopRequested: true } : run);
+        return Response.json({ stopping: true, id: body.id });
+      }
+      return originalFetch(path, options);
+    };`;
+  const { evaluate, until } = await threadPage(t, async create => {
+    first = await create("Alpha task");
+    second = await create("Beta task");
+  }, undefined, initScript);
+  await evaluate(`window.activeRuns = [
+    { id: "run-a", kind: "chat", sessionId: ${JSON.stringify(second.id)}, steering: "queued", pendingApprovals: 1,
+      canPause: true, pauseRequested: false, startedAt: Date.now() - 65000, stopRequested: false, runtime: "penguin",
+      model: { provider: "fixture", model: "deepseek-chat" }, permissionPreset: "workspace-write", phase: "approval",
+      guidance: { mode: "queued", pending: 2, items: [] },
+      telemetry: { responses: 1, tokens: { reported: { promptTokens: 100, completionTokens: 20 }, estimated: {} },
+        context: null, model: { provider: "fixture", model: "deepseek-chat" },
+        cost: { status: "partial", currency: "USD", amount: 0.42, pricedResponses: 1, unpricedResponses: 1,
+          reasons: ["no-price"], priceSource: "user-config" }, updatedAt: Date.now() } },
+    { id: "run-b", kind: "chat", sessionId: ${JSON.stringify(first.id)}, steering: null, pendingApprovals: 0,
+      canPause: false, pauseRequested: false, startedAt: Date.now() - 12000, stopRequested: true, runtime: "claude",
+      model: { model: "sonnet" }, permissionPreset: "read-only", phase: "responding",
+      guidance: { mode: null, pending: 0, items: [] } },
+    { id: "run-c", kind: "chat", sessionId: null, steering: "immediate", pendingApprovals: 0, canPause: false,
+      pauseRequested: false, startedAt: Date.now() - 1000, stopRequested: false, runtime: "codex",
+      model: { model: "gpt" }, permissionPreset: "full-access", phase: "starting",
+      guidance: { mode: "immediate", pending: 0, items: [] } },
+  ];
+  window.dispatchEvent(new Event("focus"));`);
+  await until('q("#run-count").textContent === "3" && q("#run-cockpit-open").getAttribute("aria-label") === "Running conversations · 3"');
+  await evaluate('q("#run-cockpit-open").click()');
+  await until('q("#run-cockpit").matches(":popover-open") && document.querySelectorAll("#run-list .run-card").length === 3');
+  const cards = await evaluate(`[...document.querySelectorAll("#run-list .run-card")].map(card => ({
+    id: card.dataset.runId,
+    title: card.querySelector("strong").textContent,
+    model: card.children[1].textContent,
+    phase: card.children[2].textContent,
+    duration: card.children[3].textContent,
+    actions: [...card.querySelectorAll(".row-actions button")].map(node => ({ label: node.textContent, disabled: node.disabled })),
+  }))`);
+  const byId = Object.fromEntries(cards.map(card => [card.id, card]));
+  assert.equal(byId["run-a"].title, "Beta task");
+  assert.equal(byId["run-a"].model, "Penguin · deepseek-chat · workspace-write · Partial cost 0.42 USD");
+  assert.equal(byId["run-a"].phase, "Approval · 1 approval · 2 queued");
+  assert.match(byId["run-a"].duration, /^1m \d+s$/);
+  assert.deepEqual(byId["run-a"].actions, [
+    { label: "Open chat", disabled: false }, { label: "Steer", disabled: false }, { label: "Stop", disabled: false },
+  ]);
+  assert.equal(byId["run-b"].title, "Alpha task");
+  assert.equal(byId["run-b"].model, "Claude Code · sonnet · read-only");
+  assert.equal(byId["run-b"].phase, "Stopping… · 0 approvals · 0 queued");
+  assert.deepEqual(byId["run-b"].actions, [
+    { label: "Open chat", disabled: false }, { label: "Steer", disabled: true }, { label: "Stop", disabled: true },
+  ]);
+  assert.equal(byId["run-c"].title, "Conversation");
+  assert.equal(byId["run-c"].model, "Codex · gpt · full-access");
+  assert.equal(byId["run-c"].phase, "Starting · 0 approvals · 0 queued");
+  assert.deepEqual(byId["run-c"].actions, [
+    { label: "Open chat", disabled: true }, { label: "Steer", disabled: false }, { label: "Stop", disabled: false },
+  ]);
+  // Steer opens a dialog, hides the popover and posts the instruction to the selected run.
+  await evaluate(`document.querySelector('[data-run-id="run-a"] .row-actions button:nth-child(2)').click()`);
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Steer run" && !q("#run-cockpit").matches(":popover-open")');
+  assert.match(await evaluate('q("#dialog-body").textContent'), /Beta task/);
+  await evaluate('q("#dialog-body textarea").value = "Keep tests focused"; q("#confirm").click()');
+  await until('steerBodies.length === 1 && !q("#dialog").open');
+  assert.deepEqual(await evaluate("steerBodies[0]"), { id: "run-a", text: "Keep tests focused", mode: "steer" });
+  // Stop posts the run ID and reflects the stopping state in the card.
+  await evaluate('q("#run-cockpit-open").click()');
+  await until('q("#run-cockpit").matches(":popover-open") && document.querySelectorAll("#run-list .run-card").length === 3');
+  await evaluate(`document.querySelector('[data-run-id="run-a"] .row-actions button:last-child').click()`);
+  await until('stopBodies.length === 1');
+  assert.deepEqual(await evaluate("stopBodies[0]"), { id: "run-a" });
+  await until(`document.querySelector('[data-run-id="run-a"] .run-phase').textContent.startsWith("Stopping…")`);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('[data-run-id="run-a"] .row-actions button')].map(node => node.disabled)`),
+    [false, true, true]);
+  // Jump opens the run's chat; notification focus uses the same run switch.
+  await evaluate(`document.querySelector('[data-run-id="run-a"] .row-actions button').click()`);
+  await until('!q("#run-cockpit").matches(":popover-open") && q("#breadcrumb").textContent === "Beta task"');
+  await until('typeof focusRunCallback === "function"');
+  await evaluate(`focusRunCallback({ kind: "approval", runId: "run-b", sessionId: ${JSON.stringify(first.id)}, projectId: null })`);
+  await until('q("#breadcrumb").textContent === "Alpha task" && !q("#run-cockpit").matches(":popover-open")');
+});
+
+test("reloaded run reconnects, streams uncommitted text and resumes after its last event", threadBrowser, async t => {
+  let saved;
+  const { send, evaluate, until } = await threadPage(t, async create => { saved = await create("Recovering"); });
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.q = selector => document.querySelector(selector);
+    window.active = true;
+    window.eventPaths = [];
+    window.reattachStreams = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options = {}) => {
+      if (path === "/api/runs") return Response.json({ limit: 3, now: Date.now(), pendingApprovals: 0, runs: window.active ? [{
+        id: "recovered-run", kind: "chat", sessionId: ${JSON.stringify(saved.id)}, steering: "queued", pendingApprovals: 0,
+        canPause: true, pauseRequested: false, startedAt: Date.now() - 5000, stopRequested: false, runtime: "penguin",
+        model: { provider: "fixture", model: "deepseek-chat" }, permissionPreset: "workspace-write", phase: "responding",
+        guidance: { mode: "queued", pending: 0, items: [] }, lastSeq: 4,
+      }] : [] });
+      if (path === "/api/runs/recovered-run") return Response.json({ active: true, run: {
+        id: "recovered-run", sessionId: ${JSON.stringify(saved.id)}, steering: "queued", pendingApprovals: 0,
+      } });
+      if (path.startsWith("/api/runs/recovered-run/events")) {
+        window.eventPaths.push(path);
+        window.reattachStreams++;
+        return new Response(new ReadableStream({ start(controller) {
+          window.emitRecovered = (type, data, seq) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, seq }) + "\\n"));
+          window.closeRecovered = () => controller.close();
+        } }));
+      }
+      if (path === "/api/run") {
+        window.reloadedRunPost = true;
+        return Response.json({ error: "Should not resubmit" }, { status: 409 });
+      }
+      if (path === "/api/stop") return Response.json({ stopping: true });
+      return originalFetch(path, options);
+    };` });
+  await send("Page.reload");
+  await until('q(".session-row.running")');
+  await evaluate('q(".session").click()');
+  await until('!q("#stop").hidden && q("#run-status").textContent === "Reconnecting…"');
+  assert.equal(await evaluate("eventPaths[0]"), "/api/runs/recovered-run/events?after=4");
+  await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
+    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 5, to: 4, gap: false } })`);
+  await until('q("#run-status").textContent === "Responding" && q("#run-status").dataset.state === "active"');
+  await evaluate('emitRecovered("message_delta", { delta: "Working" }, 5)');
+  await until('q(".restored-response")?.textContent === "Working"');
+  await evaluate('emitRecovered("message_delta", { delta: " on it" }, 6)');
+  await until('q(".restored-response")?.textContent === "Working on it"');
+  await appendSessionEvent(saved, { type: "assistant", role: "assistant", content: "Committed while reloaded" });
+  await evaluate('emitRecovered("message", { role: "assistant", content: "Committed while reloaded" }, 7)');
+  await until('!q(".restored-response") && q("#messages").innerText.includes("Committed while reloaded") && !q("#stop").hidden');
+  // A lost stream reconnects from the last cursor instead of submitting the prompt again.
+  await evaluate("closeRecovered()");
+  await until('eventPaths.length === 2 && q("#run-status").textContent === "Reconnecting…"');
+  assert.equal(await evaluate("eventPaths[1]"), "/api/runs/recovered-run/events?after=7");
+  assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
+  await evaluate(`emitRecovered("attached", { run: { id: "recovered-run", steering: "queued", pendingApprovals: 0,
+    phase: "responding", stopRequested: false, pauseRequested: false }, replay: { from: 8, to: 7, gap: false } })`);
+  await until('q("#run-status").textContent === "Responding"');
+  await evaluate(`window.active = false;
+    emitRecovered("finished", { code: 0, stopped: false }, 8);
+    closeRecovered();`);
+  await until('!q(".session-row.running") && q("#stop").hidden');
+  assert.equal(await evaluate("Boolean(window.reloadedRunPost)"), false);
+});
+
+test("trust banner and dialog grant, list and revoke folders while effective policy stays visible", threadBrowser, async t => {
+  let workspace;
+  let home;
+  const { evaluate, until } = await threadPage(t, async (create, context) => {
+    workspace = context.workspace;
+    home = context.home;
+    await create("Trusted chat");
+  });
+  const realWorkspace = await realpath(workspace);
+  assert.ok(await evaluate('!q("#trust-banner").hidden && q("#trust-banner").textContent.includes("Untrusted workspace")'));
+  assert.match(await evaluate('q("#settings-trust").textContent'), /^Untrusted workspace\. Project hooks/);
+  await evaluate('q("#review-trust").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust"');
+  assert.equal(await evaluate('q("#trust-workspace").textContent'), realWorkspace);
+  assert.match(await evaluate('q("#trusted-folders").textContent'), /No saved folders\./);
+  assert.equal(await evaluate('q("#dialog-body input[name=trust]")?.type'), "checkbox");
+  assert.equal(await evaluate('q("#confirm").textContent'), "Trust folder");
+  // Confirming without checking the required trust box does not send a request.
+  await evaluate('q("#confirm").click()');
+  await delay(150);
+  assert.ok(await evaluate('q("#dialog").open'));
+  assert.equal(existsSync(join(home, "trusted-projects.json")), false);
+  await evaluate('q("#dialog-body input[name=trust]").click(); q("#confirm").click()');
+  await until('!q("#dialog").open && q("#trust-banner").hidden');
+  assert.match(await evaluate('q("#settings-trust").textContent'), /^This folder is trusted\./);
+  const granted = JSON.parse(await readFile(join(home, "trusted-projects.json"), "utf8"));
+  assert.deepEqual(granted.folders.map(folder => folder.path), [realWorkspace]);
+  await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="security"]').click()`);
+  await until('!q("#settings").hidden && !q("#change-permission").disabled');
+  await evaluate('q("#manage-trust").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Workspace trust" && q("#confirm").textContent === "Done"');
+  assert.equal(await evaluate('q("#cancel").hidden'), true);
+  assert.equal(await evaluate('q("#dialog-body input[name=trust]")'), null);
+  assert.ok((await evaluate('q("#trusted-folders").textContent')).includes(realWorkspace));
+  assert.equal(await evaluate('q("#trusted-folders .trusted-folder button").textContent'), "Revoke");
+  assert.equal(await evaluate('q("#trusted-folders .trusted-folder button").getAttribute("aria-label")'), "Revoke trust for " + realWorkspace);
+  await evaluate('q("#trusted-folders .trusted-folder button").click()');
+  await until('q("#dialog").open && q("#confirm").textContent === "Trust folder" && !q("#trust-banner").hidden');
+  assert.equal(await evaluate('q("#cancel").hidden'), false);
+  assert.match(await evaluate('q("#trusted-folders").textContent'), /No saved folders\./);
+  assert.ok(await evaluate('q("#dialog-body input[name=trust]")'));
+  assert.deepEqual(JSON.parse(await readFile(join(home, "trusted-projects.json"), "utf8")).folders, []);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+  // The effective policy summary combines preset, approval mode, sandbox, rules and trust.
+  await evaluate('q("#change-permission").click()');
+  await until('!q("#chat").hidden && q("#permission-picker").open');
+  await until(`q("#effective-policy")?.textContent.startsWith("Effective policy · ") && /\\d+ rules/.test(q("#effective-policy").textContent)`);
+  const summary = await evaluate('q("#effective-policy").textContent');
+  assert.match(summary, /Default approvals/);
+  assert.match(summary, /Shell /);
+  assert.match(summary, /Untrusted workspace/);
+  assert.match(await evaluate('q("#settings-permissions").textContent'), /^This chat · /);
 });
 
 test("Artifacts save assistant Markdown safely, retain edits on conflict and follow streamed revisions", threadBrowser, async t => {
@@ -3357,13 +4913,62 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
   await evaluate('q("#cancel").click();action("#artifact-body","All artifacts")');
   await until('q(".document-row")');
   await evaluate('q("#prompt").value="Make code";q("#composer").requestSubmit()');
-  await until('q(".artifact-code") && q(".tool-label button")');
+  await until('q(".artifact-code") && q(".document-card button")');
   await evaluate('change(2);change(3,"other")');
   await until('q("#artifact-body").innerText.includes("Revision 2")');
   assert.equal(await evaluate('q(".artifact-code").textContent'), "<script>unsafe</script> 2");
   assert.equal(await evaluate('q("#artifact-body .code-language").textContent'), "TypeScript");
-  assert.match(await evaluate('q(".tool-label").innerText'), /Updated artifact Sample.*Open/);
+  // The document stays reachable below the collapsed activity, once per turn.
+  assert.ok(await evaluate('!q(".tool-group").open && q(".document-card").checkVisibility() && document.querySelectorAll(".document-card").length===1'));
+  assert.match(await evaluate('q(".document-card").innerText'), /Sample[\s\S]*Artifact updated[\s\S]*Open/);
+  assert.match(await evaluate('q(".tool-label").textContent'), /^Updated artifact Sample$/);
+  await evaluate('action("#artifact-body","All artifacts")');
+  await until('q(".document-row")');
+  await evaluate('q(".document-card button").click()');
+  assert.equal(await evaluate('q("#tab-artifacts").ariaSelected'), "true");
   await evaluate('finish()');
+});
+
+test("saved document cards stay visible, keep their titles and open the right proposal", threadBrowser, async t => {
+  const titles = ["Run tests before release", "Use conventional commits", "Keep UI text English"];
+  const projects = [];
+  const { evaluate, until } = await threadPage(t, async (create, { home, workspace }) => {
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] });
+    const chat = await create("Documents");
+    const artifact = await new ArtifactStore(home).create(chat.id, { title: "Release plan", content: "# Release plan", format: "markdown" },
+      { kind: "agent", runId: "r", toolCallId: "a" });
+    const store = new MemoryDraftStore(home);
+    const drafts = [];
+    for (const title of titles) drafts.push((await store.propose("alpha", workspace, { title, reason: "Useful", content: title }, { sessionId: chat.id })).draft);
+    const save = (role, content, extra) => appendSessionEvent(chat, { type: role, role, content, ...extra });
+    await save("user", "Plan it");
+    await save("assistant", "", { tool_calls: [{ id: "a", name: "artifactWrite", args: { title: "Release plan" } },
+      { id: "b", name: "artifactWrite", args: { title: "Release plan" } },
+      { id: "m", name: "proposeMemory", args: { title: titles[2] } }] });
+    const result = { artifactId: artifact.id, title: artifact.title };
+    await save("tool", JSON.stringify({ ...result, action: "created" }), { tool_call_id: "a" });
+    await save("tool", JSON.stringify({ ...result, action: "unchanged" }), { tool_call_id: "b" });
+    await save("tool", JSON.stringify({ draftId: drafts[2].id, status: "pending" }), { tool_call_id: "m" });
+    await save("assistant", "Done.");
+  }, { get: () => ({ projects, activeProjectId: "alpha" }), save: async () => {}, key: async () => undefined, keyStorage: () => false });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".document-card").length === 2');
+  assert.ok(await evaluate('!q(".tool-group").open && [...document.querySelectorAll(".document-card")].every(card => card.checkVisibility())'));
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".document-card")].map(card => [card.querySelector("strong").textContent, card.querySelector("small").textContent, card.querySelector("button").ariaLabel])'),
+    [["Release plan", "Artifact unchanged", "Open Release plan"], [titles[2], "Suggested memory note", "Review " + titles[2]]]);
+  assert.ok(await evaluate('q(".turn-summary").hidden && !q(".turn-summary").checkVisibility()'), "one activity line needs no second receipt");
+  await evaluate('document.querySelectorAll(".document-card button")[0].click()');
+  await until('q("#tab-artifacts").ariaSelected === "true" && q("#artifact-body h2")?.textContent === "Release plan"');
+  await evaluate('window.review = () => document.querySelectorAll(".document-card button")[1].click(); review()');
+  await until('q("#tab-drafts").ariaSelected === "true" && q("#draft-body").scrollTop > 0');
+  assert.ok(await evaluate(`(() => {
+    const card = [...document.querySelectorAll("[data-draft]")].at(-1), view = q("#draft-body").getBoundingClientRect(), rect = card.getBoundingClientRect();
+    return card.querySelector("h3").textContent === ${JSON.stringify(titles[2])} && rect.top >= view.top - 1 && rect.top < view.bottom;
+  })()`));
+  await evaluate('[...document.querySelectorAll("[data-draft]")].at(-1).querySelector(".document-actions button:last-child").click()');
+  await until('q("#draft-count").textContent === "2"');
+  await evaluate("review()");
+  await until('q("#draft-status").textContent === "This proposal is no longer pending."');
 });
 
 test("Memory Drafts preserve conflicts, create only confirmed notes and separate dismissed and stale proposals", threadBrowser, async t => {
@@ -3386,8 +4991,9 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   await until('q("#draft-count").textContent==="3" && card("Old")');
   assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
-    ["tab-files", "tab-diffs", "tab-browser", "tab-review", "tab-sidechat", "tab-artifacts", "tab-drafts"]);
-  assert.ok(await evaluate('new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===1'), "tabs share one row");
+    ["tab-files", "tab-diffs", "tab-review", "tab-details", "tab-drafts", "tab-artifacts", "tab-browser", "tab-sidechat"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]:not([hidden])")].map(tab=>tab.id)'),
+    ["tab-details", "tab-drafts", "tab-artifacts"]);
   assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
   assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
   await evaluate('card("Tests").querySelector(".primary").click();q("#dialog textarea").value="Edited";q("#confirm").click()');
@@ -3415,6 +5021,7 @@ test("Skills catalog distinguishes project activation, shadowed sources and prot
     const skills=["project","builtin","plugin"].map(kind=>({id:kind,name:"Guide",sameName:["other"],description:"Details",
       tags:[],scope:kind==="project"?"project":"global",enabled:true,state:"active",source:{kind,label:kind},
       toggleable:kind!=="plugin",shadows:kind==="project"?[{label:"Other source"}]:[]}));
+    skills.push({...skills[1],id:"long",description:"Long details. ".repeat(40)});
     window.fetch=(path,opts)=>{
       if(path.startsWith("/api/skills?"))return Response.json({skills});
       if(path.startsWith("/api/skills/")&&opts.method==="PATCH"){
@@ -3424,9 +5031,27 @@ test("Skills catalog distinguishes project activation, shadowed sources and prot
       return original(path,opts);
     };q("[data-view=skills]").click()`);
   await until('q("[data-skill=project]")');
-  assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 2);
-  assert.match(await evaluate('q("[data-skill=project]").innerText'), /This project only[\s\S]*Also defined in: Other source/);
-  assert.doesNotMatch(await evaluate('q("#skills-list").innerText'), /Edit|Remove/);
+  assert.ok(await evaluate(`(() => {
+    const cards = [...document.querySelectorAll("#skills-list [data-source=builtin] .skill-row")];
+    const [first, second] = cards.map(card => card.getBoundingClientRect());
+    const style = getComputedStyle(cards[0]);
+    return Math.abs(first.top - second.top) < 2 && second.left > first.left && Math.abs(first.height - second.height) < 1 &&
+      style.borderTopWidth !== "0px" && style.borderRadius !== "0px";
+  })()`), "Skills should be two-column cards of the same height, whatever their description");
+  const groups = () => evaluate(`[...document.querySelectorAll(".skill-group")].filter(group => !group.hidden).map(group =>
+    [...group.querySelector("header").children].map(node => node.textContent).join(" · "))`);
+  assert.deepEqual(await groups(), ["This project1 · This project only", "Plugins1 · All projects", "Built-in2 · All projects"]);
+  const find = text => evaluate(`q("#skills-search").value=${JSON.stringify(text)};q("#skills-search").dispatchEvent(new Event("input"))`);
+  await find("LONG details");
+  assert.deepEqual(await groups(), ["Built-in1 of 2 · All projects"]);
+  await find("nothing like this");
+  assert.deepEqual(await groups(), []);
+  assert.match(await evaluate('q("[data-hub-filters=skills]").textContent'), /No entries match this filter/);
+  await find("");
+  assert.equal((await groups()).length, 3);
+  assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 3);
+  assert.equal(await evaluate('q("[data-skill=project] .skill-shadow").title'), "Also defined in: Other source");
+  assert.equal(await evaluate('document.querySelectorAll("#skills-list :is([aria-label^=Edit], [aria-label^=Remove])").length'), 0);
   await evaluate('q("[data-skill=project] [role=switch]").click()');
   await until('q("[data-skill=project] [aria-checked=false]")');
   assert.ok(await evaluate('updates.length===1 && updates[0][0]==="/api/skills/project" && updates[0][1].projectId && updates[0][1].enabled===false'));
@@ -3556,14 +5181,26 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
       const style = getComputedStyle(q(surface));
       return q(selector).matches(":focus-visible") && style.outlineWidth === "2px" &&
         style.outlineColor === "rgb(255, 255, 255)" && style.boxShadow.includes("rgb(16, 17, 20)");
+    };
+    window.composerRing = (selector = "#prompt") => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--accent)";
+      document.body.append(probe);
+      const accent = getComputedStyle(probe).color;
+      probe.remove();
+      q(selector).focus();
+      const style = getComputedStyle(q("#composer"));
+      return q(selector).matches(":focus-visible") && style.outlineWidth === "2px" &&
+        style.outlineColor === accent && style.outlineOffset === "-1px" &&
+        !style.boxShadow.includes("rgb(16, 17, 20)");
     }; void 0`);
   await until('q(".code-head button") && !q("#runtime").disabled');
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-  assert.ok(await evaluate(`ring("#prompt", ".composer") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
+  assert.ok(await evaluate(`composerRing("#prompt") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
   assert.ok(await evaluate(`q("#send:disabled").getAttribute("aria-description") && !q("#guidance[aria-live], #draft-count[aria-live]")`));
   assert.ok(await evaluate('q("#chat-actions").open=true; ring("#usage-open")'));
-  await evaluate('q("[data-view=settings]").click()');
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
   await until('!q("#agent-settings fieldset").disabled');
   assert.equal(await evaluate('getComputedStyle(document.documentElement).backgroundColor'), "rgb(18, 19, 21)");
   assert.ok(await evaluate(`ring("#settings-search") && ring("[name=theme]:checked", "[name=theme]:checked + span")`), "settings keyboard focus");
@@ -3603,7 +5240,8 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.equal(await evaluate('q("[name=theme]:checked").value'), "light");
   assert.equal(appearance.density, "compact");
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
-  for (const category of ["interface", "agent", "models", "integrations", "workspace", "security"]) {
+  for (const category of ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+    "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]) {
     assert.ok(await evaluate(`q("[data-settings=${category}]").click();
       q(".settings-detail").scrollWidth <= q(".settings-detail").clientWidth + 1`), category);
   }
@@ -3611,35 +5249,252 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.ok(await evaluate('!q("#skills").hidden && document.activeElement === q("#skills-title")'));
 });
 
-test("compact workbench keeps all seven named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
-  const { evaluate, until, send } = await threadPage(t, async create => { await create("Workbench layout"); });
+test("Settings starts on Overview and deep links, modified scope, copy actions and reset stay addressable", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, create => create("Settings shell"), {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  }, `
+    window.copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: async text => { window.copied.push(text); } } });
+  `);
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#settings").hidden && q("[data-settings=overview]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=overview]").hidden');
+  assert.equal(await evaluate('q("#settings-page-title").textContent'), "Overview");
+  await evaluate('q("[data-settings=overview]").click()');
+  await until('q("#settings-index").textContent === "Start"');
+  assert.ok(await evaluate(`q("#settings-overview .overview-board") &&
+    [...q("#settings-overview").querySelectorAll(".overview-card")].length >= 3`), "overview cards");
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#settings-categories [role=group] .settings-group")].map(node => node.textContent)`),
+    ["General", "Intelligence", "Extensions", "Workspace", "System"]);
+
+  // Deep links address a page, an anchor and an old section name.
+  await evaluate('location.hash = "#settings/agent/autonomy"');
+  await until('q("[data-settings=agent]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=agent]").hidden');
+  assert.equal(await evaluate('q("#settings-page-title").textContent'), "Agent");
+  assert.equal(await evaluate('document.activeElement?.id'), "autonomy");
+  await until('location.hash.includes("settingsSection=agent") && location.hash.includes("anchor=autonomy")');
+  await evaluate('location.hash = "#settings/behavior/autonomy"');
+  await until('!q("[data-settings-panel=agent]").hidden && document.activeElement?.id === "autonomy"');
+
+  // A changed value is marked, filterable by scope and collects on Overview.
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = "85"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await until('q("[data-setting-id=\\"agent.autonomy\\"]").hasAttribute("data-modified")');
+  await until('q("#settings-scope-filter [data-scope-filter=modified]")');
+  await evaluate('q("#settings-scope-filter [data-scope-filter=modified]").click()');
+  assert.ok(await evaluate(`q("[data-setting-id=\\"agent.autonomy\\"]").closest(".section-block").classList.contains("scope-dimmed") === false`));
+  await evaluate('q("#settings-scope-filter [data-scope-filter=all]").click()');
+  await evaluate('q("[data-settings=overview]").click()');
+  await until('!q("[data-settings-panel=overview]").hidden && q("#settings-overview").textContent.includes("Changed from default")');
+  assert.ok(await evaluate(`[...q("#settings-overview").querySelectorAll(".overview-section button")].some(node => node.textContent.includes("Autonomy") && node.textContent.includes("Agent"))`));
+  await evaluate(`[...q("#settings-overview").querySelectorAll(".overview-section button")].find(node => node.textContent.includes("Autonomy")).click()`);
+  await until('!q("[data-settings-panel=agent]").hidden && document.activeElement?.id === "autonomy"');
+  await evaluate('q("#settings-search").value = "@modified"; q("#settings-search").dispatchEvent(new Event("input"))');
+  await until(`[...document.querySelectorAll("#settings-results button")].some(node => node.textContent.includes("Autonomy") && node.textContent.includes("Agent"))`);
+  assert.ok(await evaluate(`![...document.querySelectorAll("#settings-results button")].some(node => node.textContent.includes("Theme"))`));
+  await evaluate('q("#settings-search").value = ""; q("#settings-search").dispatchEvent(new Event("input"))');
+
+  // Copy link and setting ID from the per-setting menu.
+  await evaluate('q("[data-setting-id=\\"agent.autonomy\\"] .setting-menu").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Copy link").click()`);
+  await until('window.copied.length === 1');
+  assert.deepEqual(await evaluate("window.copied"), ["#settings/agent/autonomy"]);
+  assert.match(await evaluate('q("#toasts").textContent'), /Link copied\./);
+  await evaluate('q("[data-setting-id=\\"agent.autonomy\\"] .setting-menu").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Copy setting ID").click()`);
+  await until('window.copied.length === 2');
+  assert.deepEqual(await evaluate("window.copied"), ["#settings/agent/autonomy", "agent.autonomy"]);
+
+  // Per-setting reset restores the default and clears the modified mark.
+  await evaluate('q("[data-setting-id=\\"agent.autonomy\\"] .setting-menu").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].map(node => [node.textContent, node.disabled])`),
+    [["Reset to default", false], ["Copy link", false], ["Copy setting ID", false]]);
+  await evaluate(`[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Reset to default").click()`);
+  await until('q("#autonomy").value === "50" && !q("[data-setting-id=\\"agent.autonomy\\"]").hasAttribute("data-modified")');
+  await until('q("#settings-save-state").dataset.state === "saved"');
+
+  // The scope chip explains where a value comes from.
+  await evaluate('q("#agent-settings [data-scope-chip=global]").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  assert.match(await evaluate('q("#setting-popover").textContent'), /Global scope/);
+  assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".provenance-chain li")].map(node => node.textContent)`),
+    ["Built-in default", "Configuration file", "Your profile"]);
+});
+
+test("Model Atelier keeps reasoning rows, filters disabled models, persists prices and routes fallbacks", threadBrowser, async t => {
+  const profile = { id: "profile-test", label: "Fixture", adapter: "openai", baseUrl: "https://example.com/v1",
+    models: ["graded", "switch", "plain", "retired"], modelPreferences: {
+      graded: { name: "Graded", discovered: { reasoning: { control: "reasoning_effort", levels: ["low", "medium", "high"] } } },
+      switch: { name: "Switch", reasoning: { control: "thinking.type", levels: ["none", "on"] } },
+      retired: { name: "Retired", enabled: false },
+    } };
+  const mysteryProfile = { id: "profile-mystery", label: "Mystery", adapter: "anthropic", baseUrl: "https://example.com/anthropic", models: ["mystery"] };
+  const prefs = { providers: [profile, mysteryProfile], defaults: { provider: "profile-test", model: "graded",
+    fallbacks: [{ provider: "profile-test", model: "switch" }] } };
+  const updates = [];
+  const { evaluate, until, url } = await threadPage(t, create => create("Atelier"), {
+    get: () => prefs, keyStorage: () => false, key: async () => undefined,
+    save: async update => {
+      updates.push(update);
+      const owner = update.id === "profile-mystery" ? mysteryProfile : profile;
+      if (update.kind === "providerModelSettings") owner.modelPreferences = updateModelPreferences(owner, update);
+      if (update.kind === "providerFallbacks") prefs.defaults.fallbacks = update.fallbacks;
+    },
+  });
+  const api = desktopApi(url);
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=models]").click()');
+  await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded]") && q("[data-model=retired]")');
+  assert.equal(await evaluate('q("#model-hero h2").textContent'), "Graded");
+  assert.match(await evaluate('q("#model-hero").textContent'), /Default model/);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#providers .model-card")].map(card => [card.dataset.model, card.dataset.enabled])`),
+    [["graded", "true"], ["switch", "true"], ["plain", "true"], ["retired", "false"], ["mystery", "true"]]);
+
+  // Disabled models stay manageable here but are filtered out of choices.
+  const boot = await api("/api/bootstrap");
+  const listed = boot.preferences.providers.find(({ id }) => id === "profile-test");
+  assert.deepEqual(listed.models, ["graded", "switch", "plain"]);
+  assert.deepEqual(listed.disabledModels, ["retired"]);
+  await evaluate('q("[data-view=chat]").click()');
+  await until('q("#model") && [...q("#model").options].length');
+  assert.ok(await evaluate(`![...q("#model").options].some(option => option.value === "retired")`));
+  await evaluate('q("[data-settings=models]").click()');
+  await until('!q("[data-settings-panel=models]").hidden');
+  await evaluate('[...document.querySelectorAll("#model-filters .filter-chip")].find(chip => chip.textContent === "Disabled").click()');
+  await until('document.querySelectorAll("#providers .model-card").length === 1 && q("#providers .model-card").dataset.model === "retired"');
+  await evaluate('[...document.querySelectorAll("#model-filters .filter-chip")].find(chip => chip.textContent === "All").click()');
+  await until('document.querySelectorAll("#providers .model-card").length === 5');
+
+  // Every card carries a reasoning row with a state, a source and a short action list.
+  const reasoning = await evaluate(`Object.fromEntries(["graded", "switch", "plain", "mystery"].map(model => {
+    const row = q("[data-model=" + model + "] .reasoning-row");
+    return [model, { state: row.dataset.reasoningState, value: row.querySelector(".reasoning-value").textContent,
+      source: row.querySelector(".source-badge").dataset.source, badge: row.querySelector(".source-badge").textContent,
+      chips: [...row.querySelectorAll(".mode-chip")].map(chip => [chip.dataset.mode ?? "", chip.textContent, chip.getAttribute("aria-pressed")]) }];
+  }))`);
+  assert.equal(reasoning.graded.state, "auto");
+  assert.equal(reasoning.graded.source, "discovered");
+  assert.equal(reasoning.graded.badge, "Reported");
+  assert.deepEqual(reasoning.graded.chips.map(([mode]) => mode), ["default", "low", "medium", "high"]);
+  assert.equal(reasoning.switch.state, "auto");
+  assert.equal(reasoning.switch.value, "Auto · On or off");
+  assert.equal(reasoning.switch.source, "configured");
+  assert.equal(reasoning.switch.badge, "Set by you");
+  assert.equal(reasoning.plain.state, "unknown");
+  assert.equal(reasoning.plain.source, "unknown");
+  assert.equal(reasoning.plain.badge, "Unverified");
+  assert.equal(reasoning.mystery.state, "unknown");
+  // An unknown model offers a short list of configuration actions, never a full matrix.
+  assert.ok(reasoning.mystery.chips.length <= 2, "at most two actions on an unknown reasoning row");
+
+  // Choosing an effort saves the model default.
+  await evaluate('q("[data-model=switch] .reasoning-row [data-mode=on]").click()');
+  await until('q("[data-model=switch] .reasoning-row [data-mode=on]").getAttribute("aria-pressed") === "true"');
+  assert.ok(updates.some(update => update.kind === "providerModelSettings" && update.model === "switch" && update.reasoning?.default === "on"));
+
+  // Prices are entered once and come back in the inspector and the pricing table.
+  await evaluate('q("[data-model=graded] .model-name").click()');
+  await until('q("#model-inspector").open && q("#model-inspector-title").textContent === "Graded"');
+  await evaluate(`(() => {
+    const form = q("#model-inspector-form");
+    const set = (name, value) => { const field = form.elements.namedItem(name); field.value = value; field.dispatchEvent(new Event("input", { bubbles: true })); };
+    set("input", "3"); set("output", "15"); set("read", "0.3"); set("write", "3.75"); set("currency", "USD");
+    form.requestSubmit();
+  })()`);
+  await until('!q("#model-inspector").open');
+  const priceUpdate = updates.findLast(update => update.kind === "providerModelSettings" && update.model === "graded" && update.pricing);
+  assert.deepEqual(priceUpdate.pricing, { input: "3", output: "15", cache: { read: "0.3", write: "3.75" }, currency: "USD" });
+  await evaluate('q("[data-model=graded] .model-name").click()');
+  await until('q("#model-inspector").open');
+  assert.deepEqual(await evaluate(`["input", "output", "read", "write", "currency"].map(name => q('#model-inspector-form [name="' + name + '"]').value)`),
+    ["3", "15", "0.3", "3.75", "USD"]);
+  await evaluate('q("#model-inspector-discard").click()');
+  await until('!q("#model-inspector").open');
+  await evaluate('q("[data-atelier-view=pricing]").click()');
+  await until('!q("#pricing-table").hidden && q("#pricing-table tbody tr")');
+  const priceRow = await evaluate(`(() => {
+    const row = [...q("#pricing-table").querySelectorAll("tbody tr")].find(node => node.textContent.includes("Graded"));
+    return [...row.querySelectorAll("td")].map(node => node.textContent);
+  })()`);
+  const expectedPrices = await evaluate(`[3, 15, 0.3, 3.75].map(value =>
+    new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(value))`);
+  assert.deepEqual(priceRow.slice(0, 4), expectedPrices);
+  assert.equal(priceRow[4], "Set by you");
+  await evaluate('q("[data-atelier-view=cards]").click()');
+
+  // Fallback routing reorders and saves the whole list.
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#fallback-list .fallback-row")].map(row => row.querySelector("strong").textContent)`), ["Switch"]);
+  await evaluate('q("#edit-fallbacks").click()');
+  await until('!q("#fallback-picker").hidden && q("#fallback-search")');
+  await evaluate('q("#fallback-search").value = "plain"; q("#fallback-search").dispatchEvent(new Event("input"))');
+  await until('[...document.querySelectorAll("#fallback-picker .fallback-choice")].length === 1');
+  await evaluate('q("#fallback-picker .fallback-choice").click()');
+  await until('document.querySelectorAll("#fallback-list .fallback-row").length === 2');
+  await evaluate(`[...document.querySelectorAll("#fallback-list .fallback-row")][1].querySelector('[aria-label^="Move up"]').click()`);
+  await until('[...document.querySelectorAll("#fallback-list .fallback-row")].map(row => row.querySelector("strong").textContent).join() === "Plain,Switch"');
+  await evaluate('q("#fallback-form [type=submit]").click()');
+  await waitFor(() => updates.some(update => update.kind === "providerFallbacks"), "fallback save");
+  assert.deepEqual(updates.find(update => update.kind === "providerFallbacks"),
+    { kind: "providerFallbacks", fallbacks: [{ provider: "profile-test", model: "plain" }, { provider: "profile-test", model: "switch" }] });
+  await until('[...document.querySelectorAll("#fallback-list .fallback-row")].map(row => row.querySelector("strong").textContent).join() === "Plain,Switch"');
+
+  // Re-enabling a model returns it to the picker.
+  await evaluate('q("[data-model=retired] .capability-toggle").click()');
+  await waitFor(() => updates.some(update => update.kind === "providerModelSettings" && update.model === "retired" && update.enabled === true), "enable saved model");
+  await until('q("[data-model=retired]").dataset.enabled === "true"');
+  const after = await api("/api/bootstrap");
+  assert.ok(after.preferences.providers.find(({ id }) => id === "profile-test").models.includes("retired"));
+
+  // A row-level deep link opens the owning card and focuses its reasoning control.
+  await evaluate('location.hash = "#settings/models/reasoning/graded"');
+  await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded] .reasoning-row") && document.activeElement?.dataset.mode === "default"');
+});
+
+test("compact workbench keeps all eight named tabs, keyboard resizing and reduced motion", threadBrowser, async t => {
+  const { evaluate, until, send, url } = await threadPage(t, async create => { await create("Workbench layout"); });
+  const api = desktopApi(url);
+  const projectId = (await api("/api/bootstrap")).projectId;
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-  await evaluate('q("#workbench-toggle").click(); q("#workbench-splitter").focus()');
+  await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#workbench-splitter").focus()');
   const key = async key => {
     await send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key });
   };
   await key("ArrowLeft");
+  assert.equal(await evaluate('q("#workbench").offsetWidth'), 420);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 760, deviceScaleFactor: 1, mobile: false });
+  await until('innerWidth === 1280');
+  await evaluate('q("#workbench-splitter").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); q("#workbench-splitter").focus()');
+  await key("ArrowLeft");
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
-  assert.equal(await evaluate('sessionStorage.getItem("workbench-width")'), "464");
+  assert.equal(await evaluate(`localStorage.getItem(${JSON.stringify("penguin-workbench-width:" + projectId)})`), "464");
   await send("Page.reload");
   await until('!window.q && document.querySelector(".session")');
-  await evaluate('window.q = s => document.querySelector(s); q("#workbench-toggle").click()');
+  await evaluate('window.q = s => document.querySelector(s); if (q("#workbench").hidden) q("#workbench-toggle").click()');
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
   await evaluate('q("#tab-files").focus()');
   await key("End");
-  assert.ok(await evaluate(`document.activeElement === q("#tab-drafts[aria-selected=true]") &&
-    getComputedStyle(q("#tab-drafts")).boxShadow.includes("inset") &&
-    getComputedStyle(q("#tab-drafts")).transitionDuration === "0s" &&
+  assert.ok(await evaluate(`document.activeElement === q("#tab-review[aria-selected=true]") &&
+    getComputedStyle(q("#tab-review")).boxShadow.includes("inset") &&
+    getComputedStyle(q("#tab-review")).transitionDuration === "0s" &&
     getComputedStyle(q(".browser-agent-dot")).animationName === "none"`));
+  await evaluate('q("[data-section=Context]").click(); q("#tab-artifacts").click(); q("[data-section=Work]").click()');
+  assert.equal(await evaluate('q("#workbench").dataset.selected'), "review");
+  await evaluate('q("[data-section=Context]").click()');
+  assert.equal(await evaluate('q("#workbench").dataset.selected'), "artifacts");
   for (const width of [320, 390, 720, 1550]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 650, deviceScaleFactor: 1, mobile: false });
     if (width === 1550) { await evaluate('q("#workbench-splitter").focus()'); await key("End"); }
     assert.ok(await evaluate(`(() => {
       const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
-      return new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 7 &&
-        tabs.every(tab => tab.ariaLabel === tab.title && tab.offsetWidth >= 24 && tab.querySelector("svg").getBoundingClientRect().width >= 16 &&
-          tab.getBoundingClientRect().right <= q("#workbench-close").getBoundingClientRect().left) &&
+      const list = q("#workbench [role=tablist]");
+      const visible = tabs.filter(tab => !tab.hidden);
+      return tabs.length === 8 && visible.length === 3 &&
+        new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 8 &&
+        tabs.every(tab => tab.ariaLabel === tab.title) &&
+        visible.every(tab => tab.offsetWidth >= 24 && tab.scrollWidth <= tab.clientWidth + 1) &&
+        list.scrollWidth <= list.clientWidth + 1 &&
         q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;
     })()`), "all tabs at " + width);
   }
@@ -3670,8 +5525,10 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   });
   await evaluate('q(".session").click()');
   await until('q(".panel-links a") && q(".tool-batch")');
-  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-group > summary span"), n=>n.textContent)'),
-    ["Ran commands, searched files, searched the web, ran helpers", "Ran commands"]);
+  const headings = await evaluate('Array.from(document.querySelectorAll(".tool-group > summary"), n=>n.textContent)');
+  assert.equal(headings.length, 2);
+  assert.match(headings[0], /^Worked for .+ · 9 tool calls$/);
+  assert.match(headings[1], /^Worked for .+ · 1 tool call$/);
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-status"), n=>n.dataset.callId)'),
     ["c0", "c1", "c2", "c3", "c4", "c5", "g", "s", "h", "c0"]);
   assert.equal(await evaluate('q(".tool-batch summary").textContent'), "6 commands");
@@ -3684,18 +5541,22 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
     window.chatWidth=q("main").offsetWidth; q("#activity-toggle").click()`);
   assert.deepEqual(await evaluate("sections()"), ["Subagents", "Sources"]);
   assert.ok(await evaluate(`(() => {
-    const rect=q("#activity-panel").getBoundingClientRect(), anchor=q("#activity-toggle").getBoundingClientRect();
-    return q("main").offsetWidth===chatWidth && rect.top>=anchor.bottom && rect.top-anchor.bottom<12 &&
-      Math.abs(rect.right-anchor.right)<2 && rect.height<innerHeight*0.75;
-  })()`));
+    const workbench=q("#workbench").getBoundingClientRect(), rect=q("#activity-panel").getBoundingClientRect();
+    const top=q(".wb-top").getBoundingClientRect();
+    return !q("#workbench").hidden && q("#tab-details").ariaSelected === "true" && q("#workbench-scrim").hidden &&
+      q("main").offsetWidth < chatWidth &&
+      Math.abs(workbench.right-innerWidth)<2 && rect.left>=workbench.left && rect.right<=workbench.right+1 &&
+      rect.top>=top.bottom-1 && rect.bottom<=innerHeight+1 && rect.height>innerHeight*0.5;
+  })()`), "Details docks inside the workbench column");
   await evaluate('q("#messages").click()');
-  assert.ok(await evaluate('q("#activity-panel").hidden && document.activeElement===q("#activity-toggle")'));
-  await evaluate('q("#activity-toggle").click(); q(".panel-section > summary").click(); q(".panel-helpers button").click()');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && !q("#workbench").hidden && q("#tab-details").ariaSelected === "true" && q("#activity-toggle").ariaExpanded === "true"'),
+    "docked Details persists on outside clicks");
+  await evaluate('q(".panel-section > summary").click(); q(".panel-helpers button").click()');
   await until('q("#subagent-chat").open && q("#subagent-chat").innerText.includes("Found the entry point")');
   assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await until('!q("#subagent-chat").open && document.activeElement===q("#activity-toggle")');
-  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#subagent-chat").open && document.activeElement === q("#tab-details")');
+  assert.ok(await evaluate('!q("#activity-panel").hidden && q("#tab-details").ariaSelected === "true"'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".panel-links a"), a=>[a.href,a.target,a.firstChild.textContent,!!a.querySelector("img")])'),
     [["https://example.org/page", "_blank", "<img src=x>", false]]);
   await writeFile(join(project, "unrelated.txt"), "Project edit");
@@ -3788,7 +5649,10 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
     q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
   await until('!q("#send").disabled');
   await evaluate('q("#composer").requestSubmit()');
-  await until('q(".tool-group[open] .tool-status") && q(".panel-helpers strong")?.textContent==="second"');
+  await until('q(".tool-group .tool-status") && q(".panel-helpers strong")?.textContent==="second"');
+  assert.ok(await evaluate(`!q(".tool-group").open && q(".activity-title").textContent==="Searching for needle" &&
+    q(".tool-label").textContent==="Searching for needle"`));
+  await evaluate('q(".tool-group > summary").click()');
   assert.ok(await evaluate(`!q(".panel-context").hidden && q(".panel-context [role=progressbar]").ariaValueNow==="95" &&
     q(".panel-context [role=progressbar]").dataset.level==="critical" && q(".panel-context").textContent.includes("950 /")`));
   await evaluate('q("#activity-toggle").click();q(".panel-section summary").click();q(".panel-helpers button").click()');
@@ -3810,7 +5674,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
   assert.ok(await evaluate(`transcriptPath.endsWith("/subagents/2%2Fx") && q("#subagent-entries .reasoning") && q("#subagent-entries .tool-group") &&
     q("#subagent-entries").textContent.includes("Transcript shortened") && !q(".panel-sources").hidden`));
   await evaluate('q("#subagent-chat button").click()');
-  assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12"'));
+  assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12" && q(".tool-label").textContent==="Searched for needle"'));
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
   assert.doesNotMatch(await evaluate('q("#messages").textContent+q("#activity-panel").textContent'), /RAW/);
@@ -3997,4 +5861,2910 @@ test("a newly used or attached slot switches automatically, then a manual tab ch
   await evaluate('new Promise(resolve => setTimeout(resolve, 100))');
   assert.equal(await evaluate('snapshot.activeSlotId'), "run:manual", "finishing a run must not hijack a manual tab");
   assert.deepEqual(await evaluate('calls'), [["select", "run:manual"]]);
+});
+
+test("plugin loaded UI, / skills vs @ plugins separation, and backtick code composer", threadBrowser, async t => {
+  const { evaluate, until, session } = await pluginPage(t);
+  await evaluate('q("#plugins-catalog-tab").click()');
+  await until('q("#plugin-catalog-list button")');
+  await evaluate('q("#plugin-catalog-list button").click()');
+  await until('q("#plugin-catalog-list button")?.textContent === "View installed" && !q("#plugin-controls").disabled');
+  await evaluate('q("#plugin-catalog-list button").click()');
+  await evaluate('pluginAction("Permissions…").click()');
+  await until('q("#dialog").open');
+  await evaluate('document.querySelectorAll("#dialog [name=granted]").forEach(box => box.click()); q("#confirm").click()');
+  await until('!q("#dialog").open && !pluginAction("Enable").disabled');
+  await evaluate('pluginAction("Enable").click()');
+  await until('q("#plugin-list .status")?.textContent === "Enabled"');
+  assert.match(await evaluate('q("#alert span")?.textContent ?? ""'), /^Plugin loaded: Elephant-Goldfish Model/);
+  assert.match(await evaluate('q("#plugin-list .plugin-meta-pills")?.textContent ?? ""'), /Plugin loaded/);
+
+  // A stored user event whose command belongs to an enabled plugin renders the plugin chip.
+  await appendSessionEvent(session, { type: "user", role: "user", content: "Review the release",
+    command: { name: "egm:egm", skillId: "egm:egm" } });
+  await evaluate('q("[data-view=chat]").click(); q(".session").click()');
+  await until('loaded("#messages .message.user .plugin-inclusion img.slash-icon")');
+  assert.equal(await evaluate('q("#loaded-plugins")'), null, "persistent #loaded-plugins strip must be absent");
+  assert.match(await evaluate('q("#messages .message.user .plugin-inclusion")?.textContent ?? ""'), /Plugin loaded: Elephant-Goldfish Model/);
+  assert.deepEqual(await evaluate(`(() => {
+    const node = q("#messages .message.user .command-chip");
+    return {
+      code: node.querySelector("code")?.textContent,
+      label: node.querySelector(".chip-label")?.textContent,
+      icon: node.querySelector("img.slash-icon")?.naturalWidth > 0,
+      pluginInclusion: node.classList.contains("plugin-inclusion"),
+      hasCount: !!node.querySelector(".inclusion-count"),
+      count: node.querySelector(".inclusion-count")?.textContent,
+    };
+  })()`), { code: "@egm", label: "Plugin loaded: Elephant-Goldfish Model", icon: true,
+    pluginInclusion: true, hasCount: true, count: "" });
+
+  // "/" no longer lists plugin commands; plugins are loaded from "@" only.
+  await evaluate('q("#prompt").value = "/"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#slash-palette").hidden');
+  assert.ok(await evaluate(`![...document.querySelectorAll("#slash-palette .slash-item")].some(row =>
+    row.querySelector(".slash-name")?.textContent.startsWith("/egm") ||
+    row.querySelector(".slash-kind")?.textContent === "Plugin skill")`));
+  assert.ok(await evaluate(`[...document.querySelectorAll("#slash-palette .slash-name")].some(node => node.textContent === "/plan")`));
+
+  // "@" shows Plugins above Files / Conversations and @egm inserts plugin mention with command hint.
+  await evaluate('q("#prompt").value = "@egm"; q("#prompt").setSelectionRange(4, 4); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  const firstGroup = await evaluate('q("#mention-palette .palette-group")?.textContent');
+  assert.equal(firstGroup, "Plugins");
+  assert.equal(await evaluate(`q("#mention-palette .mention-plugin use[href='#i-right']")`), null, "single-skill plugin has no submenu chevron");
+  await evaluate('q("#mention-palette .mention-plugin").click()');
+  assert.equal(await evaluate('q("#prompt").value'), "@egm ");
+  assert.equal(await evaluate('q("#mention-palette").hidden'), true);
+  assert.equal(await evaluate('q("#mention-palette .palette-back")'), null);
+  assert.match(await evaluate('q("#command-hint")?.textContent ?? ""'), /@egm.*Runs \/egm/);
+  await evaluate(`q('#pending-attachments button[aria-label="Remove @egm"]').click()`);
+  await until('q("#pending-attachments").hidden');
+
+  // During a running turn, "@" stays available for enabled plugins only (no file/session search), while "/" stays plugin-free.
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.mentionRequests = 0;
+    window.fetch = (path, opts) => {
+      if (path.startsWith("/api/mentions")) mentionRequests++;
+      if (path !== "/api/run") return original(path, opts);
+      const body = JSON.parse(opts.body);
+      return new Response(new ReadableStream({ start(c) {
+        window.runEmit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.runFinish = () => c.close();
+        runEmit("started", { id: "run-busy", sessionId: body.session, projectId: body.projectId });
+        runEmit("message", { role: "user", turnId: body.session + ":1", content: body.prompt });
+      } }));
+    };
+    q("#prompt").value = "Let me type while busy"; q("#prompt").dispatchEvent(new Event("input"));
+  })()`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('!q("#stop").hidden');
+  await evaluate('q("#prompt").value = "/"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#slash-palette").hidden');
+  assert.ok(await evaluate(`![...document.querySelectorAll("#slash-palette .slash-item")].some(row =>
+    row.querySelector(".slash-name")?.textContent.startsWith("/egm") ||
+    row.querySelector(".slash-kind")?.textContent === "Plugin skill")`));
+  await evaluate('q("#prompt").value = "@"; q("#prompt").setSelectionRange(1, 1); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#mention-palette .palette-group")].map(node => node.textContent)'), ["Plugins"]);
+  assert.ok(await evaluate(`document.querySelectorAll("#mention-palette .mention-plugin").length === 1 &&
+    !q("#mention-palette .mention-item:not(.mention-plugin)") &&
+    !q("#mention-palette").textContent.includes("Searching files")`));
+  assert.equal(await evaluate("mentionRequests"), 0);
+  await evaluate('q("#mention-palette .mention-plugin").click()');
+  assert.equal(await evaluate('q("#prompt").value'), "@egm ");
+  await evaluate('q("#prompt").value = "@zzz"; q("#prompt").setSelectionRange(4, 4); q("#prompt").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('q("#mention-palette").hidden'), true);
+  await evaluate('runEmit("finished", { code: 0 }); runFinish()');
+  await until('!q(".session-row.running") && q("#stop").hidden');
+
+  // Backticks open #code-composer; Escape leaves raw ``` without re-triggering; #insert-code indents and inserts fenced block.
+  await evaluate('q("#prompt").value = "```"; q("#prompt").setSelectionRange(3, 3); q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#code-composer").hidden');
+  await evaluate('q("#code-composer-input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  assert.equal(await evaluate('q("#code-composer").hidden'), true);
+  assert.equal(await evaluate('q("#prompt").value'), "```");
+  await evaluate('q("#prompt").dispatchEvent(new Event("input"))');
+  assert.equal(await evaluate('q("#code-composer").hidden'), true, "dismissed raw ``` must not immediately reopen");
+
+  await evaluate('q("#prompt").value = ""; q("#prompt").setSelectionRange(0, 0); q("#insert-code").click()');
+  await until('!q("#code-composer").hidden');
+  await evaluate(`(() => {
+    q("#code-composer-lang").value = "ts";
+    const area = q("#code-composer-input");
+    area.value = "const n = 1;";
+    area.setSelectionRange(0, 0);
+    area.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+  })()`);
+  assert.equal(await evaluate('q("#code-composer-input").value'), "  const n = 1;");
+  await evaluate('q("#code-composer-insert").click()');
+  assert.equal(await evaluate('q("#code-composer").hidden'), true);
+  assert.equal(await evaluate('q("#prompt").value'), "```ts\n  const n = 1;\n```\n");
+});
+
+test("multi-skill plugin mentions show contents, navigate skills, and insert automatic or specific workflows", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t, [
+    { slug: "draft", name: "Draft", description: "Write a draft" },
+    { slug: "review-loop", name: "Review Loop", description: "Review changes twice" },
+  ], { "notes.txt": "Attachment note" });
+  await enableFixturePlugin({ evaluate, until }, folder);
+  await evaluate(`window.typePrompt = value => {
+      const input = q("#prompt");
+      input.value = value;
+      input.setSelectionRange(value.length, value.length);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    window.resetPrompt = () => typePrompt("");
+    window.pressKey = key => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      q("#prompt").dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    window.chips = () => [...document.querySelectorAll("#pending-attachments .attachment-name")].map(node => node.textContent);
+    window.workflows = () => [...document.querySelectorAll("#mention-palette .mention-workflow")].map(row => ({
+      label: row.querySelector("strong")?.textContent,
+      badge: row.querySelector(".slash-kind")?.textContent ?? null,
+      description: row.querySelector(".slash-desc")?.textContent ?? null,
+      selected: row.getAttribute("aria-selected") === "true",
+      title: row.title,
+    }));
+    void 0`);
+
+  // Wait for the new command catalog, including its plugin skill hint.
+  await evaluate('typePrompt("/egm:draft ")');
+  await until('q("#command-hint .chip-label")?.textContent === "Elephant-Goldfish Model · Draft"');
+  assert.equal(await evaluate('q("#command-hint code").textContent'), "/egm:draft");
+  assert.equal(await evaluate('getComputedStyle(q("#command-hint code")).display'), "none");
+  await until('q("#command-hint img.slash-icon")?.naturalWidth > 0');
+  await evaluate('resetPrompt()');
+
+  // The @ menu labels a multi-skill plugin with its contents and a submenu chevron.
+  await evaluate('typePrompt("@")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin") && loaded("#mention-palette img.slash-icon")');
+  assert.deepEqual(await evaluate(`(() => {
+    const palette = q("#mention-palette");
+    const row = palette.querySelector(".mention-plugin");
+    return {
+      firstGroup: palette.querySelector(".palette-group")?.textContent,
+      label: row.querySelector(":scope > span")?.textContent,
+      code: row.querySelector("code")?.textContent,
+      detail: row.querySelector("small")?.textContent,
+      chevron: row.querySelector("use[href='#i-right']")?.getAttribute("href"),
+      ariaLabel: row.ariaLabel,
+      icon: row.querySelector("img.slash-icon")?.naturalWidth > 0,
+    };
+  })()`), { firstGroup: "Plugins", label: "Elephant-Goldfish Model", code: "@egm",
+    detail: "3 skills · 1 agent · 1 MCP server", chevron: "#i-right",
+    ariaLabel: "Elephant-Goldfish Model, 3 skills · 1 agent · 1 MCP server. Choose a skill", icon: true });
+
+  // Enter opens the submenu; arrows cycle the workflow rows and Enter accepts the default.
+  await evaluate('typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back") && loaded("#mention-palette .palette-back img.slash-icon")');
+  assert.deepEqual(await evaluate(`(() => {
+    const palette = q("#mention-palette");
+    const back = palette.querySelector(".palette-back");
+    return {
+      backLabel: back.querySelector("strong")?.textContent,
+      backAria: back.ariaLabel,
+      backIcon: back.querySelector("use")?.getAttribute("href"),
+      backImage: back.querySelector("img.slash-icon")?.naturalWidth > 0,
+      foot: palette.querySelector(".slash-foot")?.textContent,
+      groupHeadings: palette.querySelectorAll(".palette-group").length,
+      rows: workflows(),
+    };
+  })()`), {
+    backLabel: "Elephant-Goldfish Model", backAria: "Back to plugins", backIcon: "#i-left", backImage: true,
+    foot: "Type to filter · Enter selects · ← or Esc goes back", groupHeadings: 0,
+    rows: [
+      { label: "Automatic selection", badge: "Default", description: "Check work", selected: true, title: "Check work" },
+      { label: "Draft", badge: null, description: "Write a draft", selected: false, title: "Write a draft" },
+      { label: "Review Loop", badge: null, description: "Review changes twice", selected: false, title: "Review changes twice" },
+    ],
+  });
+  await evaluate('pressKey("ArrowDown")');
+  assert.equal(await evaluate('q("#mention-palette .mention-workflow[aria-selected=true] strong")?.textContent'), "Draft");
+  assert.equal(await evaluate('q("#prompt").getAttribute("aria-activedescendant")'), "mention-option-1");
+  await evaluate('pressKey("ArrowUp"); pressKey("ArrowUp")');
+  assert.equal(await evaluate('q("#mention-palette .mention-workflow[aria-selected=true] strong")?.textContent'), "Review Loop");
+  assert.equal(await evaluate('q("#prompt").getAttribute("aria-activedescendant")'), "mention-option-2");
+  await evaluate('pressKey("ArrowDown")');
+  assert.equal(await evaluate('q("#mention-palette .mention-workflow[aria-selected=true] strong")?.textContent'), "Automatic selection");
+  await evaluate('pressKey("Enter")');
+  await until('q("#mention-palette").hidden && q("#prompt").value === "@egm "');
+  assert.deepEqual(await evaluate('chips()'), ["@egm"]);
+  assert.equal(await evaluate('q("#pending-attachments .attachment-chip")?.dataset.kind'), "plugin");
+  assert.equal(await evaluate('q("#prompt").hidden'), true);
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model");
+  assert.match(await evaluate('q("#command-hint").innerText'), /Runs \/egm:egm/);
+
+  // Tab or ArrowRight opens the submenu; Escape and ArrowLeft with an empty filter return to @.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  await evaluate('pressKey("Tab")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('pressKey("Escape")');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+  await evaluate('pressKey("ArrowRight")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('pressKey("ArrowLeft")');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+
+  // Filters match either the workflow label or the command name.
+  await evaluate('typePrompt("@egm/selection")');
+  await until('q("#mention-palette .palette-back") && workflows().length === 1');
+  assert.deepEqual(await evaluate('workflows()'), [
+    { label: "Automatic selection", badge: "Default", description: "Check work", selected: true, title: "Check work" },
+  ]);
+  await evaluate('typePrompt("@egm/egm:review-loop")');
+  await until('q("#mention-palette .palette-back") && workflows().length === 1');
+  assert.deepEqual(await evaluate('workflows()'), [
+    { label: "Review Loop", badge: null, description: "Review changes twice", selected: true, title: "Review changes twice" },
+  ]);
+  await evaluate('pressKey("ArrowLeft")');
+  assert.equal(await evaluate('q("#prompt").value'), "@egm/egm:review-loop");
+  assert.ok(await evaluate('q("#mention-palette .palette-back") && q("#mention-palette .mention-workflow")'));
+  await evaluate('pressKey("Escape")');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+
+  // A filter with no matches falls back to ordinary mention search.
+  await evaluate('typePrompt("@egm/zzz")');
+  await until('q("#mention-palette .slash-note")?.textContent === "No matching plugins, files or conversations."');
+  assert.ok(await evaluate('!q("#mention-palette").hidden && !q("#mention-palette .palette-back") &&\n    !q("#mention-palette .mention-workflow") && !q("#mention-palette .mention-plugin")'));
+
+  // Clicking a workflow inserts its command chip and exposes the plugin command hint.
+  await evaluate('resetPrompt(); typePrompt("@egm/")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .palette-back") && workflows().length === 3');
+  await evaluate(`[...document.querySelectorAll("#mention-palette .mention-workflow")]
+    .find(row => row.querySelector("strong")?.textContent === "Draft").click()`);
+  await until('q("#prompt").value === "/egm:draft " && !q("#pending-attachments").hidden');
+  assert.deepEqual(await evaluate('chips()'), ["/egm:draft"]);
+  assert.equal(await evaluate('q("#prompt").hidden'), true);
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model · Draft");
+
+  // Tab selects a specific workflow and replaces a leading @plugin mention.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('q("#mention-palette .mention-plugin")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "@egm " && q("#mention-palette").hidden && chips().join() === "@egm"');
+  await evaluate('typePrompt("@egm @egm/")');
+  await until('q("#prompt").value === "@egm @egm/" && q("#mention-palette .palette-back") && chips().join() === "@egm"');
+  await evaluate('pressKey("ArrowDown"); pressKey("ArrowDown"); pressKey("Tab")');
+  await until('q("#prompt").value === "/egm:review-loop " && !q("#pending-attachments").hidden');
+  assert.deepEqual(await evaluate('chips()'), ["/egm:review-loop"]);
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model · Review Loop");
+
+  // Choosing a workflow replaces a leading /command while preserving trailing text and file chips.
+  await evaluate('resetPrompt(); typePrompt("/plan @note")');
+  await until('[...document.querySelectorAll("#mention-palette .mention-item span")].some(node => node.textContent === "notes.txt")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "/plan @notes.txt " && chips().join() === "notes.txt"');
+  await evaluate('typePrompt("/plan @notes.txt keep @egm/draft")');
+  await until('q("#mention-palette .palette-back") && workflows().length === 1 && workflows()[0].label === "Draft"');
+  await evaluate('q("#mention-palette .mention-workflow").click()');
+  await until('q("#prompt").value === "/egm:draft @notes.txt keep " && !q("#pending-attachments").hidden');
+  assert.deepEqual(await evaluate('chips()'), ["/egm:draft", "notes.txt"]);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#pending-attachments .attachment-chip")].map(chip => chip.dataset.kind)`),
+    ["skill", "file"]);
+  assert.ok(await evaluate('q("#pending-attachments").textContent.includes(" keep ")'));
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model · Draft");
+});
+
+test("clicking a plugin mention and the palette back button keeps the skill menu open", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t, [
+    { slug: "draft", name: "Draft", description: "Write a draft" },
+    { slug: "review-loop", name: "Review Loop", description: "Review changes twice" },
+  ]);
+  await enableFixturePlugin({ evaluate, until }, folder);
+  await evaluate(`window.typePrompt = value => {
+      const input = q("#prompt");
+      input.value = value;
+      input.setSelectionRange(value.length, value.length);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    window.resetPrompt = () => typePrompt("");
+    window.pressKey = key => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      q("#prompt").dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    void 0`);
+
+  // Clicking a multi-skill plugin row opens its workflow menu without dismissing it.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  await evaluate('q("#mention-palette .mention-plugin").click()');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  const opened = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: Boolean(q("#mention-palette .palette-back")),
+    workflowCount: document.querySelectorAll("#mention-palette .mention-workflow").length,
+  })`);
+
+  // The back button returns to the plugin list without dismissing it.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  await evaluate('pressKey("Enter")');
+  await until('!q("#mention-palette").hidden && q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('q("#mention-palette .palette-back").click()');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin")');
+  const backed = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: Boolean(q("#mention-palette .palette-back")),
+    plugin: Boolean(q("#mention-palette .mention-plugin")),
+  })`);
+
+  assert.deepEqual({ opened, backed }, {
+    opened: { hidden: false, back: true, workflowCount: 3 },
+    backed: { hidden: false, back: false, plugin: true },
+  });
+});
+
+test("skill picker exposes Choose skill for a multi-skill plugin and opens its mention menu", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t, [
+    { slug: "draft", name: "Draft", description: "Write a draft" },
+    { slug: "review-loop", name: "Review Loop", description: "Review changes twice" },
+  ]);
+  await enableFixturePlugin({ evaluate, until }, folder);
+  await evaluate(`q("#prompt").value = "/egm:draft "; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('q("#command-hint .chip-label")?.textContent === "Elephant-Goldfish Model · Draft"');
+  await evaluate(`q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))`);
+
+  await evaluate('q("#picker-open").click(); q("#attach-plugin").click()');
+  await until('q("#skill-picker").open && q("#skill-results .picker-result")?.textContent.includes("Elephant-Goldfish Model")');
+  assert.deepEqual(await evaluate(`(() => {
+    const row = q("#skill-results .picker-result");
+    return {
+      actions: [...row.querySelectorAll(".picker-actions button")].map(button => button.textContent),
+      source: row.querySelector("small")?.textContent,
+      code: row.querySelector("code")?.textContent,
+      status: row.querySelector(".status-chip")?.dataset.status,
+    };
+  })()`), {
+    actions: ["Choose skill", "Mention", "Details"],
+    source: "Version 1.2.3 · 3 skills · 1 agent · 1 MCP server",
+    code: "egm", status: "active",
+  });
+  await evaluate(`[...document.querySelectorAll("#skill-results .picker-actions button")]
+    .find(button => button.textContent === "Choose skill").click()`);
+  await until('!q("#skill-picker").open && q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  const opened = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: q("#mention-palette .palette-back strong")?.textContent,
+    workflows: [...document.querySelectorAll("#mention-palette .mention-workflow strong")].map(node => node.textContent),
+  })`);
+
+  // Choosing a skill inserts at the saved caret after existing draft text.
+  await evaluate(`q("#prompt").value = "Check ";
+    q("#prompt").setSelectionRange(6, 6);
+    q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('q("#mention-palette").hidden');
+  await evaluate('q("#picker-open").click(); q("#attach-plugin").click()');
+  await until('q("#skill-picker").open && [...document.querySelectorAll("#skill-results .picker-actions button")].some(button => button.textContent === "Choose skill")');
+  await evaluate(`[...document.querySelectorAll("#skill-results .picker-actions button")]
+    .find(button => button.textContent === "Choose skill").click()`);
+  await until('!q("#skill-picker").open && q("#prompt").value === "Check @egm/" && q("#mention-palette .palette-back")');
+  const caret = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: Boolean(q("#mention-palette .palette-back")),
+    value: q("#prompt").value,
+  })`);
+
+  assert.deepEqual({ opened, caret }, {
+    opened: { hidden: false, back: "Elephant-Goldfish Model",
+      workflows: ["Automatic selection", "Draft", "Review Loop"] },
+    caret: { hidden: false, back: true, value: "Check @egm/" },
+  });
+});
+
+test("steer mode settings, configured MCP icons, and full collapsible subagent chat", threadBrowser, async t => {
+  const saved = [];
+  let steerPayload = null;
+  let workspaceDir;
+  let defaults = { provider: "p1", model: "m1", enterToSend: true, duringRunMode: "queue", queueAfterRun: true };
+  const mcp = { supabase: { transport: "http", url: "https://mcp.supabase.com/mcp", catalogId: "supabase" } };
+  const providers = [{ id: "p1", label: "Fixture", adapter: "openai", baseUrl: "http://127.0.0.1:1/v1", models: ["m1"] }];
+  const { evaluate, until } = await threadPage(t, async (create, { workspace }) => {
+    workspaceDir = workspace;
+    await create("Autonomy & Subagents");
+  }, {
+    get: () => ({
+      projects: [{ id: "p", name: "Proj", workspace: workspaceDir, sources: [] }],
+      activeProjectId: "p",
+      providers,
+      defaults,
+      mcp,
+    }),
+    key: async () => undefined,
+    keyStorage: () => false,
+    save: async (patch) => {
+      saved.push(patch);
+      if (patch.kind === "composer") {
+        defaults = {
+          ...defaults,
+          enterToSend: patch.enterToSend === true || patch.enterToSend === "true",
+          duringRunMode: patch.duringRunMode,
+          queueAfterRun: patch.queueAfterRun === true || patch.queueAfterRun === "true",
+        };
+      }
+    },
+  });
+
+  // Check MCP configured server icon loaded cleanly.
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('q("#servers .mcp-server-logo img")?.naturalWidth > 0');
+
+  // Check Steer & Queue settings persist via #composer-settings.
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#composer-settings").hidden');
+  await evaluate(`(() => {
+    const form = q("#composer-settings");
+    form.elements.duringRunMode.value = "steer";
+    form.elements.queueAfterRun.checked = true;
+    form.requestSubmit();
+  })()`);
+  await until('q("#alert span")?.textContent === "Chat input settings saved."');
+  assert.ok(await evaluate(`q("#toasts .toast[data-severity=success]")?.textContent.includes("Chat input settings saved.") &&
+    q("#toasts .toast[data-severity=success] use")?.getAttribute("href") === "#i-check"`));
+  assert.equal(saved.some((p) => p.kind === "composer" && p.duringRunMode === "steer" &&
+    (p.queueAfterRun === true || p.queueAfterRun === "true")), true);
+
+  // Switch back to chat, start a mocked run with steer + long full subagent prompt/reply.
+  const longTask = "TASK_START " + "T".repeat(650) + " TASK_TAIL";
+  const longReply = "REPLY_START " + "R".repeat(2200) + " REPLY_TAIL";
+  await evaluate(`const origFetch = window.fetch;
+    window.__steerCalls = [];
+    const subagentDisplay = {
+      category: "agent",
+      title: "explore",
+      status: "completed",
+      subagent: { name: "explore", status: "completed", task: ${JSON.stringify(longTask)}, summary: ${JSON.stringify(longReply)}, durationMs: 400 },
+    };
+    window.fetch = (path, opts) => {
+      if (path === "/api/steer") {
+        const body = JSON.parse(opts.body);
+        window.__steerCalls.push(body);
+        return Promise.resolve(Response.json({ id: "g-steer", status: "queued", text: body.text, position: 1 }));
+      }
+      if (path === "/api/run") {
+        return Promise.resolve(new Response(new ReadableStream({ start(c) {
+          window.__emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+          window.__finish = () => c.close();
+          __emit("started", { id: "run-steer", guidance: { mode: "queued" } });
+          __emit("steer_ready", {});
+          __emit("turn_start", { turnId: "t1", cause: "prompt" });
+          __emit("message", { turnId: "t1", role: "user", content: "Go" });
+          __emit("tool_start", { turnId: "t1", id: "sub-1", name: "task", args: { agent: "explore" }, display: subagentDisplay });
+          __emit("agent_started", { id: "sub-1", turnId: "t1", name: "explore", task: ${JSON.stringify(longTask)} });
+          __emit("agent_finished", { id: "sub-1", turnId: "t1", name: "explore", status: "completed", summary: ${JSON.stringify(longReply)}, durationMs: 400 });
+          __emit("tool_end", { turnId: "t1", id: "sub-1", name: "task", result: { durationMs: 400 }, display: subagentDisplay });
+        } })));
+      }
+      if (path.includes("/subagents/sub-1")) {
+        return Promise.resolve(Response.json({ subagent: {
+          id: "sub-1", name: "explore", status: "completed", hasTranscript: false,
+          task: ${JSON.stringify(longTask)}, summary: ${JSON.stringify(longReply)}, entries: [],
+        } }));
+      }
+      return origFetch(path, opts);
+    };
+    q(".session").click();`);
+  await until('q("#breadcrumb").textContent === "Autonomy & Subagents"');
+  await evaluate('q("#prompt").value = "Go"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q(".helper-detail .helper-open-chat") && q("#send-hint").textContent.includes("steer this turn")');
+
+  // Steer guidance submits with mode: "steer".
+  await evaluate('q("#prompt").value = "Pivot now"; q("#prompt").dispatchEvent(new Event("input"))');
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('window.__steerCalls.length === 1');
+  steerPayload = await evaluate('window.__steerCalls[0]');
+  assert.deepEqual(steerPayload, { id: "run-steer", text: "Pivot now", mode: "steer" });
+
+  // Subagent inline detail shows collapsible + opens full #subagent-chat without truncation.
+  assert.ok(await evaluate('q(".helper-detail details.helper-collapsible") !== null'));
+  await evaluate('q(".helper-detail .helper-open-chat").click()');
+  await until('q("#subagent-chat").open && q("#subagent-entries details.helper-collapsible")');
+  const fullText = await evaluate('q("#subagent-entries").textContent');
+  assert.ok(fullText.includes("TASK_START") && fullText.includes("TASK_TAIL"), "full task must render without truncation");
+  assert.ok(fullText.includes("REPLY_START") && fullText.includes("REPLY_TAIL"), "full reply must render without truncation");
+  await evaluate('q("#subagent-chat button").click()');
+  await evaluate('__emit("finished", { code: 0, stopped: false }); __finish()');
+});
+
+test("command palette groups fuzzy results, modes, keyboard navigation, recents and integration status", threadBrowser, async t => {
+  const ids = {};
+  const { send, evaluate, until, url } = await threadPage(t, async (create, { workspace, home }) => {
+    await mkdir(join(workspace, "src"), { recursive: true });
+    await mkdir(join(workspace, "docs"), { recursive: true });
+    await writeFile(join(workspace, "src", "hello-world.ts"), "export const hello = 'world';\n");
+    await writeFile(join(workspace, "docs", "deploy-guide.md"), "# Deploy guide\n");
+    await writeFile(join(home, "penguin.json"), JSON.stringify({
+      version: 1,
+      skills: [{ id: "fixture-guide", name: "Fixture guide", description: "Test skill", instructions: "Review changes." }],
+      mcpServers: { "unused-mcp": { transport: "stdio", command: "true", disabled: true } },
+    }));
+    const hello = await create("Hello chat");
+    ids.hello = hello.id;
+    await appendSessionEvent(hello, { type: "user", role: "user", content: "Say hello" });
+    await appendSessionEvent(hello, { type: "assistant", role: "assistant", content: "Hello there." });
+    await create("Deployment notes");
+  }, undefined, `window.q = selector => document.querySelector(selector);`);
+  const api = desktopApi(url);
+  const boot = await api("/api/bootstrap");
+  assert.equal(boot.integrations.statusLabels.off, "Off");
+  const projectId = boot.projectId;
+  const press = async (key, code = key, windowsVirtualKeyCode) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, ...(windowsVirtualKeyCode ? { windowsVirtualKeyCode } : {}) });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, ...(windowsVirtualKeyCode ? { windowsVirtualKeyCode } : {}) });
+  };
+  const ctrlK = async () => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "k", code: "KeyK", modifiers: 2, windowsVirtualKeyCode: 75 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "k", code: "KeyK", modifiers: 2, windowsVirtualKeyCode: 75 });
+  };
+  const query = value => evaluate(`(() => {
+    const input = q("#command-query");
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  const palette = () => evaluate(`(() => ({
+    options: [...document.querySelectorAll("#command-results .command-option")].map(node => ({
+      id: node.dataset.id, kind: node.dataset.kind ?? "", label: node.querySelector("span")?.textContent ?? node.textContent,
+      text: node.textContent, selected: node.getAttribute("aria-selected") === "true",
+      chip: node.querySelector(".status-chip") ? {
+        status: node.querySelector(".status-chip").dataset.status,
+        label: node.querySelector(".status-chip").textContent,
+        title: node.querySelector(".status-chip").title,
+      } : null,
+    })),
+    groups: [...document.querySelectorAll("#command-results > div")].map(group => ({
+      heading: group.querySelector(".palette-group")?.textContent,
+      ids: [...group.querySelectorAll(".command-option")].map(node => node.dataset.id),
+    })),
+    status: q("#command-status").textContent,
+    empty: q("#command-empty")?.textContent ?? null,
+    emptyHidden: q("#command-empty")?.hidden ?? null,
+    emptyOutsideList: q("#command-empty") ? !q("#command-results").contains(q("#command-empty")) : null,
+    activeDescendant: q("#command-query").getAttribute("aria-activedescendant"),
+    pressed: [...q("#command-modes").children].map(node => node.getAttribute("aria-pressed")),
+  }))()`);
+  const recentIds = () => evaluate(`(() => {
+    const group = [...document.querySelectorAll("#command-results > div")]
+      .find(node => node.querySelector(".palette-group")?.textContent === "Recent");
+    return group ? [...group.querySelectorAll(".command-option")].map(node => node.dataset.id) : [];
+  })()`);
+
+  await ctrlK();
+  await until('q("#command-palette").open && document.activeElement === q("#command-query")');
+  let state = await palette();
+  assert.deepEqual(state.groups.map(group => group.heading), ["Commands", "Chats"]);
+  assert.ok(state.options.length > 5);
+  await evaluate('q("#command-close").click()');
+  await until('!q("#command-palette").open');
+  await evaluate('q("#command-open").click()');
+  await until('q("#command-palette").open && document.activeElement === q("#command-query")');
+
+  await query("theme");
+  await until('q(\'#command-results [data-kind="settings"]\')?.textContent.includes("Theme")');
+  state = await palette();
+  assert.ok(state.groups.some(group => group.heading === "Settings" && group.ids.includes("action:settings:interface:theme")));
+  await press("Escape", "Escape", 27);
+  await until('q("#command-palette").open && q("#command-query").value === ""');
+  await press("Escape", "Escape", 27);
+  await until('!q("#command-palette").open');
+
+  await ctrlK();
+  await evaluate('q(\'#command-modes [data-prefix="?"]\').click()');
+  await until('q("#command-query").value === "?" && q("#command-modes [data-prefix=\\"?\\"]").ariaPressed === "true"');
+  state = await palette();
+  assert.deepEqual(state.pressed, ["false", "false", "false", "false", "false", "false", "false", "true"]);
+  assert.deepEqual(state.groups.map(group => group.heading), ["Choose a mode or type its prefix"]);
+  assert.deepEqual(state.options.map(option => option.label),
+    ["> Commands", "@ Files", "# Chats", "/ Skills", ": Settings", "! Runs", "~ Projects", "Keyboard shortcuts"]);
+
+  await evaluate('q(\'#command-modes [data-prefix="#"]\').click()');
+  await query("#hello");
+  await until(`q('#command-results .command-option[data-id="chat:${ids.hello}"]')`);
+  state = await palette();
+  assert.deepEqual(state.groups.map(group => group.heading), ["Chats"]);
+  assert.ok(state.options.some(option => option.id === "chat:" + ids.hello && option.label === "Hello chat"));
+
+  await evaluate('q(\'#command-modes [data-prefix="@"]\').click()');
+  await query("@hello");
+  await until('q(\'#command-results .command-option[data-id="file:src/hello-world.ts"]\')');
+  state = await palette();
+  assert.deepEqual(state.groups.map(group => group.heading), ["Files"]);
+  assert.ok(state.options.some(option => option.id === "file:src/hello-world.ts" && option.label === "hello-world.ts"));
+  await query("@hw");
+  await until('q(\'#command-results .command-option[data-id="file:src/hello-world.ts"]\')');
+
+  await evaluate('q(\'#command-modes [data-prefix="@"]\').click()');
+  await query("hello");
+  await until(`q('#command-results .command-option[data-id="file:src/hello-world.ts"]') && q('#command-results .command-option[data-id="chat:${ids.hello}"]')`);
+  state = await palette();
+  assert.deepEqual(state.groups.map(group => group.heading), ["Chats", "Files"]);
+  assert.equal(state.options.find(option => option.selected)?.id, "chat:" + ids.hello);
+  assert.equal(state.activeDescendant, "command-option-0");
+  await press("ArrowDown", "ArrowDown", 40);
+  state = await palette();
+  assert.equal(state.options.findIndex(option => option.selected), 1);
+  assert.equal(state.options[1].id, "file:src/hello-world.ts");
+  assert.equal(state.activeDescendant, "command-option-1");
+  await press("ArrowUp", "ArrowUp", 38);
+  assert.equal((await palette()).options.findIndex(option => option.selected), 0);
+  await evaluate('q("#command-query").setSelectionRange(1, 1)');
+  await press("End", "End", 35);
+  let caret = await evaluate('({ start: q("#command-query").selectionStart, end: q("#command-query").selectionEnd, length: q("#command-query").value.length })');
+  assert.equal(caret.start, caret.length);
+  assert.equal(caret.end, caret.length);
+  assert.equal((await palette()).options.findIndex(option => option.selected), 0);
+  await press("Home", "Home", 36);
+  caret = await evaluate('({ start: q("#command-query").selectionStart, end: q("#command-query").selectionEnd })');
+  assert.equal(caret.start, 0);
+  assert.equal(caret.end, 0);
+  assert.equal((await palette()).options.findIndex(option => option.selected), 0);
+  await press("ArrowDown", "ArrowDown", 40);
+  await press("Enter", "Enter", 13);
+  await until('!q("#command-palette").open && !q("#workbench").hidden && q("#tab-files").ariaSelected === "true"');
+  await until('q(".wb-code")?.textContent.includes("export const hello")');
+  const fileHash = await evaluate(`(() => {
+    const params = new URLSearchParams(location.hash.slice(location.hash.indexOf("?") + 1));
+    return { tab: params.get("workbenchTab"), path: params.get("filePath") };
+  })()`);
+  assert.deepEqual(fileHash, { tab: "files", path: "src/hello-world.ts" });
+
+  await ctrlK();
+  await until('q("#command-palette").open && q("#command-query").value === ""');
+  await waitFor(async () => (await recentIds()).includes("file:src/hello-world.ts"), "recent file entry");
+  assert.deepEqual(await recentIds(), ["file:src/hello-world.ts"]);
+
+  await query("#hello");
+  await until(`q('#command-results .command-option[data-id="chat:${ids.hello}"][aria-selected="true"]')`);
+  await press("Enter", "Enter", 13);
+  await until('!q("#command-palette").open && !q("#chat").hidden && q("#breadcrumb").textContent === "Hello chat"');
+  await until('q(".message.assistant")?.textContent.includes("Hello there.")');
+  const paletteKey = "penguin-palette:" + projectId;
+  const storedAfterChat = await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(paletteKey)}))`);
+  assert.deepEqual(storedAfterChat.filter(entry => typeof entry?.id === "string" && entry.id.startsWith("chat:")),
+    [{ id: "chat:" + ids.hello, label: "Hello chat" }]);
+  assert.ok(storedAfterChat.every(entry => !("snippet" in entry)));
+
+  await ctrlK();
+  await until('q("#command-palette").open && q("#command-query").value === ""');
+  await waitFor(async () => (await recentIds()).length === 2, "both recent entries");
+  assert.deepEqual(await recentIds(), ["chat:" + ids.hello, "file:src/hello-world.ts"]);
+
+  await query("sttngs");
+  await until('[...document.querySelectorAll("#command-results .command-option")].some(node => node.textContent.includes("Interface"))');
+  state = await palette();
+  assert.ok(state.groups.some(group => group.heading === "Commands" && group.ids.includes("action:settings:interface")));
+
+  await query("unused");
+  await until('q(\'#command-results .command-option[data-id^="integration:"] .status-chip\')');
+  state = await palette();
+  const integration = state.options.find(option => option.id.startsWith("integration:"));
+  assert.ok(integration);
+  assert.deepEqual(integration.chip, { status: "off", label: "Off", title: "Disabled in its configuration" });
+  await evaluate('q(\'#command-results .command-option[data-id^="integration:"]\').click()');
+  await until('!q("#command-palette").open && !q("#mcp").hidden && q("#mcp").classList.contains("view")');
+  await until('q(\'#servers .integration-target[data-server="unused-mcp"]\')');
+  assert.equal(await evaluate('q(\'[data-view="mcp"]\').getAttribute("aria-current")'), "page");
+
+  await ctrlK();
+  await until('q("#command-palette").open');
+  await query("zzznomatch");
+  await until('q("#command-empty")?.textContent.trim().length > 0 && q("#command-empty").hidden === false && q("#command-status").textContent === "No results found." && q("#command-results").ariaBusy === "false"');
+  state = await palette();
+  assert.equal(state.status, "No results found.");
+  assert.ok(typeof state.empty === "string" && state.empty.trim().length > 0, "empty state guidance is present");
+  assert.notEqual(state.empty, state.status);
+  assert.equal(state.emptyHidden, false);
+  assert.equal(state.emptyOutsideList, true);
+  assert.equal(await evaluate('q("#command-results .command-empty")'), null);
+  await evaluate('q("#command-close").click()');
+  await until('!q("#command-palette").open');
+
+  await evaluate(`(() => {
+    const key = ${JSON.stringify(paletteKey)};
+    const items = JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key, JSON.stringify([
+      ...items.map(entry => entry?.id === ${JSON.stringify("chat:" + ids.hello)} ? { ...entry, snippet: "secret snippet" } : entry),
+      { id: "chat:deleted-chat-id", label: "Deleted chat" },
+    ]));
+  })()`);
+  await evaluate("window.beforeReload = true");
+  await send("Page.reload");
+  await until('!window.beforeReload && q("#new")?.disabled === false');
+  await ctrlK();
+  await until('q("#command-palette").open && q("#command-query").value === ""');
+  await waitFor(async () => (await recentIds()).length === 3, "recents restored after reload");
+  assert.deepEqual(await recentIds(), [
+    integration.id, "chat:" + ids.hello, "file:src/hello-world.ts",
+  ]);
+  const cleanedRecents = await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(paletteKey)}))`);
+  assert.deepEqual(cleanedRecents.find(entry => entry?.id === "chat:" + ids.hello), { id: "chat:" + ids.hello, label: "Hello chat" });
+  assert.ok(!cleanedRecents.some(entry => entry?.id === "chat:deleted-chat-id"));
+  assert.ok(!JSON.stringify(cleanedRecents).includes("secret snippet"));
+});
+
+test("view state restores after reload and deep links cover chat, settings, workbench files and breadcrumbs", threadBrowser, async t => {
+  const ids = {};
+  const { evaluate, until, reload, url } = await threadPage(t, async (create, { workspace }) => {
+    await mkdir(join(workspace, "src"), { recursive: true });
+    await writeFile(join(workspace, "src", "hello-world.ts"), "export const hello = 'world';\n");
+    const alpha = await create("Alpha chat");
+    ids.alpha = alpha.id;
+    await appendSessionEvent(alpha, { type: "user", role: "user", content: "Alpha prompt" });
+    await appendSessionEvent(alpha, { type: "assistant", role: "assistant", content: "Alpha answer." });
+    ids.beta = (await create("Beta chat")).id;
+  }, undefined, `window.q = selector => document.querySelector(selector);`);
+  const api = desktopApi(url);
+  const boot = await api("/api/bootstrap");
+  const projectId = boot.projectId;
+
+  assert.equal(await evaluate('q("#breadcrumb-project").textContent'), "project");
+  assert.equal(await evaluate('q("#breadcrumb-area").textContent'), "Chat");
+  assert.equal(await evaluate('q("#breadcrumb").hidden'), true);
+  await evaluate('q("#breadcrumb-project").click()');
+  await until('q("#project-picker").open');
+  await evaluate('q("#project-picker").open = false');
+
+  await evaluate(`location.hash = "#chat?chatId=${ids.alpha}"`);
+  await until(`!q("#chat").hidden && q("#breadcrumb").textContent === "Alpha chat" &&
+    q('.session-row[aria-current="true"]')?.dataset.sessionId === ${JSON.stringify(ids.alpha)}`);
+  await until('q(".message.assistant")?.textContent.includes("Alpha answer.")');
+  await waitFor(async () => {
+    const saved = await api("/api/view-state?projectId=" + projectId);
+    return saved.view === "chat" && saved.chatId === ids.alpha;
+  }, "saved chat view state");
+
+  await evaluate('q("#breadcrumb").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Chat details"');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  await evaluate('q("#breadcrumb-area").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Resume chat"');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+
+  await evaluate(`location.hash = "#settings?settingsSection=security&projectId=${projectId}"`);
+  await until('!q("#settings").hidden && q(\'[data-settings="security"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="security"]\').hidden');
+  assert.equal(await evaluate('q("#breadcrumb-area").textContent'), "Settings");
+  await until('q("#breadcrumb").textContent === "Security"');
+  await evaluate('q("#breadcrumb-area").click()');
+  await until('!q(\'[data-settings-panel="overview"]\').hidden && document.activeElement === q("#settings-search")');
+  await until('q("#breadcrumb").textContent === "Overview"');
+  await evaluate('q("#breadcrumb").click()');
+  assert.ok(await evaluate('document.activeElement === q(\'[data-settings="overview"]\')'));
+
+  await evaluate(`location.hash = "#workbench/files/src/hello-world.ts?projectId=${projectId}&chatId=${ids.alpha}"`);
+  await until(`!q("#workbench").hidden && q("#tab-files").ariaSelected === "true" &&
+    q(".wb-code")?.textContent.includes("export const hello") && q("#breadcrumb").textContent === "Alpha chat"`);
+  assert.equal(await evaluate('q("#breadcrumb-tab").hidden'), false);
+  assert.equal(await evaluate('q("#breadcrumb-tab").textContent'), "Files › src/hello-world.ts");
+  await evaluate('q("#breadcrumb-tab").click()');
+  assert.ok(await evaluate('document.activeElement === q("#tab-files")'));
+  await evaluate('q("#breadcrumb-project").click()');
+  await until('q("#project-picker").open');
+  await evaluate('q("#project-picker").open = false');
+  await waitFor(async () => {
+    const saved = await api("/api/view-state?projectId=" + projectId);
+    return saved.view === "chat" && saved.chatId === ids.alpha &&
+      saved.workbenchTab === "files" && saved.filePath === "src/hello-world.ts";
+  }, "saved workbench view state");
+
+  await evaluate('history.replaceState(null, "", location.pathname)');
+  await reload();
+  await until(`!q("#workbench").hidden && q("#tab-files").ariaSelected === "true" &&
+    q(".wb-code")?.textContent.includes("export const hello") && q("#breadcrumb").textContent === "Alpha chat"`);
+  await until('location.hash.includes("workbenchTab=files") && location.hash.includes("filePath=src%2Fhello-world.ts")');
+  assert.deepEqual(await evaluate(`(() => {
+    const params = new URLSearchParams(location.hash.slice(location.hash.indexOf("?") + 1));
+    return [params.get("chatId"), params.get("workbenchTab"), params.get("filePath"), params.get("projectId")];
+  })()`), [ids.alpha, "files", "src/hello-world.ts", projectId]);
+  assert.equal(await evaluate('q("#breadcrumb-tab").textContent'), "Files › src/hello-world.ts");
+
+  await evaluate(`location.hash = "#settings?settingsSection=security&projectId=${projectId}"`);
+  await until('!q("#settings").hidden && q(\'[data-settings="security"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="security"]\').hidden');
+  await reload();
+  await until('!q("#settings").hidden && q(\'[data-settings="security"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="security"]\').hidden && q("#breadcrumb").textContent === "Security"');
+  assert.equal(await evaluate('q("#breadcrumb-area").textContent'), "Settings");
+
+  await evaluate(`location.hash = "#chat?projectId=${projectId}"`);
+  await until('!q("#chat").hidden && q("#breadcrumb-area").textContent === "Chat"');
+  await evaluate(`location.hash = "#settings?settingsSection=interface&anchor=constructor&projectId=${projectId}"`);
+  await until('!q("#settings").hidden && q(\'[data-settings="interface"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="interface"]\').hidden');
+  assert.equal(await evaluate('q("#breadcrumb").textContent'), "Interface");
+  assert.equal(await evaluate('q("#alert").hidden'), true);
+});
+
+test("sidebar filters and recent searches persist while workbench tab pins, recents and overflow survive reload", threadBrowser, async t => {
+  const { send, evaluate, until, reload, url } = await threadPage(t, async (create) => {
+    const pinned = await create("Pinned chat");
+    await updateThreadMetadata(pinned, { pinned: true });
+    const unread = await create("Unread chat");
+    await updateThreadMetadata(unread, { read: false });
+    const archived = await create("Archived chat");
+    await updateThreadMetadata(archived, { archived: true });
+    const deploy = await create("Deploy notes");
+    await appendSessionEvent(deploy, { type: "user", role: "user", content: "Rollout checklist" });
+    await updateThreadMetadata(deploy, { read: true });
+  }, undefined, `window.q = selector => document.querySelector(selector);`);
+  const api = desktopApi(url);
+  const projectId = (await api("/api/bootstrap")).projectId;
+  const rowTitles = () => evaluate(`[...document.querySelectorAll("#sessions .session-row .session > span")].map(node => node.textContent)`);
+  const recentSearches = () => evaluate(`[...q("#recent-searches").options].map(option => option.value)`);
+
+  await until('document.querySelectorAll("#sessions .session-row").length === 3');
+  assert.deepEqual((await rowTitles()).sort(), ["Deploy notes", "Pinned chat", "Unread chat"]);
+  await evaluate('q(\'#chat-filters [data-filter="pinned"]\').click()');
+  await until('q(\'#chat-filters [data-filter="pinned"]\').getAttribute("aria-pressed") === "true" && q("#sessions").textContent.includes("Pinned chat")');
+  await waitFor(async () => (await rowTitles()).join("|") === "Pinned chat", "pinned filter");
+  await evaluate('q(\'#chat-filters [data-filter="pinned"]\').click()');
+  await evaluate('q(\'#chat-filters [data-filter="unread"]\').click()');
+  await waitFor(async () => (await rowTitles()).join("|") === "Unread chat", "unread filter");
+  await evaluate('q(\'#chat-filters [data-filter="unread"]\').click()');
+  await evaluate('q(\'#chat-filters [data-filter="archived"]\').click()');
+  await waitFor(async () => (await rowTitles()).join("|") === "Archived chat", "archived filter");
+  await evaluate('q(\'#chat-filters [data-filter="archived"]\').click()');
+  await waitFor(async () => (await rowTitles()).length === 3, "filters cleared");
+
+  const search = async value => evaluate(`(() => {
+    const input = q("#search");
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+  })()`);
+  await evaluate('if (!q("#sidebar").classList.contains("open")) q("#menu").click()');
+  await search("Deploy");
+  await until('q("#sessions").textContent.includes("Deploy notes") && !q("#sessions").textContent.includes("Pinned chat")');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor(async () => (await recentSearches()).join("|") === "Deploy", "first recent search");
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('q("#search").value === ""');
+  await waitFor(async () => (await rowTitles()).length === 3, "search cleared");
+  assert.deepEqual(await recentSearches(), ["Deploy"]);
+
+  await search("Rollout");
+  await until('q("#sessions").textContent.includes("Deploy notes")');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor(async () => (await recentSearches()).join("|") === "Rollout|Deploy", "ordered recent searches");
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('q("#search").value === ""');
+
+  await reload();
+  await waitFor(async () => (await recentSearches()).join("|") === "Rollout|Deploy", "recent searches restored after reload");
+
+  await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click()');
+  await until('!q("#workbench").hidden');
+  await send("Emulation.setDeviceMetricsOverride", { width: 280, height: 650, deviceScaleFactor: 1, mobile: false });
+  await until('innerWidth === 280');
+  for (const name of ["diffs", "sidechat", "files"]) {
+    await evaluate(`q("#tab-${name}").click()`);
+    await until(`q("#tab-${name}").ariaSelected === "true"`);
+  }
+  await until(`(() => {
+    const button = q("#workbench-overflow"), tabList = q("#workbench [role=tablist]");
+    if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
+        !button.checkVisibility({ visibilityProperty: true })) return false;
+    const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
+    return !overflowing && button.dataset.overflow === "false" && !button.classList.contains("overflowing");
+  })()`);
+  assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
+  await evaluate('q("#workbench-overflow").click()');
+  await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
+  await waitFor(() => evaluate('document.activeElement === q("#workbench-tabs button")'), "tab menu initial focus");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
+    ["files", "diffs", "review", "details", "drafts", "artifacts", "browser", "sidechat"]);
+  await evaluate('q("#workbench-tabs [data-pin=diffs]").click()');
+  await until('q("#tab-diffs").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-diffs"');
+  await waitFor(() => evaluate('document.activeElement?.dataset.pin === "diffs" && q("#workbench-tabs [data-pin=diffs]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=diffs]").ariaLabel === "Pin Diffs" && q("#workbench-tabs [data-pin=diffs]").title === "Pin Diffs"'), "pin control keeps focus and pressed state");
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("penguin-tabs:${projectId}"))`),
+    { active: "files", pinned: ["diffs"], recent: ["files", "sidechat", "diffs"] });
+  await evaluate('q("#workbench-tabs [data-recent-tab=sidechat]").click()');
+  await until('q("#tab-sidechat").ariaSelected === "true" && !q("#panel-sidechat").hidden && !q("#workbench-tabs").matches(":popover-open") && document.activeElement === q("#tab-sidechat")');
+  await evaluate('q("#tab-files").click()');
+  await until('q("#tab-files").ariaSelected === "true"');
+
+  await evaluate('window.beforeReload = true');
+  await send("Page.reload");
+  await until('!window.beforeReload && q("#new")?.disabled === false');
+  await until(`!q("#workbench").hidden && q("#workbench").checkVisibility({ visibilityProperty: true }) &&
+    q("#tab-files").ariaSelected === "true" && q("#tab-diffs").classList.contains("pinned") &&
+    q("#workbench [role=tablist]").children[0].id === "tab-diffs"`);
+  await until(`(() => {
+    const button = q("#workbench-overflow"), tabList = q("#workbench [role=tablist]");
+    if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
+        !button || !button.checkVisibility({ visibilityProperty: true })) return false;
+    const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
+    return !overflowing && button.dataset.overflow === "false" && !button.classList.contains("overflowing");
+  })()`);
+  assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
+  await evaluate('q("#workbench-overflow").click()');
+  await until('q("#workbench-tabs").matches(":popover-open") && q("#workbench-tabs [data-pin=diffs]")');
+  assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=diffs]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Diffs", "Pin Diffs"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
+    ["diffs", "files", "review", "details", "drafts", "artifacts", "browser", "sidechat"]);
+  assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "false");
+});
+
+test("foreign chat deep links are rejected without writing view state or hash", threadBrowser, async t => {
+  const projects = [];
+  const ids = {};
+  let activeProjectId = "alpha";
+  const { evaluate, until, url } = await threadPage(t, async (_create, { workspace, home }) => {
+    const betaWorkspace = join(home, "beta-workspace");
+    await mkdir(betaWorkspace, { recursive: true });
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] },
+      { id: "beta", name: "Beta", workspace: betaWorkspace, sources: [] });
+    const alpha = await createSession({ workspace, penguinHome: home, model: "fixture", title: "Alpha chat", projectId: "alpha" });
+    ids.alpha = alpha.id;
+    await appendSessionEvent(alpha, { type: "user", role: "user", content: "Alpha content" });
+    const beta = await createSession({ workspace: betaWorkspace, penguinHome: home, model: "fixture", title: "Beta secret", projectId: "beta" });
+    ids.beta = beta.id;
+    await appendSessionEvent(beta, { type: "user", role: "user", content: "SECRET beta content" });
+  }, {
+    get: () => ({ projects, activeProjectId }), keyStorage: () => false, key: async () => undefined,
+    save: async update => { if (update.kind === "projectActivate") activeProjectId = update.id; },
+  }, `(() => {
+    window.__routeWrites = { hashes: [], viewStates: [] };
+    const push = history.pushState.bind(history);
+    const replace = history.replaceState.bind(history);
+    history.pushState = (state, title, url) => { window.__routeWrites.hashes.push(String(url)); return push(state, title, url); };
+    history.replaceState = (state, title, url) => { window.__routeWrites.hashes.push(String(url)); return replace(state, title, url); };
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      if (init?.method === "PUT" && String(input).includes("/api/view-state")) {
+        let body = null;
+        try { body = JSON.parse(init.body); } catch { body = null; }
+        window.__routeWrites.viewStates.push({ path: String(input), body });
+      }
+      return originalFetch(input, init);
+    };
+  })();`);
+  const api = desktopApi(url);
+  const boot = await api("/api/bootstrap");
+  assert.equal(boot.projectId, "alpha");
+  await until('q("#breadcrumb-project").textContent === "Alpha"');
+  await evaluate('location.hash = "#settings?settingsSection=interface&anchor=constructor&projectId=alpha"');
+  await until('!q("#settings").hidden && q(\'[data-settings="interface"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="interface"]\').hidden');
+  assert.equal(await evaluate('q("#breadcrumb").textContent'), "Interface");
+  assert.equal(await evaluate('q("#alert").hidden'), true);
+  await evaluate('window.__routeWrites.hashes.length = 0; window.__routeWrites.viewStates.length = 0');
+  await evaluate(`location.hash = "#chat?chatId=${ids.beta}&projectId=alpha"`);
+  await until('q("#alert")?.textContent.includes("That chat belongs to another project.") && q("#alert").hidden === false');
+  await delay(350);
+  assert.equal(await evaluate('q("#breadcrumb").textContent === "Beta secret"'), false);
+  assert.ok(await evaluate('!q("#messages").textContent.includes("SECRET beta content")'));
+  assert.equal(await evaluate('q("#breadcrumb-project").textContent'), "Alpha");
+  const observed = await evaluate(`({
+    hash: location.hash,
+    hashes: window.__routeWrites.hashes,
+    viewStates: window.__routeWrites.viewStates,
+  })`);
+  assert.ok(!observed.hash.includes(ids.beta), observed.hash);
+  assert.ok(observed.hashes.every(value => !String(value).includes(ids.beta)), "foreign chat id never written to history or hash");
+  assert.ok(observed.viewStates.every(entry => entry.body?.chatId !== ids.beta), "foreign chat id never written to view state");
+  assert.notEqual((await api("/api/view-state?projectId=alpha")).chatId, ids.beta);
+  assert.notEqual((await api("/api/view-state?projectId=beta")).chatId, ids.beta);
+});
+
+test("user navigation during route restore wins over the stale restore", threadBrowser, async t => {
+  const ids = {};
+  const projects = [];
+  const { evaluate, until, url } = await threadPage(t, async (_create, { workspace, home }) => {
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] });
+    const route = await createSession({ workspace, penguinHome: home, model: "fixture", title: "Restore target", projectId: "alpha" });
+    ids.route = route.id;
+    await appendSessionEvent(route, { type: "user", role: "user", content: "Restore message" });
+    const user = await createSession({ workspace, penguinHome: home, model: "fixture", title: "User choice", projectId: "alpha" });
+    ids.user = user.id;
+    await appendSessionEvent(user, { type: "user", role: "user", content: "User message" });
+  }, {
+    get: () => ({ projects, activeProjectId: "alpha" }), keyStorage: () => false, key: async () => undefined,
+    save: async () => {},
+  }, `window.q = selector => document.querySelector(selector);`);
+  const api = desktopApi(url);
+  const projectId = (await api("/api/bootstrap")).projectId;
+  assert.equal(projectId, "alpha");
+  await until(`q('.session-row[data-session-id="${ids.route}"]')`);
+  await evaluate(`(() => {
+    const original = window.fetch.bind(window);
+    window.__pendingRoute = null;
+    window.fetch = (input, init) => {
+      if (String(input) === ${JSON.stringify(`/api/sessions/${ids.route}`)} && (init?.method ?? "GET") === "GET") {
+        return new Promise((resolve, reject) => {
+          window.__pendingRoute = () => original(input, init).then(resolve, reject);
+        });
+      }
+      return original(input, init);
+    };
+  })()`);
+  await evaluate(`location.hash = "#chat?chatId=${ids.route}&projectId=${projectId}"`);
+  await until('typeof window.__pendingRoute === "function"');
+  await evaluate(`q('.session-row[data-session-id="${ids.user}"] .session').click()`);
+  await until(`!q("#chat").hidden && q("#breadcrumb").textContent === "User choice" &&
+    q('.session-row[aria-current="true"]')?.dataset.sessionId === ${JSON.stringify(ids.user)}`);
+  await until('q(".message.user")?.textContent.includes("User message")');
+  await evaluate('window.__pendingRoute()');
+  await delay(350);
+  assert.equal(await evaluate('q("#breadcrumb").textContent'), "User choice");
+  assert.ok(await evaluate('q(".message.user")?.textContent.includes("User message") && !q("#messages").textContent.includes("Restore message")'));
+  const hash = await evaluate('location.hash');
+  assert.ok(hash.includes(ids.user), hash);
+  assert.ok(!hash.includes(ids.route), hash);
+  await waitFor(async () => {
+    const saved = await api("/api/view-state?projectId=" + projectId);
+    return saved.view === "chat" && saved.chatId === ids.user;
+  }, "saved user choice view state");
+});
+
+test("project switches restore saved views without persisting a blank view", threadBrowser, async t => {
+  const projects = [];
+  const ids = {};
+  let activeProjectId = "alpha";
+  const { evaluate, until, url } = await threadPage(t, async (_create, { workspace, home }) => {
+    const betaWorkspace = join(home, "beta-workspace");
+    await mkdir(betaWorkspace, { recursive: true });
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] },
+      { id: "beta", name: "Beta", workspace: betaWorkspace, sources: [] });
+    const alpha = await createSession({ workspace, penguinHome: home, model: "fixture", title: "Alpha chat", projectId: "alpha" });
+    ids.alpha = alpha.id;
+    await appendSessionEvent(alpha, { type: "user", role: "user", content: "Alpha prompt" });
+    const beta = await createSession({ workspace: betaWorkspace, penguinHome: home, model: "fixture", title: "Beta chat", projectId: "beta" });
+    ids.beta = beta.id;
+    await appendSessionEvent(beta, { type: "user", role: "user", content: "Beta prompt" });
+  }, {
+    get: () => ({ projects, activeProjectId }), keyStorage: () => false, key: async () => undefined,
+    save: async update => { if (update.kind === "projectActivate") activeProjectId = update.id; },
+  }, `window.q = selector => document.querySelector(selector);`);
+  const api = desktopApi(url);
+  const savedBeta = await api("/api/view-state?projectId=beta", "PUT", { view: "chat", chatId: ids.beta });
+  assert.equal(savedBeta.chatId, ids.beta);
+  await until(`q('.session-row[data-session-id="${ids.alpha}"]')`);
+  await evaluate(`q('.session-row[data-session-id="${ids.alpha}"] .session').click()`);
+  await until('q("#breadcrumb").textContent === "Alpha chat"');
+  await evaluate(`(() => {
+    const original = window.fetch.bind(window);
+    window.__pendingBeta = null;
+    window.__viewPuts = [];
+    window.fetch = (input, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "PUT" && String(input).includes("/api/view-state")) {
+        let body = null;
+        try { body = JSON.parse(init.body); } catch { body = null; }
+        window.__viewPuts.push({ path: String(input), body });
+      }
+      if (String(input) === ${JSON.stringify(`/api/sessions/${ids.beta}`)} && method === "GET") {
+        return new Promise((resolve, reject) => {
+          window.__pendingBeta = () => original(input, init).then(resolve, reject);
+        });
+      }
+      return original(input, init);
+    };
+  })()`);
+  await evaluate('q("#projects [data-project=beta]").click()');
+  await until('q("#workspace-name").textContent === "Beta" && typeof window.__pendingBeta === "function"');
+  await delay(400);
+  const during = await evaluate('window.__viewPuts.filter(entry => entry.path.includes("projectId=beta"))');
+  assert.deepEqual(during, [], "no blank beta view is persisted while the saved view restores");
+  await evaluate('window.__pendingBeta()');
+  await until('q("#breadcrumb").textContent === "Beta chat" && q("#breadcrumb-project").textContent === "Beta" && q(".message.user")?.textContent.includes("Beta prompt")');
+  await waitFor(async () => (await evaluate('window.__viewPuts')).some(entry => entry.path.includes("projectId=beta")),
+    "restored beta view saved");
+  await waitFor(async () => {
+    const saved = await api("/api/view-state?projectId=beta");
+    return saved.view === "chat" && saved.chatId === ids.beta;
+  }, "saved beta chat restored");
+  const puts = await evaluate('window.__viewPuts');
+  const betaPuts = puts.filter(entry => entry.path.includes("projectId=beta"));
+  assert.ok(betaPuts.length >= 1, "restored beta view was saved");
+  assert.ok(betaPuts.every(entry => entry.body?.view === "chat" && entry.body?.chatId === ids.beta),
+    "beta view was never saved blank");
+});
+
+test("palette chat recents store only id and label and prune deleted chats", threadBrowser, async t => {
+  const ids = {};
+  const projects = [];
+  const { evaluate, send, until, url } = await threadPage(t, async (_create, { workspace, home }) => {
+    projects.push({ id: "p", name: "Palette project", workspace, sources: [] });
+    ids.one = (await createSession({ workspace, penguinHome: home, model: "fixture", title: "Recent one", projectId: "p" })).id;
+    ids.two = (await createSession({ workspace, penguinHome: home, model: "fixture", title: "Recent two", projectId: "p" })).id;
+  }, {
+    get: () => ({ projects, activeProjectId: "p" }), keyStorage: () => false, key: async () => undefined,
+    save: async () => {},
+  }, `window.q = selector => document.querySelector(selector);`);
+  const api = desktopApi(url);
+  assert.equal((await api("/api/bootstrap")).projectId, "p");
+  const key = "penguin-palette:p";
+  await until(`q('.session-row[data-session-id="${ids.one}"]')`);
+  await evaluate('q("#command-open").click()');
+  await until('q("#command-palette").open && document.activeElement === q("#command-query")');
+  await evaluate(`(() => {
+    const input = q("#command-query");
+    input.value = "#Recent one";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await until(`q('#command-results .command-option[data-id="chat:${ids.one}"][aria-selected="true"]')`);
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await until('!q("#command-palette").open && q("#breadcrumb").textContent === "Recent one"');
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(key)}))`),
+    [{ id: "chat:" + ids.one, label: "Recent one" }]);
+
+  await evaluate(`(() => {
+    localStorage.setItem(${JSON.stringify(key)}, JSON.stringify([
+      { id: "chat:${ids.one}", label: "Recent one", snippet: "stale snippet" },
+      { id: "chat:deleted-chat-id", label: "Deleted chat" },
+    ]));
+  })()`);
+  await send("Page.reload");
+  await until('q("#new")?.disabled === false');
+  await waitFor(async () => {
+    const stored = await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(key)}))`);
+    return Array.isArray(stored) && stored.length === 1 && !("snippet" in stored[0]);
+  }, "palette chat recents cleaned after reload");
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(key)}))`),
+    [{ id: "chat:" + ids.one, label: "Recent one" }]);
+  await evaluate('q("#command-open").click()');
+  await until('q("#command-palette").open && q("#command-query").value === ""');
+  await waitFor(async () => (await evaluate(`(() => {
+    const group = [...document.querySelectorAll("#command-results > div")]
+      .find(node => node.querySelector(".palette-group")?.textContent === "Recent");
+    return group ? [...group.querySelectorAll(".command-option")].map(node => node.dataset.id) : [];
+  })()`)).join("|") === "chat:" + ids.one, "palette recent chat restored");
+  void ids.two;
+});
+
+async function uxOnboardingPage(t, configure) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-onboarding-ui-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const scratch = join(root, "scratch");
+  const chosen = join(root, "chosen");
+  await Promise.all([mkdir(home), mkdir(workspace), mkdir(scratch), mkdir(chosen)]);
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = home;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const setup = await configure({ root, home, workspace, scratch, chosen });
+  const { url, server } = await startDesktop({
+    cwd: scratch, scratchWorkspace: scratch,
+    ...(setup.preferences ? { preferences: setup.preferences } : {}),
+    ...(setup.desktop ?? {}),
+  });
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const { send, evaluate } = await browserPage(t, join(root, "browser"));
+  if (setup.initScript) {
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: setup.initScript });
+  }
+  await send("Page.navigate", { url });
+  const until = expression => waitFor(() => evaluate(expression), expression);
+  const api = desktopApi(url);
+  return { root, home, workspace, scratch, chosen, url, send, evaluate, until, api, ...setup };
+}
+
+async function uxKey(send, key, code = key, windowsVirtualKeyCode, modifiers = 0) {
+  const extra = { key, code, modifiers, ...(key === "Enter" ? { text: "\r" } : {}),
+    ...(windowsVirtualKeyCode ? { windowsVirtualKeyCode } : {}) };
+  await send("Input.dispatchKeyEvent", { type: "keyDown", ...extra });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", ...extra });
+}
+
+async function uxTabTo(send, evaluate, selector, modifiers = 0) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`)) return;
+    await uxKey(send, "Tab", "Tab", 9, modifiers);
+  }
+  throw new Error("Could not focus " + selector + " with Tab");
+}
+
+test("first-run onboarding guides project, model, trust and Full Access and handles nested Escape", threadBrowser, async t => {
+  const updates = [];
+  const { evaluate, until, send, scratch, chosen, home, api, state } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      providers: [{ id: "profile-fixture", label: "Fixture provider", adapter: "openai",
+        baseUrl: "http://127.0.0.1:9/v1", models: ["model-a", "model-b"] }],
+      defaults: { provider: "profile-fixture", model: "model-a" },
+    };
+    const preferences = {
+      get: () => structuredClone(state),
+      key: async () => "fixture-key",
+      keyStorage: () => false,
+      mcpAuthToken: async () => undefined,
+      async save(update) {
+        updates.push(structuredClone(update));
+        if (update.kind === "defaults") {
+          state.defaults = { ...state.defaults, provider: update.provider, model: update.model,
+            maxTurns: update.maxTurns ?? state.defaults.maxTurns, autoContinue: update.autoContinue ?? state.defaults.autoContinue };
+        } else if (update.kind === "permissionPreset") {
+          state.defaults = { ...state.defaults, permissionPreset: update.preset };
+        } else if (update.kind === "projectCreate") {
+          state.projects.push(structuredClone(update.project));
+          state.activeProjectId = update.project.id;
+        } else if (update.kind === "projectActivate") {
+          state.activeProjectId = update.id;
+        }
+      },
+    };
+    return { state, preferences };
+  });
+  await until('document.querySelector("#onboarding")?.open === true');
+  assert.equal(await evaluate('document.querySelector("#onboarding-body h2").textContent'), "Choose a project");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#onboarding-progress li")].map(li => li.textContent)'),
+    ["1 · Project", "2 · Model", "3 · Trust & permissions"]);
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[aria-current=step]").dataset.step'), "project");
+  assert.equal(await evaluate('document.querySelector("#onboarding-back").hidden'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").textContent'), "Next: Model");
+  assert.match(await evaluate('document.querySelector("#onboarding-body .onboarding-note").textContent'),
+    /Current project: Scratchpad \(temporary\)/);
+  assert.equal(await evaluate('document.querySelector("#onboarding-scratch").textContent'), "Scratchpad selected");
+  assert.equal(await evaluate('document.querySelector("#onboarding-scratch").disabled'), true);
+  assert.deepEqual(await evaluate(`(() => {
+    const row = document.querySelector('[data-onboarding-project="scratch"]');
+    return { label: row.querySelector("strong").textContent, detail: row.querySelector("small").textContent,
+      current: row.getAttribute("aria-current") };
+  })()`), { label: "Scratchpad (temporary)", detail: "Temporary workspace · " + scratch, current: "true" });
+
+  await evaluate(`(() => {
+    const input = document.querySelector("#onboarding-folder-path");
+    input.value = ${JSON.stringify(chosen)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#onboarding-use-folder").click();
+  })()`);
+  await until('document.querySelector("#onboarding-status").textContent === "chosen ready." && document.querySelector("#onboarding-body .onboarding-note strong")?.textContent === "chosen"');
+  assert.ok(updates.some(update => update.kind === "projectCreate" && update.project.workspace === chosen));
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[data-step=project]").dataset.done'), "true");
+
+  await evaluate('document.querySelector(\'[data-onboarding-project="scratch"]\').click()');
+  await until('document.querySelector("#onboarding-status").textContent === "Scratchpad (temporary) ready." && document.querySelector("#onboarding-body .onboarding-note strong")?.textContent === "Scratchpad (temporary)"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-scratch").disabled'), true);
+  const chosenProject = state.projects.find(project => project.id !== "scratch");
+  await evaluate(`document.querySelector('[data-onboarding-project="${chosenProject.id}"]').click()`);
+  await until('document.querySelector("#onboarding-status").textContent === "chosen ready." && document.querySelector("#onboarding-body .onboarding-note strong")?.textContent === "chosen"');
+
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[aria-current=step]").dataset.step'), "model");
+  assert.equal(await evaluate('document.querySelector("#onboarding-back").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").textContent'), "Next: Trust & permissions");
+  await evaluate('document.querySelector("#onboarding-back").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Choose a project"');
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+
+  assert.equal(await evaluate('document.querySelector("#onboarding-default-provider").value'), "profile-fixture");
+  assert.deepEqual(await evaluate('[...document.querySelector("#onboarding-default-model").options].map(option => option.value)'),
+    ["model-a", "model-b"]);
+  await evaluate(`(() => {
+    const select = document.querySelector("#onboarding-default-model");
+    select.value = "model-b";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector("#onboarding-save-default").click();
+  })()`);
+  await until('document.querySelector("#onboarding-status").textContent === "Default model saved: model-b."');
+  assert.ok(updates.some(update => update.kind === "defaults" && update.provider === "profile-fixture" && update.model === "model-b"));
+  assert.equal(state.defaults.model, "model-b");
+
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('document.querySelector("#onboarding-body h2").textContent === "Trust and permissions"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress li[aria-current=step]").dataset.step'), "trust");
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").textContent'), "Finish setup");
+  const trustState = () => evaluate(`(() => {
+    const box = document.querySelector("#onboarding-trust").closest(".onboarding-provider");
+    const chip = box.querySelector("header .status-chip");
+    return { checked: document.querySelector("#onboarding-trust").checked, status: chip?.dataset.status, label: chip?.textContent };
+  })()`);
+  assert.deepEqual(await trustState(), { checked: false, status: "needs-trust", label: "Not trusted" });
+  await evaluate('document.querySelector("#onboarding-trust").click()');
+  await until('document.querySelector("#dialog").open && document.querySelector("#dialog-title").textContent === "Trust this folder and its subfolders?"');
+  assert.equal(await evaluate('document.querySelector("#onboarding").open'), true);
+  assert.equal(await evaluate('document.querySelector("#confirm").textContent'), "Trust folder");
+  await uxKey(send, "Escape", "Escape", 27);
+  await until('!document.querySelector("#dialog").open');
+  assert.equal(await evaluate('document.querySelector("#onboarding").open'), true);
+  assert.equal((await trustState()).checked, false);
+
+  await evaluate('document.querySelector("#onboarding-trust").click()');
+  await until('document.querySelector("#dialog").open');
+  await evaluate('document.querySelector("#confirm").click()');
+  await until('!document.querySelector("#dialog").open && document.querySelector("#onboarding-trust").checked && document.querySelector("#onboarding-trust").closest(".onboarding-provider").querySelector("header .status-chip")?.dataset.status === "active"');
+  assert.equal((await trustState()).label, "Trusted");
+  const trustedFile = await readFile(join(home, "trusted-projects.json"), "utf8");
+  assert.ok(JSON.parse(trustedFile).folders.some(folder => folder.path === chosen));
+
+  await evaluate('document.querySelector("#onboarding-permission-full-access").click()');
+  await until('document.querySelector("#onboarding-full-access-confirm") !== null');
+  assert.equal(await evaluate('document.querySelector("#onboarding-permission-full-access").checked'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").disabled'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").title'), "Confirm Full Access before continuing.");
+  await evaluate('document.querySelector("#onboarding-full-access-confirm").click()');
+  await until('document.querySelector("#onboarding-full-access-confirm").checked && !document.querySelector("#onboarding-next").disabled');
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").title'), "Save setup and start using Code Penguin");
+  await evaluate('document.querySelector("#onboarding-next").click()');
+  await until('!document.querySelector("#onboarding").open');
+  assert.ok(updates.some(update => update.kind === "permissionPreset" && update.preset === "full-access" && update.confirmFullAccess === true));
+  assert.equal(state.defaults.permissionPreset, "full-access");
+  const onboarding = await api("/api/onboarding");
+  assert.ok(typeof onboarding.completedAt === "string");
+  for (const step of ["project", "model", "trust", "permissions"]) assert.ok(onboarding.completedSteps.includes(step), step);
+  assert.equal(await evaluate('document.querySelector("#setup-card").hidden'), true);
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup complete"))');
+});
+
+test("onboarding skip keeps a setup card and the checklist supports keyboard marking, dismiss and reopen", threadBrowser, async t => {
+  const { evaluate, until, send, api } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      defaults: {},
+    };
+    return { state, preferences: {
+      get: () => structuredClone(state), key: async () => undefined, keyStorage: () => false,
+      mcpAuthToken: async () => undefined, save: async () => {},
+    } };
+  });
+  await until('document.querySelector("#onboarding")?.open === true');
+  await uxKey(send, "Escape", "Escape", 27);
+  await until('!document.querySelector("#onboarding").open && !document.querySelector("#setup-card").hidden');
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /Finish setting up Code Penguin/);
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /0 of 5 steps complete/);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#setup-card button")].map(button => button.textContent)'),
+    ["Continue setup", "Getting started"]);
+  assert.equal(await evaluate('document.querySelector("#onboarding-checklist-open").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#sidebar #onboarding-checklist-open")'), null);
+  assert.equal(await evaluate('!!document.querySelector("[data-subsection=about] #onboarding-checklist-open")'), true);
+  assert.equal(await evaluate('!!document.querySelector(".brand + .workspace-integrations #integrations-open")'), true);
+  assert.equal(await evaluate('document.querySelector("#onboarding-progress-label").textContent'), "0/5");
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup skipped"))');
+
+  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Getting started").click()');
+  await until('document.querySelector("#onboarding-checklist").open');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#onboarding-checklist-body .onboarding-step-item")].map(item => ({
+    step: item.dataset.step, done: item.dataset.done, checked: item.querySelector("input").checked,
+  }))`), [
+    { step: "project", done: "false", checked: false },
+    { step: "model", done: "false", checked: false },
+    { step: "trust", done: "false", checked: false },
+    { step: "permissions", done: "false", checked: false },
+    { step: "first-message", done: "false", checked: false },
+  ]);
+  await evaluate('document.querySelector("#onboarding-step-project").focus()');
+  await uxKey(send, " ", "Space", 32);
+  await until('document.querySelector("#onboarding-step-project").checked && document.querySelector("#onboarding-checklist-body .onboarding-step-item[data-step=project]").dataset.done === "true"');
+  await until('document.querySelector("#onboarding-progress-label").textContent === "1/5"');
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /1 of 5 steps complete/);
+  await waitFor(async () => (await api("/api/onboarding")).completedSteps.includes("project"), "project step saved");
+
+  await uxKey(send, "Escape", "Escape", 27);
+  await until('!document.querySelector("#onboarding-checklist").open');
+  assert.equal(await evaluate('document.querySelector("#setup-card").hidden'), false);
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /1 of 5 steps complete/);
+
+  await evaluate('document.querySelector("#onboarding-checklist-open").click()');
+  await until('document.querySelector("#onboarding-checklist").open');
+  assert.equal(await evaluate('document.querySelector("#onboarding-step-project").checked'), true);
+  await evaluate('document.querySelector("#onboarding-checklist-dismiss").click()');
+  await until('!document.querySelector("#onboarding-checklist").open && document.querySelector("#setup-card").hidden === false');
+  assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /1 of 5 steps complete/);
+  assert.equal((await api("/api/onboarding")).dismissed, true);
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Checklist dismissed"))');
+
+  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Getting started").click()');
+  await until('document.querySelector("#onboarding-checklist").open && document.querySelector("#onboarding-step-project").checked');
+  await evaluate('document.querySelector("#onboarding-checklist-reopen").click()');
+  await until('document.querySelector("#onboarding").open && document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+  assert.equal(await evaluate('document.querySelector("#onboarding-checklist").open'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding-next").disabled'), true);
+  assert.match(await evaluate('document.querySelector("#onboarding-no-provider .state-title")?.textContent ?? ""'), /No provider configured/);
+});
+
+test("onboarding completes with keyboard only", threadBrowser, async t => {
+  const { evaluate, until, send, api } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      providers: [{ id: "profile-fixture", label: "Fixture provider", adapter: "openai",
+        baseUrl: "http://127.0.0.1:9/v1", models: ["model-a"] }],
+      defaults: { provider: "profile-fixture", model: "model-a", permissionPreset: "workspace-write" },
+    };
+    return { state, preferences: {
+      get: () => structuredClone(state), key: async () => undefined, keyStorage: () => false,
+      mcpAuthToken: async () => undefined, save: async () => {},
+    } };
+  });
+  await until('document.querySelector("#onboarding")?.open === true && document.activeElement === document.querySelector("#onboarding-body h2")');
+  await uxTabTo(send, evaluate, "#onboarding-next");
+  await uxKey(send, "Enter", "Enter", 13);
+  await until('document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');
+  await uxTabTo(send, evaluate, "#onboarding-next");
+  await uxKey(send, "Enter", "Enter", 13);
+  await until('document.querySelector("#onboarding-body h2").textContent === "Trust and permissions"');
+  await uxTabTo(send, evaluate, "#onboarding-next");
+  await uxKey(send, "Enter", "Enter", 13);
+  await until('!document.querySelector("#onboarding").open');
+  await waitFor(async () => typeof (await api("/api/onboarding")).completedAt === "string", "keyboard setup completion");
+  await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup complete"))');
+  assert.equal(await evaluate('document.querySelector("#onboarding-checklist-open").hidden'), false);
+});
+
+test("onboarding does not open while a restored run is active", threadBrowser, async t => {
+  const initScript = `
+    window.__restoredRunLists = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (path, options) => {
+      if (path === "/api/runs") {
+        window.__restoredRunLists++;
+        return Promise.resolve(Response.json({
+          limit: 3, now: Date.now(), pendingApprovals: 0,
+          runs: [{ id: "restored-1", kind: "chat", sessionId: null, projectId: "scratch", steering: null,
+            pendingApprovals: 0, canPause: true, pauseRequested: false, startedAt: Date.now() - 2000,
+            stopRequested: false, runtime: "penguin", model: { provider: "profile-fixture", model: "model-a" },
+            permissionPreset: "workspace-write", phase: "responding", guidance: { mode: "queued", pending: 0, items: [] } }],
+        }));
+      }
+      return originalFetch(path, options);
+    };`;
+  const { evaluate, until, api } = await uxOnboardingPage(t, ({ scratch }) => {
+    const state = {
+      projects: [{ id: "scratch", name: "Scratch", workspace: scratch, sources: [] }],
+      activeProjectId: "scratch",
+      providers: [{ id: "profile-fixture", label: "Fixture provider", adapter: "openai",
+        baseUrl: "http://127.0.0.1:9/v1", models: ["model-a"] }],
+      defaults: { provider: "profile-fixture", model: "model-a", permissionPreset: "workspace-write" },
+    };
+    return { state, initScript, preferences: {
+      get: () => structuredClone(state), key: async () => undefined, keyStorage: () => false,
+      mcpAuthToken: async () => undefined, save: async () => {},
+    } };
+  });
+  await until('document.querySelector("#run-count")?.textContent === "1" && document.querySelector("#new")?.disabled === false');
+  assert.equal((await api("/api/bootstrap")).firstRun, true);
+  assert.equal(await evaluate('document.querySelector("#run-cockpit-open").getAttribute("aria-label")'), "Running conversations · 1");
+  await delay(250);
+  assert.equal(await evaluate('document.querySelector("#onboarding").open'), false);
+  assert.equal(await evaluate('document.querySelector("#onboarding").hidden'), true);
+  assert.ok(await evaluate('window.__restoredRunLists >= 1'));
+});
+
+test("Integrations dockyard overview cards, status dot, MCP stepper and runtime matrix, settings summary and links use bootstrap integration status", threadBrowser, async t => {
+  const { evaluate, until, url } = await threadPage(t, async (create, { workspace, home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({
+      version: 1,
+      skills: [{ id: "fixture-guide", name: "Fixture guide", description: "Test skill", instructions: "Review changes." }],
+      hooks: [{ event: "pre_tool", command: "true" }],
+      mcpServers: {
+        docs: { transport: "http", url: "https://docs.example/mcp" },
+        unused: { transport: "stdio", command: "true", disabled: true },
+      },
+    }));
+    await create("Integrations");
+  });
+  const api = desktopApi(url);
+  let boot = await api("/api/bootstrap");
+  assert.equal(boot.integrations.mcp.total, 2);
+  assert.equal(boot.integrations.mcp.counts.active, 1);
+  assert.equal(boot.integrations.mcp.counts.off, 1);
+  assert.equal(boot.integrations.hooks.counts.active, 1);
+  const fixtureSkill = boot.integrations.skills.items.find(item => item.id === "skill:fixture-guide");
+  assert.equal(fixtureSkill?.status, "active");
+  const skillsTotal = boot.integrations.skills.total;
+  const skillsActive = boot.integrations.skills.counts.active;
+  assert.ok(skillsTotal >= 1 && skillsActive >= 1);
+  // The same attention rule the dockyard uses, kept in the test so expectations follow bootstrap data.
+  const attentionStatuses = ["needs-trust", "permission-required", "needs-setup", "unavailable"];
+  const kinds = ["mcp", "skills", "hooks", "plugins"];
+  const attentionOf = source => kinds.flatMap(kind => (source[kind].items ?? []).filter(item => attentionStatuses.includes(item.status)));
+  const overviewContexts = await evaluate(`[...document.querySelectorAll(".integrations-overview")].map(host => {
+    const cards = [...host.querySelectorAll(".integration-card")].map(card => ({
+      kind: card.dataset.integrationKind,
+      title: card.querySelector(".integration-card-title")?.textContent,
+      action: card.querySelector("[data-integration-action]")?.dataset.integrationAction,
+      ring: Boolean(card.querySelector(".status-ring")?.style.getPropertyValue("--ring")),
+      chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
+    }));
+    return { context: host.dataset.integrationContext, cards };
+  })`);
+  assert.deepEqual(overviewContexts.map(host => host.context), ["overview"]);
+  for (const host of overviewContexts) {
+    assert.deepEqual(host.cards.map(card => card.kind), kinds);
+    for (const card of host.cards) {
+      const group = boot.integrations[card.kind];
+      assert.equal(card.title, { mcp: "MCP servers", skills: "Skills", hooks: "Hooks", plugins: "Plugins" }[card.kind], `${host.context}/${card.kind}`);
+      assert.equal(card.action, card.kind);
+      assert.equal(card.ring, group.total > 0, `${host.context}/${card.kind} ring`);
+      const shown = boot.integrations.statuses.filter(status => (group.counts[status] ?? 0) > 0);
+      assert.deepEqual(card.chips.map(chip => chip.status), shown.length ? shown : ["off"], `${host.context}/${card.kind}`);
+      if (shown.length) {
+        assert.deepEqual(card.chips.map(chip => chip.label),
+          shown.map(status => `${boot.integrations.statusLabels[status]} · ${group.counts[status]}`), `${host.context}/${card.kind}`);
+      } else {
+        assert.deepEqual(card.chips.map(chip => chip.label), ["Not configured"], `${host.context}/${card.kind}`);
+      }
+    }
+  }
+  // One dockyard entry with a status dot and no counts in the navigation.
+  const dockyard = () => evaluate(`(() => {
+    const dot = q("#integration-status");
+    const entry = q('#sidebar [data-view=integrations]');
+    return { state: dot.dataset.state, text: dot.textContent, title: dot.title,
+      entry: entry.textContent, hubCounts: document.querySelectorAll("[data-integration-count]").length };
+  })()`);
+  let dock = await dockyard();
+  const expectedDot = attentionOf(boot.integrations).length ? "attention"
+    : kinds.some(kind => boot.integrations[kind].counts.active) ? "active" : "off";
+  assert.equal(dock.state, expectedDot);
+  assert.equal(dock.text, "");
+  assert.equal(dock.hubCounts, 0);
+  assert.ok(!/\d/.test(dock.entry), "the dockyard entry carries no counts");
+
+  await evaluate('q("[data-view=skills]").click()');
+  await until('q("[data-skill=fixture-guide] [role=switch]")?.getAttribute("aria-checked") === "true"');
+  await evaluate('q("[data-skill=fixture-guide] [role=switch]").click()');
+  await until('q("[data-skill=fixture-guide] .status-chip")?.dataset.status === "off"');
+  await waitFor(async () => {
+    const fresh = await api("/api/bootstrap");
+    return fresh.integrations.skills.counts.active === skillsActive - 1 && fresh.integrations.skills.counts.off === 1;
+  }, "skill integration count update");
+  boot = await api("/api/bootstrap");
+  await until(`[...document.querySelectorAll('.integration-card[data-integration-kind="skills"] .status-chip')].some(chip => chip.dataset.status === "off")`);
+  dock = await dockyard();
+  assert.equal(dock.state, expectedDot);
+  const skillCard = await evaluate(`(() => {
+    const card = document.querySelector('.integrations-overview[data-integration-context="overview"] .integration-card[data-integration-kind="skills"]');
+    return { chips: [...card.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })) };
+  })()`);
+  assert.ok(skillCard.chips.some(chip => chip.status === "off" && chip.label === "Off · 1"));
+
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('q(\'#servers [data-server="docs"] .mcp-stepper\') && q(\'#servers [data-server="unused"] .mcp-stepper\')');
+  const steppers = await evaluate(`Object.fromEntries([...document.querySelectorAll("#servers .mcp-server-row")].map(row => [row.dataset.server, {
+    label: row.querySelector(".mcp-stepper").getAttribute("aria-label"),
+    steps: [...row.querySelectorAll(".mcp-stepper .mcp-step")].map(step => ({
+      step: step.dataset.step, status: step.dataset.status, label: step.querySelector(".mcp-step-label").textContent,
+      chip: step.querySelector(".status-chip").dataset.status,
+    })),
+  }]))`);
+  assert.deepEqual(Object.keys(steppers).sort(), ["docs", "unused"]);
+  for (const server of ["docs", "unused"]) {
+    assert.equal(steppers[server].label, server + " availability");
+    assert.deepEqual(steppers[server].steps.map(step => step.step), ["server", "project", "runtime"]);
+    assert.ok(steppers[server].steps.every(step => step.chip === step.status));
+  }
+  assert.deepEqual(steppers.docs.steps.map(step => step.status), ["active", "active", "active"]);
+  assert.equal(steppers.docs.steps[0].label, "Server (penguin.json)");
+  assert.equal(steppers.docs.steps[1].label, "Active in this project");
+  assert.match(steppers.docs.steps[2].label, /^Available in runtime /);
+  assert.deepEqual(steppers.unused.steps.map(step => step.status), ["off", "off", "off"]);
+  // Every runtime the server knows gets a row, with the reason when it is not available.
+  const matrix = await evaluate(`(() => {
+    const node = q('#servers [data-server="docs"] .runtime-matrix');
+    if (!node) return null;
+    return { summary: node.querySelector("summary").textContent,
+      caption: node.querySelector("caption").textContent,
+      rows: [...node.querySelectorAll("tbody tr")].map(row => ({
+        runtime: row.dataset.runtime, name: row.querySelector("th").textContent.trim(),
+        status: row.querySelector(".status-chip")?.dataset.status,
+        detail: row.lastElementChild.textContent,
+      })) };
+  })()`);
+  assert.ok(matrix, "runtime matrix is shown for the MCP server");
+  assert.equal(matrix.summary, "Runtime availability");
+  assert.equal(matrix.caption, "docs in each runtime");
+  const runtimes = (await api("/api/runtimes")).descriptors.map(({ id }) => id);
+  assert.ok(matrix.rows.length >= 1);
+  const positions = matrix.rows.map(row => runtimes.indexOf(row.runtime));
+  assert.ok(positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1])),
+    "runtime matrix follows the runtime order");
+  for (const row of matrix.rows) {
+    assert.ok(row.name.length > 0, row.runtime);
+    assert.ok(row.status.length > 0, row.runtime);
+    assert.ok(row.detail.length > 0, row.runtime + " reason");
+  }
+
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=integrations]").click()');
+  await until('!q("#settings").hidden && !q(\'[data-settings-panel="integrations"]\').hidden');
+  const attention = attentionOf(boot.integrations);
+  assert.equal(await evaluate('q("#settings-integrations-summary").textContent'),
+    attention.length ? "Some integrations need an action before they can be used." : "Configured integrations are ready.");
+  const meta = await evaluate(`Object.fromEntries([...document.querySelectorAll("[data-settings-integration]")].map(host => [
+    host.dataset.settingsIntegration, [...host.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
+  ]))`);
+  assert.deepEqual(meta.mcp, [{ status: "active", label: "Active" }]);
+  // This test switched off its only skill above.
+  assert.deepEqual(meta.skills, [{ status: "off", label: "Off" }]);
+  assert.deepEqual(meta.hooks, [{ status: "active", label: "Active" }]);
+  assert.deepEqual(meta.plugins, [{ status: "off", label: "Not configured" }]);
+  for (const view of ["mcp", "skills", "hooks", "plugins"]) {
+    await evaluate('q("[data-view=settings]").click(); q("[data-settings=integrations]").click()');
+    await until('!q("#settings").hidden && !q(\'[data-settings-panel="integrations"]\').hidden');
+    await evaluate(`q('#settings-integrations [data-open-view="${view}"]').click()`);
+    await until(`!q("#${view}").hidden && location.hash === "#${view}"`);
+    assert.equal(await evaluate(`q('#integration-hub [data-view="${view}"]').getAttribute("aria-current")`), "page");
+  }
+});
+
+test("shared state panels cover chat, workbench files, plugins, MCP and skills empty loading and error states", threadBrowser, async t => {
+  const initScript = `
+    window.__uxRoutes = {};
+    window.__uxPending = {};
+    const __uxFetch = window.fetch.bind(window);
+    window.fetch = (path, options) => {
+      const url = typeof path === "string" ? path : path?.url ?? "";
+      const pathname = url.split("?")[0];
+      if (sessionStorage.getItem("uxFailBoot") === "1" && pathname === "/api/bootstrap") {
+        sessionStorage.removeItem("uxFailBoot");
+        return Promise.reject(new TypeError("Fixture boot failure"));
+      }
+      const queue = window.__uxRoutes[pathname];
+      if (Array.isArray(queue) && queue.length) {
+        const entry = queue.shift();
+        if (entry === "pending") return new Promise((resolve, reject) => { window.__uxPending[pathname] = { resolve, reject }; });
+        if (entry && typeof entry.status === "number") {
+          return Promise.resolve(new Response(JSON.stringify(entry.body ?? { error: "Fixture failure" }),
+            { status: entry.status, headers: { "Content-Type": "application/json" } }));
+        }
+        return Promise.resolve(Response.json(entry));
+      }
+      return __uxFetch(path, options);
+    };`;
+  const { evaluate, until, send, url } = await threadPage(t, async create => { await create("Panels"); }, {
+    get: () => ({}), key: async () => undefined, keyStorage: () => false, mcpAuthToken: async () => undefined, save: async () => {},
+  }, initScript + `
+    window.q = selector => document.querySelector(selector);
+    window.__statePanel = selector => {
+      const panel = q(selector);
+      return panel ? { state: panel.dataset.state, role: panel.getAttribute("role"), busy: panel.getAttribute("aria-busy"),
+        title: panel.querySelector(".state-title")?.textContent, text: panel.querySelector(".state-text")?.textContent,
+        action: panel.querySelector(".state-action")?.textContent } : null;
+    };`);
+  const api = desktopApi(url);
+  const boot = await api("/api/bootstrap");
+  const projectId = boot.projectId;
+
+  // Chat: empty conversation, shared model setup state panel and provider/model setup CTAs.
+  assert.ok(await evaluate('!q("#empty").hidden && q("#empty").dataset.state === "empty"'));
+  const banner = await evaluate('({ hidden: q("#model-setup-banner").hidden, panel: q("#model-setup-banner").classList.contains("state-panel"), ...__statePanel("#model-setup-banner") })');
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.panel, true);
+  assert.equal(banner.state, "empty");
+  assert.equal(banner.title, "No model is configured yet.");
+  assert.equal(await evaluate('q("#empty-setup-model").hidden'), false);
+  assert.equal(await evaluate('q("#empty-start-chat").hidden'), true);
+  for (const selector of ["#empty-setup-model", "#composer-setup-model", "#picker-setup-provider"]) {
+    assert.equal(await evaluate(`q(${JSON.stringify(selector)})?.disabled`), false, selector);
+    await evaluate(`q(${JSON.stringify(selector)}).click()`);
+    await until('q("#dialog").open && q("#dialog-title").textContent === "Add provider"');
+    await evaluate('q("#cancel").click()');
+    await until('!q("#dialog").open');
+  }
+
+  // Workbench files: loading -> error -> retry -> empty folder.
+  await evaluate('window.__uxRoutes["/api/workspace/tree"] = ["pending"]');
+  await evaluate('q("#workbench-toggle").click()');
+  await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "loading"');
+  assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
+    { state: "loading", role: "status", busy: "true", title: "Loading…" });
+  await evaluate(`window.__uxPending["/api/workspace/tree"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load", text: "Fixture failure", action: "Retry" });
+  await evaluate(`window.__uxRoutes["/api/workspace/tree"] = [{ projectId: ${JSON.stringify(projectId)}, path: "", depth: 1,
+    entries: [], truncated: false, limits: { maxDepth: 4, maxEntries: 2000 } }]`);
+  await evaluate('q("#panel-files .wb-list .state-panel .state-action").click()');
+  await until('__statePanel("#panel-files .wb-list .state-panel")?.state === "empty"');
+  assert.deepEqual(await evaluate('__statePanel("#panel-files .wb-list .state-panel")'),
+    { state: "empty", role: null, busy: null, title: "Empty folder", text: "This folder has no files or subfolders.", action: "Refresh" });
+
+  // Plugins: installed empty, catalog loading -> error -> empty.
+  await evaluate('q("[data-view=plugins]").click()');
+  await until('__statePanel("#plugins-empty")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#plugins-empty").title'), "No plugins installed");
+  await evaluate('window.__uxRoutes["/api/plugins/catalog"] = ["pending"]');
+  await evaluate('q("#plugins-catalog-tab").click()');
+  await until('__statePanel("#plugin-catalog-list .state-panel")?.state === "loading"');
+  assert.equal(await evaluate('__statePanel("#plugin-catalog-list .state-panel").role'), "status");
+  await evaluate(`window.__uxPending["/api/plugins/catalog"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#plugin-catalog-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#plugin-catalog-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load plugins", text: "Fixture failure", action: "Retry" });
+  await evaluate('window.__uxRoutes["/api/plugins/catalog"] = [{ version: 1, categories: [], entries: [] }]');
+  await evaluate('q("#plugin-catalog-list .state-panel .state-action").click()');
+  await until('__statePanel("#plugin-catalog-list .state-panel")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#plugin-catalog-list .state-panel").title'), "No matching plugins");
+
+  // MCP: configured empty, catalog loading -> error -> empty.
+  await evaluate('q("[data-view=mcp]").click()');
+  await until('__statePanel("#mcp-empty")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#mcp-empty").title'), "No MCP servers configured");
+  await evaluate('window.__uxRoutes["/api/mcp/catalog"] = ["pending"]');
+  await evaluate('q("#mcp-catalog-tab").click()');
+  await until('__statePanel("#mcp-catalog-list .state-panel")?.state === "loading"');
+  assert.equal(await evaluate('__statePanel("#mcp-catalog-list .state-panel").role'), "status");
+  await evaluate(`window.__uxPending["/api/mcp/catalog"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#mcp-catalog-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#mcp-catalog-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load the MCP catalog", text: "Fixture failure", action: "Retry" });
+  await evaluate('window.__uxRoutes["/api/mcp/catalog"] = [{ categories: [], entries: [] }]');
+  await evaluate('q("#mcp-catalog-list .state-panel .state-action").click()');
+  await until('__statePanel("#mcp-catalog-list .state-panel")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#mcp-catalog-list .state-panel").title'), "No matching MCP servers");
+
+  // Skills: loading -> error -> empty.
+  await evaluate('window.__uxRoutes["/api/skills"] = ["pending"]');
+  await evaluate('q("[data-view=skills]").click()');
+  await until('__statePanel("#skills-list .state-panel")?.state === "loading"');
+  assert.equal(await evaluate('__statePanel("#skills-list .state-panel").role'), "status");
+  await evaluate(`window.__uxPending["/api/skills"].resolve(new Response(JSON.stringify({ error: "Fixture failure" }),
+    { status: 500, headers: { "Content-Type": "application/json" } }))`);
+  await until('__statePanel("#skills-list .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#skills-list .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not load skills", text: "Fixture failure", action: "Retry" });
+  await evaluate('window.__uxRoutes["/api/skills"] = [{ version: 1, skills: [], limits: {} }]');
+  await evaluate('q("#skills-list .state-panel .state-action").click()');
+  await until('q("#skills-empty").hidden === false && __statePanel("#skills-empty .state-panel")?.state === "empty"');
+  assert.equal(await evaluate('__statePanel("#skills-empty .state-panel").title'), "No skills available");
+
+  // Chat boot failure renders the shared error state panel in the chat view.
+  await evaluate('sessionStorage.setItem("uxFailBoot", "1")');
+  await send("Page.reload");
+  await until('q("#boot-state") && !q("#boot-state").hidden && __statePanel("#boot-state .state-panel")?.state === "error"');
+  assert.deepEqual(await evaluate('__statePanel("#boot-state .state-panel")'),
+    { state: "error", role: "alert", busy: null, title: "Could not connect to the local server",
+      text: "Fixture boot failure", action: "Retry" });
+  assert.equal(await evaluate('q("#empty").hidden'), true);
+});
+
+test("transcript detail cycles through Normal, Thinking and Verbose and persists the level", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Detail levels");
+    const stamp = n => `2026-01-02T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Explain", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(1),
+      reasoning: "**Because** it matters.", tool_calls: [{ id: "cmd", name: "bash", args: { command: "false" } }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: JSON.stringify({ exitCode: 0, stdout: "ok" }),
+      tool_call_id: "cmd", timestamp: stamp(2) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Done.", timestamp: stamp(3) });
+  });
+  const state = () => evaluate(`(() => ({
+    level: q("#transcript-detail strong").textContent,
+    label: q("#transcript-detail").getAttribute("aria-label"),
+    reasoning: q(".reasoning").open,
+    group: q(".tool-group").open,
+    tool: q(".tool-status").open,
+    saved: localStorage.getItem("penguin.transcriptDetail"),
+    toasts: [...document.querySelectorAll("#toasts [data-transcript]")].map(node => node.textContent),
+    toastCount: document.querySelectorAll("#toasts .toast").length,
+  }))()`);
+  await evaluate('q(".session").click()');
+  await until('q(".tool-status") && q(".reasoning")');
+  assert.deepEqual(await state(), {
+    level: "Normal", label: "Transcript Normal. Switch to Thinking", reasoning: false, group: false, tool: false,
+    saved: null, toasts: [], toastCount: 0,
+  });
+  await evaluate('q("#chat-actions").open = true; q("#transcript-detail").click(); q("#chat-actions").open = false');
+  await until('q("#transcript-detail strong").textContent === "Thinking"');
+  assert.deepEqual(await state(), {
+    level: "Thinking", label: "Transcript Thinking. Switch to Verbose", reasoning: true, group: true, tool: false,
+    saved: "Thinking", toasts: ["Transcript · Thinking"], toastCount: 1,
+  });
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "L", code: "KeyL", windowsVirtualKeyCode: 76, modifiers: 10 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "L", code: "KeyL", windowsVirtualKeyCode: 76, modifiers: 10 });
+  await until('q("#transcript-detail strong").textContent === "Verbose"');
+  assert.deepEqual(await state(), {
+    level: "Verbose", label: "Transcript Verbose. Switch to Normal", reasoning: true, group: true, tool: true,
+    saved: "Verbose", toasts: ["Transcript · Verbose"], toastCount: 1,
+  });
+  await evaluate("window.beforeReload = true");
+  await send("Page.reload");
+  await until('!window.beforeReload && document.querySelector(".session") && !document.querySelector("#new").disabled');
+  await evaluate('window.q = selector => document.querySelector(selector); void 0');
+  assert.equal(await evaluate('q("#transcript-detail strong").textContent'), "Verbose");
+  await evaluate('q(".session").click()');
+  await until('q(".tool-status") && q(".reasoning")');
+  assert.deepEqual(await state(), {
+    level: "Verbose", label: "Transcript Verbose. Switch to Normal", reasoning: true, group: true, tool: true,
+    saved: "Verbose", toasts: [], toastCount: 0,
+  });
+  await evaluate('q("#transcript-detail").click()');
+  await until('q("#transcript-detail strong").textContent === "Normal"');
+  assert.ok(await evaluate(`!q(".reasoning").open && !q(".tool-group").open && !q(".tool-status").open &&
+    localStorage.getItem("penguin.transcriptDetail") === "Normal" &&
+    document.querySelectorAll("#toasts [data-transcript]").length === 1 &&
+    q("#toasts [data-transcript]").textContent === "Transcript · Normal"`));
+});
+
+test("tool cards track lifecycle, elapsed time and separate stdout from stderr", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Live tools"); });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Live tools"');
+  await evaluate(`const original = window.fetch;
+    window.fetch = (path, opts) => {
+      if (path !== "/api/run") return original(path, opts);
+      return new Response(new ReadableStream({ start(c) {
+        window.emit = (type, data) => c.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        window.finish = () => { emit("finished", { code: 0 }); c.close(); };
+        emit("started", { id: "run-tools" });
+        emit("turn_start", { turnId: "s:0", cause: "prompt" });
+        emit("message", { turnId: "s:0", role: "user", content: "Run tools" });
+        emit("message_start", { turnId: "s:0", responseId: "r1" });
+      } }));
+    };
+    q("#prompt").value = "Run tools";
+    q("#prompt").dispatchEvent(new Event("input")); void 0`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q(".pending-stage")');
+  await evaluate(`const calls = [
+      { id: "ok", name: "bash", args: { command: "npm test" } },
+      { id: "fail", name: "bash", args: { command: "false" } },
+      { id: "stop", name: "bash", args: { command: "sleep 1" } },
+    ];
+    emit("message", { turnId: "s:0", role: "assistant", responseId: "r1", content: "Running", toolCalls: calls })`);
+  await until('document.querySelectorAll(".tool-status").length === 3');
+  const state = id => evaluate(`(() => {
+    const row = q('[data-call-id="${id}"]');
+    const elapsed = row.querySelector(".tool-elapsed");
+    const card = row.querySelector(".test-card");
+    return {
+      state: row.dataset.state, lifecycle: row.dataset.lifecycle, text: row.querySelector(".tool-state").textContent,
+      elapsed: elapsed.textContent, ticking: "startedAt" in elapsed.dataset,
+      streams: [...row.querySelectorAll(".tool-output [data-stream]")].map(node => [node.dataset.stream, node.textContent]),
+      tests: row.querySelector(".test-summary").textContent,
+      card: card?.dataset.result ?? null, cardTitle: card?.querySelector("strong")?.textContent ?? null,
+      cardNumbers: card?.querySelector("span")?.textContent ?? null,
+      cardDuration: card?.querySelector("small")?.textContent ?? null,
+    };
+  })()`);
+  const pending = { state: "queued", lifecycle: "pending", text: "Queued", elapsed: "", ticking: false,
+    streams: [], tests: "", card: null, cardTitle: null, cardNumbers: null, cardDuration: null };
+  for (const id of ["ok", "fail", "stop"]) assert.deepEqual(await state(id), pending, id);
+  await evaluate('emit("tool_start", { turnId: "s:0", id: "ok", name: "bash", args: { command: "npm test" } })');
+  await until('q(\'[data-call-id="ok"]\').dataset.lifecycle === "running"');
+  let ok = await state("ok");
+  assert.equal(ok.state, "running");
+  assert.equal(ok.ticking, true);
+  assert.match(ok.elapsed, /^\d+ ms$/);
+  await waitFor(async () => (await state("ok")).elapsed !== "0 ms", "running tool elapsed timer");
+  assert.ok(await evaluate('q(\'[data-call-id="ok"] .tool-elapsed\').dataset.startedAt'));
+  await evaluate(`emit("tool_end", { turnId: "s:0", id: "ok", tool: "bash", display: {
+      title: "Bash", summary: "Ran tests", status: "completed", category: "command", command: "npm test",
+      exitCode: 0, durationMs: 2500,
+      stdout: "ℹ tests 1\\nℹ pass 1\\nℹ fail 0\\nℹ duration_ms 1200\\n",
+      stderr: "warning: deprecation\\n",
+    } })`);
+  await until('q(\'[data-call-id="ok"]\').dataset.lifecycle === "success"');
+  ok = await state("ok");
+  assert.deepEqual(ok, {
+    state: "completed", lifecycle: "success", text: "Completed · exit 0", elapsed: "2.5 s", ticking: false,
+    streams: [["stdout", "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ duration_ms 1200\n"], ["stderr", "warning: deprecation\n"]],
+    tests: "1 passed · 0 failed", card: "passed", cardTitle: "Tests passed",
+    cardNumbers: "1 passed · 0 failed", cardDuration: "1.2 s",
+  });
+  assert.ok(await evaluate(`!q('[data-call-id="ok"]').innerText.includes("warning: deprecation")`));
+  await evaluate('emit("tool_start", { turnId: "s:0", id: "fail", name: "bash", args: { command: "false" } })');
+  await until('q(\'[data-call-id="fail"]\').dataset.lifecycle === "running"');
+  await evaluate('emit("tool_end", { turnId: "s:0", id: "fail", tool: "bash", result: { exitCode: 1, stdout: "partial out\\n", stderr: "boom\\n" } })');
+  await until('q(\'[data-call-id="fail"]\').dataset.lifecycle === "error"');
+  const fail = await state("fail");
+  assert.equal(fail.state, "failed");
+  assert.equal(fail.text, "Failed · exit 1");
+  assert.equal(fail.ticking, false);
+  assert.match(fail.elapsed, /^\d+ ms$|^\d+\.\d s$/);
+  assert.deepEqual(fail.streams, [["stdout", "partial out\n"], ["stderr", "boom\n"]]);
+  assert.equal(fail.card, null);
+  await evaluate('emit("tool_start", { turnId: "s:0", id: "stop", name: "bash", args: { command: "sleep 1" } })');
+  await until('q(\'[data-call-id="stop"]\').dataset.lifecycle === "running"');
+  await evaluate('emit("tool_end", { turnId: "s:0", id: "stop", tool: "bash", result: { exitCode: 130 } })');
+  await until('q(\'[data-call-id="stop"]\').dataset.lifecycle === "cancelled"');
+  const stop = await state("stop");
+  assert.equal(stop.state, "stopped");
+  assert.equal(stop.text, "Stopped · exit 130");
+  await evaluate("finish()");
+});
+
+test("test summary cards recognize node:test, Vitest, Jest, pytest, cargo, Bun, Mocha and Playwright output", threadBrowser, async t => {
+  const runners = [
+    { id: "node", exitCode: 1, stdout: "ℹ tests 4\nℹ pass 2\nℹ fail 1\nℹ skipped 1\nℹ duration_ms 1234\n",
+      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "1.2 s" },
+    { id: "vitest", exitCode: 0, stdout: " Test Files  1 passed (1)\n      Tests  3 passed | 1 skipped (4)\n   Duration  1.50s (transform 10ms, setup 0ms)\n",
+      result: "passed", title: "Tests passed", numbers: "3 passed · 0 failed · 1 skipped", duration: "1.5 s" },
+    { id: "jest", exitCode: 1, stdout: "Tests:       1 failed, 2 passed, 1 skipped, 3 total\nTime:        0.75 s\n",
+      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "750 ms" },
+    { id: "pytest", exitCode: 1, stdout: "===== 2 failed, 5 passed, 1 skipped in 3.20s =====\n",
+      result: "failed", title: "Tests failed", numbers: "5 passed · 2 failed · 1 skipped", duration: "3.2 s" },
+    { id: "cargo", exitCode: 1, stdout: "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.50s\n" +
+      "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
+      result: "failed", title: "Tests failed", numbers: "3 passed · 2 failed · 1 skipped", duration: "750 ms" },
+    { id: "bun", exitCode: 1, stdout: " 4 pass\n 1 fail\n 2 skip\n",
+      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: null },
+    { id: "mocha", exitCode: 1, stdout: "  4 passing (1.5s)\n  1 failing\n  2 pending\n",
+      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: "1.5 s" },
+    { id: "playwright", exitCode: 1, stdout: "  6 passed (2.5m)\n  1 failed\n  1 skipped\n",
+      result: "failed", title: "Tests failed", numbers: "6 passed · 1 failed · 1 skipped", duration: "2m 30s" },
+  ];
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Test runners");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Run all suites" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "",
+      tool_calls: runners.map(runner => ({ id: runner.id, name: "bash", args: { command: "run " + runner.id } })) });
+    for (const runner of runners) {
+      await appendSessionEvent(session, { type: "tool", role: "tool", tool_call_id: runner.id,
+        content: JSON.stringify({ exitCode: runner.exitCode, stdout: runner.stdout }) });
+    }
+  });
+  await evaluate('q(".session").click()');
+  await until(`document.querySelectorAll(".test-card").length === ${runners.length}`);
+  for (const runner of runners) {
+    const card = await evaluate(`(() => {
+      const row = q('[data-call-id="${runner.id}"]');
+      const card = row.querySelector(".test-card");
+      return { result: card.dataset.result, title: card.querySelector("strong").textContent,
+        numbers: card.querySelector("span").textContent, duration: card.querySelector("small")?.textContent ?? null,
+        summary: row.querySelector(".test-summary").textContent };
+    })()`);
+    assert.deepEqual(card, { result: runner.result, title: runner.title, numbers: runner.numbers,
+      duration: runner.duration, summary: runner.numbers }, runner.id);
+  }
+});
+
+test("turn summaries expand to tool activity and turn diffs review with Keep, Undo and Open in Diffs", threadBrowser, async t => {
+  let sessionId;
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Reviewed turn");
+    sessionId = session.id;
+    const stamp = n => `2026-01-03T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Update app", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(1),
+      reasoning: "Check the change.", tool_calls: [
+        { id: "edit", name: "editFile", args: { path: "src/app.js" } },
+        { id: "cmd", name: "bash", args: { command: "npm test" } },
+      ] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit", timestamp: stamp(2),
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: "src/app.js", status: "modified", patch: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "tool", role: "tool", tool_call_id: "cmd", timestamp: stamp(3),
+      content: JSON.stringify({ exitCode: 0, stdout: "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ duration_ms 1200\n" }) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Updated.", timestamp: "2026-01-03T12:00:05.500Z" });
+  });
+  const checkpointId = "cp-turn01-111111111111";
+  const checkpoint = {
+    id: checkpointId, sessionId, turnId: `${sessionId}:0`, eventIndex: 0,
+    createdAt: "2026-01-03T12:00:06.000Z",
+    files: [
+      { path: "src/app.js", status: "modified", additions: 1, deletions: 1, restorable: true },
+      { path: "assets/big.bin", status: "added", additions: 0, deletions: 0, binary: true, restorable: false, reason: "too_large" },
+    ],
+    totals: { files: 2, additions: 1, deletions: 1 },
+  };
+  const detail = { checkpoint, files: [
+    { ...checkpoint.files[0], diff: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n" },
+    { ...checkpoint.files[1], diff: "[no diff: binary file]\n", omitted: "binary" },
+  ] };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.cpRequests = [];
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      if (url === "/api/sessions/${sessionId}/checkpoints" && method === "GET") {
+        window.cpRequests.push(["list"]);
+        return Response.json({ checkpoints: ${JSON.stringify([checkpoint])} });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") {
+        window.cpRequests.push(["detail", decodeURIComponent(detailMatch[1])]);
+        return Response.json(${JSON.stringify(detail)});
+      }
+      const restoreMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)\\/restore$/);
+      if (restoreMatch && method === "POST") {
+        const body = JSON.parse(opts.body);
+        window.cpRequests.push(["restore", decodeURIComponent(restoreMatch[1]), body]);
+        return Response.json({ restored: body.paths ?? [], skipped: [] });
+      }
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate('q(".session").click()');
+  await until('q(".turn-summary") && q(\'.review-file[data-path="src/app.js"] .undo-change:not(:disabled)\')');
+  assert.equal(await evaluate('q(".turn-summary > summary > span").textContent'),
+    "1 command · 2 files changed +1 −1 · 5.5 s");
+  assert.equal(await evaluate('q(".turn-summary").open'), false);
+  await evaluate('q(".turn-summary > summary").click()');
+  await until('q(".turn-summary").open && document.querySelectorAll(".turn-activity button").length === 2');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".turn-activity button")].map(button => [button.textContent, button.dataset.lifecycle])`),
+    [["Edited src/app.js · 1 file · Completed", "success"], ["Ran npm test · Completed · exit 0", "success"]]);
+  await evaluate('document.querySelectorAll(".turn-activity button")[1].click()');
+  assert.ok(await evaluate(`q('[data-call-id="cmd"]').open && q(".tool-group").open &&
+    document.activeElement === q('[data-call-id="cmd"] > summary')`));
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".turn-changes .review-file")].map(node => node.dataset.path)'),
+    ["src/app.js", "assets/big.bin"]);
+  const actions = await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const binary = q('.review-file[data-path="assets/big.bin"]');
+    return {
+      keep: file.querySelector(".keep-change").textContent,
+      keepPressed: file.querySelector(".keep-change").getAttribute("aria-pressed"),
+      undoDisabled: file.querySelector(".undo-change").disabled,
+      openDiff: Boolean(file.querySelector(".open-turn-diff")),
+      binaryUndo: binary.querySelector(".undo-change").disabled,
+      binaryUndoTitle: binary.querySelector(".undo-change").title,
+      binaryNote: binary.querySelector(".review-actions small")?.textContent ?? "",
+      binaryStatus: binary.querySelector("summary small")?.textContent ?? "",
+    };
+  })()`);
+  assert.deepEqual(actions, {
+    keep: "Keep", keepPressed: "false", undoDisabled: false, openDiff: true,
+    binaryUndo: true, binaryUndoTitle: "Cannot undo · too large to save",
+    binaryNote: "Cannot undo · too large to save", binaryStatus: "added",
+  });
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .keep-change\').click()');
+  assert.deepEqual(await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const keep = file.querySelector(".keep-change");
+    return [keep.textContent, keep.getAttribute("aria-pressed"), file.querySelector(".review-state").textContent,
+      file.querySelector("summary").classList.contains("kept")];
+  })()`), ["Kept", "true", "Kept", true]);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .keep-change\').click()');
+  assert.deepEqual(await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const keep = file.querySelector(".keep-change");
+    return [keep.textContent, keep.getAttribute("aria-pressed"), file.querySelector(".review-state").textContent,
+      file.querySelector("summary").classList.contains("kept")];
+  })()`), ["Keep", "false", "", false]);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] > summary\').click()');
+  await until('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\')');
+  const patch = await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\').textContent');
+  assert.match(patch, /-old/);
+  assert.match(patch, /\+new/);
+  assert.ok(await evaluate('cpRequests.some(request => request[0] === "detail" && request[1] === "cp-turn01-111111111111")'));
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .open-turn-diff\').click()');
+  await until('!q("#workbench").hidden && !q("#panel-diffs").hidden && q("#panel-diffs .wb-patch")?.textContent.includes("+new")');
+  assert.match(await evaluate('q("#panel-diffs .wb-path").textContent'), /^Turn diff · src\/app\.js/);
+  await evaluate('q("#workbench-close").click()');
+  await until('q("#workbench").hidden');
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .undo-change\').click()');
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog-title").textContent'), "Restore files from before this turn?");
+  assert.equal(await evaluate('q("#confirm").textContent'), "Restore file");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".restore-paths li")].map(item => [item.firstChild.textContent, item.querySelector("small").textContent])'),
+    [["src/app.js", "Will be reverted"]]);
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && q(\'.review-file[data-path="src/app.js"] .undo-change\').textContent === "Undone"');
+  assert.deepEqual(await evaluate(`(() => {
+    const file = q('.review-file[data-path="src/app.js"]');
+    const feedback = q(".turn-summary .review-feedback");
+    return {
+      undoDisabled: file.querySelector(".undo-change").disabled,
+      undoTitle: file.querySelector(".undo-change").title,
+      keepDisabled: file.querySelector(".keep-change").disabled,
+      state: file.querySelector(".review-state").textContent,
+      undone: file.querySelector("summary").classList.contains("undone"),
+      feedback: feedback.textContent,
+      severity: feedback.dataset.severity,
+      restore: cpRequests.filter(request => request[0] === "restore").at(-1)[2],
+    };
+  })()`), {
+    undoDisabled: true, undoTitle: "This file is back to how it was before the turn", keepDisabled: true,
+    state: "Undone", undone: true, feedback: "Restored src/app.js", severity: "success",
+    restore: { paths: ["src/app.js"], confirm: true },
+  });
+});
+
+test("checkpoint history lists turns, selects files, shows nested diffs and reports skipped restore reasons", threadBrowser, async t => {
+  let sessionId;
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Checkpoint history");
+    sessionId = session.id;
+    const stamp = n => `2026-01-04T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "First edit", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(1),
+      tool_calls: [{ id: "e1", name: "editFile", args: { path: "a.txt" } }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "e1", timestamp: stamp(2),
+      changes: { version: 1, tool: "editFile", toolCallId: "e1", omittedFiles: 0, files: [
+        { path: "a.txt", status: "modified", patch: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Second edit", timestamp: stamp(3) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "", timestamp: stamp(4),
+      tool_calls: [{ id: "e2", name: "editFile", args: { path: "b.txt" } }] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "e2", timestamp: stamp(5),
+      changes: { version: 1, tool: "editFile", toolCallId: "e2", omittedFiles: 0, files: [
+        { path: "b.txt", status: "modified", patch: "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n-old\n+new one\n+new two\n",
+          additions: 2, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "All set.", timestamp: stamp(6) });
+  });
+  const firstId = "cp-first1-aaaaaaaaaaaa";
+  const secondId = "cp-second-bbbbbbbbbbbb";
+  const first = {
+    id: firstId, sessionId, turnId: `${sessionId}:0`, eventIndex: 0, createdAt: "2026-01-04T12:00:02.000Z", superseded: true,
+    files: [{ path: "a.txt", status: "modified", additions: 1, deletions: 1, restorable: true }],
+    totals: { files: 1, additions: 1, deletions: 1 },
+  };
+  const second = {
+    id: secondId, sessionId, turnId: `${sessionId}:3`, eventIndex: 3, createdAt: "2026-01-04T12:00:06.000Z",
+    files: [
+      { path: "b.txt", status: "modified", additions: 2, deletions: 1, restorable: true },
+      { path: "c.txt", status: "added", additions: 1, deletions: 0, restorable: true },
+      { path: "big.bin", status: "added", additions: 0, deletions: 0, binary: true, restorable: false, reason: "too_large" },
+    ],
+    totals: { files: 3, additions: 3, deletions: 1 },
+  };
+  const details = {
+    [firstId]: { checkpoint: first, files: [
+      { ...first.files[0], diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n" },
+    ] },
+    [secondId]: { checkpoint: second, files: [
+      { ...second.files[0], diff: "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n-old\n+new one\n+new two\n" },
+      { ...second.files[1], diff: "--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+created\n" },
+      { ...second.files[2], diff: "[no diff: binary file]\n", omitted: "binary" },
+    ] },
+  };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.cpRequests = [];
+    window.cpRestoreQueue = [
+      { status: 200, body: { restored: ["b.txt"], skipped: [{ path: "c.txt", reason: "changed_since" }] } },
+    ];
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      if (url === "/api/sessions/${sessionId}/checkpoints" && method === "GET") {
+        window.cpRequests.push(["list"]);
+        return Response.json({ checkpoints: ${JSON.stringify([first, second])} });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") {
+        const id = decodeURIComponent(detailMatch[1]);
+        window.cpRequests.push(["detail", id]);
+        return Response.json(${JSON.stringify(details)}[id]);
+      }
+      const restoreMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)\\/restore$/);
+      if (restoreMatch && method === "POST") {
+        const body = JSON.parse(opts.body);
+        window.cpRequests.push(["restore", decodeURIComponent(restoreMatch[1]), body]);
+        const next = window.cpRestoreQueue.shift() ?? { status: 200, body: { restored: body.paths ?? [], skipped: [] } };
+        return Response.json(next.body, { status: next.status });
+      }
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate('q(".session").click()');
+  await until('!q("#activity-toggle").hidden && document.querySelectorAll("#checkpoint-history .checkpoint").length === 2');
+  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#activity-panel").hidden && !q("#checkpoint-history").hidden');
+  await evaluate('q("#checkpoint-history > summary").click()');
+  await until('q("#checkpoint-history").open');
+  assert.equal(await evaluate('q("#checkpoint-history > summary small").textContent'), "2");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#checkpoint-history .checkpoint")].map(node => node.dataset.checkpointId)'),
+    [secondId, firstId]);
+  const headings = await evaluate(`[...document.querySelectorAll("#checkpoint-history .checkpoint")].map(node => ({
+    title: node.querySelector("summary strong").textContent,
+    meta: node.querySelector("summary small").textContent,
+  }))`);
+  assert.equal(headings[0].title, "Second edit");
+  assert.match(headings[0].meta, /3 files changed \+3 −1/);
+  assert.match(headings[1].meta, /Message edited since/);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] > summary').click()`);
+  await until(`document.querySelectorAll('.checkpoint[data-checkpoint-id="${secondId}"] .checkpoint-file').length === 3`);
+  assert.deepEqual(await evaluate(`[...q('.checkpoint[data-checkpoint-id="${secondId}"]').querySelectorAll(".checkpoint-file")].map(row => ({
+    path: row.querySelector(".review-file").dataset.path,
+    disabled: row.querySelector("input").disabled,
+    title: row.querySelector("input").title,
+    state: row.querySelector(".review-state")?.textContent ?? "",
+  }))`), [
+    { path: "b.txt", disabled: false, title: "", state: "" },
+    { path: "c.txt", disabled: false, title: "", state: "" },
+    { path: "big.bin", disabled: true, title: "Cannot restore · too large to save", state: "Cannot restore · too large to save" },
+  ]);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="b.txt"] > summary').click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="b.txt"] .turn-patch .wb-patch')`);
+  assert.match(await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="b.txt"] .turn-patch .wb-patch').textContent`),
+    /-old[\s\S]*\+new one/);
+  assert.ok(await evaluate('cpRequests.some(request => request[0] === "detail" && request[1] === "cp-second-bbbbbbbbbbbb")'));
+  assert.equal(await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').disabled`), true);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .select-all').click()`);
+  assert.deepEqual(await evaluate(`(() => {
+    const item = q('.checkpoint[data-checkpoint-id="${secondId}"]');
+    return {
+      boxes: [...item.querySelectorAll(".checkpoint-file input")].map(box => box.checked),
+      submit: item.querySelector(".restore-selected").textContent,
+      submitDisabled: item.querySelector(".restore-selected").disabled,
+      all: item.querySelector(".select-all").textContent,
+    };
+  })()`), { boxes: [true, true, false], submit: "Restore selected (2)", submitDisabled: false, all: "Clear selection" });
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] input[aria-label="Restore c.txt"]').click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').textContent === "Restore selected (1)"`);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] input[aria-label="Restore c.txt"]').click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').textContent === "Restore selected (2)"`);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .restore-selected').click()`);
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog-title").textContent'), "Restore files from before this turn?");
+  assert.equal(await evaluate('q("#confirm").textContent'), "Restore 2 files");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".restore-paths li")].map(item => [item.firstChild.textContent, item.querySelector("small").textContent])'),
+    [["b.txt", "Will be reverted"], ["c.txt", "Will be deleted"]]);
+  await evaluate('q("#confirm").click()');
+  await until(`!q("#dialog").open && q('.checkpoint[data-checkpoint-id="${secondId}"] .review-feedback')?.textContent.includes("Skipped c.txt")`);
+  assert.deepEqual(await evaluate(`(() => {
+    const item = q('.checkpoint[data-checkpoint-id="${secondId}"]');
+    const feedback = item.querySelector(".review-feedback");
+    const restored = item.querySelector('.review-file[data-path="b.txt"] > summary .review-state');
+    return {
+      feedback: feedback.textContent,
+      severity: feedback.dataset.severity,
+      restoredState: restored?.textContent ?? "",
+      restore: cpRequests.filter(request => request[0] === "restore").at(-1)[2],
+      toast: [...document.querySelectorAll("#toasts .toast")].some(node => node.textContent.includes("Skipped c.txt (changed since this turn)")),
+    };
+  })()`), {
+    feedback: "Restored b.txt · Skipped c.txt (changed since this turn)", severity: "warning",
+    restoredState: "Restored", restore: { paths: ["b.txt", "c.txt"], confirm: true }, toast: true,
+  });
+  assert.equal(await evaluate(`q('.checkpoint[data-checkpoint-id="${secondId}"] .review-file[data-path="c.txt"] > summary .review-state')`), null);
+});
+
+test("checkpoint history and review surfaces recover from 404 and 500 responses and report 409 conflicts", threadBrowser, async t => {
+  let errorId, missingId;
+  const { evaluate, until } = await threadPage(t, async create => {
+    const errorSession = await create("Error chat");
+    errorId = errorSession.id;
+    await appendSessionEvent(errorSession, { type: "user", role: "user", content: "Change app" });
+    await appendSessionEvent(errorSession, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "edit", name: "editFile", args: { path: "src/app.js" } }] });
+    await appendSessionEvent(errorSession, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit",
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: "src/app.js", status: "modified", patch: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(errorSession, { type: "assistant", role: "assistant", content: "Changed." });
+    const missingSession = await create("Missing chat");
+    missingId = missingSession.id;
+    await appendSessionEvent(missingSession, { type: "user", role: "user", content: "Gone checkpoint" });
+    await appendSessionEvent(missingSession, { type: "assistant", role: "assistant", content: "",
+      tool_calls: [{ id: "edit", name: "editFile", args: { path: "missing.txt" } }] });
+    await appendSessionEvent(missingSession, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit",
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: "missing.txt", status: "modified", patch: "--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-a\n+b\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(missingSession, { type: "assistant", role: "assistant", content: "Done." });
+  });
+  const checkpointId = "cp-error1-cccccccccccc";
+  const checkpoint = {
+    id: checkpointId, sessionId: errorId, turnId: `${errorId}:0`, eventIndex: 0,
+    createdAt: "2026-01-05T12:00:00.000Z",
+    files: [{ path: "src/app.js", status: "modified", additions: 1, deletions: 1, restorable: true }],
+    totals: { files: 1, additions: 1, deletions: 1 },
+  };
+  const detail = { checkpoint, files: [
+    { ...checkpoint.files[0], diff: "--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n" },
+  ] };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.cpMock = {
+      listStatus: { ${JSON.stringify(errorId)}: 500, ${JSON.stringify(missingId)}: 404 },
+      detailStatus: 404,
+      restoreQueue: [],
+      requests: [],
+    };
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      const listMatch = url.match(/^\\/api\\/sessions\\/([^/]+)\\/checkpoints$/);
+      if (listMatch && method === "GET") {
+        const sessionId = decodeURIComponent(listMatch[1]);
+        cpMock.requests.push(["list", sessionId]);
+        const status = cpMock.listStatus[sessionId] ?? 200;
+        if (status === 404) return Response.json({ code: "not_found", error: "Chat not found" }, { status });
+        if (status !== 200) return Response.json({ code: "internal_error", error: "Checkpoint store unreadable" }, { status });
+        return Response.json({ checkpoints: sessionId === ${JSON.stringify(errorId)} ? ${JSON.stringify([checkpoint])} : [] });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") {
+        const id = decodeURIComponent(detailMatch[1]);
+        cpMock.requests.push(["detail", id]);
+        if (cpMock.detailStatus !== 200) {
+          return Response.json({ code: "checkpoint_not_found", error: "This checkpoint does not exist or has expired." },
+            { status: cpMock.detailStatus });
+        }
+        return Response.json(${JSON.stringify(detail)});
+      }
+      const restoreMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)\\/restore$/);
+      if (restoreMatch && method === "POST") {
+        const body = JSON.parse(opts.body);
+        cpMock.requests.push(["restore", decodeURIComponent(restoreMatch[1]), body]);
+        const next = cpMock.restoreQueue.shift() ?? { status: 200, body: { restored: body.paths ?? [], skipped: [] } };
+        return Response.json(next.body, { status: next.status });
+      }
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.querySelector("span")?.textContent === "Error chat").click()`);
+  await until('!q("#checkpoint-history").hidden && q("#checkpoint-history").textContent.includes("Checkpoint history unavailable")');
+  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#activity-panel").hidden');
+  assert.ok(await evaluate(`q("#checkpoint-history").textContent.includes("Checkpoint history unavailable") &&
+    [...q("#checkpoint-history").querySelectorAll("button")].some(button => button.textContent === "Retry")`));
+  await evaluate(`cpMock.listStatus[${JSON.stringify(errorId)}] = 200`);
+  await evaluate(`[...q("#checkpoint-history").querySelectorAll("button")].find(button => button.textContent === "Retry").click()`);
+  await until(`q('.checkpoint[data-checkpoint-id="${checkpointId}"]') &&
+    !q('.review-file[data-path="src/app.js"] .undo-change').disabled`);
+  assert.deepEqual(await evaluate('cpMock.requests.filter(request => request[0] === "list").map(request => request[1])'),
+    [errorId, errorId]);
+  await evaluate('q("#workbench-close").click()');
+  await until('q("#workbench").hidden');
+  await evaluate('q(".turn-summary > summary").click()');
+  await until('q(".turn-summary").open && q(\'.review-file[data-path="src/app.js"]\')');
+  await evaluate('q(\'.review-file[data-path="src/app.js"] > summary\').click()');
+  await until('q(\'.review-file[data-path="src/app.js"] .turn-patch .danger\')');
+  assert.equal(await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .danger\').textContent'),
+    "This checkpoint does not exist or has expired.");
+  assert.equal(await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-action\').textContent'), "Retry");
+  await evaluate('cpMock.detailStatus = 200');
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-action\').click()');
+  await until('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\')');
+  const patch = await evaluate('q(\'.review-file[data-path="src/app.js"] .turn-patch .wb-patch\').textContent');
+  assert.match(patch, /-old/);
+  assert.match(patch, /\+new/);
+  await evaluate(`cpMock.restoreQueue.push({ status: 409, body: {
+    code: "restore_conflict",
+    error: "No file could be restored: the files changed since this turn or have no snapshot.",
+    details: { skipped: [{ path: "src/app.js", reason: "changed_since" }] },
+  } })`);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .undo-change\').click()');
+  await until('q("#dialog").open');
+  await evaluate('q("#confirm").click()');
+  await until('q("#dialog").open && !q("#dialog-error").hidden');
+  assert.equal(await evaluate('q("#dialog-error").textContent'),
+    "Nothing restored · Skipped src/app.js (changed since this turn)");
+  assert.equal(await evaluate('q("#confirm").disabled'), false);
+  assert.equal(await evaluate('q("#cancel").disabled'), false);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+  assert.deepEqual(await evaluate(`(() => {
+    const feedback = q(".turn-summary .review-feedback");
+    const undo = q('.review-file[data-path="src/app.js"] .undo-change');
+    return { feedback: feedback.textContent, severity: feedback.dataset.severity,
+      undo: undo.textContent, disabled: undo.disabled };
+  })()`), {
+    feedback: "Nothing restored · Skipped src/app.js (changed since this turn)", severity: "warning", undo: "Undo", disabled: false,
+  });
+  await evaluate(`cpMock.restoreQueue.push({ status: 500, body: {
+    code: "audit_failed",
+    error: "The files were restored, but the conversation could not record it.",
+    details: { restored: ["src/app.js"], skipped: [] },
+  } })`);
+  await evaluate('q(\'.review-file[data-path="src/app.js"] .undo-change\').click()');
+  await until('q("#dialog").open');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+  await until('q(".turn-summary .review-feedback").textContent.includes("could not record it")');
+  assert.deepEqual(await evaluate(`(() => {
+    const feedback = q(".turn-summary .review-feedback");
+    const undo = q('.review-file[data-path="src/app.js"] .undo-change');
+    return {
+      feedback: feedback.textContent, severity: feedback.dataset.severity,
+      undo: undo.textContent, disabled: undo.disabled,
+      toast: [...document.querySelectorAll("#toasts .toast")].some(node => node.textContent.includes("could not record it")),
+    };
+  })()`), {
+    feedback: "Restored src/app.js · The files were restored, but the conversation could not record it.",
+    severity: "warning", undo: "Undone", disabled: true, toast: true,
+  });
+  await evaluate(`[...document.querySelectorAll("button.session")].find(button => button.querySelector("span")?.textContent === "Missing chat").click()`);
+  await until(`cpMock.requests.some(request => request[0] === "list" && request[1] === ${JSON.stringify(missingId)}) &&
+    q("#breadcrumb").textContent === "Missing chat"`);
+  await delay(120);
+  assert.equal(await evaluate('q("#checkpoint-history").hidden'), true);
+  assert.equal(await evaluate('q("#activity-panel").textContent.includes("Checkpoint history unavailable")'), false);
+  assert.deepEqual(await evaluate(`(() => {
+    const undo = q('.turn-summary .review-file[data-path="missing.txt"] .undo-change');
+    return { disabled: undo.disabled, title: undo.title };
+  })()`), { disabled: true, title: "No checkpoint for this file" });
+});
+
+test("new transcript review and checkpoint surfaces fit narrow 320, 390 and 700 layouts", threadBrowser, async t => {
+  const longPath = "deeply/nested/source/directory/with-a-long-component-name/FileNameThatIsLongEnough.ts";
+  let sessionId;
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    const session = await create("Narrow review");
+    sessionId = session.id;
+    const stamp = n => `2026-01-06T12:00:0${n}.000Z`;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Review layout", timestamp: stamp(0) });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Checking", timestamp: stamp(1),
+      reasoning: "Short reason.", tool_calls: [
+        { id: "cmd", name: "bash", args: { command: "npm test -- --configuration=very-long-command-line-option-value-for-wrapping" } },
+        { id: "edit", name: "editFile", args: { path: longPath } },
+      ] });
+    await appendSessionEvent(session, { type: "tool", role: "tool", tool_call_id: "cmd", timestamp: stamp(2),
+      content: JSON.stringify({ exitCode: 0, stdout: "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ skipped 1\nℹ duration_ms 1200\n" }) });
+    await appendSessionEvent(session, { type: "tool", role: "tool", content: "Done", tool_call_id: "edit", timestamp: stamp(3),
+      changes: { version: 1, tool: "editFile", toolCallId: "edit", omittedFiles: 0, files: [
+        { path: longPath, status: "modified", patch: "--- a/long\n+++ b/long\n@@ -1 +1 @@\n-old-value\n+new-value\n",
+          additions: 1, deletions: 1, binary: false, omitted: null, truncated: false, redacted: false }] } });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "All done.", timestamp: stamp(4) });
+  });
+  const checkpointId = "cp-layout-dddddddddddd";
+  const checkpoint = {
+    id: checkpointId, sessionId, turnId: `${sessionId}:0`, eventIndex: 0,
+    createdAt: "2026-01-06T12:00:05.000Z",
+    files: [
+      { path: longPath, status: "modified", additions: 1, deletions: 1, restorable: true },
+      { path: "other/file with spaces.txt", status: "added", additions: 1, deletions: 0, restorable: true },
+    ],
+    totals: { files: 2, additions: 2, deletions: 1 },
+  };
+  const detail = { checkpoint, files: checkpoint.files.map((file, index) => ({
+    ...file, diff: index === 0
+      ? "--- a/long\n+++ b/long\n@@ -1 +1 @@\n-old-value\n+new-value\n"
+      : "--- /dev/null\n+++ b/spaces\n@@ -0,0 +1 @@\n+spaced\n",
+  })) };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.fetch = async (input, opts = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (opts.method || "GET").toUpperCase();
+      if (url === "/api/sessions/${sessionId}/checkpoints" && method === "GET") {
+        return Response.json({ checkpoints: ${JSON.stringify([checkpoint])} });
+      }
+      const detailMatch = url.match(/^\\/api\\/checkpoints\\/([^/]+)$/);
+      if (detailMatch && method === "GET") return Response.json(${JSON.stringify(detail)});
+      return original(input, opts);
+    };
+  })()`);
+  await evaluate('q(".session").click()');
+  await until('q(".turn-summary") && !q("#activity-toggle").hidden');
+  await evaluate('q(".turn-summary > summary").click()');
+  await until('q(".turn-summary").open && q(".turn-changes .review-file")');
+  await evaluate('q(".turn-changes .review-file > summary").click()');
+  await until('q(".turn-changes .review-file .turn-patch .wb-patch")');
+  await evaluate('q("#transcript-detail").click()');
+  await until('q("#transcript-detail strong").textContent === "Thinking"');
+  await evaluate('q("#transcript-detail").click()');
+  await until('q("#transcript-detail strong").textContent === "Verbose" && q(".tool-status[open]") && q(".test-card")');
+  await evaluate('q("#activity-toggle").click()');
+  await until('!q("#activity-panel").hidden && !q("#checkpoint-history").hidden');
+  await evaluate('q("#checkpoint-history > summary").click()');
+  await until(`q("#checkpoint-history .checkpoint")`);
+  await evaluate(`q('.checkpoint[data-checkpoint-id="${checkpointId}"] > summary').click()`);
+  await until(`document.querySelectorAll('.checkpoint[data-checkpoint-id="${checkpointId}"] .checkpoint-file').length === 2`);
+  await evaluate(`[...document.querySelectorAll('.checkpoint[data-checkpoint-id="${checkpointId}"] .checkpoint-file .review-file')]
+    .find(node => node.dataset.path === ${JSON.stringify(longPath)}).querySelector("summary").click()`);
+  await until(`[...document.querySelectorAll('.checkpoint[data-checkpoint-id="${checkpointId}"] .checkpoint-file .review-file')]
+    .find(node => node.dataset.path === ${JSON.stringify(longPath)}).querySelector(".turn-patch .wb-patch")`);
+  await evaluate('q("#workbench-close").click()');
+  await until('q("#workbench").hidden');
+  for (const width of [700, 390, 320]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 780, deviceScaleFactor: 1, mobile: false });
+    await until(`innerWidth === ${width}`);
+    await delay(60);
+    const chat = await evaluate(`(() => {
+      const visible = node => node.getClientRects().length > 0;
+      const inView = node => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1; };
+      const selectors = [".chat-turn", ".turn-summary", ".turn-summary > summary", ".turn-summary .review-file",
+        ".turn-summary .review-actions", ".review-actions .wb-action", ".tool-status", ".tool-status > summary",
+        ".tool-status .tool-output", ".test-card"];
+      const nodes = selectors.flatMap(selector => [...document.querySelectorAll(selector)]).filter(visible);
+      return {
+        docOverflow: document.documentElement.scrollWidth - innerWidth,
+        scrollOverflow: q("#scroll").scrollWidth - q("#scroll").clientWidth,
+        bad: nodes.filter(node => !inView(node)).map(node => (node.className || node.tagName) + ":" + Math.round(node.getBoundingClientRect().right)),
+        testSummaryOrder: getComputedStyle(q(".tool-status > summary .test-summary")).order,
+        testCardWidth: q(".test-card").getBoundingClientRect().width,
+        overflowing: [...document.querySelectorAll(".turn-summary, .turn-summary .review-file, .tool-status, .test-card")]
+          .filter(node => node.getClientRects().length && node.scrollWidth > node.clientWidth + 1)
+          .map(node => [node.className, node.scrollWidth - node.clientWidth]),
+      };
+    })()`);
+    assert.ok(chat.docOverflow <= 1, `document overflow at ${width}: ${chat.docOverflow}`);
+    assert.ok(chat.scrollOverflow <= 1, `chat scroll overflow at ${width}: ${chat.scrollOverflow}`);
+    assert.deepEqual(chat.bad, [], `chat elements outside viewport at ${width}`);
+    assert.deepEqual(chat.overflowing, [], `new chat surfaces overflow at ${width}`);
+    assert.ok(chat.testCardWidth > 0);
+    if (width <= 390) assert.equal(chat.testSummaryOrder, "1", `test summary wraps at ${width}`);
+    await evaluate('q("#workbench-toggle").click()');
+    await until('!q("#workbench").hidden');
+    if (await evaluate('q("#activity-panel").hidden')) await evaluate('q("#tab-details").click()');
+    await until('!q("#activity-panel").hidden');
+    await delay(60);
+    const details = await evaluate(`(() => {
+      const panel = q("#activity-panel");
+      const bounds = panel.getBoundingClientRect();
+      const visible = node => node.getClientRects().length > 0;
+      const inPanel = node => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1; };
+      const selectors = [".panel-section", ".checkpoint-list", ".checkpoint", ".checkpoint-file",
+        ".checkpoint-list .review-file", ".checkpoint-actions", ".checkpoint-actions .wb-action",
+        ".checkpoint-list .review-actions", ".checkpoint-list .review-actions .wb-action"];
+      const nodes = selectors.flatMap(selector => [...panel.querySelectorAll(selector)]).filter(visible);
+      return {
+        panelOverflow: panel.scrollWidth - panel.clientWidth,
+        workbenchOverflow: q("#workbench").scrollWidth - q("#workbench").clientWidth,
+        docOverflow: document.documentElement.scrollWidth - innerWidth,
+        bad: nodes.filter(node => !inPanel(node)).map(node => (node.className || node.tagName) + ":" + Math.round(node.getBoundingClientRect().right)),
+        minActionHeight: Math.min(...[...panel.querySelectorAll(".review-actions .wb-action, .checkpoint-actions .wb-action")]
+          .map(node => node.getBoundingClientRect().height)),
+      };
+    })()`);
+    assert.ok(details.panelOverflow <= 1, `details overflow at ${width}: ${details.panelOverflow}`);
+    assert.ok(details.workbenchOverflow <= 1, `workbench overflow at ${width}: ${details.workbenchOverflow}`);
+    assert.ok(details.docOverflow <= 1, `details document overflow at ${width}: ${details.docOverflow}`);
+    assert.deepEqual(details.bad, [], `details elements outside panel at ${width}`);
+    if (width <= 560) assert.ok(details.minActionHeight >= 31.5, `touch action height at ${width}: ${details.minActionHeight}`);
+    await evaluate('q("#workbench-close").click()');
+    await until('q("#workbench").hidden');
+  }
+});
+
+test("Theme Shelf previews, applies, reverts and filters bundled themes with slots, import, export and contrast meters", threadBrowser, async t => {
+  let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
+  const { evaluate, until, url } = await threadPage(t, async create => { await create("Theme shelf"); }, {
+    get: () => ({ appearance }), keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      if (update.kind !== "appearance") return;
+      appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
+    },
+  });
+  const api = desktopApi(url);
+  await evaluate(`window.input = (selector, value) => {
+      const field = q(selector);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: async text => { window.copiedTheme = text; } } });
+    void 0`);
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+
+  // The eight bundled themes, each with a real preview scene drawn in its own colors.
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#theme-grid .theme-card-copy strong")].map(node => node.textContent)'),
+    ["Arctic Obsidian", "Ice Shelf", "Deep Core", "Glacier Bay", "Midnight Sun", "Sastrugi", "Twilight Tundra", "Whiteout"]);
+  assert.ok(await evaluate(`[...document.querySelectorAll("#theme-grid .theme-card")].every(card => {
+    const scene = card.querySelector(".theme-card-use .theme-scene");
+    return scene && scene.querySelector(".scene-rail") && scene.querySelector(".scene-main") &&
+      scene.querySelector(".scene-code .scene-keyword") && scene.querySelector(".scene-composer") &&
+      /^#[0-9a-f]{6}$/.test(scene.style.getPropertyValue("--canvas")) && scene.style.colorScheme;
+  })`), "every theme card draws the preview scene with its own colors");
+  assert.equal(await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use .theme-scene\').style.getPropertyValue("--canvas")'), "#0b0f12");
+  assert.equal(await evaluate('q("#theme-stage-facts .theme-eyebrow").textContent'), "In use");
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Preset colors");
+  assert.ok(await evaluate('q("#theme-stage-scene .theme-scene[data-size=large]") && q("#theme-stage-facts .contrast-meter")'));
+
+  // Hovering a card previews it without changing the active theme.
+  await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use\').dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))');
+  await until('q("#theme-stage").dataset.state === "preview"');
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Arctic Obsidian");
+  assert.equal(await evaluate('q("#theme-stage-facts .theme-eyebrow").textContent'), "Preview");
+  await evaluate('q("#theme-grid").dispatchEvent(new PointerEvent("pointerleave"))');
+  await until('q("#theme-stage").dataset.state === "current"');
+
+  // Apply marks the card active and stores the theme; Revert undoes it.
+  await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use\').click()');
+  await until('q("#theme-status").textContent.includes("is now your dark theme")');
+  await until('q(\'[data-theme-id="arctic-obsidian"] .theme-card-use\').getAttribute("aria-pressed") === "true"');
+  assert.ok(await evaluate('q(\'[data-theme-id="arctic-obsidian"] .theme-card-marks\').textContent.includes("In use") && !q("#theme-revert").hidden'));
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === "arctic-obsidian", "applied theme stored");
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Arctic Obsidian");
+  assert.equal((await evaluate('getComputedStyle(document.documentElement).getPropertyValue("--canvas")')).trim(), "#0b0f12");
+
+  // Export opens the menu and copies the theme in use as JSON.
+  await evaluate('q("#theme-export").click()');
+  await until('q("#setting-popover").matches(":popover-open")');
+  assert.equal(await evaluate('q("#setting-popover").getAttribute("aria-label")'), "Export Arctic Obsidian");
+  assert.deepEqual(await evaluate('[...q("#setting-popover").querySelectorAll(".popover-action")].map(node => node.textContent)'),
+    ["Copy as JSON", "Download file"]);
+  await evaluate('[...q("#setting-popover").querySelectorAll(".popover-action")].find(node => node.textContent === "Copy as JSON").click()');
+  await until('window.copiedTheme');
+  const exported = JSON.parse(await evaluate("window.copiedTheme"));
+  assert.equal(exported.id, "arctic-obsidian");
+  assert.equal(exported.name, "Arctic Obsidian");
+  assert.match(await evaluate('q("#toasts").textContent'), /Arctic Obsidian copied as JSON\./);
+
+  await evaluate('q("#theme-revert").click()');
+  await until('q("#theme-revert").hidden');
+  assert.equal(await evaluate('q("#theme-status").textContent'), "Reverted to the previous theme.");
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === null, "theme cleared");
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Preset colors");
+
+  // The light slot is remembered while dark mode is in use and applied when the mode changes.
+  await evaluate('const select = q("#light-theme"); select.value = "glacier-bay"; select.dispatchEvent(new Event("change"))');
+  await until('q("#theme-status").textContent === "Glacier Bay is set for light mode."');
+  assert.ok(await evaluate(`q("#light-theme").value === "glacier-bay" &&
+    q('[data-setting-id="interface.dark-theme"]').hasAttribute("data-in-use") &&
+    !q('[data-setting-id="interface.light-theme"]').hasAttribute("data-in-use")`));
+  assert.equal(await evaluate('q("#theme-stage-facts h3").textContent'), "Preset colors");
+  await evaluate('q("[name=theme][value=light]").click()');
+  await until('document.documentElement.dataset.theme === "light"');
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === "glacier-bay", "light theme applied after mode switch");
+  await until('q("#theme-stage-facts h3").textContent === "Glacier Bay"');
+
+  // Search and filters narrow the gallery; the empty state restores it.
+  await evaluate('q("#theme-search").value = "glacier"; q("#theme-search").dispatchEvent(new Event("input"))');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 1');
+  assert.equal(await evaluate('q("#theme-grid .theme-card-copy strong").textContent'), "Glacier Bay");
+  await evaluate('q("#theme-search").value = "dark penguin"; q("#theme-search").dispatchEvent(new Event("input"))');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  await evaluate('q("#theme-search").value = ""; q("#theme-search").dispatchEvent(new Event("input")); q(\'[data-theme-filter="light"]\').click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  assert.deepEqual(await evaluate('[...q("#theme-grid").querySelectorAll(".theme-card-copy strong")].map(node => node.textContent)'),
+    ["Ice Shelf", "Glacier Bay", "Sastrugi", "Whiteout"]);
+  await evaluate('q(\'[data-theme-filter="all"]\').click(); q("#theme-search").value = "zzz"; q("#theme-search").dispatchEvent(new Event("input"))');
+  await until('q("#theme-grid .state-panel[data-state=empty]")');
+  assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /No matching themes/);
+  await evaluate('q("#theme-grid .state-panel .state-action").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+
+  // Import rejects invalid JSON and an ID that is already installed.
+  await evaluate('q("#theme-import").click()');
+  await until('q("#dialog").open && q("#dialog-title").textContent === "Import theme"');
+  await evaluate('input("#dialog-body textarea", "{not json")');
+  await until('q("#dialog-body .theme-import-error")');
+  assert.equal(await evaluate('q("#dialog-body .theme-import-error").textContent'), "This is not valid JSON.");
+  const duplicate = JSON.stringify({ id: "arctic-obsidian", name: "Duplicate", appearance: "dark",
+    seeds: { background: "#0b0f12", surface: "#12171b", accent: "#5fe3c6" } });
+  await evaluate(`input("#dialog-body textarea", ${JSON.stringify(duplicate)})`);
+  await until('q("#dialog-body .theme-import-error")?.textContent.includes("already installed")');
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+
+  // The Advanced details edits palette roles and reports contrast for every role.
+  await evaluate('q("#appearance-advanced").open = true');
+  await until('q("#role-meters .role-row")');
+  assert.equal(await evaluate('q("#role-meters").querySelectorAll(".role-row").length'), 13);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#role-meters .role-group h4")].map(node => node.textContent)'),
+    ["Core", "Lines", "Status", "Syntax"]);
+  assert.ok(await evaluate(`[...document.querySelectorAll("#role-meters .role-row")].every(row => {
+    const meters = [...row.querySelectorAll(".contrast-meter")];
+    return meters.length && meters.every(meter => meter.textContent.includes(":1") &&
+      ["true", "false"].includes(meter.dataset.pass) && /%$/.test(meter.querySelector("i").style.getPropertyValue("--fill")));
+  })`), "every role has contrast meters");
+  await evaluate('q(\'[data-role="accent"] .role-name\').click()');
+  assert.ok(await evaluate('q("#palette-role").value === "accent" && document.activeElement === q("#palette-hex")'));
+  await evaluate('input("#palette-hex", "#123456")');
+  await waitFor(() => appearance.palette?.accent === "#123456", "accent palette saved");
+  assert.ok(await evaluate(`q('[data-role="accent"] .role-swatch').style.backgroundColor !== "" &&
+    q("#palette-contrast").textContent.includes("Text") && q("#palette-contrast").textContent.includes(":1")`));
+  await evaluate('q("#palette-reset-all").click()');
+  await waitFor(() => Object.keys(appearance.palette ?? {}).length === 0, "palette reset saved");
+});
+
+test("Catalog tabs, search, installed state, theme install, model setup and MCP and skill feedback", threadBrowser, async t => {
+  const profile = { id: "profile-catalog", label: "Catalog provider", adapter: "openai",
+    baseUrl: "https://api.anthropic.com/v1", models: ["claude-opus-5-5"] };
+  let skills = [], mcp = {};
+  let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
+  const saves = [];
+  const { evaluate, until, url } = await threadPage(t, async create => { await create("Catalog"); }, {
+    get: () => ({ providers: [profile], skills, mcp, appearance }),
+    keyStorage: () => false, key: async () => undefined,
+    async save(update) {
+      saves.push(update);
+      if (update.kind === "appearance") appearance = { theme: update.theme, accent: update.accent, systemColor: update.systemColor, palette: update.palette };
+      if (update.kind === "skill") skills = [{ id: update.id, name: update.name, enabled: update.enabled === "true" }];
+      if (update.kind === "mcp") mcp = { ...mcp, [update.name]: { transport: update.transport, url: update.url, catalogId: update.catalogId } };
+    },
+  });
+  const api = desktopApi(url);
+  await evaluate(`q("[data-view=settings]").click(); q("[data-settings=catalog]").click();
+    window.cat = selector => q("[data-settings-panel=catalog] " + selector);
+    window.catCard = key => cat('[data-catalog-entry="' + key + '"]');
+    window.catAction = key => cat('[data-catalog-action="' + key + '"]');
+    window.catTab = name => [...document.querySelectorAll("[data-settings-panel=catalog] .catalog-tabs [role=tab]")].find(tab => tab.textContent === name);
+    void 0`);
+  await until('catCard("theme.arctic-obsidian")');
+
+  // Every API entry is listed once, with the sections as tabs.
+  const catalog = await api("/api/catalog");
+  assert.equal(await evaluate('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length'), catalog.entries.length);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=catalog] .catalog-tabs [role=tab]")].map(tab => tab.textContent)'),
+    ["All", "Themes", "Models", "MCP servers", "Plugins", "Skills"]);
+
+  // Installed state comes from the profile: bundled themes are installed, a configured model is marked differently.
+  assert.equal(await evaluate('catCard("theme.arctic-obsidian").querySelector(".catalog-installed").textContent'), "Installed");
+  assert.equal(await evaluate('catCard("model.claude-opus-5-5").querySelector(".catalog-installed").textContent'), "Configured");
+  assert.equal(await evaluate('Boolean(catCard("mcp.linear").querySelector(".catalog-installed"))'), false);
+
+  // A tab narrows the list and search narrows it further.
+  await evaluate('catTab("Models").click()');
+  await until('catCard("model.deepseek-chat")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=catalog] .catalog-item")].map(node => node.dataset.catalogEntry)'),
+    ["model.claude-opus-5-5", "model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
+  await evaluate('cat(".catalog-search").value = "deepseek"; cat(".catalog-search").dispatchEvent(new Event("input"))');
+  await until('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length === 1');
+
+  // A model entry exposes configuration, not an install: it opens the provider form with the suggestion filled in.
+  assert.equal(await evaluate('catAction("model.deepseek-chat").textContent'), "Set up…");
+  await evaluate('catAction("model.deepseek-chat").click()');
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog-title").textContent'), "Add provider");
+  assert.deepEqual(await evaluate('["label", "baseUrl", "models"].map(name => q("#dialog [name=" + name + "]").value)'),
+    ["DeepSeek", "https://api.deepseek.com", "deepseek-chat"]);
+  await evaluate('q("#cancel").click()');
+  await until('!q("#dialog").open');
+
+  // Installing a catalog theme stores and applies it, and the action switches to managing it.
+  await evaluate('cat(".catalog-search").value = ""; cat(".catalog-search").dispatchEvent(new Event("input")); catTab("Themes").click()');
+  await until('catCard("theme.polar-contrast")');
+  assert.equal(await evaluate('catAction("theme.polar-contrast").textContent'), "Install and use");
+  await evaluate('catAction("theme.polar-contrast").click()');
+  await until('catCard("theme.polar-contrast")?.querySelector(".catalog-result")?.textContent === "Installed and in use."');
+  assert.equal(await evaluate('catCard("theme.polar-contrast").querySelector(".catalog-installed").textContent'), "Installed");
+  assert.equal(await evaluate('catAction("theme.polar-contrast").textContent'), "Use theme");
+  assert.equal((await api("/api/themes")).activeThemeId, "polar-contrast");
+
+  // An MCP server install saves its setup and reports the next step.
+  await evaluate('catTab("MCP servers").click()');
+  await until('catCard("mcp.linear")');
+  assert.equal(await evaluate('catAction("mcp.linear").textContent'), "Add server");
+  await evaluate('catAction("mcp.linear").click()');
+  await until('catCard("mcp.linear")?.querySelector(".catalog-result")?.textContent.includes("Added. No project uses it yet.")');
+  assert.deepEqual(saves.filter(update => update.kind === "mcp").map(({ name, transport, url, catalogId }) => [name, transport, url, catalogId]),
+    [["linear", "http", "https://mcp.linear.app/mcp", "linear"]]);
+  assert.equal(await evaluate('catCard("mcp.linear").querySelector(".catalog-installed").textContent'), "Installed");
+  assert.equal(await evaluate('catAction("mcp.linear").textContent'), "Manage");
+
+  // A skill install saves the skill and reports it enabled.
+  await evaluate('catTab("Skills").click()');
+  await until('catCard("skill.write-tests")');
+  assert.equal(await evaluate('catAction("skill.write-tests").textContent'), "Install skill");
+  await evaluate('catAction("skill.write-tests").click()');
+  await until('catCard("skill.write-tests")?.querySelector(".catalog-result")?.textContent === "Installed and enabled."');
+  const skillSave = saves.filter(update => update.kind === "skill").at(-1);
+  assert.equal(skillSave.id, "write-tests");
+  assert.equal(skillSave.enabled, "true");
+  assert.equal(await evaluate('catCard("skill.write-tests").querySelector(".catalog-installed").textContent'), "Installed");
+
+  // The same catalog is mounted in the Integrations hub.
+  await evaluate('q("[data-view=integrations]").click(); q("#hub-catalog-tab").click()');
+  await until('!q("#hub-catalog").hidden && q("#hub-catalog .catalog-item")');
+  assert.ok(await evaluate('q("#hub-overview").hidden && q("#hub-catalog-tab").getAttribute("aria-current") === "page" && q("#hub-catalog .catalog-tabs")'));
+});
+
+test("Theme Shelf and Catalog report missing and failed libraries and retry", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Errors"); },
+    { get: () => ({}), key: async () => undefined, keyStorage: () => false, save: async () => {} },
+    `window.__mock = { themes: 500, catalog: 404 };
+     window.__realFetch = window.fetch.bind(window);
+     window.fetch = (input, init) => {
+       const path = typeof input === "string" ? input : input?.url ?? String(input);
+       if (path === "/api/themes" && window.__mock.themes) {
+         return Promise.resolve(Response.json({ error: "Theme library failed" }, { status: window.__mock.themes }));
+       }
+       if (path === "/api/catalog" && window.__mock.catalog) {
+         return Promise.resolve(Response.json({ error: "Catalog failed" }, { status: window.__mock.catalog }));
+       }
+       return window.__realFetch(input, init);
+     };`);
+  // A failed theme library keeps the Retry action; it recovers when the server does.
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
+  await until('q("#theme-grid .state-panel[data-state=error]")');
+  assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /Could not load themes[\s\S]*Theme library failed/);
+  await evaluate('window.__mock.themes = 0; q("#theme-grid .state-panel .state-action").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+
+  // A 404 catalog says it is unavailable; a 500 offers Retry.
+  await evaluate('q("[data-settings=catalog]").click()');
+  await until('q("[data-settings-panel=catalog] .state-panel[data-state=empty]")');
+  assert.match(await evaluate('q("[data-settings-panel=catalog] .state-panel").textContent'), /The catalog is not available/);
+  await evaluate('window.__mock.catalog = 500; q("[data-settings=interface]").click(); q("[data-settings=catalog]").click()');
+  await until('q("[data-settings-panel=catalog] .state-panel[data-state=error]")');
+  assert.match(await evaluate('q("[data-settings-panel=catalog] .state-panel").textContent'), /Could not load the catalog[\s\S]*Catalog failed/);
+  await evaluate('window.__mock.catalog = 0; q("[data-settings-panel=catalog] .state-panel .state-action").click()');
+  await until('q("[data-settings-panel=catalog] .catalog-item")');
+});
+
+test("Sidechat history survives a page reload", threadBrowser, async t => {
+  const provider = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the request */ }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      choices: [{ message: { content: "Remembered answer" }, finish_reason: "stop" }],
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  const { evaluate, until, reload } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1,
+      model: { name: "fixture", provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await create("Reload sidechat");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-sidechat").click()');
+  await until('!q("#sidechat-input").disabled && q(".sc-empty")');
+  await evaluate(`q("#sidechat-input").value = "Remember this?";
+    q("#sidechat-input").dispatchEvent(new Event("input"));
+    q("#sidechat-send").click()`);
+  await until('q("#sidechat-history").innerText.includes("Remembered answer") && !q("#sidechat-input").disabled');
+  await reload('q(".session") && !q("#thread-picker-open").disabled');
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
+  await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#tab-sidechat").click()');
+  await until('q("#sidechat-history").innerText.includes("Remember this?") && q("#sidechat-history").innerText.includes("Remembered answer")');
+});
+
+test("Files view follows external renames and deletions and stops showing a deleted file", threadBrowser, async t => {
+  const { workspace, evaluate, until } = await threadPage(t, async (create, { workspace }) => {
+    await writeFile(join(workspace, "alpha.txt"), "alpha content\n");
+    await writeFile(join(workspace, "beta.txt"), "beta content\n");
+    await create("Files");
+  });
+  const row = name => `[...document.querySelectorAll("#panel-files .wb-row")].find(row => row.title === ${JSON.stringify(name)})`;
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-files").click()');
+  await until(`${row("alpha.txt")} && ${row("beta.txt")}`);
+  await evaluate(`${row("beta.txt")}.click()`);
+  await until('q("#panel-files .wb-content").textContent.includes("beta content")');
+  await rename(join(workspace, "alpha.txt"), join(workspace, "renamed.txt"));
+  await rm(join(workspace, "beta.txt"));
+  await until(`${row("renamed.txt")} && !${row("alpha.txt")} && !${row("beta.txt")}`);
+  await until('q("#panel-files .wb-content").textContent.includes("Could not load")');
+  assert.doesNotMatch(await evaluate('q("#panel-files .wb-content").textContent'), /beta content/);
+  await evaluate(`${row("renamed.txt")}.click()`);
+  await until('q("#panel-files .wb-content").textContent.includes("alpha content")');
+});
+
+test("a review finding opens its file and line in the workbench", threadBrowser, async t => {
+  const issue = { path: "app.js", diff: "unstaged", side: "new", startLine: 90, endLine: 91,
+    severity: "high", title: "Check input", scenario: "Unexpected input", suggestedFix: "Validate it." };
+  const provider = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the request */ }
+    const content = ["FINDING " + JSON.stringify(issue), 'REVIEW_COMPLETE {"summary":"Done."}'].join("\n");
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      choices: [{ message: { content }, finish_reason: "stop" }],
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  let file;
+  const { evaluate, until } = await threadPage(t, async (create, { workspace, home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1,
+      model: { provider: "openai-compatible", name: "test", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    file = join(workspace, "app.js");
+    await writeFile(file, "line\n".repeat(100));
+    execFileSync("git", ["add", "app.js"], { cwd: workspace });
+    await writeFile(file, "first\n" + "line\n".repeat(88) + "const value = 2;\ncheck(value);\n" + "line\n".repeat(10));
+    await create("Review navigation");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('!q("#review-run").disabled');
+  await evaluate('q("#review-run").click()');
+  await until('q(".review-location")');
+  assert.match(await evaluate('q(".review-finding code").textContent'), /app\.js · unstaged · new 90–91/);
+  await evaluate('q(".review-finding code").click()');
+  await until('q("#tab-diffs").ariaSelected === "true" && q("#panel-diffs .wb-target")');
+  assert.equal(await evaluate('q("#panel-diffs .wb-path").textContent'), "app.js");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#panel-diffs .wb-target")].map(line => line.textContent)'),
+    ["+const value = 2;\n", "+check(value);\n"]);
+  await until(`(() => {
+    const view = q("#panel-diffs .wb-patch").getBoundingClientRect(), line = q("#panel-diffs .wb-target").getBoundingClientRect();
+    return line.top >= view.top && line.bottom <= view.bottom;
+  })()`);
+  await writeFile(file, "changed\n");
+  await until('q("#panel-diffs .wb-patch")?.textContent.includes("+changed") && !q("#panel-diffs .wb-target")');
 });

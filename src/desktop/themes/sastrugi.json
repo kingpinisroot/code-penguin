@@ -1,0 +1,24 @@
+{
+  "id": "sastrugi",
+  "name": "Sastrugi",
+  "appearance": "light",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#faf7f1",
+    "surface": "#fffefa",
+    "text": "#1f1a14",
+    "accent": "#8f4b00"
+  },
+  "overrides": {
+    "sidebar": "#f2ede4",
+    "raised": "#eee7da",
+    "overlay": "#fffefa",
+    "window-bg": "#f6f2ea",
+    "border": "#ded6c9",
+    "border-strong": "#bdb19e",
+    "border-control": "#857967",
+    "text-muted": "#62584a",
+    "text-faint": "#7d7161",
+    "accent-ink": "#ffffff"
+  }
+}

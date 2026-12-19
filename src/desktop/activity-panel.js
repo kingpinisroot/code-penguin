@@ -16,10 +16,29 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     cancelAnimationFrame(frame);
     dialog.close();
     body.replaceChildren();
-    $("activity-toggle").focus();
+    if (document.activeElement === document.body) {
+      const selected = $("workbench").querySelector('.wb-top [aria-selected="true"]');
+      const fallback = [selected?.id === "tab-details" && selected, $("activity-toggle"), $("workbench-toggle"), selected,
+        $("pending-attachments"), $("prompt")]
+        .find(node => node && !node.closest("[inert]") && node.checkVisibility({ visibilityProperty: true }));
+      fallback?.focus();
+    }
   }
   dialog.querySelector("button").onclick = close;
   dialog.oncancel = event => { event.preventDefault(); close(); };
+
+  function renderCollapsible(label, text, contentNode, key, extraClass) {
+    const details = el("details", undefined, `helper-collapsible ${extraClass}`);
+    details.open = true;
+    details.dataset.collapseKey = key;
+    const summary = el("summary");
+    summary.append(
+      el("strong", `${label} · ${text.length.toLocaleString()} chars`),
+      el("span", text.replace(/\s+/g, " ").trim().slice(0, 90), "helper-preview"),
+    );
+    details.append(summary, contentNode);
+    return details;
+  }
 
   function render(agent) {
     const running = agent.status === "running";
@@ -39,7 +58,7 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     body.replaceChildren();
     if (agent.error) body.append(el("p", agent.error, "danger"));
     const entries = agent.entries?.length ? agent.entries : [{ kind: "task", text: agent.task }];
-    for (const entry of entries) {
+    entries.forEach((entry, index) => {
       if (entry.kind === "tool") {
         const tool = toolActivity({ id: entry.toolCallId, name: entry.name, display: entry.display });
         appendActivity(body, tool.row, el, icon, running);
@@ -51,11 +70,22 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
           selected.tools = agent.toolRevision;
           selected.bubble = el("div", entry.text, "helper-stream");
           body.append(selected.bubble);
-        } else if (entry.text) body.append(markdown(entry.text));
-      } else if (entry.text) body.append(el("p", entry.text, "helper-prompt"));
+        } else if (entry.text) {
+          const isLong = entry.text.length > 1200 || entry.text.split("\n").length > 18;
+          const rendered = markdown(entry.text);
+          body.append(isLong ? renderCollapsible("Response", entry.text, rendered, `reply-${index}`, "helper-reply-block") : rendered);
+        }
+      } else if (entry.text) {
+        const isLong = entry.text.length > 500 || entry.text.split("\n").length > 8;
+        const promptNode = el("p", entry.text, "helper-prompt");
+        body.append(isLong ? renderCollapsible(entry.kind === "task" ? "Task" : "User note", entry.text, promptNode, `prompt-${index}`, "helper-prompt-block") : promptNode);
+      }
+    });
+    if (agent.summary && agent.summary !== agent.error && !entries.some(entry => entry.kind === "assistant" && entry.text)) {
+      const isLong = agent.summary.length > 1200 || agent.summary.split("\n").length > 18;
+      const rendered = markdown(agent.summary);
+      body.append(isLong ? renderCollapsible("Result", agent.summary, rendered, "summary", "helper-reply-block") : rendered);
     }
-    if (agent.summary && agent.summary !== agent.error && !entries.some(entry => entry.kind === "assistant" && entry.text))
-      body.append(markdown(agent.summary));
     if (agent.truncated || agent.taskTruncated && running || (!agent.entries?.length && (agent.taskTruncated || agent.summaryTruncated)))
       body.append(el("small", "Transcript shortened"));
     restore();
@@ -97,44 +127,30 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
 }
 
 export function mountActivityPanel(options) {
-  const { $, el, button, icon, request, reveal, closeWorkbench } = options;
+  const { $, el, button, icon, request, reveal, closeDetails } = options;
   const chat = subagentChat(options);
   const panel = $("activity-panel");
   const toggle = $("activity-toggle");
-  function position() {
-    if (panel.hidden) return;
-    const { bottom, right } = toggle.getBoundingClientRect();
-    panel.style.top = bottom + 6 + "px";
-    panel.style.right = Math.max(8, Math.min(innerWidth - right, innerWidth - panel.offsetWidth - 8)) + "px";
-    panel.style.maxHeight = Math.max(0, innerHeight - bottom - 16) + "px";
-  }
-  function show(open) {
-    if (open && !$("workbench").hidden) closeWorkbench();
-    panel.hidden = !open;
-    toggle.ariaExpanded = String(open);
-    position();
-    (open ? $("activity-close") : toggle).focus({ preventScroll: true });
-  }
-  function dismissOverlay() {
-    if (!panel.hidden) show(false);
-    chat.dismiss();
+  const empty = el("p", "Changes, helpers and sources will appear here as you work.", "muted");
+  panel.append(empty);
+  const tab = $("tab-details");
+  let entries = 0;
+  function markRead() {
+    tab.classList.remove("has-updates");
+    tab.removeAttribute("aria-description");
   }
   function layout() {
+    const count = (current?.agents.size ?? 0) + (current?.sources.size ?? 0) + Number(!changes.node.hidden);
+    if (count > entries && panel.hidden) {
+      tab.classList.add("has-updates");
+      tab.setAttribute("aria-description", "New chat details");
+    } else if (!count) markRead();
+    entries = count;
     toggle.hidden = !panel.querySelector(".panel-section:not([hidden])");
-    if (toggle.hidden && !panel.hidden) show(false);
+    empty.hidden = !toggle.hidden;
   }
-  toggle.onclick = () => show(panel.hidden);
-  $("activity-close").onclick = () => show(false);
-  window.addEventListener("resize", position);
-  document.addEventListener("click", event => {
-    if (!panel.hidden && !panel.contains(event.target) && !toggle.contains(event.target)) show(false);
-  }, true);
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !panel.hidden) {
-      event.stopPropagation();
-      show(false);
-    }
-  }, true);
+  toggle.onclick = () => panel.hidden ? reveal("details") : closeDetails();
+  $("activity-close").onclick = closeDetails;
 
   function section(symbol, title, tab) {
     const node = el(tab ? "div" : "details", undefined, "panel-section");
@@ -153,6 +169,7 @@ export function mountActivityPanel(options) {
   const subagents = section("reason", "Subagents");
   const helpers = el("div", undefined, "panel-helpers");
   subagents.node.append(helpers);
+  const syncReviews = mountReviews(options, section("diff", "Checkpoints"), layout);
   const context = el("div", undefined, "panel-section panel-context");
   context.hidden = true;
   const bar = el("div");
@@ -221,11 +238,15 @@ export function mountActivityPanel(options) {
   function sync(id, activity, force = false) {
     if (owner === id && current === activity && !force) return;
     if (owner !== id) {
-      dismissOverlay();
+      markRead();
+      entries = activity.agents.size + activity.sources.size + Number(!changes.node.hidden);
+      chat.dismiss();
       more.ariaExpanded = "false";
       subagents.node.open = false;
       panel.scrollTop = 0;
     }
+    // Only a rendered transcript has turns. A live run starts without them.
+    if (owner !== id || (current !== activity && activity.turns)) void syncReviews(id, activity.turns, activity.restores);
     owner = id;
     current = activity;
     renderLinks();
@@ -240,7 +261,6 @@ export function mountActivityPanel(options) {
     const focus = helpers.contains(document.activeElement) && document.activeElement.dataset.id;
     helpers.replaceChildren(...sorted.map(agent => {
       const row = button("", () => {
-        show(false);
         chat.open(id, agent.id, agents);
       }, "quiet-button");
       row.dataset.id = agent.id;
@@ -263,7 +283,16 @@ export function mountActivityPanel(options) {
   }
 
   return {
-    sync, git, dismissOverlay,
+    sync, git, markRead, dismissOverlay: chat.dismiss,
+    openAgent(id) {
+      if (!owner || !current?.agents?.size) return false;
+      const targetId = current.agents.has(id)
+        ? id
+        : [...current.agents.values()].find(agent => agent.parentToolCallId === id)?.id;
+      if (!targetId) return false;
+      chat.open(owner, targetId, current.agents);
+      return true;
+    },
     progress: chat.update,
     context(usage) {
       context.hidden = !usage;
@@ -285,4 +314,524 @@ export function mountActivityPanel(options) {
       layout();
     },
   };
+}
+
+// A turn can touch the same path several times. Retain the individual patches
+// in order until a checkpoint supplies a single before/after diff.
+function changeFiles(changes) {
+  const files = new Map();
+  function add(path, part, status) {
+    if (!validPath(path)) return;
+    const entry = files.get(path) ?? { path, additions: 0, deletions: 0, parts: [] };
+    entry.first ??= status;
+    entry.status = entry.parts.length ? turnStatus(entry.first, status) : status;
+    entry.parts.push(part);
+    files.set(path, entry);
+    return entry;
+  }
+  for (const change of changes) {
+    for (const file of change.files ?? []) {
+      // Like a checkpoint, list both sides of a rename. Count its lines once.
+      if (file.previousPath && validPath(file.path)) {
+        add(file.previousPath, { ...file, status: "renamed to " + file.path }, "deleted");
+      }
+      const entry = add(file.path, file, file.status);
+      if (entry) addLines(entry, file);
+    }
+  }
+  return files;
+}
+
+// The first edit tells whether the file existed before the turn, the last one
+// whether it still exists.
+function turnStatus(first, last) {
+  if (last !== "added" && last !== "modified") return last;
+  return first === "added" ? "added" : "modified";
+}
+
+function addLines(entry, file) {
+  for (const key of ["additions", "deletions"]) {
+    entry[key] = entry[key] != null && Number.isFinite(file[key]) ? entry[key] + file[key] : null;
+  }
+}
+
+function validPath(path) {
+  return typeof path === "string" && path && !/^(?:\/|~|[A-Za-z]:)|(?:^|\/)\.{1,2}(?:\/|$)|\\|\0/.test(path);
+}
+
+function lineTotals(files, totals) {
+  const sum = key => totals?.[key] ?? (files.every(file => Number.isFinite(file[key]))
+    ? files.reduce((total, file) => total + file[key], 0) : null);
+  const added = sum("additions"), removed = sum("deletions");
+  return added == null || removed == null ? [] : ["+" + added, "−" + removed];
+}
+
+function fileCount(files, truncated, totals) {
+  const count = Number.isInteger(totals?.files) ? totals.files : files.length;
+  const partial = truncated && count === files.length;
+  return [count + (partial ? "+" : "") + (count === 1 && !partial ? " file" : " files") + " changed",
+    ...lineTotals(files, totals)].join(" ");
+}
+
+const skipReasons = {
+  already_restored: "already restored", changed_since: "changed since this turn", unsafe_path: "path is not writable",
+  snapshot_missing: "snapshot missing", write_failed: "could not be written", too_large: "too large to save",
+  size_limit: "storage limit reached", unreadable: "could not be read", not_captured: "no copy from before this turn",
+  run_started: "another run started",
+};
+const reasonText = reason => skipReasons[reason] ?? String(reason ?? "skipped").replaceAll("_", " ");
+
+function restoreMessage({ restored, partial, skipped }) {
+  const limited = (items, text) => items.slice(0, 5).map(text).join(", ") + (items.length > 5 ? " and " + (items.length - 5) + " more" : "");
+  const explained = ([path, reason]) => path + " (" + reasonText(reason) + ")";
+  return [restored.length ? "Restored " + limited(restored, path => path) : !partial.length && "Nothing restored",
+    partial.length && "Partially undone " + limited(partial, explained),
+    skipped.length && "Skipped " + limited(skipped, explained)]
+    .filter(Boolean).join(" · ");
+}
+
+// What restoring does to a file. A file the turn both created and deleted
+// was absent before, too.
+function restoreEffect(file) {
+  if (file.status === "added") return "Will be deleted";
+  if (file.status === "deleted") return file.created ? "Stays deleted" : "Will be recreated";
+  return "Will be reverted";
+}
+
+// Keep marks survive a reload. Limit them to the chats reviewed last.
+const keptStorage = "penguin.keptChanges";
+function storedKept() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(keptStorage));
+    return new Map(Array.isArray(saved) ? saved.filter(entry => Array.isArray(entry) && typeof entry[0] === "string" && Array.isArray(entry[1])) : []);
+  } catch { return new Map(); }
+}
+function storeKept(sessionId, keys) {
+  const saved = storedKept();
+  saved.delete(sessionId);
+  if (keys.size) saved.set(sessionId, [...keys]);
+  try { localStorage.setItem(keptStorage, JSON.stringify([...saved].slice(-50))); } catch { /* Private window. */ }
+}
+
+function mountReviews(options, history, layout) {
+  const { $, el, button, icon, request, formatDuration, notice, modal, patch, openDiff, canRestore, restored } = options;
+  const list = el("div", undefined, "checkpoint-list");
+  history.node.id = "checkpoint-history";
+  history.node.append(list);
+  let owner, generation = 0, current = [], restores = [], shown, returnTo;
+  // Transcript and history are rebuilt after every run and restore, so nodes
+  // look their review state up by key. It belongs to the shown chat.
+  const kept = new Set(), undone = new Set(), open = new Set();
+  const messages = new Map(), feedback = new Map(), headings = new Map();
+  const pending = new WeakMap();
+  const keyOf = (...parts) => JSON.stringify(parts);
+  const endpoint = checkpoint => "/api/checkpoints/" + encodeURIComponent(checkpoint.id);
+
+  function remember(details, key) {
+    details.open = open.has(key);
+    headings.set(key, details.firstElementChild);
+    details.addEventListener("toggle", () => {
+      if (details.open) open.add(key);
+      else open.delete(key);
+    });
+  }
+
+  function feedbackNode(key) {
+    const node = el("p", undefined, "review-feedback");
+    node.setAttribute("role", "status");
+    feedback.set(key, node);
+    showFeedback(key);
+    return node;
+  }
+  function showFeedback(key) {
+    const node = feedback.get(key);
+    if (!node) return;
+    node.textContent = messages.get(key)?.text ?? "";
+    node.dataset.severity = messages.get(key)?.severity ?? "";
+  }
+
+  // A continued turn has one checkpoint per run. Undo them from newest to
+  // oldest, so each restore finds the file as that run left it. A file that
+  // stops halfway holds the state between two runs: report it as partial.
+  async function apply(checkpoints, paths, allowed) {
+    const done = new Set(), partial = new Map(), skipped = new Map();
+    let session, failure, requested = false;
+    for (const [index, checkpoint] of checkpoints.entries()) {
+      const older = path => checkpoints.slice(index + 1).some(item => item.files.some(file => file.path === path));
+      const wanted = paths.filter(path => !skipped.has(path) && !partial.has(path) &&
+        checkpoint.files.some(file => file.path === path));
+      if (!wanted.length) continue;
+      let result;
+      // The server only locks each single restore. A run can start in between.
+      if (requested && !allowed()) result = { skipped: wanted.map(path => ({ path, reason: "run_started" })) };
+      else try {
+        requested = true;
+        result = await request(endpoint(checkpoint) + "/restore", "POST", { paths: wanted, confirm: true });
+        session = result.session ?? session;
+      } catch (error) {
+        // A conflict restores nothing. A failed audit record still restored the files.
+        if (Array.isArray(error.details?.skipped)) result = error.details;
+        else if (done.size || partial.size) result = { skipped: wanted.map(path => ({ path, reason: error.message })) };
+        else throw error;
+        if (error.code === "audit_failed") failure = error.message;
+      }
+      for (const path of result.restored ?? []) {
+        done.add(path);
+        undone.add(keyOf(checkpoint.id, path));
+      }
+      for (const item of result.skipped ?? []) {
+        const { path, reason } = typeof item === "string" ? { path: item } : item;
+        if (reason === "already_restored") {
+          undone.add(keyOf(checkpoint.id, path));
+          if (!older(path) && !done.has(path)) skipped.set(path, reason);
+        } else if (done.delete(path)) partial.set(path, reason);
+        else skipped.set(path, reason);
+      }
+    }
+    return { restored: [...done], partial: [...partial], skipped: [...skipped], session, failure };
+  }
+
+  function restore(checkpoints, files, feedbackKey, focusKey) {
+    const sessionId = owner;
+    if (!files.length) return;
+    const allowed = () => owner === sessionId && canRestore(sessionId);
+    if (!allowed()) return notice("Finish the active runs in this project before restoring files.", "warning");
+    const names = el("ul", undefined, "restore-paths");
+    for (const file of files) {
+      const item = el("li", file.path);
+      item.append(el("small", restoreEffect(file)));
+      names.append(item);
+    }
+    const label = files.length === 1 ? "Restore file" : "Restore " + files.length + " files";
+    const fields = [names];
+    if (checkpoints.some(item => item.superseded)) {
+      fields.unshift(el("p", "The message of this turn was edited since. These files come from the earlier version of the turn.", "danger"));
+    }
+    modal("Restore files from before this turn?", label, async () => {
+      if (!allowed()) throw new Error("Chat changed or busy. Reopen this checkpoint.");
+      const result = await apply(checkpoints, files.map(file => file.path), allowed);
+      const text = [restoreMessage(result), result.failure].filter(Boolean).join(" · ");
+      const severity = result.partial.length || result.skipped.length || result.failure ? "warning" : "success";
+      if (sessionId !== owner) return notice(text, severity);
+      messages.set(feedbackKey, { text, severity });
+      // The nodes are only rebuilt when a file was restored.
+      showFeedback(feedbackKey);
+      if (!result.restored.length && !result.partial.length && result.skipped.some(([, reason]) => reason !== "already_restored")) {
+        throw new Error(text);
+      }
+      notice(text, severity);
+      returnTo = focusKey;
+      const before = generation;
+      restored(result.session);
+      // Without a session payload the transcript stays. Only refresh the reviews.
+      if (generation === before) void sync(owner, current, restores);
+    }, fields, "Files edited since this turn are skipped. The chat stays as it is, and the agent is not told about the restore.");
+    $("cancel").focus();
+  }
+
+  async function savedFile(checkpoint, path) {
+    // Share one in-flight request between files and the two review surfaces.
+    let detail = pending.get(checkpoint);
+    if (!detail) {
+      detail = request(endpoint(checkpoint)).finally(() => pending.delete(checkpoint));
+      pending.set(checkpoint, detail);
+    }
+    const file = (await detail).files?.find(item => item.path === path);
+    if (!file) throw new Error("File missing from checkpoint.");
+    return file;
+  }
+
+  function diffParts(file, saved) {
+    // Saved entries without a diff carry a note. Show recorded patches instead
+    // of notes only, but never drop a note between usable diffs.
+    const usable = saved.some(item => item.diff && !item.omitted);
+    const recorded = file.parts?.some(part => part.patch);
+    const parts = saved.length && (usable || !recorded) ? saved : file.parts ?? [file];
+    return parts.map((part, index) => {
+      const text = part.diff ?? part.patch;
+      const label = [parts.length > 1 && "Edit " + (index + 1), part.status, part.redacted && "Redacted",
+        part.truncated && "Shortened", part.omitted && part.omitted !== "binary" && String(part.omitted).replaceAll("_", " "),
+        !text && !part.binary && "Diff unavailable"].filter(Boolean).join(" · ");
+      return { label: label || "Turn diff", patch: typeof text === "string" ? text : "",
+        additions: part.additions, deletions: part.deletions, binary: part.binary };
+    });
+  }
+
+  function showFile(file, checkpoints, key) {
+    const details = el("details", undefined, "review-file");
+    details.dataset.path = file.path;
+    const heading = el("summary");
+    const [added, removed] = file.binary || !file.additions && !file.deletions ? [] : lineTotals([file]);
+    heading.append(icon("right"), el("span", file.path, "review-path"));
+    if (file.status && file.status !== "modified") heading.append(el("small", file.status));
+    if (added) heading.append(el("span", added, "wb-plus"), el("span", removed, "wb-minus"));
+    const actions = el("div", undefined, "review-actions");
+    const body = el("div", undefined, "turn-patch");
+    details.append(heading, actions, body);
+
+    let loading;
+    const parts = () => loading ??= Promise.all([...checkpoints].reverse().map(item => savedFile(item, file.path)))
+      .then(saved => diffParts(file, saved)).catch(error => { loading = undefined; throw error; });
+    actions.append(button("Open in Diffs", async () => {
+      try { openDiff(file.path, await parts()); } catch (error) { notice(error.message); }
+    }, "wb-action open-turn-diff"));
+    async function load() {
+      if (!details.open || body.childElementCount) return;
+      body.textContent = "Loading diff…";
+      try { body.replaceChildren(...(await parts()).map(part => patch(part))); }
+      catch (error) {
+        body.replaceChildren(el("p", error.message, "danger"), button("Retry", () => { body.replaceChildren(); void load(); }, "wb-action"),
+          ...(file.parts ? diffParts(file, []).map(part => patch(part)) : []));
+      }
+    }
+    details.addEventListener("toggle", load);
+    remember(details, key);
+    return { details, heading, actions };
+  }
+
+  function turnFile(file, checkpoints, scope, start) {
+    const key = keyOf(scope, file.path);
+    const { details, heading, actions } = showFile(file, checkpoints, key);
+    const state = el("small", undefined, "review-state");
+    heading.append(state);
+    const blocked = checkpoints.map(item => item.files.find(entry => entry.path === file.path))
+      .find(entry => entry.restorable === false);
+    const reverted = checkpoints.length > 0 && checkpoints.every(item => undone.has(keyOf(item.id, file.path)));
+    const partial = !reverted && checkpoints.length > 0 && undone.has(keyOf(checkpoints[0].id, file.path));
+    // An edited message keeps its turn ID, but not its time.
+    const keptKey = keyOf(scope, file.path, start);
+    const keep = button("Keep", () => {
+      if (!kept.delete(keptKey)) kept.add(keptKey);
+      storeKept(owner, kept);
+      mark();
+    }, "wb-action keep-change");
+    const undo = button(reverted ? "Undone" : "Undo", () => restore(checkpoints, [file], scope, key), "wb-action undo-change");
+    undo.disabled = reverted || !checkpoints.length || Boolean(blocked);
+    undo.title = reverted ? "This file is back to how it was before the turn" : !checkpoints.length ? "No checkpoint for this file"
+      : blocked ? "Cannot undo · " + reasonText(blocked.reason) : "Put this file back to how it was before the turn";
+    keep.title = "Mark this change as reviewed";
+    keep.disabled = reverted;
+    function mark() {
+      const keeping = kept.has(keptKey) && !reverted;
+      keep.ariaPressed = String(keeping);
+      keep.textContent = keeping ? "Kept" : "Keep";
+      state.textContent = reverted ? "Undone" : partial ? "Partially undone" : keeping ? "Kept" : "";
+      heading.classList.toggle("kept", keeping);
+      heading.classList.toggle("undone", reverted);
+    }
+    mark();
+    actions.prepend(keep, undo);
+    if (undo.disabled && !reverted) actions.append(el("small", undo.title));
+    return details;
+  }
+
+  function historyItem(checkpoint, prompt) {
+    const item = el("details", undefined, "checkpoint");
+    item.dataset.checkpointId = checkpoint.id;
+    const date = new Date(checkpoint.createdAt);
+    const when = Number.isFinite(+date) ? date.toLocaleString() : checkpoint.id;
+    const heading = el("summary");
+    const label = el("span");
+    label.append(el("strong", prompt || when), el("small", [prompt && when,
+      fileCount(checkpoint.files, checkpoint.truncated, checkpoint.totals),
+      checkpoint.superseded && "Message edited since"].filter(Boolean).join(" · ")));
+    heading.append(icon("right"), label);
+    item.append(heading);
+    function fill() {
+      if (!item.open || item.childElementCount > 1) return;
+      const selected = new Map(), boxes = [];
+      const submit = button("Restore selected", () => restore([checkpoint], [...selected.values()], checkpoint.id, checkpoint.id), "wb-action restore-selected");
+      const all = button("Select all", () => {
+        const check = selected.size < boxes.length;
+        for (const box of boxes) if (box.checked !== check) box.click();
+      }, "wb-action select-all");
+      function count() {
+        submit.disabled = !selected.size;
+        submit.textContent = selected.size ? "Restore selected (" + selected.size + ")" : "Restore selected";
+        all.textContent = boxes.length && selected.size === boxes.length ? "Clear selection" : "Select all";
+      }
+      for (const file of checkpoint.files) {
+        const row = el("div", undefined, "checkpoint-file");
+        const box = el("input");
+        box.type = "checkbox";
+        box.ariaLabel = "Restore " + file.path;
+        box.onchange = () => {
+          if (box.checked) selected.set(file.path, file);
+          else selected.delete(file.path);
+          count();
+        };
+        const { details, heading } = showFile(file, [checkpoint], keyOf(checkpoint.id, "history", file.path));
+        if (file.restorable === false) {
+          box.disabled = true;
+          box.title = "Cannot restore · " + reasonText(file.reason);
+          heading.append(el("small", box.title, "review-state"));
+        } else {
+          boxes.push(box);
+          if (undone.has(keyOf(checkpoint.id, file.path))) heading.append(el("small", "Restored", "review-state"));
+        }
+        row.append(box, details);
+        item.append(row);
+      }
+      if (checkpoint.truncated) item.append(el("small", "Partial checkpoint · " +
+        (checkpoint.omittedFiles ? checkpoint.omittedFiles + " more files not saved" : "some changes omitted"), "review-note"));
+      if (boxes.length) {
+        const controls = el("div", undefined, "checkpoint-actions");
+        controls.append(submit, all);
+        all.hidden = boxes.length < 2;
+        count();
+        item.append(controls);
+      } else item.append(el("small", "No files available to restore", "review-note"));
+      item.append(feedbackNode(checkpoint.id));
+    }
+    item.addEventListener("toggle", fill);
+    remember(item, checkpoint.id);
+    // Rebuild an open checkpoint with its feedback before the queued toggle fires.
+    fill();
+    return item;
+  }
+
+  function turnSummary(record) {
+    const { section, changes, start, end } = record;
+    const scope = keyOf("turn", owner, section.dataset.turnId ?? record.eventIndex);
+    const rows = [...section.querySelectorAll(".tool-status")];
+    const commands = rows.filter(row => row.dataset.category === "command").length;
+    const duration = formatDuration(end - start);
+    const artifacts = changeFiles(changes);
+    const plugins = [...section.querySelectorAll(".plugin-inclusion")];
+    const summary = el("details", undefined, "turn-summary turn-receipt");
+    const heading = el("summary");
+    const label = el("span");
+    heading.append(icon("right"), label);
+    const activity = el("div", undefined, "turn-activity");
+    const review = el("div", undefined, "turn-changes");
+    summary.append(heading, activity, review, feedbackNode(scope));
+    section.querySelector(":scope > .turn-summary")?.remove();
+    section.append(summary);
+    const work = commands ? commands + (commands === 1 ? " command" : " commands")
+      : rows.length ? rows.length + (rows.length === 1 ? " tool call" : " tool calls") : "";
+    if (Number.isFinite(start) && Number.isFinite(end)) {
+      activity.append(el("small", new Date(start).toLocaleTimeString() + " – " + new Date(end).toLocaleTimeString()));
+    }
+    if (plugins.length) activity.append(el("small", "Plugins · " + plugins.map(chip => chip.dataset.label).join(", ")));
+    function fill() {
+      if (!summary.open || activity.querySelector("button")) return;
+      for (const row of rows) {
+        const text = [".tool-label", ".tool-state", ".tool-elapsed"].map(part => row.querySelector(part).textContent).filter(Boolean);
+        const link = button(text.join(" · "), () => {
+          for (let node = row; node && node !== section; node = node.parentElement) if (node.tagName === "DETAILS") node.open = true;
+          row.firstElementChild.focus();
+        }, "quiet-button");
+        link.title = text[0];
+        link.dataset.lifecycle = row.dataset.lifecycle;
+        activity.append(link);
+      }
+    }
+    summary.addEventListener("toggle", fill);
+    remember(summary, scope);
+    return function update(checkpoints) {
+      const files = new Map(artifacts);
+      const sources = path => checkpoints.filter(item => item.files.some(file => file.path === path));
+      for (const path of new Set(checkpoints.flatMap(item => item.files.map(file => file.path)))) {
+        const saved = sources(path).map(item => item.files.find(file => file.path === path));
+        const first = saved.at(-1).status;
+        const entry = { ...files.get(path), ...saved[0], created: first === "added",
+          status: saved.length > 1 ? turnStatus(first, saved[0].status) : first };
+        for (const older of saved.slice(1)) addLines(entry, older);
+        files.set(path, entry);
+      }
+      const partial = checkpoints.some(item => item.truncated) || changes.some(change => change.omittedFiles);
+      // Only checkpoints count each omitted file once.
+      const omitted = checkpoints.length === 1 && checkpoints[0].omittedFiles;
+      const totals = omitted ? { files: files.size + omitted } : undefined;
+      const parts = [work, files.size && fileCount([...files.values()], partial, totals),
+        plugins.length && plugins.length + (plugins.length === 1 ? " plugin" : " plugins")].filter(Boolean);
+      if (!parts.length) parts.push("Details");
+      const reverted = [...files.keys()].filter(path => sources(path).length &&
+        sources(path).every(item => undone.has(keyOf(item.id, path)))).length;
+      label.textContent = [...parts, reverted && reverted + " undone", duration].filter(Boolean).join(" · ");
+      // One activity line already says all of this. The receipt adds changed files and totals over several lines.
+      summary.hidden = !files.size && section.querySelectorAll(".tool-group").length === 1;
+      if (!files.size) return;
+      review.replaceChildren(el("strong", "Changed files"),
+        ...[...files.values()].map(file => turnFile(file, sources(file.path), scope, start)));
+      if (partial) review.append(el("small", "Some changes omitted", "review-note"));
+    };
+  }
+
+  function showHistory(checkpoints) {
+    const prompts = new Map(current.map(({ section, eventIndex, prompt }) => [section.dataset.turnId ?? eventIndex, prompt]));
+    const preview = item => item.superseded ? "" :
+      (prompts.get(item.turnId) ?? prompts.get(item.eventIndex) ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const content = JSON.stringify([owner, checkpoints.map(item => [item, preview(item)]), [...undone]]);
+    // An unrelated render must not drop the selection or the focused row.
+    if (shown === content && list.childElementCount) return;
+    shown = content;
+    history.count.textContent = checkpoints.length;
+    list.replaceChildren(...checkpoints.map(item => historyItem(item, preview(item))));
+  }
+
+  // Rebuilding the nodes drops the focus the closed dialog would return to.
+  function focusReturn() {
+    if (!returnTo) return;
+    if ($("dialog").open) {
+      $("dialog").addEventListener("close", () => requestAnimationFrame(focusReturn), { once: true });
+      return;
+    }
+    if (document.activeElement === document.body) headings.get(returnTo)?.focus({ preventScroll: true });
+    returnTo = undefined;
+  }
+
+  async function sync(id, turns = [], records = []) {
+    const check = ++generation;
+    if (id !== owner) {
+      owner = id;
+      history.node.open = false;
+      history.node.hidden = true;
+      shown = undefined;
+      list.replaceChildren();
+      for (const state of [messages, feedback, headings, undone, open, kept]) state.clear();
+      for (const key of storedKept().get(id) ?? []) kept.add(key);
+      returnTo = undefined;
+    }
+    current = turns;
+    restores = records;
+    for (const record of records) for (const path of record.restored ?? []) undone.add(keyOf(record.checkpointId, path));
+    const updates = turns.map(turnSummary);
+    for (const update of updates) update([]);
+    if (!id) return;
+    const finish = visible => {
+      history.node.hidden = !visible;
+      layout();
+      focusReturn();
+    };
+    let checkpoints;
+    try {
+      const result = await request("/api/sessions/" + encodeURIComponent(id) + "/checkpoints");
+      if (generation !== check) return;
+      checkpoints = (Array.isArray(result.checkpoints) ? result.checkpoints : []).filter(item => item?.id && Array.isArray(item.files))
+        .map(item => ({ ...item, files: item.files.filter(file => validPath(file?.path)) }))
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    } catch (error) {
+      if (check !== generation) return;
+      // Servers without checkpoints keep the summaries and the recorded patches.
+      if (error.status === 404 || error.status === 405) return finish(false);
+      shown = undefined;
+      history.count.textContent = "";
+      list.replaceChildren(el("p", "Checkpoint history unavailable", "muted"),
+        button("Retry", () => sync(id, turns, records), "wb-action"));
+      return finish(true);
+    }
+    const scroll = $("scroll");
+    const follow = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
+    turns.forEach(({ section, eventIndex }, index) => {
+      // An edited message keeps its turn ID, so older checkpoints can still name it.
+      const own = checkpoints.filter(item => !item.superseded && (item.turnId && section.dataset.turnId
+        ? item.turnId === section.dataset.turnId : Number.isInteger(eventIndex) && item.eventIndex === eventIndex));
+      if (own.length) updates[index](own);
+    });
+    if (follow) scroll.scrollTop = scroll.scrollHeight;
+    if (checkpoints.length) showHistory(checkpoints);
+    finish(checkpoints.length > 0);
+  }
+  return sync;
 }

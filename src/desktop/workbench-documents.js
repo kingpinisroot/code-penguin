@@ -299,6 +299,7 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
 
   function card(draft) {
     const doc = el("article", undefined, "document-page");
+    doc.dataset.draft = draft.id;
     const meta = el("div", new Date(draft.createdAt).toLocaleString(), "document-meta");
     const origin = draft.origin?.sessionId;
     if (origin) meta.append(button("Open conversation", () => {
@@ -411,9 +412,17 @@ export function mountDocuments({ $, el, button, icon, request, markdown, notice,
       } else if (!current || current.id !== data.artifactId || current.revision !== data.revision) void list();
     },
     saveMenu,
-    navigate(id) {
+    async navigate(id, draftId) {
       reveal(id ? "artifacts" : "drafts");
-      if (id) void open(id);
+      if (id) return open(id);
+      if (!draftId) return;
+      feedback.textContent = "";
+      const key = epoch + 1;
+      await loadDrafts();
+      if (key !== epoch) return;
+      const draft = drafts.querySelector(`[data-draft="${CSS.escape(draftId)}"]`);
+      if (draft) draft.scrollIntoView({ block: "start" });
+      else feedback.textContent = "This proposal is no longer pending.";
     },
   };
 }

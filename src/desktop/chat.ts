@@ -1,5 +1,5 @@
 import type { SkillConfig } from "../config/index.js";
-import type { InstalledPlugin } from "../plugins/index.js";
+import { pluginIconUrl, type InstalledPlugin } from "../plugins/index.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
 import type { RuntimeId } from "../runtime/agent.js";
 import type { SessionEvent } from "../sessions/index.js";
@@ -16,6 +16,16 @@ export interface ChatCommand {
   requiresSession: boolean;
   skillId?: string;
   pluginId?: string;
+  /** Plugin-relative icon of the skill or, failing that, of its plugin. */
+  iconPath?: string;
+  /** Desktop URL of `iconPath` (served by /api/plugins/icon). */
+  iconUrl?: string;
+  argumentHint?: string;
+}
+
+/** The icon shown for a plugin skill: its own icon, else the plugin's. */
+export function skillIconPath(skill: Pick<SkillConfig, "iconPath">, plugin?: Pick<InstalledPlugin, "iconPath">): string | undefined {
+  return skill.iconPath ?? plugin?.iconPath;
 }
 
 export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]): ChatCommand[] {
@@ -51,17 +61,32 @@ export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]
   for (const plugin of [...plugins].sort((a, b) => a.id.localeCompare(b.id))) {
     if (!plugin.enabled || !plugin.grantedPermissions.includes("commands.register") ||
         !plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission))) continue;
+    const pluginCommand = (name: string, skill: SkillConfig): ChatCommand => {
+      const iconPath = skillIconPath(skill, plugin);
+      const iconUrl = pluginIconUrl(plugin.id, iconPath);
+      return { name, kind: "skill", label: skill.name, description: skill.description, requiresSession: false,
+        skillId: skill.id, pluginId: plugin.id, ...(iconPath ? { iconPath } : {}), ...(iconUrl ? { iconUrl } : {}),
+        ...(skill.argumentHint ? { argumentHint: skill.argumentHint } : {}) };
+    };
     for (const skill of plugin.skills ?? []) {
       if (!COMMAND_NAME.test(skill.id) || commands.has(skill.id)) continue;
-      commands.set(skill.id, { name: skill.id, kind: "skill", label: skill.name, description: skill.description,
-        requiresSession: false, skillId: skill.id, pluginId: plugin.id });
+      commands.set(skill.id, pluginCommand(skill.id, skill));
+    }
+    // A plugin's primary skill (`<id>:<id>`) is also reachable as `/<id>`.
+    const primary = plugin.skills?.find((skill) => skill.id === `${plugin.id}:${plugin.id}`);
+    if (primary && COMMAND_NAME.test(plugin.id) && !commands.has(plugin.id) && !enabled.has(plugin.id)) {
+      commands.set(plugin.id, pluginCommand(plugin.id, primary));
     }
     for (const alias of plugin.commands ?? []) {
       const skill = enabled.get(alias.skillId);
       if (!skill || commands.has(alias.name)) continue;
+      // The skill's own icon belongs to the plugin only when the plugin supplies the skill.
+      const iconPath = skill.pluginId === plugin.id ? skillIconPath(skill, plugin) : plugin.iconPath;
+      const iconUrl = pluginIconUrl(plugin.id, iconPath);
       commands.set(alias.name, {
         name: alias.name, kind: "skill", label: skill.name, description: alias.description ?? skill.description,
         requiresSession: false, skillId: skill.id, pluginId: plugin.id,
+        ...(iconPath ? { iconPath } : {}), ...(iconUrl ? { iconUrl } : {}),
       });
     }
   }
@@ -72,6 +97,12 @@ export function parseSlashPrompt(prompt: string) {
   const text = prompt.trimStart();
   const match = /^\/([a-z][a-z0-9-]{0,62}(?::[a-z][a-z0-9-]{0,62})?)(?=\s|$)/i.exec(text);
   return match && { name: match[1].toLowerCase(), args: text.slice(match[0].length).trim() };
+}
+
+export function parsePluginMention(prompt: string) {
+  const text = prompt.trimStart();
+  const match = /^@([a-z0-9][a-z0-9-]{0,62})(?=\s|$)/i.exec(text);
+  return match && { id: match[1].toLowerCase(), args: text.slice(match[0].length).trim() };
 }
 
 export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: number, hasPreviousUser: boolean) {

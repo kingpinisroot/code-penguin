@@ -847,7 +847,8 @@ async function desktopFixture(t, { config, peer, preferences } = {}) {
     preferences: { get: () => ({ projects, activeProjectId: "fixture", ...(mcp ? { mcp } : {}) }), ...preferences } });
   t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
   const { origin, hash } = new URL(url);
-  const send = (path, body) => fetch(origin + path, { method: "POST", body: JSON.stringify(body),
+  const send = (path, body, method = "POST") => fetch(origin + path, { method,
+    body: body === undefined ? undefined : JSON.stringify(body),
     headers: { Origin: origin, "Content-Type": "application/json", "X-Penguin-Token": hash.slice(1) } });
   const run = async (input, onEvent = async () => {}) => {
     const response = await send("/api/run", input);
@@ -897,6 +898,32 @@ test("\"allow for this run\" approvals are remembered in memory for the run only
     await send("/api/approval", { id: event.data.id, allow: true });
   });
   assert.equal(approvals.length, 2);
+});
+
+test("session titles are redacted in session API responses", { timeout: 20_000 }, async (t) => {
+  const { send } = await desktopFixture(t, { config: async () => ({
+    model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await scriptedProvider(t, () => ({ content: "ok" })) },
+  }) });
+  const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+  const created = await (await send("/api/sessions", { title: `Debug ${secret} token`, projectId: "fixture" })).json();
+  assert.ok(created.id);
+
+  const detail = await (await send(`/api/sessions/${created.id}`, undefined, "GET")).json();
+  assert.equal(detail.title, "Debug [redacted] token");
+  assert.doesNotMatch(JSON.stringify(detail), new RegExp(secret));
+  const listed = await (await send("/api/sessions", undefined, "GET")).json();
+  const meta = listed.find((item) => item.id === created.id);
+  assert.ok(meta);
+  assert.equal(meta.title, "Debug [redacted] token");
+
+  const renamed = await (await send(`/api/sessions/${created.id}`, { title: `Rename ${secret}` }, "PATCH")).json();
+  assert.equal(renamed.id, created.id);
+  assert.equal(renamed.title, "Rename [redacted]");
+  assert.doesNotMatch(JSON.stringify(renamed), new RegExp(secret));
+  const afterRename = await (await send(`/api/sessions/${created.id}`, undefined, "GET")).json();
+  assert.equal(afterRename.title, "Rename [redacted]");
+  const listedAfter = await (await send("/api/sessions", undefined, "GET")).json();
+  assert.equal(listedAfter.find((item) => item.id === created.id).title, "Rename [redacted]");
 });
 
 // A Codex App Server that delegates to a Penguin model when the prompt asks for it.

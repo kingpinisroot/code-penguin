@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { startDesktop } from "../../dist/desktop/server.mjs";
-import { chatTimeline } from "../../src/desktop/chat.ts";
+import { chatTimeline, parsePluginMention } from "../../src/desktop/chat.ts";
 import { appendSessionEvent, createSession, loadSession } from "../../src/sessions/index.ts";
 import { sessionHistory } from "../../src/cli.ts";
+
+async function writeFiles(base, entries) {
+  for (const [relative, content] of Object.entries(entries)) {
+    const file = join(base, relative);
+    await mkdir(join(file, ".."), { recursive: true });
+    await writeFile(file, typeof content === "string" || Buffer.isBuffer(content) ? content : JSON.stringify(content));
+  }
+}
 
 test("chat timelines, slash commands, streaming, and sidebar actions share session context", { timeout: 15_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "penguin-chat-"));
@@ -128,6 +136,11 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
 
   const boot = await (await send("/api/bootstrap")).json();
   assert.equal(boot.capabilities.openWorkspaceFolder, true);
+  assert.deepEqual(boot.preferences.providers[0].reasoningByModel, {
+    manual: { control: null, modes: ["default"], source: "heuristic" },
+    "o3-mini": { control: "reasoning_effort", modes: ["default", "low", "medium", "high"], reasoningSupported: true, source: "heuristic" },
+    "old-model": { control: null, modes: ["default"], source: "heuristic" },
+  });
   const firstCatalog = await (await send("/api/commands?projectId=one")).json();
   assert.ok(firstCatalog.commands.some(({ name }) => name === "ponytail"));
   assert.ok(firstCatalog.commands.some(({ name }) => name === "fixture-codex-manual"));
@@ -155,7 +168,8 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.match(requests[0].messages[0].content, /explicitly invoked the ponytail skill/);
   assert.equal(requests[0].messages.at(-1).content, "Inspect the note.");
   assert.equal(requests[1].messages.at(-1).role, "tool");
-  assert.doesNotMatch(JSON.stringify(requests[1]), /The note is relevant/);
+  // Reasoning is replayed within the current task (checked against later tasks at the end of this test).
+  assert.equal(requests[1].messages.find(({ role }) => role === "assistant").reasoning_content, "The note is relevant.");
   assert.doesNotMatch(JSON.stringify(events), /example-private-token/);
   const live = events.filter(({ type }) => type === "message").map(({ data }) => data);
   const [user, first, tool, final] = live;
@@ -379,6 +393,13 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
   assert.match(loaded.messages.at(-1).content, /Only the provider tool should retrieve this guide/);
   await run({ projectId: "one", prompt: "/fixture-codex-manual Use the manual." });
   assert.match(requests.at(-1).messages[0].content, /The slash command loads this manual/);
+  // Once a later user message starts a new task, the earlier reasoning is never sent back.
+  const laterTasks = requests.filter(({ messages }) => {
+    const call = messages.findIndex(({ tool_calls: calls }) => calls?.some(({ function: fn }) => fn.arguments.includes("note.txt")));
+    return call >= 0 && messages.slice(call + 1).some(({ role }) => role === "user");
+  });
+  assert.ok(laterTasks.length > 0);
+  for (const request of laterTasks) assert.doesNotMatch(JSON.stringify(request), /The note is relevant/);
 });
 
 test("resuming pairs tool results by saved call ID and keeps legacy positional pairing", () => {
@@ -573,4 +594,319 @@ test("model selection routes, explicit run models and /model default persist per
     assert.deepEqual(await immediate.json(), { model: { provider: "profile-fixture", model } });
   }
   assert.deepEqual((await details(existing.id)).settings.model, { provider: "profile-fixture", model: "gamma" });
+});
+
+test("desktop runs send a declared thinking switch as thinking.type", { timeout: 20_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-deepseek-toggle-"));
+  const previous = process.env.PENGUIN_HOME;
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  process.env.PENGUIN_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    return rm(root, { force: true, recursive: true });
+  });
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+
+  const bodies = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const input = JSON.parse(Buffer.concat(chunks).toString());
+    bodies.push(input);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      choices: [{ message: { content: "Toggle reply." }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
+  const profile = { id: "profile-deepseek", label: "DeepSeek",
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["deepseek-chat", "toggle-chat"],
+    modelPreferences: { "toggle-chat": { reasoning: { control: "thinking.type", levels: ["none", "on"] } } } };
+  const projects = [{ id: "one", workspace, name: "DeepSeek project", sources: [] }];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects, activeProjectId: "one", providers: [profile],
+        defaults: { provider: profile.id, model: "toggle-chat" } }),
+      key: async () => "fixture-key", keyStorage: () => false, save: async () => {},
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (path, method = "GET", data) => fetch(origin + path, { method, headers, body: JSON.stringify(data) });
+
+  const boot = await (await send("/api/bootstrap")).json();
+  assert.deepEqual(boot.preferences.providers[0].reasoningByModel, {
+    // A deepseek name alone is no longer a guess.
+    "deepseek-chat": { control: null, modes: ["default"], source: "heuristic" },
+    // A declared switch still works.
+    "toggle-chat": { control: "thinking.type", modes: ["default", "none", "on"], reasoningSupported: true, source: "manual" },
+  });
+  const created = await (await send("/api/sessions", "POST", { projectId: "one", title: "DeepSeek toggle" })).json();
+  const run = async (input) => {
+    const response = await send("/api/run", "POST", { session: created.id, ...input });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const events = text.trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events.at(-1).data, { code: 0, stopped: false });
+    return events;
+  };
+
+  await run({ prompt: "Think off.", reasoning: "none" });
+  assert.deepEqual(bodies.at(-1).thinking, { type: "disabled" });
+  assert.ok(!Object.hasOwn(bodies.at(-1), "reasoning_effort"));
+  await run({ prompt: "Think on.", reasoning: "on" });
+  assert.deepEqual(bodies.at(-1).thinking, { type: "enabled" });
+  assert.ok(!Object.hasOwn(bodies.at(-1), "reasoning_effort"));
+});
+
+test("resuming keeps saved assistant reasoning for providers that replay it", () => {
+  const history = sessionHistory([
+    { role: "user", content: "Read it." },
+    { role: "assistant", content: "", reasoning: "Look at the file.", tool_calls: [{ id: "r", name: "readFile", args: { path: "a" } }] },
+    { role: "tool", content: "a", tool_call_id: "r" },
+    { role: "assistant", content: "Done.", reasoning: "" },
+  ]);
+  assert.equal(history[1].reasoning, "Look at the file.");
+  assert.ok(!Object.hasOwn(history[3], "reasoning"));
+});
+
+test("desktop plugin hooks and MCP servers require all grants and block then allow writeFile", { timeout: 45_000 }, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-plugin-guard-")));
+  const home = join(root, "home");
+  const userHome = join(root, "user");
+  const workspace = join(root, "workspace");
+  await Promise.all([mkdir(home), mkdir(userHome), mkdir(workspace)]);
+  const previous = { PENGUIN_HOME: process.env.PENGUIN_HOME, HOME: process.env.HOME, CODEX_HOME: process.env.CODEX_HOME };
+  process.env.PENGUIN_HOME = home;
+  process.env.HOME = userHome;
+  delete process.env.CODEX_HOME;
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return rm(root, { force: true, recursive: true });
+  });
+
+  const source = join(root, "guard-source");
+  const node = JSON.stringify(process.execPath);
+  await writeFiles(source, {
+    ".claude-plugin/plugin.json": { name: "guard", version: "1.0.0", description: "Guards writes." },
+    "hooks/hooks.json": { hooks: {
+      PreToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command",
+        command: `${node} "\${CLAUDE_PLUGIN_ROOT}/hooks/deny.mjs"`, timeout: 5 }] }],
+    } },
+    "hooks/deny.mjs": [
+      "let raw = ''; for await (const chunk of process.stdin) raw += chunk;",
+      "const input = JSON.parse(raw);",
+      "const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;",
+      "const projectDir = process.env.CLAUDE_PROJECT_DIR;",
+      "if (!pluginRoot || !projectDir) {",
+      "  process.stdout.write(JSON.stringify({ continue: false, stopReason: 'missing hook env' }));",
+      "} else {",
+      "  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_event_name,",
+      "    permissionDecision: 'deny', permissionDecisionReason: 'Blocked by plugin' } }));",
+      "}",
+    ].join("\n"),
+    ".mcp.json": { mcpServers: {
+      local: { command: "/bin/false", args: ["${CLAUDE_PLUGIN_ROOT}/server.js"], env: { GUARD_API_KEY: "mcp-stdio-secret" } },
+      remote: { type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer mcp-http-secret" } },
+    } },
+  });
+
+  const requests = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const input = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(input);
+    const last = input.messages.at(-1);
+    const message = last?.role === "user"
+      ? { role: "assistant", content: "", tool_calls: [{ id: `write-${last.content}`,
+          type: "function", function: { name: "writeFile",
+            arguments: JSON.stringify({ path: /^Write (\S+)$/.exec(last.content)?.[1] ?? "fallback.txt",
+              content: `content for ${/^Write (\S+)$/.exec(last.content)?.[1] ?? "fallback.txt"}` }) } }] }
+      : { role: "assistant", content: "Finished." };
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      choices: [{ message, finish_reason: message.tool_calls?.length ? "tool_calls" : "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  const profile = { id: "profile-fixture", label: "Fixture", adapter: "openai",
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["fixture-model"] };
+  const projects = [{ id: "one", workspace, name: "Guard project", sources: [] }];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects, activeProjectId: "one", providers: [profile],
+        defaults: { provider: profile.id, model: "fixture-model", permissionPreset: "workspace-write" } }),
+      key: async () => "fixture-key", keyStorage: () => false, save: async () => {},
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (route, method = "GET", data) => fetch(origin + route, { method, headers,
+    body: data === undefined ? undefined : JSON.stringify(data) });
+  const body = async (route, method = "GET", data) => (await send(route, method, data)).json();
+
+  const installedResponse = await send("/api/plugins/install", "POST", { path: source });
+  assert.equal(installedResponse.status, 201);
+  const installed = (await installedResponse.json()).plugin;
+  assert.deepEqual([...installed.permissions].sort(), ["hooks.register", "mcp.register", "network", "shell.execute"]);
+  assert.deepEqual([...installed.contributes].sort(), ["hooks", "mcp"]);
+
+  const plugin = (await body("/api/plugins/guard")).plugin;
+  assert.equal(plugin.hooks[0].timeoutMs, 5000, "hook timeout is seconds converted to milliseconds");
+  assert.ok(new RegExp(plugin.hooks[0].matcher).test("writeFile"));
+  assert.ok(new RegExp(plugin.hooks[0].matcher).test("Write"));
+  assert.deepEqual(plugin.mcpServers, [
+    { name: "plugin-guard-local", pluginServer: "local", transport: "stdio", command: "/bin/false" },
+    { name: "plugin-guard-remote", pluginServer: "remote", transport: "http", url: "http://127.0.0.1:1/mcp" },
+  ]);
+  for (const payload of [plugin, ...(await body("/api/plugins"))]) {
+    assert.ok(!JSON.stringify(payload).includes("mcp-stdio-secret"), "stdio env secrets are stripped");
+    assert.ok(!JSON.stringify(payload).includes("mcp-http-secret"), "HTTP header secrets are stripped");
+  }
+
+  for (const missing of [...installed.permissions].sort()) {
+    const granted = installed.permissions.filter((permission) => permission !== missing);
+    assert.equal((await send("/api/plugins/guard/permissions", "PUT", { granted })).status, 200);
+    const denied = await send("/api/plugins/guard", "PATCH", { enabled: true });
+    assert.equal(denied.status, 409, `missing ${missing}`);
+    assert.match((await denied.json()).error, /Grant every requested plugin permission/);
+    assert.equal((await body("/api/plugins/guard")).plugin.enabled, false);
+  }
+  assert.equal((await send("/api/plugins/guard/permissions", "PUT", { granted: installed.permissions })).status, 200);
+  const enabled = await send("/api/plugins/guard", "PATCH", { enabled: true });
+  assert.equal(enabled.status, 200);
+  assert.equal((await enabled.json()).plugin.enabled, true);
+
+  const runPrompt = async (session, prompt) => {
+    const response = await send("/api/run", "POST", { session, prompt });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const events = text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(events.at(-1).type, "finished");
+    assert.deepEqual(events.at(-1).data, { code: 0, stopped: false });
+    return events;
+  };
+
+  const blockedSession = await (await send("/api/sessions", "POST", { projectId: "one", title: "Blocked write" })).json();
+  const blockedStart = requests.length;
+  await runPrompt(blockedSession.id, "Write blocked.txt");
+  const blockedRequests = requests.slice(blockedStart);
+  assert.equal(blockedRequests.length, 2);
+  const blockedTool = blockedRequests[1].messages.find((message) => message.role === "tool");
+  assert.match(blockedTool.content, /Blocked by plugin/);
+  await assert.rejects(readFile(join(workspace, "blocked.txt")), /ENOENT/);
+
+  assert.equal((await send("/api/plugins/guard", "PATCH", { enabled: false })).status, 200);
+  const allowedSession = await (await send("/api/sessions", "POST", { projectId: "one", title: "Allowed write" })).json();
+  const allowedStart = requests.length;
+  await runPrompt(allowedSession.id, "Write allowed.txt");
+  const allowedRequests = requests.slice(allowedStart);
+  assert.equal(allowedRequests.length, 2);
+  const allowedTool = allowedRequests[1].messages.find((message) => message.role === "tool");
+  assert.doesNotMatch(allowedTool.content, /Blocked by plugin/);
+  assert.equal(JSON.parse(allowedTool.content).path, "allowed.txt");
+  assert.equal(await readFile(join(workspace, "allowed.txt"), "utf8"), "content for allowed.txt");
+});
+
+test("leading @plugin mentions activate the plugin primary skill while inline or unknown mentions stay plain text", async (t) => {
+  assert.deepEqual(parsePluginMention("@egm check this"), { id: "egm", args: "check this" });
+  assert.deepEqual(parsePluginMention("  @Code-Review  "), { id: "code-review", args: "" });
+  assert.deepEqual(parsePluginMention("@123 ok"), { id: "123", args: "ok" });
+  assert.equal(parsePluginMention("@"), null);
+  assert.equal(parsePluginMention("@-x"), null);
+  assert.equal(parsePluginMention("   "), null);
+  assert.equal(parsePluginMention("@note.txt check"), null);
+  assert.equal(parsePluginMention("please ask @egm later"), null);
+
+  const root = await mkdtemp(join(tmpdir(), "penguin-plugin-mention-"));
+  const previous = process.env.PENGUIN_HOME;
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const pluginSrc = join(root, "plugin-src");
+  const soloPluginSrc = join(root, "solo-plugin");
+  process.env.PENGUIN_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    return rm(root, { force: true, recursive: true });
+  });
+  await writeFiles(pluginSrc, {
+    ".claude-plugin/plugin.json": { name: "egm", version: "1.0.0" },
+    "skills/egm/SKILL.md": "---\nname: egm\ndescription: Primary plugin skill\n---\nAlways verify carefully.\n",
+  });
+  await writeFiles(soloPluginSrc, {
+    ".claude-plugin/plugin.json": { name: "solo", version: "1.0.0" },
+    "skills/helper/SKILL.md": "---\nname: helper\ndescription: Sole plugin skill\n---\nUse solo helper mode.\n",
+  });
+  await mkdir(home, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const requests = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+    response.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "Handled." }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`);
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  const profile = { id: "p1", label: "Fixture", adapter: "openai", baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ["m1"] };
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    preferences: {
+      get: () => ({ projects: [{ id: "one", workspace, name: "Mention project", sources: [] }], activeProjectId: "one",
+        providers: [profile], defaults: { provider: profile.id, model: "m1", permissionPreset: "read-only" } }),
+      key: async () => "k", keyStorage: () => false, save: async () => {},
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  t.after(() => new Promise((resolve) => { provider.close(resolve); provider.closeAllConnections(); }));
+
+  const { origin, hash } = new URL(url);
+  const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
+  const send = (route, method = "GET", data) => fetch(origin + route, { method, headers,
+    body: data === undefined ? undefined : JSON.stringify(data) });
+
+  const installed = (await (await send("/api/plugins/install", "POST", { path: pluginSrc })).json()).plugin;
+  assert.equal((await send("/api/plugins/egm/permissions", "PUT", { granted: installed.permissions })).status, 200);
+  assert.equal((await send("/api/plugins/egm", "PATCH", { enabled: true })).status, 200);
+  const soloInstalled = (await (await send("/api/plugins/install", "POST", { path: soloPluginSrc })).json()).plugin;
+  assert.equal((await send("/api/plugins/solo/permissions", "PUT", { granted: soloInstalled.permissions })).status, 200);
+  assert.equal((await send("/api/plugins/solo", "PATCH", { enabled: true })).status, 200);
+  const session = await (await send("/api/sessions", "POST", { projectId: "one", title: "Mentions" })).json();
+
+  const resPlugin = await send("/api/run", "POST", { session: session.id, prompt: "@egm focus on edge cases" });
+  assert.equal(resPlugin.status, 200);
+  const pluginEvents = (await resPlugin.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(pluginEvents.at(-1).type, "finished");
+  assert.match(JSON.stringify(requests.at(-1).messages), /Always verify carefully/);
+  assert.equal(requests.at(-1).messages.at(-1).content, "focus on edge cases");
+
+  const resSolo = await send("/api/run", "POST", { session: session.id, prompt: "@solo inspect" });
+  assert.equal(resSolo.status, 200);
+  await resSolo.text();
+  assert.match(JSON.stringify(requests.at(-1).messages), /Use solo helper mode/);
+  assert.equal(requests.at(-1).messages.at(-1).content, "inspect");
+
+  const resPlain = await send("/api/run", "POST", { session: session.id, prompt: "@nobody hello" });
+  assert.equal(resPlain.status, 200);
+  await resPlain.text();
+  assert.equal(requests.at(-1).messages.at(-1).content, "@nobody hello");
 });

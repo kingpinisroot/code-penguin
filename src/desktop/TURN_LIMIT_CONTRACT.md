@@ -78,3 +78,22 @@ assistant reply resumes from the saved history without adding a user message.
 After a turn-limit stop, the last message is the "not run" tool result, so
 `/continue` resumes directly. Each continuation is a new run with its own run
 ID and the chat's normal turn IDs.
+
+## Desktop pause and resume
+
+The desktop shows **Safe pause** only for a run with `canPause`. The control
+sends `POST /api/pause` with that run's `id`. It stays disabled as **Pausing…**
+while the current step finishes. **Stop** remains available for cancellation.
+After a reload, `GET /api/runs` supplies both `canPause` and `pauseRequested`.
+
+The strip shows the model, reasoning choice, elapsed time and latest
+`turn_progress.turn`. It adds the turn budget only when `turn_limit.maxTurns`
+is positive. It also shows automatic continuations and the latest recovery
+notice. These values belong to the running conversation.
+
+`run_paused` reports completed turns and the number of unstarted actions
+skipped. A paused result or `finished.paused` exposes **Resume** after the
+run ends. The user can change reasoning for the chat and optionally enter
+a new instruction. Resume submits that instruction or `/continue` through
+the normal chat flow, preserving draft checks and permissions. A
+`loop-guard` result explains the repeated tool errors and offers **Continue**.

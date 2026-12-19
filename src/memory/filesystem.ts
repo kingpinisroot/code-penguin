@@ -12,14 +12,14 @@ const BRAIN_NAME = /^[a-z0-9][a-z0-9-]{0,62}\.md$/;
 export class MemoryFileManager {
   constructor(private readonly directory = MEMORY_DIRECTORY) {}
 
-  async loadPromptFiles(projectPath: string, penguinHome?: string, readProject = true) {
+  async loadPromptFiles(projectPath: string, penguinHome?: string, readProject = true, readUser = true) {
     const project: Record<string, string> = {};
     const user: Record<string, string> = {};
     const home = process.env.HOME ?? process.env.USERPROFILE;
     const directory = penguinHome ?? (home ? path.join(home, ".penguin") : undefined);
     for (const name of MEMORY_FILES) {
       const projectFile = readProject ? await this.tryReadFile(path.join(projectPath, name)) : null;
-      const userFile = directory ? await this.tryReadFile(path.join(directory, name)) : null;
+      const userFile = readUser && directory ? await this.tryReadFile(path.join(directory, name)) : null;
       if (projectFile !== null) project[name] = projectFile;
       if (userFile !== null) user[name] = userFile;
     }

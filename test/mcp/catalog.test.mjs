@@ -1,6 +1,9 @@
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mcpCatalog } from "../../src/mcp/catalog.ts";
+import { findMcpCatalogEntry, mcpCatalog } from "../../src/mcp/catalog.ts";
+import { isSafeSvgIcon } from "../../src/plugins/icon.ts";
 
 const ORIGINAL = ["brave-search", "github", "filesystem", "postgresql", "playwright", "slack", "google-drive", "chrome-devtools",
   "linear", "notion", "sentry", "memory", "sequential-thinking"];
@@ -105,4 +108,30 @@ test("configured servers report their catalog status and transport support", () 
   const exa = catalog.entries.find(({ id }) => id === "exa");
   assert.equal(exa.installationStatus, "disabled");
   assert.equal(exa.configurations[0].transportSupported, true);
+});
+
+test("all 28 MCP catalog entries have safe bundled provider logos registered in server assets and build", async () => {
+  const { entries } = mcpCatalog({});
+  const serverSource = await readFile(path.resolve("src/desktop/server.ts"), "utf8");
+  const buildSource = await readFile(path.resolve("build.js"), "utf8");
+  assert.equal(entries.length, 28);
+  assert.equal(findMcpCatalogEntry("supabase")?.provider.logoUrl, "/provider-logos/supabase.svg");
+  assert.equal(findMcpCatalogEntry("missing"), undefined);
+  const diskLogos = new Set((await readdir(path.resolve("src/desktop/provider-logos"))).filter((name) => name.endsWith(".svg")));
+  const expectedProviderFiles = new Set(
+    entries.map((entry) => entry.provider.logoUrl.slice("/provider-logos/".length)).filter((file) => file !== "brave.svg"),
+  );
+  assert.deepEqual([...diskLogos].sort(), [...expectedProviderFiles].sort(), "provider-logos/ SVGs match MCP catalog 1:1");
+  for (const entry of entries) {
+    assert.match(entry.provider.logoUrl ?? "", /^\/provider-logos\/[a-z0-9-]+\.svg$/, `${entry.id} logoUrl`);
+    const file = entry.provider.logoUrl.slice("/provider-logos/".length);
+    const svgPath = file === "brave.svg"
+      ? path.resolve("src/desktop/brave.svg")
+      : path.resolve("src/desktop/provider-logos", file);
+    assert.equal(isSafeSvgIcon(await readFile(svgPath)), true, `${entry.id} safe svg (${file})`);
+    const serverAssetTarget = file === "brave.svg" ? "brave.svg" : `provider-logos/${file}`;
+    assert.ok(serverSource.includes(`["${entry.provider.logoUrl}", ["${serverAssetTarget}", "image/svg+xml"]]`), `${entry.provider.logoUrl} in server.ts`);
+    const buildEntry = file === "brave.svg" ? '"src/desktop/brave.svg"' : `"src/desktop/provider-logos/${file}"`;
+    assert.ok(buildSource.includes(buildEntry), `${buildEntry} in build.js`);
+  }
 });

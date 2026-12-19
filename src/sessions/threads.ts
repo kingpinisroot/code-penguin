@@ -19,7 +19,7 @@ import type { RateLimitSnapshot } from "../llm/usage.js";
 import { selectedSessionEvents } from "./variants.js";
 import {
   appendSessionEvent, createSessionBranch, deleteSession, DEFAULT_SESSIONS_DIR_NAME, messagesFromEvents, runtimeLink,
-  sessionPreview, summarizeTokenUsage, writeSessionEvents,
+  redactSecretsInString, sessionPreview, summarizeTokenUsage, writeSessionEvents,
   type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTokenUsage,
 } from "./index.js";
 
@@ -63,6 +63,7 @@ export interface ThreadSummary {
   projectId?: string;
   model: string;
   messageCount: number;
+  attachmentCount: number;
   parentSessionId?: string;
   parentSessionDeleted?: boolean;
   branchType?: "fork" | "edit" | "regenerate";
@@ -107,6 +108,7 @@ export function summaryFromHeader(id: string, meta: Header, projects?: readonly 
     ...(projectId ? { projectId } : {}),
     model: str(meta.model) ?? "",
     messageCount: Number.isFinite(meta.messageCount) ? Number(meta.messageCount) : 0,
+    attachmentCount: Array.isArray(meta.attachments) ? meta.attachments.length : 0,
     ...(str(meta.parentSessionId) ? { parentSessionId: str(meta.parentSessionId) } : {}),
     ...(meta.parentSessionDeleted === true ? { parentSessionDeleted: true } : {}),
     ...(["fork", "edit", "regenerate"].includes(String(meta.branchType)) ? { branchType: meta.branchType as ThreadSummary["branchType"] } : {}),
@@ -128,29 +130,75 @@ export function summaryFromHeader(id: string, meta: Header, projects?: readonly 
   };
 }
 
-async function readHeader(file: string): Promise<{ meta: Header; raw: string } | undefined> {
-  const raw = await fsPromises.readFile(file, "utf8").catch(() => undefined);
-  if (!raw) return undefined;
-  const newline = raw.indexOf("\n");
+/** Read size while looking for the end of the header line. */
+const HEADER_CHUNK_BYTES = 64 * 1024;
+/** Longest header line read; a longer first line is treated as damaged. */
+const MAX_HEADER_BYTES = 4 * 1024 * 1024;
+
+/**
+ * The header (line 1) of a session file, read in chunks up to the first
+ * newline, so the transcript itself is not read. `stat` identifies the
+ * file version for the legacy preview cache.
+ */
+async function readHeader(file: string): Promise<{ meta: Header; stat: { ino: number; size: number; mtimeMs: number } } | undefined> {
+  let handle: fsPromises.FileHandle | undefined;
   try {
-    const meta = JSON.parse(newline < 0 ? raw : raw.slice(0, newline));
-    return meta && typeof meta === "object" && !Array.isArray(meta) ? { meta, raw } : undefined;
+    handle = await fsPromises.open(file, "r");
+    const stat = await handle.stat();
+    if (!stat.isFile()) return undefined;
+    const chunks: Buffer[] = [];
+    let length = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.min(HEADER_CHUNK_BYTES, MAX_HEADER_BYTES - length));
+      if (!chunk.length) return undefined;
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, length);
+      if (!bytesRead) break;
+      const newline = chunk.subarray(0, bytesRead).indexOf(0x0a);
+      chunks.push(chunk.subarray(0, newline < 0 ? bytesRead : newline));
+      length += bytesRead;
+      if (newline >= 0) break;
+    }
+    const line = Buffer.concat(chunks).toString("utf8");
+    if (!line) return undefined;
+    const meta = JSON.parse(line);
+    return meta && typeof meta === "object" && !Array.isArray(meta)
+      ? { meta, stat: { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs } } : undefined;
   } catch { return undefined; }
+  finally { await handle?.close().catch(() => undefined); }
 }
 
+/**
+ * Previews of sessions written before previews were kept in the header,
+ * keyed by file and version: such a file is parsed once, not on every
+ * listing or search.
+ */
+const legacyPreviews = new Map<string, { ino: number; size: number; mtimeMs: number; preview: SessionPreview }>();
+const LEGACY_PREVIEW_CACHE = 2048;
+
 /** Preview for sessions written before previews were kept in the header. */
-function legacyPreview(raw: string): SessionPreview {
+async function legacyPreview(file: string, stat: { ino: number; size: number; mtimeMs: number }): Promise<SessionPreview> {
+  const cached = legacyPreviews.get(file);
+  if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.preview;
+  const raw = await fsPromises.readFile(file, "utf8").catch(() => "");
   const events: SessionEvent[] = [];
-  for (const line of raw.split("\n").slice(1)) {
-    if (!line) continue;
-    try { events.push(JSON.parse(line)); } catch { return {}; }
+  let preview: SessionPreview = {};
+  parse: {
+    for (const line of raw.split("\n").slice(1)) {
+      if (!line) continue;
+      try { events.push(JSON.parse(line)); } catch { break parse; }
+    }
+    preview = sessionPreview(events);
   }
-  return sessionPreview(events);
+  if (legacyPreviews.size >= LEGACY_PREVIEW_CACHE) legacyPreviews.delete(legacyPreviews.keys().next().value!);
+  legacyPreviews.set(file, { ...stat, preview });
+  return preview;
 }
 
 export async function readThreadSummaries(options: {
   penguinHome?: string;
   projects?: readonly { id: string; workspace: string | null }[];
+  /** Stops the listing between files (rejects with the signal's reason). */
+  signal?: AbortSignal;
 }): Promise<ThreadSummary[]> {
   const dir = sessionsDir(home(options.penguinHome));
   const names = await fsPromises.readdir(dir).catch((error: NodeJS.ErrnoException) => {
@@ -162,10 +210,12 @@ export async function readThreadSummaries(options: {
     if (!name.endsWith(".jsonl")) continue;
     const id = name.slice(0, -".jsonl".length);
     if (!SESSION_ID.test(id)) continue;
-    const header = await readHeader(path.join(dir, name));
+    options.signal?.throwIfAborted();
+    const file = path.join(dir, name);
+    const header = await readHeader(file);
     if (!header) continue;
     summaries.push(summaryFromHeader(id, header.meta, options.projects,
-      header.meta.preview ? undefined : legacyPreview(header.raw)));
+      header.meta.preview ? undefined : await legacyPreview(file, header.stat)));
   }
   return summaries;
 }
@@ -249,7 +299,10 @@ export function validatePageOptions(input: Record<string, string | null | undefi
   const limitText = input.limit;
   const limit = limitText == null || limitText === "" ? DEFAULT_PAGE_SIZE : Number(limitText);
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw bad("limit");
-  const archived = (input.archived ?? "exclude") as ArchivedFilter;
+  // `archived` also accepts booleans: true lists archived threads only, false excludes them.
+  const archivedText = input.archived == null || input.archived === "" ? "exclude"
+    : input.archived === "true" ? "only" : input.archived === "false" ? "exclude" : input.archived;
+  const archived = archivedText as ArchivedFilter;
   if (!["exclude", "include", "only"].includes(archived)) throw bad("archived");
   const sort = (input.sort ?? "updated") as ThreadSort;
   if (!["updated", "created"].includes(sort)) throw bad("sort");
@@ -259,10 +312,17 @@ export function validatePageOptions(input: Record<string, string | null | undefi
     if (value !== "true" && value !== "false") throw bad(name);
     return value === "true";
   };
-  const query = input.q ?? undefined;
-  if (query !== undefined && query.length > 200) throw bad("q");
-  const parent = input.parent ?? undefined;
-  if (parent !== undefined && !SESSION_ID.test(parent)) throw bad("parent");
+  // `query` and `parentSessionId` are accepted as aliases of `q` and `parent`; when both are sent they must agree.
+  const alias = (name: string, other: string) => {
+    const first = input[name] == null || input[name] === "" ? undefined : input[name]!;
+    const second = input[other] == null || input[other] === "" ? undefined : input[other]!;
+    if (first !== undefined && second !== undefined && first !== second) throw bad(other);
+    return first ?? second;
+  };
+  const query = alias("q", "query");
+  if (query !== undefined && query.length > 200) throw bad(input.q ? "q" : "query");
+  const parent = alias("parent", "parentSessionId");
+  if (parent !== undefined && !SESSION_ID.test(parent)) throw bad(input.parent ? "parent" : "parentSessionId");
   const projectId = input.projectId ?? undefined;
   if (projectId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(projectId)) throw bad("projectId");
   return { limit, archived, sort, pinned: flag("pinned"), unread: flag("unread"), query, parentSessionId: parent, projectId,
@@ -292,6 +352,96 @@ export async function listThreadPage(options: ThreadPageOptions): Promise<Thread
     version: THREAD_API_VERSION, items, total: all.length,
     nextCursor: more && last ? encodeCursor({ s: sort, k: sortKey(last, sort), i: last.id, f: filterFingerprint(options) }) : null,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Ranked search (unified desktop search)
+// ---------------------------------------------------------------------------
+
+export interface ThreadSearchHit {
+  summary: ThreadSummary;
+  score: number;
+  /** Header field the best match came from. */
+  field: "title" | "tags" | "firstPrompt" | "lastMessage" | "id";
+  /** A short, redacted excerpt around the first match in a preview field. */
+  snippet?: string;
+}
+
+export const THREAD_SEARCH_LIMIT = 50;
+const SNIPPET_RADIUS = 60;
+
+function excerpt(text: string, term: string): string | undefined {
+  // Redact the whole text first, so a slice boundary cannot split a secret into an unrecognisable fragment.
+  const flat = redactSecretsInString(text).replace(/\s+/g, " ").trim();
+  const at = flat.toLowerCase().indexOf(term);
+  if (at < 0) return undefined;
+  const start = Math.max(0, at - SNIPPET_RADIUS);
+  const end = Math.min(flat.length, at + term.length + SNIPPET_RADIUS);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+}
+
+/**
+ * Rank threads of one project against a query using header fields only
+ * (title, tags, stored previews, ID): only each file's header line is read
+ * (legacy files without stored previews are parsed once and cached). Every term
+ * must match some field. Archived threads match but rank lower. An empty
+ * query returns the most recently updated threads (pinned first).
+ */
+export async function searchThreads(options: {
+  penguinHome?: string;
+  projects?: readonly { id: string; workspace: string | null }[];
+  projectId?: string;
+  query: string;
+  limit?: number;
+  /** Stops the search between files (rejects with the signal's reason). */
+  signal?: AbortSignal;
+}): Promise<{ hits: ThreadSearchHit[]; total: number }> {
+  const limit = Math.max(1, Math.min(THREAD_SEARCH_LIMIT, Math.floor(options.limit ?? 8)));
+  const query = options.query.trim().toLowerCase().slice(0, 200);
+  const terms = query.split(/\s+/).filter(Boolean).slice(0, 8);
+  const summaries = (await readThreadSummaries(options))
+    .filter((summary) => !options.projectId || summary.projectId === options.projectId);
+  const hits: ThreadSearchHit[] = [];
+  for (const summary of summaries) {
+    if (!terms.length) {
+      if (summary.archived) continue;
+      hits.push({ summary, score: summary.pinned ? 1 : 0, field: "title" });
+      continue;
+    }
+    const fields: Array<[ThreadSearchHit["field"], string, number]> = [
+      ["title", (summary.title ?? "").toLowerCase(), 40],
+      ["tags", summary.tags.join(" ").toLowerCase(), 25],
+      ["firstPrompt", (summary.preview.firstPrompt ?? "").toLowerCase(), 15],
+      ["lastMessage", (summary.preview.lastMessage ?? "").toLowerCase(), 10],
+      ["id", summary.id.toLowerCase(), 5],
+    ];
+    let score = 0;
+    let best: [ThreadSearchHit["field"], number] | undefined;
+    let matchedAll = true;
+    for (const term of terms) {
+      let termScore = 0;
+      for (const [field, text, weight] of fields) {
+        const at = text.indexOf(term);
+        if (at < 0) continue;
+        const bonus = at === 0 ? 2 : /[\s\-_/.:]/.test(text[at - 1] ?? "") ? 1.5 : 1;
+        const value = weight * bonus;
+        if (value > termScore) termScore = value;
+        if (!best || value > best[1]) best = [field, value];
+      }
+      if (!termScore) { matchedAll = false; break; }
+      score += termScore;
+    }
+    if (!matchedAll || !best) continue;
+    if ((summary.title ?? "").toLowerCase() === query) score += 50;
+    if (summary.pinned) score += 5;
+    if (summary.archived) score *= 0.5;
+    const field = best[0];
+    const preview = field === "firstPrompt" ? summary.preview.firstPrompt : field === "lastMessage" ? summary.preview.lastMessage : undefined;
+    const snippet = preview ? excerpt(preview, terms.find((term) => preview.toLowerCase().includes(term)) ?? terms[0]) : undefined;
+    hits.push({ summary, score, field, ...(snippet ? { snippet } : {}) });
+  }
+  hits.sort((a, b) => b.score - a.score || compareDesc([a.summary.updatedAt, a.summary.id], [b.summary.updatedAt, b.summary.id]));
+  return { hits: hits.slice(0, limit), total: hits.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -482,12 +632,18 @@ function lastVisibleIndex(events: SessionEvent[]): number {
 
 export interface CompactionBoundary {
   version: 1;
-  mode: "idle" | "manual";
+  /** `auto`: recorded by a run that compacted its own context window mid-run. */
+  mode: "idle" | "manual" | "auto";
   /** First event index that stays in the model context. */
   boundaryEventIndex: number;
   droppedMessages: number;
   focus?: string;
+  /** Bounded, redacted digest of the compacted work (files, commands, failures, last status). */
+  summary?: string;
 }
+
+/** Longest compaction summary carried in a boundary or marker. */
+export const COMPACTION_SUMMARY_LIMIT = 3000;
 
 export interface IdleCompactionOptions {
   penguinHome?: string;
@@ -559,14 +715,16 @@ export async function compactThreadIdle(session: Session, options: IdleCompactio
 
 /** Messages for the next run, honoring a compaction boundary. */
 export function compactedMessages(messages: (events: SessionEvent[], end?: number, start?: number) => SessionMessage[],
-  events: SessionEvent[], runtimeStart: number, end = events.length): { messages: SessionMessage[]; prior?: { droppedMessages: number; focus?: string } } {
+  events: SessionEvent[], runtimeStart: number, end = events.length): { messages: SessionMessage[]; prior?: { droppedMessages: number; focus?: string; summary?: string } } {
   const boundary = compactionBoundary(events, end);
   if (!boundary || boundary.boundaryEventIndex <= runtimeStart || boundary.boundaryEventIndex >= end) {
     return { messages: messages(events, end, runtimeStart) };
   }
   return {
     messages: messages(events, end, boundary.boundaryEventIndex),
-    prior: { droppedMessages: boundary.droppedMessages, ...(boundary.focus ? { focus: boundary.focus } : {}) },
+    prior: { droppedMessages: boundary.droppedMessages, ...(boundary.focus ? { focus: boundary.focus } : {}),
+      ...(typeof boundary.summary === "string" && boundary.summary.trim()
+        ? { summary: boundary.summary.trim().slice(0, COMPACTION_SUMMARY_LIMIT) } : {}) },
   };
 }
 
@@ -602,7 +760,8 @@ function descendantsOf(id: string, summaries: readonly ThreadSummary[]): string[
  *  - "detach": forks/branches survive and are marked `parentSessionDeleted`.
  *  - "delete": every descendant branch is deleted as well.
  * Nothing is deleted if any affected thread has an active run. Run lease files
- * are removed with their sessions; workspace checkpoints are not touched.
+ * and turn checkpoints are removed with their sessions; workspace checkpoints
+ * (`penguin checkpoint`) and workspace files are not touched.
  */
 export async function deleteThread(options: { id: string; descendants: DescendantPolicy; penguinHome?: string }):
   Promise<{ deleted: string[]; detached: string[] }> {

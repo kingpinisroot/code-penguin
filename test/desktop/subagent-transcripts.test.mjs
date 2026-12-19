@@ -222,3 +222,32 @@ test("sanitizeTranscript strips control characters from metadata and runRuntimeC
   assert.doesNotMatch(result.error, new RegExp(token));
   assert.doesNotMatch(JSON.stringify(events), new RegExp(token));
 });
+
+test("runRuntimeChat redacts Bearer and provider keys inside object notice events", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-notice-redact-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  await Promise.all([mkdir(home), mkdir(workspace)]);
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const events = [];
+  const runtime = { ...runtimes.opencode, async run(turn) {
+    turn.onEvent({
+      type: "notice",
+      name: "recovery",
+      data: { kind: "provider_backoff", attempt: 1, delayMs: 500, message: "Rejected Bearer topsecret-bearer-token and sk-objectnoticetest123456" },
+    });
+    return { state: "completed", code: 0 };
+  } };
+  await runRuntimeChat({
+    runtime, policy: "read-only", prompt: "go", workspace, penguinHome: home,
+    projectId: "project", attachments: [], messageAttachments: [], signal: new AbortController().signal,
+    claimSession: async () => {}, responseId: () => "id",
+    canEdit: async () => true, approve: async () => false, interact: async () => ({ allow: false }),
+    send: (type, data) => events.push({ type, data }),
+  });
+  const recovery = events.find(({ type }) => type === "recovery");
+  assert.ok(recovery);
+  assert.equal(recovery.data.kind, "provider_backoff");
+  assert.doesNotMatch(recovery.data.message, /topsecret-bearer-token|sk-objectnoticetest/);
+  assert.match(recovery.data.message, /Bearer \[redacted\]/);
+});

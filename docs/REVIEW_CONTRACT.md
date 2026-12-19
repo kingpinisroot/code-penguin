@@ -64,6 +64,7 @@ interface ReviewRunRequest {
   session: string;       // required; the chat that stores the results
   fingerprint: string;   // required; `fingerprint` from GET /api/git/changes (64 hex characters)
   reviewer?: string;     // reviewer ID from GET /api/review; default "default"
+  model?: { provider: string; model: string };  // optional; review with this model instead of the chat's own
   focus?: string;        // optional extra instructions from the user, at most 4000 characters
 }
 ```
@@ -83,7 +84,8 @@ The server checks, in this order, and answers with a JSON error before any strea
 | 409 | `changeset_changed` | The fingerprint is stale, or the changeset changed while the review was being prepared. Reload `/api/git/changes` and use its new fingerprint. |
 | 409 | `empty_changeset` | There are no changes to review |
 | 422 | `nothing_to_review` | Every changed file is skipped (for example all binary); `details.files` is the `FileCoverage[]` list |
-| 503 | `provider_unavailable` | No usable model provider is configured for this chat |
+| 409 | `chat_model_required` | The chat has no usable model: none is selected or configured, its provider was removed, or its key is missing or locked. `error` says which; show it as it is |
+| 503 | `provider_unavailable` | The model provider could not be prepared for another reason |
 | 503, 504, 500 | `git_unavailable`, `git_timeout`, `git_failed` | As in the workbench Git endpoints |
 
 Error bodies are `{ error: string, code?: string, details?: object }`, as elsewhere.
@@ -94,16 +96,28 @@ On success the response is `200` with `Content-Type: application/x-ndjson`. Each
 interface ReviewStreamEvent { type: string; data: unknown; at: number }   // at: epoch milliseconds
 ```
 
+### Which model reviews
+
+The review uses the chat's own choice, resolved like its next message:
+
+1. `model` from the request, when given.
+2. For a chat on an external runtime (Codex, Claude Code, Antigravity, OpenCode): that runtime and the chat's saved model and effort.
+3. The chat's saved provider and model.
+4. The workspace default, then the model in `penguin.json`.
+
+A saved choice that cannot be used is an error, not a reason to use another provider. Configured fallbacks still apply to provider outages, as in chat runs.
+
 ### Events
 
 | `type` | `data` | Notes |
 | --- | --- | --- |
 | `started` | `ReviewStarted` | Always first. `data.id` is the run ID for `/api/stop`. |
 | `activity` | `{ tool: "readFile" \| "glob" \| "grep" \| "listFiles"; path: string \| null }` | A read the reviewer completed. `path` is the workspace-relative argument, or null. Refused calls are not shown; they are counted in `toolCalls.refused`. At most 200 per review. |
+| `run_status` | `{ phase, attempt, maxAttempts, delayMs?, nextRetryAt?, message? }` | Provider requests and retries, as in a chat run. Not sent for external runtimes. |
 | `finding` | `{ reviewId: string; finding: Finding }` | A validated finding. Sent as soon as the reviewer's line is complete and valid. |
 | `finding_rejected` | `{ reviewId: string; reason: RejectReason; field: string \| null; path: string \| null }` | A reviewer output line was not a valid finding. At most 50 are sent; all are counted in the record. |
 | `review` | `{ review: ReviewRecord; stale: boolean; staleReason: StaleReason; persisted: boolean; persistError: null \| "session_limit" \| "write_failed" }` | Exactly once, after the reviewer stops, for every outcome. `review` is the record as saved; `stale` is checked when the reviewer stops, so it is true if the changes were edited during the review. |
-| `error` | `string` | Readable message; sent before `review` when the review failed. |
+| `error` | `string` | Readable message; sent before `review` when the review failed. For provider failures it includes what the provider reported, redacted and at most 300 characters. The detail is not saved. |
 | `finished` | `{ code: 0 \| 1; stopped: boolean }` | Always last. `code` is 1 only for `failed`; `stopped` is true for `cancelled`. |
 
 `review.findings` contains exactly the findings sent in `finding` events, so a renderer can rebuild the final state from the `review` event alone. The one exception is a chat file over its size limit: the record is then saved with `findings: []` and `findingsRemoved: "session_limit"`, and the streamed findings are only available until the page is reloaded.
@@ -248,7 +262,7 @@ The server reads the changeset through the same code as `GET /api/git/changes` a
 | Rename or mode change without content changes | Skipped, `reason: "empty"` |
 | Patch cut at 64 KiB per side | `review: "partial"`, `reason: "truncated"`. The reviewer sees the shown part and can read the file. Findings beyond the cut are rejected. |
 | File outside a custom reviewer's `paths` | Skipped, `reason: "reviewer_scope"` |
-| Over the review budget | Skipped, `reason: "budget"`. At most 100 files and 192 KiB of patch text go to the reviewer, in changeset order. |
+| Over the review budget | Skipped, `reason: "budget"`. At most 100 files and 192 KiB of patch text go to the reviewer, in changeset order (Git lists tracked files before untracked ones). A file that does not fit is skipped and smaller files after it are still added, until 50 files did not fit; the rest is skipped. |
 | More than 2000 changed files | Only the first 2000 are listed; `changesetTruncated: true` |
 | Protected paths | Never part of the changeset, as in `/api/git/changes`. Findings that name them are rejected as `unknown_file`, and the reviewer cannot read them. |
 | Every file skipped | 422 `nothing_to_review` |
@@ -340,6 +354,7 @@ Files are read from the working tree, so uncommitted edits to a `REVIEW.md` appl
   - **No other capabilities:** no MCP servers, helper agents, skills, memory or sources, and no approval callback, so anything that would need approval is refused.
 
   Configured lifecycle hooks do not run for the reviewer.
+- **External runtimes.** A chat on an external runtime is reviewed by that runtime in its own read-only policy, the one its Read Only chats use. Every edit, approval and question is refused, and it gets no MCP servers from Code Penguin and no delegation tools. It uses its own read tools, so the tool allowlist, the sandbox deny list and the project context below are not enforced by Code Penguin for these reviews. Findings are validated, bounded and redacted in the same way.
 - **Project context.** Like chat runs, the reviewer sees the project instruction files (`AGENTS.md` and similar, when enabled) and project and user rules. Path-scoped rules activate for the reviewed files.
 - **Workspace and deny list.** Reads are confined to the project workspace and follow the sandbox deny list. Protected files cannot be read and are never in the changeset.
 - **Untrusted input.** Patches, file contents and `REVIEW.md` text are untrusted data. The reviewer prompt quotes the changeset as data. Every finding is validated against the changeset, bounded and redacted before it is sent or saved, whatever the model writes.

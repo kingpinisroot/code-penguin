@@ -66,6 +66,12 @@ interface LinuxSandboxOptions {
   readPaths?: readonly string[];
   /** Absolute deny paths, used to mask read roots. */
   denyPaths?: readonly string[];
+  /**
+   * Verified active plugin directories (`<state>/plugins/<id>`, real paths),
+   * mounted read-only. Their contents are scanned so denied names, links and
+   * special files stay masked.
+   */
+  pluginReadRoots?: readonly string[];
   denied: (absolute: string, relative: string) => boolean;
 }
 
@@ -164,6 +170,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
     await bindRoot(root, root, info);
     readRoots.push(root);
   }
+  const deferredReadOnly: string[] = [];
   for (const denied of options.denyPaths ?? []) {
     if (!path.isAbsolute(denied) || inside(workspace, denied)) continue;
     const exposed = readRoots.some((root) => path.isAbsolute(root) && root !== "/" && inside(root, denied));
@@ -175,9 +182,34 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
     if (info.isSymbolicLink() || await fs.realpath(denied) !== denied || (!info.isFile() && !info.isDirectory())) {
       throw new Error("Protected read-root path is unsafe or a symlink.");
     }
-    if (info.isDirectory()) args.push("--tmpfs", denied, "--remount-ro", denied);
-    else if (info.isFile()) args.push("--ro-bind", "/dev/null", denied);
+    if (info.isDirectory()) {
+      args.push("--tmpfs", denied);
+      // Defer --remount-ro on a masked ancestor (such as stateDirectory under a
+      // broad read root) until after pluginReadRoots mount onto that tmpfs.
+      if ((options.pluginReadRoots ?? []).some((root) => path.isAbsolute(root) && root !== denied && inside(denied, root))) {
+        deferredReadOnly.push(denied);
+      } else {
+        args.push("--remount-ro", denied);
+      }
+    } else if (info.isFile()) args.push("--ro-bind", "/dev/null", denied);
   }
+  // Plugin directories are the only state-directory paths a shell may see.
+  // Each must be a real `.../plugins/<id>` directory; the state directory,
+  // the plugins folder and the registry are never mounted.
+  // They are mounted after the read-root deny masks so a masked state
+  // directory under a broad read root cannot hide them.
+  for (const root of options.pluginReadRoots ?? []) {
+    if (!path.isAbsolute(root) || path.basename(path.dirname(root)) !== "plugins" ||
+        !/^[a-z0-9][a-z0-9-]{0,62}$/.test(path.basename(root)) || isPrivateRuntime(root) ||
+        inside(workspace, root) || inside(root, workspace) || options.denied(root, ".")) continue;
+    const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!info?.isDirectory() || info.isSymbolicLink()) continue;
+    await bindRoot(root, root, info);
+    await maskPluginTree(root, info, args, options.denied, options.signal);
+  }
+  for (const denied of deferredReadOnly) args.push("--remount-ro", denied);
   await bindRoot(workspace, VISIBLE_WORKSPACE, workspaceInfo, options.mode === "workspace-write");
 
   let entries = 0;
@@ -280,6 +312,51 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
   return args;
 }
 
+const MAX_PLUGIN_ENTRIES = 4000;
+
+/** Mask denied names, symlinks, special files and hard-linked files below a mounted plugin root. */
+async function maskPluginTree(
+  root: string, rootInfo: BigIntStats, args: string[], denied: LinuxSandboxOptions["denied"], signal?: AbortSignal,
+) {
+  let entries = 0;
+  const visit = async (entryPath: string, logicalPath: string, expected: BigIntStats, depth: number): Promise<void> => {
+    if (depth > 32) throw new Error("Plugin directory nesting exceeds the sandbox limit.");
+    const handle = await fs.open(entryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
+      if (depth > 0 && error.code === "ENOENT") return;
+      throw error;
+    });
+    if (!handle) return;
+    try {
+      const current = await handle.stat({ bigint: true });
+      if (current.dev !== expected.dev || current.ino !== expected.ino) {
+        throw new Error("A plugin directory was replaced during sandbox setup.");
+      }
+      const opened = `/proc/self/fd/${handle.fd}`;
+      for (const name of await fs.readdir(opened)) {
+        signal?.throwIfAborted();
+        if (++entries > MAX_PLUGIN_ENTRIES) throw new Error("Plugin directory exceeds the sandbox inspection limit.");
+        const childPath = path.join(opened, name);
+        const childLogical = path.join(logicalPath, name);
+        const info = await fs.lstat(childPath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (!info) continue;
+        // Installed plugins hold only regular files and folders; anything else is refused.
+        if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
+          throw new Error(`Plugin directory contains an unsafe entry: ${childLogical}`);
+        }
+        if (info.isDirectory()) {
+          if (denied(childLogical, childLogical)) args.push("--tmpfs", childLogical, "--remount-ro", childLogical);
+          else await visit(childPath, childLogical, info, depth + 1);
+        } else if (info.nlink > 1n || denied(childLogical, childLogical)) args.push("--ro-bind", "/dev/null", childLogical);
+      }
+    } finally {
+      await handle.close();
+    }
+  };
+  await visit(root, root, rootInfo, 0);
+}
+
 export type ToolChild = ChildProcessByStdio<Writable | null, Readable, Readable>;
 
 export async function spawnIsolated(
@@ -365,7 +442,7 @@ export class LinuxBubblewrapProvider implements SandboxProvider {
         workspace: policy.workspaceRoot, cwd: request.cwd, mode: policy.mode, network: policy.network,
         signal: request.signal, toolEnvironment: request.toolEnvironment,
         runtimeMounts: request.runtimeMounts, runtimeLinks: request.runtimeLinks, runtimePathDirs: request.runtimePathDirs,
-        readPaths: policy.readPaths, denyPaths: policy.denyPaths,
+        readPaths: policy.readPaths, denyPaths: policy.denyPaths, pluginReadRoots: policy.pluginReadRoots,
         denied: (absolute, relative) => policy.isPathDenied(absolute) || policy.isPathDenied(relative),
       }, request.stdin);
     } catch (error) {

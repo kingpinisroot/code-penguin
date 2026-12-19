@@ -6,6 +6,117 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const MIN_TIMEOUT_MS = 50;
 const MAX_TIMEOUT_MS = 60_000;
 const MAX_HOOK_OUTPUT = 64 * 1024;
+const MAX_MATCHER_CHARS = 400;
+const TOOL_HOOK_EVENTS = new Set<HookEvent>(["pre_tool", "post_tool", "tool_start", "tool_end", "approval_request"]);
+
+/**
+ * Reject invalid regexes, backreferences, lookarounds, chained quantifiers, and
+ * quantified groups that already contain a quantifier or alternation (ReDoS).
+ */
+export function isSafeHookMatcher(pattern: string): boolean {
+  if (!pattern || pattern.length > MAX_MATCHER_CHARS) return false;
+  try {
+    new RegExp(pattern);
+  } catch {
+    return false;
+  }
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [{ hasQuantifier: false, hasAlternation: false }];
+  let inClass = false;
+  let afterQuantifier = false;
+  let afterLazy = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (next === undefined) return false;
+      if (!inClass && ((next >= "1" && next <= "9") || (next === "k" && pattern[i + 2] === "<"))) return false;
+      i++;
+      afterQuantifier = false;
+      afterLazy = false;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") {
+        inClass = false;
+        afterQuantifier = false;
+        afterLazy = false;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      afterQuantifier = false;
+      afterLazy = false;
+      continue;
+    }
+    if (ch === "(") {
+      if (pattern[i + 1] === "?") {
+        const marker = pattern[i + 2];
+        if (marker === "=" || marker === "!" || (marker === "<" && (pattern[i + 3] === "=" || pattern[i + 3] === "!"))) {
+          return false;
+        }
+        if (marker === ":") i += 2;
+        else if (marker === "<") {
+          const end = pattern.indexOf(">", i + 3);
+          if (end < 0) return false;
+          i = end;
+        }
+      }
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      afterQuantifier = false;
+      afterLazy = false;
+      continue;
+    }
+    if (ch === "|") {
+      stack[stack.length - 1].hasAlternation = true;
+      afterQuantifier = false;
+      afterLazy = false;
+      continue;
+    }
+    if (ch === ")") {
+      const closed = stack.length > 1 ? stack.pop()! : stack[0];
+      const next = pattern[i + 1];
+      const repeated = next === "+" || next === "*" || (next === "{" && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i + 1)));
+      if (repeated && (closed.hasQuantifier || closed.hasAlternation)) return false;
+      if (closed.hasQuantifier) stack[stack.length - 1].hasQuantifier = true;
+      afterQuantifier = false;
+      afterLazy = false;
+      continue;
+    }
+    if (ch === "?") {
+      if (afterQuantifier) {
+        if (afterLazy) return false;
+        afterLazy = true;
+      } else {
+        afterQuantifier = true;
+        afterLazy = false;
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*") {
+      if (afterQuantifier) return false;
+      afterQuantifier = true;
+      afterLazy = false;
+      stack[stack.length - 1].hasQuantifier = true;
+      continue;
+    }
+    if (ch === "{") {
+      const braced = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
+      if (braced) {
+        if (afterQuantifier) return false;
+        i += braced[0].length - 1;
+        afterQuantifier = true;
+        afterLazy = false;
+        stack[stack.length - 1].hasQuantifier = true;
+        continue;
+      }
+    }
+    afterQuantifier = false;
+    afterLazy = false;
+  }
+  return true;
+}
 
 export interface HookResult {
   allowed: boolean;
@@ -23,7 +134,7 @@ export interface HookManagerOptions {
 }
 
 export class HookManager {
-  private hooks: Map<HookEvent, HookDef[]> = new Map();
+  private hooks: Map<HookEvent, Array<{ hook: HookDef; matcher?: RegExp }>> = new Map();
   private env: NodeJS.ProcessEnv;
 
   constructor(private readonly options: HookManagerOptions = {}) {
@@ -33,17 +144,21 @@ export class HookManager {
   async loadHooks(configHooks: HookDef[]): Promise<void> {
     this.hooks.clear();
     for (const h of configHooks) {
+      let matcher: RegExp | undefined;
       if (h.matcher) {
         try {
-          new RegExp(h.matcher);
+          matcher = new RegExp(h.matcher);
         } catch (error) {
           throw new Error(
             `Invalid hook matcher for ${h.event}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+        if (!isSafeHookMatcher(h.matcher)) {
+          throw new Error(`Invalid hook matcher for ${h.event}: unsafe regex pattern`);
+        }
       }
       const existing = this.hooks.get(h.event) ?? [];
-      existing.push(h);
+      existing.push({ hook: h, matcher });
       this.hooks.set(h.event, existing);
     }
   }
@@ -57,10 +172,16 @@ export class HookManager {
 
     let currentData = data;
 
-    for (const hook of eventHooks) {
-      if (hook.matcher) {
-        const matcher = new RegExp(hook.matcher);
-        if (!matchesStringValue(matcher, currentData) && !matcher.test(JSON.stringify(currentData) ?? "")) continue;
+    for (const { hook, matcher } of eventHooks) {
+      if (matcher) {
+        if (hook.claudeEvent && TOOL_HOOK_EVENTS.has(event)) {
+          const toolName = extractToolName(currentData);
+          if (!toolName || (!matcher.test(toolName) && !(CLAUDE_TOOL_NAMES[toolName] && matcher.test(CLAUDE_TOOL_NAMES[toolName])))) {
+            continue;
+          }
+        } else if (!matchesStringValue(matcher, currentData) && !matcher.test(JSON.stringify(currentData) ?? "")) {
+          continue;
+        }
       }
 
       const result = await this.executeHook(hook, event, currentData, signal);
@@ -80,10 +201,19 @@ export class HookManager {
     if (signal?.aborted) return { ...ABORTED_HOOK };
     const timeout = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(hook.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
     const workspace = this.options.workspace ?? process.cwd();
+    const sandbox = this.options.sandbox;
+    if (!sandbox) return { allowed: false, error: "Hook execution requires an explicit sandbox context." };
+    const hookCwd = sandbox.getMode() === "off" ? workspace : "/workspace";
     let child;
     try {
-      if (!this.options.sandbox) throw new Error("Hook execution requires an explicit sandbox context.");
-      child = (await this.options.sandbox.execute("/bin/sh", ["-c", hook.command], workspace, this.env, "pipe", signal)).child;
+      // Hook variables reach the process through the tool environment, which
+      // also survives the sandbox's cleared environment. this.env stays untouched.
+      const hookEnvironment: NodeJS.ProcessEnv = {
+        CLAUDE_PROJECT_DIR: hookCwd,
+        ...(hook.env ?? {}),
+      };
+      child = (await sandbox.execute("/bin/sh", ["-c", hook.command], workspace,
+        { ...this.env, ...hookEnvironment }, "pipe", signal, hookEnvironment)).child;
     } catch (error) {
       return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -171,6 +301,11 @@ export class HookManager {
               return;
             }
             const response = parsed as { allowed?: unknown; data?: unknown; error?: unknown };
+            const claudeDenial = claudeHookDenial(parsed as Record<string, unknown>);
+            if (claudeDenial) {
+              finish({ allowed: false, error: claudeDenial });
+              return;
+            }
             if (response.allowed === false) {
               finish({
                 allowed: false,
@@ -184,6 +319,10 @@ export class HookManager {
             if (response.data !== undefined) transformedData = response.data;
           }
           finish({ allowed: true, transformedData });
+        } else if (code === 2) {
+          // Claude Code convention: exit status 2 blocks the action and stderr explains why.
+          const reason = stderr.trim().slice(0, 4096) || stdout.trim().slice(0, 4096);
+          finish({ allowed: false, error: reason ? `Hook denied: ${reason}` : "Hook denied" });
         } else {
           finish({
             allowed: false,
@@ -199,7 +338,7 @@ export class HookManager {
       // Cancellation can arrive while awaiting sandbox setup.
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) onAbort();
-      else stdin.end(JSON.stringify({ event, data }));
+      else stdin.end(JSON.stringify({ event, data, ...(hook.claudeEvent ? claudeHookInput(hook.claudeEvent, data, hookCwd) : {}) }));
     });
   }
 
@@ -208,10 +347,50 @@ export class HookManager {
   }
 }
 
+function extractToolName(data: unknown): string | undefined {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const fields = data as Record<string, unknown>;
+  return typeof fields.toolName === "string" ? fields.toolName : typeof fields.tool === "string" ? fields.tool : undefined;
+}
+
 
 // Retain JSON matchers and also test original values before JSON escaping.
 function matchesStringValue(matcher: RegExp, data: unknown): boolean {
   if (typeof data === "string") return matcher.test(data);
   return data !== null && typeof data === "object" &&
     Object.values(data).some((value) => matchesStringValue(matcher, value));
+}
+
+/** Denial reason from a Claude Code hook response, or undefined when it allows the action. */
+function claudeHookDenial(response: Record<string, unknown>): string | undefined {
+  const specific = response.hookSpecificOutput;
+  const output = specific && typeof specific === "object" && !Array.isArray(specific) ? specific as Record<string, unknown> : {};
+  const reason = (...values: unknown[]) => values.find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim().slice(0, 4096);
+  if (output.permissionDecision === "deny") return reason(output.permissionDecisionReason, response.reason, response.stopReason) ?? "Hook denied";
+  if (output.permissionDecision === "ask") return reason(output.permissionDecisionReason, response.reason, response.stopReason) ?? "Hook requires confirmation";
+  const decision = output.decision && typeof output.decision === "object" ? (output.decision as Record<string, unknown>).behavior : undefined;
+  if (decision === "deny") return reason((output.decision as Record<string, unknown>).message, response.reason) ?? "Hook denied";
+  if (decision === "ask") return reason((output.decision as Record<string, unknown>).message, response.reason) ?? "Hook requires confirmation";
+  if (response.decision === "block") return reason(response.reason) ?? "Hook denied";
+  if (response.continue === false) return reason(response.stopReason, response.reason) ?? "Hook stopped the run";
+  return undefined;
+}
+
+const CLAUDE_TOOL_NAMES: Record<string, string> = {
+  bash: "Bash", readFile: "Read", writeFile: "Write", editFile: "Edit", applyPatch: "Edit", grep: "Grep", glob: "Glob",
+  listFiles: "LS", task: "Agent",
+};
+
+/** Claude Code hook input fields alongside Penguin's `{ event, data }`. */
+function claudeHookInput(claudeEvent: string, data: unknown, cwd: string): Record<string, unknown> {
+  const fields = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
+  const toolName = extractToolName(data);
+  const args = fields.args && typeof fields.args === "object" && !Array.isArray(fields.args) ? fields.args as Record<string, unknown> : undefined;
+  return {
+    hook_event_name: claudeEvent, cwd,
+    ...(toolName ? { tool_name: CLAUDE_TOOL_NAMES[toolName] ?? toolName } : {}),
+    ...(args ? { tool_input: { ...args, ...(typeof args.path === "string" && args.file_path === undefined ? { file_path: args.path } : {}) } } : {}),
+    ...(fields.result !== undefined ? { tool_response: fields.result } : {}),
+    ...(typeof fields.agent === "string" ? { agent_type: fields.agent } : {}),
+  };
 }

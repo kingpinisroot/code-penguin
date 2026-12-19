@@ -67,6 +67,245 @@ boundary automatically, with permissions resolved again for the destination.
 
 See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundaries.
 
+### Composer attachments
+
+Every attachment reaches a run as an absolute path that `normalizeSources` in
+`src/desktop/server.ts` resolves (real path, regular file or folder, at most 16
+per message). The renderer never sends file bytes with a message.
+
+- **Dropped files and folders.** `penguinDesktop.getPathForFile(file)` and
+  `getPathsForFiles(files)` in `preload.cjs` return the paths Electron's
+  `webUtils.getPathForFile` reports. The composer checks them with
+  `POST /api/attachments` like picker selections.
+- **Pasted images.** `penguinDesktop.readClipboardImage()` asks the main
+  process to store the clipboard's PNG. It handles one call at a time, pauses
+  500 ms after each and answers `busy` in between. Browser clients send
+  `POST /api/attachments/pasted-image` with `{ dataUrl }`. Both store the
+  image through `src/desktop/pasted-images.ts`. Accepted types are PNG, JPEG,
+  GIF and WebP. The image must be nonempty and at most 10 MiB, and its
+  signature must match its declared type. PNGs over 24 megapixels are refused
+  from their header, without decoding. The endpoint takes 32 requests per minute
+  and process, then answers 429 `pasted_image_rate_limited`. Each image becomes a new `0600` file in
+  `$XDG_CACHE_HOME/code-penguin/pasted-images` (default
+  `~/.cache/code-penguin/pasted-images`, mode `0700`). That directory is outside
+  `PENGUIN_HOME` and `~/.config`, so the sandbox deny list does not drop these
+  attachments. Inside the directory, `normalizeSources` accepts only stored image
+  files of the allowed name, size and type. The model receives images up to
+  5 MiB inline (`src/llm/images.ts`). Larger ones stay attached by path only.
+  Vendor runtimes accept only attachments inside the workspace, so they refuse
+  pasted images.
+- **Cleanup.** `POST /api/attachments/pasted-image/discard` with `{ path }`
+  deletes an unsent pasted image. It acts only on stored files in that
+  directory. A run that accepts an image, or a conversation that saves it,
+  makes the file read-only (`0400`). Discard refuses such files, also after a
+  restart. This check is best-effort for drafts: the server does not know
+  which window holds an unsent image, so any client with the API token can
+  discard one if it knows the path. Images expire after 14 days once used and
+  after 3 days otherwise. At most 200 files and 500 MiB are kept, and the oldest
+  go first, used or not. The server prunes at startup and after each paste.
+- **Queued follow-ups.** Guidance (`POST /api/steer`) is text only and answers
+  `guidance_attachments_unsupported` when a request includes attachments. A
+  follow-up queued for after the run keeps its attachments in the composer.
+  It sends them with the next `POST /api/run` (`attachments`), with the same
+  limits as any other message.
+
+## Desktop run recovery, approvals and trust
+
+Each desktop run streams through a per-run event log (`RunEventLog` in
+`src/desktop/run-registry.ts`). Every NDJSON line carries a sequence number
+`seq`; the log keeps a bounded copy (5,000 events or 8 MiB, oldest dropped
+first) and writes each event to every attached stream. When a run's last
+stream closes after `started`, the run is *detached*: it keeps going for
+`detachGraceMs` (default 120 s, `startDesktop({ detachGraceMs: 0 })` restores
+the old stop-on-close behaviour) and stops unless a client reattaches with
+`GET /api/runs/:id/events?after=<seq>`. Closing the window or the server still
+stops every run; Electron asks before closing while runs are active.
+
+Open approvals are kept per run as redacted copies (`PendingApproval`):
+secret-looking keys, the run's own credentials and every environment or header
+value are removed, and payloads are bounded (`redactPayload` in
+`src/sessions/index.ts`). Only the live `approval` event on the stream that was
+open when the request arrived carries the original arguments; the replay log,
+`GET /api/approvals` and re-delivery use the redacted copy. Nothing about a
+pending approval is written to disk. The 5-minute auto-deny is unchanged and
+every approval carries `createdAt`/`expiresAt`. Each approval also carries a
+redacted `risk` descriptor (`approvalRisk` in `src/desktop/approval-cache.ts`):
+a presentation heuristic built from the redacted arguments, never an input to
+the permission engine. `POST /api/approval` accepts `instruction` with a denial;
+the note becomes steering guidance for the same run (see docs/RUNTIMES.md).
+
+Run summaries (`GET /api/runs`, `GET /api/runs/:id`) carry `telemetry` once a
+model response reported usage: token counters summed from the run's
+`model_usage` events, the latest context occupancy, and a cost only when
+user-configured prices priced at least one response.
+
+The Electron shell adds a tray icon (where the desktop has a status area) with
+open-window, run and approval counts, per-run focus, stop-all and quit. With a
+tray, the close guard offers "Hide to tray" so runs continue; quitting from the
+tray asks first while runs are active and then stops them through the same
+bounded shutdown as any quit. Notification and tray clicks focus the window and
+send `desktop:focus-run` (`onFocusRun` in `preload.cjs`).
+
+`GET /api/threads` filters server-side: `q` (or `query`), `pinned`, `unread`,
+`parent` (or `parentSessionId`), `archived` (`exclude`, `include`, `only`, or
+`true`/`false`), `projectId`, `sort` (`updated`, `created`), `limit` and
+`cursor` (see `validatePageOptions` in `src/sessions/threads.ts`).
+
+`GET /api/search?q=&projectId=&kinds=&limit=` is the unified search of one
+project (`src/desktop/search.ts`). `kinds` is a comma list of `threads`,
+`files`, `commands`, `settings` and `integrations` (default: all, in that
+order); `limit` (1-50, default 8) bounds each group; `q` holds at most 200
+characters without control characters. The response is
+`{ query, projectId, groups: [{ kind, items: [{ id, label, sublabel?, icon?, snippet?, payload }], total, truncated, error? }], truncated }`.
+Threads are ranked from header fields only (title, tags, stored previews, ID;
+`searchThreads` in `src/sessions/threads.ts`), archived ones lower, with a
+redacted `snippet` when a preview matched; an empty query lists recent threads.
+Files are workspace-relative names from the same sandbox-filtered listing as
+file mentions; a query that leaves the project (absolute, `~` or `..`) and an
+empty query return no files, and no file content is read. Commands come from
+the command catalog, settings from a static catalog of sections and field
+anchors, integrations from the status model (see docs/RUNTIMES.md). A source
+that fails returns its group with `error: "unavailable"`. Icons are
+`index.html` symbol IDs (`i-…`) or served `/api/plugins/icon` URLs. Payloads
+use the view-state field names (`view`, `chatId`, `settingsSection`,
+`workbenchTab`, `filePath`) where they navigate.
+
+`GET`/`PUT /api/view-state?projectId=` reads and replaces the remembered view
+of a project (default: the active one; unknown project 404):
+`{ projectId, view, chatId, settingsSection, workbenchTab, filePath, updatedAt }`.
+`view`, `settingsSection` and `workbenchTab` are lower-case tokens
+(`[a-z][a-z0-9-]{0,47}`), `chatId` a session ID, `filePath` a
+workspace-relative path (absolute paths and `.`/`..` segments are 400
+`invalid_parameter`); every field may be `null`, unknown fields are dropped and
+the server sets `updatedAt`. `GET`/`PATCH /api/onboarding` reads and updates
+the global first-run checklist `{ completedSteps, dismissed, completedAt?, updatedAt?, steps }`;
+`PATCH` accepts `completedSteps` (replace), `addSteps`, `removeSteps` (up to 32
+step IDs, same token format), `dismissed` and `completed` (true records
+`completedAt` once, false clears it). `steps` lists the suggested IDs
+(`project`, `model`, `trust`, `permissions`, `first-message`).
+With `?detect=1` (GET or PATCH) the response adds progress derived from real
+state: `{ detectedSteps, effectiveSteps, remainingSteps, complete, firstRun }`.
+`detectedSteps` are the suggested steps found done: `project` (a project other
+than the scratch workspace exists), `model` (the selected model is usable, or a
+saved provider lists an enabled model), `trust` (the active, non-scratch project is
+trusted), `permissions` (a permission preset or mode was chosen),
+`first-message` (a bounded scan of the 64 newest session files' first 64 KiB
+finds a user message). Detection only adds: `effectiveSteps` is the stored
+`completedSteps` followed by detected steps not stored yet, and explicit
+`completed`/`dismissed` always win. `firstRun` is true while no project other
+than the scratch workspace exists and onboarding is neither completed nor
+dismissed. Without `?detect=1` the shape is unchanged.
+`GET /api/bootstrap` includes `viewState` (the active project's, or `null`),
+`onboarding` (the stored checklist, unchanged), `onboardingProgress` (the
+derived progress above) and `firstRun`; the scratch project carries
+`scratch: true` in `projects`. Electron passes its scratch folder
+(`~/.local/share/code-penguin/workspaces/scratch`) as `startDesktop({ scratchWorkspace })`;
+it stays a usable project, it is just never counted as a chosen one. The
+checklist and view states live in `PENGUIN_HOME/desktop-ui-state.json`
+(owner-only, replaced atomically under a file lock, at most 256 projects with
+the least recently updated dropped first); a missing or damaged file reads as
+empty.
+
+`POST /api/providers/:id/test` (saved `profile-…` providers; optional body
+`{ model }`) checks a connection by listing the provider's models with the
+saved key, within 45 s, and persists nothing (`POST
+/api/providers/:id/models/refresh` is the variant that saves the list). It
+answers 200 with `{ ok: true, id, models, durationMs, model?, modelAvailable? }`
+or `{ ok: false, id, error, durationMs, code?, httpStatus? }` (`code`:
+`timeout`, `unauthorized` for HTTP 401/403, `http_error`); errors are redacted
+and the key never appears in the response. Unknown provider 404, invalid
+`model` 400 `invalid_parameter`, no desktop preferences 409.
+
+The workbench browser's native view takes viewport-relative CSS-pixel bounds
+from the renderer (`penguinDesktop.browser.show/setBounds`); the main process
+only clamps them to the window and applies the zoom factor, so any renderer
+element (the workbench browser panel or a docked activity panel) can host it
+as long as the renderer measures that element and hides the view while it is
+covered.
+
+Project trust is a persistent, revocable list of folders in
+`PENGUIN_HOME/trusted-projects.json` (owner-only, atomically replaced; see
+`projectTrust` and `setProjectTrust` in `src/config/index.ts`). A workspace is
+trusted when its real path is a listed folder or lies inside one. A missing or
+damaged file trusts nothing. `PENGUIN_TRUST_PROJECT=1` and the launcher's
+`trustProject` option still trust every workspace and cannot be revoked from
+the app. Granting trust over HTTP needs `confirm: true`; the root and home
+folders cannot be trusted. Runs read trust when they start, so a change applies
+from each conversation's next run.
+
+## Turn checkpoints
+
+A turn checkpoint holds the files one conversation turn changed, as they were
+before the turn. `TurnCheckpointRecorder` and `TurnCheckpointStore` in
+`src/desktop/workbench.ts` record and restore them. They are separate from
+`penguin checkpoint` (`src/checkpoints/`), which captures a whole workspace.
+
+**Recording.** The recorder wraps the native runtime of desktop chat runs. On
+`tool_start` of `writeFile`, `editFile` and `applyPatch` (the tools that report
+`changes` artifacts) it reads every target before the tool runs. After an
+approval wait it reads them again. When the call ends it compares. The first
+state seen in a turn is the turn's "before". The state when the turn ends is
+its "after", so later shell or helper edits to a recorded file are included,
+and so are your own edits to it during the turn. Files that end the turn
+unchanged are dropped. No tool is run again, and a recording error never
+affects the run.
+
+A turn begins with a user message or delivered guidance; `turnId` matches the
+stream and timeline. Continuing or regenerating a turn adds a separate
+checkpoint with the same `turnId`. Not recorded: files only shell commands, MCP
+tools or helper agents changed, external runtimes, and `/api/tool` calls.
+
+**Restoring.** `POST /api/checkpoints/:id/restore` returns files to their state
+**before** the turn, including permission bits. Files the turn created are
+removed; folders stay. It works on a file only while the file still holds what
+the turn left, so it never overwrites later work. To go back several turns,
+restore the newest checkpoint first. Every path is resolved inside the
+workspace again, checked against the current sandbox deny list and refused if
+any component is a symlink. Writes are atomic and check the target's identity.
+The conversation must be idle; its run lease is held meanwhile.
+
+A restore that changed at least one file appends a `meta` event with
+`checkpointRestore: { checkpointId, turnId, eventIndex, restored, restoredCount, skipped, skippedCount }`.
+Earlier events and their indexes stay as they are, and the record survives
+message edits. The model does not see it: tell the agent if the next turn
+depends on restored files.
+
+**Storage.** `PENGUIN_HOME/turn-checkpoints/<sessionId>/<checkpointId>/` holds
+`manifest.json` and `files/<sha256>` (directories `0700`, files `0600`, written
+to a temporary file and renamed, the manifest last). Snapshots are unredacted
+so they can be restored. Files the sandbox denies are never read. Hashes are
+checked before a snapshot is used. The folder is deleted with its conversation.
+While a checkpoint is open its folder carries an `.active` marker naming the
+capturing process; pruning skips it and reserves quota for it. Reads during a
+single tool call are capped at 16 MiB in total: larger files are recorded with
+`size_limit` and cannot be undone from that checkpoint.
+
+| Limit (`CHECKPOINT_LIMITS`) | Value |
+| --- | --- |
+| Checkpoints per conversation / in total | 50 / 1,000 |
+| Snapshot bytes in total / per checkpoint | 512 MiB / 64 MiB |
+| Largest file | 10 MiB |
+| Files per checkpoint | 200 (more are counted in `omittedFiles`, with `truncated: true`) |
+| Age | 30 days |
+| Diff source / diff per file / diffs per response | 1 MiB / 64 KiB / 256 KiB |
+
+Cleanup runs at startup, before a turn's first snapshot and after each run. It
+removes expired and incomplete checkpoints and those of deleted conversations,
+then the oldest until the limits hold, with room reserved for running turns.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/sessions/:id/checkpoints` | `{ checkpoints }`, newest last. Each has `id`, `sessionId`, `turnId`, `eventIndex`, `createdAt`, `files: [{ path, status, additions, deletions, binary?, restorable, reason? }]`, `totals: { files, additions, deletions }`, `truncated?`, `omittedFiles?` and `superseded?` (the turn's user message was edited or replaced since). Counts are net over the turn. |
+| `GET /api/checkpoints/:id` | `{ checkpoint, files }`; each file adds a redacted unified `diff`. A cut diff has `truncated: true` and ends with `[diff truncated: N bytes omitted]`. A file without a diff has `omitted` (`binary`, `too_large`, `diff_limit`, `unavailable`) and a bracketed note as `diff`. |
+| `POST /api/checkpoints/:id/restore` | Body `{ confirm: true, paths? }` (default: every file). `{ restored, skipped: [{ path, reason }], session }`. Reasons: `already_restored`, `changed_since`, `unsafe_path`, `snapshot_missing`, `write_failed`, and the file's `reason`: `too_large`, `size_limit` (checkpoint full), `unreadable`, `not_captured`. |
+
+Errors: 404 `checkpoint_not_found` (unknown or expired); 400
+`confirmation_required`, `invalid_parameter` or `path_not_in_checkpoint`
+(nothing restored); 409 `session_busy`, `busy`, `workspace_changed` (the chat now
+uses another folder) or `restore_conflict` (no file could be restored;
+`details.skipped` says why); 500 `audit_failed` (files were restored, as
+`details` lists, but the record could not be saved).
+
 ## Modules
 
 | Module | Responsibility |
@@ -78,6 +317,8 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
 | `src/llm/anthropic.ts` | Anthropic Messages provider |
 | `src/llm/routing.ts` | Per-turn provider fallback and transport retry policy |
 | `src/desktop/providers.ts` | Desktop provider profiles, migration, and endpoint resolution |
+| `src/desktop/artifact-capture.ts` | Keeps documents and code a chat run produced as conversation artifacts |
+| `src/desktop/agent-tools.ts` | `artifactWrite` and `proposeMemory` for every runtime's lead agent; drafts need the user's acceptance |
 | `src/tools/` | Built-in tools, safe paths, atomic writes, patches, bounded output |
 | `src/permissions/` | Rule matching and dangerous bash classification |
 | `src/sandbox/` | Immutable execution policy, provider contract, runtime grants, and Bubblewrap enforcement |
@@ -91,6 +332,10 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
 | `src/subagents/` | Isolated helper loops with bounded parallel execution |
 | `src/plugins/` | Local extension installation, grants, Claude Markdown compatibility and native hooks |
 | `src/desktop/` | Local authenticated API, persistent chat workbench and native settings interfaces |
+| `src/desktop/workbench.ts` | Workspace files, Git status and diffs, turn checkpoints with diff and restore |
+| `src/desktop/theme.ts` | Theme schema, color resolution and contrast audit, shared by server and renderer |
+| `src/desktop/catalog.ts` | Theme storage, the bundled local catalog and their routes |
+| `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
 
@@ -125,6 +370,8 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
    records, checkpoints, and model turns have hard limits. Checkpoint rewind
    deletes uncaptured files only when the manifest records a complete,
    nonempty capture. Checkpoints exclude default and configured denied paths.
+   Restoring a turn checkpoint needs `confirm: true` and skips files that
+   changed since the turn.
 8. **Separate network owners.** Bubblewrap controls subprocess networking.
    HTTP MCP uses application `fetch()` and reports application networking as
    partial; `sandbox.network` does not constrain those requests. External MCP
@@ -133,8 +380,9 @@ See [Desktop runtimes](RUNTIMES.md) for wire formats, recovery and trust boundar
    a temporary npm cache; the release tarball is installable without npm access.
 10. **Repository settings are untrusted.** Hooks, MCP servers, provider routing,
    permission policy, and sandbox policy from `.penguin/settings.json` are
-   ignored unless the user opts in with `--trust-project`. Saving project
-   settings writes only the presentation-safe subset.
+   ignored unless the user opts in with `--trust-project` (or, in the desktop,
+   trusts the folder: see "Desktop run recovery, approvals and trust"). Saving
+   project settings writes only the presentation-safe subset.
 
 See [Linux sandbox and agent runtime](SANDBOX.md) for active namespaces, mounts,
 seccomp, trusted extension boundaries, and the layered prompt contract.
@@ -169,7 +417,99 @@ within that turn. It rejects conflicting duplicate IDs. Switching providers does
 not rerun a completed tool turn. Partial output can still fail, and distinct
 tool IDs can represent separate requests for the same operation.
 
+### Model settings
+
+`modelPreferences[<model ID>]` of a desktop provider profile holds what is
+saved about one model (`DesktopModelPreference` in `src/desktop/providers.ts`):
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `contextWindow`, `maxTokens` | Display name and limits entered by the user |
+| `enabled` | Only `false` is stored; absent means enabled |
+| `pricing` | `{ currency, input, output, cache?: { read?, write? } }`, rates per million tokens, 0 to 1,000,000; `currency` defaults to `USD` |
+| `capabilities` | `{ reasoning?, tools?, images?, cache? }` booleans; absent means unknown, never "no" |
+| `reasoning` | Configured control: `{ control, levels, reasoningSupported?, toggle? }` |
+| `reasoningDefault` | Mode for chats that have not chosen one |
+| `discovered` | What the last model list refresh reported: `name`, `contextWindow`, `reasoning`, `capabilities` |
+
+`PUT /api/preferences` with `{ kind: "providerModelSettings", id, model, … }`
+changes them. An update with `enabled`, `pricing`, `capabilities`, `reasoning`
+or `partial: true` changes only the fields it names; any other update is the
+whole settings form, where a missing `name` or `mode` clears that setting.
+`null` clears `pricing`, `capabilities` (or one capability) and `reasoning`.
+`reasoning` takes `{ supported?, modes?, toggle?, default? }`. Unknown fields
+are dropped and invalid values rejected; invalid stored values are dropped when
+the preferences load. A model list refresh replaces only `discovered`.
+
+**Disabled models** are left out of pickers, defaults, fallbacks and the models
+offered to delegates (`offeredPreferences`). Choosing one is 409
+`model_disabled`. Saved defaults move to the provider's first enabled model and
+disabled fallbacks are removed; the response then carries `selectionChanges:
+{ default?: { from, to }, removedFallbacks? }`. A chat that selected the model
+earlier keeps using it: its `GET /api/sessions/:id` has `disabledModel:
+{ enabled, status, reason, provider, model, fallback }`, where `fallback` is the
+model to switch to, or `null`. `GET /api/bootstrap` and
+`GET /api/runtimes/penguin/models` list enabled models; `?includeDisabled=true`
+lists all. Bootstrap always names the others in `disabledModels`. Saving a
+provider form that omits a disabled model keeps it, unless the form sends
+`includeDisabled: true` to state that its list is complete.
+
+Bootstrap providers carry `modelDetails[<model ID>]`, and the runtime model list
+the same fields per row: `enabled`, `status` and `reason` in the integration
+status vocabulary (`active`, or `off` with `disabled`), limits, `pricing` with
+`pricingSource` (`model`, `config` or `null`), `capabilities` with
+`capabilitySources`, and `reasoning: { supported, default, modes, toggle?, source }`.
+`supported: null` means not reported. `source` is `discovered`, `documented`
+(from the provider's API documentation, for hosts whose model list leaves the
+options out), `configured` or `unknown`, which includes modes inferred from the
+model name. Options the provider states win over configured ones. A model behind
+a gateway never inherits the options of the original provider. `toggle: { off, on }` names
+the modes to send for a thinking switch. Beside graded effort, "off" is sent as
+`thinking.type: disabled` and an effort as the effort parameter alone.
+
+**Reasoning precedence**: the run's or chat's mode, then the model's
+`reasoningDefault`, then `model.reasoning` of the configuration, then the
+provider. `default` in a chat means the model's default. Every request applies
+the default of the model that answers it, so a fallback uses its own.
+`GET /api/reasoning` reports `modelDefault`, `resolved`, `resolvedFrom` (`chat`,
+`model`, `config`, `provider`), `metadata` and `disabledModel`.
+
+**Prices** are only ever entered by the user; prices in a provider's model list
+are ignored. A price on a model wins over `cost.prices` for cost estimates.
+Stored run costs know a provider only by its adapter, so when the run's profiles
+list one model at different prices that model stays unpriced there.
+
+### Retries
+
+`PROVIDER_RETRY` in `src/llm/routing.ts` is the one retry policy. A failed
+request is retried at most five times, waiting about 1, 2, 4, 8 and 15 seconds
+with up to 15 % jitter. A `Retry-After` header replaces the backoff, and no
+wait exceeds 15 seconds. Only network errors, timeouts, interrupted streams,
+408, 429 and 5xx are retried, and only before output was shown. Credential and
+invalid-request errors fail at once. After that, a normal chat run starts one
+more round (`recovery` event, `provider_backoff`). Stop ends any wait at once.
+
+Both waits are visible in the run stream: `run_status` with `phase: "retry"`
+and the `recovery` event carry `attempt`, `maxAttempts`, `delayMs` and
+`nextRetryAt` (epoch milliseconds, for a countdown).
+
+### Which model answers
+
+A chat run, its sidechat and its AI review resolve the same way: the chat's
+saved provider and model, then the workspace default, then `penguin.json`. A
+review never substitutes another provider for a missing one; it returns 409
+`chat_model_required`. Chats on an external runtime are reviewed by that
+runtime, read-only. See [the review contract](REVIEW_CONTRACT.md).
+
 ## Extensions and desktop settings
+
+Settings can be changed while chats run. A run captures its configuration,
+capabilities of every runtime, plugins and policy when it starts, so a change
+applies to the next run; the response says `appliesFrom: "next_run"`. Writes
+wait only for each other. Three things still wait for runs: changing or
+removing a project with active runs, uninstalling a plugin an active run
+loaded, and changes to the running conversation itself. See
+`src/desktop/CONCURRENT_RUNS_CONTRACT.md`.
 
 The local plugin registry supports native command aliases and shell hooks.
 Hooks need both `hooks.register` and `shell.execute`, and run under the same
@@ -191,6 +531,66 @@ Desktop provider defaults and appearance persist in desktop preferences.
 The appearance editor stores validated HEX values for background, surface,
 text and accent. Its HSB controls edit the same colors. The saved custom
 palette applies to the selected light, dark or system mode.
+
+### Themes and the local catalog
+
+A theme is a JSON file with one schema (`parseTheme` in `src/desktop/theme.ts`):
+
+```json
+{
+  "id": "deep-core", "name": "Deep Core", "appearance": "dark", "author": "Code Penguin",
+  "seeds": { "background": "#091a20", "surface": "#10262e", "text": "#e3f1f5", "accent": "#7fd4f0" },
+  "overrides": { "sidebar": "#061319", "accent-ink": "#06222a" }
+}
+```
+
+`author`, `seeds.text` and `overrides` are optional. Overrides accept only the
+semantic roles in `THEME_ROLES`. Unknown fields are refused, including `css`:
+themes cannot carry styles. The background must suit the `appearance`, and text
+on the background and ink on the accent need 4.5:1 as written. Other weak pairs
+are repaired for display and listed in `contrast.adjusted`. Themes shipped with
+the app must pass without any repair; this is checked when the server loads.
+
+`themeColors` resolves every color, strongest source first: the custom palette,
+the applied theme, then the accent, system color and light/dark presets. A
+custom palette role also drops the theme overrides that depend on it, and a
+custom background of the opposite mode turns the theme off. Density is separate.
+With no theme applied, colors are the same as before themes existed.
+
+Eight themes are bundled from `src/desktop/themes/`. Imported themes are stored
+in `PENGUIN_HOME/themes/<id>.json` (folder 0700, files 0600, up to 64 themes of
+16 KiB). They are validated on every read, and damaged or linked files are
+skipped. The applied ID is `ui.theme` in the user's `penguin.json`; a project
+cannot set it. Bootstrap adds `appearance.activeThemeId` and
+`appearance.activeTheme` while a theme is applied.
+
+| Route | Result |
+| --- | --- |
+| `GET /api/themes` | `{ themes, activeThemeId }`; each theme has its definition plus `builtin`, `installed`, `active` and `contrast: { aa, adjusted }` |
+| `POST /api/themes/apply { id }` | `{ activeThemeId, theme }`; `id: null` returns to the presets |
+| `POST /api/themes/import { data }` | 201 `{ theme }`; `data` is the object or its JSON text; 409 `theme_exists` or `theme_limit` |
+| `GET /api/themes/:id/export` | the theme file itself |
+| `DELETE /api/themes/:id` | `{ id, removed }`; 403 `theme_protected` for bundled themes, 409 `theme_active` for the applied one |
+
+The catalog (`src/desktop/catalog.ts`) is the bundled, read-only
+`src/desktop/catalog/index.json` plus the bundled themes. The index is validated
+when the server loads, so a bad entry fails at startup. `GET /api/catalog`
+returns `{ categories, entries }`. `installed` is derived from current settings
+and never stored. Reading the catalog uses no network.
+
+`POST /api/catalog/install { kind, id }` uses an adapter for each kind:
+
+- **theme**: imports the theme if needed and applies it.
+- **mcp**: saves a global server through the same name checks and preferences
+  store as the MCP settings. No project is granted access; each one opts in.
+  Servers that need an API key, a binary or local files are not listed.
+- **skill**: saves the bundled instructions as a user skill.
+- **plugin**: runs the existing plugin installer. This clones the plugin's
+  repository, so it is the only install that uses the network
+  (`requiresNetwork: true`). The plugin starts disabled with no permissions.
+- **model**: saves nothing. A model needs a provider and usually an API key, so
+  the response is `action: "configure"` with the provider name, base URL and
+  model ID for the provider form.
 
 ## Testing
 

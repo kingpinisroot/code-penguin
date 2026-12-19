@@ -15,7 +15,11 @@ export type UiEventType =
   /** Context changes: rule activation, compaction and invariant reloads. Never carries file contents. */
   | "context"
   /** The run reached its model turn limit: automatic continuation or stop. */
-  | "turn_limit";
+  | "turn_limit"
+  /** Self-healing recovery: context overflow, truncation, provider backoff or loop guard. */
+  | "recovery"
+  /** The run stopped at a safe boundary because the user paused it. */
+  | "run_paused";
 
 export interface ToolStartData {
   name: string;

@@ -68,6 +68,9 @@ test("a native run creates and updates artifacts and proposes memory drafts with
   const tools = fake.requests[0].tools.map(({ function: fn }) => fn.name);
   assert.ok(tools.includes("artifactWrite") && tools.includes("proposeMemory"));
   assert.ok(!tools.some((name) => /accept|dismiss/i.test(name)), "the agent has no way to accept its own drafts");
+  const systemPrompt = fake.requests[0].messages.find(({ role }) => role === "system").content;
+  assert.match(systemPrompt, /propose it with proposeMemory without being asked/);
+  assert.match(systemPrompt, /substantial standalone document .* artifactWrite/);
 
   // Streamed while the run works, with the conversation and run that produced them.
   const runId = events.find(({ type }) => type === "started").data.id;
@@ -129,4 +132,42 @@ test("plan mode still offers the artifact and draft tools, and the run limit on 
   assert.equal(events.filter(({ type }) => type === "memory_draft").length, 5);
   const results = fake.requests[1].messages.filter(({ role }) => role === "tool").map(({ content }) => content);
   assert.match(results.at(-1), /run_draft_limit/);
+});
+
+
+test("a chat run automatically keeps substantial answers and new document files as artifacts", { timeout: 60_000 }, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-auto-artifacts-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const home = join(root, "home");
+  const project = join(root, "project");
+  await mkdir(home);
+  await mkdir(project);
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.PENGUIN_HOME; else process.env.PENGUIN_HOME = previous; });
+  const fake = await provider(t);
+  await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, model: { provider: "openai-compatible", name: "fixture", baseUrl: fake.baseUrl } }));
+  const desktop = await open(t, project);
+  const code = Array.from({ length: 20 }, (_, index) => `export const value${index} = ${index};`).join("\n");
+  const answer = `## Summary\n\nHere is the implementation:\n\n\`\`\`ts\n${code}\n\`\`\``;
+  const guide = "# Guide\n\nKeep this document. OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n";
+  fake.script.push({ toolCalls: [["w1", "writeFile", { path: "docs/guide.md", content: guide }]] }, { content: answer });
+  const events = await desktop.run({ prompt: "Write the guide.", permissionPreset: "workspace-write" });
+  const sessionId = events.find(({ type }) => type === "session").data;
+  const artifacts = events.filter(({ type }) => type === "artifact").map(({ data }) => data);
+  assert.deepEqual(artifacts.map(({ action, toolCallId, artifact: { origin } }) => [action, toolCallId, origin.kind, origin.source]),
+    [["created", null, "auto", "file"], ["created", null, "auto", "response"]]);
+  assert.equal(artifacts[0].artifact.origin.path, "docs/guide.md");
+  assert.doesNotMatch(artifacts[0].content, /abcdefghijklmnopqrstuvwxyz0123456789/, "run secrets are redacted");
+  assert.equal(artifacts[1].content, code);
+  assert.deepEqual([artifacts[1].artifact.format, artifacts[1].artifact.language, artifacts[1].artifact.title], ["code", "ts", "Summary"]);
+  const listed = await desktop.get(`/api/sessions/${sessionId}/artifacts`);
+  assert.deepEqual(listed.artifacts.map(({ origin: { kind, source } }) => [kind, source]), [["auto", "file"], ["auto", "response"]]);
+  const read = await desktop.get(`/api/sessions/${sessionId}/artifacts/${artifacts[0].artifact.id}`);
+  assert.match(read.artifact.content, /Keep this document/);
+  // A stopped or repeated run does not duplicate already stored content.
+  fake.script.push({ content: answer });
+  const second = await desktop.run({ prompt: "Say it again.", session: sessionId });
+  assert.equal(second.filter(({ type }) => type === "artifact").length, 0);
+  assert.equal((await desktop.get(`/api/sessions/${sessionId}/artifacts`)).artifacts.length, 2);
 });

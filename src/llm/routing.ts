@@ -56,24 +56,38 @@ export function routeProviders(primary: ProviderTarget, fallbacks: ProviderTarge
   };
 }
 
-const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
-const MAX_BACKOFF_MS = 8_000;
+/**
+ * Provider retry policy: exponential backoff from `baseMs`, with jitter, never
+ * longer than `maxDelayMs`. The cap also applies to a Retry-After header.
+ */
+export const PROVIDER_RETRY = Object.freeze({
+  /** Retries of one request after its first attempt. */
+  retries: 5,
+  baseMs: 1_000,
+  maxDelayMs: 15_000,
+});
 
-function isRetryable(error: unknown): boolean {
+/**
+ * Failures that may succeed later: transport errors, timeouts, interrupted
+ * streams, 408, 429 and 5xx. Credential and invalid-request errors never are.
+ */
+export function isRetryableProviderError(error: unknown): boolean {
   if (error instanceof ProviderNetworkError) return true;
-  if (error instanceof ProviderHttpError) return RETRYABLE_HTTP_STATUS.has(error.status);
+  if (error instanceof ProviderHttpError) return error.status === 408 || error.status === 429 || error.status >= 500;
   if (error instanceof ProviderResponseError) return error.retryable;
   // A timeout is only safe to retry before any output was shown; the caller
   // enforces that with the visibility flag.
   return error instanceof Error && error.name === "TimeoutError";
 }
 
-function retryDelay(attempt: number, backoffMs: number, error: unknown): number {
+/** Wait before retry number `retry` (from 0): the provider's Retry-After when it sent one, otherwise the backoff. */
+export function providerRetryDelay(retry: number, backoffMs: number, error?: unknown): number {
   const requested = error instanceof ProviderHttpError ? error.retryAfterMs : undefined;
-  if (requested !== undefined) return Math.max(0, Math.min(requested, 60_000));
-  const base = Math.min(MAX_BACKOFF_MS, backoffMs * 2 ** attempt);
-  // Jitter avoids synchronized retries across concurrent runs.
-  return base + (base > 0 ? Math.floor(Math.random() * Math.min(250, base / 2 + 1)) : 0);
+  if (requested) return Math.min(requested, PROVIDER_RETRY.maxDelayMs);
+  const base = Math.min(PROVIDER_RETRY.maxDelayMs, backoffMs * 2 ** retry);
+  // Jitter avoids synchronized retries across concurrent runs. At the cap it shortens the wait.
+  const jitter = base < 100 ? 0 : Math.floor(Math.random() * base * 0.15);
+  return base + jitter > PROVIDER_RETRY.maxDelayMs ? base - jitter : base + jitter;
 }
 
 /**
@@ -93,7 +107,7 @@ export async function retryProviderRequest<T>(run: (markVisible: () => void, att
     onStatus?.({ phase: "request", attempt: attempt + 1, maxAttempts });
     try { return await run(() => { visible = true; }, attempt + 1, maxAttempts); }
     catch (error) {
-      if (visible || signal?.aborted || !isRetryable(error)) throw error;
+      if (visible || signal?.aborted || !isRetryableProviderError(error)) throw error;
       if (attempt >= retries) {
         if (attempt && error instanceof Error && error.name === "TimeoutError") {
           // DOMException messages are read-only; report the retry budget in a
@@ -106,8 +120,8 @@ export async function retryProviderRequest<T>(run: (markVisible: () => void, att
         }
         throw error;
       }
-      const wait = retryDelay(attempt, backoffMs, error);
-      onStatus?.({ phase: "retry", attempt: attempt + 1, maxAttempts, delayMs: wait,
+      const wait = providerRetryDelay(attempt, backoffMs, error);
+      onStatus?.({ phase: "retry", attempt: attempt + 1, maxAttempts, delayMs: wait, nextRetryAt: Date.now() + wait,
         message: error instanceof Error ? error.message : String(error) });
       if (wait > 0) await sleep(wait);
     }

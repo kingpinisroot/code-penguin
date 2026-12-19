@@ -8,6 +8,7 @@ import {
   createRunOrchestrator, handleOrchestratorMcpRequest, insideDelegate, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_TOOL_NAMES, parseDelegateArgs, policySecurity,
 } from "../../src/desktop/orchestrator.ts";
+import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
 
 const model = (id, extra = {}) => ({ id, name: id, efforts: [], ...extra });
 const PROVIDERS = [
@@ -483,4 +484,52 @@ test("distinct delegates sharing a title receive distinct approval scopes and sc
   assert.ok(!JSON.stringify({ failed, events, saved, approvals }).includes(dynamicSecret),
     "lazily unlocked nativeSecurity secrets are scrubbed even when executeNative throws");
   assert.match(failed.error, /\[redacted\]/);
+});
+
+test("the loopback MCP endpoint serves the run's desktop tools beside delegation and redacts their output", async (t) => {
+  const { registry, post } = await mcpServer(t);
+  const calls = [];
+  const fake = {
+    capabilities: async () => ({ targets: [] }),
+    delegate: async () => ({}),
+    tools: {
+      specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC],
+      async call(name, args) {
+        calls.push([name, args]);
+        return { artifactId: "art_test", note: "Bearer secret-tool-token" };
+      },
+    },
+  };
+  const { token } = registry.register(fake, new AbortController().signal);
+  const auth = { Authorization: `Bearer ${token}` };
+  const rpc = (method, params, id = 1) => post({ jsonrpc: "2.0", id, method, params }, auth);
+  const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  assert.match(init.body.result.instructions, /propose it with proposeMemory without being asked/);
+  assert.match(init.body.result.instructions, /substantial standalone document .* artifactWrite/);
+  const list = await rpc("tools/list", {});
+  assert.deepEqual(list.body.result.tools.map(({ name }) => name),
+    [...ORCHESTRATOR_TOOL_NAMES, "artifactWrite", "proposeMemory"]);
+  for (const tool of list.body.result.tools) {
+    assert.equal(tool._meta?.["antigravity/alwaysLoad"], true, tool.name);
+    assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+  }
+  const called = await rpc("tools/call", { name: "artifactWrite", arguments: { title: "Plan", content: "Body" } });
+  assert.equal(called.body.result.isError, false);
+  assert.deepEqual(calls, [["artifactWrite", { title: "Plan", content: "Body" }]]);
+  assert.doesNotMatch(called.body.result.content[0].text, /secret-tool-token/);
+  assert.match(called.body.result.content[0].text, /redacted/i);
+  const proposed = await rpc("tools/call", { name: "proposeMemory", arguments: { title: "T", content: "C", reason: "R" } });
+  assert.equal(proposed.body.result.isError, false);
+  assert.deepEqual(calls.at(-1), ["proposeMemory", { title: "T", content: "C", reason: "R" }]);
+
+  // A run without desktop tools exposes only delegation and refuses the desktop names.
+  const plain = { capabilities: async () => ({ targets: [] }), delegate: async () => ({}) };
+  const second = registry.register(plain, new AbortController().signal);
+  const plainRpc = (method, params, id = 1) => post({ jsonrpc: "2.0", id, method, params }, { Authorization: `Bearer ${second.token}` });
+  const plainInit = await plainRpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  assert.doesNotMatch(plainInit.body.result.instructions, /proposeMemory/);
+  assert.deepEqual((await plainRpc("tools/list", {})).body.result.tools.map(({ name }) => name), [...ORCHESTRATOR_TOOL_NAMES]);
+  const refused = await plainRpc("tools/call", { name: "proposeMemory", arguments: {} });
+  assert.equal(refused.body.error.code, -32602);
+  assert.match(refused.body.error.message, /Unknown tool/);
 });

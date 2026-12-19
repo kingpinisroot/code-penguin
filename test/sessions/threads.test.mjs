@@ -6,10 +6,11 @@ import path from "node:path";
 import { appendSessionEvent, createSession, loadSession, messagesFromEvents } from "../../src/sessions/index.ts";
 import {
   archiveThread, compactedMessages, compactThreadIdle, decodeCursor, deleteThread, forkThread, injectThreadMessage, isTurnBoundary,
-  listThreadPage, readThreadSummaries, revertThread, threadPickerDetail, threadUsageBreakdown, updateThreadMetadata, validateMetadataPatch,
-  validatePageOptions, childThreadIds,
+  listThreadPage, readThreadSummaries, revertThread, searchThreads, threadPickerDetail, threadUsageBreakdown, updateThreadMetadata,
+  validateMetadataPatch, validatePageOptions, childThreadIds,
 } from "../../src/sessions/threads.ts";
 import { claimSessionRun } from "../../src/application/sessionRunLease.ts";
+import { startDesktop } from "../../dist/desktop/server.mjs";
 
 async function home(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-threads-"));
@@ -25,6 +26,28 @@ async function chat(penguinHome, title, turns = 2) {
   }
   return session;
 }
+
+test("page validation accepts query/parentSessionId aliases and boolean archived values", () => {
+  assert.equal(validatePageOptions({ query: "needle" }).query, "needle");
+  assert.equal(validatePageOptions({ q: "needle" }).query, "needle");
+  assert.equal(validatePageOptions({ q: "needle", query: "needle" }).query, "needle");
+  assert.equal(validatePageOptions({ query: "" }).query, undefined);
+  assert.equal(validatePageOptions({ parent: "session-abc" }).parentSessionId, "session-abc");
+  assert.equal(validatePageOptions({ parentSessionId: "session-abc" }).parentSessionId, "session-abc");
+  assert.equal(validatePageOptions({ parent: "session-abc", parentSessionId: "session-abc" }).parentSessionId, "session-abc");
+  assert.equal(validatePageOptions({ archived: "true" }).archived, "only");
+  assert.equal(validatePageOptions({ archived: "false" }).archived, "exclude");
+  assert.equal(validatePageOptions({}).archived, "exclude");
+  assert.equal(validatePageOptions({ archived: "include" }).archived, "include");
+  assert.throws(() => validatePageOptions({ q: "a", query: "b" }),
+    (error) => error.status === 400 && error.code === "invalid_parameter" && error.details?.parameter === "query");
+  assert.throws(() => validatePageOptions({ parent: "session-a", parentSessionId: "session-b" }),
+    (error) => error.status === 400 && error.code === "invalid_parameter" && error.details?.parameter === "parentSessionId");
+  assert.throws(() => validatePageOptions({ query: "x".repeat(201) }), /query/);
+  assert.throws(() => validatePageOptions({ parentSessionId: "not a session" }), /parentSessionId/);
+  assert.throws(() => validatePageOptions({ archived: "maybe" }), /archived/);
+  assert.throws(() => validatePageOptions({ archived: "1" }), /archived/);
+});
 
 test("pagination is keyset-stable, validated and filter-bound", async (t) => {
   const penguinHome = await home(t);
@@ -161,6 +184,118 @@ test("delete requires explicit descendant semantics and refuses busy threads", a
   const runs = await fs.readdir(path.join(penguinHome, "runs")).catch(() => []);
   assert.deepEqual(runs.filter((name) => name.includes(grandchild.id)), []);
   await assert.rejects(deleteThread({ id: root.id, descendants: "detach", penguinHome }), /not found/);
+});
+
+test("thread API query/parentSessionId aliases, conflicts and archived booleans", { timeout: 30_000 }, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-threads-aliases-"));
+  const penguinHome = path.join(root, "home");
+  const workspace = path.join(root, "project");
+  await fs.mkdir(penguinHome, { recursive: true });
+  await fs.mkdir(workspace, { recursive: true });
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = penguinHome;
+  const { url, server } = await startDesktop({ cwd: workspace });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const { origin, hash } = new URL(url);
+  const get = async (pathname, expected = 200) => {
+    const response = await fetch(origin + pathname, { headers: { "X-Penguin-Token": hash.slice(1) } });
+    const body = await response.json();
+    assert.equal(response.status, expected, `${pathname}: ${JSON.stringify(body)}`);
+    return body;
+  };
+
+  const rootSession = await createSession({ workspace, model: "m", penguinHome, title: "needle root" });
+  await appendSessionEvent(rootSession, { type: "user", role: "user", content: "needle question" });
+  await appendSessionEvent(rootSession, { type: "assistant", role: "assistant", content: "needle answer" });
+  const child = await forkThread(rootSession, { penguinHome, eventIndex: 1, title: "needle branch" });
+  const archived = await chat(penguinHome, "archived other", 1);
+  await archiveThread({ id: archived.id, archived: true, penguinHome });
+
+  const expected = [rootSession.id, child.id].sort();
+  assert.deepEqual((await get("/api/threads?query=needle")).items.map((item) => item.id).sort(), expected);
+  assert.deepEqual((await get("/api/threads?q=needle")).items.map((item) => item.id).sort(), expected);
+  assert.deepEqual((await get(`/api/threads?parentSessionId=${rootSession.id}`)).items.map((item) => item.id), [child.id]);
+  assert.deepEqual((await get(`/api/threads?parent=${rootSession.id}`)).items.map((item) => item.id), [child.id]);
+  assert.deepEqual((await get(`/api/threads?q=needle&query=needle&parent=${rootSession.id}&parentSessionId=${rootSession.id}`)).items.map((item) => item.id), [child.id]);
+
+  const queryConflict = await get("/api/threads?q=needle&query=other", 400);
+  assert.equal(queryConflict.code, "invalid_parameter");
+  assert.deepEqual(queryConflict.details, { parameter: "query" });
+  const parentConflict = await get(`/api/threads?parent=${rootSession.id}&parentSessionId=${child.id}`, 400);
+  assert.equal(parentConflict.code, "invalid_parameter");
+  assert.deepEqual(parentConflict.details, { parameter: "parentSessionId" });
+  const badArchived = await get("/api/threads?archived=maybe", 400);
+  assert.equal(badArchived.code, "invalid_parameter");
+  assert.deepEqual(badArchived.details, { parameter: "archived" });
+
+  assert.deepEqual((await get("/api/threads")).items.map((item) => item.id).sort(), expected);
+  assert.deepEqual((await get("/api/threads?archived=false")).items.map((item) => item.id).sort(), expected);
+  assert.deepEqual((await get("/api/threads?archived=true")).items.map((item) => item.id), [archived.id]);
+  assert.equal((await get("/api/threads?archived=true")).items[0].archived, true);
+});
+
+test("ranked thread search uses header fields, favors pinned and recent threads and redacts snippets", async (t) => {
+  const penguinHome = await home(t);
+  const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+  const titleHit = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Penguin release", projectId: "alpha" });
+  await appendSessionEvent(titleHit, { type: "user", role: "user", content: "ship it" });
+  const pinned = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Penguin pinned", projectId: "alpha" });
+  await appendSessionEvent(pinned, { type: "user", role: "user", content: "pinned" });
+  await updateThreadMetadata(pinned, { pinned: true });
+  const archived = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Penguin archived", projectId: "alpha" });
+  await appendSessionEvent(archived, { type: "user", role: "user", content: "old" });
+  await archiveThread({ id: archived.id, archived: true, penguinHome });
+  const previewHit = await createSession({ workspace: "/tmp/alpha", model: "m", penguinHome, title: "Deploy notes", projectId: "alpha" });
+  await appendSessionEvent(previewHit, { type: "user", role: "user", content: "placeholder" });
+  await appendSessionEvent(previewHit, { type: "assistant", role: "assistant", content: "done" });
+  // A stored header preview can be stale or unredacted; the search excerpt must still redact it.
+  const lines = (await fs.readFile(previewHit.filePath, "utf8")).split("\n");
+  const header = JSON.parse(lines[0]);
+  header.preview = { firstPrompt: `Use token ${secret} during needle rollout`, lastMessage: "done" };
+  lines[0] = JSON.stringify(header);
+  await fs.writeFile(previewHit.filePath, lines.join("\n"));
+  const beta = await createSession({ workspace: "/tmp/beta", model: "m", penguinHome, title: "Penguin beta", projectId: "beta" });
+  await appendSessionEvent(beta, { type: "user", role: "user", content: "beta" });
+
+  const result = await searchThreads({ penguinHome, projectId: "alpha", query: "penguin", limit: 10 });
+  assert.equal(result.total, 3);
+  assert.ok(result.hits.every((hit) => hit.summary.projectId === "alpha"));
+  assert.deepEqual(result.hits.map((hit) => hit.summary.id), [pinned.id, titleHit.id, archived.id]);
+  assert.ok(result.hits.find((hit) => hit.summary.id === titleHit.id).score >
+    result.hits.find((hit) => hit.summary.id === archived.id).score);
+  const titleEntry = result.hits.find((hit) => hit.summary.id === titleHit.id);
+  assert.equal(titleEntry.field, "title");
+  assert.equal(titleEntry.snippet, undefined);
+  assert.equal(result.hits.find((hit) => hit.summary.id === pinned.id).summary.pinned, true);
+  assert.equal(result.hits.find((hit) => hit.summary.id === archived.id).summary.archived, true);
+
+  const needle = await searchThreads({ penguinHome, projectId: "alpha", query: "needle", limit: 5 });
+  assert.equal(needle.total, 1);
+  const previewResult = needle.hits[0];
+  assert.equal(previewResult.summary.id, previewHit.id);
+  assert.equal(previewResult.field, "firstPrompt");
+  assert.match(previewResult.snippet, /needle/);
+  assert.match(previewResult.snippet, /\[redacted\]/);
+  assert.ok(!previewResult.snippet.includes(secret));
+  assert.equal((await searchThreads({ penguinHome, projectId: "alpha", query: "penguin zzz" })).total, 0);
+
+  // An empty query lists recent non-archived threads with pinned ones first.
+  const recent = await searchThreads({ penguinHome, projectId: "alpha", query: "", limit: 10 });
+  assert.equal(recent.hits[0].summary.id, pinned.id);
+  assert.ok(recent.hits.every((hit) => !hit.summary.archived));
+  assert.ok(!recent.hits.some((hit) => hit.summary.id === archived.id));
+
+  // Limits are clamped and total still counts every match.
+  assert.equal((await searchThreads({ penguinHome, projectId: "alpha", query: "penguin", limit: 1 })).hits.length, 1);
+  assert.equal((await searchThreads({ penguinHome, projectId: "alpha", query: "penguin", limit: 0 })).hits.length, 1);
+  const scoped = await searchThreads({ penguinHome, projectId: "beta", query: "penguin" });
+  assert.deepEqual(scoped.hits.map((hit) => hit.summary.id), [beta.id]);
 });
 
 test("usage breakdown keeps reported, estimated, cache, cost and attribution separate", () => {

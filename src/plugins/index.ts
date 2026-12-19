@@ -3,22 +3,26 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { VERSION } from "../version.js";
-import { claudeComponents } from "./claude.js";
+import { claudeComponents, type PluginAuthor, type PluginMcpServer } from "./claude.js";
+import { expandClaudePluginVars } from "./markdown.js";
+import type { McpServerDef } from "../mcp/index.js";
 import type { SkillConfig } from "../config/index.js";
 import type { SubagentDef } from "../subagents/index.js";
 import { HOOK_EVENTS, type HookDef, type HookEvent } from "../hooks/index.js";
+import { isSafeHookMatcher } from "../hooks/manager.js";
 
 export const PLUGIN_MANIFEST = "penguin-plugin.json";
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_PLUGIN_BYTES = 25 * 1024 * 1024;
 const MAX_PLUGIN_ENTRIES = 2000;
 const MAX_PLUGIN_DEPTH = 32;
-const CONTRIBUTIONS = new Set(["tools", "commands", "hooks", "ui"]);
+const CONTRIBUTIONS = new Set(["tools", "commands", "hooks", "ui", "agents", "mcp"]);
 const PERMISSIONS = new Set([
   "tools.register", "commands.register", "hooks.register", "ui.register",
   "filesystem.read", "filesystem.write", "network", "shell.execute",
-  "agents.register",
+  "agents.register", "mcp.register",
 ]);
+type Contribution = "tools" | "commands" | "hooks" | "ui" | "agents" | "mcp";
 
 export interface PluginManifest {
   manifestVersion: 1;
@@ -28,13 +32,85 @@ export interface PluginManifest {
   description?: string;
   compatibility?: { minPenguinVersion?: string; maxPenguinVersion?: string };
   permissions: string[];
-  contributes: Array<"tools" | "commands" | "hooks" | "ui">;
+  contributes: Contribution[];
   commands?: Array<{ name: string; skillId: string; description?: string }>;
   hooks?: HookDef[];
   format?: "claude-code";
   skills?: SkillConfig[];
   agents?: SubagentDef[];
   ignored?: string[];
+  displayName?: string;
+  author?: PluginAuthor;
+  homepage?: string;
+  repository?: string;
+  license?: string;
+  keywords?: string[];
+  documentationUrl?: string;
+  /** Plugin-relative PNG or SVG icon. */
+  iconPath?: string;
+  /** Where the definition came from. */
+  source?: "penguin" | "claude-code";
+  /** Plugin MCP servers, namespaced `plugin-<id>-<server>`. */
+  mcpServers?: PluginMcpServer[];
+  /** Installed plugin directory; set only for installed plugins. */
+  pluginRoot?: string;
+  /** Persistent per-plugin data directory (`<penguinHome>/plugin-data/<id>`). */
+  pluginData?: string;
+}
+
+/**
+ * Where an installed plugin came from, recorded at install time.
+ * - `local`: a directory on this computer.
+ * - `github` / `git`: a cloned repository (optionally a marketplace entry or subdirectory).
+ * - `claude-import`: a plugin Claude Code installed under `~/.claude/plugins`.
+ */
+export interface PluginInstallOrigin {
+  kind: "local" | "github" | "git" | "claude-import";
+  /** The source as the user gave it (path, `owner/repo`, URL or catalog ID). */
+  source?: string;
+  repo?: string;
+  url?: string;
+  ref?: string;
+  sha?: string;
+  /** Commit that was installed, when known. */
+  commit?: string;
+  /** Repository-relative plugin directory. */
+  path?: string;
+  marketplace?: string;
+  pluginName?: string;
+  catalogId?: string;
+  /** `installed_plugins.json` key of a Claude Code import. */
+  claudeKey?: string;
+}
+
+const ORIGIN_KINDS = new Set(["local", "github", "git", "claude-import"]);
+const ORIGIN_FIELDS = ["source", "repo", "url", "ref", "sha", "commit", "path", "marketplace", "pluginName", "catalogId", "claudeKey"] as const;
+
+/** A validated copy of an install origin; throws for malformed values. */
+export function validateInstallOrigin(value: unknown): PluginInstallOrigin {
+  if (!object(value) || typeof value.kind !== "string" || !ORIGIN_KINDS.has(value.kind)) {
+    throw new PluginRegistryError(400, "Invalid plugin install origin.");
+  }
+  const origin: PluginInstallOrigin = { kind: value.kind as PluginInstallOrigin["kind"] };
+  for (const field of ORIGIN_FIELDS) {
+    const item = value[field];
+    if (item === undefined) continue;
+    if (typeof item !== "string" || !item || item.length > 4096 || /[\u0000-\u001f\u007f]/.test(item)) {
+      throw new PluginRegistryError(400, `Invalid plugin install origin ${field}.`);
+    }
+    origin[field] = item;
+  }
+  return origin;
+}
+
+/** Desktop URL of a plugin-relative PNG/SVG icon; undefined for invalid IDs or paths. */
+export function pluginIconUrl(pluginId: string, iconPath?: string): string | undefined {
+  if (!iconPath || typeof pluginId !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(pluginId) ||
+      iconPath.length > 512 || iconPath.includes("\\") || iconPath.includes("\0") || path.posix.isAbsolute(iconPath) ||
+      iconPath.split("/").some((part) => !part || part === "." || part === "..") || !/\.(?:png|svg)$/i.test(iconPath)) {
+    return undefined;
+  }
+  return `/api/plugins/icon?id=${encodeURIComponent(pluginId)}&path=${encodeURIComponent(iconPath)}`;
 }
 
 interface PluginRecord {
@@ -42,6 +118,7 @@ interface PluginRecord {
   installedAt: string;
   enabled: boolean;
   grantedPermissions: string[];
+  installOrigin?: PluginInstallOrigin;
 }
 
 interface PluginStore { version: 1; plugins: PluginRecord[] }
@@ -54,6 +131,7 @@ export interface InstalledPlugin extends PluginManifest {
   compatible: boolean;
   compatibilityError?: string;
   error?: string;
+  installOrigin?: PluginInstallOrigin;
 }
 
 export class PluginRegistryError extends Error {
@@ -140,9 +218,9 @@ export function validatePluginManifest(input: unknown): PluginManifest {
         !Array.isArray(input.hooks) || input.hooks.length > 32) invalid("Plugin hooks require hooks.register and shell.execute permissions.");
     hooks = input.hooks.map((hook: unknown) => {
       if (!object(hook) || !HOOK_EVENTS.includes(hook.event as HookEvent) || !nonempty(hook.command, 4000) ||
-          (hook.matcher !== undefined && !nonempty(hook.matcher, 200)) ||
+          (hook.matcher !== undefined && (!nonempty(hook.matcher, 200) || !isSafeHookMatcher(hook.matcher))) ||
           (hook.timeoutMs !== undefined && (!Number.isInteger(hook.timeoutMs) || Number(hook.timeoutMs) < 50 || Number(hook.timeoutMs) > 60_000))) {
-        invalid("Each plugin hook needs a supported event and shell command.");
+        invalid("Each plugin hook needs a supported event, shell command and safe matcher regex.");
       }
       return { event: hook.event as HookEvent, command: (hook.command as string).trim(),
         matcher: hook.matcher as string | undefined, timeoutMs: hook.timeoutMs as number | undefined };
@@ -159,7 +237,7 @@ export function validatePluginManifest(input: unknown): PluginManifest {
       ...(compatibility.maxPenguinVersion ? { maxPenguinVersion: compatibility.maxPenguinVersion as string } : {}),
     } } : {}),
     permissions: [...permissions] as string[],
-    contributes: [...contributes] as PluginManifest["contributes"],
+    contributes: [...contributes] as Contribution[],
     ...(commands ? { commands } : {}),
     ...(hooks ? { hooks } : {}),
   };
@@ -176,11 +254,107 @@ function compatibilityError(manifest: PluginManifest): string | undefined {
   return undefined;
 }
 
+/** Concrete component definitions for a plugin installed at `pluginRoot`. */
+function materialize(manifest: PluginManifest, pluginRoot: string, pluginData: string): PluginManifest {
+  const plugin = { ...manifest, pluginRoot, pluginData };
+  if (manifest.format !== "claude-code") return plugin;
+  const vars = { pluginRoot, pluginData };
+  const expand = (value: string) => expandClaudePluginVars(value, vars);
+  const expandRecord = (value?: Record<string, string>) =>
+    value && Object.fromEntries(Object.entries(value).map(([key, item]) => [key, expand(item)]));
+  const inside = (relative: string) => {
+    const absolute = path.resolve(pluginRoot, relative);
+    if (absolute !== pluginRoot && !absolute.startsWith(pluginRoot + path.sep)) invalid("Plugin component path escapes the plugin directory.");
+    return absolute;
+  };
+  return {
+    ...plugin,
+    skills: manifest.skills?.map((skill) => ({ ...skill, instructions: expand(skill.instructions),
+      ...(skill.sourcePath ? { sourcePath: inside(skill.sourcePath) } : {}) })),
+    agents: manifest.agents?.map((agent) => ({ ...agent, prompt: expand(agent.prompt) })),
+    // Commands keep their ${CLAUDE_PLUGIN_*} references; the shell expands them from env.
+    hooks: manifest.hooks?.map((hook) => ({ ...hook, env: { ...(hook.env ?? {}), CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData } })),
+    mcpServers: manifest.mcpServers?.map((server) => ({
+      ...server,
+      ...(server.command ? { command: expand(server.command) } : {}),
+      ...(server.args ? { args: server.args.map(expand) } : {}),
+      ...(server.env ? { env: { ...expandRecord(server.env), CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData } }
+        : server.transport === "stdio" ? { env: { CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData } } : {}),
+      ...(server.url ? { url: expand(server.url) } : {}),
+      ...(server.headers ? { headers: expandRecord(server.headers) } : {}),
+    })),
+  };
+}
+
+function claudeVersion(value: unknown): string {
+  if (typeof value !== "string") return "0.0.0";
+  return /^(\d+\.\d+\.\d+)/.exec(value.trim())?.[1] ?? (/^\d+\.\d+$/.test(value.trim()) ? `${value.trim()}.0` : "0.0.0");
+}
+
+/**
+ * Read and validate the plugin manifest in `directory`: `penguin-plugin.json`,
+ * or a Claude Code `.claude-plugin/plugin.json` with its components.
+ */
+export async function readPluginManifest(directory: string): Promise<PluginManifest> {
+  const dirInfo = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  });
+  if (!dirInfo?.isDirectory() || dirInfo.isSymbolicLink()) invalid("Plugin directory must be a regular directory.");
+  const realDirectory = await fs.realpath(directory);
+  const file = path.join(realDirectory, PLUGIN_MANIFEST);
+  const readManifest = async (filename: string) => {
+    const info = await fs.lstat(filename).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!info) return undefined;
+    if (!info.isFile() || info.nlink > 1 || info.size > MAX_MANIFEST_BYTES) invalid("Plugin manifest must be a regular file no larger than 256 KiB.");
+    try { return { value: JSON.parse(await readTextFile(filename, { strictPath: true, maxBytes: MAX_MANIFEST_BYTES })) as unknown }; }
+    catch (error) {
+      if (error instanceof SyntaxError) invalid("Plugin manifest must contain valid JSON.");
+      throw error;
+    }
+  };
+  const native = await readManifest(file);
+  if (native) return { ...validatePluginManifest(native.value), source: "penguin" };
+  const claudeDir = path.join(realDirectory, ".claude-plugin");
+  const claudeInfo = await fs.lstat(claudeDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!claudeInfo?.isDirectory() || claudeInfo.isSymbolicLink()) invalid(`${PLUGIN_MANIFEST} or .claude-plugin/plugin.json is required.`);
+  const claude = (await readManifest(path.join(claudeDir, "plugin.json")))?.value;
+  if (!object(claude) || typeof claude.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(claude.name)) {
+    invalid("Claude plugin manifest needs a lowercase plugin name.");
+  }
+  const { skills, agents, hooks, mcpServers, ignored, metadata } = await claudeComponents(realDirectory, claude.name, claude)
+    .catch((error: unknown) => invalid(error instanceof Error ? error.message : "Invalid Claude plugin components."));
+  const stdio = mcpServers.some((server) => server.transport === "stdio");
+  const remote = mcpServers.some((server) => server.transport === "http");
+  const permissions = [
+    ...(skills.length ? ["commands.register"] : []),
+    ...(agents.length ? ["agents.register"] : []),
+    ...(hooks.length ? ["hooks.register"] : []),
+    ...(mcpServers.length ? ["mcp.register"] : []),
+    ...(hooks.length || stdio ? ["shell.execute"] : []),
+    ...(remote ? ["network"] : []),
+  ];
+  const contributes: Contribution[] = [
+    ...(skills.length ? ["commands" as const] : []), ...(agents.length ? ["agents" as const] : []),
+    ...(hooks.length ? ["hooks" as const] : []), ...(mcpServers.length ? ["mcp" as const] : []),
+  ];
+  const description = typeof claude.description === "string" ? claude.description.trim().slice(0, 1000) : undefined;
+  return { ...validatePluginManifest({ manifestVersion: 1, id: claude.name, name: claude.name,
+    version: claudeVersion(claude.version), ...(description ? { description } : {}), permissions, contributes }),
+    format: "claude-code", source: "claude-code", ...metadata, skills, agents,
+    ...(hooks.length ? { hooks } : {}), ...(mcpServers.length ? { mcpServers } : {}), ignored };
+}
+
 export class PluginRegistry {
+  private readonly home: string;
   private readonly root: string;
   private readonly storeFile: string;
 
   constructor(penguinHome: string) {
+    this.home = penguinHome;
     this.root = path.join(penguinHome, "plugins");
     this.storeFile = path.join(this.root, "registry.json");
   }
@@ -198,7 +372,7 @@ export class PluginRegistry {
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Plugin directory is unavailable or invalid.");
     const manifest = await this.manifestAt(directory);
     if (manifest.id !== id) invalid("Plugin manifest ID changed after installation.");
-    return manifest;
+    return materialize(manifest, directory, path.join(this.home, "plugin-data", id));
   }
 
   private async readStore(): Promise<PluginStore> {
@@ -212,6 +386,10 @@ export class PluginRegistry {
             ids.has(plugin.id) || typeof plugin.enabled !== "boolean" || typeof plugin.installedAt !== "string" ||
             !Array.isArray(plugin.grantedPermissions) || plugin.grantedPermissions.some((item) => typeof item !== "string")) {
           throw new Error("Invalid plugin registry entry.");
+        }
+        if (plugin.installOrigin !== undefined) {
+          try { plugin.installOrigin = validateInstallOrigin(plugin.installOrigin); }
+          catch { throw new Error("Invalid plugin registry entry."); }
         }
         ids.add(plugin.id);
       }
@@ -230,62 +408,48 @@ export class PluginRegistry {
     await fs.chmod(this.storeFile, 0o600);
   }
 
-  private async manifestAt(directory: string): Promise<PluginManifest> {
-    const file = path.join(directory, PLUGIN_MANIFEST);
-    const readManifest = async (filename: string) => {
-      const info = await fs.lstat(filename).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (!info) return undefined;
-      if (!info.isFile() || info.nlink > 1 || info.size > MAX_MANIFEST_BYTES) invalid("Plugin manifest must be a regular file no larger than 256 KiB.");
-      try { return { value: JSON.parse(await readTextFile(filename, { strictPath: true, maxBytes: MAX_MANIFEST_BYTES })) as unknown }; }
-      catch (error) {
-        if (error instanceof SyntaxError) invalid("Plugin manifest must contain valid JSON.");
-        throw error;
-      }
-    };
-    const native = await readManifest(file);
-    if (native) return validatePluginManifest(native.value);
-    const claudeDir = path.join(directory, ".claude-plugin");
-    const claudeInfo = await fs.lstat(claudeDir).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (!claudeInfo?.isDirectory()) invalid(`${PLUGIN_MANIFEST} or .claude-plugin/plugin.json is required.`);
-    const claude = (await readManifest(path.join(claudeDir, "plugin.json")))?.value;
-    if (!object(claude) || typeof claude.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(claude.name)) {
-      invalid("Claude plugin manifest needs a lowercase plugin name.");
+  private manifestAt(directory: string): Promise<PluginManifest> {
+    return readPluginManifest(directory);
+  }
+
+  private async hydrate(record: PluginRecord): Promise<InstalledPlugin> {
+    try {
+      const manifest = await this.pluginManifest(record.id);
+      const reason = compatibilityError(manifest);
+      return { ...manifest, kind: "penguin", installedAt: record.installedAt,
+        enabled: Boolean(record.enabled && !reason), grantedPermissions: record.grantedPermissions ?? [],
+        compatible: !reason, ...(reason ? { compatibilityError: reason } : {}),
+        ...(record.installOrigin ? { installOrigin: record.installOrigin } : {}) };
+    } catch (error) {
+      return { manifestVersion: 1, id: record.id, name: record.id, version: "0.0.0",
+        permissions: [], contributes: [], kind: "penguin", installedAt: record.installedAt,
+        enabled: false, grantedPermissions: record.grantedPermissions ?? [], compatible: false,
+        compatibilityError: "Plugin manifest is unavailable or invalid.",
+        error: error instanceof Error ? error.message : String(error),
+        ...(record.installOrigin ? { installOrigin: record.installOrigin } : {}) };
     }
-    const { skills, agents, ignored } = await claudeComponents(directory, claude.name, claude).catch((error: unknown) =>
-      invalid(error instanceof Error ? error.message : "Invalid Claude plugin components."));
-    const permissions = [...(skills.length ? ["commands.register"] : []), ...(agents.length ? ["agents.register"] : [])];
-    return { ...validatePluginManifest({ manifestVersion: 1, id: claude.name, name: claude.name,
-      version: claude.version ?? "0.0.0", description: claude.description, permissions,
-      contributes: skills.length ? ["commands"] : [] }), format: "claude-code", skills, agents, ignored };
+  }
+
+  async get(id: string): Promise<InstalledPlugin | undefined> {
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(id)) return undefined;
+    const store = await this.readStore();
+    const record = store.plugins.find((item) => item.id === id);
+    return record ? this.hydrate(record) : undefined;
   }
 
   async list(): Promise<InstalledPlugin[]> {
     const store = await this.readStore();
-    const result: InstalledPlugin[] = [];
-    for (const record of store.plugins) {
-      try {
-        const manifest = await this.pluginManifest(record.id);
-        const reason = compatibilityError(manifest);
-        result.push({ ...manifest, kind: "penguin", installedAt: record.installedAt,
-          enabled: Boolean(record.enabled && !reason), grantedPermissions: record.grantedPermissions ?? [],
-          compatible: !reason, ...(reason ? { compatibilityError: reason } : {}) });
-      } catch (error) {
-        result.push({ manifestVersion: 1, id: record.id, name: record.id, version: "0.0.0",
-          permissions: [], contributes: [], kind: "penguin", installedAt: record.installedAt,
-          enabled: false, grantedPermissions: record.grantedPermissions ?? [], compatible: false,
-          compatibilityError: "Plugin manifest is unavailable or invalid.",
-          error: error instanceof Error ? error.message : String(error) });
-      }
-    }
+    const result = await Promise.all(store.plugins.map((record) => this.hydrate(record)));
     return result.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async install(sourcePath: string): Promise<InstalledPlugin> {
+  /**
+   * Copy the plugin at `sourcePath` into the registry (disabled, no grants).
+   * A top-level `.git` folder is skipped; symbolic links anywhere else are refused.
+   */
+  async install(sourcePath: string, origin?: PluginInstallOrigin): Promise<InstalledPlugin> {
     if (!path.isAbsolute(sourcePath) || sourcePath.length > 4096) invalid("Choose an absolute plugin directory path.");
+    const installOrigin = origin === undefined ? undefined : validateInstallOrigin(origin);
     let selected: Awaited<ReturnType<typeof fs.lstat>>;
     try { selected = await fs.lstat(sourcePath); }
     catch (error) {
@@ -311,6 +475,8 @@ export class PluginRegistry {
       const entries = await fs.readdir(from, { withFileTypes: true });
       await fs.mkdir(to, { recursive: true, mode: 0o700 });
       for (const entry of entries) {
+        // Repository metadata of a cloned plugin is not part of the plugin.
+        if (depth === 0 && entry.name === ".git") continue;
         entriesCount++;
         if (entriesCount > MAX_PLUGIN_ENTRIES) invalid("Plugin exceeds the 2,000 entry installation limit.");
         const src = path.join(from, entry.name);
@@ -332,7 +498,8 @@ export class PluginRegistry {
         invalid("Plugin definitions changed during installation. Review the source and retry.");
       }
       await fs.rename(temp, target);
-      store.plugins.push({ id: manifest.id, installedAt: new Date().toISOString(), enabled: false, grantedPermissions: [] });
+      store.plugins.push({ id: manifest.id, installedAt: new Date().toISOString(), enabled: false, grantedPermissions: [],
+        ...(installOrigin ? { installOrigin } : {}) });
       try { await this.writeStore(store); }
       catch (error) { await fs.rm(target, { recursive: true, force: true }); throw error; }
     } catch (error) {
@@ -390,18 +557,28 @@ export class PluginRegistry {
 }
 
 export function activePluginComponents(plugins: InstalledPlugin[]) {
-  const enabled = plugins.filter((plugin) => plugin.enabled &&
+  const enabled = plugins.filter((plugin) => plugin.enabled && !plugin.error &&
     plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)));
-  // Capability keys ("skill:<id>", "subagent:<name>") to plugin IDs, for usage attribution.
+  // Capability keys ("skill:<id>", "subagent:<name>", "mcp:<name>") to plugin IDs, for usage attribution.
   const origins: Record<string, string> = {};
+  const mcpServers: Record<string, McpServerDef> = {};
   for (const plugin of enabled) {
     for (const skill of plugin.skills ?? []) origins[`skill:${skill.id}`] = plugin.id;
     for (const agent of plugin.agents ?? []) origins[`subagent:${agent.name}`] = plugin.id;
+    for (const server of plugin.mcpServers ?? []) {
+      if (Object.hasOwn(mcpServers, server.name)) continue;
+      const { pluginServer: _pluginServer, ...definition } = server;
+      mcpServers[server.name] = definition;
+      origins[`mcp:${server.name}`] = plugin.id;
+    }
   }
   return {
     skills: enabled.flatMap((plugin) => plugin.skills ?? []),
     agents: enabled.flatMap((plugin) => plugin.agents ?? []),
     hooks: enabled.flatMap((plugin) => plugin.hooks ?? []),
+    mcpServers,
+    /** Installed directories of active plugins; the sandbox makes these readable, never writable. */
+    pluginRoots: enabled.flatMap((plugin) => plugin.pluginRoot ? [plugin.pluginRoot] : []),
     origins,
   };
 }

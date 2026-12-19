@@ -7,8 +7,18 @@ const reasons = {
   untrusted: "Trust this project to use its skills", dependency: "Missing dependency",
 };
 
-export function mountSkills({ $, el, button, field, modal, request, notice, show, activeProject, state, changed }) {
+// Skills the user can change come first, the ones that ship with a runtime last.
+const groupOrder = ["project", "penguin", "config", "agents", "codex", "plugin", "builtin", "codex-system", "system"];
+
+export function mountSkills({ $, el, button, icon, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, changed, rowFocus, statusChip, rendered }) {
   const list = $("skills-list");
+  const search = $("skills-search");
+  const scopeLabel = skill => skill.scope === "project" ? "This project only" : "All projects";
+  const initials = name => {
+    const words = name.match(/[a-z0-9]+/gi) ?? ["?"];
+    return (words[1] ? words[0][0] + words[1][0] : words[0].slice(0, 2)).toUpperCase();
+  };
+  const shadowPaths = skill => skill.shadows.map(shadow => shadow.path || shadow.label);
   const path = id => "/api/skills/" + encodeURIComponent(id);
   const scope = () => activeProject()?.id ? "?projectId=" + encodeURIComponent(activeProject().id) : "";
   let version = 0;
@@ -17,7 +27,7 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
     for (let attempt = 0; ; attempt++) {
       try {
         await request(url, method, data);
-        changed();
+        await changed();
         await load();
         return;
       } catch (error) {
@@ -68,9 +78,13 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
       if (key !== version || state.view !== "skills" || $("dialog").open) return;
       if (editing && skill.editable) return edit(skill);
       if (editing) void load();
-      const fields = [el("p", skill.description), el("pre", skill.instructions, "skill-instructions")];
+      const fields = [el("p", skill.description),
+        el("p", [scopeLabel(skill), skill.path ?? skill.source.path].filter(Boolean).join(" · "), "skill-origin"),
+        ...(skill.shadows.length ? [el("p", "Also defined in: " + shadowPaths(skill).join(", "), "skill-origin skill-shadow")] : []),
+        el("pre", skill.instructions, "skill-instructions")];
       if (skill.tags.length) fields.push(el("small", skill.tags.join(" · ")));
       modal(skill.name, "Done", () => {}, fields, skill.editable ? "Your global skill" : "Managed by " + skill.source.label);
+      prependPluginIcon($("dialog-title"), skill.iconUrl, "skill-icon", "skills");
       $("cancel").hidden = true;
     } catch (error) {
       if (key === version) {
@@ -83,20 +97,47 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
   function row(skill) {
     const { source, id } = skill;
     const projectId = activeProject()?.id;
-    const item = el("div", undefined, "skill-row");
+    const item = el("article", undefined, "skill-row");
     item.dataset.skill = id;
     const main = button("", () => inspect(skill, false, main), "skill-main");
-    const badge = el("span", sources[source.kind] ?? source.label, "skill-source");
-    badge.title = source.path || source.label;
-    main.append(el("strong", skill.name + (skill.sameName?.length ? " · " + id : "")), badge);
-    if (skill.description) main.append(el("span", skill.description, "skill-description"));
-    const scopeLabel = skill.scope === "project" ? "This project only" : "Applies to all projects";
-    const detail = reasons[skill.reason] || reasons[skill.state] || (skill.invocation === "explicit" ? "Slash command" : "");
-    main.append(el("small", [scopeLabel, detail].filter(Boolean).join(" · ")));
-    if (skill.shadows.length) main.append(el("small", "Also defined in: " + skill.shadows.map(s => s.path || s.label).join(", "), "skill-shadow"));
+    main.setAttribute("aria-label", "Inspect " + skill.name);
+    const tile = el("span", skill.iconUrl ? undefined : initials(skill.name), "catalog-monogram");
+    tile.setAttribute("aria-hidden", "true");
+    prependPluginIcon(tile, skill.iconUrl, "skill-icon", "skills");
+    const integration = state.boot?.integrations?.skills?.items?.find(entry => entry.id === "skill:" + id);
+    const statusKey = integration?.status ?? (!skill.enabled ? "off"
+      : skill.reason === "untrusted" || skill.state === "untrusted" ? "needs-trust"
+      : skill.reason === "missing-permission" ? "permission-required"
+      : skill.reason === "opt-in" ? "opt-in"
+      : skill.state === "active" ? "active" : "unavailable");
+    item.dataset.integrationStatus = statusKey;
+    item.dataset.search = [skill.name, id, skill.description, sources[source.kind] ?? source.label].join(" ").toLowerCase();
+    const meta = el("span", undefined, "skill-meta");
+    // The switch already shows an active skill. Every other state is named.
+    if (statusKey !== "active") meta.append(statusChip(statusKey, integration?.reason ?? skill.reason));
+    const detail = reasons[skill.reason] || reasons[skill.state];
+    const facts = [detail, skill.sameName?.length && id, skill.invocation === "explicit" && "Slash command only"].filter(Boolean).join(" · ");
+    if (facts) meta.append(el("small", facts));
+    if (skill.shadows.length) {
+      const copies = el("small", skill.shadows.length + 1 + " copies", "skill-shadow");
+      copies.title = "Also defined in: " + shadowPaths(skill).join(", ");
+      meta.append(copies);
+    }
+    const title = el("span", undefined, "skill-title");
+    title.append(el("strong", skill.name));
+    if (meta.hasChildNodes()) title.append(meta);
+    main.append(tile, title, el("span", skill.description || "No description.", "skill-description"));
     const actions = el("div", undefined, "row-actions");
-    if (skill.editable && state.boot.native) actions.append(button("Edit", event => inspect(skill, true, event.currentTarget)));
-    if (skill.removable && state.boot.native) actions.append(button("Remove", () =>
+    const action = (symbol, label, run, cls = "") => {
+      const control = button("", run, ("icon " + cls).trim());
+      control.title = label;
+      control.setAttribute("aria-label", label + " " + skill.name);
+      control.append(icon(symbol));
+      return control;
+    };
+    if (skill.reason === "untrusted" || skill.state === "untrusted") actions.append(button("Review trust", manageTrust));
+    if (skill.editable && state.boot.native) actions.append(action("edit", "Edit", event => inspect(skill, true, event.currentTarget)));
+    if (skill.removable && state.boot.native) actions.append(action("trash", "Remove", () =>
       modal("Remove skill?", "Remove skill", () => write(path(id) + "?" + new URLSearchParams({ revision: skill.revision }), "DELETE"),
         [], `Remove “${skill.name}” from all projects?`), "danger"));
     if (skill.toggleable) {
@@ -108,34 +149,78 @@ export function mountSkills({ $, el, button, field, modal, request, notice, show
         } catch (error) { toggle.disabled = false; notice(error.message); }
       }, "capability-toggle");
       toggle.setAttribute("role", "switch");
-      toggle.setAttribute("aria-label", skill.name + " · " + scopeLabel);
+      toggle.setAttribute("aria-label", skill.name + " · " + scopeLabel(skill));
       toggle.setAttribute("aria-checked", String(skill.enabled));
       actions.append(toggle);
     } else if (source.kind === "plugin") {
       const plugin = state.boot.plugins.find(p => p.id === source.pluginId);
-      actions.append(button("Managed by plugin " + (plugin?.name ?? source.label.replace(/^Plugin: /, "")), () => {
+      const manage = action("plugin", "Managed by plugin " + (plugin?.name ?? source.label.replace(/^Plugin: /, "")) + ". Open", () => {
         show("plugins");
-        $("plugin-list").querySelector(`[data-plugin="${CSS.escape(source.pluginId || "")}"]`)?.scrollIntoView({ block: "center" });
-      }, "quiet-button"));
+        viewInstalledPlugin(source.pluginId);
+      });
+      actions.append(manage);
     }
     item.append(main, actions);
     return item;
+  }
+
+  function group(kind, skills) {
+    const section = el("section", undefined, "skill-group");
+    section.dataset.source = kind;
+    const heading = el("h2", kind === "plugin" ? "Plugins" : sources[kind] ?? skills[0].source.label);
+    heading.append(el("small", undefined, "skill-count"));
+    const header = el("header");
+    header.append(heading, el("small", scopeLabel(skills[0])));
+    const grid = el("div", undefined, "skill-grid");
+    grid.append(...skills.map(row));
+    section.append(header, grid);
+    return section;
+  }
+
+  function filter() {
+    const words = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    for (const item of list.querySelectorAll(".skill-row")) {
+      item.dataset.searchMiss = String(!words.every(word => item.dataset.search.includes(word)));
+    }
+    rendered();
+    for (const section of list.querySelectorAll(".skill-group")) {
+      const rows = [...section.querySelectorAll(".skill-row")];
+      const visible = rows.filter(item => !item.hidden).length;
+      section.hidden = !visible;
+      section.querySelector(".skill-count").textContent = visible === rows.length ? rows.length : `${visible} of ${rows.length}`;
+    }
   }
 
   async function load() {
     const key = ++version;
     if (state.view !== "skills" || !state.boot) return;
     $("skills-empty").hidden = true;
-    list.replaceChildren(el("p", "Loading skills…", "empty-row"));
+    const restore = rowFocus(list, "data-skill");
+    if (!list.childElementCount || list.querySelector(".state-panel")) list.replaceChildren(statePanel("loading", "Loading skills…", "Fetching available skills for this project."));
     try {
       const { skills } = await request("/api/skills" + scope());
       if (version !== key) return;
-      list.replaceChildren(...skills.map(row));
+      const groups = Map.groupBy(skills, skill => skill.source.kind);
+      const rank = kind => groupOrder.includes(kind) ? groupOrder.indexOf(kind) : groupOrder.length;
+      list.replaceChildren(...[...groups].sort(([a], [b]) => rank(a) - rank(b)).map(([kind, entries]) => group(kind, entries)));
+      search.parentElement.hidden = skills.length < 2;
+      filter();
+      if (document.activeElement === document.body) restore();
       $("skills-empty").hidden = skills.length !== 0;
+      if (!skills.length) {
+        $("skills-empty").replaceChildren(statePanel("empty", "No skills available",
+          "No skills available. Add a skill to get started, or import an existing SKILL.md.",
+          state.boot.native ? "Add skill" : "Add skill (desktop app)",
+          () => { const control = $("add-skill"); if (control && !control.disabled) control.click(); },
+          { disabled: !state.boot.native, disabledTitle: "Available in the desktop app." }));
+      } else $("skills-empty").replaceChildren();
     } catch (error) {
-      if (version === key) list.replaceChildren(el("p", error.message, "wb-error"), button("Retry", load));
+      if (version !== key) return;
+      $("skills-empty").hidden = true;
+      list.replaceChildren(statePanel("error", "Could not load skills", error.message, "Retry", () => void load()));
     }
   }
   $("add-skill").onclick = () => edit();
-  return { load };
+  search.oninput = filter;
+  return { load, filter };
 }

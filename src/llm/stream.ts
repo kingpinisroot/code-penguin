@@ -65,30 +65,106 @@ export function requestDeadline(options: {
   };
 }
 
-export async function* readProviderEvents(response: Response, onActivity?: () => void): AsyncGenerator<Record<string, any>> {
+/** Upper bound on the raw SSE bytes of one provider response. */
+export const MAX_PROVIDER_STREAM_BYTES = 128 * 1024 * 1024;
+/** Upper bound on one undelimited SSE event; protects against a stream that never frames. */
+export const MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
+
+export interface ProviderEventOptions {
+  maxStreamBytes?: number;
+  maxEventBytes?: number;
+  /** Called when the stream ends with the `[DONE]` sentinel. */
+  onDone?: () => void;
+}
+
+export async function* readProviderEvents(response: Response, onActivity?: () => void,
+  options?: ProviderEventOptions): AsyncGenerator<Record<string, any>> {
+  const maxStreamBytes = options?.maxStreamBytes ?? MAX_PROVIDER_STREAM_BYTES;
+  const maxEventBytes = options?.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
   if (!response.body) throw new ProviderResponseError("Provider returned an empty stream.");
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const pendingChunks: string[] = [];
+  let pendingBodyBytes = 0;
+  let tail = "";
   let size = 0;
+
+  const consumeText = (text: string): string[] => {
+    const events: string[] = [];
+    if (!text) return events;
+    // Only scan the 3-char boundary overlap plus newly decoded text so undelimited streams remain O(N).
+    const window = tail + text;
+    const delimiter = /\r?\n\r?\n/g;
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+    while ((match = delimiter.exec(window)) !== null) {
+      const slice = window.slice(cursor, match.index);
+      const sliceBytes = Buffer.byteLength(slice, "utf8");
+      if (pendingBodyBytes + sliceBytes > maxEventBytes) {
+        throw new ProviderResponseError("Provider stream event exceeds limit.");
+      }
+      if (pendingChunks.length) {
+        pendingChunks.push(slice);
+        events.push(pendingChunks.join(""));
+        pendingChunks.length = 0;
+        pendingBodyBytes = 0;
+      } else {
+        events.push(slice);
+      }
+      cursor = match.index + match[0].length;
+    }
+    const rest = window.slice(cursor);
+    let bodyEnd = Math.max(0, rest.length - 3);
+    if (bodyEnd > 0 && bodyEnd < rest.length) {
+      const code = rest.charCodeAt(bodyEnd - 1);
+      if (code >= 0xd800 && code <= 0xdbff) bodyEnd--;
+    }
+    if (bodyEnd > 0) {
+      const bodyPart = rest.slice(0, bodyEnd);
+      pendingChunks.push(bodyPart);
+      pendingBodyBytes += Buffer.byteLength(bodyPart, "utf8");
+    }
+    tail = rest.slice(bodyEnd);
+    if (pendingBodyBytes + Buffer.byteLength(tail, "utf8") > maxEventBytes) {
+      throw new ProviderResponseError("Provider stream event exceeds limit.");
+    }
+    return events;
+  };
+
   try {
     for (;;) {
       const { value, done } = await reader.read().catch((error: unknown) => {
         if (isAbortError(error)) throw error;
         throw new ProviderNetworkError("The provider connection ended while reading the response stream.");
       });
-      if (value) {
-        size += value.length;
-        if (size > 8 * 1024 * 1024) throw new ProviderResponseError("Provider stream exceeds 8 MiB.");
-        buffer += value;
+      let events: string[] = [];
+      if (value && value.byteLength > 0) {
+        size += value.byteLength;
+        if (size > maxStreamBytes) throw new ProviderResponseError("Provider stream exceeds limit.");
+        events = consumeText(decoder.decode(value, { stream: true }));
       }
-      const events = buffer.split(/\r?\n\r?\n/);
-      buffer = events.pop() ?? "";
-      if (done && buffer.trim()) events.push(buffer);
+      if (done) {
+        const flushed = decoder.decode();
+        if (flushed) events.push(...consumeText(flushed));
+        if (pendingChunks.length || tail.length) {
+          if (pendingBodyBytes + Buffer.byteLength(tail, "utf8") > maxEventBytes) {
+            throw new ProviderResponseError("Provider stream event exceeds limit.");
+          }
+          const finalEvent = pendingChunks.length ? pendingChunks.join("") + tail : tail;
+          pendingChunks.length = 0;
+          pendingBodyBytes = 0;
+          tail = "";
+          if (finalEvent.trim()) events.push(finalEvent);
+        }
+      }
       for (const event of events) {
         const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:"))
           .map((line) => line.slice(5).trimStart()).join("\n");
         if (!data) continue;
-        if (data === "[DONE]") return;
+        if (data === "[DONE]") {
+          options?.onDone?.();
+          return;
+        }
         let parsed;
         try { parsed = JSON.parse(data); } catch {
           throw new ProviderResponseError("Provider sent an invalid stream event.");

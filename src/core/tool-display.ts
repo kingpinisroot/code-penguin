@@ -22,8 +22,8 @@ export const TOOL_DISPLAY_LIMITS = Object.freeze({
   fieldValue: 2000,
   /** Objects and arrays in MCP arguments, serialized. */
   fieldJson: 500,
-  subagentTask: 2000,
-  subagentSummary: 4000,
+  subagentTask: 16_000,
+  subagentSummary: 32_000,
   subagentTools: 20,
 });
 

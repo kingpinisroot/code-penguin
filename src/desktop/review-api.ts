@@ -15,7 +15,7 @@ import { matchesAnyGlob } from "../util/glob.js";
 import { hunkRanges, REVIEW_LIMITS, type ReviewTarget } from "../review/findings.js";
 import { discoverReviewers, loadReviewInstructions, type ReviewerDefinition } from "../review/instructions.js";
 import { appendReviewRecord, savedReviews, staleness, type FileCoverage, type ReviewRecord } from "../review/record.js";
-import { runReviewer, type PromptFile } from "../review/run.js";
+import { runReviewer, type ExternalReviewer, type PromptFile } from "../review/run.js";
 import { RequestError, record } from "./request.js";
 import {
   changesetSignature, gitChangeset, WORKBENCH_EXCLUDED_DIRS, type ChangesetFile, type ChangesetSignature, type WorkbenchScope,
@@ -38,9 +38,12 @@ export interface ReviewRouteContext {
   projectOf(session: Session): string;
   /** Workspace, deny list and reviewer sandbox for a project (404 for unknown projects). */
   reviewScope(projectId: string | null): Promise<ReviewScope>;
-  /** Model provider for a chat, as used for conversation hand-offs. */
-  providerFor(session: Session): Promise<{ provider: LlmProvider; model?: string }>;
-  /** Take the window's single run slot (409 busy); `end` frees it. */
+  /**
+   * The chat's own model: its saved selection, or the runtime it uses. A
+   * RequestError reaches the client as it is (409 chat_model_required).
+   */
+  reviewerFor(session: Session, requested?: { provider: string; model: string }): Promise<
+    { provider: LlmProvider; model?: string; external?: undefined } | { external: ExternalReviewer; provider?: undefined; model?: undefined }>;
   /** Registers the review as a run of the window (429 run_limit when full). */
   beginRun(projectId: string): { id: string; abort: AbortController; end(): void };
   /** Take the chat's run lease (409 session_busy). */
@@ -65,6 +68,9 @@ export interface PreparedChangeset {
 
 const hasHunks = (patch: string | undefined) => Boolean(patch && /^@@/m.test(patch));
 
+/** Files that may miss the patch budget before no more of the changeset is read. */
+const MAX_OVER_BUDGET = 50;
+
 /**
  * Read the changeset through the /api/git/changes implementation, pinned to
  * `fingerprint`, and decide which files the reviewer sees.
@@ -81,7 +87,7 @@ export async function prepareChangeset(scope: WorkbenchScope, fingerprint: strin
   const targets = new Map<string, ReviewTarget>();
   const skipped = new Set<string>();
   let patchBytes = 0;
-  let full = false;
+  let overBudget = 0;
   const inScope = (file: string) => !reviewer.paths.length || matchesAnyGlob(file, reviewer.paths);
   const add = (item: ChangesetFile) => {
     const { entry } = item;
@@ -97,9 +103,9 @@ export async function prepareChangeset(scope: WorkbenchScope, fingerprint: strin
     if (item.staged?.binary || item.unstaged?.binary) return skip("binary");
     if (!sides.staged && !sides.unstaged) return skip("empty");
     const size = Buffer.byteLength(sides.staged?.patch ?? "") + Buffer.byteLength(sides.unstaged?.patch ?? "");
-    if (full || files.length >= REVIEW_LIMITS.maxFiles || patchBytes + size > REVIEW_LIMITS.maxPatchBytes) {
-      // Changeset order is kept: once a file does not fit, later files are skipped too.
-      full = true;
+    if (files.length >= REVIEW_LIMITS.maxFiles || patchBytes + size > REVIEW_LIMITS.maxPatchBytes) {
+      // Smaller files after it may still fit.
+      overBudget++;
       return skip("budget");
     }
     patchBytes += size;
@@ -120,7 +126,7 @@ export async function prepareChangeset(scope: WorkbenchScope, fingerprint: strin
     for (const item of page.files) add(item);
     seen = page.offset + page.files.length;
     cursor = page.nextCursor;
-  } while (cursor !== null && !full && files.length < REVIEW_LIMITS.maxFiles);
+  } while (cursor !== null && overBudget < MAX_OVER_BUDGET && files.length < REVIEW_LIMITS.maxFiles);
   for (const entry of signature.status.files.slice(seen)) {
     coverage.push({ path: entry.path, previousPath: entry.origPath, kind: entry.kind, diffs: { staged: false, unstaged: false },
       review: "skipped", reason: inScope(entry.path) ? "budget" : "reviewer_scope" });
@@ -177,6 +183,17 @@ async function runReview(request: IncomingMessage, response: ServerResponse, ctx
   if (input.focus !== undefined && (typeof input.focus !== "string" || input.focus.length > REVIEW_LIMITS.maxFocusChars)) {
     invalid("focus", `focus must be text of at most ${REVIEW_LIMITS.maxFocusChars} characters.`);
   }
+  let requested: { provider: string; model: string } | undefined;
+  if (input.model !== undefined) {
+    if (!input.model || typeof input.model !== "object" || Array.isArray(input.model)) {
+      invalid("model", "model must be an object with a provider and a model.");
+    }
+    const { provider, model } = record(input.model);
+    if (typeof provider !== "string" || !provider || typeof model !== "string" || !model) {
+      invalid("model", "model must name a provider and a model.");
+    }
+    requested = { provider: provider as string, model: model as string };
+  }
   const projectId = input.projectId as string;
   const fingerprint = input.fingerprint as string;
   const focus = typeof input.focus === "string" && input.focus.trim() ? input.focus.trim() : undefined;
@@ -200,9 +217,12 @@ async function runReview(request: IncomingMessage, response: ServerResponse, ctx
     const { instructions, omitted: _omitted } = await loadReviewInstructions({
       ...await reviewerOptions(ctx, review), files: changeset.files.map(({ path }) => path), excludedDirectories: WORKBENCH_EXCLUDED_DIRS,
     });
-    let route: { provider: LlmProvider; model?: string };
-    try { route = await ctx.providerFor(session); }
-    catch { throw new RequestError(503, "No model provider is available for this chat.", "provider_unavailable"); }
+    let route: Awaited<ReturnType<ReviewRouteContext["reviewerFor"]>>;
+    try { route = await ctx.reviewerFor(session, requested); }
+    catch (error) {
+      if (error instanceof RequestError) throw error;
+      throw new RequestError(503, "No model provider is available for this chat.", "provider_unavailable");
+    }
     if (run.abort.signal.aborted || response.destroyed) return;
 
     const reviewId = `rev_${randomBytes(12).toString("hex")}`;
@@ -222,14 +242,15 @@ async function runReview(request: IncomingMessage, response: ServerResponse, ctx
     });
     let rejectedEvents = 0;
     const outcome = await runReviewer({
-      workspace: review.scope.workspace, penguinHome: ctx.penguinHome, provider: route.provider, model: route.model,
+      workspace: review.scope.workspace, penguinHome: ctx.penguinHome, provider: route.provider, model: route.model, external: route.external,
       sandbox: review.sandbox, reviewer, instructions, focus, fingerprint, files: changeset.files,
       targets: changeset.targets, skipped: changeset.skipped, projectContext: review.projectContext, signal: run.abort.signal,
       onFinding: (finding) => send("finding", { reviewId, finding }),
       onRejected: (rejection) => { if (rejectedEvents++ < REVIEW_LIMITS.maxRejectedEvents) send("finding_rejected", { reviewId, ...rejection }); },
       onActivity: (activity) => send("activity", activity),
+      onStatus: (status) => send("run_status", status),
     });
-    const { error, ...result } = outcome;
+    const { error, detail, ...result } = outcome;
     const partialCoverage = changeset.signature.status.truncated || changeset.coverage.some(({ review: state }) => state !== "reviewed");
     const draft: ReviewRecord = {
       version: 1, id: reviewId, reviewer: reviewerInfo, ...result, startedAt, completedAt: new Date().toISOString(),
@@ -240,7 +261,7 @@ async function runReview(request: IncomingMessage, response: ServerResponse, ctx
     };
     const saved = await appendReviewRecord(session, draft);
     const current = await changesetSignature(review.scope).catch(() => null);
-    if (error) send("error", error);
+    if (error) send("error", detail ? `${error} ${detail}` : error);
     send("review", { review: saved.record, ...staleness(saved.record, current), persisted: saved.persistError === null,
       persistError: saved.persistError });
     send("finished", { code: outcome.status === "failed" ? 1 : 0, stopped: outcome.status === "cancelled" });
