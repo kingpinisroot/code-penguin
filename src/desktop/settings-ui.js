@@ -78,12 +78,13 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
       const chip = anchors.querySelector('[data-anchor="' + CSS.escape(entry.target.dataset.subsection) + '"]');
       if (chip) chip.dataset.visible = String(entry.isIntersecting);
     }
-    const first = anchors.querySelector('[data-visible="true"]');
+    const first = anchors.querySelector('[aria-current][data-visible="true"]') ??
+      anchors.querySelector('[data-visible="true"]');
     for (const chip of anchors.children) {
       if (chip === first) chip.setAttribute("aria-current", "location");
       else chip.removeAttribute("aria-current");
     }
-  }, { root: detail, rootMargin: "-80px 0px -35% 0px" });
+  }, { root: detail, rootMargin: "-56px 0px 0px 0px" });
 
   function renderAnchors(panel) {
     spy.disconnect();
@@ -230,7 +231,8 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     const home = node?.closest("[data-settings-panel]")?.dataset.settingsPanel ?? key;
     select(home, restoring);
     if (!node) return home;
-    if (node.matches("[data-subsection]") && !node.matches("[data-setting-id]")) {
+    if (node.dataset.subsection === anchor) {
+      anchors.querySelector('[data-anchor="' + CSS.escape(anchor) + '"]')?.setAttribute("aria-current", "location");
       const heading = node.querySelector("h2, summary") ?? node;
       if (!heading.matches("summary")) heading.tabIndex = -1;
       heading.focus({ preventScroll: true });

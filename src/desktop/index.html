@@ -778,11 +778,18 @@
             </div>
             <div data-settings-panel="agent" hidden>
               <form id="agent-settings" class="section-block" data-subsection="behavior" data-label="Behavior" data-save="auto">
-                <div class="section-actions"><h2>Agent-wide behavior <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
+                <div class="section-actions"><h2>Behavior <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
                 <fieldset disabled>
-                  <div class="setting" data-setting-id="agent.autonomy"><div><label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label><input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50" aria-describedby="autonomy-description"><p id="autonomy-description" class="muted"></p></div></div>
+                  <div class="setting" data-setting-id="agent.autonomy">
+                    <div><label for="autonomy">Autonomy <output id="autonomy-value" for="autonomy"></output></label>
+                      <input id="autonomy" name="autonomy" type="range" min="0" max="100" step="1" value="50" aria-describedby="autonomy-description">
+                      <div class="autonomy-scale" aria-hidden="true"><span>Conservative</span><span>Balanced</span><span>Autonomous</span></div>
+                      <p id="autonomy-description"></p>
+                    </div>
+                  </div>
                   <div class="setting" data-setting-id="agent.communication"><label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label></div>
                   <div class="runtime-checks">
+                    <h3>Planning and confirmation</h3>
                     <div class="setting" data-setting-id="agent.always-plan"><label class="runtime-check"><input type="checkbox" name="alwaysPlan"> Always plan first</label></div>
                     <div class="setting" data-setting-id="agent.plan-complex"><label class="runtime-check"><input type="checkbox" name="planComplex" checked> Automatically plan complex tasks</label></div>
                     <div class="setting" data-setting-id="agent.clarify-early"><label class="runtime-check"><input type="checkbox" name="clarifyEarly" checked> Ask early when essential requirements are ambiguous</label></div>
@@ -790,11 +797,13 @@
                     <div class="setting" data-setting-id="agent.confirm-approach"><label class="runtime-check"><input type="checkbox" name="confirmApproach" checked> Ask before choosing between materially different approaches</label></div>
                   </div>
                 </fieldset>
+                <p class="muted">These preferences guide the agent on its next turn. They don’t change tool permissions or sandbox rules.</p>
               </form>
             </div>
             <div data-settings-panel="prompt" hidden>
               <form id="prompt-settings" class="section-block" data-subsection="instructions" data-label="Instructions" data-save="manual">
                 <h2>System Prompt <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
+                <p class="muted">Custom and workflow instructions apply to the built-in Penguin agent. External agents use their own system prompts.</p>
                 <details data-setting-id="prompt.core-prompt"><summary id="core-prompt-version">Protected core prompt</summary><pre id="core-prompt"></pre></details>
                 <fieldset disabled>
                   <div class="setting" data-setting-id="prompt.system-prompt"><label>Mode<select name="promptMode"><option value="standard">Standard</option><option value="customize">Customize</option><option value="advanced">Advanced</option></select></label></div>

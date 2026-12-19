@@ -5267,6 +5267,14 @@ test("Settings starts on Overview and deep links, modified scope, copy actions a
   assert.deepEqual(await evaluate(`[...document.querySelectorAll("#settings-categories [role=group] .settings-group")].map(node => node.textContent)`),
     ["General", "Intelligence", "Extensions", "Workspace", "System"]);
 
+  // Jumping between subsections should not flash an entire section as a search result.
+  await evaluate('q("[data-settings=workspace]").click()');
+  await until('q("[data-anchor=project-trust]")');
+  await evaluate('q("[data-anchor=project-trust]").click()');
+  await until('document.activeElement === q("[data-subsection=project-trust] h2")');
+  assert.equal(await evaluate('q("[data-subsection=project-trust]").classList.contains("setting-target")'), false);
+  await until('q("[data-anchor=project-trust]").getAttribute("aria-current") === "location"');
+
   // Deep links address a page, an anchor and an old section name.
   await evaluate('location.hash = "#settings/agent/autonomy"');
   await until('q("[data-settings=agent]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=agent]").hidden');
@@ -5321,6 +5329,106 @@ test("Settings starts on Overview and deep links, modified scope, copy actions a
   assert.match(await evaluate('q("#setting-popover").textContent'), /Global scope/);
   assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".provenance-chain li")].map(node => node.textContent)`),
     ["Built-in default", "Configuration file", "Your profile"]);
+});
+
+test("Settings regressions: search icons stay apart, theme previews are styled, project instructions fill their row and autonomy saves", threadBrowser, async t => {
+  const { evaluate, until, send, url, reload } = await threadPage(t, create => create("Settings regressions"), {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  const api = desktopApi(url);
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#settings").hidden');
+  await until('q(".settings-search label svg").getBoundingClientRect().width > 0');
+
+  // The search and filter icons each stay inside their own control instead of stacking.
+  const icons = await evaluate(`(() => {
+    const box = selector => q(selector).getBoundingClientRect();
+    const overlap = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const input = box("#settings-search"), search = box(".settings-search label svg");
+    const filter = box("#settings-filter"), filterIcon = box("#settings-filter svg");
+    return { overlap: overlap(search, filterIcon),
+      searchInField: search.left >= input.left && search.right <= input.left + parseFloat(getComputedStyle(q("#settings-search")).paddingLeft),
+      filterInButton: filterIcon.left >= filter.left - 0.5 && filterIcon.right <= filter.right + 0.5 &&
+        filterIcon.top >= filter.top - 0.5 && filterIcon.bottom <= filter.bottom + 0.5 };
+  })()`);
+  assert.equal(icons.overlap, false, "search and filter icons overlap");
+  assert.ok(icons.searchInField, "the search icon sits in the field's leading padding");
+  assert.ok(icons.filterInButton, "the filter icon sits inside its button");
+
+  // Theme cards draw the sample scene with each theme's own colors.
+  await evaluate('q("[data-settings=interface]").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length > 0');
+  const previews = await evaluate(`[...document.querySelectorAll("#theme-grid .theme-card")].map(card => {
+    const use = card.querySelector(".theme-card-use");
+    const scene = use.querySelector(".theme-scene");
+    const rail = scene.querySelector(".scene-rail").getBoundingClientRect();
+    const main = scene.querySelector(".scene-main").getBoundingClientRect();
+    const code = scene.querySelector(".scene-code");
+    const codeRect = code.getBoundingClientRect();
+    const bounds = scene.getBoundingClientRect();
+    const outer = use.getBoundingClientRect();
+    return { id: card.dataset.themeId, display: getComputedStyle(scene).display,
+      background: getComputedStyle(scene).backgroundColor,
+      railBackground: getComputedStyle(scene.querySelector(".scene-rail")).backgroundColor,
+      codeBackground: getComputedStyle(code).backgroundColor,
+      width: bounds.width, height: bounds.height,
+      fits: bounds.right <= outer.right + 1 && bounds.bottom <= outer.bottom + 1,
+      split: rail.width > 0 && main.width > 0 && rail.right <= main.left + 1,
+      codeInside: codeRect.width > 0 && codeRect.height > 0 && codeRect.right <= bounds.right + 1,
+      overflow: scene.scrollWidth - scene.clientWidth };
+  })`);
+  assert.ok(previews.length >= 2);
+  for (const preview of previews) {
+    assert.equal(preview.display, "grid", preview.id);
+    assert.ok(preview.width > 0 && preview.height > 0 && preview.fits, preview.id);
+    assert.ok(preview.split, preview.id);
+    assert.ok(preview.codeInside && preview.overflow <= 1, preview.id);
+    assert.notEqual(preview.codeBackground, "rgba(0, 0, 0, 0)", preview.id);
+    assert.notEqual(preview.railBackground, "rgba(0, 0, 0, 0)", preview.id);
+  }
+  assert.ok(new Set(previews.map(preview => preview.background)).size > 1, "themes paint different previews");
+
+  // Project instructions fill their row, wide or narrow.
+  await evaluate('q("[data-settings=workspace]").click()');
+  await until('!q("[data-settings-panel=workspace]").hidden && q("#project-behavior textarea").getClientRects().length > 0');
+  const instructionWidth = () => evaluate(`(() => {
+    const textarea = q("#project-behavior textarea").getBoundingClientRect();
+    const label = q('[data-setting-id="workspace.project-instructions"] > label').getBoundingClientRect();
+    const setting = q('[data-setting-id="workspace.project-instructions"]').getBoundingClientRect();
+    const fieldset = q("#project-behavior fieldset").getBoundingClientRect();
+    const form = q("#project-behavior").getBoundingClientRect();
+    return { textarea: textarea.width, label: label.width, setting: setting.width, fieldset: fieldset.width,
+      left: textarea.left - form.left, right: form.right - textarea.right };
+  })()`);
+  const wide = await instructionWidth();
+  assert.ok(wide.textarea > 0 && wide.label > 0 && wide.fieldset > 0);
+  assert.ok(Math.abs(wide.setting - wide.fieldset) <= 2, `wide setting fills its fieldset ${JSON.stringify(wide)}`);
+  assert.ok(Math.abs(wide.textarea - wide.label) <= 2, `wide instructions ${JSON.stringify(wide)}`);
+  assert.ok(wide.left >= -1 && wide.right >= -1, `wide instructions fit ${JSON.stringify(wide)}`);
+  await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 700, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => evaluate("innerWidth === 480"), "narrow settings");
+  const narrow = await instructionWidth();
+  assert.ok(Math.abs(narrow.setting - narrow.fieldset) <= 2, `narrow setting fills its fieldset ${JSON.stringify(narrow)}`);
+  assert.ok(Math.abs(narrow.textarea - narrow.label) <= 2, `narrow instructions ${JSON.stringify(narrow)}`);
+  assert.ok(narrow.left >= -1 && narrow.right >= -1, `narrow instructions fit ${JSON.stringify(narrow)}`);
+  await send("Emulation.clearDeviceMetricsOverride");
+  await waitFor(() => evaluate("innerWidth > 480"), "restored settings");
+
+  // Moving the autonomy slider saves the value, and a reload reads it back.
+  await evaluate('q("[data-settings=agent]").click()');
+  await until('!q("[data-settings-panel=agent]").hidden && !q("#agent-settings fieldset").disabled');
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = "85"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await until('q("#autonomy-value").textContent.startsWith("85")');
+  await waitFor(async () => (await api("/api/runtime/settings")).agent?.autonomy === 85, "saved autonomy");
+  await until('q("#settings-save-state").dataset.state === "saved"');
+  assert.ok(await evaluate('q("[data-setting-id=\\"agent.autonomy\\"]").hasAttribute("data-modified")'));
+  assert.ok(await evaluate('q("#autonomy-description").textContent.length > 0'));
+  await reload();
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=agent]").click()');
+  await until('!q("[data-settings-panel=agent]").hidden && !q("#agent-settings fieldset").disabled');
+  assert.equal(await evaluate('q("#autonomy").value'), "85");
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = "50"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await waitFor(async () => (await api("/api/runtime/settings")).agent?.autonomy === 50, "restored autonomy");
 });
 
 test("Model Atelier keeps reasoning rows, filters disabled models, persists prices and routes fallbacks", threadBrowser, async t => {
