@@ -6646,12 +6646,15 @@ test("onboarding skip keeps a setup card and the checklist supports keyboard mar
   assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /Finish setting up Code Penguin/);
   assert.match(await evaluate('document.querySelector("#setup-card").textContent'), /0 of 5 steps complete/);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#setup-card button")].map(button => button.textContent)'),
-    ["Continue setup", "Erste Schritte"]);
+    ["Continue setup", "Getting started"]);
   assert.equal(await evaluate('document.querySelector("#onboarding-checklist-open").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#sidebar #onboarding-checklist-open")'), null);
+  assert.equal(await evaluate('!!document.querySelector("[data-subsection=about] #onboarding-checklist-open")'), true);
+  assert.equal(await evaluate('!!document.querySelector(".brand + .workspace-integrations #integrations-open")'), true);
   assert.equal(await evaluate('document.querySelector("#onboarding-progress-label").textContent'), "0/5");
   await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Setup skipped"))');
 
-  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Erste Schritte").click()');
+  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Getting started").click()');
   await until('document.querySelector("#onboarding-checklist").open');
   assert.deepEqual(await evaluate(`[...document.querySelectorAll("#onboarding-checklist-body .onboarding-step-item")].map(item => ({
     step: item.dataset.step, done: item.dataset.done, checked: item.querySelector("input").checked,
@@ -6683,7 +6686,7 @@ test("onboarding skip keeps a setup card and the checklist supports keyboard mar
   assert.equal((await api("/api/onboarding")).dismissed, true);
   await until('[...document.querySelectorAll("#toasts .toast")].some(toast => toast.textContent.includes("Checklist dismissed"))');
 
-  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Erste Schritte").click()');
+  await evaluate('[...document.querySelectorAll("#setup-card button")].find(button => button.textContent === "Getting started").click()');
   await until('document.querySelector("#onboarding-checklist").open && document.querySelector("#onboarding-step-project").checked');
   await evaluate('document.querySelector("#onboarding-checklist-reopen").click()');
   await until('document.querySelector("#onboarding").open && document.querySelector("#onboarding-body h2").textContent === "Connect a provider and model"');

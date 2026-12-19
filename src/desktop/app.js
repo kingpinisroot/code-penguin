@@ -8771,6 +8771,7 @@ function renderTrust(trust) {
   $("trust-banner").hidden = !trust || trust.trusted;
   $("settings-trust").textContent = trustDescription(trust);
   $("project-trust").textContent = trust?.trusted ? "Trusted" : "Review trust";
+  $("project-trust").dataset.trusted = String(Boolean(trust?.trusted));
   $("project-trust").title = trustDescription(trust);
 }
 
@@ -11349,7 +11350,7 @@ function renderBootFailure(error) {
     "Retry", () => location.reload()));
 }
 
-// First-run setup, the persistent setup card and the "Erste Schritte" checklist.
+// First-run setup, the persistent setup card and the "Getting started" checklist.
 const onboardingUi = {
   ready: false, wizardOpen: false, checklistOpen: false, step: 0, pending: false,
   status: "", error: "", testResults: new Map(), permissionDraft: null, fullAccessConfirmed: false,
@@ -11455,7 +11456,7 @@ function renderOnboardingSurface() {
   const checklist = $("onboarding-checklist-open");
   if (checklist) {
     checklist.hidden = !onboarding;
-    checklist.setAttribute("aria-label", `Erste Schritte (${done} of ${total} steps complete)`);
+    checklist.setAttribute("aria-label", `Getting started (${done} of ${total} steps complete)`);
     $("onboarding-progress-label").textContent = onboarding ? `${done}/${total}` : "";
   }
   const host = $("setup-card");
@@ -11477,7 +11478,7 @@ function renderOnboardingSurface() {
   const actions = el("div", undefined, "onboarding-inline-actions");
   actions.append(
     button("Continue setup", () => openOnboardingWizard({ start: firstIncompleteWizardStep() }), "primary"),
-    button("Erste Schritte", () => openOnboardingChecklist(), "quiet-button"));
+    button("Getting started", () => openOnboardingChecklist(), "quiet-button"));
   host.replaceChildren(copy, actions);
   for (const control of actions.children) control.disabled = !routeReady || navigationLocked() || Boolean(permissionSave);
 }
@@ -12014,7 +12015,7 @@ async function skipOnboarding() {
     onboardingUi.status = "";
     closeOnboardingWizard();
     renderChatEmptyState();
-    notice("Setup skipped. Continue anytime from Erste Schritte.", "info");
+    notice("Setup skipped. Continue anytime in Settings → About → Getting started.", "info");
   } catch (error) {
     onboardingUi.pending = false;
     closeOnboardingWizard();
@@ -12056,7 +12057,7 @@ async function finishOnboarding() {
     onboardingUi.status = "";
     closeOnboardingWizard();
     renderChatEmptyState();
-    notice("Setup complete. Revisit Erste Schritte at any time.", "success");
+    notice("Setup complete. View your checklist in Settings → About.", "success");
     void reloadBoot().catch((error) => notice(error.message));
   } catch (error) {
     onboardingUi.pending = false;

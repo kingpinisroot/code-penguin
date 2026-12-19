@@ -371,7 +371,7 @@ small, .muted { color: var(--muted); }
 }
 .session-group > summary { color: var(--muted); padding: var(--space-1_5); }
 .session-group > summary:hover { color: var(--text); }
-.session-group > summary small { margin-left: var(--space-2); font: var(--type-data); }
+.session-group > summary small { float: right; font: var(--type-data); }
 .session-row[data-status="error"] .session::before { content: "!"; color: var(--danger); }
 .session-row[data-status="done"] .session::before { content: "✓"; color: var(--muted); }
 .rail-label { display: block; padding: 0 7px 7px; color: var(--muted); font-size: 12px; font-weight: 550; }
@@ -450,7 +450,7 @@ small, .muted { color: var(--muted); }
   background: transparent;
   border-color: transparent;
 }
-.session small { flex: none; font-size: 10px; }
+.session small { flex: none; min-width: 3ch; text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; }
 
 .session-row {
   display: flex;
@@ -1253,7 +1253,7 @@ dialog::backdrop { background: var(--scrim); }
   padding-inline: var(--space-2);
   & .brand { margin: 0 0 var(--space-3); flex-direction: column; }
   & :is(.brand strong, #project-shelf, .thread-rail, #sessions, #chat-filters, #search,
-      .chat-search > svg, #command-open kbd, #version, .onboarding-link, nav button > :not(.nav-icon)) { display: none; }
+      .chat-search > svg, #command-open kbd, #version, nav button > :not(.nav-icon)) { display: none; }
   & .history { min-height: 0; flex: none; }
   & .chat-search { display: block; padding: 0; background: transparent; border: 0; }
   & .workspace-footer { margin-inline: 0; padding-inline: 0; justify-content: center; }
@@ -2819,9 +2819,6 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 
 /* UX wave 3B: onboarding, setup card, integration status, empty/loading/error states */
 .nav-count { margin-left: auto; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 500; }
-.onboarding-link { display: flex; align-items: center; gap: 7px; width: 100%; justify-content: flex-start; margin-top: 6px; padding: 5px 7px; color: var(--muted); font-size: 12px; }
-.onboarding-link:hover:enabled { color: var(--text); }
-.onboarding-link .nav-count { margin-left: auto; }
 
 .state-panel {
   display: flex;
@@ -3243,7 +3240,11 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 /* Wave D5a: settings shell, Model Atelier and Integration Dockyard */
 #integrations-open { width: 100%; }
 #integrations-open:hover { color: var(--accent); }
-.workspace-integrations { padding-top: var(--space-0_5); }
+.workspace-integrations { flex: none; margin-bottom: var(--space-2); }
+.sidebar .brand { margin-bottom: var(--space-2); }
+#project-trust[data-trusted="true"] { color: var(--success); }
+#project-trust[data-trusted="true"]::before { content: "✓ "; }
+#onboarding-progress-label { margin-inline-start: var(--space-2); color: var(--muted); }
 .filter-chip, .anchor-chip, .mode-chip {
   min-height: var(--space-6);
   padding: var(--space-0_5) var(--space-2);
