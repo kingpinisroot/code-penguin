@@ -1190,7 +1190,7 @@ test("runtime descriptors drive the picker, capability switches and interactive 
     const skill = '#skills [data-skill="fixture-guide"]';
     await visible(skill + ' [aria-checked="true"]');
     assert.equal(await evaluate('document.querySelectorAll("#skills .capability-panel, #skills [data-skill=fixture-guide]").length'), 1);
-    assert.match(await evaluate(`${get(skill)}.innerText`), /penguin.json[\s\S]*Applies to all projects/);
+    assert.match(await evaluate('document.querySelector("#skills [data-source=config]").innerText'), /penguin.json[\s\S]*All projects/);
     await click(skill + ' .skill-main');
     await visible(".skill-instructions");
     assert.equal(await evaluate('document.querySelector(".skill-instructions").textContent'), "Review changes.");
@@ -5021,6 +5021,7 @@ test("Skills catalog distinguishes project activation, shadowed sources and prot
     const skills=["project","builtin","plugin"].map(kind=>({id:kind,name:"Guide",sameName:["other"],description:"Details",
       tags:[],scope:kind==="project"?"project":"global",enabled:true,state:"active",source:{kind,label:kind},
       toggleable:kind!=="plugin",shadows:kind==="project"?[{label:"Other source"}]:[]}));
+    skills.push({...skills[1],id:"long",description:"Long details. ".repeat(40)});
     window.fetch=(path,opts)=>{
       if(path.startsWith("/api/skills?"))return Response.json({skills});
       if(path.startsWith("/api/skills/")&&opts.method==="PATCH"){
@@ -5031,18 +5032,26 @@ test("Skills catalog distinguishes project activation, shadowed sources and prot
     };q("[data-view=skills]").click()`);
   await until('q("[data-skill=project]")');
   assert.ok(await evaluate(`(() => {
-    const list = q("#skills-list");
-    const cards = [...list.querySelectorAll(".skill-row")];
-    const first = cards[0].getBoundingClientRect(), second = cards[1].getBoundingClientRect();
+    const cards = [...document.querySelectorAll("#skills-list [data-source=builtin] .skill-row")];
+    const [first, second] = cards.map(card => card.getBoundingClientRect());
     const style = getComputedStyle(cards[0]);
-    return getComputedStyle(list).display === "grid" &&
-      getComputedStyle(list).gridTemplateColumns.split(" ").length === 2 &&
-      Math.abs(first.top - second.top) < 2 && second.left > first.left &&
-      style.display === "flex" && style.borderTopWidth !== "0px" && style.borderRadius !== "0px";
-  })()`), "Skills should be two-column cards");
-  assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 2);
-  assert.match(await evaluate('q("[data-skill=project]").innerText'), /This project only[\s\S]*Also defined in: Other source/);
-  assert.doesNotMatch(await evaluate('q("#skills-list").innerText'), /Edit|Remove/);
+    return Math.abs(first.top - second.top) < 2 && second.left > first.left && Math.abs(first.height - second.height) < 1 &&
+      style.borderTopWidth !== "0px" && style.borderRadius !== "0px";
+  })()`), "Skills should be two-column cards of the same height, whatever their description");
+  const groups = () => evaluate(`[...document.querySelectorAll(".skill-group")].filter(group => !group.hidden).map(group =>
+    [...group.querySelector("header").children].map(node => node.textContent).join(" · "))`);
+  assert.deepEqual(await groups(), ["This project1 · This project only", "Plugins1 · All projects", "Built-in2 · All projects"]);
+  const find = text => evaluate(`q("#skills-search").value=${JSON.stringify(text)};q("#skills-search").dispatchEvent(new Event("input"))`);
+  await find("LONG details");
+  assert.deepEqual(await groups(), ["Built-in1 of 2 · All projects"]);
+  await find("nothing like this");
+  assert.deepEqual(await groups(), []);
+  assert.match(await evaluate('q("[data-hub-filters=skills]").textContent'), /No entries match this filter/);
+  await find("");
+  assert.equal((await groups()).length, 3);
+  assert.equal(await evaluate('document.querySelectorAll("#skills [role=switch]").length'), 3);
+  assert.equal(await evaluate('q("[data-skill=project] .skill-shadow").title'), "Also defined in: Other source");
+  assert.equal(await evaluate('document.querySelectorAll("#skills-list :is([aria-label^=Edit], [aria-label^=Remove])").length'), 0);
   await evaluate('q("[data-skill=project] [role=switch]").click()');
   await until('q("[data-skill=project] [aria-checked=false]")');
   assert.ok(await evaluate('updates.length===1 && updates[0][0]==="/api/skills/project" && updates[0][1].projectId && updates[0][1].enabled===false'));

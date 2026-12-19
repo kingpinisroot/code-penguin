@@ -4168,7 +4168,8 @@ const hubFilters = new Map([["mcp", "all"], ["skills", "all"], ["hooks", "all"]]
 const hubFilterOptions = [["all", "All"], ["active", "Active"], ["attention", "Needs attention"], ["off", "Off"]];
 function setHubFilter(view, value) {
   hubFilters.set(view, value);
-  applyHubFilter(view);
+  if (view === "skills") skills.filter();
+  else applyHubFilter(view);
 }
 function applyHubFilter(view) {
   const host = document.querySelector(`[data-hub-filters="${view}"]`);
@@ -4178,7 +4179,7 @@ function applyHubFilter(view) {
     : value === "off" ? ["off", "vendor-managed"].includes(status) : status === value);
   let visible = 0;
   for (const row of rows) {
-    row.hidden = !matches(row.dataset.integrationStatus);
+    row.hidden = !matches(row.dataset.integrationStatus) || row.dataset.searchMiss === "true";
     if (!row.hidden) visible++;
   }
   host.hidden = rows.length < 2 && value === "all";
@@ -4410,6 +4411,10 @@ function openIntegration(view, integrationId) {
   if (view === "mcp") showMcpCatalog(false);
   if (view === "plugins") showPluginView("installed");
   // A filter must not hide the row this link points to.
+  if (view === "skills" && $("skills-search").value) {
+    $("skills-search").value = "";
+    skills.filter();
+  }
   if (hubFilters.has(view) && hubFilters.get(view) !== "all") setHubFilter(view, "all");
   if (focusIntegrationTarget(view, integrationId)) return;
   // Capability panels and skills render asynchronously after the view opens.
@@ -10852,7 +10857,7 @@ $("mcp-configured-tab").onclick = () => showMcpCatalog(false);
 $("mcp-catalog-tab").onclick = () => showMcpCatalog(true);
 $("mcp-search").oninput = renderMcpCatalog;
 $("mcp-category").onchange = () => { renderMcpCatalog(); syncControls(); };
-const skills = mountSkills({ $, el, button, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus, statusChip,
+const skills = mountSkills({ $, el, button, icon, statePanel, field, modal, request, notice, show, manageTrust, activeProject, state, prependPluginIcon, viewInstalledPlugin, rowFocus, statusChip,
   rendered: () => applyHubFilter("skills"),
   async changed() {
     state.commandsKey = "";

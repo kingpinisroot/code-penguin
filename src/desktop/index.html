@@ -533,7 +533,9 @@
       <section id="skills" class="view sheet" aria-labelledby="skills-title" hidden>
         <div class="sheet-inner">
           <div class="section-title section-actions"><div><h1 id="skills-title">Skills</h1><p>Changes apply to the next run. Select a skill to inspect its instructions.</p></div><div class="row-actions"><button id="import-skill" type="button" disabled>Import skill…</button><button id="add-skill" class="primary" disabled>Add skill</button></div></div>
-          <p class="hub-state" data-hub-state="skills"></p><div class="hub-filters" data-hub-filters="skills" role="group" aria-label="Filter by status"></div>
+          <p class="hub-state" data-hub-state="skills"></p>
+          <div class="catalog-search-field" hidden><svg class="icon-svg" aria-hidden="true"><use href="#i-search"></use></svg><input id="skills-search" class="catalog-search" type="search" aria-label="Search skills" placeholder="Search skills" autocomplete="off" spellcheck="false"></div>
+          <div class="hub-filters" data-hub-filters="skills" role="group" aria-label="Filter by status"></div>
           <div>
             <div id="skills-list"></div>
             <div id="skills-empty" hidden></div>
