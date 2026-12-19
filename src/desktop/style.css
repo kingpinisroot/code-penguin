@@ -2329,6 +2329,11 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .review-scroll summary:hover { color: var(--accent); }
 .review-scroll details p { margin-top: 5px; }
 .review-scroll details[open] { max-height: 220px; overflow: auto; }
+.review-coverage section { margin-top: 10px; }
+.review-coverage h4 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; font-weight: 600; color: var(--text); }
+.review-coverage h4 small { padding: 0 6px; border-radius: 8px; background: var(--raised); font-size: 11px; }
+.review-coverage ul { margin: 4px 0 0; padding: 0; list-style: none; }
+.review-coverage li { padding: 2px 0; overflow: hidden; color: var(--muted); font: 11.5px/1.5 "Geist Mono", monospace; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; unicode-bidi: plaintext; }
 .review-scroll > :not(:empty) + :not(:empty) { margin-top: 13px; }
 .review-setup, #review-results, .review-cards, .review-finding { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
 .review-setup { padding-bottom: 12px; border-bottom: 1px solid var(--stroke); }

@@ -441,6 +441,78 @@ test("large and truncated changesets are bounded and custom reviewers narrow sco
 });
 
 
+test("a file over the review budget does not drop the smaller files after it", { timeout: 60_000 }, async (t) => {
+  const { project, script, received, start } = await fixture(t);
+  await mkdir(join(project, "src"));
+  await writeFile(join(project, "src", "app.js"), "one\ntwo\nthree\n");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "base");
+  await writeFile(join(project, "src", "app.js"), "one\ntwo\nTRACKED-SRC-MARKER\n");
+  // Five notes exceed the 192 KiB patch budget together; the small file after them still fits.
+  for (let index = 1; index <= 5; index++) {
+    const lines = Array.from({ length: 1000 }, (_, line) => `note ${index} line ${String(line).padStart(4, "0")} ${"x".repeat(40)}`);
+    await writeFile(join(project, `notes-${String(index).padStart(2, "0")}.txt`), lines.join("\n") + "\n");
+  }
+  await writeFile(join(project, "small.txt"), "SMALL-FILE-MARKER\n");
+  const api = await start();
+  const session = await api.session();
+  const fingerprint = await api.fingerprint();
+
+  script.push(() => ({ content: "REVIEW_COMPLETE {\"summary\":\"Budgeted.\"}" }));
+  const run = await api.review({ projectId: api.projectId, session, fingerprint });
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  const events = await run.done;
+  const coverage = events[0].data.files;
+
+  assert.deepEqual(coverage.map(({ path }) => path),
+    ["src/app.js", "notes-01.txt", "notes-02.txt", "notes-03.txt", "notes-04.txt", "notes-05.txt", "small.txt"]);
+  assert.deepEqual(coverage.find(({ path }) => path === "src/app.js"),
+    { path: "src/app.js", previousPath: null, kind: "modified", diffs: { staged: false, unstaged: true },
+      review: "reviewed", reason: null });
+  const prompt = received[0].messages.map(({ content }) => content).join("\n");
+  assert.ok(prompt.includes("TRACKED-SRC-MARKER"));
+  assert.ok(prompt.includes("SMALL-FILE-MARKER"));
+  assert.equal(coverage.at(-1).review, "reviewed");
+  const notes = coverage.filter(({ path }) => path.startsWith("notes-"));
+  assert.ok(notes.some(({ review }) => review === "reviewed"), "the first notes still fit");
+  const skipped = notes.filter(({ review }) => review === "skipped");
+  assert.ok(skipped.length > 0, "the notes together exceed the budget");
+  assert.deepEqual([...new Set(skipped.map(({ reason }) => reason))], ["budget"]);
+});
+
+test("a file over the review budget is skipped without blocking smaller later files", { timeout: 60_000 }, async (t) => {
+  const { project, script, received, start } = await fixture(t);
+  const huge = (label) => Array.from({ length: 3000 }, (_, index) => `${label} ${index} ${"x".repeat(20)}`).join("\n") + "\n";
+  for (const name of ["a-huge.txt", "b-huge.txt", "d-huge.txt", "c-medium.txt", "e-small.txt"]) {
+    await writeFile(join(project, name), "base\n");
+  }
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "base");
+  for (const name of ["a-huge.txt", "b-huge.txt", "d-huge.txt"]) await writeFile(join(project, name), huge(name));
+  await writeFile(join(project, "c-medium.txt"),
+    Array.from({ length: 600 }, (_, index) => `medium ${index} ${"y".repeat(30)}`).join("\n") + "\n");
+  await writeFile(join(project, "d-huge.txt"), "D-HUGE-CONTENT-MARKER\n" + huge("d-huge.txt"));
+  await writeFile(join(project, "e-small.txt"), "base\nSMALL-LATE-MARKER\n");
+  const api = await start();
+  const session = await api.session();
+  const fingerprint = await api.fingerprint();
+
+  script.push(() => ({ content: "REVIEW_COMPLETE {\"summary\":\"Skipped one.\"}" }));
+  const run = await api.review({ projectId: api.projectId, session, fingerprint });
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  const events = await run.done;
+  assert.deepEqual(events[0].data.files.map(({ path, review, reason }) => [path, review, reason]), [
+    ["a-huge.txt", "partial", "truncated"],
+    ["b-huge.txt", "partial", "truncated"],
+    ["c-medium.txt", "reviewed", null],
+    ["d-huge.txt", "skipped", "budget"],
+    ["e-small.txt", "reviewed", null],
+  ]);
+  const prompt = received[0].messages.map(({ content }) => content).join("\n");
+  assert.ok(prompt.includes("SMALL-LATE-MARKER"));
+  assert.ok(!prompt.includes("D-HUGE-CONTENT-MARKER"));
+});
+
 test("a review uses the chat's saved model, honours an explicit override and requires a usable model", { timeout: 60_000 }, async (t) => {
   const { project, script, received, start } = await fixture(t);
   await writeFile(join(project, "a.js"), "one\ntwo\n");

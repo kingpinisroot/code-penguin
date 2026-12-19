@@ -2319,7 +2319,7 @@ test("AI Review streams real findings, restores history, drafts fixes and stops 
   assert.match(JSON.stringify(calls[0]), /Focus on edge cases/);
   assert.match(await evaluate('q("#review-saved").value && q("#review-saved").textContent'), /Audit/);
   assert.match(await evaluate('q("#review-results").textContent'), /1 rejected/);
-  assert.match(await evaluate('q("#review-results").textContent'), /binary.bin · skipped · binary/);
+  assert.match(await evaluate('q("#review-results").textContent'), /1 of 2 files reviewed · 1 skipped[\s\S]*Reviewed1app\.js[\s\S]*Binary files1binary\.bin/);
   assert.ok(await evaluate('!q(".review-finding img") && q(".review-finding h3").textContent.includes("<img")'));
   assert.match(await evaluate('q(".review-patch mark").textContent'), /changed = 2;[\s\S]*check\(changed\)/);
   await evaluate('q(".review-fix").click()');
@@ -2399,7 +2399,7 @@ test("AI Review handles stale pages, busy and skipped runs, partial output and s
   await until('!q("#review-run").disabled');
   assert.deepEqual(await evaluate("pages"), [null, "opaque", null, "opaque"]);
   assert.ok(await evaluate('q(".wb-top").scrollWidth <= q(".wb-top").clientWidth && q(".review-scroll").scrollWidth <= q(".review-scroll").clientWidth'));
-  for (const message of ["Another window", "binary", "Not saved", "Provider failed"]) {
+  for (const message of ["Another window", "Binary files", "Not saved", "Provider failed"]) {
     await evaluate('q("#review-run").click()');
     await until(`!q("#review-run").disabled && q("#panel-review").textContent.includes("${message}")`);
     if (message === "Not saved") {

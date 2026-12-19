@@ -68,6 +68,9 @@ export interface PreparedChangeset {
 
 const hasHunks = (patch: string | undefined) => Boolean(patch && /^@@/m.test(patch));
 
+/** Files that may miss the patch budget before no more of the changeset is read. */
+const MAX_OVER_BUDGET = 50;
+
 /**
  * Read the changeset through the /api/git/changes implementation, pinned to
  * `fingerprint`, and decide which files the reviewer sees.
@@ -84,7 +87,7 @@ export async function prepareChangeset(scope: WorkbenchScope, fingerprint: strin
   const targets = new Map<string, ReviewTarget>();
   const skipped = new Set<string>();
   let patchBytes = 0;
-  let full = false;
+  let overBudget = 0;
   const inScope = (file: string) => !reviewer.paths.length || matchesAnyGlob(file, reviewer.paths);
   const add = (item: ChangesetFile) => {
     const { entry } = item;
@@ -100,9 +103,9 @@ export async function prepareChangeset(scope: WorkbenchScope, fingerprint: strin
     if (item.staged?.binary || item.unstaged?.binary) return skip("binary");
     if (!sides.staged && !sides.unstaged) return skip("empty");
     const size = Buffer.byteLength(sides.staged?.patch ?? "") + Buffer.byteLength(sides.unstaged?.patch ?? "");
-    if (full || files.length >= REVIEW_LIMITS.maxFiles || patchBytes + size > REVIEW_LIMITS.maxPatchBytes) {
-      // Changeset order is kept: once a file does not fit, later files are skipped too.
-      full = true;
+    if (files.length >= REVIEW_LIMITS.maxFiles || patchBytes + size > REVIEW_LIMITS.maxPatchBytes) {
+      // Smaller files after it may still fit.
+      overBudget++;
       return skip("budget");
     }
     patchBytes += size;
@@ -123,7 +126,7 @@ export async function prepareChangeset(scope: WorkbenchScope, fingerprint: strin
     for (const item of page.files) add(item);
     seen = page.offset + page.files.length;
     cursor = page.nextCursor;
-  } while (cursor !== null && !full && files.length < REVIEW_LIMITS.maxFiles);
+  } while (cursor !== null && overBudget < MAX_OVER_BUDGET && files.length < REVIEW_LIMITS.maxFiles);
   for (const entry of signature.status.files.slice(seen)) {
     coverage.push({ path: entry.path, previousPath: entry.origPath, kind: entry.kind, diffs: { staged: false, unstaged: false },
       review: "skipped", reason: inScope(entry.path) ? "budget" : "reviewer_scope" });

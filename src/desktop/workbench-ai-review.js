@@ -6,6 +6,13 @@ const staleReasons = {
   content: "File or index content changed. Lines may have moved.",
   unavailable: "The workspace or repository is unavailable.",
 };
+const coverageReasons = {
+  reviewed: ["Reviewed"],
+  truncated: ["Partly reviewed", "Only the first 64 KiB of these patches were shown."],
+  budget: ["Over the size limit", "One review covers up to 100 files and 192 KiB. Commit or stage less, or use a reviewer with a narrower scope."],
+  binary: ["Binary files"], submodule: ["Submodules"], empty: ["No content changes"],
+  reviewer_scope: ["Outside this reviewer's scope"],
+};
 const errors = {
   busy: "The run slot is busy. Wait for the current operation to finish.",
   session_busy: "Another window is running this chat. Try again when it finishes.",
@@ -97,13 +104,28 @@ export function mountAIReview(ui) {
     for (const issue of options.invalidReviewers) node.append(el("p", issue.source + " · " + issue.error, "review-warning"));
   }
   function coverage(record) {
-    const skipped = record.files.filter(file => file.review === "skipped").length;
-    const partial = record.files.filter(file => file.review === "partial").length;
-    const fold = details(`Coverage · ${record.files.length - skipped - partial} reviewed · ${partial} partial · ${skipped} skipped`
-      + (record.filesOmitted ? ` · ${record.filesOmitted} omitted` : ""));
-    for (const file of record.files) {
-      fold.append(el("p", [file.path, file.review, words(file.reason)].filter(Boolean).join(" · "),
-        file.reason ? "review-warning" : "muted"));
+    const groups = Map.groupBy(record.files, file => file.review === "reviewed" ? "reviewed" : file.reason ?? file.review);
+    const count = review => record.files.filter(file => file.review === review).length;
+    const partial = count("partial"), skipped = count("skipped");
+    const fold = details([`${count("reviewed") + partial} of ${record.files.length + (record.filesOmitted ?? 0)} files reviewed`,
+      partial && partial + " partial", skipped && skipped + " skipped"].filter(Boolean).join(" · "));
+    fold.className = "review-coverage";
+    // What was read comes first, then one group per reason for everything that was not.
+    for (const reason of ["reviewed", ...[...groups.keys()].filter(key => key !== "reviewed")]) {
+      const files = groups.get(reason);
+      if (!files) continue;
+      const [title, help] = coverageReasons[reason] ?? [words(reason)];
+      const group = el("section");
+      const heading = el("h4", title);
+      heading.append(el("small", files.length));
+      const list = el("ul");
+      list.append(...files.map(file => {
+        const item = el("li", file.path);
+        item.title = file.path;
+        return item;
+      }));
+      group.append(heading, ...(help ? [note(help)] : []), list);
+      fold.append(group);
     }
     if (record.filesOmitted) fold.append(note(record.filesOmitted + " file entries omitted"));
     if (record.changesetTruncated) fold.append(note("Git status truncated"));
@@ -133,7 +155,6 @@ export function mountAIReview(ui) {
     if (record.rejected.total) results.append(note(`${record.rejected.total} rejected · ` +
       Object.entries(record.rejected.reasons).map(([reason, count]) => `${words(reason)} (${count})`).join(", ")));
     results.append(coverage(record));
-    if (record.coverage === "partial") results.append(note("Partial coverage · Some changes were skipped or truncated."));
     for (const f of record.findings) results.append(findingCard(ui, f, stale ? null : changes.files.get(f.path), stale ? null : draft, ui.openFinding));
   }
   function draft(finding) {

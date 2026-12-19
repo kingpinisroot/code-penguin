@@ -262,7 +262,7 @@ The server reads the changeset through the same code as `GET /api/git/changes` a
 | Rename or mode change without content changes | Skipped, `reason: "empty"` |
 | Patch cut at 64 KiB per side | `review: "partial"`, `reason: "truncated"`. The reviewer sees the shown part and can read the file. Findings beyond the cut are rejected. |
 | File outside a custom reviewer's `paths` | Skipped, `reason: "reviewer_scope"` |
-| Over the review budget | Skipped, `reason: "budget"`. At most 100 files and 192 KiB of patch text go to the reviewer, in changeset order. |
+| Over the review budget | Skipped, `reason: "budget"`. At most 100 files and 192 KiB of patch text go to the reviewer, in changeset order (Git lists tracked files before untracked ones). A file that does not fit is skipped and smaller files after it are still added, until 50 files did not fit; the rest is skipped. |
 | More than 2000 changed files | Only the first 2000 are listed; `changesetTruncated: true` |
 | Protected paths | Never part of the changeset, as in `/api/git/changes`. Findings that name them are rejected as `unknown_file`, and the reviewer cannot read them. |
 | Every file skipped | 422 `nothing_to_review` |
