@@ -1299,7 +1299,8 @@ function syncDraft() {
   const explanation = action === "Queue after run" && (pendingAttachments().length || attachedSkills(pendingContext()).length)
     ? "Attachments and skills require a new turn." : "";
   $("send-reason").textContent = reason || explanation;
-  $("send-reason").hidden = !reason && !explanation;
+  // An empty composer needs no visible instruction. Screen readers still get it.
+  $("send-reason").hidden = reason ? !blocked && !drafted && length <= limit : !explanation;
   if (state.boot) {
     projectContext();
     scheduleDraftSave();
@@ -3855,7 +3856,7 @@ async function loadCommands() {
   updateCommandHint();
 }
 
-const mentions = { generation: 0, active: 0, rows: [], timer: undefined, range: null };
+const mentions = { generation: 0, active: 0, rows: [], timer: undefined, range: null, menu: undefined };
 
 function mentionRange() {
   const input = $("prompt");
@@ -3873,6 +3874,7 @@ function closeMentions() {
   clearTimeout(mentions.timer);
   mentions.generation++;
   mentions.range = null;
+  mentions.menu = undefined;
   mentions.preferred = null;
   mentions.rows = [];
   $("mention-palette").hidden = true;
@@ -4904,7 +4906,46 @@ function matchingMentionPlugins(query) {
     .sort((a, b) => (a.displayName || a.name).localeCompare(b.displayName || b.name));
   return rankedMatches(plugins, query, plugin => [plugin.id, plugin.name, plugin.displayName, plugin.description])
     .map(plugin => ({ kind: "plugin", id: plugin.id, label: plugin.displayName || plugin.name,
-      description: plugin.description, iconUrl: plugin.iconUrl }));
+      description: plugin.description, iconUrl: plugin.iconUrl,
+      detail: pluginContents(plugin), menu: !!pluginSkills(plugin).choices.length }));
+}
+
+const pluginContents = plugin => [[plugin.skills, "skill"], [plugin.agents, "agent"], [plugin.mcpServers, "MCP server"]]
+  .filter(([items]) => items?.length).map(([items, noun]) => items.length + " " + noun + (items.length === 1 ? "" : "s")).join(" · ");
+
+// The server runs a plugin's primary skill for a leading `@plugin`. Every other
+// skill has its own `/plugin:skill` command. One skill leaves nothing to choose.
+function pluginSkills(plugin) {
+  const commands = state.commands.filter(item => item.kind === "skill" && item.pluginId === plugin.id);
+  const primary = commands.find(item => item.name === `${plugin.id}:${plugin.id}`)
+    ?? commands.find(item => item.name === plugin.id) ?? (commands.length === 1 ? commands[0] : undefined);
+  const seen = new Set([primary?.skillId]);
+  const choices = commands.filter(item => !seen.has(item.skillId) && seen.add(item.skillId));
+  return { primary, choices };
+}
+
+function pluginSkillLabel(plugin, command) {
+  const id = command.skillId.split(":").at(-1);
+  if (command.label && command.label !== id && command.label !== command.skillId) return command.label;
+  return id.replace(plugin.id + "-", "").split("-").map(word => word[0]?.toUpperCase() + word.slice(1)).join(" ");
+}
+
+// `@plugin/` in the draft opens that plugin's skills, and text after it filters
+// them. Without a match it stays an ordinary search, so `@folder/file` still works.
+function pluginMenu(query) {
+  const [, id, filter] = /^([a-z0-9][a-z0-9-]*)\/(.*)$/i.exec(query) ?? [];
+  const plugin = id && (state.boot?.plugins ?? []).find(item =>
+    item.kind === "penguin" && item.enabled && !item.error && item.id === id.toLowerCase());
+  if (!plugin) return;
+  const { primary, choices } = pluginSkills(plugin);
+  if (!choices.length) return;
+  const items = rankedMatches([
+    { kind: "plugin", id: plugin.id, label: "Automatic selection", automatic: true,
+      description: primary ? primary.description || `Runs /${primary.name}` : "The model chooses from this plugin’s skills." },
+    ...choices.map(command => ({ kind: "workflow", id: command.skillId, command, label: pluginSkillLabel(plugin, command),
+      description: command.description })),
+  ], filter, item => [item.label, item.command?.name]);
+  return items.length ? { plugin, items } : undefined;
 }
 
 function mentionKey(item) {
@@ -4919,21 +4960,40 @@ function renderMentionPalette(plugins, files, chats, note, preferred) {
   mentions.active = preservedIndex >= 0 ? preservedIndex : 0;
   const nodes = [];
   let index = 0;
+  const { menu } = mentions;
+  if (menu) {
+    const back = button("", () => openPluginMenu(), "palette-back");
+    back.tabIndex = -1;
+    back.ariaLabel = "Back to plugins";
+    if (menu.iconUrl) prependPluginIcon(back, menu.iconUrl, "slash-icon");
+    back.prepend(icon("left"));
+    back.append(el("strong", menu.displayName || menu.name));
+    nodes.push(back);
+  }
   const appendGroup = (heading, items) => {
     if (!items.length) return;
-    nodes.push(el("p", heading, "palette-group"));
+    if (!menu) nodes.push(el("p", heading, "palette-group"));
     for (const item of items) {
       const rowIndex = index++;
       const row = button("", () => void selectMention(item),
-        item.kind === "plugin" ? "slash-item mention-item mention-plugin" : "slash-item mention-item");
+        "slash-item mention-item" + (menu ? " mention-workflow" : item.kind === "plugin" ? " mention-plugin" : ""));
       row.id = `mention-option-${rowIndex}`;
       row.tabIndex = -1;
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(rowIndex === mentions.active));
-      if (item.kind === "plugin") {
+      if (menu) {
+        row.append(el("strong", item.label));
+        if (item.automatic) row.append(el("small", "Default", "slash-kind"));
+        if (item.description) row.append(el("span", item.description, "slash-desc"));
+        row.title = item.description ?? "";
+      } else if (item.kind === "plugin") {
         if (item.iconUrl) prependPluginIcon(row, item.iconUrl, "slash-icon");
         else row.prepend(icon("plugin"));
-        row.append(el("small", "Plugin"), el("code", `@${item.id}`, "slash-name"), el("span", item.label));
+        row.append(el("span", item.label), el("code", `@${item.id}`, "slash-name"), el("small", item.detail));
+        if (item.menu) {
+          row.append(icon("right"));
+          row.ariaLabel = `${item.label}, ${item.detail}. Choose a skill`;
+        }
       } else {
         row.append(el("small", item.kind === "file" ? "File" : "Chat excerpt"), el("span", item.label));
       }
@@ -4944,6 +5004,7 @@ function renderMentionPalette(plugins, files, chats, note, preferred) {
   appendGroup("Files", files);
   appendGroup("Chats", chats);
   if (note) nodes.push(el("p", note, "slash-note"));
+  if (menu) nodes.push(el("p", "Type to filter · Enter selects · ← or Esc goes back", "slash-note slash-foot"));
   palette.replaceChildren(...nodes);
   if (mentions.rows.length) promptEditor().setAttribute("aria-activedescendant", `mention-option-${mentions.active}`);
   else promptEditor().removeAttribute("aria-activedescendant");
@@ -4961,16 +5022,18 @@ function updateMentions(explicitSearch = false) {
   closeMentions();
   if ((!features?.localTools && !features?.commands) || !range || slash.open || state.picking) return;
   const query = range.query.toLowerCase();
-  const initialPlugins = features?.commands ? matchingMentionPlugins(query) : [];
+  const menu = features?.commands ? pluginMenu(query) : undefined;
+  const initialPlugins = menu?.items ?? (features?.commands ? matchingMentionPlugins(query) : []);
   // A bare @ during a run opens plugins only. The context menu explicitly
   // enables workspace search for this mention, including queued follow-ups.
-  const searchFiles = Boolean(projectId && features?.localTools && (!state.busy || workspaceSearch));
+  const searchFiles = Boolean(!menu && projectId && features?.localTools && (!state.busy || workspaceSearch));
   if (!searchFiles && !initialPlugins.length) return;
   const palette = $("mention-palette");
   const generation = ++mentions.generation;
   const session = state.session?.id;
   mentions.workspaceSearch = workspaceSearch;
   mentions.range = range;
+  mentions.menu = menu?.plugin;
   mentions.active = 0;
   if (previous) mentions.rows = [previous];
   palette.hidden = false;
@@ -5002,7 +5065,16 @@ function updateMentions(explicitSearch = false) {
   }, 100);
 }
 
+// Navigation edits the mention itself, so typing, Backspace and a restored
+// draft all lead to the same menu. Without a plugin it returns to the list.
+function openPluginMenu(id) {
+  if (!mentions.range || state.picking) return;
+  try { replaceRange(mentions.range, id ? `@${id}/` : "@"); }
+  catch (error) { notice(error.message, "warning"); }
+}
+
 async function selectMention(item) {
+  if (item.menu) return openPluginMenu(item.id);
   const input = $("prompt");
   const range = mentions.range;
   const key = composerKey();
@@ -5013,6 +5085,13 @@ async function selectMention(item) {
   syncControls();
   try {
     if (item.kind === "plugin") return addMention(range, `@${item.id}`);
+    if (item.kind === "workflow") {
+      // Commands only run at the start of a message.
+      const { name, skillId, label } = item.command;
+      replaceRange(range, "");
+      return addMention({ start: 0, end: leadingCommand(input.value) }, "/" + name, undefined, undefined,
+        { id: skillId, name: label, command: true });
+    }
     const projectId = state.session?.projectId ?? activeProject()?.id;
     if (item.kind === "session") {
       const { messages } = await request("/api/mentions", "POST",
@@ -5055,6 +5134,8 @@ async function selectMention(item) {
     syncControls();
   }
 }
+
+const leadingCommand = text => /^\s*(?:\/[\w:-]+|@[a-z0-9-]+(?=\s|$))\s*/i.exec(text)?.[0].length ?? 0;
 
 const skillGroups = new Map([
   ["penguin", "Yours"], ["builtin", "Built-in"], ["plugin", "Plugin"],
@@ -5209,10 +5290,16 @@ function openSkillPicker(tab = "skills", preferred) {
     } else if (items.length) section("Installed plugins", items, (group, plugin) => {
       const active = plugin.enabled && !plugin.error;
       const actions = result(group, plugin, statusChip(plugin.error ? "unavailable" : active ? "active" : "off"),
-        [plugin.version && "Version " + plugin.version, plugin.skills?.length && plugin.skills.length + " skills",
-          plugin.agents?.length && plugin.agents.length + " agents", plugin.mcpServers?.length && plugin.mcpServers.length + " MCP servers"].filter(Boolean).join(" · "));
+        [plugin.version && "Version " + plugin.version, pluginContents(plugin)].filter(Boolean).join(" · "));
       const mention = button("Mention", () => insert("@" + plugin.id));
       mention.disabled = !active || !runtimeInfo()?.features.commands;
+      if (!mention.disabled && pluginSkills(plugin).choices.length) actions.append(button("Choose skill", () => {
+        if (key !== composerKey() || state.picking) return picker.close();
+        const { selectionStart: start, selectionEnd: end, value } = input;
+        picker.close();
+        try { replaceRange({ start, end }, (start && !/\s/.test(value[start - 1]) ? " @" : "@") + plugin.id + "/"); }
+        catch (error) { notice(error.message, "warning"); }
+      }));
       actions.append(mention, button("Details", () => { picker.close(); show("plugins"); viewInstalledPlugin(plugin.id); }));
     });
     const rows = [...list.querySelectorAll(".picker-result")];
@@ -5371,10 +5458,7 @@ function updateCommandHint() {
       hint.replaceChildren();
       return;
     }
-    const pluginCommands = state.commands.filter((item) => item.pluginId === plugin.id);
-    const primary = pluginCommands.find((item) => item.name === `${plugin.id}:${plugin.id}`)
-      ?? pluginCommands.find((item) => item.name === plugin.id)
-      ?? (pluginCommands.length === 1 ? pluginCommands[0] : undefined);
+    const { primary } = pluginSkills(plugin);
     const chip = button("", () => openSkillPicker("plugins", plugin.id), "command-chip");
     prependPluginIcon(chip, plugin.iconUrl, "slash-icon");
     chip.append(el("code", `@${plugin.id}`), el("span", plugin.displayName || plugin.name, "chip-label"));
@@ -5398,7 +5482,9 @@ function updateCommandHint() {
   hint.replaceChildren(chip);
   hint.hidden = false;
   if (command) {
-    chip.append(el("span", command.label, "chip-label"));
+    const plugin = command.pluginId && (state.boot?.plugins ?? []).find(item => item.id === command.pluginId);
+    if (plugin) prependPluginIcon(chip, command.iconUrl, "slash-icon");
+    chip.append(el("span", plugin ? (plugin.displayName || plugin.name) + " · " + pluginSkillLabel(plugin, command) : command.label, "chip-label"));
     if (command.description) hint.append(el("span", command.description, "hint-desc"));
     if (command.requiresSession && !state.session?.id) hint.append(el("span", "Needs an existing chat", "hint-warn"));
   } else {
@@ -6101,19 +6187,23 @@ document.addEventListener("selectionchange", () => {
   if (document.activeElement === inlinePrompt) readInlinePrompt(false);
 });
 
-function addMention(range, text, file, excerpt, skill) {
+// Replace draft text and move the context chips behind it along.
+function replaceRange(range, text, token) {
   const input = $("prompt");
-  const replacement = excerpt ? text : text + " ";
-  const delta = replacement.length - (range.end - range.start);
+  const delta = text.length - (range.end - range.start);
   if (input.value.length + delta > input.maxLength) throw new Error("This mention would exceed the message limit.");
+  const tokens = pendingContext().filter(t => !t.text || t.at >= range.end || t.at + t.text.length <= range.start)
+    .map(t => t.at >= range.end ? { ...t, at: t.at + delta } : t);
+  if (token) tokens.push({ at: range.start, ...token });
+  input.setRangeText(text, range.start, range.end, "end");
+  editContext(tokens.sort(byPosition));
+}
+
+function addMention(range, text, file, excerpt, skill) {
   const files = pendingAttachments();
   const duplicate = file && files.some(item => item.path === file.path);
   if (file && !duplicate && files.length >= 16) throw new Error(attachmentLimit);
-  const tokens = pendingContext().filter(t => !t.text || t.at >= range.end || t.at + t.text.length <= range.start)
-    .map(t => t.at >= range.end ? { ...t, at: t.at + delta } : t);
-  if (!duplicate) tokens.push({ at: range.start, text, file, excerpt, skill });
-  input.setRangeText(replacement, range.start, range.end, "end");
-  editContext(tokens.sort(byPosition));
+  replaceRange(range, excerpt ? text : text + " ", duplicate ? undefined : { text, file, excerpt, skill });
 }
 
 function previewAttachment(file, context) {
@@ -6694,6 +6784,7 @@ async function loadReasoning(retry = false) {
 }
 
 const formatTokens = new Intl.NumberFormat();
+const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
 const toolPhases = {
   browserScreenshot: "Requesting a browser screenshot…",
@@ -10845,7 +10936,9 @@ function projectContext(snapshot = contextSnapshot()) {
   indicator.dataset.pressure = fraction >= .95 ? "critical" : fraction >= .8 ? "high" : fraction >= .6 ? "medium" : "low";
   indicator.style.setProperty("--context-projected", Math.min(1, fraction) * 100 + "%");
   const label = $("context-projection");
-  label.textContent = extra ? " → ~" + (limit ? Math.ceil(fraction * 100) + "%" : formatTokens.format(extra) + " draft tokens") : "";
+  // A short draft does not move a large context. Say nothing until it does.
+  const grows = !limit || Math.round(fraction * 100) > Math.round((usage?.tokens ?? 0) / limit * 100);
+  label.textContent = extra && grows ? " → ~" + (limit ? Math.ceil(fraction * 100) + "%" : formatTokens.format(extra) + " draft tokens") : "";
   label.title = "Estimated from draft characters and attachment sizes. Unknown sizes use a rough allowance.";
   return extra;
 }
@@ -10854,12 +10947,14 @@ function renderContextUsage() {
   if (!state.boot) return;
   const snapshot = contextSnapshot();
   const { matching, latest, catalogWindow, usage } = snapshot;
-  const label = usage ? `${usage.source === "estimated" ? "~" : ""}${Math.round(usage.utilization * 100)}% · ${formatTokens.format(usage.tokens)} / ${formatTokens.format(usage.window)}`
-    : matching && Number.isFinite(latest.contextTokens) ? `${formatTokens.format(latest.contextTokens)} tokens · limit not configured`
-    : catalogWindow ? `Context limit ${formatTokens.format(catalogWindow)}` : "Context unavailable";
+  const describe = format => usage ? `${usage.source === "estimated" ? "~" : ""}${Math.round(usage.utilization * 100)}% · ${format(usage.tokens)} / ${format(usage.window)}`
+    : matching && Number.isFinite(latest.contextTokens) ? `${format(latest.contextTokens)} tokens · limit not configured`
+    : catalogWindow ? `Context limit ${format(catalogWindow)}` : "Context unavailable";
+  const label = describe(formatTokens.format);
   workbench.activity.context(usage ?? contextUsage(latest));
   const indicator = $("context-indicator");
-  $("context-label").textContent = label;
+  $("context-label").textContent = describe(compactTokens.format);
+  $("context-label").title = label;
   indicator.title = usage ? `Last request context (${usage.source}): ${label}` : label;
   indicator.setAttribute("aria-label", indicator.title);
   indicator.style.setProperty("--context-progress", usage ? `${Math.min(1, usage.utilization) * 100}%` : "0%");
@@ -11278,7 +11373,15 @@ for (const editor of [inlinePrompt, $("prompt")]) editor.addEventListener("keydo
     return;
   }
   if (mentions.range) {
+    if (mentions.menu && (event.key === "Escape" || (event.key === "ArrowLeft" && mentions.range.query.endsWith("/")))) {
+      event.preventDefault();
+      return openPluginMenu();
+    }
     if (event.key === "Escape") { event.preventDefault(); closeMentions(); return; }
+    if (event.key === "ArrowRight" && mentions.rows[mentions.active]?.menu) {
+      event.preventDefault();
+      return openPluginMenu(mentions.rows[mentions.active].id);
+    }
     if (event.key === "Enter" || event.key === "Tab") {
       const item = mentions.rows[mentions.active];
       if (item) { event.preventDefault(); void selectMention(item); return; }
@@ -11342,7 +11445,9 @@ document.addEventListener("click", (event) => {
       !$("code-composer-input").value.trim()) {
     closeCodeComposer(true, false);
   }
-  if (!$("composer").contains(event.target)) {
+  // A clicked palette row may already be replaced. "Choose skill" opens the menu from its dialog.
+  const origin = event.composedPath();
+  if (!origin.includes($("composer")) && !origin.includes($("skill-picker"))) {
     if (slash.open) closeSlash();
     closeMentions();
   }

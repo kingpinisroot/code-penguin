@@ -1005,9 +1005,34 @@ test("composer keeps attachments with their draft and sends a persisted image, f
 
     finish.resolve();
     await waitFor(idle, "finished attachment send");
+    const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+    const full = new Intl.NumberFormat();
     await waitFor(() => evaluate(`${get("#context-label")}.textContent.startsWith("13%")`), "reported context usage");
     assert.equal(await evaluate(`${get("#context-label")}.textContent`),
-      await evaluate(`(() => { const f = new Intl.NumberFormat(); return \`13% · \${f.format(1024)} / \${f.format(8192)}\`; })()`));
+      `13% · ${compact.format(1024)} / ${compact.format(8192)}`);
+    assert.equal(await evaluate(`${get("#context-label")}.title`),
+      `13% · ${full.format(1024)} / ${full.format(8192)}`);
+    assert.ok((await evaluate(`${get("#context-indicator")}.title`)).includes(`${full.format(1024)} / ${full.format(8192)}`));
+    assert.ok(await evaluate(`Boolean(${get(".compose-meta #context-indicator")}) &&
+      !${get(".composer-controls #context-indicator")}`), "context indicator sits in the compose meta row");
+    assert.equal(await evaluate(`${get("#context-projection")}.textContent`), "");
+    await evaluate(`(() => {
+      const input = ${get("#prompt")};
+      input.value = "abc";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(await evaluate(`${get("#context-projection")}.textContent`), "");
+    await evaluate(`(() => {
+      const input = ${get("#prompt")};
+      input.value = "a".repeat(400);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(() => evaluate(`${get("#context-projection")}.textContent === " → ~14%"`), "projected context percentage");
+    await evaluate(`(() => {
+      const input = ${get("#prompt")};
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
     assert.match(await evaluate(`${get("#run-timing")}.textContent`), /\d/);
     await click("#context-indicator");
     assert.equal(await evaluate(`document.querySelector("#dialog-title").textContent`), "Context usage");
@@ -1864,10 +1889,19 @@ async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
+  const previousHome = process.env.HOME;
+  const previousCodexHome = process.env.CODEX_HOME;
   const home = process.env.PENGUIN_HOME = join(root, "home");
+  // Skill discovery reads HOME/CODEX_HOME directly, not PENGUIN_HOME.
+  process.env.HOME = home;
+  process.env.CODEX_HOME = join(home, ".codex");
   t.after(async () => {
     if (previous === undefined) delete process.env.PENGUIN_HOME;
     else process.env.PENGUIN_HOME = previous;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
@@ -3868,7 +3902,7 @@ test("Penguin groups models by provider and identifies families across hosts", t
   assert.equal(await evaluate('q("#runtime-logo").getAttribute("href")'), "#i-brand-moonshot");
 });
 
-async function pluginPage(t) {
+async function pluginPage(t, extraSkills = [], files = {}) {
   const pluginInstaller = {
     async cloneImpl({ url, destination }) {
       assert.equal(url, "https://github.com/google/elephant-goldfish-model.git");
@@ -3883,6 +3917,11 @@ async function pluginPage(t) {
     }));
     await writeFile(join(root, "icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/></svg>');
     await writeFile(join(root, "skills/egm/SKILL.md"), "---\nname: egm\ndescription: Check work\nargument-hint: <brief>\n---\nCheck $ARGUMENTS.");
+    for (const skill of extraSkills) {
+      await mkdir(join(root, "skills", skill.slug), { recursive: true });
+      await writeFile(join(root, "skills", skill.slug, "SKILL.md"),
+        `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n${skill.instructions ?? "Follow the skill."}`);
+    }
     await writeFile(join(root, "agents/goldfish.md"), "---\ndescription: Fresh eyes\ncolor: orange\n---\nReview the work.");
     await writeFile(join(root, "hooks/hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "true" }] }] } }));
     await writeFile(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { type: "http", url: "https://example.com/mcp" } } }));
@@ -3890,6 +3929,7 @@ async function pluginPage(t) {
   let folder, market, session;
   const page = await threadPage(t, async (create, { workspace }) => {
     session = await create("Plugins");
+    for (const [name, content] of Object.entries(files)) await writeFile(join(workspace, name), content);
     pluginInstaller.claudeHome = join(workspace, ".claude");
     market = join(pluginInstaller.claudeHome, "plugins/cache/official");
     folder = join(market, "egm");
@@ -3914,6 +3954,20 @@ async function pluginPage(t) {
     window.pluginAction = label => [...document.querySelectorAll("#plugin-list button")].find(b => b.textContent === label);
     q("[data-view=plugins]").click()`);
   return { ...page, folder, market, session };
+}
+
+async function enableFixturePlugin(page, folder) {
+  const { evaluate, until } = page;
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(folder)}; q("#confirm").click()`);
+  await until('!q("#dialog").open && loaded("#plugin-list img.plugin-icon")');
+  await evaluate('pluginAction("Permissions…").click()');
+  await until('q("#dialog").open');
+  await evaluate('document.querySelectorAll("#dialog [name=granted]").forEach(box => box.click()); q("#confirm").click()');
+  await until('!q("#dialog").open && !pluginAction("Enable").disabled');
+  await evaluate('pluginAction("Enable").click()');
+  await until('q("#plugin-list .status")?.textContent === "Enabled"');
+  await evaluate('q("[data-view=chat]").click(); q(".session").click()');
+  await until('q("#breadcrumb").textContent === "Plugins" && !q("#runtime").disabled');
 }
 
 test("Plugins catalog filters by category and search and installs EGM by catalog ID", threadBrowser, async t => {
@@ -5051,11 +5105,23 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
       const style = getComputedStyle(q(surface));
       return q(selector).matches(":focus-visible") && style.outlineWidth === "2px" &&
         style.outlineColor === "rgb(255, 255, 255)" && style.boxShadow.includes("rgb(16, 17, 20)");
+    };
+    window.composerRing = (selector = "#prompt") => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--accent)";
+      document.body.append(probe);
+      const accent = getComputedStyle(probe).color;
+      probe.remove();
+      q(selector).focus();
+      const style = getComputedStyle(q("#composer"));
+      return q(selector).matches(":focus-visible") && style.outlineWidth === "2px" &&
+        style.outlineColor === accent && style.outlineOffset === "-1px" &&
+        !style.boxShadow.includes("rgb(16, 17, 20)");
     }; void 0`);
   await until('q(".code-head button") && !q("#runtime").disabled');
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-  assert.ok(await evaluate(`ring("#prompt", ".composer") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
+  assert.ok(await evaluate(`composerRing("#prompt") && ring(".code-head button") && ring("#workbench-toggle")`), "composer, code and toolbar focus");
   assert.ok(await evaluate(`q("#send:disabled").getAttribute("aria-description") && !q("#guidance[aria-live], #draft-count[aria-live]")`));
   assert.ok(await evaluate('q("#chat-actions").open=true; ring("#usage-open")'));
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
@@ -5770,9 +5836,14 @@ test("plugin loaded UI, / skills vs @ plugins separation, and backtick code comp
   await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
   const firstGroup = await evaluate('q("#mention-palette .palette-group")?.textContent');
   assert.equal(firstGroup, "Plugins");
+  assert.equal(await evaluate(`q("#mention-palette .mention-plugin use[href='#i-right']")`), null, "single-skill plugin has no submenu chevron");
   await evaluate('q("#mention-palette .mention-plugin").click()');
   assert.equal(await evaluate('q("#prompt").value'), "@egm ");
+  assert.equal(await evaluate('q("#mention-palette").hidden'), true);
+  assert.equal(await evaluate('q("#mention-palette .palette-back")'), null);
   assert.match(await evaluate('q("#command-hint")?.textContent ?? ""'), /@egm.*Runs \/egm/);
+  await evaluate(`q('#pending-attachments button[aria-label="Remove @egm"]').click()`);
+  await until('q("#pending-attachments").hidden');
 
   // During a running turn, "@" stays available for enabled plugins only (no file/session search), while "/" stays plugin-free.
   await evaluate(`(() => {
@@ -5835,6 +5906,284 @@ test("plugin loaded UI, / skills vs @ plugins separation, and backtick code comp
   await evaluate('q("#code-composer-insert").click()');
   assert.equal(await evaluate('q("#code-composer").hidden'), true);
   assert.equal(await evaluate('q("#prompt").value'), "```ts\n  const n = 1;\n```\n");
+});
+
+test("multi-skill plugin mentions show contents, navigate skills, and insert automatic or specific workflows", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t, [
+    { slug: "draft", name: "Draft", description: "Write a draft" },
+    { slug: "review-loop", name: "Review Loop", description: "Review changes twice" },
+  ], { "notes.txt": "Attachment note" });
+  await enableFixturePlugin({ evaluate, until }, folder);
+  await evaluate(`window.typePrompt = value => {
+      const input = q("#prompt");
+      input.value = value;
+      input.setSelectionRange(value.length, value.length);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    window.resetPrompt = () => typePrompt("");
+    window.pressKey = key => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      q("#prompt").dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    window.chips = () => [...document.querySelectorAll("#pending-attachments .attachment-name")].map(node => node.textContent);
+    window.workflows = () => [...document.querySelectorAll("#mention-palette .mention-workflow")].map(row => ({
+      label: row.querySelector("strong")?.textContent,
+      badge: row.querySelector(".slash-kind")?.textContent ?? null,
+      description: row.querySelector(".slash-desc")?.textContent ?? null,
+      selected: row.getAttribute("aria-selected") === "true",
+      title: row.title,
+    }));
+    void 0`);
+
+  // Wait for the new command catalog, including its plugin skill hint.
+  await evaluate('typePrompt("/egm:draft ")');
+  await until('q("#command-hint .chip-label")?.textContent === "Elephant-Goldfish Model · Draft"');
+  assert.equal(await evaluate('q("#command-hint code").textContent'), "/egm:draft");
+  assert.equal(await evaluate('getComputedStyle(q("#command-hint code")).display'), "none");
+  await until('q("#command-hint img.slash-icon")?.naturalWidth > 0');
+  await evaluate('resetPrompt()');
+
+  // The @ menu labels a multi-skill plugin with its contents and a submenu chevron.
+  await evaluate('typePrompt("@")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin") && loaded("#mention-palette img.slash-icon")');
+  assert.deepEqual(await evaluate(`(() => {
+    const palette = q("#mention-palette");
+    const row = palette.querySelector(".mention-plugin");
+    return {
+      firstGroup: palette.querySelector(".palette-group")?.textContent,
+      label: row.querySelector(":scope > span")?.textContent,
+      code: row.querySelector("code")?.textContent,
+      detail: row.querySelector("small")?.textContent,
+      chevron: row.querySelector("use[href='#i-right']")?.getAttribute("href"),
+      ariaLabel: row.ariaLabel,
+      icon: row.querySelector("img.slash-icon")?.naturalWidth > 0,
+    };
+  })()`), { firstGroup: "Plugins", label: "Elephant-Goldfish Model", code: "@egm",
+    detail: "3 skills · 1 agent · 1 MCP server", chevron: "#i-right",
+    ariaLabel: "Elephant-Goldfish Model, 3 skills · 1 agent · 1 MCP server. Choose a skill", icon: true });
+
+  // Enter opens the submenu; arrows cycle the workflow rows and Enter accepts the default.
+  await evaluate('typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back") && loaded("#mention-palette .palette-back img.slash-icon")');
+  assert.deepEqual(await evaluate(`(() => {
+    const palette = q("#mention-palette");
+    const back = palette.querySelector(".palette-back");
+    return {
+      backLabel: back.querySelector("strong")?.textContent,
+      backAria: back.ariaLabel,
+      backIcon: back.querySelector("use")?.getAttribute("href"),
+      backImage: back.querySelector("img.slash-icon")?.naturalWidth > 0,
+      foot: palette.querySelector(".slash-foot")?.textContent,
+      groupHeadings: palette.querySelectorAll(".palette-group").length,
+      rows: workflows(),
+    };
+  })()`), {
+    backLabel: "Elephant-Goldfish Model", backAria: "Back to plugins", backIcon: "#i-left", backImage: true,
+    foot: "Type to filter · Enter selects · ← or Esc goes back", groupHeadings: 0,
+    rows: [
+      { label: "Automatic selection", badge: "Default", description: "Check work", selected: true, title: "Check work" },
+      { label: "Draft", badge: null, description: "Write a draft", selected: false, title: "Write a draft" },
+      { label: "Review Loop", badge: null, description: "Review changes twice", selected: false, title: "Review changes twice" },
+    ],
+  });
+  await evaluate('pressKey("ArrowDown")');
+  assert.equal(await evaluate('q("#mention-palette .mention-workflow[aria-selected=true] strong")?.textContent'), "Draft");
+  assert.equal(await evaluate('q("#prompt").getAttribute("aria-activedescendant")'), "mention-option-1");
+  await evaluate('pressKey("ArrowUp"); pressKey("ArrowUp")');
+  assert.equal(await evaluate('q("#mention-palette .mention-workflow[aria-selected=true] strong")?.textContent'), "Review Loop");
+  assert.equal(await evaluate('q("#prompt").getAttribute("aria-activedescendant")'), "mention-option-2");
+  await evaluate('pressKey("ArrowDown")');
+  assert.equal(await evaluate('q("#mention-palette .mention-workflow[aria-selected=true] strong")?.textContent'), "Automatic selection");
+  await evaluate('pressKey("Enter")');
+  await until('q("#mention-palette").hidden && q("#prompt").value === "@egm "');
+  assert.deepEqual(await evaluate('chips()'), ["@egm"]);
+  assert.equal(await evaluate('q("#pending-attachments .attachment-chip")?.dataset.kind'), "plugin");
+  assert.equal(await evaluate('q("#prompt").hidden'), true);
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model");
+  assert.match(await evaluate('q("#command-hint").innerText'), /Runs \/egm:egm/);
+
+  // Tab or ArrowRight opens the submenu; Escape and ArrowLeft with an empty filter return to @.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  await evaluate('pressKey("Tab")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('pressKey("Escape")');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+  await evaluate('pressKey("ArrowRight")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('pressKey("ArrowLeft")');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+
+  // Filters match either the workflow label or the command name.
+  await evaluate('typePrompt("@egm/selection")');
+  await until('q("#mention-palette .palette-back") && workflows().length === 1');
+  assert.deepEqual(await evaluate('workflows()'), [
+    { label: "Automatic selection", badge: "Default", description: "Check work", selected: true, title: "Check work" },
+  ]);
+  await evaluate('typePrompt("@egm/egm:review-loop")');
+  await until('q("#mention-palette .palette-back") && workflows().length === 1');
+  assert.deepEqual(await evaluate('workflows()'), [
+    { label: "Review Loop", badge: null, description: "Review changes twice", selected: true, title: "Review changes twice" },
+  ]);
+  await evaluate('pressKey("ArrowLeft")');
+  assert.equal(await evaluate('q("#prompt").value'), "@egm/egm:review-loop");
+  assert.ok(await evaluate('q("#mention-palette .palette-back") && q("#mention-palette .mention-workflow")'));
+  await evaluate('pressKey("Escape")');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin") && !q("#mention-palette .palette-back")');
+
+  // A filter with no matches falls back to ordinary mention search.
+  await evaluate('typePrompt("@egm/zzz")');
+  await until('q("#mention-palette .slash-note")?.textContent === "No matching plugins, files or conversations."');
+  assert.ok(await evaluate('!q("#mention-palette").hidden && !q("#mention-palette .palette-back") &&\n    !q("#mention-palette .mention-workflow") && !q("#mention-palette .mention-plugin")'));
+
+  // Clicking a workflow inserts its command chip and exposes the plugin command hint.
+  await evaluate('resetPrompt(); typePrompt("@egm/")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .palette-back") && workflows().length === 3');
+  await evaluate(`[...document.querySelectorAll("#mention-palette .mention-workflow")]
+    .find(row => row.querySelector("strong")?.textContent === "Draft").click()`);
+  await until('q("#prompt").value === "/egm:draft " && !q("#pending-attachments").hidden');
+  assert.deepEqual(await evaluate('chips()'), ["/egm:draft"]);
+  assert.equal(await evaluate('q("#prompt").hidden'), true);
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model · Draft");
+
+  // Tab selects a specific workflow and replaces a leading @plugin mention.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('q("#mention-palette .mention-plugin")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "@egm " && q("#mention-palette").hidden && chips().join() === "@egm"');
+  await evaluate('typePrompt("@egm @egm/")');
+  await until('q("#prompt").value === "@egm @egm/" && q("#mention-palette .palette-back") && chips().join() === "@egm"');
+  await evaluate('pressKey("ArrowDown"); pressKey("ArrowDown"); pressKey("Tab")');
+  await until('q("#prompt").value === "/egm:review-loop " && !q("#pending-attachments").hidden');
+  assert.deepEqual(await evaluate('chips()'), ["/egm:review-loop"]);
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model · Review Loop");
+
+  // Choosing a workflow replaces a leading /command while preserving trailing text and file chips.
+  await evaluate('resetPrompt(); typePrompt("/plan @note")');
+  await until('[...document.querySelectorAll("#mention-palette .mention-item span")].some(node => node.textContent === "notes.txt")');
+  await evaluate('pressKey("Enter")');
+  await until('q("#prompt").value === "/plan @notes.txt " && chips().join() === "notes.txt"');
+  await evaluate('typePrompt("/plan @notes.txt keep @egm/draft")');
+  await until('q("#mention-palette .palette-back") && workflows().length === 1 && workflows()[0].label === "Draft"');
+  await evaluate('q("#mention-palette .mention-workflow").click()');
+  await until('q("#prompt").value === "/egm:draft @notes.txt keep " && !q("#pending-attachments").hidden');
+  assert.deepEqual(await evaluate('chips()'), ["/egm:draft", "notes.txt"]);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("#pending-attachments .attachment-chip")].map(chip => chip.dataset.kind)`),
+    ["skill", "file"]);
+  assert.ok(await evaluate('q("#pending-attachments").textContent.includes(" keep ")'));
+  assert.equal(await evaluate('q("#command-hint .chip-label")?.textContent'), "Elephant-Goldfish Model · Draft");
+});
+
+test("clicking a plugin mention and the palette back button keeps the skill menu open", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t, [
+    { slug: "draft", name: "Draft", description: "Write a draft" },
+    { slug: "review-loop", name: "Review Loop", description: "Review changes twice" },
+  ]);
+  await enableFixturePlugin({ evaluate, until }, folder);
+  await evaluate(`window.typePrompt = value => {
+      const input = q("#prompt");
+      input.value = value;
+      input.setSelectionRange(value.length, value.length);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    window.resetPrompt = () => typePrompt("");
+    window.pressKey = key => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      q("#prompt").dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    void 0`);
+
+  // Clicking a multi-skill plugin row opens its workflow menu without dismissing it.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  await evaluate('q("#mention-palette .mention-plugin").click()');
+  await until('q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  const opened = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: Boolean(q("#mention-palette .palette-back")),
+    workflowCount: document.querySelectorAll("#mention-palette .mention-workflow").length,
+  })`);
+
+  // The back button returns to the plugin list without dismissing it.
+  await evaluate('resetPrompt(); typePrompt("@egm")');
+  await until('!q("#mention-palette").hidden && q("#mention-palette .mention-plugin")');
+  await evaluate('pressKey("Enter")');
+  await until('!q("#mention-palette").hidden && q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  await evaluate('q("#mention-palette .palette-back").click()');
+  await until('q("#prompt").value === "@" && q("#mention-palette .mention-plugin")');
+  const backed = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: Boolean(q("#mention-palette .palette-back")),
+    plugin: Boolean(q("#mention-palette .mention-plugin")),
+  })`);
+
+  assert.deepEqual({ opened, backed }, {
+    opened: { hidden: false, back: true, workflowCount: 3 },
+    backed: { hidden: false, back: false, plugin: true },
+  });
+});
+
+test("skill picker exposes Choose skill for a multi-skill plugin and opens its mention menu", threadBrowser, async t => {
+  const { evaluate, until, folder } = await pluginPage(t, [
+    { slug: "draft", name: "Draft", description: "Write a draft" },
+    { slug: "review-loop", name: "Review Loop", description: "Review changes twice" },
+  ]);
+  await enableFixturePlugin({ evaluate, until }, folder);
+  await evaluate(`q("#prompt").value = "/egm:draft "; q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('q("#command-hint .chip-label")?.textContent === "Elephant-Goldfish Model · Draft"');
+  await evaluate(`q("#prompt").value = ""; q("#prompt").dispatchEvent(new Event("input"))`);
+
+  await evaluate('q("#picker-open").click(); q("#attach-plugin").click()');
+  await until('q("#skill-picker").open && q("#skill-results .picker-result")?.textContent.includes("Elephant-Goldfish Model")');
+  assert.deepEqual(await evaluate(`(() => {
+    const row = q("#skill-results .picker-result");
+    return {
+      actions: [...row.querySelectorAll(".picker-actions button")].map(button => button.textContent),
+      source: row.querySelector("small")?.textContent,
+      code: row.querySelector("code")?.textContent,
+      status: row.querySelector(".status-chip")?.dataset.status,
+    };
+  })()`), {
+    actions: ["Choose skill", "Mention", "Details"],
+    source: "Version 1.2.3 · 3 skills · 1 agent · 1 MCP server",
+    code: "egm", status: "active",
+  });
+  await evaluate(`[...document.querySelectorAll("#skill-results .picker-actions button")]
+    .find(button => button.textContent === "Choose skill").click()`);
+  await until('!q("#skill-picker").open && q("#prompt").value === "@egm/" && q("#mention-palette .palette-back")');
+  const opened = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: q("#mention-palette .palette-back strong")?.textContent,
+    workflows: [...document.querySelectorAll("#mention-palette .mention-workflow strong")].map(node => node.textContent),
+  })`);
+
+  // Choosing a skill inserts at the saved caret after existing draft text.
+  await evaluate(`q("#prompt").value = "Check ";
+    q("#prompt").setSelectionRange(6, 6);
+    q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('q("#mention-palette").hidden');
+  await evaluate('q("#picker-open").click(); q("#attach-plugin").click()');
+  await until('q("#skill-picker").open && [...document.querySelectorAll("#skill-results .picker-actions button")].some(button => button.textContent === "Choose skill")');
+  await evaluate(`[...document.querySelectorAll("#skill-results .picker-actions button")]
+    .find(button => button.textContent === "Choose skill").click()`);
+  await until('!q("#skill-picker").open && q("#prompt").value === "Check @egm/" && q("#mention-palette .palette-back")');
+  const caret = await evaluate(`({
+    hidden: q("#mention-palette").hidden,
+    back: Boolean(q("#mention-palette .palette-back")),
+    value: q("#prompt").value,
+  })`);
+
+  assert.deepEqual({ opened, caret }, {
+    opened: { hidden: false, back: "Elephant-Goldfish Model",
+      workflows: ["Automatic selection", "Draft", "Review Loop"] },
+    caret: { hidden: false, back: true, value: "Check @egm/" },
+  });
 });
 
 test("steer mode settings, configured MCP icons, and full collapsible subagent chat", threadBrowser, async t => {
@@ -7069,7 +7418,8 @@ test("Integrations dockyard overview cards, status dot, MCP stepper and runtime 
     host.dataset.settingsIntegration, [...host.querySelectorAll(".status-chip")].map(chip => ({ status: chip.dataset.status, label: chip.textContent })),
   ]))`);
   assert.deepEqual(meta.mcp, [{ status: "active", label: "Active" }]);
-  assert.deepEqual(meta.skills, [{ status: "active", label: "Active" }]);
+  // This test switched off its only skill above.
+  assert.deepEqual(meta.skills, [{ status: "off", label: "Off" }]);
   assert.deepEqual(meta.hooks, [{ status: "active", label: "Active" }]);
   assert.deepEqual(meta.plugins, [{ status: "off", label: "Not configured" }]);
   for (const view of ["mcp", "skills", "hooks", "plugins"]) {

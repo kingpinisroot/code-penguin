@@ -27,6 +27,7 @@
       <symbol id="i-send" data-tabler="outline/arrow-up" viewBox="0 0 24 24"><path d="M12 5l0 14" /><path d="M18 11l-6 -6" /><path d="M6 11l6 -6" /></symbol>
       <symbol id="i-check" data-tabler="outline/check" viewBox="0 0 24 24"><path d="M5 12l5 5l10 -10" /></symbol>
       <symbol id="i-new-chat" data-tabler="outline/message-plus" viewBox="0 0 24 24"><path d="M8 9h8" /><path d="M8 13h6" /><path d="M12.01 18.594l-4.01 2.406v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v5.5" /><path d="M16 19h6" /><path d="M19 16v6" /></symbol>
+      <symbol id="i-plus" data-tabler="outline/plus" viewBox="0 0 24 24"><path d="M12 5l0 14" /><path d="M5 12l14 0" /></symbol>
       <symbol id="i-attach" data-tabler="outline/paperclip" viewBox="0 0 24 24"><path d="M15 7l-6.5 6.5a1.5 1.5 0 0 0 3 3l6.5 -6.5a3 3 0 0 0 -6 -6l-6.5 6.5a4.5 4.5 0 0 0 9 9l6.5 -6.5" /></symbol>
       <symbol id="i-file" data-tabler="outline/file-text" viewBox="0 0 24 24"><path d="M14 3v4a1 1 0 0 0 1 1h4" /><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2" /><path d="M9 9l1 0" /><path d="M9 13l6 0" /><path d="M9 17l6 0" /></symbol>
       <symbol id="i-pin" data-tabler="outline/pin" viewBox="0 0 24 24"><path d="M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4" /><path d="M9 15l-4.5 4.5" /><path d="M14.5 4l5.5 5.5" /></symbol>
@@ -318,7 +319,7 @@
           <form id="composer" class="composer">
             <label class="sr-only" for="prompt">Message Code Penguin</label>
             <div id="pending-attachments" class="attachment-list" role="group" contenteditable="plaintext-only" aria-label="Message Code Penguin with context" aria-controls="slash-palette mention-palette" aria-describedby="send-hint send-reason prompt-count" hidden></div>
-            <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason prompt-count" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="3" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
+            <textarea aria-label="Message Code Penguin" aria-describedby="send-hint send-reason prompt-count" id="prompt" placeholder="Ask Code Penguin · / skills &amp; commands · @ plugins, files &amp; sessions" rows="1" maxlength="48000" aria-autocomplete="list" aria-controls="slash-palette mention-palette"></textarea>
             <div id="command-hint" class="command-hint" hidden></div>
             <div id="slash-palette" class="slash-palette" role="listbox" aria-label="Skills and slash commands" hidden></div>
             <div id="mention-palette" class="slash-palette" role="listbox" aria-label="Plugins, files and chats" hidden></div>
@@ -357,7 +358,7 @@
               <div class="attach-actions">
                 <button id="attach" type="button" class="quiet-button" aria-label="Attach files" title="Attach files" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-attach"></use></svg></button>
                 <details id="attachment-menu">
-                  <summary id="picker-open" aria-label="Add skills, plugins or context" title="Add skills, plugins or context">+</summary>
+                  <summary id="picker-open" aria-label="Add skills, plugins or context" title="Add skills, plugins or context"><svg class="icon-svg" aria-hidden="true"><use href="#i-plus"></use></svg></summary>
                   <div class="model-popover attachment-popover">
                     <button id="attach-skill" type="button" aria-haspopup="dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-skills"></use></svg>Browse skills…</button>
                     <button id="attach-plugin" type="button" aria-haspopup="dialog"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg>Plugins…</button>
@@ -369,7 +370,6 @@
                 </details>
               </div>
               <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
-              <button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span></button>
               <details id="model-picker">
                 <summary title="Provider and model"><svg class="icon-svg runtime-logo" aria-hidden="true"><use id="runtime-logo" href="#i-penguin"></use></svg><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
                 <div class="model-popover runtime-picker">
@@ -428,7 +428,7 @@
             </div>
           </form>
           <div class="compose-meta">
-            <span><span id="context-label">Context unavailable</span><span id="context-projection"></span></span>
+            <span class="context-status"><button id="context-indicator" type="button" aria-label="Context usage unavailable" class="quiet-button" disabled><span class="context-ring" aria-hidden="true"></span></button><span id="context-label">Context unavailable</span><span id="context-projection"></span></span>
             <span id="prompt-count" hidden>0 / 48000</span>
             <span id="prompt-count-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
             <button type="button" class="quiet-button" id="prompt-history" aria-label="Search prompt history" aria-haspopup="dialog">History<span id="stash-count"></span></button>

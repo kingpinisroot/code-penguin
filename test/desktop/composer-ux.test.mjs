@@ -593,6 +593,92 @@ test("composer keyboard shortcuts cycle permissions, stop with Escape when confi
     await until('document.querySelector("#escape-interrupt")?.checked && localStorage.getItem("penguin.escapeInterrupt") === "true"');
   });
 
+test("composer starts on one row, grows within min(40vh, 360px) and hides the empty send reason",
+  { skip, timeout: 45_000 }, async (t) => {
+    const { evaluate, until, send } = await openDesktop(t, {
+      files: { "note.txt": "Attachment note." },
+      seed: async context => { await makeSession(context, "Composer size"); },
+    });
+    await evaluate('openChat("Composer size")');
+    await until('q("#breadcrumb").textContent === "Composer size" && !q("#runtime").disabled');
+    await evaluate(`window.promptBox = selector => {
+      const input = q(selector);
+      const style = getComputedStyle(input);
+      return { rows: input.rows, height: input.getBoundingClientRect().height,
+        maxHeight: style.maxHeight, scrollHeight: input.scrollHeight, clientHeight: input.clientHeight,
+        viewport: innerHeight };
+    };`);
+
+    const initial = await evaluate('promptBox("#prompt")');
+    assert.equal(initial.rows, 1);
+    assert.ok(initial.height >= 40 && initial.height <= 46, `one-row height ${initial.height}`);
+    assert.equal(await evaluate('q("#send").disabled'), true);
+    assert.equal(await evaluate('q("#send-reason").hidden'), true);
+    assert.equal(await evaluate('q("#send-reason").textContent'), "Enter a message or attach a file.");
+
+    // Whitespace alone is still an empty composer; a valid line keeps the reason hidden.
+    await evaluate('setPrompt("   \\n  ")');
+    assert.equal(await evaluate('q("#send-reason").hidden'), true);
+    await evaluate('setPrompt("One line")');
+    const single = await evaluate('promptBox("#prompt")');
+    assert.ok(Math.abs(single.height - initial.height) <= 1, `single-line height ${single.height}`);
+    assert.equal(await evaluate('q("#send-reason").hidden'), true);
+
+    await evaluate('setPrompt("one\\ntwo\\nthree\\nfour\\nfive")');
+    const multiline = await evaluate('promptBox("#prompt")');
+    assert.ok(multiline.height > initial.height + 10, `multiline height ${multiline.height} > ${initial.height}`);
+    const longText = 'Array.from({ length: 80 }, (_, index) => "line " + index).join("\\n")';
+    await evaluate(`setPrompt(${longText})`);
+    const capped = await evaluate('promptBox("#prompt")');
+    const defaultCap = Math.min(capped.viewport * 0.4, 360);
+    assert.ok(Math.abs(capped.height - defaultCap) <= 1.5, `capped height ${capped.height} ~ ${defaultCap}`);
+    assert.ok(capped.scrollHeight > capped.clientHeight, "overflow scrolls inside the capped composer");
+
+    // The inline context editor shares the same cap as the textarea.
+    await send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await until('Math.abs(innerHeight - 1000) <= 1');
+    const tallText = await evaluate('promptBox("#prompt")');
+    assert.ok(Math.abs(tallText.height - 360) <= 1.5, `tall cap ${tallText.height}`);
+    await evaluate('setPrompt("")');
+    await until('!q("#prompt").hidden && q("#pending-attachments").hidden');
+    await evaluate('setPrompt("@note")');
+    await until('!q("#mention-palette").hidden && [...document.querySelectorAll("#mention-palette .mention-item span")].some(node => node.textContent === "note.txt")');
+    await evaluate('q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))');
+    await until('q("#prompt").hidden && !q("#pending-attachments").hidden && q("#pending-attachments").textContent.includes("note.txt")');
+    const inlineInitial = await evaluate('promptBox("#pending-attachments")');
+    await evaluate(`setPrompt("@note.txt " + ${longText})`);
+    await until('!q("#pending-attachments").hidden && q("#pending-attachments").getBoundingClientRect().height >= 358');
+    const inlineTall = await evaluate('promptBox("#pending-attachments")');
+    assert.ok(inlineTall.height > inlineInitial.height + 10 && Math.abs(inlineTall.height - 360) <= 1.5,
+      `inline tall height ${inlineTall.height} (from ${inlineInitial.height})`);
+    assert.ok(inlineTall.scrollHeight > inlineTall.clientHeight, "long inline context scrolls inside the capped editor");
+    await evaluate('setPrompt("")');
+    await until('!q("#prompt").hidden && q("#pending-attachments").hidden');
+
+    await send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 500, deviceScaleFactor: 1, mobile: false });
+    await until('Math.abs(innerHeight - 500) <= 1');
+    await evaluate(`setPrompt(${longText})`);
+    const shortText = await evaluate('promptBox("#prompt")');
+    assert.ok(Math.abs(shortText.height - 200) <= 1.5, `short viewport cap ${shortText.height}`);
+
+    await evaluate('setPrompt("")');
+    const cleared = await evaluate('promptBox("#prompt")');
+    assert.ok(Math.abs(cleared.height - initial.height) <= 1, `cleared height ${cleared.height}`);
+    assert.equal(await evaluate('q("#send-reason").hidden'), true);
+
+    // A real draft limit error stays visible.
+    await evaluate('setPrompt("a".repeat(48001))');
+    assert.equal(await evaluate('q("#send").disabled'), true);
+    assert.equal(await evaluate('q("#send-reason").hidden'), false);
+    assert.match(await evaluate('q("#send-reason").textContent'), /Shorten your message to 48000 characters/);
+
+    // Whitespace over the limit still disables Send, so its explanation must stay visible.
+    await evaluate('setPrompt(" ".repeat(48001))');
+    assert.equal(await evaluate('q("#send").disabled'), true);
+    assert.match(await evaluate('q("#send-reason").textContent'), /Shorten your message to 48000 characters/);
+    assert.equal(await evaluate('q("#send-reason").hidden'), false, "over-limit whitespace still explains the disabled Send");
+  });
+
 test("response comparison renders a line diff, keeps the chosen variant and offers Undo",
   { skip, timeout: 35_000 }, async (t) => {
     const { workspace, evaluate, until } = await openDesktop(t, {

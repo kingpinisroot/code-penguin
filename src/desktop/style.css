@@ -176,7 +176,7 @@
     --tree-row: 28px;
     --turn-gap: var(--space-6);
     --prose: 15px;
-    --composer-min: 76px;
+    --composer-min: 40px;
     --card-padding: var(--space-4);
     --rail: 44px;
     --icon-small: var(--space-4);
@@ -202,7 +202,7 @@
     --tree-row: 24px;
     --turn-gap: var(--space-4);
     --prose: 14px;
-    --composer-min: var(--space-16);
+    --composer-min: 34px;
     --card-padding: var(--space-3);
   }
 }
@@ -819,7 +819,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   border: 0;
   padding: 5px 7px;
   min-height: var(--composer-min);
-  max-height: 26vh;
+  max-height: min(40vh, 360px);
   field-sizing: content;
   font: var(--type-body-lg);
   resize: none;
@@ -834,7 +834,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
   padding: 3px 6px;
   color: var(--muted);
 }
-:is(#attach, #insert-code) .icon-svg { width: var(--icon-medium); height: var(--icon-medium); stroke-width: 2.1; }
+:is(#attach, #insert-code, #picker-open) .icon-svg { width: var(--icon-medium); height: var(--icon-medium); stroke-width: 2.1; }
 #insert-code[aria-expanded="true"] { background: var(--raised); color: var(--accent); }
 #attachment-menu summary { list-style: none; border-radius: 6px; }
 #attachment-menu summary:hover, #attachment-menu[open] summary { background: var(--raised); color: var(--text); }
@@ -1399,7 +1399,9 @@ dialog::backdrop { background: var(--scrim); }
   font-size: 11.5px;
   color: var(--muted);
 }
-.command-hint .command-chip { margin-bottom: 0; flex: none; }
+/* The command itself is already visible in the editor. Only explain it here. */
+.command-hint .command-chip { margin-bottom: 0; flex: none; min-height: 24px; padding: 0 2px; border-color: transparent; background: transparent; }
+.command-hint .command-chip:not(.unknown):has(.chip-label) code { display: none; }
 .hint-desc { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint-warn { color: var(--warn); flex: none; }
 
@@ -1561,8 +1563,32 @@ dialog::backdrop { background: var(--scrim); }
   gap: 8px;
 }
 .mention-plugin :is(.slash-icon, .icon-svg) { width: 15px; height: 15px; flex: none; }
-.mention-plugin small { color: var(--muted); font-size: 11px; flex: none; }
+.mention-plugin small { margin-inline-start: auto; color: var(--muted); font-size: 11px; flex: none; }
 .mention-plugin > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-plugin > .slash-name { flex: 0 1 auto; color: var(--muted); font-weight: 400; }
+.mention-workflow strong { margin-inline-end: 8px; font-size: 13px; font-weight: 560; }
+.palette-back {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  margin-bottom: 4px;
+  padding: 5px 9px;
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  font-size: 12.5px;
+}
+.palette-back:hover { background: var(--raised); }
+/* Both ends stay visible while a long skill list scrolls between them. */
+.slash-palette:has(> .palette-back) {
+  scroll-padding-block: 46px 34px;
+  > .palette-back { position: sticky; top: -5px; z-index: 1; background: var(--overlay); }
+  > .slash-foot { position: sticky; bottom: -5px; margin-bottom: 0; padding-bottom: 8px; background: var(--overlay); }
+}
+.palette-back .icon-svg { flex: none; width: var(--icon-small); height: var(--icon-small); color: var(--muted); }
 
 /* Composer send icon */
 .send .icon-svg { width: var(--icon-medium); height: var(--icon-medium); stroke-width: 2.1; }
@@ -1612,9 +1638,11 @@ dialog::backdrop { background: var(--scrim); }
 .model-effort #reasoning-status { padding: 0; text-align: left; }
 #model-picker summary[data-effort]:not([data-effort=""])::after { content: attr(data-effort); color: var(--muted); font-size: 11px; }
 .mention-item { grid-template-columns: max-content minmax(0, 1fr); }
+.mention-item:not(.mention-plugin) > small:first-child { margin-inline-end: 8px; color: var(--muted); }
 .mention-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .compose-meta { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
 .compose-meta #send-hint { margin-left: auto; }
+.context-status { display: inline-flex; align-items: center; gap: 2px; }
 #send-reason { flex-basis: 100%; }
 #shortcuts-open { min-height: 21px; padding: 1px 6px; border-color: var(--stroke); font-size: 11px; }
 #send-hint kbd, .shortcut-list kbd {
@@ -2680,6 +2708,12 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
   box-shadow: 0 0 0 var(--focus-width) var(--control-focus-inner);
   scroll-margin: 6px;
 }
+/* The caret already marks this large field. One accent ring replaces the double ring. */
+.composer:has(:is(#prompt, #pending-attachments):focus-visible) {
+  outline-color: var(--accent);
+  outline-offset: -1px;
+  box-shadow: var(--elev-1);
+}
 #prompt:focus-visible, #pending-attachments:focus-visible, #search:focus-visible, #appearance input[type="radio"]:focus-visible {
   outline: none;
   box-shadow: none;
@@ -3069,8 +3103,9 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
   display: block;
   padding: 5px 7px;
   margin: 0;
-  min-height: 76px;
-  max-height: 26vh;
+  min-height: var(--composer-min);
+  max-height: min(40vh, 360px);
+  overflow-y: auto;
   font-size: 15px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -3090,6 +3125,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
   height: 24px;
   min-height: 24px;
 }
+#pending-attachments .attachment-name { min-height: 24px; padding: 0 2px; }
 #prompt-count { font-variant-numeric: tabular-nums; }
 #prompt-count.near-limit { color: var(--text); font-weight: 650; }
 #prompt-history { padding: 2px 5px; font-size: inherit; }
@@ -3781,7 +3817,6 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
 }
 
 /* Composer, transcript and per-turn receipts */
-#attachment-menu #picker-open { width: 30px; font-size: 20px; font-weight: 500; line-height: 1; }
 #skill-picker[open] {
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
