@@ -222,9 +222,97 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     assert.ok(await evaluate(`document.querySelector(".brand #new").offsetWidth <= 34 &&
       document.querySelector("#workspace-directory").textContent === ${JSON.stringify(workspace)} &&
       !document.querySelector(".starters, #sidebar [data-view=agents], #sidebar [data-view=builtin]")`));
-    // One dockyard entry replaces the four separate integration views.
-    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button")].map((item) => item.dataset.view)`),
+    // One dockyard entry replaces the four separate integration views; a
+    // disclosure beside it links straight to each hub target.
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll(".workspace-integrations button[data-view]")].map((item) => item.dataset.view)`),
       ["integrations"]);
+    // The toggle sits in the sidebar, which starts as a rail in this window.
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click()`);
+    await waitFor(() => evaluate(`document.querySelector("#sidebar").classList.contains("open")`), "sidebar open for integration links");
+    const integrationLinks = () => evaluate(`(() => {
+      const toggle = document.querySelector("#integrations-toggle");
+      const links = document.querySelector("#integration-links");
+      const items = [...(links?.querySelectorAll("[data-hub-target]") ?? [])];
+      return {
+        expanded: toggle?.getAttribute("aria-expanded"),
+        controls: toggle?.getAttribute("aria-controls"),
+        hidden: links?.hidden,
+        visible: items.filter((item) => item.getClientRects().length > 0).length,
+        targets: items.map((item) => item.dataset.hubTarget),
+      };
+    })()`);
+    const collapsedLinks = await integrationLinks();
+    assert.deepEqual({ expanded: collapsedLinks.expanded, controls: collapsedLinks.controls,
+      hidden: collapsedLinks.hidden, visible: collapsedLinks.visible },
+    { expanded: "false", controls: "integration-links", hidden: true, visible: 0 });
+    await evaluate(`document.querySelector("#integrations-toggle").click()`);
+    const expandedLinks = await integrationLinks();
+    assert.equal(expandedLinks.expanded, "true");
+    assert.equal(expandedLinks.hidden, false);
+    assert.equal(expandedLinks.visible, expandedLinks.targets.length);
+    assert.deepEqual([...expandedLinks.targets].sort(), [...await evaluate(
+      `[...document.querySelectorAll("#integration-hub nav [data-view]")].map((item) => item.dataset.view)`), "catalog"].sort());
+    await evaluate(`document.querySelector("#integrations-toggle").click()`);
+    assert.deepEqual(await integrationLinks(), collapsedLinks);
+
+    // A link opens its hub view directly, and the Catalog keeps its toolbar above the results.
+    await evaluate(`document.querySelector("#integrations-toggle").click();
+      document.querySelector('#integration-links [data-hub-target="catalog"]').click()`);
+    await waitFor(() => evaluate(`!document.querySelector("#hub-catalog").hidden &&
+      document.querySelector("#hub-overview").hidden &&
+      document.querySelector("#hub-catalog-tab").getAttribute("aria-current") === "page" &&
+      document.querySelector('#integration-links [data-hub-target="catalog"]').getAttribute("aria-current") === "page"`),
+    "catalog from the sidebar link");
+    await waitFor(() => evaluate(`document.querySelector("#hub-catalog .catalog-item")`), "hub catalog entries");
+    assert.ok(await evaluate(`(() => {
+      const tools = document.querySelector("#hub-catalog .catalog-tools");
+      const list = document.querySelector("#hub-catalog .catalog-list");
+      if (!tools || !list) return false;
+      const toolbar = tools.getBoundingClientRect();
+      const results = list.getBoundingClientRect();
+      return Boolean(tools.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+        toolbar.bottom <= results.top + 1 &&
+        Boolean(tools.querySelector(".catalog-search")) && Boolean(tools.querySelector(".catalog-tabs"));
+    })()`), "hub catalog toolbar above its results");
+    const hubEntries = () => evaluate(`document.querySelectorAll("#hub-catalog .catalog-item").length`);
+    const hubTotal = await hubEntries();
+    assert.ok(hubTotal > 1);
+    await evaluate(`(() => {
+      const search = document.querySelector("#hub-catalog .catalog-search");
+      search.value = "deepseek";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(async () => (await hubEntries()) === 1, "hub catalog search");
+    assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-item").dataset.catalogEntry`), "model.deepseek-chat");
+    assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-count").textContent`), "1 entry");
+    await evaluate(`(() => {
+      const search = document.querySelector("#hub-catalog .catalog-search");
+      search.value = "";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(async () => (await hubEntries()) === hubTotal, "hub catalog search cleared");
+
+    // The toolbar and the sidebar links wrap instead of overflowing a narrow window.
+    const wideWidth = await evaluate("innerWidth");
+    await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 700, deviceScaleFactor: 1, mobile: false });
+    await waitFor(() => evaluate("innerWidth === 480"), "narrow hub");
+    assert.ok(await evaluate(`(() => {
+      const tools = document.querySelector("#hub-catalog .catalog-tools");
+      const list = document.querySelector("#hub-catalog .catalog-list");
+      return tools.scrollWidth <= tools.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1 &&
+        tools.getBoundingClientRect().bottom <= list.getBoundingClientRect().top + 1;
+    })()`), "hub catalog fits 480px");
+    await evaluate(`if (!document.querySelector("#sidebar").classList.contains("open")) document.querySelector("#menu").click();
+      if (document.querySelector("#integration-links").hidden) document.querySelector("#integrations-toggle").click();`);
+    await waitFor(() => evaluate(`document.querySelector("#sidebar").classList.contains("open") &&
+      document.querySelector("#integration-links").getClientRects().length > 0`), "narrow sidebar links");
+    assert.ok(await evaluate(`(() => {
+      const links = document.querySelector("#integration-links");
+      return links.scrollWidth <= links.clientWidth + 1;
+    })()`), "integration links fit the narrow sidebar");
+    await evaluate(`document.querySelector("#sidebar-scrim").click()`);
+    await send("Emulation.clearDeviceMetricsOverride");
+    await waitFor(() => evaluate(`innerWidth === ${wideWidth}`), "restored window");
     for (const view of ["mcp", "skills", "hooks", "plugins"]) {
       await evaluate(`document.querySelector('#sidebar [data-view="integrations"]').click();
         document.querySelector('#integration-hub [data-view="${view}"]').click()`);
@@ -4717,10 +4805,9 @@ test("Memory Drafts preserve conflicts, create only confirmed notes and separate
   await until('q("#draft-count").textContent==="3" && card("Old")');
   assert.ok(await evaluate('!q("#draft-body details")'), "Accepted and Dismissed stay hidden until they hold a draft");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.id)'),
-    ["tab-files", "tab-diffs", "tab-review", "tab-browser", "tab-artifacts", "tab-sidechat", "tab-drafts", "tab-details"]);
-  assert.ok(await evaluate(`q("#workbench").offsetWidth < 620 &&
-    new Set([...document.querySelectorAll("#workbench [role=tab]")].map(tab=>tab.offsetTop)).size===2`),
-    "tabs use two rows in a dock below 620 px");
+    ["tab-files", "tab-diffs", "tab-review", "tab-details", "tab-drafts", "tab-artifacts", "tab-browser", "tab-sidechat"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench [role=tab]:not([hidden])")].map(tab=>tab.id)'),
+    ["tab-details", "tab-drafts", "tab-artifacts"]);
   assert.ok(await evaluate('card("Old").querySelector(".primary").disabled && card("Old").innerText.includes("previous folder")'));
   assert.equal(await evaluate('card("Tests").querySelector("strong").textContent'), "Remember");
   await evaluate('card("Tests").querySelector(".primary").click();q("#dialog textarea").value="Edited";q("#confirm").click()');
@@ -5181,21 +5268,26 @@ test("compact workbench keeps all eight named tabs, keyboard resizing and reduce
   assert.equal(await evaluate('q("#workbench").offsetWidth'), 464);
   await evaluate('q("#tab-files").focus()');
   await key("End");
-  assert.ok(await evaluate(`document.activeElement === q("#tab-details[aria-selected=true]") &&
-    getComputedStyle(q("#tab-details")).boxShadow.includes("inset") &&
-    getComputedStyle(q("#tab-details")).transitionDuration === "0s" &&
+  assert.ok(await evaluate(`document.activeElement === q("#tab-review[aria-selected=true]") &&
+    getComputedStyle(q("#tab-review")).boxShadow.includes("inset") &&
+    getComputedStyle(q("#tab-review")).transitionDuration === "0s" &&
     getComputedStyle(q(".browser-agent-dot")).animationName === "none"`));
+  await evaluate('q("[data-section=Context]").click(); q("#tab-artifacts").click(); q("[data-section=Work]").click()');
+  assert.equal(await evaluate('q("#workbench").dataset.selected'), "review");
+  await evaluate('q("[data-section=Context]").click()');
+  assert.equal(await evaluate('q("#workbench").dataset.selected'), "artifacts");
   for (const width of [320, 390, 720, 1550]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 650, deviceScaleFactor: 1, mobile: false });
     if (width === 1550) { await evaluate('q("#workbench-splitter").focus()'); await key("End"); }
     assert.ok(await evaluate(`(() => {
       const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
       const list = q("#workbench [role=tablist]");
-      const overflowing = list.scrollWidth > list.clientWidth + 1;
-      return tabs.length === 8 &&
+      const visible = tabs.filter(tab => !tab.hidden);
+      return tabs.length === 8 && visible.length === 3 &&
         new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 8 &&
-        tabs.every(tab => tab.ariaLabel === tab.title && tab.offsetWidth >= 24 && tab.querySelector("svg").getBoundingClientRect().width >= 16 &&
-          (overflowing || tab.getBoundingClientRect().right <= q("#workbench-close").getBoundingClientRect().left)) &&
+        tabs.every(tab => tab.ariaLabel === tab.title) &&
+        visible.every(tab => tab.offsetWidth >= 24 && tab.scrollWidth <= tab.clientWidth + 1) &&
+        list.scrollWidth <= list.clientWidth + 1 &&
         q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;
     })()`), "all tabs at " + width);
   }
@@ -6176,7 +6268,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
     if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
         !button.checkVisibility({ visibilityProperty: true })) return false;
     const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
-    return overflowing && button.dataset.overflow === String(overflowing) && button.classList.contains("overflowing");
+    return !overflowing && button.dataset.overflow === "false" && !button.classList.contains("overflowing");
   })()`);
   assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
   await evaluate('q("#workbench-overflow").click()');
@@ -6184,7 +6276,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await waitFor(() => evaluate('document.activeElement === q("#workbench-tabs button")'), "tab menu initial focus");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["files", "diffs", "review", "browser", "artifacts", "sidechat", "drafts", "details"]);
+    ["files", "diffs", "review", "details", "drafts", "artifacts", "browser", "sidechat"]);
   await evaluate('q("#workbench-tabs [data-pin=diffs]").click()');
   await until('q("#tab-diffs").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-diffs"');
   await waitFor(() => evaluate('document.activeElement?.dataset.pin === "diffs" && q("#workbench-tabs [data-pin=diffs]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=diffs]").ariaLabel === "Pin Diffs" && q("#workbench-tabs [data-pin=diffs]").title === "Pin Diffs"'), "pin control keeps focus and pressed state");
@@ -6206,7 +6298,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
     if (!q("#workbench").checkVisibility({ visibilityProperty: true }) ||
         !button || !button.checkVisibility({ visibilityProperty: true })) return false;
     const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
-    return overflowing && button.dataset.overflow === String(overflowing) && button.classList.contains("overflowing");
+    return !overflowing && button.dataset.overflow === "false" && !button.classList.contains("overflowing");
   })()`);
   assert.equal(await evaluate('q("#workbench-tabs").matches(":popover-open")'), false);
   await evaluate('q("#workbench-overflow").click()');
@@ -6214,8 +6306,8 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=diffs]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Diffs", "Pin Diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat", "diffs"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["diffs", "files", "review", "browser", "artifacts", "sidechat", "drafts", "details"]);
-  assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "true");
+    ["diffs", "files", "review", "details", "drafts", "artifacts", "browser", "sidechat"]);
+  assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "false");
 });
 
 test("foreign chat deep links are rejected without writing view state or hash", threadBrowser, async t => {

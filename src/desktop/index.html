@@ -175,7 +175,11 @@
         <button id="new" class="new" type="button" aria-label="New chat" title="New chat (Ctrl+N)" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-new-chat"></use></svg></button>
       </div>
       <nav class="workspace-integrations" aria-label="Integrations">
-        <button id="integrations-open" title="Integrations" aria-label="Integrations" type="button" data-view="integrations"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Integrations</span><i id="integration-status" role="img" aria-label="Loading integration status"></i></button>
+        <div class="integration-row">
+          <button id="integrations-open" title="Integrations" aria-label="Integrations" type="button" data-view="integrations"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-plugin"></use></svg></span><span>Integrations</span><i id="integration-status" role="img" aria-label="Loading integration status"></i></button>
+          <button type="button" class="icon" id="integrations-toggle" aria-label="Toggle integration links" title="Toggle integration links" aria-expanded="false" aria-controls="integration-links"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
+        </div>
+        <div id="integration-links" hidden></div>
       </nav>
       <div class="sidebar-body" role="region" aria-label="Project navigation and conversations" tabindex="0">
         <div class="history">
@@ -937,15 +941,20 @@ SOFTWARE.</pre>
       <button type="button" class="icon" id="workbench-collapse" title="Collapse workbench" aria-label="Collapse workbench"><svg class="icon-svg" aria-hidden="true"><use href="#i-right"></use></svg></button>
       <div class="wb-top">
         <button type="button" class="quiet-button" id="workbench-back"><svg class="icon-svg" aria-hidden="true"><use href="#i-left"></use></svg>Back to chat</button>
+        <div id="workbench-groups" role="group" aria-label="Workbench groups">
+          <button type="button" class="quiet-button" data-section="Work">Work</button>
+          <button type="button" class="quiet-button" data-section="Context">Context</button>
+          <button type="button" class="quiet-button" data-section="Tools">Tools</button>
+        </div>
         <div role="tablist" aria-label="Workbench">
           <button role="tab" data-group="Work" id="tab-files" aria-controls="panel-files" aria-selected="true" tabindex="0" aria-label="Files" title="Files"><svg class="icon-svg" aria-hidden="true"><use href="#i-folder"></use><use class="active-icon" href="#i-folder-active"></use></svg><span class="tab-label">Files</span></button>
           <button role="tab" data-group="Work" id="tab-diffs" aria-controls="panel-diffs" aria-selected="false" tabindex="-1" aria-label="Diffs" title="Diffs"><svg class="icon-svg" aria-hidden="true"><use href="#i-diff"></use></svg><span class="tab-label">Diffs</span></button>
           <button role="tab" data-group="Work" id="tab-review" aria-controls="panel-review" aria-selected="false" tabindex="-1" aria-label="AI Review" title="AI Review"><svg class="icon-svg" aria-hidden="true"><use href="#i-review"></use></svg><span class="tab-label">AI Review</span></button>
-          <button role="tab" data-group="Think" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1" aria-label="Browser" title="Browser"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg><span class="tab-label">Browser</span></button>
-          <button role="tab" data-group="Think" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span></button>
-          <button role="tab" data-group="Context" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1" aria-label="Sidechat" title="Sidechat"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span class="tab-label">Sidechat</span></button>
+          <button role="tab" data-group="Context" id="tab-details" aria-controls="activity-panel" aria-selected="false" tabindex="-1" aria-label="Chat Details" title="Chat Details"><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg><span class="tab-label">Chat Details</span></button>
           <button role="tab" data-group="Context" id="tab-drafts" aria-describedby="draft-count" aria-controls="panel-drafts" aria-selected="false" tabindex="-1" aria-label="Memory Drafts" title="Memory Drafts"><svg class="icon-svg" aria-hidden="true"><use href="#i-drafts"></use></svg><span class="tab-label">Memory Drafts</span><span id="draft-count"></span></button>
-          <button role="tab" data-group="Context" id="tab-details" aria-controls="activity-panel" aria-selected="false" tabindex="-1" aria-label="Details" title="Details"><svg class="icon-svg" aria-hidden="true"><use href="#i-details"></use></svg><span class="tab-label">Details</span></button>
+          <button role="tab" data-group="Context" id="tab-artifacts" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" aria-label="Artifacts" title="Artifacts"><svg class="icon-svg" aria-hidden="true"><use href="#i-artifacts"></use></svg><span class="tab-label">Artifacts</span></button>
+          <button role="tab" data-group="Tools" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1" aria-label="Browser" title="Browser"><svg class="icon-svg" aria-hidden="true"><use href="#i-globe"></use></svg><span class="tab-label">Browser</span></button>
+          <button role="tab" data-group="Tools" id="tab-sidechat" aria-controls="panel-sidechat" aria-selected="false" tabindex="-1" aria-label="Side Chat" title="Side Chat"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span class="tab-label">Side Chat</span></button>
         </div>
         <button type="button" class="icon" id="workbench-overflow" title="All tabs, recent tabs and pins" aria-label="Manage workbench tabs" aria-expanded="false" aria-controls="workbench-tabs" popovertarget="workbench-tabs"><svg class="icon-svg" aria-hidden="true"><use href="#i-kebab"></use></svg></button>
         <div id="workbench-tabs" popover role="group" aria-label="Workbench tabs"></div>

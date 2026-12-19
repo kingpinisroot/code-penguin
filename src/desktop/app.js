@@ -776,7 +776,7 @@ function show(name, { push = true, cancelRestore = true } = {}) {
     else nav.removeAttribute("aria-current");
   }
   $("integration-hub").hidden = !hubViews.has(name);
-  if (hubViews.has(name)) showHubCatalog(false);
+  showHubCatalog(false);
   $("back-to-chat").hidden = name === "chat";
   syncNextRunNote();
   updateRoute(push && (changed || name === "chat"));
@@ -4120,7 +4120,26 @@ function applyHubFilter(view) {
   if (within) (host.querySelector(`[data-hub-filter="${focused}"]`) ?? host.querySelector('[aria-pressed="true"]'))?.focus();
 }
 
+const integrationToggle = $("integrations-toggle");
+const integrationLinks = $("integration-links");
+integrationToggle.onclick = () => {
+  integrationLinks.hidden = !integrationLinks.hidden;
+  integrationToggle.ariaExpanded = String(!integrationLinks.hidden);
+};
+for (const tab of $("integration-hub").querySelectorAll("nav button")) {
+  const link = button(tab.textContent.trim(), () => tab.click(), "quiet-button");
+  link.dataset.hubTarget = tab.dataset.view ?? "catalog";
+  integrationLinks.append(link);
+}
+
 function showHubCatalog(open) {
+  $("integrations-title").textContent = open ? "Catalog" : "Integrations";
+  $("integrations-title").nextElementSibling.hidden = open;
+  const target = open ? "catalog" : state.view;
+  for (const link of integrationLinks.children) {
+    if (link.dataset.hubTarget === target) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
   $("hub-overview").hidden = open;
   $("hub-catalog").hidden = !open;
   const overview = $("integration-hub").querySelector('[data-view="integrations"]');

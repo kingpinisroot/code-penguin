@@ -39,6 +39,14 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   const notifications = document.querySelector(".notifications");
   const tabs = [...panel.querySelectorAll('.wb-top [role="tab"]')];
   const tabList = tabs[0].parentElement;
+  const groups = [...$("workbench-groups").children];
+  const sectionOf = name => $("tab-" + name).dataset.group;
+  for (const group of groups) {
+    group.onclick = () => {
+      const match = name => sectionOf(name) === group.dataset.section;
+      if (!match(active)) activate(recent.find(match) ?? names.find(match));
+    };
+  }
   const tabMenu = $("workbench-tabs");
   const overflowButton = $("workbench-overflow");
   const names = tabs.map(tab => tab.id.slice(4));
@@ -52,20 +60,14 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   }
   function syncOverflow() {
     if (!overflowButton) return;
-    // All tabs stay in the DOM and focus order; the menu and the
-    // horizontal tab scroller cover the narrow widths where labels collapse.
     const overflowing = tabList.scrollWidth > tabList.clientWidth + 1;
     overflowButton.classList.toggle("overflowing", overflowing);
     overflowButton.dataset.overflow = String(overflowing);
   }
   function arrangeTabs() {
-    // Keep every tab in the focus order, even when only the icons fit.
-    let group;
     for (const name of [...pinned, ...names.filter(name => !pinned.includes(name))]) {
       const tab = $("tab-" + name);
       tab.classList.toggle("pinned", pinned.includes(name));
-      tab.toggleAttribute("data-group-start", group !== tab.dataset.group);
-      group = tab.dataset.group;
       tabList.append(tab);
     }
     syncOverflow();
@@ -361,7 +363,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     if (name === "details") splitRequested = false;
     if (name === browserTab) markBrowserPending(false);
     active = name;
-    recent = [name, ...recent.filter(item => item !== name)].slice(0, 4);
+    recent = [name, ...recent.filter(item => item !== name)].slice(0, names.length);
     rememberTabs();
     if (fullscreen && name !== browserTab) setBrowserFullscreen(false);
     stageWidth.resize();
@@ -414,9 +416,9 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   tabs.forEach(tab => {
     tab.onclick = () => activate(tab.id.slice(4));
     tab.onkeydown = (event) => {
-      const ordered = [...tabList.children];
+      const ordered = [...tabList.children].filter(item => !item.hidden);
       const index = ordered.indexOf(tab);
-      const count = tabs.length;
+      const count = ordered.length;
       const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key];
       if (next === undefined) return;
       event.preventDefault();
@@ -442,7 +444,10 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     $("details-split").textContent = split ? "Unsplit" : "Split";
     $("details-back").hidden = split || openedForDetails;
     if (panel.hidden) return;
+    const section = sectionOf(selected);
+    for (const group of groups) group.ariaPressed = String(group.dataset.section === section);
     for (const tab of tabs) {
+      tab.hidden = tab.dataset.group !== section;
       const current = tab.id === "tab-" + selected;
       tab.ariaSelected = String(current);
       tab.tabIndex = current ? 0 : -1;

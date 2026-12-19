@@ -1708,6 +1708,7 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
   const working = new Set();
   const results = new Map();
   const keyOf = entry => entry.kind + "." + entry.id;
+  const kindIcon = { theme: "interface", model: "models", mcp: "mcp", plugin: "plugin", skill: "skills" };
 
   const views = [...hosts].map((host, index) => {
     // Setting IDs are unique, so only the Settings page carries them.
@@ -1726,16 +1727,29 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
       search.dataset.settingId = "catalog.search";
       search.dataset.settingFocus = "";
     }
-    const tools = el("div", undefined, "catalog-tools");
-    tools.append(tabs, search);
+    const searchField = el("div", undefined, "catalog-search-field");
+    searchField.append(icon("search"), search);
     const panel = el("div", undefined, "catalog-list");
     panel.id = prefix + "-list";
     panel.setAttribute("role", "tabpanel");
-    const count = el("p", "", "sr-only");
+    const count = el("p", "", "catalog-count");
     count.setAttribute("role", "status");
-    const more = el("div", undefined, "catalog-sources");
-    more.append(...sources());
-    host.replaceChildren(tools, count, panel, el("h3", "More sources"), more);
+    const filters = el("div", undefined, "catalog-filters");
+    filters.append(tabs, count);
+    const tools = el("div", undefined, "catalog-tools");
+    tools.append(searchField, filters);
+    host.replaceChildren(tools, panel);
+    const available = sources?.().filter(Boolean) ?? [];
+    if (available.length) {
+      const more = el("section", undefined, "catalog-more");
+      const title = el("h3", "More sources");
+      title.id = prefix + "-sources";
+      more.setAttribute("aria-labelledby", title.id);
+      const list = el("div", undefined, "catalog-sources");
+      list.append(...available);
+      more.append(title, list);
+      host.append(more);
+    }
     Object.assign(view, { host, prefix, tabs, search, panel, count });
     search.oninput = () => { view.query = search.value; render(view); };
     tabs.onkeydown = event => {
@@ -1769,7 +1783,9 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
       tile.style.setProperty("--tile-ink", entry.theme.seeds.accent);
     }
     const heading = el("div", undefined, "catalog-item-title");
-    heading.append(el("h3", entry.name), el("small", [entryKind[entry.kind], entry.author, "v" + entry.version].filter(Boolean).join(" · ")));
+    const meta = el("small", [entryKind[entry.kind], entry.author, "v" + entry.version].filter(Boolean).join(" · "));
+    meta.prepend(icon(kindIcon[entry.kind]));
+    heading.append(el("h3", entry.name), meta);
     const header = el("header");
     header.append(tile, heading);
     if (entry.installed) {
@@ -1794,7 +1810,7 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
     }
     const footer = el("footer");
     footer.append(act, ...(entry.requiresNetwork && !entry.installed ? [el("small", "Downloads the plugin’s repository", "muted")] : []));
-    node.append(header, el("p", entry.description), footer);
+    node.append(header, el("p", entry.description, "catalog-description"), footer);
     if (result) {
       const line = el("p", result.text, "catalog-result");
       line.dataset.state = result.state;
