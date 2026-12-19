@@ -134,7 +134,7 @@ export function mountAIReview(ui) {
       Object.entries(record.rejected.reasons).map(([reason, count]) => `${words(reason)} (${count})`).join(", ")));
     results.append(coverage(record));
     if (record.coverage === "partial") results.append(note("Partial coverage · Some changes were skipped or truncated."));
-    for (const f of record.findings) results.append(findingCard(ui, f, stale ? null : changes.files.get(f.path), stale ? null : draft));
+    for (const f of record.findings) results.append(findingCard(ui, f, stale ? null : changes.files.get(f.path), stale ? null : draft, ui.openFinding));
   }
   function draft(finding) {
     if (locked || running || loading || dirty) return;

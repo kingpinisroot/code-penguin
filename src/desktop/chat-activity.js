@@ -146,7 +146,7 @@ function currentAction(row) {
 // responses. Plugin markers, approvals and a response without text do not end it.
 export function openActivity(block, el, icon, before) {
   let last = before ? before.previousElementSibling : block.lastElementChild;
-  while (last?.matches(".plugin-inclusions, #approval, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
+  while (last?.matches(".plugin-inclusions, .document-cards, #approval, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
   if (last?.classList.contains("tool-group")) return last;
   const group = el("details", undefined, "tool-group");
   const heading = el("summary");
@@ -167,6 +167,27 @@ export function appendActivity(block, row, el, icon, open = false) {
   group.append(row);
   refreshActivity(row, el, icon);
   return group;
+}
+
+// Documents stay reachable while the activity that wrote them is collapsed.
+// A turn shows each document once, at its latest change.
+export function placeDocument(row, id, card) {
+  const group = row.closest(".tool-group");
+  if (!group) return;
+  let last = group;
+  while (last.nextElementSibling?.matches(".plugin-inclusions")) last = last.nextElementSibling;
+  let list = last.nextElementSibling;
+  if (!list?.matches(".document-cards")) {
+    list = group.ownerDocument.createElement("div");
+    list.className = "document-cards";
+    last.after(list);
+  }
+  card.dataset.documentId = id;
+  const previous = [...(group.closest(".chat-turn") ?? list).querySelectorAll(".document-card")]
+    .find(item => item.dataset.documentId === id);
+  if (previous?.parentElement === list) return previous.replaceWith(card);
+  previous?.remove();
+  list.append(card);
 }
 
 export function appendReasoning(group, details) {

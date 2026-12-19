@@ -3,6 +3,7 @@ import { mountDocuments } from "./workbench-documents.js";
 import { screenshotReasons } from "./chat-turns.js";
 import { mountSidechat } from "./workbench-sidechat.js";
 import { quickOpen, watchWorkspace } from "./workbench-live.js";
+import { patchExcerpt } from "./review-findings.js";
 import { mountAIReview } from "./workbench-ai-review.js";
 import { reviewViews } from "./workbench-review.js";
 import dart from "highlight.js/lib/languages/dart";
@@ -198,7 +199,12 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   });
   const review = reviewViews({ el, button, patch, loadInto, openFile });
   const ai = mountAIReview({ $, el, button, request, chat, projectId: () => project?.id,
-    visible: () => !panel.hidden && active === "review", close: () => setOpen(false) });
+    visible: () => !panel.hidden && active === "review", close: () => setOpen(false),
+    openFinding(finding) {
+      reveal("diffs");
+      views.diffs.navigate({ kind: "diff", path: finding.path, staged: finding.diff === "staged", finding });
+      $("diffs-expand").focus({ preventScroll: true });
+    } });
   function reveal(name) {
     active = name;
     setOpen(true);
@@ -584,7 +590,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
         for (const part of view.patches) snapshot.append(patch(part));
         content.append(snapshot);
       } else if (kind === "diff") {
-        void loadInto(content, "git/diff", { path, staged }, patch);
+        void loadInto(content, "git/diff", { path, staged }, data => patch(data, view.finding));
       } else if (kind !== "file") {
         review.page(content, view, navigate);
       } else if (/\.pdf$/i.test(path)) {
@@ -751,6 +757,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       if (!current) return;
       if (current.kind === "file" && !all && !event.paths?.includes(current.path)) return;
       if (current.kind === "log" && workspace && !all) return;
+      // The lines of a finding belong to the diff it was opened from.
+      delete current.finding;
       if (current.kind === "changes") current.scroll = content.querySelector(".wb-review")?.scrollTop ?? current.scroll;
       navigate(current);
     }
@@ -775,7 +783,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     return fragment;
   }
 
-  function patch({ patch, staged, additions, deletions, binary, truncated, limits, label }) {
+  function patch({ patch, staged, additions, deletions, binary, truncated, limits, label }, finding) {
     const fragment = document.createDocumentFragment();
     const meta = el("div", label ?? (staged ? "Staged" : "Working tree"), "wb-meta");
     if (binary) meta.append(" · Binary file");
@@ -803,6 +811,9 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
         : line.startsWith("+") ? "wb-plus" : line.startsWith("-") ? "wb-minus" : "";
       pre.append(el("span", line, style));
     }
+    const marked = finding ? patchExcerpt(patch, finding).filter(row => row.hit).map(row => pre.children[row.index]) : [];
+    for (const line of marked) line.classList.add("wb-target");
+    if (marked.length) requestAnimationFrame(() => marked[0].scrollIntoView({ block: "center" }));
     fragment.append(pre);
     return fragment;
   }

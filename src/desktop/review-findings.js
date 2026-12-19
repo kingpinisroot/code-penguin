@@ -3,7 +3,7 @@
 export function patchExcerpt(patch, finding) {
   let old, next, columns;
   const rows = [];
-  for (const text of patch.split("\n")) {
+  for (const [index, text] of patch.split("\n").entries()) {
     const header = /^(@@@?) -(\d+)(?:,\d+)?(?: -\d+(?:,\d+)?)? \+(\d+)(?:,\d+)? @@@?/.exec(text);
     if (header) {
       if (rows.some(row => row.hit)) break;
@@ -19,7 +19,7 @@ export function patchExcerpt(patch, finding) {
     const before = columns === 1 && prefix !== "+" ? old++ : null;
     const after = prefix.includes("-") ? null : next++;
     const number = finding.side === "old" ? before : after;
-    rows.push({ text, number, hit: number !== null && number >= finding.startLine && number <= finding.endLine });
+    rows.push({ index, text, number, hit: number !== null && number >= finding.startLine && number <= finding.endLine });
   }
   const first = rows.findIndex(row => row.hit);
   const last = rows.findLastIndex(row => row.hit);
@@ -40,7 +40,7 @@ export function fixPrompt(f) {
   ].join("\n");
 }
 
-export function findingCard({ el, button }, finding, file, fix) {
+export function findingCard({ el, button }, finding, file, fix, open) {
   const card = el("article", undefined, "review-finding");
   const bar = el("div", undefined, "review-badges");
   const severity = el("strong", finding.severity);
@@ -48,8 +48,15 @@ export function findingCard({ el, button }, finding, file, fix) {
   bar.append(severity);
   if (finding.cwe) bar.append(el("small", finding.cwe));
   if (finding.redacted) bar.append(el("small", "Redacted"));
-  card.append(bar, el("h3", finding.title), el("code", location(finding)));
   const patch = file?.[finding.diff]?.patch;
+  let place = el("code", location(finding));
+  if (patch && open) {
+    const link = button("", () => open(finding), "review-location");
+    link.title = "Show in Diffs";
+    link.append(place);
+    place = link;
+  }
+  card.append(bar, el("h3", finding.title), place);
   if (patch) {
     const rows = patchExcerpt(patch, finding);
     if (rows.length) {

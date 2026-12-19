@@ -578,10 +578,10 @@ function mountReviews(options, history, layout) {
     async function load() {
       if (!details.open || body.childElementCount) return;
       body.textContent = "Loading diff…";
-      try { body.replaceChildren(...(await parts()).map(patch)); }
+      try { body.replaceChildren(...(await parts()).map(part => patch(part))); }
       catch (error) {
         body.replaceChildren(el("p", error.message, "danger"), button("Retry", () => { body.replaceChildren(); void load(); }, "wb-action"),
-          ...(file.parts ? diffParts(file, []).map(patch) : []));
+          ...(file.parts ? diffParts(file, []).map(part => patch(part)) : []));
       }
     }
     details.addEventListener("toggle", load);
@@ -749,6 +749,8 @@ function mountReviews(options, history, layout) {
       const reverted = [...files.keys()].filter(path => sources(path).length &&
         sources(path).every(item => undone.has(keyOf(item.id, path)))).length;
       label.textContent = [...parts, reverted && reverted + " undone", duration].filter(Boolean).join(" · ");
+      // One activity line already says all of this. The receipt adds changed files and totals over several lines.
+      summary.hidden = !files.size && section.querySelectorAll(".tool-group").length === 1;
       if (!files.size) return;
       review.replaceChildren(el("strong", "Changed files"),
         ...[...files.values()].map(file => turnFile(file, sources(file.path), scope, start)));

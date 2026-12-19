@@ -1909,7 +1909,10 @@ async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
   const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const { send, evaluate } = await browserPage(t, join(root, "browser"));
-  const until = expression => waitFor(() => evaluate(expression), expression);
+  // A navigation drops the query in flight. The next one reads the new page.
+  const until = expression => waitFor(() => evaluate(expression).catch(error => {
+    if (error.message !== "Inspected target navigated or closed") throw error;
+  }), expression);
   if (initScript) {
     await send("Page.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
@@ -1931,7 +1934,16 @@ async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
     await evaluate('q("#confirm").click()');
     await until('!q("#dialog").open');
   }
-  return { root, workspace, home, url, send, evaluate, until, browse, submit };
+  // Page.reload resolves before the old document is gone. A marker on the old
+  // window tells the two apart, then the condition waits for the app itself.
+  async function reload(ready = 'q("#new")?.disabled === false') {
+    await evaluate("window.__penguinReloading = true");
+    await send("Page.reload");
+    await until(`window.__penguinReloading === undefined && document.readyState === "complete"`);
+    await evaluate("window.q = s => document.querySelector(s); void 0");
+    await until(ready);
+  }
+  return { root, workspace, home, url, send, evaluate, until, reload, browse, submit };
 }
 
 function desktopApi(url) {
@@ -3064,7 +3076,7 @@ test("send action verbs and modifier keys choose Send, Queue, Steer and after-ru
         emitRun("message", { role: "user", content: "Hold the run" });
       } }));
     };`);
-  await until('q("#breadcrumb").textContent === "Steering verbs" && !q("#runtime").disabled');
+  await until('q("#breadcrumb").textContent === "Steering verbs" && !q("#runtime").disabled && q("#effort-choices").ariaBusy === "false"');
   assert.equal(await evaluate('q("#send-label").textContent'), "Send");
   assert.equal(await evaluate('q("#send").getAttribute("aria-keyshortcuts")'), "Enter");
   assert.equal(await evaluate('q("#send-hint").innerText'), "Enter to send · / for commands");
@@ -3114,7 +3126,7 @@ test("optimistic sends become failure cards that retry, edit, discard and protec
         window.closeRun = () => controller.close();
       } }));
     };`);
-  await until('q("#breadcrumb").textContent === "Delivery" && !q("#runtime").disabled');
+  await until('q("#breadcrumb").textContent === "Delivery" && !q("#runtime").disabled && q("#effort-choices").ariaBusy === "false"');
   const send = text => evaluate(`q("#prompt").value = ${JSON.stringify(text)};
     q("#prompt").dispatchEvent(new Event("input")); q("#composer").requestSubmit()`);
 
@@ -4894,14 +4906,62 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
   await evaluate('q("#cancel").click();action("#artifact-body","All artifacts")');
   await until('q(".document-row")');
   await evaluate('q("#prompt").value="Make code";q("#composer").requestSubmit()');
-  await until('q(".artifact-code") && q(".tool-label button")');
+  await until('q(".artifact-code") && q(".document-card button")');
   await evaluate('change(2);change(3,"other")');
   await until('q("#artifact-body").innerText.includes("Revision 2")');
   assert.equal(await evaluate('q(".artifact-code").textContent'), "<script>unsafe</script> 2");
   assert.equal(await evaluate('q("#artifact-body .code-language").textContent'), "TypeScript");
-  await evaluate('q(".tool-group > summary").click()');
-  assert.match(await evaluate('q(".tool-label").innerText'), /Updated artifact Sample.*Open/);
+  // The document stays reachable below the collapsed activity, once per turn.
+  assert.ok(await evaluate('!q(".tool-group").open && q(".document-card").checkVisibility() && document.querySelectorAll(".document-card").length===1'));
+  assert.match(await evaluate('q(".document-card").innerText'), /Sample[\s\S]*Artifact updated[\s\S]*Open/);
+  assert.match(await evaluate('q(".tool-label").textContent'), /^Updated artifact Sample$/);
+  await evaluate('action("#artifact-body","All artifacts")');
+  await until('q(".document-row")');
+  await evaluate('q(".document-card button").click()');
+  assert.equal(await evaluate('q("#tab-artifacts").ariaSelected'), "true");
   await evaluate('finish()');
+});
+
+test("saved document cards stay visible, keep their titles and open the right proposal", threadBrowser, async t => {
+  const titles = ["Run tests before release", "Use conventional commits", "Keep UI text English"];
+  const projects = [];
+  const { evaluate, until } = await threadPage(t, async (create, { home, workspace }) => {
+    projects.push({ id: "alpha", name: "Alpha", workspace, sources: [] });
+    const chat = await create("Documents");
+    const artifact = await new ArtifactStore(home).create(chat.id, { title: "Release plan", content: "# Release plan", format: "markdown" },
+      { kind: "agent", runId: "r", toolCallId: "a" });
+    const store = new MemoryDraftStore(home);
+    const drafts = [];
+    for (const title of titles) drafts.push((await store.propose("alpha", workspace, { title, reason: "Useful", content: title }, { sessionId: chat.id })).draft);
+    const save = (role, content, extra) => appendSessionEvent(chat, { type: role, role, content, ...extra });
+    await save("user", "Plan it");
+    await save("assistant", "", { tool_calls: [{ id: "a", name: "artifactWrite", args: { title: "Release plan" } },
+      { id: "b", name: "artifactWrite", args: { title: "Release plan" } },
+      { id: "m", name: "proposeMemory", args: { title: titles[2] } }] });
+    const result = { artifactId: artifact.id, title: artifact.title };
+    await save("tool", JSON.stringify({ ...result, action: "created" }), { tool_call_id: "a" });
+    await save("tool", JSON.stringify({ ...result, action: "unchanged" }), { tool_call_id: "b" });
+    await save("tool", JSON.stringify({ draftId: drafts[2].id, status: "pending" }), { tool_call_id: "m" });
+    await save("assistant", "Done.");
+  }, { get: () => ({ projects, activeProjectId: "alpha" }), save: async () => {}, key: async () => undefined, keyStorage: () => false });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".document-card").length === 2');
+  assert.ok(await evaluate('!q(".tool-group").open && [...document.querySelectorAll(".document-card")].every(card => card.checkVisibility())'));
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".document-card")].map(card => [card.querySelector("strong").textContent, card.querySelector("small").textContent, card.querySelector("button").ariaLabel])'),
+    [["Release plan", "Artifact unchanged", "Open Release plan"], [titles[2], "Suggested memory note", "Review " + titles[2]]]);
+  assert.ok(await evaluate('q(".turn-summary").hidden && !q(".turn-summary").checkVisibility()'), "one activity line needs no second receipt");
+  await evaluate('document.querySelectorAll(".document-card button")[0].click()');
+  await until('q("#tab-artifacts").ariaSelected === "true" && q("#artifact-body h2")?.textContent === "Release plan"');
+  await evaluate('window.review = () => document.querySelectorAll(".document-card button")[1].click(); review()');
+  await until('q("#tab-drafts").ariaSelected === "true" && q("#draft-body").scrollTop > 0');
+  assert.ok(await evaluate(`(() => {
+    const card = [...document.querySelectorAll("[data-draft]")].at(-1), view = q("#draft-body").getBoundingClientRect(), rect = card.getBoundingClientRect();
+    return card.querySelector("h3").textContent === ${JSON.stringify(titles[2])} && rect.top >= view.top - 1 && rect.top < view.bottom;
+  })()`));
+  await evaluate('[...document.querySelectorAll("[data-draft]")].at(-1).querySelector(".document-actions button:last-child").click()');
+  await until('q("#draft-count").textContent === "2"');
+  await evaluate("review()");
+  await until('q("#draft-status").textContent === "This proposal is no longer pending."');
 });
 
 test("Memory Drafts preserve conflicts, create only confirmed notes and separate dismissed and stale proposals", threadBrowser, async t => {
@@ -6520,7 +6580,7 @@ test("command palette groups fuzzy results, modes, keyboard navigation, recents 
 
 test("view state restores after reload and deep links cover chat, settings, workbench files and breadcrumbs", threadBrowser, async t => {
   const ids = {};
-  const { send, evaluate, until, url } = await threadPage(t, async (create, { workspace }) => {
+  const { evaluate, until, reload, url } = await threadPage(t, async (create, { workspace }) => {
     await mkdir(join(workspace, "src"), { recursive: true });
     await writeFile(join(workspace, "src", "hello-world.ts"), "export const hello = 'world';\n");
     const alpha = await create("Alpha chat");
@@ -6585,9 +6645,7 @@ test("view state restores after reload and deep links cover chat, settings, work
   }, "saved workbench view state");
 
   await evaluate('history.replaceState(null, "", location.pathname)');
-  await evaluate('window.beforeReload = true');
-  await send("Page.reload");
-  await until('!window.beforeReload && q("#new")?.disabled === false');
+  await reload();
   await until(`!q("#workbench").hidden && q("#tab-files").ariaSelected === "true" &&
     q(".wb-code")?.textContent.includes("export const hello") && q("#breadcrumb").textContent === "Alpha chat"`);
   await until('location.hash.includes("workbenchTab=files") && location.hash.includes("filePath=src%2Fhello-world.ts")');
@@ -6599,8 +6657,7 @@ test("view state restores after reload and deep links cover chat, settings, work
 
   await evaluate(`location.hash = "#settings?settingsSection=security&projectId=${projectId}"`);
   await until('!q("#settings").hidden && q(\'[data-settings="security"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="security"]\').hidden');
-  await send("Page.reload");
-  await until('q("#new")?.disabled === false');
+  await reload();
   await until('!q("#settings").hidden && q(\'[data-settings="security"]\').getAttribute("aria-current") === "true" && !q(\'[data-settings-panel="security"]\').hidden && q("#breadcrumb").textContent === "Security"');
   assert.equal(await evaluate('q("#breadcrumb-area").textContent'), "Settings");
 
@@ -6613,7 +6670,7 @@ test("view state restores after reload and deep links cover chat, settings, work
 });
 
 test("sidebar filters and recent searches persist while workbench tab pins, recents and overflow survive reload", threadBrowser, async t => {
-  const { send, evaluate, until, url } = await threadPage(t, async (create) => {
+  const { send, evaluate, until, reload, url } = await threadPage(t, async (create) => {
     const pinned = await create("Pinned chat");
     await updateThreadMetadata(pinned, { pinned: true });
     const unread = await create("Unread chat");
@@ -6670,8 +6727,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await until('q("#search").value === ""');
 
-  await send("Page.reload");
-  await until('q("#new")?.disabled === false');
+  await reload();
   await waitFor(async () => (await recentSearches()).join("|") === "Rollout|Deploy", "recent searches restored after reload");
 
   await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click()');
@@ -8599,4 +8655,100 @@ test("Theme Shelf and Catalog report missing and failed libraries and retry", th
   assert.match(await evaluate('q("[data-settings-panel=catalog] .state-panel").textContent'), /Could not load the catalog[\s\S]*Catalog failed/);
   await evaluate('window.__mock.catalog = 0; q("[data-settings-panel=catalog] .state-panel .state-action").click()');
   await until('q("[data-settings-panel=catalog] .catalog-item")');
+});
+
+test("Sidechat history survives a page reload", threadBrowser, async t => {
+  const provider = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the request */ }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      choices: [{ message: { content: "Remembered answer" }, finish_reason: "stop" }],
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  const { evaluate, until, reload } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1,
+      model: { name: "fixture", provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    await create("Reload sidechat");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-sidechat").click()');
+  await until('!q("#sidechat-input").disabled && q(".sc-empty")');
+  await evaluate(`q("#sidechat-input").value = "Remember this?";
+    q("#sidechat-input").dispatchEvent(new Event("input"));
+    q("#sidechat-send").click()`);
+  await until('q("#sidechat-history").innerText.includes("Remembered answer") && !q("#sidechat-input").disabled');
+  await reload('q(".session") && !q("#thread-picker-open").disabled');
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]") && q("#effort-choices").ariaBusy === "false"');
+  await evaluate('if (q("#workbench").hidden) q("#workbench-toggle").click(); q("#tab-sidechat").click()');
+  await until('q("#sidechat-history").innerText.includes("Remember this?") && q("#sidechat-history").innerText.includes("Remembered answer")');
+});
+
+test("Files view follows external renames and deletions and stops showing a deleted file", threadBrowser, async t => {
+  const { workspace, evaluate, until } = await threadPage(t, async (create, { workspace }) => {
+    await writeFile(join(workspace, "alpha.txt"), "alpha content\n");
+    await writeFile(join(workspace, "beta.txt"), "beta content\n");
+    await create("Files");
+  });
+  const row = name => `[...document.querySelectorAll("#panel-files .wb-row")].find(row => row.title === ${JSON.stringify(name)})`;
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-files").click()');
+  await until(`${row("alpha.txt")} && ${row("beta.txt")}`);
+  await evaluate(`${row("beta.txt")}.click()`);
+  await until('q("#panel-files .wb-content").textContent.includes("beta content")');
+  await rename(join(workspace, "alpha.txt"), join(workspace, "renamed.txt"));
+  await rm(join(workspace, "beta.txt"));
+  await until(`${row("renamed.txt")} && !${row("alpha.txt")} && !${row("beta.txt")}`);
+  await until('q("#panel-files .wb-content").textContent.includes("Could not load")');
+  assert.doesNotMatch(await evaluate('q("#panel-files .wb-content").textContent'), /beta content/);
+  await evaluate(`${row("renamed.txt")}.click()`);
+  await until('q("#panel-files .wb-content").textContent.includes("alpha content")');
+});
+
+test("a review finding opens its file and line in the workbench", threadBrowser, async t => {
+  const issue = { path: "app.js", diff: "unstaged", side: "new", startLine: 90, endLine: 91,
+    severity: "high", title: "Check input", scenario: "Unexpected input", suggestedFix: "Validate it." };
+  const provider = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the request */ }
+    const content = ["FINDING " + JSON.stringify(issue), 'REVIEW_COMPLETE {"summary":"Done."}'].join("\n");
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      choices: [{ message: { content }, finish_reason: "stop" }],
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  let file;
+  const { evaluate, until } = await threadPage(t, async (create, { workspace, home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1,
+      model: { provider: "openai-compatible", name: "test", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    file = join(workspace, "app.js");
+    await writeFile(file, "line\n".repeat(100));
+    execFileSync("git", ["add", "app.js"], { cwd: workspace });
+    await writeFile(file, "first\n" + "line\n".repeat(88) + "const value = 2;\ncheck(value);\n" + "line\n".repeat(10));
+    await create("Review navigation");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate('q("#workbench-toggle").click(); q("#tab-review").click()');
+  await until('!q("#review-run").disabled');
+  await evaluate('q("#review-run").click()');
+  await until('q(".review-location")');
+  assert.match(await evaluate('q(".review-finding code").textContent'), /app\.js · unstaged · new 90–91/);
+  await evaluate('q(".review-finding code").click()');
+  await until('q("#tab-diffs").ariaSelected === "true" && q("#panel-diffs .wb-target")');
+  assert.equal(await evaluate('q("#panel-diffs .wb-path").textContent'), "app.js");
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#panel-diffs .wb-target")].map(line => line.textContent)'),
+    ["+const value = 2;\n", "+check(value);\n"]);
+  await until(`(() => {
+    const view = q("#panel-diffs .wb-patch").getBoundingClientRect(), line = q("#panel-diffs .wb-target").getBoundingClientRect();
+    return line.top >= view.top && line.bottom <= view.bottom;
+  })()`);
+  await writeFile(file, "changed\n");
+  await until('q("#panel-diffs .wb-patch")?.textContent.includes("+changed") && !q("#panel-diffs .wb-target")');
 });

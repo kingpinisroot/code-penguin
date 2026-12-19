@@ -1,6 +1,6 @@
 import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
-import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperDetail, openActivity, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
+import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperDetail, openActivity, placeDocument, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
 import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
@@ -2226,7 +2226,8 @@ function toolActivity(call = {}) {
   const output = el("div", undefined, "tool-output");
   const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
   const badge = el("small", undefined, "tool-server");
-  let documentTitle;
+  // Draft results carry no title, so a saved call supplies it.
+  let documentTitle = documentTool && typeof call.args?.title === "string" ? call.args.title : undefined;
   let summary;
   let args = call.args;
   const fallback = bash ? "command" : /^browser/.test(name) ? "browser" : /mcp/i.test(name) ? "mcp"
@@ -2365,12 +2366,17 @@ function toolActivity(call = {}) {
     }
     if (!result?.artifactId && !result?.draftId) return;
     documentTitle = result.title || documentTitle;
-    const title = result.draftId ? "Suggested a memory note: " : result.action === "updated" ? "Updated artifact " : "Created artifact ";
-    const go = button(result.draftId ? "Review" : "Open", event => {
-      event.preventDefault();
-      workbench.docs.navigate(result.artifactId);
-    }, "quiet-button");
-    label.replaceChildren(label.title || title + (documentTitle || result.draftId || result.artifactId), " ", go);
+    const change = result.draftId ? undefined : ["updated", "unchanged"].includes(result.action) ? result.action : "created";
+    const title = result.draftId ? "Suggested a memory note: " : { updated: "Updated artifact ", unchanged: "Kept artifact ", created: "Created artifact " }[change];
+    const name = documentTitle || result.draftId || result.artifactId;
+    label.textContent = label.title || title + name;
+    const card = el("div", undefined, "document-card");
+    const text = el("div");
+    text.append(el("strong", name), el("small", result.draftId ? "Suggested memory note" : "Artifact " + change));
+    const go = button(result.draftId ? "Review" : "Open", () => workbench.docs.navigate(result.artifactId, result.draftId));
+    go.ariaLabel = go.textContent + " " + name;
+    card.append(icon(result.draftId ? "memory" : "artifacts"), text, go);
+    placeDocument(row, result.draftId || result.artifactId, card);
   }
   return { row, describe, bash, set, update, showStreams, documentResult, showCapture: screenshot && showCapture };
 }
@@ -3787,7 +3793,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     if (reattached && Number.isFinite(tool.proposedAt)) elapsed.dataset.startedAt = tool.proposedAt - clockOffset;
   }
   const latestBlock = $("messages").querySelector(":scope > .chat-turn:last-of-type > .message.assistant");
-  if (reattached && latestBlock?.lastElementChild.matches(".tool-group, .plugin-inclusions")) {
+  if (reattached && latestBlock?.lastElementChild.matches(".tool-group, .plugin-inclusions, .document-cards")) {
     const group = openActivity(latestBlock, el, icon);
     const since = Date.parse(previousTimestamp) - clockOffset;
     startActivity(group, "", Number.isFinite(since) ? since - (elapsedTime(group) ?? 0) : undefined);
