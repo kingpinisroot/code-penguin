@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activityTitle, conversationActivity, helperDetail } from "../../src/desktop/chat-activity.js";
+import { activityDisclosures, activityTitle, conversationActivity, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
 
 test("activity headings keep the first occurrence of each phrase", () => {
   assert.equal(activityTitle(["command", "web", "command", "mcp", "other"]), "Ran commands, searched the web, used tools");
@@ -58,4 +58,59 @@ test("helper details show the target, metrics and literal failure reason without
   assert.deepEqual(sections.map(item => item.text), ["Task", "Read", "Result", "Partial", "Error", agent.error]);
   assert.equal(sections.at(-1).cls, "danger");
   assert.deepEqual(helperDetail(el, { status: "completed" }, () => "").children[0].children, ["completed"]);
+});
+
+test("activity durations stay compact from milliseconds to minutes", () => {
+  assert.equal(formatDuration(0), "0 ms");
+  assert.equal(formatDuration(999), "999 ms");
+  assert.equal(formatDuration(1500), "1.5 s");
+  assert.equal(formatDuration(65_000), "1m 5s");
+  assert.equal(formatDuration(-1), "");
+  assert.equal(formatDuration(Number.NaN), "");
+});
+
+test("activity disclosures restore open state, focus and running timers per turn", () => {
+  const previous = globalThis.document;
+  const timer = (dataset, text = "") => ({ dataset: { ...dataset }, textContent: text });
+  const fake = (classes, { dataset = {}, open = false, turnId, callId, elapsed } = {}) => {
+    const summary = { focus() { globalThis.document.activeElement = summary; } };
+    const node = {
+      classList: Object.assign(classes.slice(), { contains: name => classes.includes(name) }),
+      dataset: { ...(callId ? { callId } : {}), ...dataset }, open, elapsed, firstElementChild: summary,
+      closest: selector => selector === ".chat-turn" ? { dataset: { turnId } }
+        : selector === "[data-call-id]" && callId ? { dataset: { callId } } : null,
+      querySelector: selector => selector === ".tool-elapsed" ? elapsed : null,
+    };
+    return { node, summary };
+  };
+  try {
+    globalThis.document = { activeElement: null };
+    const running = fake(["tool-status"], { turnId: "t1", callId: "c", open: true,
+      dataset: { lifecycle: "running" }, elapsed: timer({ startedAt: "1000" }, "0.5 s") });
+    const helper = fake(["helper-collapsible"], { turnId: "t1", callId: "a", dataset: { collapseKey: "explore:task" } });
+    const saved = fake(["tool-status"], { turnId: "t2", callId: "c",
+      dataset: { lifecycle: "pending" }, elapsed: timer({ elapsedMs: "2500" }, "2.5 s") });
+    const turnSummary = fake(["turn-summary"], { turnId: "t2", open: true });
+    const nodes = [running.node, helper.node, saved.node, turnSummary.node];
+    globalThis.document.activeElement = running.summary;
+    const restore = activityDisclosures({ querySelectorAll: () => nodes });
+    running.node.open = false;
+    helper.node.open = true;
+    saved.node.open = true;
+    turnSummary.node.open = false;
+    running.node.elapsed.textContent = "";
+    saved.node.elapsed.textContent = "";
+    restore();
+    // Keys are turn-scoped, so identical call IDs in two turns restore independently.
+    assert.deepEqual(nodes.map(node => node.open), [true, false, false, true]);
+    assert.equal(running.node.elapsed.textContent, "0.5 s");
+    assert.equal(saved.node.elapsed.textContent, "2.5 s");
+    // A rebuilt running row keeps counting from its saved start instead of resetting.
+    assert.equal(Number(running.node.elapsed.dataset.startedAt), 1000);
+    assert.equal(Number(saved.node.elapsed.dataset.elapsedMs), 2500);
+    assert.equal(globalThis.document.activeElement, running.summary);
+  } finally {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  }
 });

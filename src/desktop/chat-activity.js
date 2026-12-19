@@ -116,23 +116,134 @@ export function testSummary(output) {
   }
 }
 
-// Group only adjacent calls in the same assistant block. Keep each row and
-// its listeners intact as queued calls acquire their display and finish.
-export function appendActivity(block, row, el, icon, live = false) {
-  // Plugin markers follow the group that used them and do not split it.
-  let group = block.lastElementChild;
-  while (group?.classList.contains("plugin-inclusions")) group = group.previousElementSibling;
-  if (!group?.classList.contains("tool-group")) {
-    group = el("details", undefined, "tool-group");
-    group.open = live || row.open;
-    const heading = el("summary");
-    heading.append(icon("right"), el("span"), el("small"));
-    group.append(heading);
-    block.append(group);
-  }
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+}
+
+// Displays describe a call in the past tense, also while it still runs.
+const present = {
+  Applied: "Applying", Called: "Calling", Checked: "Checking", Clicked: "Clicking", Created: "Creating",
+  Delegated: "Delegating", Edited: "Editing", Fetched: "Fetching", Filled: "Filling", Found: "Finding", Listed: "Listing",
+  Loaded: "Loading", Navigated: "Navigating", Opened: "Opening", Previewed: "Previewing", Proposed: "Proposing", Ran: "Running",
+  Read: "Reading", Reloaded: "Reloading", Saved: "Saving", Searched: "Searching", Took: "Taking", Updated: "Updating",
+  Used: "Using", Waited: "Waiting", Went: "Going", Wrote: "Writing",
+};
+const ongoing = new Set(Object.values(present));
+export function presentTense(label) {
+  const verb = label.split(" ", 1)[0];
+  return present[verb] ? present[verb] + label.slice(verb.length) : label;
+}
+function currentAction(row) {
+  if (row.dataset.state.startsWith("waiting")) return "Waiting for approval";
+  const label = presentTense(row.querySelector(".tool-label").textContent.replace(/\s+/g, " ").trim());
+  return ongoing.has(label.split(" ", 1)[0]) ? label : "Running " + label;
+}
+
+// One disclosure holds the reasoning and tool calls between two visible
+// responses. Plugin markers, approvals and a response without text do not end it.
+export function openActivity(block, el, icon, before) {
+  let last = before ? before.previousElementSibling : block.lastElementChild;
+  while (last?.matches(".plugin-inclusions, #approval, .assistant-response.pending:not(.answering)")) last = last.previousElementSibling;
+  if (last?.classList.contains("tool-group")) return last;
+  const group = el("details", undefined, "tool-group");
+  const heading = el("summary");
+  heading.append(icon("right"), el("span", undefined, "activity-title"), el("small", undefined, "activity-elapsed"),
+    el("small", undefined, "activity-count"), el("small", undefined, "activity-failed"), el("small", undefined, "activity-stopped"));
+  heading.querySelector(".activity-elapsed").setAttribute("aria-hidden", "true");
+  group.append(heading);
+  if (last) last.after(group);
+  else block.prepend(group);
+  return group;
+}
+
+// Keep each row and its listeners intact as queued calls acquire their display and finish.
+export function appendActivity(block, row, el, icon, open = false) {
+  const group = openActivity(block, el, icon);
+  // Verbose rows arrive open. Later rows never reopen a group the reader closed.
+  if (!group.querySelector(".tool-status")) group.open ||= open || row.open;
   group.append(row);
   refreshActivity(row, el, icon);
   return group;
+}
+
+export function appendReasoning(group, details) {
+  if (details.open && !group.querySelector(".reasoning")) group.open = true;
+  group.append(details);
+  renderActivity(group);
+}
+
+function renderActivity(group) {
+  // Older runtimes saved one text summary per run. That is not a tool call.
+  const rows = [...group.querySelectorAll(".tool-status:not([data-recorded])")];
+  const having = (...states) => rows.filter(row => states.includes(row.dataset.lifecycle));
+  const { startedAt, action } = group.dataset;
+  const live = startedAt !== undefined;
+  const active = having("pending", "running");
+  const running = having("running");
+  const failed = having("error").length;
+  const stopped = having("cancelled").length;
+  const waiting = active.find(row => row.dataset.state.startsWith("waiting"));
+  const duration = group.dataset.untimed === undefined ? formatDuration(elapsedTime(group)) : "";
+  let title;
+  if (live || active.length) {
+    title = waiting ? currentAction(waiting) : running.length
+      ? currentAction(running.at(-1)) + (running.length > 1 ? " and " + (running.length - 1) + " more" : "")
+      : action || "Working…";
+  } else if (duration) title = (rows.length ? "Worked for " : "Thought for ") + duration;
+  else title = rows.length ? activityTitle(rows.map(row => row.dataset.category)) : "Reasoning";
+  const set = (part, text) => {
+    const node = group.firstElementChild.querySelector(".activity-" + part);
+    if (node.textContent !== text) node.textContent = text;
+  };
+  set("title", title);
+  group.firstElementChild.title = title;
+  set("elapsed", live && duration && elapsedTime(group) >= 1000 ? " · " + duration : "");
+  set("count", rows.length ? " · " + rows.length + (rows.length === 1 ? " tool call" : " tool calls") : "");
+  set("failed", failed ? " · " + failed + " failed" : "");
+  set("stopped", stopped ? " · " + stopped + " stopped" : "");
+  group.classList.toggle("running", live || !!active.length);
+  group.classList.toggle("waiting", !!waiting);
+  group.classList.toggle("failed", !!failed);
+}
+
+// A live activity has a start, a settled one its measured time.
+export function startActivity(group, action, startedAt = Date.now() - (elapsedTime(group) ?? 0)) {
+  delete group.dataset.closing;
+  group.dataset.startedAt ??= String(startedAt);
+  if (action) group.dataset.action = action;
+  renderActivity(group);
+}
+
+export function settleActivity(group) {
+  if (!group || group.dataset.closing !== undefined) return;
+  group.dataset.closing = "";
+  closeActivity(group);
+}
+
+// A call can outlast the text that follows it. The last one stops the timer.
+function closeActivity(group) {
+  if (group.childElementCount === 1) return group.remove();
+  if (group.dataset.startedAt !== undefined &&
+      !group.querySelector('.tool-status:is([data-lifecycle="pending"], [data-lifecycle="running"])')) {
+    group.dataset.elapsedMs = elapsedTime(group);
+    group.dataset.measured = "";
+    delete group.dataset.startedAt;
+  }
+  renderActivity(group);
+}
+
+// Saved messages only carry the time they were committed.
+export function addActivityTime(group, ms) {
+  if (Number.isFinite(ms) && ms >= 0) group.dataset.elapsedMs = Number(group.dataset.elapsedMs ?? 0) + ms;
+  else group.dataset.untimed = "";
+  renderActivity(group);
+}
+
+export function updateActivityTimers(root) {
+  for (const group of root.querySelectorAll(".tool-group[data-started-at]")) renderActivity(group);
 }
 
 const repeats = { command: "commands", mcp: "MCP calls", read: "file reads", search: "file searches", web: "web searches" };
@@ -140,17 +251,8 @@ const repeats = { command: "commands", mcp: "MCP calls", read: "file reads", sea
 export function refreshActivity(row, el, icon) {
   const group = row.closest(".tool-group");
   if (!group) return;
-  const rows = [...group.querySelectorAll(".tool-status")];
-  const heading = group.firstElementChild;
-  heading.querySelector("span").textContent = activityTitle(rows.map(item => item.dataset.category));
-  const active = rows.filter(item => ["pending", "running"].includes(item.dataset.lifecycle));
-  const failed = rows.filter(item => item.dataset.lifecycle === "error");
-  const stopped = rows.filter(item => item.dataset.lifecycle === "cancelled");
-  heading.querySelector("small").textContent = [rows.length, active.length && active.length + " active",
-    failed.length && failed.length + " failed", stopped.length && stopped.length + " stopped"].filter(Boolean).join(" · ");
-  group.classList.toggle("running", !!active.length);
-  group.classList.toggle("failed", !!failed.length);
-  if (failed.length) group.open = true;
+  if (group.dataset.closing === undefined) renderActivity(group);
+  else closeActivity(group);
 
   // Only fold completed runs. Never bury a pending approval or failure.
   if (row.dataset.state !== "completed" || row.parentElement !== group) return;
@@ -188,6 +290,7 @@ export function elapsedTime(timer) {
 // runtime item IDs can repeat in later runs.
 export function activityDisclosures(root) {
   const entries = function* () {
+    const positions = new Map();
     for (const node of root.querySelectorAll(".tool-group, .tool-batch, .tool-status, .turn-summary, .helper-collapsible[data-collapse-key]")) {
       if (node.classList.contains("turn-summary")) {
         yield [JSON.stringify([node.closest(".chat-turn").dataset.turnId, "turn-summary"]), node];
@@ -199,14 +302,20 @@ export function activityDisclosures(root) {
         yield [JSON.stringify([turnId, callId, "helper", node.dataset.collapseKey]), node];
         continue;
       }
+      const turnId = node.closest(".chat-turn")?.dataset.turnId;
       const id = node.dataset.callId || node.querySelector("[data-call-id]")?.dataset.callId;
-      if (id) yield [JSON.stringify([node.closest(".chat-turn")?.dataset.turnId, id, node.classList[0]]), node];
+      if (id) yield [JSON.stringify([turnId, id, node.classList[0]]), node];
+      if (!node.classList.contains("tool-group")) continue;
+      // Reasoning has no call ID, so its activity is known by its place in the turn.
+      const position = positions.get(turnId) ?? 0;
+      positions.set(turnId, position + 1);
+      if (!id) yield [JSON.stringify([turnId, "activity", position]), node];
     }
   };
   const saved = new Map();
   for (const [key, node] of entries()) {
     const timer = node.classList.contains("tool-status") && node.querySelector(".tool-elapsed");
-    saved.set(key, { open: node.open, elapsed: timer && timer.textContent, spent: timer ? elapsedTime(timer) : undefined,
+    saved.set(key, { open: node.open, measured: node.dataset.measured !== undefined && node.dataset.elapsedMs, elapsed: timer && timer.textContent, spent: timer ? elapsedTime(timer) : undefined,
       at: Date.now(), focused: node.firstElementChild === document.activeElement });
   }
   return () => {
@@ -214,6 +323,12 @@ export function activityDisclosures(root) {
       const previous = saved.get(key);
       if (!previous) continue;
       node.open = previous.open;
+      // The time measured live is closer than the one between saved messages.
+      if (previous.measured && node.dataset.startedAt === undefined) {
+        Object.assign(node.dataset, { measured: "", elapsedMs: previous.measured });
+        delete node.dataset.untimed;
+        renderActivity(node);
+      }
       const elapsed = previous.elapsed && node.querySelector(".tool-elapsed");
       const { lifecycle } = node.dataset;
       const active = elapsed && previous.spent !== undefined && ["pending", "running"].includes(lifecycle);

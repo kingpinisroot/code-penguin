@@ -2487,12 +2487,19 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
     emit("tool_start",{...bash,turnId:"s:0"});
     emit("tool_start",{turnId:"s:0",id:"browser",name:"browserNavigate",args:{url:"http://localhost:9000"}})`);
   await until('tool("shell")?.dataset.state === "running" && tool("browser")');
+  // One closed line names the current work. Its calls and reasoning stay one click away.
+  await evaluate('window.activity=tool("shell").closest(".tool-group"); window.heading=()=>activity.querySelector("summary").textContent');
+  assert.ok(await evaluate('!activity.open && activity.classList.contains("running") && tool("browser").closest(".tool-group") === activity'));
+  assert.match(await evaluate('heading()'), /and 1 more.* · 2 tool calls$/);
+  await evaluate('activity.querySelector("summary").click()');
   assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
   await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
   await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
   assert.equal(await evaluate('tool("browser").dataset.state'), "running");
+  assert.ok(await evaluate('activity.classList.contains("waiting") && heading().startsWith("Waiting for approval")'));
   await evaluate('emit("approval_closed",{id:"ask",allow:true})');
-  await until('tool("shell").dataset.state==="running" && !q("#approval form")');
+  await until('tool("shell").dataset.state==="running" && !q("#approval form") && !activity.classList.contains("waiting")');
+  await evaluate('activity.querySelector("summary").click()');
   await evaluate(`const result={exitCode:0, stdout:"verbose text",stderr:""};
     emit("tool_end",{turnId:"s:0",id:"shell",tool:"bash",result});
     emit("message",{turnId:"s:0",role:"tool",toolCallId:"shell",content:JSON.stringify(result)});
@@ -2512,6 +2519,9 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.equal(await evaluate('document.querySelectorAll(".assistant .tool-status").length'), 5);
   assert.deepEqual(await evaluate('["shell","browser","call1","call124","call130"].map(id=>tool(id).querySelector(".tool-state").textContent)'),
     ["Completed · exit 0", "Failed · connection_refused", "Failed · exit 1", "Timed out · exit 124", "Stopped · exit 130"]);
+  // Failures are counted apart from stopped calls and never reopen what the reader closed.
+  assert.ok(await evaluate('!activity.open && !activity.matches(".running, .waiting") && activity.dataset.startedAt === undefined'));
+  assert.match(await evaluate('heading()'), /^Worked for .+ · 5 tool calls · \d failed · 1 stopped$/);
   assert.ok(await evaluate('!tool("shell").open && !tool("shell").innerText.includes("verbose text") && tool("shell").textContent.includes("verbose text")'));
   await evaluate('submit("Keep this guidance")');
   await until('q("#guidance [data-status=sending]")?.textContent.includes("Keep this guidance")');
@@ -2632,7 +2642,9 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
   await evaluate(`window.frameCard=q(".markdown-card"); window.toolbar=frameCard.querySelector(":scope > header");
     window.penguinDesktop={copyCode:text=>window.copied=text}; void 0`);
   assert.ok(await evaluate(`!q(".chat-turn:first-child :is(.markdown-card,.markdown-modes)") &&
-    !q(".standalone-code .markdown-card") && !q(".chat-turn:last-child .assistant [aria-label='Copy message']")`));
+    !q(".standalone-code .markdown-card") &&
+    q(".chat-turn:last-child .assistant .message-actions [aria-label='Copy message']") &&
+    document.querySelectorAll(".chat-turn:last-child .assistant [aria-label='Copy message']").length === 1`));
   assert.deepEqual(await evaluate(`[".markdown-card",".markdown-modes",".code-block",".markdown-header",
     '[aria-label="Copy Markdown"]','[aria-label="Copy code"]',".save-artifact"].map(s=>frameCard.parentElement.querySelectorAll(s).length)`),
     [1, 1, 1, 1, 1, 1, 1]);
@@ -3331,6 +3343,57 @@ test("message actions persist with quote, revert and inline editing", threadBrow
   assert.deepEqual(await actions(), original);
 });
 
+test("assistant Copy message sits between Quote and Regenerate and copies the original Markdown", threadBrowser, async t => {
+  const markdown = "# Report\n\n| Item | Count |\n| --- | --- |\n| apples | 2 |\n\n```js\nconst total = 2;\n```";
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Copy message");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Show the report" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: markdown,
+      reasoning: "Private reasoning that must not be copied." });
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Check the workspace" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Checked the workspace.",
+      reasoning: "Tool reasoning must not be copied.",
+      tool_calls: [{ id: "cmd", name: "bash", args: { command: "echo tool output" } }] });
+    await appendSessionEvent(chat, { type: "tool", role: "tool", tool_call_id: "cmd",
+      content: JSON.stringify({ exitCode: 0, stdout: "secret tool output" }) });
+  });
+  await evaluate('q(".session").click()');
+  await until(`document.querySelectorAll(".message.assistant").length === 2 && q(".tool-status") &&
+    q('.message.assistant .message-actions [aria-label="Copy message"]')`);
+  // The toolbar reads Quote, Copy, Regenerate, Fork. A response with tool calls keeps Quote and Copy.
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant .message-actions")].map(actions =>
+    [...actions.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))`), [
+    ["Quote in reply", "Copy message", "Regenerate this response", "Start new session with this message"],
+    ["Quote in reply", "Copy message"],
+  ]);
+  // Exactly one icon-only Copy message per response, even though saved actions also list copy.
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant")].map(message =>
+    [message.querySelectorAll('.message-actions [aria-label="Copy message"]').length,
+      message.querySelectorAll('[data-message-action="copy"]').length,
+      message.querySelector('.message-actions [aria-label="Copy message"]').textContent])`),
+  [[1, 0, ""], [1, 0, ""]]);
+  // The visible Markdown keeps its table and highlighted code.
+  assert.ok(await evaluate(`q(".message.assistant .assistant-response > .markdown table") &&
+    q(".message.assistant .assistant-response > .markdown .code-block code")`));
+  await evaluate(`window.penguinDesktop = { copyCode: text => window.copied = text };
+    window.copyButton = q('.message.assistant .message-actions [aria-label="Copy message"]');
+    copyButton.click()`);
+  await until("window.copied !== undefined");
+  assert.equal(await evaluate("window.copied"), markdown);
+  assert.ok(await evaluate(`window.copied.includes("| Item | Count |") && window.copied.includes("const total = 2;") &&
+    !window.copied.includes("Private reasoning")`));
+  // The control acknowledges the copy, then returns to its copy icon.
+  await until(`copyButton.querySelector("use").getAttribute("href") === "#i-check" && copyButton.classList.contains("done")`);
+  assert.equal(await evaluate("copyButton.getAttribute('aria-label')"), "Copy message");
+  await until(`copyButton.querySelector("use").getAttribute("href") === "#i-copy" && !copyButton.classList.contains("done")`);
+  // A tool-call response copies its own text, never its reasoning or the tool log beside it.
+  await evaluate(`window.copied = undefined;
+    document.querySelectorAll('.message.assistant .message-actions [aria-label="Copy message"]')[1].click()`);
+  await until("window.copied !== undefined");
+  assert.equal(await evaluate("window.copied"), "Checked the workspace.");
+  assert.doesNotMatch(await evaluate("window.copied"), /Tool reasoning|secret tool output/);
+});
+
 test("chat menu entries are unified between the titlebar and session rows", threadBrowser, async t => {
   const { evaluate, until } = await threadPage(t, async create => {
     await create("First chat");
@@ -3436,7 +3499,8 @@ test("compact display rows pair Codex commands by ID and explain browser screens
     }}));
     window.row=id=>q('[data-call-id="'+id+'"]');
     q("#prompt").value="Check";q("#composer").requestSubmit()`);
-  await until('row("ok")?.innerText.includes("800×640")');
+  await until('row("ok")?.textContent.includes("800×640")');
+  await evaluate('row("ok").closest(".tool-group").open=true');
   assert.equal(await evaluate('document.querySelectorAll(".assistant header").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 11);
   assert.doesNotMatch(await evaluate('q("#messages").textContent'), /RAW|enforcement|timeoutMs|Arguments/);
@@ -4781,6 +4845,7 @@ test("Artifacts save assistant Markdown safely, retain edits on conflict and fol
   await until('q("#artifact-body").innerText.includes("Revision 2")');
   assert.equal(await evaluate('q(".artifact-code").textContent'), "<script>unsafe</script> 2");
   assert.equal(await evaluate('q("#artifact-body .code-language").textContent'), "TypeScript");
+  await evaluate('q(".tool-group > summary").click()');
   assert.match(await evaluate('q(".tool-label").innerText'), /Updated artifact Sample.*Open/);
   await evaluate('finish()');
 });
@@ -5318,8 +5383,10 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   });
   await evaluate('q(".session").click()');
   await until('q(".panel-links a") && q(".tool-batch")');
-  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-group > summary span"), n=>n.textContent)'),
-    ["Ran commands, searched files, searched the web, ran helpers", "Ran commands"]);
+  const headings = await evaluate('Array.from(document.querySelectorAll(".tool-group > summary"), n=>n.textContent)');
+  assert.equal(headings.length, 2);
+  assert.match(headings[0], /^Worked for .+ · 9 tool calls$/);
+  assert.match(headings[1], /^Worked for .+ · 1 tool call$/);
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-status"), n=>n.dataset.callId)'),
     ["c0", "c1", "c2", "c3", "c4", "c5", "g", "s", "h", "c0"]);
   assert.equal(await evaluate('q(".tool-batch summary").textContent'), "6 commands");
@@ -5440,7 +5507,10 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
     q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
   await until('!q("#send").disabled');
   await evaluate('q("#composer").requestSubmit()');
-  await until('q(".tool-group[open] .tool-status") && q(".panel-helpers strong")?.textContent==="second"');
+  await until('q(".tool-group .tool-status") && q(".panel-helpers strong")?.textContent==="second"');
+  assert.ok(await evaluate(`!q(".tool-group").open && q(".activity-title").textContent==="Searching for needle" &&
+    q(".tool-label").textContent==="Searching for needle"`));
+  await evaluate('q(".tool-group > summary").click()');
   assert.ok(await evaluate(`!q(".panel-context").hidden && q(".panel-context [role=progressbar]").ariaValueNow==="95" &&
     q(".panel-context [role=progressbar]").dataset.level==="critical" && q(".panel-context").textContent.includes("950 /")`));
   await evaluate('q("#activity-toggle").click();q(".panel-section summary").click();q(".panel-helpers button").click()');
@@ -5462,7 +5532,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
   assert.ok(await evaluate(`transcriptPath.endsWith("/subagents/2%2Fx") && q("#subagent-entries .reasoning") && q("#subagent-entries .tool-group") &&
     q("#subagent-entries").textContent.includes("Transcript shortened") && !q(".panel-sources").hidden`));
   await evaluate('q("#subagent-chat button").click()');
-  assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12"'));
+  assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12" && q(".tool-label").textContent==="Searched for needle"'));
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
   assert.doesNotMatch(await evaluate('q("#messages").textContent+q("#activity-panel").textContent'), /RAW/);
@@ -7175,7 +7245,7 @@ test("transcript detail cycles through Normal, Thinking and Verbose and persists
   await evaluate('q("#chat-actions").open = true; q("#transcript-detail").click(); q("#chat-actions").open = false');
   await until('q("#transcript-detail strong").textContent === "Thinking"');
   assert.deepEqual(await state(), {
-    level: "Thinking", label: "Transcript Thinking. Switch to Verbose", reasoning: true, group: false, tool: false,
+    level: "Thinking", label: "Transcript Thinking. Switch to Verbose", reasoning: true, group: true, tool: false,
     saved: "Thinking", toasts: ["Transcript · Thinking"], toastCount: 1,
   });
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "L", code: "KeyL", windowsVirtualKeyCode: 76, modifiers: 10 });

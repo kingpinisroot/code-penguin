@@ -681,7 +681,6 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .message.assistant { padding: 5px 0; gap: 9px; }
 .assistant-response { min-width: 0; }
 .assistant-response:empty { display: none; }
-.assistant-response > .reasoning { margin: 0 0 6px; }
 .message.assistant > header { margin: 0; }
 .message.assistant #approval { min-width: 0; scroll-margin-block: 12px; }
 .message.assistant .approval { margin: 0; }
@@ -796,7 +795,8 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .tool-state { flex: none; font-size: 10.5px; max-width: 45%; overflow-wrap: anywhere; }
 .tool-status:is([data-state="timed out"], [data-state="stopped"], [data-state="denied"]) .tool-state { color: var(--warn); }
 .tool-status[data-state="running"] .tool-state { color: var(--text); border: 1px dashed var(--control-stroke); }
-.tool-status[data-state="completed"] .tool-state { color: var(--added); }
+/* Success is the default. Only states that need attention get a badge. */
+.tool-status[data-state="completed"] .tool-state { display: none; }
 .tool-status[data-state="waiting for approval"] { border-color: color-mix(in srgb, var(--warn) 42%, var(--stroke)); }
 .tool-status[data-state="waiting for approval"] .tool-state { color: var(--warn); }
 .tool-status[data-state="failed"] .tool-state, .activity[data-error] { color: var(--bad); }
@@ -2336,10 +2336,28 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 }
 :is(.tool-group, .tool-batch) > summary:hover { color: var(--text); }
 :is(.tool-group, .tool-batch)[open] > summary svg { transform: rotate(90deg); }
-.tool-group > summary span { overflow-wrap: anywhere; }
-.tool-group > summary small { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; }
-.tool-group.running > summary small { color: var(--accent); }
-.tool-group.failed > summary small { color: var(--bad); }
+:is(.tool-group, .tool-batch) > summary > svg { flex: none; width: var(--icon-small); height: var(--icon-small); transition: transform var(--dur-fast) var(--ease-standard); }
+.tool-group > summary { width: fit-content; max-width: 100%; gap: 5px; border-radius: 6px; }
+.tool-group > summary > .activity-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-group > summary small { flex: none; font-size: inherit; font-weight: 400; font-variant-numeric: tabular-nums; }
+.tool-group > summary small:empty { display: none; }
+.tool-group > summary > .activity-failed { color: var(--bad); }
+.tool-group.running > summary > .activity-title { color: var(--text); animation: activity-pulse 2s ease-in-out var(--motion-iterations, infinite); }
+.tool-group.waiting > summary > .activity-title { color: var(--warn); animation: none; }
+/* The header only times the first step. The activity below times all of them. */
+.message.assistant:has(> .tool-group) > header .response-duration { display: none; }
+/* Nothing to expand until the first reasoning or call arrives. */
+.tool-group:not(:has(> :not(summary))) > summary { pointer-events: none; }
+.tool-group:not(:has(> :not(summary))) > summary > svg { display: none; }
+.tool-group > .reasoning { margin-block: 0; max-width: none; }
+.tool-group > .reasoning > summary { margin-inline-start: 0; min-height: 30px; padding: 4px 7px; font-weight: 400; }
+/* The activity above already shows what a response without text is doing. */
+.assistant-response.pending:not(.answering), .answering .thinking { display: none; }
+@keyframes activity-pulse { 50% { opacity: .6; } }
+@media (prefers-reduced-motion: reduce) {
+  .tool-group.running > summary > .activity-title { animation: none; }
+  :is(.tool-group, .tool-batch) > summary > svg { transition: none; }
+}
 .tool-group > :not(summary) { margin-left: 7px; padding-left: 7px; border-left: 1px solid var(--stroke); }
 .tool-group > .tool-batch { padding-left: 14px; }
 .tool-batch > .tool-status { margin-left: 12px; }

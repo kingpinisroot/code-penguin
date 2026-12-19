@@ -1,6 +1,6 @@
 import { mountSkills } from "./skills-ui.js";
 import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
-import { activityDisclosures, activityIcons, ansiOutput, appendActivity, conversationActivity, elapsedTime, helperDetail, refreshActivity, responseDiff, sourceLink, testSummary, toolLifecycle } from "./chat-activity.js";
+import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperDetail, openActivity, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
 import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
@@ -230,8 +230,8 @@ function cycleDetailLevel() {
   for (const view of new Set([currentView, ...runs.values()])) {
     for (const node of view.messages.querySelectorAll(".reasoning")) node.open = transcriptDetail !== "Normal";
     for (const node of view.messages.querySelectorAll(".tool-group, .tool-batch, .tool-status, details.plugin-inclusions")) {
-      node.open = transcriptDetail === "Verbose" || (node.classList.contains("tool-group") &&
-        (node.classList.contains("running") || node.classList.contains("failed")));
+      node.open = transcriptDetail === "Verbose" ||
+        (transcriptDetail === "Thinking" && node.matches(".tool-group") && !!node.querySelector(".reasoning"));
     }
   }
   if (follow) scroll.scrollTop = scroll.scrollHeight;
@@ -2226,6 +2226,7 @@ function toolActivity(call = {}) {
   const label = el("span", screenshot ? "Browser screenshot" : bash ? "Bash" : name, "tool-label");
   const badge = el("small", undefined, "tool-server");
   let documentTitle;
+  let summary;
   let args = call.args;
   const fallback = bash ? "command" : /^browser/.test(name) ? "browser" : /mcp/i.test(name) ? "mcp"
     : /grep|glob/.test(name) ? "search" : /read|list/i.test(name) ? "read" : /file|edit|patch|artifact/i.test(name) ? "edit"
@@ -2286,9 +2287,15 @@ function toolActivity(call = {}) {
   function set(text, content, failed = false, detail, durationMs) {
     status.textContent = [text, detail].filter(Boolean).join(" · ");
     row.dataset.state = failed ? "failed" : text.toLowerCase();
+    const before = row.dataset.lifecycle;
     row.dataset.lifecycle = toolLifecycle(row.dataset.state);
     const spent = elapsedTime(elapsed);
     const { lifecycle } = row.dataset;
+    // "Ran npm test" only once it has. A label changes with the state, not on every update.
+    const active = ["pending", "running"].includes(lifecycle);
+    if (summary && (active || ["pending", "running"].includes(before))) {
+      label.textContent = label.title = active ? presentTense(summary) : summary;
+    }
     delete elapsed.dataset.elapsedMs;
     if (lifecycle === "running") elapsed.dataset.startedAt ??= String(Date.now() - (spent ?? 0));
     else delete elapsed.dataset.startedAt;
@@ -2308,6 +2315,7 @@ function toolActivity(call = {}) {
     row.dataset.category = agent ? "agent" : display.category ?? fallback;
     row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
     row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
+    summary = display.summary;
     if (display.command && !display.summary) label.replaceChildren(el("code", display.command));
     else label.textContent = display.summary || display.title;
     label.title = label.textContent;
@@ -2716,21 +2724,41 @@ async function showVariant(sessionId, eventIndex, variant, step, original) {
   }
 }
 
-function reasoningState(node) {
-  const details = node?.querySelector(".reasoning");
+function reasoningState(details) {
   return details && {
-    open: details.open, top: details.lastElementChild.scrollTop,
+    open: details.open, visible: details.open && details.closest(".tool-group")?.open, top: details.lastElementChild.scrollTop,
     focused: details.firstElementChild === document.activeElement,
   };
 }
 
-function restoreReasoning(node, state) {
-  const details = node?.querySelector(".reasoning");
+function restoreReasoning(details, state) {
   if (details && state) {
     details.open = state.open;
+    const group = details.closest(".tool-group");
+    if (state.visible && group) group.open = true;
     details.lastElementChild.scrollTop = state.top;
     if (state.focused) details.firstElementChild.focus({ preventScroll: true });
   }
+}
+
+// Reasoning joins the activity above its response, so steps that only think and
+// call tools share one disclosure. Returns that activity, if the response has reasoning.
+function placeResponse(block, node, pending) {
+  const details = node?.querySelector(":scope > .reasoning");
+  let group;
+  if (details) {
+    if (node.dataset.reasoningKey) details.dataset.responseKey = node.dataset.reasoningKey;
+    if (pending?.details?.isConnected) {
+      pending.details.replaceWith(details);
+      group = details.closest(".tool-group");
+    } else appendReasoning(group = openActivity(block, el, icon, pending?.node), details);
+  } else pending?.details?.remove();
+  const visible = node?.childElementCount;
+  if (pending) {
+    if (visible) pending.node.replaceWith(node);
+    else pending.node.remove();
+  } else if (visible) block.append(node);
+  return group;
 }
 
 function turnNotice(state, message) {
@@ -2776,6 +2804,7 @@ function activityKey(item) {
 
 function runtimeActivity(item) {
   const tool = toolActivity({ name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" });
+  if (!item.display) tool.row.dataset.recorded = "";
   if (item.display) tool.update(item.display, item.content);
   else tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
   const warning = storageNotice(item);
@@ -2808,6 +2837,7 @@ function appendSavedActivities(item, block, turn) {
   if (item.content && item.activities.length > 1) group.append(log);
   const warning = storageNotice(item);
   if (warning) block.append(warning);
+  return group;
 }
 
 function messageNode(item, session = state.session, completed = false) {
@@ -2857,17 +2887,17 @@ function messageNode(item, session = state.session, completed = false) {
     const actions = el("footer", undefined, "message-actions");
     const sessionId = session?.id;
     const cards = [...item0.querySelectorAll(":scope > .markdown-card")];
-    // A response that is exactly one code panel or one document already has
-    // its own copy control.
-    const ownCopy = cards.length ? cards.length === 1 && !item0.querySelector(":scope > .document-prose")
-      : !!item0.querySelector(":scope > .standalone-code");
     for (const action of item.actions ?? []) {
       if (action === "regenerate" || action === "fork") continue;
-      if (action === "copy" && ownCopy) continue;
+      if (action === "copy" && (isAssistant || item0.querySelector(":scope > .standalone-code"))) continue;
       actions.append(actionButton(action, sessionId, item));
     }
     if (item.variants?.count > 1) actions.append(responseNavigation(sessionId, item));
-    if (hasBody) actions.append(actionButton("quote", sessionId, item));
+    if (hasBody) {
+      actions.append(actionButton("quote", sessionId, item));
+      // Panel controls copy a fragment. The footer always copies the original response.
+      if (isAssistant) actions.append(actionButton("copy", sessionId, item));
+    }
     if (item.role === "user" && item.actions?.includes("edit")) actions.append(actionButton("revert", sessionId, item));
     if (!item.toolCalls?.length) {
       for (const action of ["regenerate", "fork"]) {
@@ -3262,6 +3292,7 @@ function updateTimers() {
   for (const timer of document.querySelectorAll(".tool-elapsed[data-started-at]")) {
     timer.textContent = formatDuration(Math.max(0, Date.now() - Number(timer.dataset.startedAt)));
   }
+  updateActivityTimers(document);
   for (const timer of document.querySelectorAll(".approval-countdown")) {
     const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
     timer.style.setProperty("--time-left", Math.min(1, seconds * 1000 / Number(timer.dataset.duration)));
@@ -3620,8 +3651,8 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const scrollTop = scroll.scrollTop;
   const anchor = anchorIndex === undefined ? undefined : responseNode(anchorIndex);
   const position = anchor?.getBoundingClientRect().top;
-  const open = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"), (node) =>
-    [node.dataset.reasoningKey, reasoningState(node)]));
+  const open = new Map(Array.from($("messages").querySelectorAll("[data-response-key]"), details =>
+    [details.dataset.responseKey, reasoningState(details)]));
   const rawMessages = new Map(Array.from($("messages").querySelectorAll("[data-reasoning-key]"),
     node => [node.dataset.reasoningKey, rawCardIndexes(node)]));
   const timeline = state.session?.timeline ?? timelineFallback(state.session?.events);
@@ -3642,6 +3673,11 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   guidance.show();
   const openTools = new Map();
   let previousTimestamp;
+  let previousIndex = 0;
+  // The end of a run between two messages means idle time, not work.
+  const spent = item => state.session.events?.slice(previousIndex + 1, item.eventIndex)
+    .some(event => event.runtimeState && event.runtimeState !== "running") ? NaN
+    : Date.parse(item.timestamp) - Date.parse(previousTimestamp);
   const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id);
   let runStart = 0;
   for (const [index, item] of timeline.entries()) {
@@ -3659,6 +3695,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       appendUser(turns, item, state.session);
       reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: item.content, changes: [] });
       previousTimestamp = item.timestamp;
+      previousIndex = item.eventIndex;
       continue;
     }
     const turn = turns.resolve(item.turnId);
@@ -3668,7 +3705,9 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     review.section = turn.section;
     review.end = Date.parse(item.timestamp);
     if (item.changes) review.changes.push(item.changes);
+    const step = spent(item);
     if (item.role === "tool") {
+      const tracked = group => { addActivityTime(group, step); return group; };
       if (item.activities?.length || (item.runtime ?? activeRuntime()) !== "penguin") {
         const rows = activities.get(activityKey(item));
         if (rows && !item.display) {
@@ -3676,11 +3715,14 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
             const group = appendActivity(block, row, el, icon);
             if (pluginUses.has(row)) includePlugin(turn, pluginUses.get(row), group);
           }
+          tracked(openActivity(block, el, icon));
           const warning = storageNotice(item);
           if (warning) block.append(warning);
         } else if (item.activities?.length) {
-          appendSavedActivities(item, block, turn);
-        } else includePlugin(turn, { id: item.id, display: item.display }, appendActivity(block, runtimeActivity(item), el, icon));
+          tracked(appendSavedActivities(item, block, turn));
+        } else includePlugin(turn, { id: item.id, display: item.display }, tracked(appendActivity(block, runtimeActivity(item), el, icon)));
+        if (item.timestamp) previousTimestamp = item.timestamp;
+        previousIndex = item.eventIndex;
         continue;
       }
       let tool = openTools.get(item.toolCallId);
@@ -3690,6 +3732,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       }
       includePlugin(turn, { ...tool.call, id: item.toolCallId, display: item.display }, tool.row.closest(".tool-group"));
       finishTool(tool, item.content, item.changes, item.display);
+      tracked(tool.row.closest(".tool-group"));
       const warning = storageNotice(item);
       if (warning) block.append(warning);
       openTools.delete(item.toolCallId);
@@ -3702,7 +3745,9 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       const completed = boundary && item.content && !item.toolCalls?.length && !item.runtimeInterrupted &&
         (!terminal || terminal === "completed");
       const node = messageNode(item, state.session, completed);
-      if (node) block.append(node);
+      const group = placeResponse(block, node);
+      // A response with text also spent its step writing. That share is unknown.
+      if (group && !item.content) addActivityTime(group, step);
       if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
         const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
         if (Number.isFinite(elapsed) && elapsed >= 0) {
@@ -3714,11 +3759,14 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       for (const call of item.toolCalls ?? []) {
         const tool = toolActivity(call);
         tool.call = call;
+        tool.proposedAt = Date.parse(item.timestamp);
         openTools.set(call.id, tool);
         appendActivity(block, tool.row, el, icon);
       }
+      if (!group && !item.content && item.toolCalls?.length) addActivityTime(openActivity(block, el, icon), step);
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
+    previousIndex = item.eventIndex;
   }
   const records = [...reviews.values()];
   if (currentView.running && !currentView.finished && !currentView.completed && !stopped) records.pop();
@@ -3731,7 +3779,18 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   }
   if (optimistic) currentView.messages.append(optimistic);
   if (currentView.preview?.textContent) currentView.messages.append(currentView.preview);
-  for (const tool of openTools.values()) tool.set(stopped ? "Stopped" : "Interrupted");
+  const reattached = currentView.restored && currentView.running && !currentView.finished;
+  for (const tool of openTools.values()) {
+    tool.set(reattached ? "Running" : stopped ? "Stopped" : "Interrupted");
+    const elapsed = tool.row.querySelector(".tool-elapsed");
+    if (reattached && Number.isFinite(tool.proposedAt)) elapsed.dataset.startedAt = tool.proposedAt - clockOffset;
+  }
+  const latestBlock = $("messages").querySelector(":scope > .chat-turn:last-of-type > .message.assistant");
+  if (reattached && latestBlock?.lastElementChild.matches(".tool-group, .plugin-inclusions")) {
+    const group = openActivity(latestBlock, el, icon);
+    const since = Date.parse(previousTimestamp) - clockOffset;
+    startActivity(group, "", Number.isFinite(since) ? since - (elapsedTime(group) ?? 0) : undefined);
+  }
   const terminal = state.session?.events?.slice(segmentStart()).findLast((event) => event.runtimeState)?.runtimeState;
   if ((!currentView.running || currentView.finished) && !currentView.limit &&
       !currentView.loopGuard && !currentView.paused && (terminal === "running" || terminal === "failed")) {
@@ -3742,13 +3801,17 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     : currentView.loopGuard ? "Repeated tool errors" : currentView.limit ? "Limit reached"
     : terminal === "running" ? "Interrupted" : formatModelName(terminal);
   $("empty").hidden = $("messages").childElementCount > 0;
+  for (const details of $("messages").querySelectorAll("[data-response-key]")) {
+    restoreReasoning(details, open.get(details.dataset.responseKey));
+  }
   for (const node of $("messages").querySelectorAll("[data-reasoning-key]")) {
-    restoreReasoning(node, open.get(node.dataset.reasoningKey));
     restoreRawCards(node, rawMessages.get(node.dataset.reasoningKey));
   }
   if (anchorIndex !== undefined) {
     const current = responseNode(anchorIndex);
-    restoreReasoning(current, activeReasoning);
+    if (current) {
+      restoreReasoning($("messages").querySelector(`[data-response-key="${CSS.escape(current.dataset.reasoningKey)}"]`), activeReasoning);
+    }
     if (current && position !== undefined) scroll.scrollTop += current.getBoundingClientRect().top - position;
     else scroll.scrollTop = scrollTop;
   }
@@ -6632,13 +6695,6 @@ async function loadReasoning(retry = false) {
 
 const formatTokens = new Intl.NumberFormat();
 
-function formatDuration(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
-}
-
 const toolPhases = {
   browserScreenshot: "Requesting a browser screenshot…",
   readFile: "Reading a file…", listFiles: "Listing files…", glob: "Finding files…", grep: "Searching files…",
@@ -9363,6 +9419,12 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   const runtimeKey = (turnId, id, name) => JSON.stringify([turnId, id, id ? null : name]);
   const runtimeRows = [];
   const pending = new Map();
+  let liveGroup;
+  function liveActivity(group, action) {
+    if (liveGroup !== group) settleActivity(liveGroup);
+    liveGroup = group;
+    startActivity(group, action);
+  }
   let stopped = false;
   function clearApproval(id, allow) {
     const entry = view.approvals.get(id);
@@ -9376,6 +9438,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       if (!finished && status.dataset.state === "approval") {
         status.dataset.state = "active";
         status.textContent = allow ? "Running tool…" : "Continuing…";
+        if (!entry.tool && liveGroup?.dataset.startedAt) startActivity(liveGroup, "Working…");
       }
       if (visible()) $("guidance").before(view.approval);
       else view.approval.remove();
@@ -9400,15 +9463,20 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   }
   $("empty").hidden = true;
   syncControls();
-  function append(item, turn = turns.resolve()) {
+  function keepFollowing(change) {
     const scroll = $("scroll");
     const follow = visible() && followingChat(scroll);
-    if (item) {
-      const block = preview ?? turns.assistant(turn, runtime);
-      if (item.classList.contains("tool-status")) appendActivity(block, item, el, icon, true);
-      else block.append(item);
-    }
+    change();
     if (follow) scroll.scrollTop = scroll.scrollHeight;
+  }
+  const responseBlock = turn => preview ?? turns.assistant(turn, runtime);
+  function append(item, turn = turns.resolve()) {
+    keepFollowing(() => {
+      if (!item) return;
+      const block = responseBlock(turn);
+      if (item.classList.contains("tool-status")) liveActivity(appendActivity(block, item, el, icon));
+      else block.append(item);
+    });
   }
   function thinkingLabel(label = "Thinking…") {
     const item = el("span", undefined, "thinking");
@@ -9416,11 +9484,21 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     item.append(el("span", label, "thinking-label"));
     return item;
   }
-  function showThinking(entry, label = "Thinking…") {
+  // The activity shows this label. The response itself stays hidden until it has text.
+  function showThinking(entry, label = "Thinking…", action = label) {
     if (!entry || entry.text) return;
+    entry.node.classList.remove("answering");
+    keepFollowing(() => liveActivity(openActivity(responseBlock(entry.turn), el, icon, entry.node), action));
     const current = entry.stage.querySelector(".thinking-label");
     if (!current) entry.stage.replaceChildren(thinkingLabel(label));
     else if (current.textContent !== label) current.textContent = label;
+  }
+  function showAnswer(entry) {
+    if (!entry.text) return;
+    keepFollowing(() => {
+      entry.node.classList.add("answering");
+      settleActivity(liveGroup);
+    });
   }
   // Tool argument progress belongs to the latest response in this run.
   const activePending = () => [...pending.values()].at(-1);
@@ -9462,6 +9540,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   }
   function renderReasoning(entry) {
     if (!entry.reasoning) {
+      entry.details?.closest(".tool-group")?.classList.remove("pending");
       entry.details?.remove();
       entry.details = entry.reasoningPlainNode = null;
       return;
@@ -9469,7 +9548,9 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     const plain = entry.reasoning.length > PLAIN_REASONING_LIMIT;
     if (!entry.details) {
       entry.details = reasoningBlock(plain ? "" : entry.reasoning, { streaming: true });
-      entry.stage.before(entry.details);
+      const group = openActivity(responseBlock(entry.turn), el, icon, entry.node);
+      group.classList.add("pending");
+      appendReasoning(group, entry.details);
       if (!plain) return;
     }
     const body = entry.details.lastElementChild;
@@ -9523,7 +9604,11 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }, wait);
   }
   function clearPending() {
-    for (const entry of pending.values()) entry.node.remove();
+    for (const entry of pending.values()) {
+      entry.details?.closest(".tool-group")?.classList.remove("pending");
+      entry.details?.remove();
+      entry.node.remove();
+    }
     pending.clear();
     if (renderTimer) {
       clearTimeout(renderTimer);
@@ -9698,7 +9783,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           status.dataset.state = "active";
           const elapsed = Number.isFinite(data.elapsedMs) && data.elapsedMs >= 1000
             ? ` · ${Math.floor(data.elapsedMs / 1000)}s` : "";
-          showThinking(activePending(), label + elapsed);
+          showThinking(activePending(), label + elapsed, label);
         } else if (data.phase === "retry") {
           startRetry(view, requestRetry(data), label => showThinking(activePending(), label));
         } else if (data.phase === "request") {
@@ -9768,7 +9853,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           }
           entry.text = next.value;
           // A later tool status may update or remove the label before the next paint.
-          if (!entry.text) showThinking(entry);
+          if (entry.text) showAnswer(entry);
+          else showThinking(entry);
           scheduleRender();
         }
       } else if (type === "delta") {
@@ -9776,6 +9862,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         if (pending.size <= (pending.has("delta") ? 1 : 0)) {
           const entry = pendingEntry("delta");
           entry.text += data;
+          showAnswer(entry);
           scheduleRender();
         }
       } else if (type === "message") {
@@ -9817,18 +9904,19 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           turns.model(turn, modelIdentity(data, view.liveModel));
           const node = messageNode(data, view.session);
           if (entry) {
-            const open = reasoningState(entry.node);
-            const scroll = $("scroll");
-            const follow = visible() && followingChat(scroll);
+            const open = reasoningState(entry.details);
             pending.delete(data.responseId);
             pending.delete("delta");
-            if (node) {
-              restoreRawCards(node, rawCardIndexes(entry.stage));
-              entry.node.replaceWith(node);
-              restoreReasoning(node, open);
-            } else entry.node.remove();
-            if (follow) scroll.scrollTop = scroll.scrollHeight;
-          } else append(node, turn);
+            keepFollowing(() => {
+              if (node) restoreRawCards(node, rawCardIndexes(entry.stage));
+              entry.details?.closest(".tool-group")?.classList.remove("pending");
+              const details = node?.querySelector(":scope > .reasoning");
+              placeResponse(responseBlock(turn), node, entry);
+              restoreReasoning(details, open);
+            });
+          } else keepFollowing(() => placeResponse(responseBlock(turn), node));
+          if (data.content) keepFollowing(() => settleActivity(liveGroup));
+          else if (liveGroup?.dataset.startedAt) startActivity(liveGroup, "Working…");
           for (const call of data.toolCalls ?? []) getTool(call, turn, true);
         }
       } else if (type === "tool_start") {
@@ -9850,14 +9938,18 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         status.textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
         status.dataset.state = "approval";
         const tool = data.callId ? toolCalls.get(data.callId) : undefined;
-        tool?.set("Waiting for approval");
+        if (tool) tool.set("Waiting for approval");
+        else if (liveGroup?.dataset.startedAt) startActivity(liveGroup, status.textContent);
         const panel = approve(data, view, clearApproval);
-        view.approval.append(panel);
+        // The panel shrinks the chat while it is still docked above the composer.
+        keepFollowing(() => {
+          view.approval.append(panel);
+          append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
+        });
         void refreshInbox();
         view.approvals.set(data.id, { panel, tool });
         view.pendingApprovals = view.approvals.size;
         announceResponse(view, status.textContent, true);
-        append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
         renderSessions();
         syncControls();
         // A newly arrived request must never focus a decision button.
@@ -10006,9 +10098,9 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     for (const tool of toolCalls.values()) {
       if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
+    settleActivity(liveGroup);
     if (visible()) { state.run = null; state.steer = false; }
-    const previewReply = preview?.querySelector(".assistant-response:last-of-type");
-    const previewReasoning = reasoningState(previewReply);
+    const previewReasoning = reasoningState([...preview?.querySelectorAll(".reasoning") ?? []].at(-1));
     if (handoff) {
       handoffs.delete(previous.id);
       if (visible() && !sent) state.catalog = handoff.originalCatalog;
@@ -10106,7 +10198,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         stopped ? "Turn cancelled." : "Check the last result before retrying.", view.error));
     }
     if (partial && !regenerating) append(activity("Partial reply / Interrupted", partial));
-    if (partialReasoning && !regenerating) append(reasoningBlock(partialReasoning, { interrupted: true }));
+    if (partialReasoning && !regenerating) {
+      keepFollowing(() => appendReasoning(openActivity(responseBlock(turns.resolve()), el, icon),
+        reasoningBlock(partialReasoning, { interrupted: true })));
+    }
     state.busy = false;
     $("stop").disabled = false;
     syncControls();
