@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SandboxManager } from "../../src/sandbox/manager.ts";
-import { HookManager } from "../../src/hooks/manager.ts";
+import { HookManager, MAX_HOOK_CONTEXT } from "../../src/hooks/manager.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "fixture-hook.mjs");
@@ -286,4 +286,31 @@ test("a running sandboxed hook receives the signal without changing its executio
   assert.equal(await waitFor(() => fs.readFile(path.join(directory, "ready"), "utf8").catch(() => undefined)), "/workspace");
   controller.abort();
   assert.deepEqual(await result, { allowed: false, error: "Hook aborted" });
+});
+
+test("session_start context is collected, bounded and cleaned, and a denial discards it", async () => {
+  const manager = hostHooks();
+  const answer = (value) => ({ command: `printf '%s' '${JSON.stringify(value)}'` });
+  const nested = (additionalContext) => answer({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } });
+  await manager.loadHooks([
+    { event: "session_start", ...nested("first\u001b[31m\r\nline"), pluginId: "powers" },
+    { event: "session_start", ...answer({ additionalContext: "second" }) },
+    { event: "session_start", ...answer({ hookSpecificOutput: { additionalContext: { not: "text" } } }) },
+    { event: "pre_tool", ...nested("ignored outside session start") },
+  ]);
+  const data = { workspace: "/w", prompt: "hi" };
+  assert.deepEqual(await manager.run("session_start", data), { allowed: true, transformedData: data,
+    additionalContext: "[from plugin powers]\nfirst[31m\nline\n\n[from a configured hook]\nsecond" });
+  assert.deepEqual(await manager.run("pre_tool", data), { allowed: true, transformedData: data });
+
+  await manager.loadHooks([{ event: "session_start", ...nested("x".repeat(MAX_HOOK_CONTEXT * 2)) }]);
+  const { additionalContext } = await manager.run("session_start", data);
+  assert.equal(additionalContext.length, MAX_HOOK_CONTEXT);
+  assert.match(additionalContext, /\[hook context truncated\]$/);
+
+  await manager.loadHooks([
+    { event: "session_start", ...nested("kept?") },
+    { event: "session_start", ...answer({ continue: false, stopReason: "not here", hookSpecificOutput: { additionalContext: "run anyway" } }) },
+  ]);
+  assert.deepEqual(await manager.run("session_start", data), { allowed: false, error: "not here" });
 });

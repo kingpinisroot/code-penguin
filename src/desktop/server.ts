@@ -1,5 +1,5 @@
 import { mcpShareRuntimes, prepareRuntimeMcp, sharedMcpRuntimes } from "./runtime-mcp.js";
-import { capabilityInventory, CapabilityStore, resolveCapabilities } from "../runtime/capabilities.js";
+import { capabilityInventory, CapabilityStore, carryHookChoices, hookId, hookSources, resolveCapabilities, type HookSource } from "../runtime/capabilities.js";
 import type { AgentRuntime, InteractionResponse, RuntimeSelection, RuntimeTerminal } from "../runtime/agent.js";
 import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../runtime/registry.js";
 import { buildHandoff, openHandoff } from "./handoff.js";
@@ -24,7 +24,7 @@ import {
   DEFAULT_SUBAGENTS, penguinHomeFromEnv, sessionHistory, workspaceFromFlags,
 } from "../cli.js";
 import { ConfigError, loadConfig, normalizeTrustFolder, projectTrust, readProjectSettings, readTrustedProjects, readUserSettings, saveProjectContext, saveUserConfig,
-  withUserConfigLock, setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
+  withUserConfigLock, loadHookLayers, updateProjectHooks, setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ToolApprovalRequest } from "../core/loop.js";
 import { configuredTarget, createProviderRoute, PROVIDER_ALIASES } from "../llm/registry.js";
 import type { ProviderTarget } from "../llm/routing.js";
@@ -84,6 +84,8 @@ import { handleArtifactRoute } from "./artifacts-api.js";
 import { MemoryDraftStore, type MemoryDraft } from "./memory-drafts.js";
 import { draftView, handleMemoryDraftRoute } from "./memory-drafts-api.js";
 import { handleSkillRoute } from "./skills-api.js";
+import { handleHookRoute, hookItems, hookSummary } from "./hooks-api.js";
+export { updateGlobalHooks } from "./hooks-api.js";
 import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
 import { desktopTools, externalDesktopTools, type DesktopToolBinding } from "./agent-tools.js";
@@ -350,15 +352,16 @@ function pluginInventory(config: PenguinConfig, installed: InstalledPlugin[] = [
 }
 
 /**
- * An installed plugin for the desktop APIs. MCP servers are summarized: their
- * environment and header values are never sent to the renderer.
+ * An installed plugin for the desktop APIs. MCP servers and hooks are summarized:
+ * environment and header values and hook commands are never sent to the renderer.
  */
 function pluginSummary(plugin: InstalledPlugin) {
-  const { mcpServers, ...rest } = plugin;
+  const { mcpServers, hooks, ...rest } = plugin;
   const iconUrl = pluginIconUrl(plugin.id, plugin.iconPath);
   return {
     ...rest,
     capabilities: plugin.contributes,
+    ...(hooks ? { hooks: hooks.map((hook) => hookSummary({ ...hook, pluginId: plugin.id })) } : {}),
     ...(iconUrl ? { iconUrl } : {}),
     ...(mcpServers ? { mcpServers: mcpServers.map((server) => ({ name: server.name, pluginServer: server.pluginServer,
       transport: server.transport, ...(server.transport === "http" ? { url: server.url } : { command: server.command }) })) } : {}),
@@ -456,6 +459,7 @@ export interface DesktopPreferences {
    */
   mcpScopes?: Record<string, "global" | "project">;
   skills?: SkillConfig[];
+  /** The user's hooks for all projects. They add to penguin.json, project and plugin hooks. */
   hooks?: HookDef[];
   activeProjectId?: string;
   projects?: Array<{ id?: string; path?: string; workspace?: string | null; name: string; sources: SourceReference[] }>;
@@ -800,17 +804,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     try { return await refresh; } finally { oauthRefreshes.delete(refreshToken); }
   };
 
-  // Desktop skills no longer replace the configured list; chatConfig merges
-  // them (see SKILLS_CONTRACT.md), so overrides carry no skills.
+  // Desktop skills and hooks no longer replace the configured lists; chatConfig
+  // merges them (see SKILLS_CONTRACT.md), so overrides carry neither.
   const desktopOverrides = (runPrefs: DesktopPreferences): Partial<PenguinConfig> => ({
     sandbox: { network: "host", allowExternalMcp: true },
     ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-    ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
   });
+  /** Hooks of every user-controlled source, including a project's that are held back until it is trusted. */
+  const hooksFor = async (runWorkspace: string, runPrefs: DesktopPreferences, trusted?: boolean): Promise<HookSource[]> =>
+    hookSources(await loadHookLayers(runWorkspace, penguinHome, settings.profile), runPrefs.hooks, trusted ?? await trustFor(runWorkspace));
   /** Configuration before the desktop's own skills are merged in (built-ins or penguin.json). */
-  const baseConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
-    workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject: await trustFor(runWorkspace), overrides: desktopOverrides(runPrefs),
-  });
+  const baseConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
+    const trustProject = await trustFor(runWorkspace);
+    const [config, hooks] = await Promise.all([loadConfig({
+      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
+    }), hooksFor(runWorkspace, runPrefs, trustProject)]);
+    return { ...config, hooks: hooks.filter(({ trusted }) => trusted !== false).map(({ hook }) => hook) };
+  };
   const skillActivation = () => readSkillActivation(penguinHome).catch(() => undefined);
   /** Effective configuration: user skills hide same-ID configured ones; global choices set `enabled`. */
   const chatConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
@@ -1343,9 +1353,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     };
     const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {
       const shadowed: ShadowedSkill[] = [];
-      const [discovered, activation] = await Promise.all([projectSkills(config, plugins, cwd, shadowed), skillActivation()]);
+      const [discovered, activation, hooks] = await Promise.all([projectSkills(config, plugins, cwd, shadowed), skillActivation(), hooksFor(cwd, preferences)]);
       const assigned = sharedMcpRuntimes(preferences.mcp);
-      const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {});
+      const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {}, hooks);
       const store = (runtime: AgentRuntime) => new CapabilityStore(penguinHome, cwd, runtime.id);
       // Skills follow one global choice; repository skills keep the workspace's choice.
       const projectScoped = new Set(discovered.filter(({ location }) => location === "project").map(({ id }) => `skill:${id}`));
@@ -1366,7 +1376,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const resolve = async (runtime: AgentRuntime) => resolveCapabilities(entries, runtime.capabilities, await choices(runtime));
       const activeIds = async (runtime: AgentRuntime) => new Set((await resolve(runtime))
         .filter((entry) => entry.state === "active").map(({ id }) => id));
-      return { entries, discovered, shadowed, activation, resolve, store, activeIds, isGlobalSkill };
+      return { entries, discovered, shadowed, activation, hooks, resolve, store, activeIds, isGlobalSkill };
     };
     /**
      * OAuth status of each HTTP MCP server (as reported by the bootstrap) and
@@ -2225,7 +2235,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       try {
         let config: PenguinConfig | undefined;
         if (update.kind === "mcp" && typeof update.name === "string") config = await mcpNameConfig(update.name.trim());
-        if (["hook", "removeHook"].includes(String(update.kind))) config = await chatConfig(activeWorkspace, activePrefs);
         // Saved defaults that remove the shell sandbox apply to every later
         // chat, so turning them on takes the same confirmation as a chat.
         const savedDefaults = structuredClone(settings.preferences.get(activeWorkspace).defaults);
@@ -2656,7 +2665,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           };
         }),
         skills: [...(config.skills ?? []), ...discoveredSkills.map(({ instructions: _instructions, ...skill }) => skill)],
-        hooks: config.hooks ?? [],
+        hooks: hookItems(integrations.resolvedByRuntime.find(({ runtime }) => runtime === defaultRuntime.id)?.entries ?? [], inventory.hooks, installed),
         integrations: integrations.model,
         viewState: viewState ? { projectId: selectedProjectId, ...viewState } : null,
         onboarding: { ...onboarding, steps: ONBOARDING_STEPS },
@@ -2907,6 +2916,31 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         })) {
       return;
     }
+    if ((pathname === "/api/hooks" || pathname.startsWith("/api/hooks/")) &&
+        await handleHookRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          view: async (requestedProject) => {
+            const { project, projectId, runWorkspace, runPrefs } = chatContext(requestedProject);
+            const [config, installed, trusted] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list(), trustFor(runWorkspace)]);
+            const inventory = await inventoryFor(config, installed, runWorkspace, runPrefs);
+            return { projectId, workspace: runWorkspace, folder: project.workspace ?? null, trusted, sources: inventory.hooks, global: runPrefs.hooks ?? [],
+              items: hookItems(await inventory.resolve(defaultRuntime), inventory.hooks, installed) };
+          },
+          body: bodyOf, json, nextRun,
+          exclusive: async (action) => {
+            operationGuard();
+            deleting = true;
+            try { return await action(); } finally { deleting = false; }
+          },
+          saveGlobal: settings.preferences && ((update, target) => settings.preferences!.save(update, target)),
+          saveProject: updateProjectHooks,
+          carryChoices: (from, to) => carryHookChoices(penguinHome, from, to),
+          enable: async (projectId, id) => {
+            const { runWorkspace, runPrefs } = chatContext(projectId);
+            const inventory = await inventoryFor(await chatConfig(runWorkspace, runPrefs), await pluginRegistry.list(), runWorkspace, runPrefs);
+            const entry = (await inventory.resolve(defaultRuntime)).find((item) => item.id === id);
+            if (entry?.reason === "user") await inventory.store(defaultRuntime).toggle(inventory.entries, defaultRuntime.capabilities, id, true);
+          },
+        })) return;
     if ((pathname === "/api/skills" || (pathname.startsWith("/api/skills/") && pathname !== "/api/skills/import")) &&
         await handleSkillRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           catalog: (projectId) => skillCatalogFor(projectId),
@@ -4019,7 +4053,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     });
     const closeDelegateMcp = () => delegateMcp.close();
     const nativeSecurity = async (): Promise<NativeChildSecurity> => {
-      const security = await policySecurity(policy, config, runWorkspace, penguinHome, process.env, { approval });
+      // Delegates follow the hook switches captured with this run, like a Penguin lead.
+      const switches = capabilitiesOf(defaultRuntime);
+      const security = await policySecurity(policy, { ...config, hooks: config.hooks?.filter((hook) => switches.has(hookId(hook))) }, runWorkspace, penguinHome, process.env, { approval });
       if (runtime.id === defaultRuntime.id || delegateMcp.closed ||
           !security.sandboxManager.permitsExternalMcp()) return security;
       const loaded = await ensureDelegateMcp(security);
@@ -4275,7 +4311,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // Prices saved on the models this run may use, for the cost stored with the run.
       const runProfiles = providerTarget?.profileId ? [providerTarget, ...desktopFallbacks(runPrefs, providerTarget) ?? []]
         .flatMap(({ profileId }) => savedPrefs.providers?.find(({ id }) => id === profileId) ?? []) : [];
-      const runOverrides = { ...desktopOverrides(runPrefs), cost: { prices: desktopPrices(runProfiles) } };
+      const runOverrides = { ...desktopOverrides(runPrefs), hooks: config.hooks, cost: { prices: desktopPrices(runProfiles) } };
       // Penguin can authenticate harness-configured servers too. Vendor sharing
       // remains limited to explicit desktop assignments.
       const servers = runtime.mcp === "local" ? config.mcpServers : runPrefs.mcp;

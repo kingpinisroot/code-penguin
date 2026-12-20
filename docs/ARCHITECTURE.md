@@ -522,7 +522,11 @@ loaded, and changes to the running conversation itself. See
 
 The local plugin registry supports native command aliases and shell hooks.
 Hooks need both `hooks.register` and `shell.execute`, and run under the same
-launcher and cancellation policy as user hooks. Claude Code directories with
+launcher and cancellation policy as user hooks. Each plugin hook can be
+switched off per project below the plugin's own switch. `session_start` hooks
+may return `additionalContext`. The run's lead agent gets it as delimited,
+untrusted prompt text of at most 16,000 characters; a denial still stops the
+run and discards the context. Claude Code directories with
 `.claude-plugin/plugin.json` can contribute Markdown skills, commands and
 agents through the conventional `skills/`, `commands/` and `agents/` paths.
 These contributions become available after permission grants and enablement.

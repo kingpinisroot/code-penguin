@@ -1704,14 +1704,16 @@ dialog::backdrop { background: var(--scrim); }
 .permission-popover > strong, .permission-lock { padding: 5px 8px; }
 .permission-popover:not(:has([data-permission]:disabled)) .permission-lock { display: none; }
 /* The chat minimap: a dash per question, in the margin beside the text column. */
-.turn-rail { position: absolute; z-index: 2; left: 10px; top: 45%; display: flex; flex-direction: column; width: 26px; max-height: 60%; transform: translateY(-50%); }
+/* It moves in from the edge where the margin is wide, and never reaches the text. */
+#chat { --rail-left: clamp(8px, calc(50% - 480px), 32px); }
+.turn-rail { position: absolute; z-index: 2; left: var(--rail-left); top: 50%; display: flex; flex-direction: column; width: 26px; max-height: 60%; transform: translateY(-50%); }
 .turn-rail button { display: flex; flex: 0 1 9px; align-items: center; width: 100%; min-height: 3px; padding: 0; border: 0; border-radius: 0; background: none; cursor: pointer; }
-.turn-rail button::before { content: ""; width: 9px; height: 2px; border-radius: 1px; background: var(--muted); opacity: .45; transition: width var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
-.turn-rail .visible::before { background: var(--text); opacity: .9; }
+.turn-rail button::before { content: ""; width: 12px; height: 2px; border-radius: 1px; background: var(--muted); opacity: .7; transition: width var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
+.turn-rail .visible::before { width: 18px; background: var(--accent); opacity: 1; }
 .turn-rail button:is(:hover, :focus-visible)::before { width: 24px; background: var(--text); opacity: 1; }
-.turn-rail button:is(:has(+ button:hover), button:hover + button)::before { width: 15px; }
+.turn-rail button:is(:has(+ button:hover), button:hover + button)::before { width: 18px; }
 .turn-rail button:focus-visible { outline: none; }
-.turn-preview { position: absolute; z-index: 3; left: 44px; width: min(320px, calc(100% - 60px)); padding: 10px 13px; border: 1px solid var(--stroke); border-radius: 10px; background: var(--surface); box-shadow: var(--elevation); pointer-events: none; font-size: 13px; line-height: 1.5; }
+.turn-preview { position: absolute; z-index: 3; left: calc(var(--rail-left) + 34px); width: min(320px, calc(100% - 60px)); padding: 10px 13px; border: 1px solid var(--stroke); border-radius: 10px; background: var(--surface); box-shadow: var(--elevation); pointer-events: none; font-size: 13px; line-height: 1.5; }
 .turn-preview strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .turn-preview p { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; margin: 2px 0 0; color: var(--muted); overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { .turn-rail button::before { transition: none; } }
@@ -4340,3 +4342,31 @@ details.plugin-inclusions > .plugin-inclusion { margin: 4px 6px 0 0; }
 .code-resize { display: grid; height: 12px; place-items: center; cursor: ns-resize; touch-action: none; }
 .code-resize::before { content: ""; height: 3px; width: 32px; border-radius: 2px; background: var(--control-stroke); }
 .code-resize:is(:hover, :focus-visible)::before { background: var(--accent); }
+
+#dialog-x { display: grid; place-items: center; padding: 0; flex: none; }
+#dialog-x .icon-svg { margin: 0; }
+#servers .mcp-server-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
+#servers .mcp-server-row > :first-child { grid-column: 1 / -1; container-type: inline-size; }
+#servers .mcp-server-row > .row-actions { grid-column: 2; flex-wrap: wrap; }
+#servers .mcp-stepper { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.runtime-matrix td:last-child { overflow-wrap: normal; }
+@container (max-width: 550px) {
+  #servers .mcp-stepper { grid-template-columns: 1fr; }
+  .runtime-matrix tr { display: grid; grid-template-columns: 1fr auto; align-items: center; }
+  .runtime-matrix td:last-child { grid-column: 1 / -1; }
+  .runtime-matrix table, .runtime-matrix tbody { display: block; }
+}
+@media (max-width: 850px) {
+  #servers .mcp-server-row > .row-actions, #servers .mcp-server-row > .status { grid-column: 1 / -1; justify-content: flex-start; }
+}
+#chat:has(.turn-rail:not([hidden])) .chat-inner { max-width: calc(100% - 80px); }
+#hooks-list h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#hooks-list .record { flex-wrap: wrap; }
+#hooks-list .record > :first-child { flex-basis: 260px; overflow-wrap: anywhere; }
+#dialog .hook-scope { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; padding: 4px; border: 1px solid var(--stroke); border-radius: 10px; }
+#dialog .hook-scope label { display: flex; justify-content: center; align-items: center; padding: 8px; cursor: pointer; border-radius: 6px; }
+#dialog .hook-scope input { width: 14px; height: 14px; accent-color: var(--accent); }
+#dialog .hook-scope label:has(:checked) { background: var(--accent-surface); color: var(--accent); }
+#dialog .hook-scope label:has(:disabled) { opacity: .6; cursor: default; }
+#dialog-body div:has(> label [data-oauth-scope]) { display: grid; gap: 6px; }
+#dialog-body label:has([data-oauth-scope]) { flex-direction: row-reverse; justify-content: flex-end; }

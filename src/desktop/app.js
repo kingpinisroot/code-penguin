@@ -4165,8 +4165,9 @@ function fallbackIntegrationGroup(kind) {
       });
     } else if (kind === "hooks") {
       items = (state.boot.hooks ?? []).map((hook, index) => {
-        add("active");
-        return { id: "hook:" + index, name: hook.event, status: "active", toggleable: false };
+        const status = hook.status ?? "active";
+        add(status);
+        return { id: hook.id ?? "hook:" + index, name: hook.event, status, toggleable: Boolean(hook.toggleable) };
       });
     } else {
       items = (state.boot.plugins ?? []).filter((plugin) => plugin.kind === "penguin").map((plugin) => {
@@ -8003,13 +8004,16 @@ function renderMcpCatalog() {
 }
 
 function projectMcpSwitch(server) {
-  const enabled = Boolean(server.enabledInProject);
+  return projectSwitch("mcp:" + server.name, server.name, Boolean(server.enabledInProject));
+}
+
+function projectSwitch(id, name, enabled) {
   const line = el("div", undefined, "mcp-access");
   const label = "Enabled in this project";
   const toggle = button("", async () => {
     toggle.disabled = true;
     try {
-      await request("/api/capabilities", "PATCH", { runtime: "penguin", id: "mcp:" + server.name,
+      await request("/api/capabilities", "PATCH", { runtime: "penguin", id,
         projectId: activeProject().id, enabled: !enabled });
       await reloadBoot();
     } catch (error) {
@@ -8018,7 +8022,7 @@ function projectMcpSwitch(server) {
     }
   }, "capability-toggle");
   toggle.setAttribute("role", "switch");
-  toggle.setAttribute("aria-label", label + " · " + server.name + " · Penguin");
+  toggle.setAttribute("aria-label", label + " · " + name + " · Penguin");
   toggle.setAttribute("aria-checked", String(enabled));
   toggle.disabled = settingsBusy();
   line.append(toggle, el("span", label + " · Penguin"));
@@ -8085,7 +8089,7 @@ function renderServers() {
       if (!server.disabled) copy.append(projectMcpSwitch(server));
       copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
     } else if (scope === "project") copy.append(el("small", "Legacy workspace entry. A local definition takes precedence over a global one with the same name."));
-    row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
+    if (!(remote && server.oauthStatus === "connected" && server.credentialSource === "none")) copy.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
     if (remote) {
       const status = server.oauthStatus ?? "disconnected";
       const badge = el("small", `OAuth · ${status}`, "oauth-state");
@@ -8218,20 +8222,37 @@ function renderHooks() {
   const empty = $("hooks-empty");
   const hooks = state.boot.hooks ?? [];
   const labels = new Map(hookEvents);
-  const rows = hooks.map((hook, index) => {
-    const row = record(labels.get(hook.event) ?? hook.event,
-      hook.matcher ? `Matches ${hook.matcher} / ${hook.timeoutMs ?? 5000} ms timeout` : `${hook.timeoutMs ?? 5000} ms timeout`, [
-      editorButton("Edit", () => hookDialog(hook)),
-      editorButton("Remove", () => modal("Remove hook?", "Remove hook", () => save({ kind: "removeHook", event: hook.event, command: hook.command }), [], hook.command), "danger"),
-    ]);
-    const entry = integrationModel()?.hooks?.items?.[index];
-    const target = integrationGroupFor("hooks").items?.[index];
-    const item = entry?.name === hook.event ? entry : null;
-    const statusKey = item?.status ?? "active";
-    row.dataset.integrationStatus = statusKey;
-    // Attention lists and search link to this row.
-    if (target?.name === hook.event) row.dataset.integration = target.id;
-    row.firstElementChild.append(el("code", hook.command), statusChip(statusKey, item?.reason ?? (statusKey === "needs-trust" ? "untrusted" : undefined)));
+  const projectId = activeProject()?.id;
+  const rows = hooks.map(hook => {
+    const title = labels.get(hook.event) ?? hook.event;
+    const source = hook.scope === "plugin" ? "Plugin · " + hook.source : hook.source;
+    const description = [hook.claudeEvent, hook.matcher && "Matches " + hook.matcher,
+      (hook.timeoutMs ?? 5000) + " ms timeout"].filter(Boolean).join(" · ");
+    const actions = [];
+    if (hook.editable) {
+      const path = "/api/hooks/" + encodeURIComponent(hook.id) + "?projectId=" + encodeURIComponent(projectId ?? "");
+      const open = async remove => {
+        try {
+          const { hook: detail } = await request(path);
+          if (projectId !== activeProject()?.id || $("dialog").open) return;
+          if (!remove) return hookDialog(detail);
+          modal("Remove hook?", "Remove hook", async () => {
+            await request(path, "DELETE");
+            await reloadBoot();
+          }, [el("pre", detail.command)], title + " · " + source);
+        } catch (error) { notice(error.message); }
+      };
+      actions.push(editorButton("Edit", () => open(false)), editorButton("Remove", () => open(true), "danger"));
+    }
+    if (hook.status === "needs-trust") actions.push(editorButton("Review trust", manageTrust));
+    const row = record(title, description, actions);
+    row.dataset.integrationStatus = hook.status;
+    row.dataset.integration = hook.id;
+    row.dataset.hookScope = hook.scope;
+    const copy = row.firstElementChild;
+    copy.querySelector("h3").append(el("span", source, "mcp-scope"), statusChip(hook.status, hook.reason));
+    if (hook.reasonLabel && !hook.enabled) copy.append(el("small", hook.reasonLabel));
+    if (hook.toggleable && projectId) copy.append(projectSwitch(hook.id, title + " · " + source, hook.enabled));
     return row;
   });
   container.replaceChildren(...rows);
@@ -8249,9 +8270,35 @@ function hookDialog(item) {
   const command = field("Shell command", "command", item?.command, { required: true, multiline: true });
   const matcher = field("Matcher (optional regex)", "matcher", item?.matcher);
   const timeout = field("Timeout (ms)", "timeoutMs", item?.timeoutMs ?? 5000, { type: "number", required: true, min: 50, max: 60000 });
-  modal(item ? "Edit hook" : "Add hook", "Save hook", (form) =>
-    save({ ...Object.fromEntries(form), kind: "hook", previous: item && { event: item.event, command: item.command } }),
-  [event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
+  const projectId = activeProject()?.id;
+  const scope = el("fieldset", undefined, "hook-scope");
+  scope.append(el("legend", "Run in"));
+  const hint = el("p", undefined, "muted");
+  const hasFolder = Boolean(activeProject()?.workspace);
+  const selected = item?.scope ?? (hasFolder ? "project" : "global");
+  for (const [value, label] of [["project", "This project"], ["global", "All projects"]]) {
+    const option = el("label");
+    const input = el("input");
+    input.type = "radio";
+    input.name = "scope";
+    input.value = value;
+    input.checked = value === selected;
+    input.disabled = value === "project" ? !hasFolder : item?.scope === "project" && !state.boot.trust?.trusted;
+    input.onchange = () => {
+      hint.textContent = value === "global" ? "Runs in all projects, including untrusted folders."
+        : state.boot.trust?.trusted ? "Saved in this project’s .penguin/settings.json."
+        : "This hook stays inactive until you trust this folder.";
+    };
+    if (input.checked) input.onchange();
+    option.append(input, label);
+    scope.append(option);
+  }
+  modal(item ? "Edit hook" : "Add hook", "Save hook", async form => {
+    if (projectId !== activeProject()?.id) throw new Error("Project changed. Open the hook again.");
+    await request(item ? "/api/hooks/" + encodeURIComponent(item.id) : "/api/hooks",
+      item ? "PATCH" : "POST", { ...Object.fromEntries(form), projectId });
+    await reloadBoot();
+  }, [scope, hint, event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
 }
 
 function mcpDialog(item, entry) {
@@ -8285,6 +8332,42 @@ function mcpDialog(item, entry) {
   const oauthScopes = field("OAuth scopes (optional)", "oauthScopes", (item?.oauthScopes ?? []).join(" "), {
     placeholder: "Space-separated scopes",
   });
+  const githubScopeOptions = [
+    ["repo", "repo — grants read and write access to repositories"],
+    ["read:org", "read:org — read-only access to organizations and teams"],
+    ["read:user", "read:user — read-only access to your user profile"],
+    ["user:email", "user:email — read-only access to your email addresses"],
+    ["workflow", "workflow — read and write access to GitHub Actions workflows"],
+    ["gist", "gist — read and write access to gists"],
+  ];
+  const scopeBoxes = [];
+  const syncScopeBoxes = () => {
+    const selected = new Set(oauthScopes.lastElementChild.value.split(/\s+/).filter(Boolean));
+    for (const { scope, input } of scopeBoxes) input.checked = selected.has(scope);
+  };
+  if (github) {
+    for (const [scope, label] of githubScopeOptions) {
+      const choice = field(label, "", false, { type: "checkbox" });
+      const input = choice.lastElementChild;
+      input.removeAttribute("name");
+      input.value = scope;
+      input.dataset.oauthScope = scope;
+      input.onchange = () => {
+        const tokens = oauthScopes.lastElementChild.value.split(/\s+/).filter(Boolean);
+        const next = input.checked
+          ? tokens.includes(scope) ? tokens : [...tokens, scope]
+          : tokens.filter(token => token !== scope);
+        oauthScopes.lastElementChild.value = next.join(" ");
+        syncScopeBoxes();
+      };
+      scopeBoxes.push({ scope, choice, input });
+    }
+  }
+  const scopeGroup = scopeBoxes.length ? el("div") : undefined;
+  if (scopeGroup) {
+    scopeGroup.append(el("p", "Optional GitHub scopes (unchecked by default)", "muted"),
+      ...scopeBoxes.map(({ choice }) => choice));
+  }
   const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
   if (["https://api.githubcopilot.com/mcp/", "https://api.githubcopilot.com/mcp"].includes(item?.url ?? install?.url)) {
     oauthHelp.textContent = "Leave the client ID blank to sign in with Code Penguin. To use your own GitHub OAuth app, enable Device Flow and enter its public client ID. Never enter a client secret.";
@@ -8305,6 +8388,7 @@ function mcpDialog(item, entry) {
     const http = transport.lastElementChild.value === "http";
     const method = authType.lastElementChild.value;
     const envName = authEnv.lastElementChild.value.trim();
+    syncScopeBoxes();
     const saved = item?.hasAuth && item.transport === transport.lastElementChild.value && (http
       ? method === item.authType && url.lastElementChild.value.trim() === item.url &&
         (method !== "header" || authHeaderName.lastElementChild.value.trim() === item.authHeaderName)
@@ -8323,6 +8407,7 @@ function mcpDialog(item, entry) {
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
     oauthClientId.hidden = oauthScopes.hidden = !http;
+    if (scopeGroup) scopeGroup.hidden = !http;
     oauthHelp.hidden = !http;
     authEnv.hidden = http;
     authToken.hidden = http ? !method : !envName;
@@ -8334,6 +8419,7 @@ function mcpDialog(item, entry) {
     authHeaderName.lastElementChild.disabled = authHeaderName.hidden;
     oauthClientId.lastElementChild.disabled = !http;
     oauthScopes.lastElementChild.disabled = !http;
+    for (const { input } of scopeBoxes) input.disabled = !http;
     authHeaderName.lastElementChild.required = !authHeaderName.hidden;
     credential.disabled = authToken.hidden;
     credential.required = !credential.disabled && !saved;
@@ -8352,13 +8438,14 @@ function mcpDialog(item, entry) {
     update();
   };
   for (const input of [name, authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
+  oauthScopes.lastElementChild.oninput = syncScopeBoxes;
   update();
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
       shareWithRuntimes: form.getAll("shareWithRuntimes"),
       ...(entry ? { catalogId: entry.id } : {}) }),
   [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
-    oauthClientId, oauthScopes, oauthHelp, ...shares.map(({ share }) => share), help],
+    oauthClientId, oauthScopes, ...(scopeGroup ? [scopeGroup] : []), oauthHelp, ...shares.map(({ share }) => share), help],
   entry ? "Available in all projects. Enable this server and grant access per project when ready."
     : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
     : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);
@@ -11272,6 +11359,14 @@ function showUsage() {
   if (context) details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"));
   if (metadata?.durationMs !== undefined) details.push(el("p",
     `Run took ${formatDuration(metadata.durationMs)}${metadata.firstTokenMs !== undefined ? ` · first token after ${formatDuration(metadata.firstTokenMs)}` : ""}`, "muted"));
+  const timing = metadata?.runTiming;
+  if (timing && [timing.providerMs, timing.toolMs, timing.sandboxSetupMs].every(Number.isFinite)) {
+    details.push(usageTable([
+      ["Model requests", formatDuration(timing.providerMs)],
+      ["Tool calls", formatDuration(timing.toolMs)],
+      ["Sandbox setup", formatDuration(timing.sandboxSetupMs)],
+    ]), el("small", "Cumulative times can overlap. Tool calls include their sandbox setup and approval waits.", "muted"));
+  }
   threads.usage(state.session?.id, [usage, ...details]);
 }
 $("usage-open").onclick = showUsage;

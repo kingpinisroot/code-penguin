@@ -1,10 +1,10 @@
 import { constants } from "node:fs";
-import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { RuntimeLink, RuntimeMount, SandboxPolicy } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { mountsPluginRoot } from "./linux.js";
+import { nativeFs as fs } from "./native-fs.js";
 
 const MAX_PACKAGE_DEPENDENCIES = 256;
 const SYSTEM_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/workspace"];
@@ -132,16 +132,27 @@ async function packageRoot(file: string): Promise<string | undefined> {
 async function inspectRuntimeTree(root: string, policy: SandboxPolicy): Promise<void> {
   const pending = [root];
   let visited = 0;
+  // Batch lookups so libuv's small thread pool stays busy; the limits and
+  // deny checks are applied to every entry exactly as in a serial walk.
+  const STAT_BATCH = 128;
   while (pending.length) {
-    const current = pending.pop()!;
-    denied(policy, current);
-    if (++visited > 100_000) throw new SandboxFailure("runtime-unavailable", `Runtime package is too large to inspect: ${root}`);
-    const info = await fs.lstat(current);
-    if (info.isSymbolicLink()) {
-      const target = await fs.realpath(current).catch(() => current);
-      denied(policy, target);
-    } else if (info.isDirectory()) {
-      for (const entry of await fs.readdir(current)) pending.push(path.join(current, entry));
+    const batch = pending.splice(-STAT_BATCH);
+    for (const current of batch) {
+      denied(policy, current);
+      if (++visited > 100_000) throw new SandboxFailure("runtime-unavailable", `Runtime package is too large to inspect: ${root}`);
+    }
+    const infos = await Promise.all(batch.map((current) => fs.lstat(current)));
+    const directories: string[] = [];
+    for (const [index, current] of batch.entries()) {
+      const info = infos[index]!;
+      if (info.isSymbolicLink()) {
+        const target = await fs.realpath(current).catch(() => current);
+        denied(policy, target);
+      } else if (info.isDirectory()) directories.push(current);
+    }
+    const listings = await Promise.all(directories.map((directory) => fs.readdir(directory)));
+    for (const [index, entries] of listings.entries()) {
+      for (const entry of entries) pending.push(path.join(directories[index]!, entry));
     }
   }
 }

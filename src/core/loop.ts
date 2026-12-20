@@ -1,6 +1,7 @@
 // PENGUIN: provider-agnostic agent loop.
 // One turn = one model completion plus all requested tool executions. Permission
 // checks, sandbox confinement, hooks and UI events are applied to every call.
+import { runTiming, type RunTiming } from "./run-timing.js";
 import {
   PROVIDER_REGISTRY,
   resolveProvider,
@@ -320,6 +321,7 @@ export interface LoopResult {
   durationMs: number;
   /** Time until the first streamed token or reasoning chunk, when one arrived. */
   firstTokenMs?: number;
+  timing?: RunTiming;
   stopReason: "complete" | "max-turns" | "aborted" | "truncated" | "paused" | "loop-guard";
   /** Per-response usage, newest last (bounded to 500 entries). */
   turnUsage: TurnUsage[];
@@ -468,6 +470,12 @@ interface PreparedTool {
 }
 
 export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
+  const timing = { providerMs: 0, toolMs: 0, sandboxSetupMs: 0 };
+  return runTiming.run(timing, () => runMeasuredLoop(opts, timing));
+}
+
+async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promise<LoopResult> {
+  const startedAt = Date.now();
   const workspace = opts.workspace;
   if (!workspace) throw new Error("AgentLoop: workspace is required");
   const history = normalizeHistory(opts.history ?? []);
@@ -547,6 +555,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   };
   let { tools, toolSpecs } = await availableTools();
   let selectedRules = selectRules(rules, activePaths, opts.manualRules);
+  let hookContext: string | undefined;
   const systemMessage = () => {
     selectedRules = selectRules(rules, activePaths, opts.manualRules);
     return promptMessages(buildPromptLayers({
@@ -558,7 +567,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       role: opts.systemPrompt, agent: opts.agentSettings, project: opts.projectContext,
       projectFiles: files.project, userFiles: files.user, memoryDirectory: opts.memoryDirectory,
       sources: opts.sources, skills: opts.skills, selectedSkill: opts.selectedSkill,
-      rules: selectedRules, activePaths: [...activePaths].sort(), repoMap: repoMapText,
+      rules: selectedRules, activePaths: [...activePaths].sort(), repoMap: repoMapText, hookContext,
     }));
   };
   const messages: ChatMessage[] = [systemMessage(), ...history];
@@ -601,7 +610,13 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     messages.push(message);
     await notify(opts.onMessage, message);
   }
-  await runStartHook(hooks, { workspace, prompt: opts.prompt }, opts.signal);
+  const startContext = await runStartHook(hooks, { workspace, prompt: opts.prompt }, opts.signal);
+  // Session context is for the lead; a helper follows its own instructions and the lead's task.
+  if (startContext && !opts.subagentDepth) {
+    hookContext = startContext;
+    refreshSystem();
+    await emit(opts.ui, { type: "log", data: `session_start hooks added ${startContext.length} characters of context` });
+  }
 
   const usage = { promptTokens: 0, completionTokens: 0 };
   const usageDetails: { reported: TokenUsage; estimated: TokenUsage } = { reported: {}, estimated: {} };
@@ -613,7 +628,6 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   let contextTokensSource: ResponseMetadata["contextTokensSource"] | undefined;
   let finishReason: string | undefined;
   let truncated = false;
-  const startedAt = Date.now();
   let firstTokenAt: number | undefined;
   const noteToken = () => { firstTokenAt ??= Date.now(); };
   let turns = 0;
@@ -642,6 +656,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       opts, workspace, permissionMode, permissions, plan, sandbox, hooks, env, tools, turns, provider, memory, changes: changeBudget, rules,
     });
     const durationMs = Date.now() - started;
+    timing.toolMs += durationMs;
     toolSpan.setAttributes({ "penguin.tool.outcome": toolResult.error ? "error" : "ok", "penguin.duration_ms": durationMs });
     toolSpan.end();
     return { call, prepared, toolResult, durationMs };
@@ -894,6 +909,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       // Visible output on this turn makes a transparent provider retry unsafe.
       let streamed = false;
       let response: Awaited<ReturnType<LlmProvider["chat"]>> | undefined;
+      const requestStart = performance.now();
       try {
         response = await provider.chat({
           messages: requestMessages,
@@ -909,7 +925,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
           onReasoningDelta: opts.onReasoningDelta ? (delta) => { streamed = true; noteToken(); opts.onReasoningDelta?.(turns, delta); } : undefined,
           onStatus: opts.onStatus,
         });
+        timing.providerMs += Math.round(performance.now() - requestStart);
       } catch (error) {
+        timing.providerMs += Math.round(performance.now() - requestStart);
         if (!opts.signal?.aborted) {
           requestSpan.fail(error);
           requestSpan.end();
@@ -1141,6 +1159,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     turnLimit: { segmentTurns: maxTurns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, autoContinued, autoContinueLimit,
       reached: stopReason === "max-turns", skippedToolCalls },
     recovery,
+    timing: { ...timing },
     durationMs: Date.now() - startedAt,
     ...(firstTokenAt === undefined ? {} : { firstTokenMs: firstTokenAt - startedAt }) };
 }
@@ -1753,10 +1772,11 @@ async function runStartHook(
   hooks: HookManager,
   data: { workspace: string; prompt: string },
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<string | undefined> {
   const result = await hooks.run("session_start", data, signal);
-  if (signal?.aborted) return;
+  if (signal?.aborted) return undefined;
   if (!result.allowed) throw new Error(`session_start hook failed: ${result.error ?? "denied"}`);
+  return result.additionalContext;
 }
 
 type CompactionOptions = Pick<AgentLoopOptions, "prompt" | "compactionThreshold" | "compactionKeep" |

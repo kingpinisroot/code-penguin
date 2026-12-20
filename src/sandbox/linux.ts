@@ -1,17 +1,22 @@
+import { measureSandboxSetup } from "../core/run-timing.js";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import { accessSync, constants, type BigIntStats } from "node:fs";
-import fs from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { EnforcementReport, RuntimeLink, RuntimeMount, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
+import { nativeFs as fs } from "./native-fs.js";
 
 const BWRAP = "/usr/bin/bwrap";
 const VISIBLE_WORKSPACE = "/workspace";
 const MAX_ENTRIES = 150_000;
+// Bounded parallelism for per-entry lstat calls: libuv serves them from a
+// small thread pool, so issuing one at a time leaves it mostly idle.
+const STAT_BATCH = 128;
 
 export const LINUX_ISOLATION = {
   namespaces: ["user", "mount", "PID", "IPC", "UTS", "cgroup"],
@@ -101,7 +106,7 @@ export async function dedicatedWorkspace(directory: string): Promise<string> {
   return workspace;
 }
 
-export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: fs.FileHandle[]): Promise<string[]> {
+export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: FileHandle[]): Promise<string[]> {
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Linux amd64 is required for the Bubblewrap sandbox.");
   }
@@ -244,30 +249,37 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
       }
       // Keep directory traversal anchored to the inspected parent even if it is renamed.
       const openedDirectory = `/proc/self/fd/${handle.fd}`;
-      const children: string[] = [];
-      for (const name of await fs.readdir(openedDirectory)) {
-        options.signal?.throwIfAborted();
-        if (++entries > MAX_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
-        const relative = path.join(directory, name);
-        children.push(relative);
-        const childPath = path.join(openedDirectory, name);
-        // Editors and build tools may replace ordinary entries between readdir and lstat.
-        const info = await fs.lstat(childPath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        if (!info) continue;
-        const denied = options.denied(path.join(workspace, relative), relative);
-        if (info.isSymbolicLink()) {
-          if (denied) throw new Error(`Protected workspace path is a symlink: ${relative}`);
-          continue;
+      const names = await fs.readdir(openedDirectory);
+      const relativePath = (name: string) => directory ? `${directory}/${name}` : name;
+      const children = names.map(relativePath);
+      for (let offset = 0; offset < names.length; offset += STAT_BATCH) {
+        const batch = names.slice(offset, offset + STAT_BATCH);
+        for (const name of batch) {
+          options.signal?.throwIfAborted();
+          if (++entries > MAX_ENTRIES) throw new Error("Workspace exceeds the sandbox inspection limit.");
         }
-        if (denied || !info.isDirectory() && !info.isFile()) mask(relative, info.isDirectory());
-        else if (info.isDirectory()) await maskProtected(childPath, relative, info);
-        else if (info.nlink > 1n) {
-          const key = `${info.dev}:${info.ino}`;
-          const group = hardlinks.get(key) ?? { links: Number(info.nlink), paths: [] };
-          group.paths.push(relative);
-          hardlinks.set(key, group);
+        // Editors and build tools may replace ordinary entries between readdir and lstat.
+        const stats = await Promise.all(batch.map((name) => fs.lstat(`${openedDirectory}/${name}`, { bigint: true })
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+          })));
+        for (const [index, name] of batch.entries()) {
+          const info = stats[index];
+          if (!info) continue;
+          const relative = relativePath(name);
+          const denied = options.denied(`${workspace}/${relative}`, relative);
+          if (info.isSymbolicLink()) {
+            if (denied) throw new Error(`Protected workspace path is a symlink: ${relative}`);
+            continue;
+          }
+          if (denied || !info.isDirectory() && !info.isFile()) mask(relative, info.isDirectory());
+          else if (info.isDirectory()) await maskProtected(`${openedDirectory}/${name}`, relative, info);
+          else if (info.nlink > 1n) {
+            const key = `${info.dev}:${info.ino}`;
+            const group = hardlinks.get(key) ?? { links: Number(info.nlink), paths: [] };
+            group.paths.push(relative);
+            hardlinks.set(key, group);
+          }
         }
       }
       directories.set(directory, children);
@@ -343,23 +355,31 @@ async function maskPluginTree(
         throw new Error("A plugin directory was replaced during sandbox setup.");
       }
       const opened = `/proc/self/fd/${handle.fd}`;
-      for (const name of await fs.readdir(opened)) {
-        signal?.throwIfAborted();
-        if (++entries > MAX_PLUGIN_ENTRIES) throw new Error("Plugin directory exceeds the sandbox inspection limit.");
-        const childPath = path.join(opened, name);
-        const childLogical = path.join(logicalPath, name);
-        const info = await fs.lstat(childPath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        if (!info) continue;
-        // Installed plugins hold only regular files and folders; anything else is refused.
-        if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
-          throw new Error(`Plugin directory contains an unsafe entry: ${childLogical}`);
+      const names = await fs.readdir(opened);
+      for (let offset = 0; offset < names.length; offset += STAT_BATCH) {
+        const batch = names.slice(offset, offset + STAT_BATCH);
+        for (const name of batch) {
+          signal?.throwIfAborted();
+          if (++entries > MAX_PLUGIN_ENTRIES) throw new Error("Plugin directory exceeds the sandbox inspection limit.");
         }
-        if (info.isDirectory()) {
-          if (denied(childLogical, childLogical)) args.push("--tmpfs", childLogical, "--remount-ro", childLogical);
-          else await visit(childPath, childLogical, info, depth + 1);
-        } else if (info.nlink > 1n || denied(childLogical, childLogical)) args.push("--ro-bind", "/dev/null", childLogical);
+        const stats = await Promise.all(batch.map((name) => fs.lstat(`${opened}/${name}`, { bigint: true })
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+          })));
+        for (const [index, name] of batch.entries()) {
+          const info = stats[index];
+          if (!info) continue;
+          const childPath = `${opened}/${name}`;
+          const childLogical = `${logicalPath}/${name}`;
+          // Installed plugins hold only regular files and folders; anything else is refused.
+          if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
+            throw new Error(`Plugin directory contains an unsafe entry: ${childLogical}`);
+          }
+          if (info.isDirectory()) {
+            if (denied(childLogical, childLogical)) args.push("--tmpfs", childLogical, "--remount-ro", childLogical);
+            else await visit(childPath, childLogical, info, depth + 1);
+          } else if (info.nlink > 1n || denied(childLogical, childLogical)) args.push("--ro-bind", "/dev/null", childLogical);
+        }
       }
     } finally {
       await handle.close();
@@ -387,7 +407,7 @@ export async function spawnIsolated(
       }
       runtimeHandles.push(handle);
     }
-    const args = await linuxSandboxArgs(options, runtimeHandles);
+    const args = await measureSandboxSetup(() => linuxSandboxArgs(options, runtimeHandles));
     options.signal?.throwIfAborted();
     const variables = Object.entries(options.toolEnvironment ?? {}).flatMap(([name, value]) => {
       if (value === undefined) return [];

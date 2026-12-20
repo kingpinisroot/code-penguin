@@ -1786,14 +1786,35 @@ test("HTTP MCP browser sign-in uses a public client without a PAT and reports un
     await until(`q("#alert").textContent.includes("did not advertise OAuth")`);
     await evaluate('act("github", "Edit")');
     assert.ok(await evaluate(`q("[name=authType]").textContent.includes("personal access token") && q("[name=authToken]").disabled`));
-    await evaluate(`q("[name=oauthClientId]").value = "public-id"; q("[name=oauthScopes]").value = "repo read:user"; q("#confirm").click()`);
+    assert.equal(await evaluate('q("[name=oauthScopes]").value'), "");
+    const scopeChoices = await evaluate(`[...document.querySelectorAll("#dialog input[data-oauth-scope]")].map(box => ({
+      scope: box.dataset.oauthScope, checked: box.checked, label: box.closest("label").textContent,
+    }))`);
+    assert.match(scopeChoices.find(item => item.scope === "repo").label, /repo.*write/);
+    assert.ok(scopeChoices.find(item => item.scope === "read:org") && scopeChoices.find(item => item.scope === "read:user"));
+    assert.ok(scopeChoices.every(item => !item.checked));
+    assert.equal(await evaluate(`(() => {
+      const scopes = q("[name=oauthScopes]");
+      scopes.value = "custom:scope";
+      scopes.dispatchEvent(new Event("input", { bubbles: true }));
+      const box = scope => [...document.querySelectorAll("#dialog input[data-oauth-scope]")]
+        .find(item => item.dataset.oauthScope === scope);
+      box("repo").click();
+      box("read:user").click();
+      q("[name=oauthClientId]").value = "public-id";
+      return scopes.value;
+    })()`), "custom:scope repo read:user");
+    assert.ok(await evaluate(`[...document.querySelectorAll("#dialog input[data-oauth-scope]")]
+      .filter(box => box.checked).map(box => box.dataset.oauthScope).join(" ") === "repo read:user"`));
+    await evaluate('q("#confirm").click()');
     await until('!q("#dialog").open');
     assert.equal(saved.authToken, undefined);
+    assert.equal(saved.oauthScopes, "custom:scope repo read:user");
     await evaluate('act("github", "Sign in")');
     await until('q("#dialog[open] code")?.textContent.includes("/authorize")');
     const authorization = new URL(await evaluate('q("#dialog code").textContent'));
     assert.equal(authorization.searchParams.get("client_id"), "public-id");
-    assert.equal(authorization.searchParams.get("scope"), "repo read:user");
+    assert.equal(authorization.searchParams.get("scope"), "custom:scope repo read:user");
     const callback = new URL(authorization.searchParams.get("redirect_uri"));
     callback.searchParams.set("state", authorization.searchParams.get("state"));
     callback.searchParams.set("code", "test-code");
@@ -4082,6 +4103,12 @@ test("Plugins enable refreshes helper, skill and slash icons and permissions wit
   await until('!q("#dialog").open && !pluginAction("Enable").disabled');
   await evaluate('pluginAction("Enable").click()');
   await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Enabled"');
+  await evaluate('q("#integration-hub [data-view=hooks]").click()');
+  await until('q("#hooks-list [data-hook-scope=plugin] [role=switch]")?.ariaChecked === "true"');
+  assert.match(await evaluate('q("#hooks-list [data-hook-scope=plugin]").innerText'), /Plugin · .*Goldfish/i);
+  assert.ok(await evaluate('!q("#hooks-list [data-hook-scope=plugin] [data-edit]")'));
+  await evaluate('q("#hooks-list [data-hook-scope=plugin] [role=switch]").click()');
+  await until('q("#hooks-list [data-hook-scope=plugin] [role=switch]")?.ariaChecked === "false"');
   await evaluate('location.hash = "agents"');
   await until('!q("#agents").hidden && loaded("#agent-roster img.agent-icon")');
   assert.match(await evaluate('q("#agent-roster [data-agent-color=orange]").parentElement.textContent'), /egm:goldfish/);
@@ -4300,6 +4327,9 @@ test("global MCP access is project-specific and automatic continuations are save
     await evaluate('q("#servers [role=switch]").click()');
     await until(`q("#servers [role=switch]").getAttribute("aria-checked")==="${enabled}"`);
   }
+  // The first blocked step offers the same choice as the switch.
+  await evaluate('q("#servers [data-scope=global] .step-action").click()');
+  await until('q("#servers [role=switch]").getAttribute("aria-checked") === "true"');
   await evaluate('q("#add-mcp").click()');
   assert.match(await evaluate('q("#dialog-body").innerText'), /Enable it in other projects/);
   await evaluate('q("#dialog").close();q("#defaults").elements.autoContinue.value="3";q("#defaults").requestSubmit()');
@@ -7658,6 +7688,12 @@ test("Integrations dockyard overview cards, status dot, MCP stepper and runtime 
   assert.ok(matrix, "runtime matrix is shown for the MCP server");
   assert.equal(matrix.summary, "Runtime availability");
   assert.equal(matrix.caption, "docs in each runtime");
+  const widths = await evaluate(`(() => {
+    const node = q('#servers [data-server="docs"] .runtime-matrix');
+    node.open = true;
+    return [...node.querySelectorAll("td:last-child")].map(cell => cell.getBoundingClientRect().width);
+  })()`);
+  assert.ok(widths.every(width => width >= 150), JSON.stringify(widths));
   const runtimes = (await api("/api/runtimes")).descriptors.map(({ id }) => id);
   assert.ok(matrix.rows.length >= 1);
   const positions = matrix.rows.map(row => runtimes.indexOf(row.runtime));
@@ -9227,7 +9263,22 @@ test("the chat minimap previews each question and jumps to it", threadBrowser, a
     return top > -4 && top < 60 && q(".turn-rail button:nth-child(3)").classList.contains("visible"); })()`);
   assert.equal(await evaluate('document.querySelectorAll(".turn-rail [tabindex=\\"0\\"]").length'), 1);
   await send("Emulation.setDeviceMetricsOverride", { width: 700, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until('!q(".turn-rail").hidden && q(".turn-rail").getBoundingClientRect().right <= q(".chat-inner").getBoundingClientRect().left');
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
   await until('q(".turn-rail").hidden');
+});
+
+test("the chat minimap is there from the first question", threadBrowser, async t => {
+  const { send, evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Short chat");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Only question" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Only answer" });
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q("#new").click()');
+  await until('q(".turn-rail").hidden');
+  await evaluate('q(".session").click()');
+  await until('!q(".turn-rail").hidden && document.querySelectorAll(".turn-rail .visible").length === 1');
 });
 
 test("a model can be removed from its card menu, and a provider keeps its last one", threadBrowser, async t => {
@@ -9398,4 +9449,34 @@ test("the Voice page manages models, words and a test recording", threadBrowser,
   await until('q("#voice-unload").hidden');
   await action("two", "Delete");
   await until(`/Download/.test(${card("two")}.innerText) && q("#voice-test").disabled`);
+});
+
+test("hook editor defaults to project scope and separates file hooks from desktop hooks", threadBrowser, async t => {
+  const { evaluate, until, workspace } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({
+      version: 1, hooks: [{ event: "pre_tool", command: "echo hidden-command" }],
+    }));
+    await create("Hook management");
+  }, { get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {} });
+  await evaluate('q("#sidebar [data-view=integrations]").click(); q("#integration-hub [data-view=hooks]").click()');
+  await until('q("#hooks-list [data-hook-scope=config]")');
+  assert.ok(await evaluate('!q("#hooks-list").textContent.includes("hidden-command") && !q("#hooks-list [data-edit]")'));
+  await evaluate('q("#add-hook").click()');
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog [name=scope]:checked").value'), "project");
+  assert.ok(await evaluate(`(() => {
+    const button = q("#dialog-x").getBoundingClientRect();
+    const glyph = q("#dialog-x svg").getBoundingClientRect();
+    return Math.abs(button.left + button.right - glyph.left - glyph.right) < 2 &&
+      Math.abs(button.top + button.bottom - glyph.top - glyph.bottom) < 2;
+  })()`));
+  await evaluate('q("#dialog [value=global]").click()');
+  assert.match(await evaluate('q("#dialog-body").innerText'), /including untrusted folders/);
+  await evaluate('q("#dialog [value=project]").click(); q("#dialog [name=command]").value = "true"; q("#confirm").click()');
+  await until('!q("#dialog").open || !q("#dialog-error").hidden');
+  assert.equal(await evaluate('q("#dialog-error").textContent'), "");
+  await until('q("#hooks-list [data-hook-scope=project]")');
+  const settings = JSON.parse(await readFile(join(workspace, ".penguin/settings.json"), "utf8"));
+  assert.deepEqual(settings.hooks.map(hook => hook.command), ["true"]);
+  assert.ok(await evaluate('q("#hooks-list [data-hook-scope=config]") && !q("#hooks-list [data-hook-scope=global]")'));
 });
