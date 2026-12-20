@@ -34,7 +34,7 @@ const defaults = {
   "chat-input.enter-to-send": "true", "chat-input.during-run": "queue", "chat-input.queue-after-run": true,
   "chat-input.escape-interrupt": false, "notifications.message-duration": "normal",
   "models.max-turns": "", "models.auto-continue": "0",
-  "agent.autonomy": "50", "agent.communication": "adaptive", "agent.always-plan": false, "agent.plan-complex": true,
+  "agent.autonomy": "50", "agent.max-concurrent-delegates": "4", "agent.communication": "adaptive", "agent.always-plan": false, "agent.plan-complex": true,
   "agent.clarify-early": true, "agent.implement-after-confirmation": true, "agent.confirm-approach": true,
   "prompt.system-prompt": "standard", "prompt.custom-instructions": "", "prompt.workflow-instructions": "",
   "workspace.project-instructions": "", "workspace.load-instruction-files": true,

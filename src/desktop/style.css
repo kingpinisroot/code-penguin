@@ -975,7 +975,10 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 #plugin-controls { min-width: 0; border: 0; padding-inline: 0; }
 #plugin-controls .section-actions { flex-wrap: wrap; }
 .plugin-views button, .plugin-card button { max-width: 100%; overflow-wrap: anywhere; }
+.plugin-import-summary { white-space: pre-line; overflow-wrap: anywhere; font: var(--type-small); }
+.plugin-import-summary:empty { display: none; }
 .plugin-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 12px; margin-top: 12px; }
+#plugins-catalog > .row-actions label:has(#plugin-catalog-format) { flex: 1 1 145px; }
 .plugin-grid .plugin-card { margin: 0; align-content: start; display: flex; flex-direction: column; min-width: 0; font-size: 13px; }
 .plugin-grid .row-actions { margin-top: auto; }
 .plugin-card header > div { min-width: 0; }
@@ -1804,7 +1807,8 @@ input, textarea { caret-color: var(--accent); }
 .message.user.send-failure { padding: 12px; border-color: var(--bad); }
 .send-failure strong, .inline-edit [role="alert"] { color: var(--bad); }
 .send-failure p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 10em; overflow: auto; margin: 0; }
-.message.user:has(.inline-edit) { width: 100%; }
+/* Inline-size containment keeps code from contributing to fit-content sizing. */
+.message.user:has(.inline-edit, .code-block) { width: 100%; }
 .message.user:has(.inline-edit) > :not(.inline-edit, .attachment-list) { display: none; }
 .inline-edit { padding: 12px; }
 .inline-edit textarea { margin-top: 6px; }
@@ -3521,7 +3525,7 @@ label[for="autonomy"], .autonomy-scale { display: flex; justify-content: space-b
 .autonomy-scale { color: var(--muted); font: var(--type-small); }
 #autonomy-description { margin: 16px 0 0; }
 @container (min-width: 500px) {
-  #agent-settings [data-setting-id="agent.communication"] label { grid-template-columns: 1fr 44%; align-items: center; }
+  #agent-settings :is([data-setting-id="agent.communication"], [data-setting-id="agent.max-concurrent-delegates"]) label { grid-template-columns: 1fr 44%; align-items: center; }
 }
 @container (max-width: 360px) {
   .autonomy-scale span:nth-child(2) { display: none; }

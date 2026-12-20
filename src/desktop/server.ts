@@ -170,6 +170,10 @@ const assets = new Map([
   ["/plugin-logos/ralph-loop.svg", ["plugin-logos/ralph-loop.svg", "image/svg+xml"]],
   ["/plugin-logos/modernize.svg", ["plugin-logos/modernize.svg", "image/svg+xml"]],
   ["/plugin-logos/plugin-dev.svg", ["plugin-logos/plugin-dev.svg", "image/svg+xml"]],
+  ["/plugin-logos/web-apps.svg", ["plugin-logos/web-apps.svg", "image/svg+xml"]],
+  ["/plugin-logos/data-viz.svg", ["plugin-logos/data-viz.svg", "image/svg+xml"]],
+  ["/plugin-logos/game-studio.svg", ["plugin-logos/game-studio.svg", "image/svg+xml"]],
+  ["/plugin-logos/mobile-apps.svg", ["plugin-logos/mobile-apps.svg", "image/svg+xml"]],
   ["/plugin-logos/claude-plugin.svg", ["plugin-logos/claude-plugin.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
   ["/geist-mono.woff2", ["geist-mono.woff2", "font/woff2"]],
@@ -4085,6 +4089,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               cleanup: proxied.cleanup };
           },
           nativeSecurity,
+          maxConcurrent: runSettings.agent.maxConcurrentDelegates,
           context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
         });
       }

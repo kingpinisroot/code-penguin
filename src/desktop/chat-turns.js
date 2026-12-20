@@ -3,10 +3,15 @@
 export function conversationTurns(root, el, heading) {
   const turns = new Map();
   let current;
-  function reset() {
+  function reset(retained = []) {
     turns.clear();
     current = undefined;
-    root.replaceChildren();
+    for (const { turn } of retained) {
+      current = turn;
+      if (turn.section.dataset.turnId) turns.set(turn.section.dataset.turnId, turn);
+    }
+    if (!current) root.replaceChildren();
+    else while (current.section.nextSibling) current.section.nextSibling.remove();
   }
   function begin(id, cause) {
     // Older timelines and segments without a preceding user can lack an ID.
@@ -103,4 +108,30 @@ export function screenshotInfo(content, outcome) {
   const info = result?.screenshot;
   return info ? info.width + "×" + info.height + " JPEG · " + Math.ceil(info.bytes / 1024) + " KiB · For model only"
     : screenshotReasons[outcome ?? result?.details?.outcome];
+}
+
+// Compare JSON timeline entries without allocating a second serialized transcript.
+function sameEntry(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameEntry(a[key], b[key]));
+}
+
+// Keep only a contiguous, unchanged prefix. A new user message seals the
+// preceding turn. Continuations, guidance, edits and handoffs replay normally.
+export function retainedTurns(saved, root, timeline, models, runtime) {
+  const kept = [];
+  let section = root.firstElementChild;
+  for (const record of saved ?? []) {
+    const { turn, entries, end } = record;
+    const next = timeline[end];
+    if (section !== turn.section || record.runtime !== runtime || next?.role !== "user" || next.guidance ||
+        section.querySelector(".inline-edit, .response-preview, .turn-notice") ||
+        !entries.every((entry, i) => sameEntry(entry, timeline[end - entries.length + i]) &&
+          record.models[i] === models.get(entry.eventIndex))) break;
+    kept.push(record);
+    section = section.nextElementSibling;
+  }
+  return kept;
 }

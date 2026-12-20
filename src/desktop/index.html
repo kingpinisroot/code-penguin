@@ -491,6 +491,7 @@
           <div id="plugins-catalog" hidden>
             <div class="row-actions">
               <label>Search <input id="plugin-catalog-search" type="search" placeholder="Find a plugin"></label>
+              <label>Format <select id="plugin-catalog-format"><option value="">All formats</option><option value="openai">OpenAI / Codex</option><option value="claude-code">Claude Code</option></select></label>
               <label>Category <select id="plugin-catalog-category" disabled></select></label>
             </div>
             <p id="plugin-catalog-status" role="status"></p>
@@ -788,6 +789,12 @@
                     </div>
                   </div>
                   <div class="setting" data-setting-id="agent.communication"><label>Communication<select name="communication"><option value="adaptive">Adaptive</option><option value="concise">Concise</option><option value="detailed">Detailed</option></select></label></div>
+                  <div class="setting" data-setting-id="agent.max-concurrent-delegates">
+                    <label>Parallel subagents<select name="maxConcurrentDelegates" aria-describedby="delegate-limit-hint">
+                      <option value="1">1 · One at a time</option><option value="2">2</option><option value="3">3</option><option value="4" selected>4 · Default</option>
+                    </select></label>
+                    <p id="delegate-limit-hint" class="muted">Limit simultaneous subagents per run. Extra tasks wait for a free slot.</p>
+                  </div>
                   <div class="runtime-checks">
                     <h3>Planning and confirmation</h3>
                     <div class="setting" data-setting-id="agent.always-plan"><label class="runtime-check"><input type="checkbox" name="alwaysPlan"> Always plan first</label></div>
