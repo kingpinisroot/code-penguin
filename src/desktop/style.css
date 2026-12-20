@@ -647,13 +647,16 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 }
 .chat-scroll { flex: 1; min-width: 0; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 .chat-inner, .composer-wrap, .sheet-inner { width: min(calc(100% - 2 * var(--gutter)), var(--content)); margin-inline: auto; }
-.chat:has(.empty:not([hidden])) {
+/* Never use :has() on an element that contains the messages (.shell, .chat,
+   .message.assistant, .tool-group), or with a universal subject: every streamed
+   element would then restyle the whole page, which freezes long runs. */
+.chat.is-empty {
   justify-content: safe center;
   overflow: auto;
   padding-block: 20px;
 }
-.chat:has(.empty:not([hidden])) .chat-scroll { flex: none; overflow: visible; }
-.chat:has(.empty:not([hidden])) #messages { display: none; }
+.chat.is-empty .chat-scroll { flex: none; overflow: visible; }
+.chat.is-empty #messages { display: none; }
 .empty { display: grid; justify-items: center; text-align: center; gap: 18px; margin-bottom: 22px; }
 .empty h1 { font-size: clamp(24px, 3vw, 32px); font-weight: 560; text-wrap: balance; }
 .empty p { margin-top: 8px; max-width: 55ch; color: var(--muted); overflow-wrap: anywhere; }
@@ -1214,7 +1217,9 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .fields label, #dialog label { display: grid; gap: 5px; font-size: 13px; }
 :is(.fields, #dialog) label:has(input[type="checkbox"]) { display: flex; align-items: center; }
 input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
-#defaults .row-actions { justify-content: flex-start; }
+#defaults { padding-top: var(--space-4); border-top: 1px solid var(--hairline); }
+#defaults .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); margin: 0; }
+#defaults .row-actions { justify-content: flex-start; margin-top: var(--space-4); }
 #providers .record > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 #policy { margin-top: 8px; }
 .notifications {
@@ -1324,7 +1329,7 @@ dialog::backdrop { background: var(--scrim); }
   #run-status { max-width: 39vw; }
 }
 @media (max-height: 570px) {
-  .chat:has(.empty:not([hidden])) { justify-content: safe center; padding-block: var(--space-2); }
+  .chat.is-empty { justify-content: safe center; padding-block: var(--space-2); }
   .empty { gap: var(--space-2); margin-bottom: var(--space-2); }
   .empty .empty-mark { display: none; }
   .brand { margin-bottom: 12px; }
@@ -1857,7 +1862,7 @@ input, textarea { caret-color: var(--accent); }
 .send-failure p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 10em; overflow: auto; margin: 0; }
 /* Inline-size containment keeps code from contributing to fit-content sizing. */
 .message.user:has(.inline-edit, .code-block) { width: 100%; }
-.message.user:has(.inline-edit) > :not(.inline-edit, .attachment-list) { display: none; }
+.message.user[data-editing] > :not(.inline-edit, .attachment-list) { display: none; }
 .inline-edit { padding: 12px; }
 .inline-edit textarea { margin-top: 6px; }
 .optimistic small { display: block; text-align: right; }
@@ -1925,7 +1930,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .runtime-divider[open] summary > svg:last-child { transform: rotate(180deg); }
 
 /* Chat details shares the right column with the full workbench. */
-.shell:has(#chat[hidden]) #activity-toggle { display: none; }
+[data-shown-view]:not([data-shown-view="chat"]) #activity-toggle { display: none; }
 #activity-toggle { display: grid; place-items: center; flex: none; color: var(--muted); }
 #activity-toggle[aria-expanded=true] { color: var(--accent); background: var(--accent-surface); }
 #activity-panel { overflow: auto; overscroll-behavior: contain; }
@@ -2051,7 +2056,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 }
 
 /* Right workbench */
-.shell:has(#workbench:not([hidden])) main { --gutter: clamp(14px, 1.8vw, 32px); }
+.shell.workbench-open main { --gutter: clamp(14px, 1.8vw, 32px); }
 #workbench-toggle, #workbench .icon { display: grid; place-items: center; flex: none; color: var(--muted); }
 #workbench-toggle[aria-expanded="true"] { color: var(--accent); background: var(--accent-surface); }
 #workbench-toggle.browser-running, .wb-top .browser-running { position: relative; }
@@ -2109,7 +2114,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 #workbench-splitter:hover, .resizing #workbench-splitter {
   background: linear-gradient(to right, transparent 3px, var(--accent) 3px 5px, transparent 5px);
 }
-.shell:has(.resizing) { user-select: none; cursor: col-resize; }
+.shell.is-resizing { user-select: none; cursor: col-resize; }
 .wb-top, .wb-bar, #browser-toolbar, .wb-row, .wb-meta {
   display: flex;
   align-items: center;
@@ -2444,10 +2449,10 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .tool-group.running > summary > .activity-title { color: var(--text); animation: activity-pulse 2s ease-in-out var(--motion-iterations, infinite); }
 .tool-group.waiting > summary > .activity-title { color: var(--warn); animation: none; }
 /* The header only times the first step. The activity below times all of them. */
-.message.assistant:has(> .tool-group) > header .response-duration { display: none; }
+.message.assistant.has-activity > header .response-duration { display: none; }
 /* Nothing to expand until the first reasoning or call arrives. */
-.tool-group:not(:has(> :not(summary))) > summary { pointer-events: none; }
-.tool-group:not(:has(> :not(summary))) > summary > svg { display: none; }
+.tool-group > summary:only-child { pointer-events: none; }
+.tool-group > summary:only-child > svg { display: none; }
 .tool-group > .reasoning { margin-block: 0; max-width: none; }
 .tool-group > .reasoning > summary { margin-inline-start: 0; min-height: 30px; padding: 4px 7px; font-weight: 400; }
 /* The activity above already shows what a response without text is doing. */
@@ -3812,7 +3817,8 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
 .capability[data-value="unknown"] { color: var(--muted); }
 .capability:not([data-value="true"]) .icon-svg { color: inherit; }
 .capability[data-value="unknown"] > span:first-of-type::after { content: " ?"; }
-#model-hero {
+#model-hero { display: grid; gap: var(--space-4); }
+#default-model-card {
   display: grid;
   gap: var(--space-4);
   padding: var(--space-6);
@@ -3820,7 +3826,7 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
   border-radius: var(--radius-2xl);
   background: var(--surface);
 }
-.settings-detail #model-hero:first-child { margin: 0; padding: var(--space-6); border: 1px solid var(--border); }
+.settings-detail #default-model-card:first-child { margin: 0; padding: var(--space-6); border: 1px solid var(--border); }
 #model-hero > h2 { margin: 0; font: var(--type-title); letter-spacing: var(--tracking-title); }
 #model-hero > p { margin: 0; overflow-wrap: anywhere; }
 #model-hero > h2 + p { margin-top: calc(-1 * var(--space-3)); }
@@ -4098,8 +4104,8 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
 @container (min-width: 680px) and (max-width: 899px) {
   .settings-layout { grid-template-columns: var(--space-16) minmax(0, 1fr); }
   .settings-navigation { position: relative; z-index: 3; width: var(--space-16); background: var(--canvas); overflow-x: hidden; }
-  .settings-navigation:is(:hover, :focus-within), .settings-navigation:has(#settings-results:not([hidden])) { width: 264px; box-shadow: var(--elev-2); }
-  .settings-navigation:not(:hover, :focus-within):not(:has(#settings-results:not([hidden]))) :is(h1, .settings-group, #settings-filter, #settings-save-state > *, #settings-categories button > span) {
+  .settings-navigation:is(:hover, :focus-within), .settings-layout[data-searching] .settings-navigation { width: 264px; box-shadow: var(--elev-2); }
+  .settings-layout:not([data-searching]) .settings-navigation:not(:hover, :focus-within) :is(h1, .settings-group, #settings-filter, #settings-save-state > *, #settings-categories button > span) {
     position: absolute;
     clip-path: inset(50%);
   }
@@ -4109,12 +4115,12 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
   .settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .settings-layout[data-page="list"] .settings-detail { display: none; }
   /* The save state and its Retry button stay below the open page. */
-  .settings-layout[data-page="detail"]:not(:has(#settings-search:focus, #settings-results:not([hidden]))) {
+  .settings-layout[data-page="detail"]:not([data-searching]) {
     grid-template-rows: minmax(0, 1fr) auto;
     .settings-navigation { order: 1; overflow: visible; padding-top: 0; }
     .settings-navigation > :not(#settings-save-state) { display: none; }
   }
-  .settings-layout:has(#settings-search:focus, #settings-results:not([hidden])) .settings-detail { display: none; }
+  .settings-layout[data-searching] .settings-detail { display: none; }
   .settings-navigation { padding: var(--space-4) var(--space-3) 0; border: 0; }
   #settings-back { display: inline-flex; align-items: center; gap: var(--space-1); }
   .settings-page-head > div:nth-child(2) { flex-basis: 100%; }
@@ -4359,7 +4365,7 @@ details.plugin-inclusions > .plugin-inclusion { margin: 4px 6px 0 0; }
 @media (max-width: 850px) {
   #servers .mcp-server-row > .row-actions, #servers .mcp-server-row > .status { grid-column: 1 / -1; justify-content: flex-start; }
 }
-#chat:has(.turn-rail:not([hidden])) .chat-inner { max-width: calc(100% - 80px); }
+#chat.has-rail .chat-inner { max-width: calc(100% - 80px); }
 #hooks-list h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #hooks-list .record { flex-wrap: wrap; }
 #hooks-list .record > :first-child { flex-basis: 260px; overflow-wrap: anywhere; }

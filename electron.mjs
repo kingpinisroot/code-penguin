@@ -323,6 +323,15 @@ async function createWorkbenchBrowser({ window, isTrusted, blockedOrigins, previ
 app.setName("Code Penguin");
 app.setDesktopName("code-penguin.desktop");
 app.commandLine.appendSwitch("class", "code-penguin");
+// On Wayland with NVIDIA, Chromium can show a tile before the GPU has painted it.
+// The tile then holds old or empty content, so parts of the window repeat or go
+// missing while scrolling, mostly when other programs share the GPU. Painting
+// tiles on the CPU avoids this (the GPU still composites), and drawing whole
+// frames keeps every buffer complete. Only the pair was measured as clean.
+if (process.platform === "linux" && process.env.WAYLAND_DISPLAY) {
+  app.commandLine.appendSwitch("disable-gpu-rasterization");
+  app.commandLine.appendSwitch("ui-disable-partial-swap");
+}
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   let window;

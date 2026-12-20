@@ -156,6 +156,7 @@ export function openActivity(block, el, icon, before) {
   group.append(heading);
   if (last) last.after(group);
   else block.prepend(group);
+  group.parentElement.classList.add("has-activity");
   return group;
 }
 
@@ -246,7 +247,12 @@ export function settleActivity(group) {
 
 // A call can outlast the text that follows it. The last one stops the timer.
 function closeActivity(group) {
-  if (group.childElementCount === 1) return group.remove();
+  if (group.childElementCount === 1) {
+    const block = group.parentElement;
+    group.remove();
+    block?.classList.toggle("has-activity", !!block.querySelector(":scope > .tool-group"));
+    return;
+  }
   if (group.dataset.startedAt !== undefined &&
       !group.querySelector('.tool-status:is([data-lifecycle="pending"], [data-lifecycle="running"])')) {
     group.dataset.elapsedMs = elapsedTime(group);

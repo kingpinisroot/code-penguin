@@ -196,6 +196,8 @@ test("cancelling stops the run, even a stuck one, and the next run works", async
   assert.equal((await service.transcribe(speech)).text, "Öffne pen win.");
 
   const stuck = (await ready(t, "stuck")).service;
+  // Load first: an abort during loading keeps the engine for the next run.
+  await stuck.prepare();
   const abort = new AbortController();
   const pending = stuck.transcribe(speech, { signal: abort.signal });
   setTimeout(() => abort.abort(), 100);

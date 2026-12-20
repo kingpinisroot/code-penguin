@@ -663,6 +663,9 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     return rank + hit.weight;
   }
 
+  // The narrow layouts show the search instead of the page while it is in use.
+  const syncSearching = () => layout.toggleAttribute("data-searching", !results.hidden || document.activeElement === search);
+
   function find() {
     const query = search.value.toLowerCase().trim();
     const parts = query.split(/\s+/).filter(Boolean);
@@ -671,6 +674,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     const plain = words.join(" ");
     results.replaceChildren();
     results.hidden = !query;
+    syncSearching();
     nav.hidden = Boolean(query);
     $("settings-count").textContent = "";
     if (!query) return;
@@ -698,6 +702,7 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
   }
 
   search.oninput = find;
+  search.onfocus = search.onblur = syncSearching;
   search.onkeydown = event => {
     if (event.key === "Enter") results.firstElementChild?.click();
     if (event.key === "ArrowDown" && results.firstElementChild) {
@@ -1334,14 +1339,13 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     const eyebrow = el("p", undefined, "hero-eyebrow");
     eyebrow.append("Default model ", chip);
     if (!item) {
-      host.replaceChildren(eyebrow, el("h2", "No default model"), el("p", profiles().length ? "Choose a model below and set it as the default."
+      host.replaceChildren(eyebrow, el("h2", "No default model"), el("p", profiles().length ? "Choose a provider and model below."
         : "Add a provider to choose the model new chats start with.", "muted"));
       return;
     }
-    const change = keyed(button("Change default…", () => navigate("models", "default-provider")), "hero-change");
     const details = keyed(button("Details and pricing…", () => inspect(item)), "hero-details");
     const actions = el("div", undefined, "row-actions");
-    actions.append(guard(change), details);
+    actions.append(details);
     const title = el("h2", item.name);
     const row = reasoningRow(item);
     // The card below owns the link target.
@@ -1736,7 +1740,8 @@ const entryKind = { theme: "Theme", model: "Model", mcp: "MCP server", plugin: "
 
 /**
  * One local catalog in every [data-catalog-host]. The index ships with the app,
- * so opening it needs no network. `install` and `manage` hold the next step for
+ * so opening it needs no network. A host that names a kind is a plain list of
+ * what is not set up yet; models appear only there, beside their providers. `install` and `manage` hold the next step for
  * each kind and return the sentence that reports it.
  */
 export function mountCatalog({ hosts, el, button, icon, statePanel, request, native, install, manage, sources }) {
@@ -1748,8 +1753,13 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
 
   const views = [...hosts].map((host, index) => {
     // Setting IDs are unique, so only the Settings page carries them.
-    const addressed = Boolean(host.closest("[data-settings-panel]"));
+    const addressed = Boolean(host.closest('[data-settings-panel="catalog"]'));
     const prefix = "catalog-" + index;
+    if (host.dataset.catalogHost) {
+      const panel = el("div", undefined, "catalog-list");
+      host.replaceChildren(panel);
+      return { kind: host.dataset.catalogHost, query: "", fixed: true, panel };
+    }
     const view = { kind: "all", query: "", addressed };
     const tabs = el("div", undefined, "catalog-tabs");
     tabs.setAttribute("role", "tablist");
@@ -1801,7 +1811,8 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
   });
 
   function matches(entry, view) {
-    if (view.kind !== "all" && entry.kind !== view.kind) return false;
+    if (view.fixed) return entry.kind === view.kind && !entry.installed;
+    if (entry.kind === "model" || (view.kind !== "all" && entry.kind !== view.kind)) return false;
     const text = [entry.name, entry.id, entry.description, entry.author, entryKind[entry.kind], ...(entry.tags ?? [])].filter(Boolean).join(" ").toLowerCase();
     return view.query.toLowerCase().split(/\s+/).every(word => text.includes(word));
   }
@@ -1819,19 +1830,19 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
       tile.style.setProperty("--tile-ink", entry.theme.seeds.accent);
     }
     const heading = el("div", undefined, "catalog-item-title");
-    const meta = el("small", [entryKind[entry.kind], entry.author, "v" + entry.version].filter(Boolean).join(" · "));
+    const meta = el("small", (entry.kind === "model" ? [entry.author] : [entryKind[entry.kind], entry.author, "v" + entry.version]).filter(Boolean).join(" · "));
     meta.prepend(icon(kindIcon[entry.kind]));
     heading.append(el("h3", entry.name), meta);
     const header = el("header");
     header.append(tile, heading);
     if (entry.installed) {
-      const chip = el("span", entry.kind === "model" ? "Configured" : "Installed", "catalog-installed");
+      const chip = el("span", "Installed", "catalog-installed");
       chip.prepend(icon("check"));
       header.append(chip);
     }
     const result = results.get(key);
     const busy = working.has(key);
-    const label = entry.installed ? { theme: "Use theme", model: "Open models", mcp: "Manage", plugin: "Manage", skill: "Manage" }[entry.kind]
+    const label = entry.installed ? { theme: "Use theme", mcp: "Manage", plugin: "Manage", skill: "Manage" }[entry.kind]
       : { theme: "Install and use", model: "Set up…", mcp: "Add server", plugin: "Install plugin", skill: "Install skill" }[entry.kind];
     const act = button(busy ? "Installing…" : label, () => void run(entry), entry.installed ? "" : "primary");
     act.dataset.catalogAction = key;
@@ -1881,11 +1892,24 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
     await load();
   }
 
+  function renderFixed({ panel, ...view }) {
+    const focused = panel.contains(document.activeElement) && document.activeElement.dataset.catalogAction;
+    const shown = data?.entries.filter(entry => matches(entry, view)) ?? [];
+    panel.ariaBusy = String(phase === "loading");
+    panel.replaceChildren(...(phase === "failed" ? [statePanel("error", "Could not load the suggestions", failure, "Retry", () => void load())]
+      : phase === "missing" ? [el("p", "This version of the app has no suggestions. Use Add provider instead.", "muted")]
+      : !data ? [statePanel("loading", "Loading suggestions…", "")]
+      : shown.length ? shown.map(entry => card(entry, view))
+      : [el("p", "Every suggested model is set up.", "muted")]));
+    if (focused) panel.querySelector('[data-catalog-action="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true });
+  }
+
   function render(view) {
+    if (view.fixed) return renderFixed(view);
     const { tabs, panel, count, prefix } = view;
     const tabFocused = tabs.contains(document.activeElement);
     const focused = panel.contains(document.activeElement) && document.activeElement.dataset.catalogAction;
-    const categories = [{ id: "all", name: "All" }, ...(data?.categories ?? Object.entries(entryKind).map(([id, name]) => ({ id, name: name + "s" })))];
+    const categories = [{ id: "all", name: "All" }, ...(data?.categories ?? Object.entries(entryKind).map(([id, name]) => ({ id, name: name + "s" }))).filter(({ id }) => id !== "model")];
     tabs.replaceChildren(...categories.map(({ id, name }) => {
       const tab = button(name, () => { view.kind = id; render(view); }, "filter-chip");
       tab.id = prefix + "-tab-" + id;
@@ -1947,14 +1971,15 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
     /** Read the installed state again whenever a catalog is shown. */
     open() { void load(); },
     reveal(anchor) {
-      if (!/^(theme|model|mcp|plugin|skill)\.[a-z0-9-]+$/.test(anchor)) return;
+      if (!/^(theme|mcp|plugin|skill)\.[a-z0-9-]+$/.test(anchor)) return;
       const view = views.find(({ addressed }) => addressed);
       view.kind = "all";
       view.query = view.search.value = "";
       if (!data) wanted = anchor;
       render(view);
     },
-    entities: open => (data?.entries ?? []).map(entry => ({ title: entry.name, section: "Catalog · " + entryKind[entry.kind],
-      terms: "catalog install " + (entry.tags ?? []).join(" "), tags: [entry.kind], run: () => open(keyOf(entry)) })),
+    entities: open => (data?.entries ?? []).filter(entry => entry.kind !== "model" || !entry.installed).map(entry => ({ title: entry.name,
+      section: entry.kind === "model" ? "Models · Quick setup" : "Catalog · " + entryKind[entry.kind],
+      terms: "catalog install " + (entry.tags ?? []).join(" "), tags: [entry.kind], run: () => open(entry.kind, keyOf(entry)) })),
   };
 }
