@@ -4,7 +4,8 @@ import { once } from "node:events";
 import { test } from "node:test";
 
 import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode,
-  probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken } from "../../src/mcp/oauth.ts";
+  pollDeviceAuthorization, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, startDeviceAuthorization,
+  usesDeviceFlow, validAccessToken } from "../../src/mcp/oauth.ts";
 
 async function mockAuthorizationServer(t) {
   const seen = { registration: undefined, token: [] };
@@ -163,4 +164,42 @@ test("authorization servers with a path are discovered in the specified order", 
     "https://auth.example.com/.well-known/openid-configuration/tenant1",
     "https://auth.example.com/tenant1/.well-known/openid-configuration",
   ]);
+});
+
+const github = {
+  authorizationEndpoint: "https://github.com/login/oauth/authorize",
+  tokenEndpoint: "https://github.com/login/oauth/access_token",
+  deviceAuthorizationEndpoint: "https://github.com/login/device/code",
+  authorizationServer: "https://github.com/login/oauth",
+};
+
+test("GitHub without a client ID explains how to register one", async () => {
+  await assert.rejects(registerOAuthClient(() => assert.fail("no request"), github, { redirectUri: "http://127.0.0.1:1/callback" }),
+    /pre-registered client.*https:\/\/github\.com\/settings\/applications\/new.*Enable Device Flow.*client ID/);
+});
+
+test("only GitHub's authorization server uses the device flow", () => {
+  assert.equal(usesDeviceFlow(github), true);
+  assert.equal(usesDeviceFlow({ ...github, deviceAuthorizationEndpoint: undefined }), false);
+  for (const host of ["github.com.example.com", "notgithub.com", "evilghe.com"]) {
+    assert.equal(usesDeviceFlow({ ...github, authorizationServer: `https://${host}/login/oauth` }), false, host);
+  }
+});
+
+test("OAuth errors are reported for HTTP 200 and 400 without repeating server text", async () => {
+  for (const status of [200, 400]) {
+    const reply = (error) => async () => Response.json({ error, error_description: "<secret detail>" }, { status });
+    const options = { metadata: github, deviceCode: "device-1", clientId: "client-1", resource: "https://api.githubcopilot.com/mcp/" };
+    assert.equal(await pollDeviceAuthorization(reply("authorization_pending"), options), "pending");
+    assert.equal(await pollDeviceAuthorization(reply("slow_down"), options), "slow_down");
+    await assert.rejects(pollDeviceAuthorization(reply("access_denied"), options), /declined/);
+    await assert.rejects(pollDeviceAuthorization(reply("bad_thing"), options),
+      (error) => /refused \(bad_thing\)/.test(error.message) && !/secret detail/.test(error.message));
+    await assert.rejects(startDeviceAuthorization(reply("device_flow_disabled"), github, options), /Enable Device Flow/);
+  }
+});
+
+test("device authorization refuses an insecure verification address", async () => {
+  const reply = async () => Response.json({ device_code: "d", user_code: "AB-CD", verification_uri: "http://example.com/device" });
+  await assert.rejects(startDeviceAuthorization(reply, github, { clientId: "c", resource: "https://example.com/mcp" }), /HTTPS/);
 });

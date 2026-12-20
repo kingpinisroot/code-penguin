@@ -275,6 +275,8 @@ input, textarea, select {
 :where(input, textarea)::placeholder { color: var(--muted); }
 textarea { resize: vertical; }
 summary { cursor: pointer; }
+details > summary::marker { content: "›  "; color: var(--muted); }
+details[open] > summary::marker { content: "⌄  "; }
 a { color: var(--accent); }
 pre, code, kbd { font-family: var(--font-mono); }
 pre {
@@ -512,7 +514,7 @@ small, .muted { color: var(--muted); }
 .session-menu summary:hover { background: var(--raised); color: var(--text); }
 .session-menu .action-menu { top: calc(100% + 2px); }
 @media (hover: none) { .session-menu summary { opacity: 1; } }
-.workspace-footer { display: flex; align-items: center; justify-content: space-between; margin: 10px -14px 0; padding: 9px 14px 10px; border-top: 1px solid var(--stroke); }
+.workspace-footer { position: relative; display: flex; align-items: center; justify-content: space-between; margin: 10px -14px 0; padding: 9px 14px 10px; border-top: 1px solid var(--stroke); }
 .sidebar nav { display: grid; gap: 2px; }
 .sidebar nav button {
   display: flex;
@@ -528,7 +530,9 @@ small, .muted { color: var(--muted); }
 }
 .nav-icon { color: var(--muted); width: 19px; text-align: center; font-size: 15px; }
 .sidebar nav button[aria-current] .nav-icon { color: var(--accent); }
-#version { color: var(--muted); padding-inline: var(--space-2); font: var(--type-micro); }
+.workspace-footer nav { flex: 1; }
+.workspace-footer button::after { content: ""; position: absolute; inset: 0; }
+#version { margin-inline-start: auto; color: var(--muted); padding-inline: var(--space-2); font: var(--type-micro); }
 
 main { min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .titlebar {
@@ -2019,8 +2023,8 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .helper-prompt { width: fit-content; max-width: 90%; margin-left: auto; background: var(--raised); border-radius: 14px; padding: 10px 14px; white-space: pre-wrap; }
 .helper-collapsible { margin-top: 8px; border: 1px solid var(--stroke); border-radius: 10px; padding: 6px 10px; background: color-mix(in srgb, var(--surface) 70%, transparent); }
 .helper-collapsible > summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; font-size: 12px; color: var(--muted); list-style: none; }
-.helper-collapsible > summary::before { content: "▸"; color: var(--accent); flex: none; }
-.helper-collapsible[open] > summary::before { content: "▾"; }
+.helper-collapsible > summary::before { content: "›"; color: var(--accent); flex: none; }
+.helper-collapsible[open] > summary::before { content: "⌄"; }
 .helper-collapsible > summary strong { color: var(--text); font-weight: 560; flex: none; }
 .helper-collapsible > summary .helper-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .helper-collapsible[open] > summary { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--hairline); }
@@ -4180,8 +4184,8 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
 }
 .picker-actions button, .code-actions button { min-height: 26px; padding: 3px 6px; font-size: 12px; }
 #queue-rail { margin-bottom: 4px; font-size: 12px; color: var(--accent); }
-#queue-rail::before { content: "▾ "; }
-#queue-rail[aria-expanded=false]::before { content: "▸ "; }
+#queue-rail::before { content: "⌄ "; }
+#queue-rail[aria-expanded=false]::before { content: "› "; }
 #guidance.queue-collapsed [data-guidance-id^="after-"][data-status=queued] { display: none; }
 .guidance-message[data-guidance-id^="after-"][data-status=queued] {
   display: flex;
@@ -4268,8 +4272,9 @@ details.plugin-inclusions > .plugin-inclusion { margin: 4px 6px 0 0; }
 .shard .code-head { flex-wrap: wrap; gap: 4px 10px; padding: 5px 8px; }
 .shard .code-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shard .code-meta, #code-composer-count { white-space: nowrap; font-size: 11px; font-variant-numeric: tabular-nums; }
-.shard .code-actions { gap: 2px; }
-.shard .code-actions button { color: var(--muted); }
+.shard .code-actions { gap: 2px; flex-wrap: wrap; justify-content: flex-end; }
+.shard .code-actions button { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; }
+.shard .code-actions button:not(.done, [aria-pressed=true]) { color: var(--muted); }
 .shard .code-actions button:hover { color: var(--text); background: var(--surface); }
 .shard pre.code-viewport {
   margin: 0;

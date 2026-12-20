@@ -40,7 +40,7 @@ import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appen
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
-import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
+import { authorizationUrl, clientRequiredMessage, createPkce, createState, discoverOAuth, exchangeOAuthCode, OAuthError, pollDeviceAuthorization, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, startDeviceAuthorization, usesDeviceFlow, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
@@ -196,16 +196,33 @@ interface PendingOAuth {
   expires: number;
 }
 
+interface PendingDevice {
+  name: string;
+  workspace: string;
+  clientId: string;
+  metadata: OAuthMetadata;
+  resource: string;
+  scope?: string;
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  intervalMs: number;
+  nextPoll: number;
+  expires: number;
+}
+
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g,
   (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 
-function oauthPage(response: ServerResponse, status: number, message: string): void {
+function oauthPage(response: ServerResponse, status: number, message: string, device?: PendingDevice): void {
+  const steps = device ? `<p>Your code: <strong><code>${escapeHtml(device.userCode)}</code></strong></p>
+<p><a href="${escapeHtml(device.verificationUri)}" rel="noreferrer">Continue to ${escapeHtml(new URL(device.verificationUri).host)}</a></p>` : "";
   response.writeHead(status, { "Content-Type": "text/html; charset=utf-8" });
   response.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Code Penguin authorization</title>
 <style>body{font:15px/1.6 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#141d27;color:#d8e0e6}
 main{max-width:34rem;padding:2rem;border:1px solid #2c3b47;border-radius:12px;background:#1a2530}h1{font-size:1.1rem;margin:0 0 .6rem}</style>
-</head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p></main></body></html>`);
+</head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p>${steps}</main></body></html>`);
 }
 
 async function bodyOf(request: IncomingMessage, limitKiB = 512) {
@@ -713,6 +730,47 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     try { return await action(); } finally { deleting = false; }
   };
   const oauthPending = new Map<string, PendingOAuth>();
+  const devicePending = new Map<string, PendingDevice>();
+  /** Drop expired sign-ins and any earlier one for this server. */
+  const dropOAuthFlows = (name: string, targetWorkspace: string) => {
+    for (const flows of [oauthPending, devicePending]) for (const [key, flow] of flows) {
+      if (flow.expires < Date.now() || (flow.name === name && flow.workspace === targetWorkspace)) flows.delete(key);
+    }
+  };
+  /**
+   * Advance a device sign-in while the app asks for its status, no faster than
+   * the server's interval. Nothing polls once the app stops asking.
+   */
+  const pollDevice = async (name: string, targetWorkspace: string): Promise<void> => {
+    const entry = [...devicePending].find(([, flow]) => flow.name === name && flow.workspace === targetWorkspace);
+    if (!entry) return;
+    const [key, flow] = entry;
+    if (flow.expires < Date.now()) {
+      devicePending.delete(key);
+      throw new RequestError(409, "The sign-in code expired. Start again.", "oauth_sign_in_failed");
+    }
+    if (Date.now() < flow.nextPoll) return;
+    flow.nextPoll = Infinity; // One request at a time.
+    let result: Awaited<ReturnType<typeof pollDeviceAuthorization>>;
+    try { result = await pollDeviceAuthorization(fetch, flow); }
+    catch (error) {
+      if (error instanceof OAuthError) {
+        devicePending.delete(key);
+        throw new RequestError(409, error.message, "oauth_sign_in_failed");
+      }
+      result = "slow_down"; // A network problem: back off and keep trying until the code expires.
+    }
+    if (typeof result === "string") {
+      if (result === "slow_down") flow.intervalMs += 5000;
+      flow.nextPoll = Date.now() + flow.intervalMs;
+      return;
+    }
+    // Disconnecting or restarting meanwhile cancels this sign-in.
+    if (!devicePending.delete(key)) return;
+    await settings.preferences!.saveMcpOAuth!(name, result, targetWorkspace);
+  };
+  // Refresh tokens can be single-use (GitHub), so concurrent runs share one refresh.
+  const oauthRefreshes = new Map<string, Promise<string | undefined>>();
   // Server names can be reused after editing or removing an endpoint.
   const matchesResource = (tokens: OAuthTokens, url?: string) =>
     Boolean(url && URL.canParse(url) && tokens.resource === new URL(url).href);
@@ -727,12 +785,19 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const valid = validAccessToken(stored);
     if (valid) return valid;
     if (!stored.refreshToken || !preferences.saveMcpOAuth) return undefined;
-    try {
-      const refreshed = await refreshOAuthTokens(fetch, stored);
-      if (!refreshed) return undefined;
-      await preferences.saveMcpOAuth(serverName, refreshed, targetWorkspace);
-      return refreshed.accessToken;
-    } catch { return undefined; }
+    const { refreshToken } = stored;
+    const running = oauthRefreshes.get(refreshToken);
+    if (running) return running;
+    const refresh = (async () => {
+      try {
+        const refreshed = await refreshOAuthTokens(fetch, stored);
+        if (!refreshed) return undefined;
+        await preferences.saveMcpOAuth!(serverName, refreshed, targetWorkspace);
+        return refreshed.accessToken;
+      } catch { return undefined; }
+    })();
+    oauthRefreshes.set(refreshToken, refresh);
+    try { return await refresh; } finally { oauthRefreshes.delete(refreshToken); }
   };
 
   // Desktop skills no longer replace the configured list; chatConfig merges
@@ -949,6 +1014,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } catch (error) {
         oauthPage(response, 400, `Could not finish authorization: ${error instanceof Error ? error.message : "unknown error"}`);
       }
+      return;
+    }
+    // Shows the code to enter; like the callback, only the unguessable state opens it.
+    if (request.method === "GET" && pathname === "/oauth/device") {
+      const flow = devicePending.get(searchParams.get("state") ?? "");
+      if (!flow || flow.expires < Date.now()) oauthPage(response, 400, "This sign-in expired or was already completed. Return to Code Penguin.");
+      else oauthPage(response, 200, `To connect ${flow.name}, copy the code below, continue, and enter it there. Then return to Code Penguin.`, flow);
       return;
     }
     const key = request.headers["x-penguin-token"];
@@ -1378,6 +1450,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (pathname === "/api/mcp/oauth/status" && request.method === "GET") {
       const name = searchParams.get("name") ?? "";
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
+      await pollDevice(name, activeWorkspace);
       let stored: OAuthTokens | undefined;
       try { stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace); } catch { stored = undefined; }
       if (stored) {
@@ -1392,9 +1465,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to manage OAuth.");
       const name = searchParams.get("name") ?? "";
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
-      for (const [state, flow] of oauthPending) {
-        if (flow.name === name && flow.workspace === activeWorkspace) oauthPending.delete(state);
-      }
+      dropOAuthFlows(name, activeWorkspace);
       await settings.preferences.saveMcpOAuth(name, null, activeWorkspace);
       json(response, { disconnected: true, ...nextRun() });
       return;
@@ -1418,19 +1489,39 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "OAuth discovery failed."); }
       const redirectUri = `http://127.0.0.1:${new URL(`http://${host}`).port}/oauth/callback`;
       const scope = server.oauth?.scopes?.length ? server.oauth.scopes.join(" ") : undefined;
-      let client: OAuthClient;
-      try {
-        client = server.oauth?.clientId ? { clientId: server.oauth.clientId }
-          : await registerOAuthClient(fetch, metadata, { redirectUri, scope });
-      } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
-      const { verifier, challenge } = createPkce();
-      const state = createState();
-      for (const [key, pending] of oauthPending) {
-        if (pending.expires < Date.now() || (pending.name === name && pending.workspace === activeWorkspace)) oauthPending.delete(key);
+      // Public OAuth app identifier. Never use our registration for third-party MCP servers.
+      const hostedGitHub = /^https:\/\/api\.githubcopilot\.com\/mcp\/?$/.test(server.url) &&
+        metadata.authorizationServer === "https://github.com/login/oauth" &&
+        metadata.deviceAuthorizationEndpoint === "https://github.com/login/device/code" &&
+        metadata.tokenEndpoint === "https://github.com/login/oauth/access_token";
+      const clientId = server.oauth?.clientId || (hostedGitHub ? "Ov23liBMp3fpf3qnoLwU" : undefined);
+      if (!clientId && !metadata.registrationEndpoint) {
+        throw new RequestError(409, clientRequiredMessage(metadata), "oauth_client_required");
       }
-      oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
-        resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
-      const target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
+      const state = createState();
+      let target: string;
+      if (clientId && usesDeviceFlow(metadata)) {
+        let device;
+        try { device = await startDeviceAuthorization(fetch, metadata, { clientId, scope, resource: probe.resource }); }
+        catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Device authorization failed."); }
+        dropOAuthFlows(name, activeWorkspace);
+        devicePending.set(state, { name, workspace: activeWorkspace, clientId, metadata, resource: probe.resource, scope,
+          deviceCode: device.deviceCode, userCode: device.userCode, verificationUri: device.verificationUri,
+          intervalMs: device.intervalMs, nextPoll: Date.now() + device.intervalMs,
+          expires: Date.now() + Math.min(device.expiresInMs, 10 * 60_000) });
+        target = `http://${host}/oauth/device?state=${state}`;
+      } else {
+        let client: OAuthClient;
+        try {
+          client = clientId ? { clientId }
+            : await registerOAuthClient(fetch, metadata, { redirectUri, scope });
+        } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
+        const { verifier, challenge } = createPkce();
+        dropOAuthFlows(name, activeWorkspace);
+        oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
+          resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
+        target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
+      }
       let opened = false;
       if (settings.openExternal) {
         try {

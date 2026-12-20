@@ -7,7 +7,8 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Linux_amd64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux amd64" />
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
-  <img src="https://img.shields.io/badge/Version-0.5.1-blue?style=for-the-badge" alt="Version 0.5.1" />
+  <img src="https://img.shields.io/badge/Version-0.5.2-blue?style=for-the-badge" alt="Version 0.5.2" />
+  <a href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download latest release</a>
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
 
@@ -22,6 +23,11 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 - **Embedded browser:** a separate, isolated browser view that can also be driven by the native agent through its browser tools.
 - **Context and capabilities:** project memory, skills, plugins, MCP servers, and lifecycle hooks, with capability availability resolved for the selected runtime.
 - **Persistent sessions:** JSONL transcripts, resumable runtime segments, checkpoints, and project-specific context.
+
+## New in 0.5.2
+
+- Use the entire Settings row and press Escape twice in the composer to stop a run.
+- Code actions now sit together on the right. Chat trims trailing blank lines and shows whole seconds after the first second.
 
 ## New in 0.5.1
 
@@ -46,7 +52,7 @@ Build the Ubuntu/Debian amd64 desktop package from a checkout and install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.5.1_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.5.2_amd64.deb
 ```
 
 The package bundles Electron and the Penguin harness. The terminal interface is available as `code-penguin-tui`; it requires Node.js 20+ and Bun 1.4.5+ on `PATH`.

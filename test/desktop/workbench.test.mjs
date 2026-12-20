@@ -2615,7 +2615,7 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
   assert.equal(await evaluate('document.querySelectorAll(".code-language svg use").length'), 6);
   assert.ok(await evaluate('q(".assistant-response h2").textContent === "Samples" && !q(".code-block tag")'));
   await evaluate(`window.penguinDesktop = {copyCode: text => window.copied = text};
-    q(".code-language[data-language=custom-lang]").nextElementSibling.click()`);
+    q(".code-language[data-language=custom-lang]").closest(".code-head").querySelector("[data-code-action=copy]").click()`);
   assert.equal(await evaluate("window.copied.trim()"), "const value = '<tag>';");
   assert.ok(await evaluate('document.querySelectorAll(".markdown-card").length === 1 && !q(".message-actions .markdown-modes")'));
   assert.ok(await evaluate(`[...document.querySelectorAll(".standalone-code")].at(-1).querySelector(".code-language").textContent === "Python" &&
@@ -2686,7 +2686,7 @@ test("structured Markdown without a Markdown fence stays an ordinary message aft
   }
 });
 
-test("one Markdown surface owns both views, keyboard focus and icon-only copy actions", threadBrowser, async t => {
+test("one Markdown surface owns both views, keyboard focus and icon-only code actions", threadBrowser, async t => {
   const source = "# Example\n\nRead this.\n\n```rust\nfn main() {}\n```";
   const { evaluate, until, send } = await threadPage(t, async create => {
     const session = await create("Document frame");
@@ -2713,6 +2713,34 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     frameCard.querySelector(".code-language[data-language=rust]") && frameCard.querySelector("code .hljs-keyword") &&
     getComputedStyle(frameCard).boxShadow === "none" &&
     getComputedStyle(frameCard).backgroundColor === getComputedStyle(q(".code-block")).backgroundColor`));
+  const codeActions = await evaluate(`(() => {
+    const head = frameCard.querySelector(".code-block .code-head");
+    const group = head.querySelector(".code-actions");
+    const meta = head.querySelector(".code-meta").getBoundingClientRect();
+    const box = group.getBoundingClientRect(), headBox = head.getBoundingClientRect();
+    return { justify: getComputedStyle(group).justifyContent, rightGap: headBox.right - box.right,
+      leftGap: box.left - meta.right, controls: [...group.querySelectorAll("button")].map(control => {
+        const rect = control.getBoundingClientRect();
+        const glyph = control.querySelector("svg.icon-svg use")?.getAttribute("href");
+        return { name: control.dataset.codeAction, classes: [...control.classList],
+          label: control.getAttribute("aria-label"), title: control.title, text: control.textContent.trim(),
+          glyph, symbol: !!document.querySelector(glyph ?? "#missing"),
+          inside: rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.width > 0 && rect.height > 0 };
+      }) };
+  })()`);
+  assert.deepEqual(codeActions.controls.map(control => control.name), ["copy", "wrap", "insert"]);
+  for (const control of codeActions.controls) {
+    assert.ok(control.label, JSON.stringify(control));
+    assert.equal(control.title, control.label, "the title repeats the accessible label");
+    assert.equal(control.text, "", "code actions are icon-only");
+    assert.deepEqual(control.classes, [control.name === "copy" ? "msg-action" : "quiet-button"]);
+    assert.match(control.glyph, /^#i-/);
+    assert.ok(control.symbol, "the icon is drawn: " + JSON.stringify(control));
+    assert.ok(control.inside, JSON.stringify(control));
+  }
+  assert.equal(codeActions.justify, "flex-end");
+  assert.ok(codeActions.rightGap >= 0 && codeActions.rightGap <= 10, JSON.stringify(codeActions));
+  assert.ok(codeActions.leftGap >= 0, "the actions sit after the code meta: " + JSON.stringify(codeActions));
   for (const width of [1100, 360]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
     assert.ok(await evaluate(`toolbar.scrollWidth <= toolbar.clientWidth && [...toolbar.querySelectorAll("button")].every(b =>
@@ -5284,14 +5312,32 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
 });
 
 test("Settings starts on Overview and deep links, modified scope, copy actions and reset stay addressable", threadBrowser, async t => {
-  const { evaluate, until } = await threadPage(t, create => create("Settings shell"), {
+  const { evaluate, until, send } = await threadPage(t, create => create("Settings shell"), {
     get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
   }, `
     window.copied = [];
     Object.defineProperty(navigator, "clipboard", { configurable: true,
       value: { writeText: async text => { window.copied.push(text); } } });
   `);
-  await evaluate('q("[data-view=settings]").click()');
+  // The whole Settings row is the button, version included.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await until('q("#version").checkVisibility()');
+  await until('q("#version").textContent.length > 0');
+  assert.deepEqual(await evaluate(`(() => {
+    const control = q('button[data-view=settings]');
+    return { parent: q("#version").parentElement === control, stray: !!q(".workspace-footer > #version") };
+  })()`), { parent: true, stray: false });
+  const settingsRow = await evaluate(`(() => {
+    const control = q('button[data-view=settings]'), nav = control.closest("nav"), version = q("#version");
+    const c = control.getBoundingClientRect(), n = nav.getBoundingClientRect(), v = version.getBoundingClientRect();
+    return { control: c.width, nav: n.width, left: v.left - c.left, right: c.right - v.right,
+      text: version.textContent, visible: version.checkVisibility() };
+  })()`);
+  assert.ok(settingsRow.visible && settingsRow.text.length > 0, JSON.stringify(settingsRow));
+  assert.ok(Math.abs(settingsRow.control - settingsRow.nav) <= 1, "the Settings button fills its row: " + JSON.stringify(settingsRow));
+  assert.ok(settingsRow.left > settingsRow.control / 2 && settingsRow.right >= -0.5 && settingsRow.right <= 12,
+    "the version sits at the row's trailing edge: " + JSON.stringify(settingsRow));
+  await evaluate('q("#version").click()');
   await until('!q("#settings").hidden && q("[data-settings=overview]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=overview]").hidden');
   assert.equal(await evaluate('q("#settings-page-title").textContent'), "Overview");
   await evaluate('q("[data-settings=overview]").click()');
@@ -5695,7 +5741,7 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
     "docked Details persists on outside clicks");
   await evaluate('q(".panel-section > summary").click(); q(".panel-helpers button").click()');
   await until('q("#subagent-chat").open && q("#subagent-chat").innerText.includes("Found the entry point")');
-  assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
+  assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await until('!q("#subagent-chat").open && document.activeElement === q("#tab-details")');
   assert.ok(await evaluate('!q("#activity-panel").hidden && q("#tab-details").ariaSelected === "true"'));
@@ -5759,7 +5805,7 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
     assert.deepEqual(await evaluate(`[q("#subagent-meta .helper-target").textContent, q("#subagent-status").textContent,
       q("#subagent-entries .danger").textContent, !!q(".panel-helpers img, #subagent-chat img, .helper-detail img")]`),
       [label, status, reason, false]);
-    if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1.2 s · grep/);
+    if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1 s · grep/);
     await evaluate('q("#subagent-back").click()');
   }
 });
@@ -7900,10 +7946,10 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
   await until('q(\'[data-call-id="ok"]\').dataset.lifecycle === "success"');
   ok = await state("ok");
   assert.deepEqual(ok, {
-    state: "completed", lifecycle: "success", text: "Completed · exit 0", elapsed: "2.5 s", ticking: false,
+    state: "completed", lifecycle: "success", text: "Completed · exit 0", elapsed: "2 s", ticking: false,
     streams: [["stdout", "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ duration_ms 1200\n"], ["stderr", "warning: deprecation\n"]],
     tests: "1 passed · 0 failed", card: "passed", cardTitle: "Tests passed",
-    cardNumbers: "1 passed · 0 failed", cardDuration: "1.2 s",
+    cardNumbers: "1 passed · 0 failed", cardDuration: "1 s",
   });
   assert.ok(await evaluate(`!q('[data-call-id="ok"]').innerText.includes("warning: deprecation")`));
   await evaluate('emit("tool_start", { turnId: "s:0", id: "fail", name: "bash", args: { command: "false" } })');
@@ -7914,7 +7960,7 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
   assert.equal(fail.state, "failed");
   assert.equal(fail.text, "Failed · exit 1");
   assert.equal(fail.ticking, false);
-  assert.match(fail.elapsed, /^\d+ ms$|^\d+\.\d s$/);
+  assert.match(fail.elapsed, /^\d+ ms$|^\d+ s$/);
   assert.deepEqual(fail.streams, [["stdout", "partial out\n"], ["stderr", "boom\n"]]);
   assert.equal(fail.card, null);
   await evaluate('emit("tool_start", { turnId: "s:0", id: "stop", name: "bash", args: { command: "sleep 1" } })');
@@ -7930,20 +7976,20 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
 test("test summary cards recognize node:test, Vitest, Jest, pytest, cargo, Bun, Mocha and Playwright output", threadBrowser, async t => {
   const runners = [
     { id: "node", exitCode: 1, stdout: "ℹ tests 4\nℹ pass 2\nℹ fail 1\nℹ skipped 1\nℹ duration_ms 1234\n",
-      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "1.2 s" },
+      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "1 s" },
     { id: "vitest", exitCode: 0, stdout: " Test Files  1 passed (1)\n      Tests  3 passed | 1 skipped (4)\n   Duration  1.50s (transform 10ms, setup 0ms)\n",
-      result: "passed", title: "Tests passed", numbers: "3 passed · 0 failed · 1 skipped", duration: "1.5 s" },
+      result: "passed", title: "Tests passed", numbers: "3 passed · 0 failed · 1 skipped", duration: "1 s" },
     { id: "jest", exitCode: 1, stdout: "Tests:       1 failed, 2 passed, 1 skipped, 3 total\nTime:        0.75 s\n",
       result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "750 ms" },
     { id: "pytest", exitCode: 1, stdout: "===== 2 failed, 5 passed, 1 skipped in 3.20s =====\n",
-      result: "failed", title: "Tests failed", numbers: "5 passed · 2 failed · 1 skipped", duration: "3.2 s" },
+      result: "failed", title: "Tests failed", numbers: "5 passed · 2 failed · 1 skipped", duration: "3 s" },
     { id: "cargo", exitCode: 1, stdout: "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.50s\n" +
       "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
       result: "failed", title: "Tests failed", numbers: "3 passed · 2 failed · 1 skipped", duration: "750 ms" },
     { id: "bun", exitCode: 1, stdout: " 4 pass\n 1 fail\n 2 skip\n",
       result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: null },
     { id: "mocha", exitCode: 1, stdout: "  4 passing (1.5s)\n  1 failing\n  2 pending\n",
-      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: "1.5 s" },
+      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: "1 s" },
     { id: "playwright", exitCode: 1, stdout: "  6 passed (2.5m)\n  1 failed\n  1 skipped\n",
       result: "failed", title: "Tests failed", numbers: "6 passed · 1 failed · 1 skipped", duration: "2m 30s" },
   ];
@@ -8033,7 +8079,7 @@ test("turn summaries expand to tool activity and turn diffs review with Keep, Un
   await evaluate('q(".session").click()');
   await until('q(".turn-summary") && q(\'.review-file[data-path="src/app.js"] .undo-change:not(:disabled)\')');
   assert.equal(await evaluate('q(".turn-summary > summary > span").textContent'),
-    "1 command · 2 files changed +1 −1 · 5.5 s");
+    "1 command · 2 files changed +1 −1 · 5 s");
   assert.equal(await evaluate('q(".turn-summary").open'), false);
   await evaluate('q(".turn-summary > summary").click()');
   await until('q(".turn-summary").open && document.querySelectorAll(".turn-activity button").length === 2');
@@ -8960,6 +9006,11 @@ test("identical fenced blocks keep independent wrap and collapse state across a 
   };
   const states = () => evaluate(`[...document.querySelectorAll(".code-block")].map(block =>
     [block.dataset.wrap, block.dataset.collapsed])`);
+  const collapseAction = () => evaluate(`(() => {
+    const control = document.querySelector('.code-block [data-code-action="collapse"]');
+    return [control.title, control.getAttribute("aria-label"), control.textContent.trim(),
+      control.querySelector("use").getAttribute("href"), control.getAttribute("aria-expanded")];
+  })()`);
   await open();
   await evaluate(`(() => {
     const blocks = [...document.querySelectorAll(".code-block")];
@@ -8967,9 +9018,13 @@ test("identical fenced blocks keep independent wrap and collapse state across a 
     blocks[0].querySelector('[data-code-action="collapse"]').click();
   })()`);
   assert.deepEqual(await states(), [["on", "true"], ["off", "false"]]);
+  assert.deepEqual(await collapseAction(), ["Expand code", "Expand code", "", "#i-down", "false"]);
   await reload('q(".session")');
   await open();
   assert.deepEqual(await states(), [["on", "true"], ["off", "false"]]);
+  assert.deepEqual(await collapseAction(), ["Expand code", "Expand code", "", "#i-down", "false"]);
+  await evaluate('document.querySelector(\'[data-code-action="collapse"]\').click()');
+  assert.deepEqual(await collapseAction(), ["Collapse code", "Collapse code", "", "#i-up", "true"]);
 });
 
 test("a new turn keeps old code DOM and run completion keeps focus", threadBrowser, async t => {
@@ -9084,6 +9139,25 @@ test("only the finished answer gets icons, blank model text leaves no gap, and S
   assert.equal(await evaluate('q("#run-status").checkVisibility() || q("#run-timing").checkVisibility()'), false);
   await evaluate('q("#back-to-chat").click()');
   await until(shown);
+});
+
+test("trailing blank lines in model prose are trimmed instead of adding visual space", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Trailing blanks");
+    const save = (role, content) => appendSessionEvent(chat, { type: role, role, content });
+    await save("user", "Answer briefly");
+    await save("assistant", "One line.");
+    await save("user", "Answer with trailing blanks");
+    await save("assistant", "One line.\n\n\n  \n");
+  });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".assistant-response > .chat-text").length === 2');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".assistant-response > .chat-text")].map(node => node.textContent)`),
+    ["One line.", "One line."]);
+  const boxes = await evaluate(`[...document.querySelectorAll(".assistant-response > .chat-text")].map(node => ({
+    height: node.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(node).lineHeight) }))`);
+  assert.ok(Math.abs(boxes[1].height - boxes[0].height) <= 1, `trailing blanks add height: ${JSON.stringify(boxes)}`);
+  assert.ok(boxes[1].height < boxes[1].lineHeight * 1.5, `one line tall: ${JSON.stringify(boxes[1])}`);
 });
 
 test("a working subagent shows its live state and can be stopped without stopping the run", threadBrowser, async t => {

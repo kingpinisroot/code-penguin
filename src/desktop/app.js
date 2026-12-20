@@ -166,7 +166,7 @@ const keymap = {
   newer: ["ArrowDown", "Recall a newer prompt on the last line"],
   dictate: ["Mod+Shift+d", "Dictate a message, or hold to talk"],
   stash: ["Mod+s", "Stash a draft or restore the latest stash"],
-  interrupt: ["Escape", "Stop the run from the composer when enabled in Chat input"],
+  interrupt: ["Escape", "Press twice to stop the run from the composer when enabled in Chat input"],
   escape: ["Escape", "Close the active menu, dialog or workbench", "workbench-close"],
 };
 const shortcut = key => keymap[key][0].replace("Mod", /Mac/.test(navigator.platform) ? "⌘" : "Ctrl")
@@ -1890,7 +1890,7 @@ function renderChatContent(container, text, assistant, streaming = false, messag
   const tokens = marked.lexer(text);
   const segments = assistant ? chatSegments(tokens) : [];
   if (!segments.some(segment => segment.fence)) {
-    const body = proseBody(tokens, text, streaming, scope);
+    const body = proseBody(tokens, assistant ? text.trimEnd() : text, streaming, scope);
     if (streaming) container.replaceChildren(body);
     else container.append(body);
     return;
@@ -2034,9 +2034,15 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
   block.append(head, pre);
   const copy = copyIcon(() => raw, "Copy code");
   copy.dataset.codeAction = "copy";
-  head.firstElementChild.after(copy);
+  actions.append(copy);
+  function setActionIcon(control, glyph, label) {
+    control.replaceChildren(icon(glyph));
+    control.title = label;
+    control.setAttribute("aria-label", label);
+  }
   function action(name, label, handler) {
-    const control = button(label, handler, "quiet-button");
+    const control = button(undefined, handler, "quiet-button");
+    setActionIcon(control, ({ open: "workbench", run: "terminal", collapse: "up" })[name] ?? name, label);
     control.dataset.codeAction = name;
     actions.append(control);
     return control;
@@ -2054,14 +2060,14 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
     view[key] ??= initial;
     set();
   }
-  toggle("wrap", "Wrap", "on", "off", "wrap", ["log", "output"].includes(kind));
+  toggle("wrap", "Wrap long lines", "on", "off", "wrap", ["log", "output"].includes(kind));
   if (streaming) {
     block.dataset.collapsed = "false";
     pre.append(el("code", text));
     return block;
   }
-  if (kind === "diff") toggle("diff", "Split", "split", "unified", "split");
-  if (filename) action("open", "Open", () => workbench.openFile(filename)).title = "Open in workbench";
+  if (kind === "diff") toggle("diff", "Show diff side by side", "split", "unified", "split");
+  if (filename) action("open", "Open in workbench", () => workbench.openFile(filename));
   if (!output && !["log", "output"].includes(kind)) {
     const insert = run => {
       if (codeComposer.open || state.picking || $("dialog").open) return notice("Finish the current edit first.", "warning");
@@ -2082,8 +2088,8 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
         insertCodeBlock();
       }
     };
-    action("insert", "Insert", () => insert(false));
-    if (["bash", "sh", "shell", "zsh"].includes(language)) action("run", "Run…", () => insert(true)).title = "Review the command first. Nothing runs automatically.";
+    action("insert", "Insert into message", () => insert(false));
+    if (["bash", "sh", "shell", "zsh"].includes(language)) action("run", "Review command before inserting a run request", () => insert(true));
   }
   const grip = el("div", undefined, "code-resize");
   grip.tabIndex = 0;
@@ -2146,7 +2152,7 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
     more.hidden = !collapsed;
     pre.style.height = !collapsed && view.height ? view.height + "px" : "";
     if (collapse) {
-      collapse.textContent = collapsed ? "Expand" : "Collapse";
+      setActionIcon(collapse, collapsed ? "down" : "up", collapsed ? "Expand code" : "Collapse code");
       collapse.setAttribute("aria-expanded", String(!collapsed));
       more.textContent = "Show " + (lines.length - visible) + " more lines";
     }
@@ -8150,8 +8156,8 @@ async function oauthConnect({ name }) {
       try {
         const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
         if (status.connected) return finish(`${name} is connected.`, "success");
-      } catch {
-        return finish(`Could not check sign-in for ${name}. Try again.`);
+      } catch (error) {
+        return finish(error.message || `Could not check sign-in for ${name}. Try again.`);
       }
       if (current()) flow.timer = setTimeout(poll, 2000);
     }
@@ -8160,7 +8166,15 @@ async function oauthConnect({ name }) {
     const message = /protected resource metadata.*HTTP (404|405)|did not advertise/i.test(error.message)
       ? `${name} did not advertise usable OAuth metadata. Check the URL or configure an API key or bearer token.`
       : error.message;
+    const needsClient = current() && error.code === "oauth_client_required";
     await finish(message);
+    if (needsClient && !$("dialog").open && !$("mcp").hidden) {
+      const server = state.boot.mcp.find(item => item.name === name);
+      if (server && (server.custom || ["global", "project"].includes(server.scope))) {
+        mcpDialog(server);
+        $("dialog").querySelector("[name=oauthClientId]")?.focus();
+      }
+    }
   }
 }
 
@@ -8272,7 +8286,9 @@ function mcpDialog(item, entry) {
     placeholder: "Space-separated scopes",
   });
   const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
-  if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
+  if (["https://api.githubcopilot.com/mcp/", "https://api.githubcopilot.com/mcp"].includes(item?.url ?? install?.url)) {
+    oauthHelp.textContent = "Leave the client ID blank to sign in with Code Penguin. To use your own GitHub OAuth app, enable Device Flow and enter its public client ID. Never enter a client secret.";
+  }
   const shared = sharedMcpRuntimes(item);
   const shares = state.runtimes.filter(runtime => runtime.mcp === "shared-https").map(runtime => {
     const share = field("", "shareWithRuntimes", shared.includes(runtime), { type: "checkbox" });
@@ -11337,7 +11353,14 @@ document.addEventListener("keydown", (event) => {
   }
   if (matchesKey(event, "interrupt") && escapeInterrupt.checked && state.run && event.target === promptEditor()) {
     event.preventDefault();
-    if (!event.repeat && !$("stop").disabled) $("stop").click();
+    if (event.repeat || event.isComposing || $("stop").disabled) return;
+    const now = performance.now();
+    if (pendingEscape?.run === state.run && now - pendingEscape.time <= 600) {
+      pendingEscape = null;
+      $("stop").click();
+    } else {
+      pendingEscape = { run: state.run, time: now };
+    }
     return;
   }
   if (matchesKey(event, "settings")) {
@@ -11569,8 +11592,13 @@ $("prompt-history").onclick = openPromptHistory;
 for (const editor of [inlinePrompt, $("prompt")]) {
   editor.setAttribute("aria-keyshortcuts", ["cycle", "history", "stash"].map(ariaShortcut).join(" "));
 }
+let pendingEscape = null;
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") pendingEscape = null;
+}, true);
+window.addEventListener("blur", () => { pendingEscape = null; }, true);
 const escapeInterrupt = $("escape-interrupt");
-try { escapeInterrupt.checked = localStorage.getItem("penguin.escapeInterrupt") === "true"; } catch { /* Private window. */ }
+try { escapeInterrupt.checked = localStorage.getItem("penguin.escapeInterrupt") !== "false"; } catch { /* Private window. */ }
 escapeInterrupt.onchange = () => {
   try { localStorage.setItem("penguin.escapeInterrupt", String(escapeInterrupt.checked)); }
   catch { notice("Escape preference applies only in this window.", "warning"); }

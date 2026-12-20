@@ -450,7 +450,7 @@ test("attachments survive chat switches, queued follow-ups, cancellation and fai
     assert.deepEqual(await evaluate(`$$("#pending-attachments .attachment-name").map(node => node.textContent)`), ["fail.txt"]);
   });
 
-test("composer keyboard shortcuts cycle permissions, stop with Escape when configured, stash drafts and search prompt history",
+test("composer keyboard shortcuts cycle permissions, stop with a double Escape, stash drafts and search prompt history",
   { skip, timeout: 50_000 }, async (t) => {
     const keydown = (key, options = {}) => `q(${JSON.stringify(options.selector ?? "#prompt")}).dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true, ...${JSON.stringify(options)} }))`;
     const { evaluate, until, send } = await openDesktop(t, {
@@ -545,7 +545,7 @@ test("composer keyboard shortcuts cycle permissions, stop with Escape when confi
     await evaluate(keydown("s", { ctrlKey: true }));
     await until('q("#prompt").value === "Unsaved draft"');
 
-    // Escape interrupt is off by default, saved locally and stops a composer-focused run.
+    // Escape stops a composer-focused run only on a second press within 600 ms.
     await evaluate(`window.runs = []; window.stopCalls = [];
       const originalFetch = window.fetch;
       window.emitRun = (index, type, data) => runs[index].emit(type, data);
@@ -568,24 +568,54 @@ test("composer keyboard shortcuts cycle permissions, stop with Escape when confi
         }
         return originalFetch(path, options);
       };`);
+    const escape = () => evaluate(`q("#prompt").focus(); q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+    const finishRun = async index => {
+      await evaluate(`emitRun(${index}, "finished", { code: 0, stopped: true }); closeRun(${index})`);
+      await until('!q(".session-row.running") && !q("#runtime").disabled');
+    };
     await evaluate('setPrompt("Run one"); q("#composer").requestSubmit()');
     await until('runs.length === 1 && q(".session-row.running")');
-    await evaluate(`q("#prompt").focus(); q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+    await escape();
     await delay(150);
-    assert.equal(await evaluate("stopCalls.length"), 0);
-    await evaluate('emitRun(0, "finished", { code: 0, stopped: true }); closeRun(0)');
-    await until('!q(".session-row.running") && !q("#runtime").disabled');
+    assert.equal(await evaluate("stopCalls.length"), 0, "one Escape only arms the stop");
+    await escape();
+    await until('stopCalls.length === 1');
+    assert.deepEqual(await evaluate("stopCalls[0]"), { id: "escape-run-0" });
+    await finishRun(0);
 
-    await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="interface"]').click(); q("#escape-interrupt").click()`);
-    assert.equal(await evaluate(`localStorage.getItem("penguin.escapeInterrupt")`), "true");
-    await evaluate(`q('[data-view="chat"]').click()`);
+    // A pause longer than 600 ms starts over, and another key cancels the armed press.
     await evaluate('setPrompt("Run two"); q("#composer").requestSubmit()');
     await until('runs.length === 2 && q(".session-row.running")');
-    await evaluate(`q("#prompt").focus(); q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
-    await until('stopCalls.length === 1');
-    assert.deepEqual(await evaluate("stopCalls[0]"), { id: "escape-run-1" });
-    await evaluate('emitRun(1, "finished", { code: 0, stopped: true }); closeRun(1)');
-    await until('!q(".session-row.running") && !q("#runtime").disabled');
+    await escape();
+    await delay(650);
+    await escape();
+    await delay(100);
+    assert.equal(await evaluate("stopCalls.length"), 1, "a slow second Escape does not stop");
+    await evaluate(`q("#prompt").dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true }))`);
+    await escape();
+    await delay(100);
+    assert.equal(await evaluate("stopCalls.length"), 1, "another key cancels the armed Escape");
+    await escape();
+    await until('stopCalls.length === 2');
+    assert.deepEqual(await evaluate("stopCalls[1]"), { id: "escape-run-1" });
+    await finishRun(1);
+
+    // The preference defaults on, can be turned off, and round-trips through reload.
+    await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="interface"]').click()`);
+    assert.equal(await evaluate(`q("#escape-interrupt").checked`), true);
+    assert.equal(await evaluate(`localStorage.getItem("penguin.escapeInterrupt")`), null);
+    await evaluate('q("#escape-interrupt").click()');
+    assert.equal(await evaluate(`localStorage.getItem("penguin.escapeInterrupt")`), "false");
+    await evaluate(`q('[data-view="chat"]').click()`);
+    await evaluate('setPrompt("Run three"); q("#composer").requestSubmit()');
+    await until('runs.length === 3 && q(".session-row.running")');
+    await escape();
+    await escape();
+    await delay(150);
+    assert.equal(await evaluate("stopCalls.length"), 2, "the disabled preference ignores both presses");
+    await finishRun(2);
+    await evaluate(`q('[data-view="settings"]').click(); q('[data-settings="interface"]').click(); q("#escape-interrupt").click()`);
+    assert.equal(await evaluate(`localStorage.getItem("penguin.escapeInterrupt")`), "true");
 
     await evaluate("window.beforeReload = true");
     await send("Page.reload");

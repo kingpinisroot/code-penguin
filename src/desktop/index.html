@@ -16,6 +16,8 @@
            data-tabler identifies the upstream file. Invisible bounds omitted. -->
       <symbol id="i-maximize" data-tabler="outline/arrows-maximize" viewBox="0 0 24 24"><path d="M16 4l4 0l0 4" /><path d="M14 10l6 -6" /><path d="M8 20l-4 0l0 -4" /><path d="M4 20l6 -6" /><path d="M16 20l4 0l0 -4" /><path d="M14 14l6 6" /><path d="M8 4l-4 0l0 4" /><path d="M4 4l6 6" /></symbol>
       <symbol id="i-minimize" data-tabler="outline/arrows-minimize" viewBox="0 0 24 24"><path d="M5 9l4 0l0 -4" /><path d="M3 3l6 6" /><path d="M5 15l4 0l0 4" /><path d="M3 21l6 -6" /><path d="M19 9l-4 0l0 -4" /><path d="M15 9l6 -6" /><path d="M19 15l-4 0l0 4" /><path d="M15 15l6 6" /></symbol>
+      <symbol id="i-wrap" viewBox="0 0 24 24"><path d="M4 5h16M4 12h13a3.5 3.5 0 0 1 0 7h-5m3-3-3 3 3 3M4 19h3"/></symbol>
+      <symbol id="i-insert" viewBox="0 0 24 24"><path d="M9 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5M21 3 10 14m0-7v7h7"/></symbol>
       <symbol id="i-copy" data-tabler="outline/copy" viewBox="0 0 24 24"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667l0 -8.666" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol>
       <symbol id="i-edit" data-tabler="outline/pencil" viewBox="0 0 24 24"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" /><path d="M13.5 6.5l4 4" /></symbol>
       <symbol id="i-quote" viewBox="0 0 24 24"><path d="M5 6h6v7l-4 5H5l3-6H5zM15 6h6v7l-4 5h-2l3-6h-3z"/></symbol>
@@ -227,9 +229,8 @@
       </div>
       <footer class="workspace-footer">
         <nav aria-label="Workspace views">
-          <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use><use class="active-icon" href="#i-gear-active"></use></svg></span><span>Settings</span></button>
+          <button data-view="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-gear"></use><use class="active-icon" href="#i-gear-active"></use></svg></span><span>Settings</span><span id="version" aria-hidden="true"></span></button>
         </nav>
-        <div id="version"></div>
       </footer>
       <div id="sidebar-splitter" role="separator" aria-label="Sidebar width" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
     </aside>
@@ -719,7 +720,7 @@
               </form>
               <section class="section-block" data-subsection="stop" data-label="Stopping runs" data-save="auto">
                 <div class="section-actions"><h2>Stopping runs <button type="button" class="scope" data-scope-chip="device">Device</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
-                <div class="setting" data-setting-id="chat-input.escape-interrupt"><label class="runtime-check"><input type="checkbox" id="escape-interrupt"> Stop the active run with Escape in the composer (this device)</label></div>
+                <div class="setting" data-setting-id="chat-input.escape-interrupt"><label class="runtime-check"><input type="checkbox" id="escape-interrupt"> Stop the active run by pressing Escape twice in the composer (this device)</label></div>
               </section>
             </div>
             <div data-settings-panel="voice" hidden>

@@ -60,11 +60,16 @@ test("helper details show the target, metrics and literal failure reason without
   assert.deepEqual(helperDetail(el, { status: "completed" }, () => "").children[0].children, ["completed"]);
 });
 
-test("activity durations stay compact from milliseconds to minutes", () => {
+test("activity durations stay compact and switch to whole seconds from one second", () => {
   assert.equal(formatDuration(0), "0 ms");
   assert.equal(formatDuration(999), "999 ms");
-  assert.equal(formatDuration(1500), "1.5 s");
+  assert.equal(formatDuration(1000), "1 s");
+  assert.equal(formatDuration(1500), "1 s");
+  assert.equal(formatDuration(1999), "1 s");
+  assert.equal(formatDuration(59_999), "59 s");
+  assert.equal(formatDuration(60_000), "1m 0s");
   assert.equal(formatDuration(65_000), "1m 5s");
+  assert.equal(formatDuration(65_999), "1m 5s");
   assert.equal(formatDuration(-1), "");
   assert.equal(formatDuration(Number.NaN), "");
 });
