@@ -8695,11 +8695,11 @@ test("Theme Shelf previews, applies, reverts and filters bundled themes with slo
       value: { writeText: async text => { window.copiedTheme = text; } } });
     void 0`);
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 10');
 
-  // The eight bundled themes, each with a real preview scene drawn in its own colors.
+  // The ten bundled themes, each with a real preview scene drawn in its own colors.
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#theme-grid .theme-card-copy strong")].map(node => node.textContent)'),
-    ["Arctic Obsidian", "Ice Shelf", "Deep Core", "Glacier Bay", "Midnight Sun", "Sastrugi", "Twilight Tundra", "Whiteout"]);
+    ["Arctic Obsidian", "Ice Shelf", "Deep Core", "Glacier Bay", "Midnight Sun", "Sastrugi", "Twilight Tundra", "Whiteout", "Boreal Moss", "Coral Dawn"]);
   assert.ok(await evaluate(`[...document.querySelectorAll("#theme-grid .theme-card")].every(card => {
     const scene = card.querySelector(".theme-card-use .theme-scene");
     return scene && scene.querySelector(".scene-rail") && scene.querySelector(".scene-main") &&
@@ -8764,16 +8764,16 @@ test("Theme Shelf previews, applies, reverts and filters bundled themes with slo
   await until('q("#theme-grid").querySelectorAll(".theme-card").length === 1');
   assert.equal(await evaluate('q("#theme-grid .theme-card-copy strong").textContent'), "Glacier Bay");
   await evaluate('q("#theme-search").value = "dark penguin"; q("#theme-search").dispatchEvent(new Event("input"))');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 5');
   await evaluate('q("#theme-search").value = ""; q("#theme-search").dispatchEvent(new Event("input")); q(\'[data-theme-filter="light"]\').click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 5');
   assert.deepEqual(await evaluate('[...q("#theme-grid").querySelectorAll(".theme-card-copy strong")].map(node => node.textContent)'),
-    ["Ice Shelf", "Glacier Bay", "Sastrugi", "Whiteout"]);
+    ["Ice Shelf", "Glacier Bay", "Sastrugi", "Whiteout", "Coral Dawn"]);
   await evaluate('q(\'[data-theme-filter="all"]\').click(); q("#theme-search").value = "zzz"; q("#theme-search").dispatchEvent(new Event("input"))');
   await until('q("#theme-grid .state-panel[data-state=empty]")');
   assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /No matching themes/);
   await evaluate('q("#theme-grid .state-panel .state-action").click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 10');
 
   // Import rejects invalid JSON and an ID that is already installed.
   await evaluate('q("#theme-import").click()');
@@ -8854,7 +8854,21 @@ test("Catalog tabs, search, installed state, theme install, model setup and MCP 
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-catalog-host=model] .catalog-item")].map(node => node.dataset.catalogEntry)'),
     ["model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=models] > [data-subsection]")].map(node => node.dataset.subsection)'),
-    ["default", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
+    ["default", "usage", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
+
+  assert.equal(await evaluate(`q('[data-catalog-entry="model.deepseek-chat"] .catalog-monogram use').getAttribute("href")`), "#i-brand-deepseek");
+  await evaluate('q("#settings-usage").click()');
+  await until('q("#dialog").open && q(".usage-switch button").ariaPressed === "true"');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+
+  await evaluate(`window.beforeLimits = window.fetch;
+    window.fetch = (url, opts) => url === "/api/usage/subscriptions"
+      ? Response.json({version:1, providers:[]}) : beforeLimits(url, opts);
+    q("#settings-limits").click()`);
+  await until('q("#dialog").open && q(".usage-switch button:last-child").ariaPressed === "true" && q("#dialog-body").textContent.includes("No subscription limits")');
+  await evaluate('window.fetch = beforeLimits; q("#confirm").click()');
+  await until('!q("#dialog").open');
 
   // A model entry exposes configuration, not an install: it opens the provider form with the suggestion filled in.
   assert.equal(await evaluate(`q('[data-catalog-action="model.deepseek-chat"]').textContent`), "Set up…");
@@ -8924,7 +8938,7 @@ test("Theme Shelf and Catalog report missing and failed libraries and retry", th
   await until('q("#theme-grid .state-panel[data-state=error]")');
   assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /Could not load themes[\s\S]*Theme library failed/);
   await evaluate('window.__mock.themes = 0; q("#theme-grid .state-panel .state-action").click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 10');
 
   // A 404 catalog says it is unavailable; a 500 offers Retry.
   await evaluate('q("[data-settings=catalog]").click()');

@@ -34,13 +34,14 @@ function icon(name) {
   svg.append(use);
   return svg;
 }
-const pluginIconPattern = /^\/(?:plugin-logos\/[a-z0-9-]+\.svg|api\/plugins\/(?:claude-local\/)?icon\?[a-zA-Z0-9_%&=.+-]+)$/;
+const pluginIconPattern = /^\/(?:plugin-logos\/[a-z0-9-]+\.svg|api\/(?:plugins\/(?:claude-local\/)?|skills\/[a-z0-9-]+\/)icon\?[a-zA-Z0-9_%&=.+-]+)$/;
 const pendingIcons = new Map();
 
 function prependPluginIcon(parent, url, cls, fallback = "plugin") {
   if (typeof url !== "string" || !pluginIconPattern.test(url)) return;
   const image = el("img", undefined, cls);
   image.alt = "";
+  if (fallback === "skills") image.classList.add("skill-art");
   image.onerror = () => {
     const replacement = icon(fallback);
     replacement.classList.add(cls);
@@ -4441,7 +4442,7 @@ function catalogSources() {
     entry("claude", "Claude Code", "Review plugins already installed for Claude Code and import a copy.", "Import from Claude Code", plugins("claude")),
     entry("skills", "Skill files", "Preview a SKILL.md from disk before enabling it.", "Import skill…", () => { show("skills"); importSkill(); }, true)];
 }
-const catalogUi = mountCatalog({ hosts: document.querySelectorAll("[data-catalog-host]"), el, button, icon, statePanel, request,
+const catalogUi = mountCatalog({ modelFamilyLogo, hosts: document.querySelectorAll("[data-catalog-host]"), el, button, icon, statePanel, request,
   native: () => Boolean(state.boot?.native), sources: catalogSources,
   install: {
     async theme(entry) {
@@ -5603,7 +5604,7 @@ function updateSlash() {
         row.addEventListener("mousedown", (event) => event.preventDefault());
         const first = el("span", undefined, "slash-row1");
         const kind = command.pluginId ? "Plugin skill" : command.kind === "skill" ? "Skill" : "Built-in";
-        prependPluginIcon(first, command.iconUrl, "slash-icon");
+        prependPluginIcon(first, command.iconUrl, "slash-icon", command.pluginId ? "plugin" : "skills");
         first.append(el("code", `/${command.name}`, "slash-name"));
         if (command.argumentHint) first.append(el("span", command.argumentHint, "slash-hint"));
         first.append(
@@ -5691,7 +5692,7 @@ function updateCommandHint() {
   hint.hidden = false;
   if (command) {
     const plugin = command.pluginId && (state.boot?.plugins ?? []).find(item => item.id === command.pluginId);
-    if (plugin) prependPluginIcon(chip, command.iconUrl, "slash-icon");
+    prependPluginIcon(chip, command.iconUrl, "slash-icon", plugin ? "plugin" : "skills");
     chip.append(el("span", plugin ? (plugin.displayName || plugin.name) + " · " + pluginSkillLabel(plugin, command) : command.label, "chip-label"));
     if (command.description) hint.append(el("span", command.description, "hint-desc"));
     if (command.requiresSession && !state.session?.id) hint.append(el("span", "Needs an existing chat", "hint-warn"));
@@ -7499,7 +7500,7 @@ function installPlugin() {
       [picker, detail, summary], marketplace.displayName || marketplace.name);
     select.focus();
     return false;
-  }, fields, "Install Penguin, Claude Code or OpenAI / Codex plugins from a repository or local folder. New plugins start disabled.");
+  }, fields, "Install Claude Code or OpenAI / Codex plugins from a repository or local folder. New plugins start disabled.");
 }
 
 const permissionNames = {
@@ -11355,9 +11356,11 @@ function renderContextUsage() {
   const indicator = $("context-indicator");
   $("context-label").textContent = describe(compactTokens.format);
   $("context-label").title = label;
+  $("settings-context").textContent = "Current chat · " + label;
   indicator.title = usage ? `Last request context (${usage.source}): ${label}` : label;
   indicator.setAttribute("aria-label", indicator.title);
   indicator.style.setProperty("--context-progress", usage ? `${Math.min(1, usage.utilization) * 100}%` : "0%");
+  $("settings-context").parentElement.style.setProperty("--context-progress", indicator.style.getPropertyValue("--context-progress"));
   indicator.disabled = false;
   projectContext(snapshot);
 }
@@ -11421,7 +11424,8 @@ function showUsage(openLimits = false) {
   }
   threads.usage(state.session?.id, [usage, ...details], openLimits);
 }
-$("usage-open").onclick = () => showUsage();
+$("usage-open").onclick = $("settings-usage").onclick = () => showUsage();
+$("settings-limits").onclick = () => showUsage(true);
 // The welcome composer is centered, so a tall picker can extend past the titlebar.
 function fitComposerMenus() {
   const available = $("composer").getBoundingClientRect().top - $("chat").getBoundingClientRect().top - 12;

@@ -82,6 +82,8 @@
   [data-accent="blue"] { --accent: var(--glacier); --accent-ink: light-dark(#fff, #06222a); }
   [data-accent="purple"] { --accent: var(--twilight); --accent-ink: light-dark(#fff, #1e1433); }
   [data-accent="orange"] { --accent: var(--ember); --accent-ink: light-dark(#fff, #2e1a02); }
+  [data-accent="lime"] { --accent: light-dark(#49670a, #b9e878); --accent-ink: light-dark(#fff, #162508); }
+  [data-accent="coral"] { --accent: light-dark(#aa3b29, #ffab91); --accent-ink: light-dark(#fff, #33150e); }
   [data-accent="rose"] { --accent: var(--rose); --accent-ink: light-dark(#fff, #331019); }
   [data-accent] { --ink: var(--accent-ink); }
 
@@ -2329,6 +2331,8 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .session .icon-svg { color: var(--accent); }
 .session-menu .action-menu { max-height: calc(100dvh - 16px); overflow: auto; }
 #dialog:has(.thread-picker) { width: min(940px, calc(100vw - 24px)); }
+.settings-context { display: inline-flex; gap: 8px; align-items: center; }
+.catalog-monogram[data-kind="model"] .icon-svg { width: 21px; height: 21px; }
 .usage-switch { display: flex; padding: 3px; gap: 3px; background: var(--surface); border-radius: 10px; }
 .usage-switch button { flex: 1; background: transparent; color: var(--muted); border: 1px solid transparent; }
 .usage-switch [aria-pressed="true"] { color: var(--text); border-color: var(--stroke); background: var(--raised); font-weight: 600; }
@@ -2720,6 +2724,7 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 }
 .skill-main:hover:enabled { background: transparent; }
 .skill-main .skill-icon { margin: 0; }
+img.skill-art { padding: 1px; border-radius: 4px; background: #f7f8fa; }
 .skill-title { display: grid; align-content: center; gap: var(--space-0_5); min-width: 0; min-height: var(--space-10); padding-inline-end: 44px; }
 .skill-row:has(.row-actions .icon) .skill-title { padding-inline-end: 76px; }
 .skill-row:has(.row-actions .danger) .skill-title { padding-inline-end: 108px; }

@@ -456,7 +456,7 @@ export type DesktopBrowser =
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
   defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean };
-  appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand"; palette?: ThemePalette };
+  appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose" | "lime" | "coral"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand" | "grove" | "clay"; palette?: ThemePalette };
   /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
   /**
@@ -1443,7 +1443,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           pluginName: plugin.displayName ?? plugin.name, active: pluginStates.get(plugin.id) === true,
           ...(skill.iconPath ?? plugin.iconPath ? { iconPath: skill.iconPath ?? plugin.iconPath } : {}) }))),
         activation: inventory.activation ?? { version: 1, skills: {} },
-        projectChoices: await inventory.store(defaultRuntime).read(), resolved,
+        projectChoices: await inventory.store(defaultRuntime).read(), resolved, projectId: projectId ?? undefined,
       });
       const definitions = new Map<string, { instructions: string; path?: string }>();
       for (const skill of [...(config.skills ?? []), ...plugins.flatMap((plugin) => plugin.skills ?? [])]) {
@@ -1461,12 +1461,12 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         token: settings.preferences && ((name) => settings.preferences!.mcpAuthToken(name, cwd)),
         oauth: (name) => oauthCredential(name, cwd, servers?.[name]?.url), unavailable,
       });
-    const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
+    const commandsFor = async (runWorkspace: string, runPrefs: DesktopPreferences, projectId?: string) => {
       const [config, plugins] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list()]);
       const inventory = await inventoryFor(config, plugins, runWorkspace, runPrefs);
       const ids = await inventory.activeIds(defaultRuntime);
       return commandCatalog([...(config.skills ?? []), ...inventory.discovered].filter(({ id }) => ids.has(`skill:${id}`)),
-        plugins.filter(({ id }) => ids.has(`plugin:${id}`)));
+        plugins.filter(({ id }) => ids.has(`plugin:${id}`)), projectId);
     };
     if (pathname === "/api/mcp/oauth/status" && request.method === "GET") {
       const name = searchParams.get("name") ?? "";
@@ -1776,7 +1776,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const sessionId = searchParams.get("session");
       const session = sessionId === null ? undefined : await sessionById(sessionId);
       const { projectId, runWorkspace, runPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
-      json(response, { projectId, commands: await commandsFor(runWorkspace, runPrefs) });
+      json(response, { projectId, commands: await commandsFor(runWorkspace, runPrefs, projectId) });
       return;
     }
     /** The target of one named model, or undefined when its provider or model was removed. */
@@ -2492,7 +2492,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           } })), limit);
         },
         commands: async () => rankGroup("commands", (await bounded(cachedBriefly(cacheKey("commands"),
-          () => commandsFor(runWorkspace, runPrefs)))).map((command) => ({
+          () => commandsFor(runWorkspace, runPrefs, projectId)))).map((command) => ({
           score: scoreMatch(terms, command.name, [command.label, command.description]),
           item: {
             id: `command:${command.name}`, label: `/${command.name}`, sublabel: command.label,

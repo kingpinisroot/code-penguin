@@ -1,0 +1,23 @@
+{
+  "id": "coral-dawn",
+  "name": "Coral Dawn",
+  "appearance": "light",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#fff5f0",
+    "surface": "#fffdfb",
+    "text": "#301f26",
+    "accent": "#aa3b29"
+  },
+  "overrides": {
+    "sidebar": "#f8e9df",
+    "raised": "#f7e5df",
+    "overlay": "#fffaf7",
+    "border": "#e4d1cb",
+    "border-control": "#90716a",
+    "text-muted": "#73504b",
+    "accent-ink": "#ffffff",
+    "syntax-keyword": "#743e93",
+    "syntax-function": "#00695d"
+  }
+}

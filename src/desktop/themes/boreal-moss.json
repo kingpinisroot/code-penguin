@@ -1,0 +1,23 @@
+{
+  "id": "boreal-moss",
+  "name": "Boreal Moss",
+  "appearance": "dark",
+  "author": "Code Penguin",
+  "seeds": {
+    "background": "#101a14",
+    "surface": "#19261d",
+    "text": "#e9f5e8",
+    "accent": "#b9e878"
+  },
+  "overrides": {
+    "sidebar": "#0b140e",
+    "raised": "#28372a",
+    "overlay": "#304033",
+    "border": "#35513d",
+    "border-control": "#89aa8a",
+    "text-muted": "#b3c9b3",
+    "accent-ink": "#162508",
+    "syntax-keyword": "#ffae87",
+    "syntax-function": "#80dcd5"
+  }
+}

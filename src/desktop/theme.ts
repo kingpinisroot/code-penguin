@@ -176,14 +176,18 @@ const surfaces = {
   penguin: [["#f6f8f9", "#edf1f3", "#ffffff", "#e9eef1", "#d5dee3"], ["#0b0f12", "#080b0d", "#12171b", "#1a2126", "#26323a"]],
   slate: [["#f6f7fb", "#eceef6", "#ffffff", "#e6e8f4", "#d6d9e8"], ["#171820", "#11121a", "#21232e", "#303343", "#393d50"]],
   ocean: [["#f3fafc", "#e6f3f6", "#fcffff", "#dceff3", "#c8dfe6"], ["#091a20", "#061319", "#10262e", "#193740", "#28434d"]],
+  grove: [["#f3f8f2", "#e7f0e5", "#fcfffa", "#deebdd", "#cfdecc"], ["#101a14", "#0b140e", "#19261d", "#28372a", "#35513d"]],
+  clay: [["#fff5f0", "#f8e9df", "#fffdfb", "#f7e5df", "#e4d1cb"], ["#211819", "#180f11", "#2c2021", "#3b2b2c", "#50383a"]],
   sand: [["#faf7f1", "#f2ede4", "#fffefa", "#eee7da", "#ded6c9"], ["#1c1916", "#141310", "#27231f", "#36312b", "#443e36"]],
 };
-// Persisted preference keys stay stable. Light ink is white for all five presets.
+// Persisted preference keys stay stable. Light ink is white for all presets.
 const accents = {
   green:  { light: "#007568", dark: "#5fe3c6", darkInk: "#04211b" }, // Aurora
   blue:   { light: "#0b6a8a", dark: "#7fd4f0", darkInk: "#06222a" }, // Glacier
   purple: { light: "#5c3fb8", dark: "#b9a4ff", darkInk: "#1e1433" }, // Twilight
   orange: { light: "#9a5200", dark: "#ffc072", darkInk: "#2e1a02" }, // Ember
+  lime:   { light: "#49670a", dark: "#b9e878", darkInk: "#162508" },
+  coral:  { light: "#aa3b29", dark: "#ffab91", darkInk: "#33150e" },
   rose:   { light: "#b02a55", dark: "#ffa1b8", darkInk: "#331019" },
 };
 
