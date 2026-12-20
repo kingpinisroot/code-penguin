@@ -78,6 +78,7 @@ export function mountTurnRail({ el, chat, scroll, inner }) {
   /** There is room only while the text column leaves a margin. */
   function layout() {
     rail.hidden = !sections.length || chat.clientWidth < 480;
+    chat.classList.toggle("has-rail", !rail.hidden);
     if (rail.hidden) hide();
   }
   /** Follow the rendered turns. Cheap when nothing was added or removed. */

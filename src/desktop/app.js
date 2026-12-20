@@ -645,7 +645,7 @@ function updateRoute(push = false) {
   const section = selectedSection();
   $("breadcrumb-project").textContent = displayText(project?.name) || "Projects";
   $("breadcrumb-project").title = "Choose project · " + $("breadcrumb-project").textContent;
-  $("breadcrumb-area").textContent = document.querySelector(`[data-view="${state.view}"] span:last-of-type`)?.textContent ??
+  $("breadcrumb-area").textContent = document.querySelector(`[data-view="${state.view}"] span:not([aria-hidden="true"])`)?.textContent ??
     $(state.view + "-title")?.textContent ?? "Chat";
   const leaf = $("breadcrumb");
   leaf.textContent = state.view === "chat" ? displayText(session?.title) :
@@ -2624,6 +2624,10 @@ const responseNode = (eventIndex) => $("messages").querySelector(`[data-event-in
 const followingChat = (scroll) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
 
 const turnRail = mountTurnRail({ el, chat: $("chat"), scroll: $("scroll"), inner: $("scroll").querySelector(".chat-inner") });
+function setEmpty(empty) {
+  $("empty").hidden = !empty;
+  $("chat").classList.toggle("is-empty", empty);
+}
 function syncJump() {
   $("jump-latest").hidden = followingChat($("scroll")) || !$("empty").hidden;
 }
@@ -3223,7 +3227,7 @@ function mountConversation(session) {
     else announceResponse(view, "Response in progress");
   }
   if (view.error) notice(view.error);
-  $("empty").hidden = Boolean(live || view.messages.children.length);
+  setEmpty(!live && !view.messages.children.length);
   renderRunNote();
   renderHelperStrip(helpersOf(view));
   turnRail.sync();
@@ -3959,7 +3963,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   if (terminal && !state.busy) $("run-status").textContent = currentView.paused ? "Paused safely"
     : currentView.loopGuard ? "Repeated tool errors" : currentView.limit ? "Limit reached"
     : terminal === "running" ? "Interrupted" : formatModelName(terminal);
-  $("empty").hidden = $("messages").childElementCount > 0;
+  setEmpty(!$("messages").childElementCount);
   turnRail.sync();
   for (const details of $("messages").querySelectorAll("[data-response-key]")) {
     restoreReasoning(details, open.get(details.dataset.responseKey));
@@ -4433,7 +4437,6 @@ const catalogUi = mountCatalog({ hosts: document.querySelectorAll("[data-catalog
       return $("theme-status").textContent;
     }
     if (entry.kind !== "model") return void openIntegration({ mcp: "mcp", plugin: "plugins", skill: "skills" }[entry.kind], entry.kind + ":" + entry.id);
-    if (entry.installed) return void selectSettings("models", "providers");
     const { providerName, baseUrl, modelId } = entry.configuration;
     const host = new URL(baseUrl).host;
     const profile = profiles().find(item => URL.canParse(item.baseUrl) && new URL(item.baseUrl).host === host);
@@ -5817,6 +5820,7 @@ function editMessage(sessionId, eventIndex, content) {
   error.role = "alert";
   const cancel = () => {
     form.remove();
+    delete article.dataset.editing;
     syncDraft();
     article.querySelector('[data-message-action="edit"]').focus();
   };
@@ -5853,6 +5857,7 @@ function editMessage(sessionId, eventIndex, content) {
     }
   };
   article.append(form);
+  article.dataset.editing = "";
   syncDraft();
   input.focus();
 }
@@ -6815,7 +6820,7 @@ async function copyText(value) {
 const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copyText, navigate: selectSettings,
   onNavigate: (push, restoring) => {
     if (settingsAnchor?.section !== selectedSection()?.dataset.settings) settingsAnchor = null;
-    if (selectedSection()?.dataset.settings === "catalog") catalogUi.open();
+    if (["catalog", "models"].includes(selectedSection()?.dataset.settings)) catalogUi.open();
     if (selectedSection()?.dataset.settings === "voice") void dictation.refresh();
     if (state.view !== "settings") return;
     if (!restoring) cancelRouteRestore();
@@ -6860,7 +6865,7 @@ function settingsEntities() {
   const trust = state.boot.trust && !state.boot.trust.trusted && activeProject()
     ? [{ title: "Review project trust", section: "Project & Trust", terms: "trust", tags: ["needs-attention", "project"], run: () => selectSettings("workspace", "trust") }] : [];
   return [...atelier.entities(), ...renderAppearance.themes.entities(id => selectSettings("interface", "themes." + id)),
-    ...catalogUi.entities(id => selectSettings("catalog", id)), ...integrations, ...trust];
+    ...catalogUi.entities((kind, id) => kind === "model" ? selectSettings("models", "quick-setup") : selectSettings("catalog", id)), ...integrations, ...trust];
 }
 
 function settingsFacts() {
@@ -7737,7 +7742,15 @@ const atelier = mountModelAtelier({ $, el, button, icon, state, ui: settingsUi, 
       },
     };
   } });
-const renderProviders = () => atelier.render();
+let suggestedFor;
+const renderProviders = () => {
+  atelier.render();
+  // Quick setup lists only models that no provider has yet.
+  const models = JSON.stringify(profiles().map(profile => [profile.baseUrl, profile.models]));
+  if (models === suggestedFor || selectedSection()?.dataset.settings !== "models") return;
+  suggestedFor = models;
+  catalogUi.open();
+};
 
 const providerPresets = [
   ["OpenAI", "https://api.openai.com/v1"], ["Anthropic", "https://api.anthropic.com/v1"], ["DeepSeek", "https://api.deepseek.com"],
@@ -9632,7 +9645,7 @@ function removeFailure(failure) {
   failedSends.delete(failure.id);
   discardUnusedPastes();
   failure.node.remove();
-  $("empty").hidden = Boolean($("messages").childElementCount);
+  setEmpty(!$("messages").childElementCount);
 }
 
 function failedSend(key, id, prompt, attachments, error, draft) {
@@ -9668,7 +9681,7 @@ function failedSend(key, id, prompt, attachments, error, draft) {
     el("small", error), actions);
   if (key === composerKey()) {
     $("messages").append(node);
-    $("empty").hidden = true;
+    setEmpty(false);
     node.scrollIntoView({ block: "nearest" });
   }
 }
@@ -9822,7 +9835,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     optimistic.append(el("div", [prompt, ...attachments.map(file => file.name)].filter(Boolean).join("\n"), "chat-text"),
       el("small", "Sending…", "muted"));
     view.messages.append(optimistic);
-    $("empty").hidden = true;
+    setEmpty(false);
     $("scroll").scrollTop = $("scroll").scrollHeight;
   }
   if (continueSession) {
@@ -9900,7 +9913,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   if (!continueSession && !followUp) {
     restorePrompt({ text: "" }, false);
   }
-  $("empty").hidden = true;
+  setEmpty(false);
   syncControls();
   function keepFollowing(change) {
     const scroll = $("scroll");
@@ -10650,7 +10663,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     $("stop").disabled = false;
     syncControls();
     workbench.refreshReview();
-    $("empty").hidden = $("messages").children.length > 0;
+    setEmpty(!$("messages").childElementCount);
     renderModel();
     renderSources();
     void refreshMemory();
@@ -11946,7 +11959,7 @@ function renderBootFailure(error) {
   if (!host) return;
   $("workspace-name").textContent = "Connection failed";
   $("composer").hidden = true;
-  $("empty").hidden = true;
+  setEmpty(false);
   host.hidden = false;
   host.replaceChildren(statePanel("error", "Could not connect to the local server",
     error?.message || "Check that Code Penguin is still running, then try again.",

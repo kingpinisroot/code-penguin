@@ -389,6 +389,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
   function setOpen(open, { explicit = true, navigate = true } = {}) {
     const changed = panel.hidden === open;
     panel.hidden = !open;
+    shell.classList.toggle("workbench-open", open);
     if (changed) {
       openedForDetails = open && active === "details";
       if (open && active !== "drafts") void docs.loadDrafts();
@@ -907,12 +908,14 @@ function installSplitter(panel, handle, { initial, direction, limits, apply }) {
     offset = startWidth - direction * event.clientX;
     handle.setPointerCapture(event.pointerId);
     panel.classList.add("resizing");
+    shell.classList.add("is-resizing");
   };
   handle.onpointermove = event => {
     if (handle.hasPointerCapture(event.pointerId)) resize(direction * event.clientX + offset);
   };
   handle.onlostpointercapture = () => {
     panel.classList.remove("resizing");
+    shell.classList.remove("is-resizing");
     if (Number(handle.ariaValueNow) !== startWidth) save();
   };
   handle.onkeydown = event => {

@@ -269,7 +269,7 @@
           <div id="hub-catalog" data-catalog-host hidden></div>
         </div>
       </section>
-      <section id="chat" class="view chat" aria-label="Chat">
+      <section id="chat" class="view chat is-empty" aria-label="Chat">
         <div id="branch-origin" class="branch-origin" hidden></div>
         <div id="scroll" class="chat-scroll" role="region" aria-label="Chat messages" tabindex="0">
           <div class="chat-inner">
@@ -775,7 +775,18 @@
               </section>
             </div>
             <div data-settings-panel="models" hidden>
-              <section id="model-hero" class="section-block" data-subsection="default" data-label="Default model" data-setting-id="models.default" aria-label="Default model"></section>
+              <section id="default-model-card" class="section-block" data-subsection="default" data-label="Default model" aria-label="Default model">
+                <div id="model-hero" data-setting-id="models.default"></div>
+                <form id="defaults" data-save="manual">
+                  <div class="fields">
+                    <div class="setting" data-setting-id="models.default-provider"><label>Default provider<select name="provider" id="default-provider"></select></label></div>
+                    <div class="setting" data-setting-id="models.default-model"><label>Default model<select name="model" id="default-model"></select></label></div>
+                    <div class="setting" data-setting-id="models.max-turns"><label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="Unlimited"></label></div>
+                    <div class="setting" data-setting-id="models.auto-continue"><label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label></div>
+                  </div>
+                  <div class="row-actions save-footer"><button class="primary" type="submit" disabled>Save defaults</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status>Saved when you choose Save defaults</span></div>
+                </form>
+              </section>
               <section id="model-chat-strip" data-scope-strip="chat" data-setting-id="models.chat" aria-label="This chat" hidden></section>
               <section class="section-block" data-subsection="providers" data-label="Providers &amp; models" data-setting-id="models.providers" data-save="auto">
                 <div class="section-actions"><h2>Providers &amp; Models <button type="button" class="scope" data-scope-chip="global">Global</button></h2><button id="add-provider" data-setting-focus class="primary" type="button" disabled>Add provider</button></div>
@@ -789,22 +800,17 @@
                 <div id="reasoning-matrix" data-setting-id="models.reasoning" hidden></div>
                 <div id="pricing-table" data-setting-id="models.pricing" hidden></div>
               </section>
+              <section class="section-block" data-subsection="quick-setup" data-label="Quick setup" data-setting-id="models.quick-setup">
+                <h2>Quick setup</h2>
+                <p>Suggested models with the provider details filled in. You only add your API key.</p>
+                <div data-catalog-host="model"></div>
+              </section>
               <form id="fallback-form" class="section-block" data-subsection="fallbacks" data-label="Fallbacks" data-setting-id="models.fallbacks" data-save="manual">
                 <h2>Fallback routing <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
                 <p>Penguin tries these models in order when the selected provider fails before showing any output. It never switches models after output has started.</p>
                 <ol id="fallback-list"></ol>
                 <div id="fallback-picker" hidden></div>
                 <div class="row-actions save-footer"><button id="edit-fallbacks" data-setting-focus type="button" data-edit disabled>Add fallback…</button><button class="primary" type="submit" disabled>Save fallback order</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status></span></div>
-              </form>
-              <form id="defaults" class="section-block" data-subsection="run-defaults" data-label="Run defaults" data-save="manual">
-                <h2>Run defaults <button type="button" class="scope" data-scope-chip="global">Global</button></h2>
-                <div class="fields">
-                  <div class="setting" data-setting-id="models.default-provider"><label>Default provider<select name="provider" id="default-provider"></select></label></div>
-                  <div class="setting" data-setting-id="models.default-model"><label>Default model<select name="model" id="default-model"></select></label></div>
-                  <div class="setting" data-setting-id="models.max-turns"><label>Model turn limit<input type="number" name="maxTurns" min="1" max="500" placeholder="Unlimited"></label></div>
-                  <div class="setting" data-setting-id="models.auto-continue"><label>Automatic continuations<input type="number" name="autoContinue" min="0" max="10" required value="0"></label></div>
-                </div>
-                <div class="row-actions save-footer"><button class="primary" type="submit" disabled>Save defaults</button><button type="button" data-discard hidden>Discard changes</button><span class="save-hint" data-save-status>Saved when you choose Save defaults</span></div>
               </form>
               <section class="section-block" data-subsection="runtimes" data-label="Runtimes" data-setting-id="models.runtimes">
                 <h2>Runtimes <button type="button" class="scope" data-scope-chip="global">Global</button></h2>

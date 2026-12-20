@@ -280,11 +280,11 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     assert.ok(hubTotal > 1);
     await evaluate(`(() => {
       const search = document.querySelector("#hub-catalog .catalog-search");
-      search.value = "deepseek";
+      search.value = "linear";
       search.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     await waitFor(async () => (await hubEntries()) === 1, "hub catalog search");
-    assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-item").dataset.catalogEntry`), "model.deepseek-chat");
+    assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-item").dataset.catalogEntry`), "mcp.linear");
     assert.equal(await evaluate(`document.querySelector("#hub-catalog .catalog-count").textContent`), "1 entry");
     await evaluate(`(() => {
       const search = document.querySelector("#hub-catalog .catalog-search");
@@ -5565,6 +5565,7 @@ test("Model Atelier keeps reasoning rows, filters disabled models, persists pric
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=models]").click()');
   await until('!q("[data-settings-panel=models]").hidden && q("[data-model=graded]") && q("[data-model=retired]")');
   assert.equal(await evaluate('q("#model-hero h2").textContent'), "Graded");
+  assert.ok(await evaluate('["#default-provider", "#default-model", "[name=maxTurns]", "[name=autoContinue]"].every(item => q("#default-model-card #defaults " + item))'));
   assert.match(await evaluate('q("#model-hero").textContent'), /Default model/);
   assert.deepEqual(await evaluate(`[...document.querySelectorAll("#providers .model-card")].map(card => [card.dataset.model, card.dataset.enabled])`),
     [["graded", "true"], ["switch", "true"], ["plain", "true"], ["retired", "false"], ["mystery", "true"]]);
@@ -8797,28 +8798,31 @@ test("Catalog tabs, search, installed state, theme install, model setup and MCP 
     void 0`);
   await until('catCard("theme.arctic-obsidian")');
 
-  // Every API entry is listed once, with the sections as tabs.
+  // Every API entry except the models is listed once, with the sections as tabs.
   const catalog = await api("/api/catalog");
-  assert.equal(await evaluate('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length'), catalog.entries.length);
+  assert.equal(await evaluate('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length'), catalog.entries.filter(({ kind }) => kind !== "model").length);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=catalog] .catalog-tabs [role=tab]")].map(tab => tab.textContent)'),
-    ["All", "Themes", "Models", "MCP servers", "Plugins", "Skills"]);
+    ["All", "Themes", "MCP servers", "Plugins", "Skills"]);
 
-  // Installed state comes from the profile: bundled themes are installed, a configured model is marked differently.
+  // Installed state comes from the profile: bundled themes are installed.
   assert.equal(await evaluate('catCard("theme.arctic-obsidian").querySelector(".catalog-installed").textContent'), "Installed");
-  assert.equal(await evaluate('catCard("model.claude-opus-5-5").querySelector(".catalog-installed").textContent'), "Configured");
   assert.equal(await evaluate('Boolean(catCard("mcp.linear").querySelector(".catalog-installed"))'), false);
 
   // A tab narrows the list and search narrows it further.
-  await evaluate('catTab("Models").click()');
-  await until('catCard("model.deepseek-chat")');
-  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=catalog] .catalog-item")].map(node => node.dataset.catalogEntry)'),
-    ["model.claude-opus-5-5", "model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
-  await evaluate('cat(".catalog-search").value = "deepseek"; cat(".catalog-search").dispatchEvent(new Event("input"))');
-  await until('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length === 1');
+  await evaluate('catTab("MCP servers").click(); cat(".catalog-search").value = "linear"; cat(".catalog-search").dispatchEvent(new Event("input"))');
+  await until('document.querySelectorAll("[data-settings-panel=catalog] .catalog-item").length === 1 && catCard("mcp.linear")');
+
+  // Models wait beside their providers, between the provider list and the fallbacks, until they are set up.
+  await evaluate('q("[data-settings=models]").click()');
+  await until('q("[data-catalog-host=model] .catalog-item")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-catalog-host=model] .catalog-item")].map(node => node.dataset.catalogEntry)'),
+    ["model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=models] > [data-subsection]")].map(node => node.dataset.subsection)'),
+    ["default", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
 
   // A model entry exposes configuration, not an install: it opens the provider form with the suggestion filled in.
-  assert.equal(await evaluate('catAction("model.deepseek-chat").textContent'), "Set up…");
-  await evaluate('catAction("model.deepseek-chat").click()');
+  assert.equal(await evaluate(`q('[data-catalog-action="model.deepseek-chat"]').textContent`), "Set up…");
+  await evaluate(`q('[data-catalog-action="model.deepseek-chat"]').click()`);
   await until('q("#dialog").open');
   assert.equal(await evaluate('q("#dialog-title").textContent'), "Add provider");
   assert.deepEqual(await evaluate('["label", "baseUrl", "models"].map(name => q("#dialog [name=" + name + "]").value)'),
@@ -8827,7 +8831,7 @@ test("Catalog tabs, search, installed state, theme install, model setup and MCP 
   await until('!q("#dialog").open');
 
   // Installing a catalog theme stores and applies it, and the action switches to managing it.
-  await evaluate('cat(".catalog-search").value = ""; cat(".catalog-search").dispatchEvent(new Event("input")); catTab("Themes").click()');
+  await evaluate('q("[data-settings=catalog]").click(); cat(".catalog-search").value = ""; cat(".catalog-search").dispatchEvent(new Event("input")); catTab("Themes").click()');
   await until('catCard("theme.polar-contrast")');
   assert.equal(await evaluate('catAction("theme.polar-contrast").textContent'), "Install and use");
   await evaluate('catAction("theme.polar-contrast").click()');
