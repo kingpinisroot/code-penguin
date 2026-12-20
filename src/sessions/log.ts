@@ -383,7 +383,8 @@ export async function appendLine(file: string, log: SessionLog, line: string, de
     version = await handle.stat({ bigint: true });
   } catch (error) {
     // Nothing of a failed append may stay behind: the caller may retry it. If even this fails,
-    // an unfinished line is ignored by readers and removed by the next write.
+    // readers ignore an unfinished line, but a complete one counts as saved and a retry then
+    // repeats it: a duplicate is preferred over reporting an unsynced event as saved.
     await handle.truncate(log.size).catch(() => undefined);
     throw error;
   } finally {
