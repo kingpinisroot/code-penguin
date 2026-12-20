@@ -130,7 +130,7 @@ export interface CompactionConfig {
   /** Compact once the estimated request size exceeds this many tokens. */
   thresholdTokens?: number;
   summaryTokens?: number;
-  /** Compact once the conversation exceeds this many messages (default 80). */
+  /** Compact once the conversation exceeds this many messages. By default, more than 80 messages compact only when they also take up real context. */
   thresholdMessages?: number;
   /** Recent messages kept verbatim after compaction (default 30). */
   keepMessages?: number;

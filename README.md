@@ -30,6 +30,7 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 - Choose Boreal Moss or Coral Dawn in the theme gallery, or mix the Grove and Clay palettes with Lime and Coral accents.
 - Open the context indicator by the composer or go to Settings → Models & Providers → Usage & Limits to view chat token usage or subscription limits. The Limits view shows reported usage and reset times when available. API rate limits remain separate.
 - Bash commands, JSON and common status lines now use theme colors in tool details. The elapsed timer for a long tool chain updates without scanning every call.
+- Long runs keep your whole task when Penguin compacts older messages. Compaction now follows the context size instead of a fixed count of 80 messages.
 - The catalog adds Skill Creator, Math Olympiad, Remotion and HyperFrames. Seven more model families have icons.
 
 ## New in 0.5.4

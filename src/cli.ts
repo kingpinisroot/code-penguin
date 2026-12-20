@@ -229,6 +229,8 @@ export interface MainOptions {
     continueSession?: boolean;
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
+    /** Context window saved or discovered for the chosen model, in tokens. */
+    contextWindow?: number;
     persistReasoning?: boolean;
     /** The chat's explicitly chosen model, saved on the session when it changes. */
     persistModel?: { provider: string; model: string };
@@ -1134,6 +1136,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         compactionThreshold: savedChat.compact ? 30 : config.compaction?.thresholdMessages,
         compactionKeep: config.compaction?.keepMessages,
         compactionTokenThreshold: config.compaction?.thresholdTokens,
+        contextWindow: desktop?.contextWindow,
         compactionFocus: savedChat.compactFocus ?? config.compaction?.focus,
         priorCompaction: sessionCtx.priorCompaction,
         onCompaction,
