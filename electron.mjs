@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
+  allowsMicrophone, BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
   isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences,
   storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, PASTED_IMAGE_LIMITS, PastedImageError, performFileAction,
   pngDimensions, savePastedImage, startDesktop, updateModelPreferences, updateProviderProfile,
@@ -891,8 +891,14 @@ else {
       }
       return { action: "deny" };
     });
-    window.webContents.session.setPermissionRequestHandler((_content, _permission, done) => done(false));
-    window.webContents.session.setPermissionCheckHandler(() => false);
+    // The app's own page may use the microphone for voice input. Everything
+    // else, the camera included, stays refused.
+    window.webContents.session.setPermissionRequestHandler((contents, permission, done, details) =>
+      done(allowsMicrophone({ permission, own: contents === window.webContents, origin: localOrigin,
+        url: details.securityOrigin || details.requestingUrl, isMainFrame: details.isMainFrame, mediaTypes: details.mediaTypes })));
+    window.webContents.session.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+      allowsMicrophone({ permission, own: contents === window.webContents, origin: localOrigin,
+        url: details.securityOrigin || requestingOrigin, isMainFrame: details.isMainFrame, mediaTypes: [details.mediaType] }));
     window.once("ready-to-show", () => window.show());
 
     // OS notifications for approvals and finished runs, only while the window

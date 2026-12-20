@@ -32,6 +32,7 @@ import type { McpManager } from "../mcp/client.js";
 import { subagentPolicy, type SubagentDef } from "../subagents/index.js";
 import type { SubagentManager } from "../subagents/manager.js";
 import type { SubagentTranscript } from "../subagents/transcript.js";
+import { activityPulse, isStoppedError, SUBAGENT_STOPPED, SUBAGENT_STOPPED_NOTE, type SubagentControls } from "../subagents/control.js";
 import type { AgentSource, SourceReference } from "../sources.js";
 import "../llm/registry.js";
 import { captureAfter, captureBefore, CHANGE_TOOLS, newChangeBudget, type ChangeArtifact, type ChangeBudget } from "./changes.js";
@@ -164,6 +165,8 @@ export interface AgentLoopOptions {
   onStatus?: (status: ProviderStatus) => void;
   onResponse?: (metadata: ResponseMetadata) => void | Promise<void>;
   trackAgents?: boolean;
+  /** Lets the desktop stop one helper of this run (see src/subagents/control.ts). */
+  subagentControls?: SubagentControls;
   /**
    * Persists a finished helper's bounded transcript (desktop runs with a
    * session). Resolves true when it was saved; agent_finished reports that as
@@ -1530,6 +1533,13 @@ async function runSubagentTask(
   ctx.opts.signal?.throwIfAborted();
   const started = Date.now();
   const startedAt = new Date(started).toISOString();
+  // The helper's own signal: the user can stop it while this run continues.
+  const handle = ctx.opts.subagentControls?.register(id);
+  const signal = handle && ctx.opts.signal ? AbortSignal.any([ctx.opts.signal, handle.signal]) : handle?.signal ?? ctx.opts.signal;
+  const stoppedAlone = () => handle?.signal.aborted === true && !ctx.opts.signal?.aborted;
+  const pulse = activityPulse((activity) => {
+    void emit(ctx.opts.ui, { type: "agent_status", data: { id, activity } });
+  });
   // Exactly one agent_finished follows agent_started, including when the run stops or the helper throws.
   let finished = false;
   const finish = async (data: Record<string, unknown>) => {
@@ -1543,7 +1553,8 @@ async function runSubagentTask(
     const prompt = redactSecretsInString(args.prompt);
     const task = prompt.slice(0, SUBAGENT_EVENT_LIMITS.task);
     await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: task, task,
-      ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt } });
+      ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt,
+      ...(handle ? { canStop: true } : {}) } });
   }
   try {
     const result = await manager.spawn(def, args.prompt, {
@@ -1573,13 +1584,16 @@ async function runSubagentTask(
       onDelta: ctx.opts.trackAgents ? (text) => {
         void emit(ctx.opts.ui, { type: "agent_delta", data: { id, text } });
       } : undefined,
+      ...(ctx.opts.trackAgents ? { onReasoningDelta: () => pulse("thinking"), onStatus: (status) => pulse(providerActivity(status)) } : {}),
       mcpManager: ctx.opts.mcpManager,
       env: ctx.opts.env,
-      signal: ctx.opts.signal,
+      signal,
       // A helper marked canDelegate may hand work to these helpers, one level down.
       subagents: ctx.opts.subagents,
       subagentDepth: ctx.opts.subagentDepth ?? 0,
     });
+    const alone = !result.success && stoppedAlone();
+    const error = alone ? SUBAGENT_STOPPED : result.error;
     const detail = {
       agent: result.name,
       success: result.success,
@@ -1587,17 +1601,18 @@ async function runSubagentTask(
       toolsUsed: result.toolsUsed,
       turns: result.turns,
       durationMs: Date.now() - started,
-      ...(result.error ? { error: result.error } : {}),
+      ...(error ? { error } : {}),
+      ...(alone ? { note: SUBAGENT_STOPPED_NOTE } : {}),
     };
-    const status = result.success ? "completed" : result.error === "Run stopped" ? "stopped" : "failed";
-    const summary = redactSecretsInString(result.output.trim() || result.summary);
+    const status = result.success ? "completed" : isStoppedError(error) ? "stopped" : "failed";
+    const summary = redactSecretsInString(result.output.trim() || (alone ? error! : result.summary));
     const finishedAt = Date.now();
     const task = redactSecretsInString(args.prompt);
     const hasTranscript = Boolean(result.transcript && ctx.opts.onSubagentTranscript && await ctx.opts.onSubagentTranscript({
       id, name: def.name, status,
       task: task.slice(0, SUBAGENT_EVENT_LIMITS.task), taskTruncated: task.length > SUBAGENT_EVENT_LIMITS.task,
       summary: summary.slice(0, SUBAGENT_EVENT_LIMITS.summary) || null, summaryTruncated: summary.length > SUBAGENT_EVENT_LIMITS.summary,
-      error: result.error ? redactSecretsInString(result.error).slice(0, 1000) : null,
+      error: error ? redactSecretsInString(error).slice(0, 1000) : null,
       turns: result.turns, toolsUsed: result.toolsUsed.slice(0, 20), durationMs: finishedAt - started,
       startedAt, finishedAt: new Date(finishedAt).toISOString(),
       truncated: result.transcript.truncated, entries: result.transcript.entries,
@@ -1609,12 +1624,20 @@ async function runSubagentTask(
     ctx.opts.signal?.throwIfAborted();
     return detail;
   } catch (error) {
-    const stopped = ctx.opts.signal?.aborted === true;
-    const message = stopped ? "Run stopped" : error instanceof Error ? error.message : String(error);
+    const alone = stoppedAlone();
+    const stopped = alone || ctx.opts.signal?.aborted === true;
+    const message = alone ? SUBAGENT_STOPPED : stopped ? "Run stopped" : error instanceof Error ? error.message : String(error);
     await finish({ agent: def.name, success: false, status: stopped ? "stopped" : "failed", hasTranscript: false,
       error: redactSecretsInString(message).slice(0, 1000) });
     throw error;
+  } finally {
+    handle?.dispose();
   }
+}
+
+/** A helper's provider progress in the words of its status line. */
+export function providerActivity({ phase, toolName }: ProviderStatus): string {
+  return phase === "retry" ? "retrying the model" : phase === "tool_args" ? `preparing ${toolName || "a tool"}` : "waiting for the model";
 }
 
 /**

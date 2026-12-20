@@ -56,10 +56,11 @@ stream. Never apply an event to "the active chat" by position.
 | Route | Behaviour |
 | --- | --- |
 | `POST /api/stop { id }` | Aborts exactly that run. Returns `{ stopping: true, id, sessionId }`. Ended or unknown: 409 `run_ended`. |
+| `POST /api/subagent/stop { id, subagentId }` | Aborts one helper of that run; the run continues. Returns `{ stopping: true, id, subagentId }`. 409 `run_ended`, `subagent_ended` or `subagent_not_stoppable` (a helper inside an external runtime). See ACTIVITY_CONTRACT.md. |
 | `POST /api/steer { id, text }` | Guidance or steering for that run only. Other runs never see it. Ended: 409 `run_ended`. |
 | `POST /api/steer/cancel { id, guidanceId }` | As before, scoped to that run. |
 | `POST /api/approval { id, allow, runId? }` | Approval IDs are unique across runs. If `runId` is sent and does not own the approval, the response is 409 `approval_expired`. |
-| `GET /api/runs` | `{ limit, runs: [{ id, kind, sessionId, projectId, startedAt, steering, pendingApprovals }] }`. Use it after a renderer reload to reattach state. |
+| `GET /api/runs` | `{ limit, runs: [{ id, kind, sessionId, projectId, startedAt, steering, pendingApprovals, subagents? }] }`. `subagents` lists the working helpers. Use it after a renderer reload to reattach state. |
 
 ## What waits for what
 
@@ -79,7 +80,7 @@ A run captures its configuration, enabled capabilities, plugins and permission p
 
 ### Delegates of a run
 
-`agent.maxConcurrentDelegates` (whole number 1 to 4, default 4; `GET` and `PATCH /api/runtime/settings`) limits how many `delegate_task` calls of one run work at once, Penguin and external targets together. Further calls wait first come, first served, at most 16 per run; the next one is an error. A waiting call reports no `agent_started` yet. Stopping the run, or disconnecting the MCP client that made the call, removes it from the queue. A Penguin lead runs adjacent `delegate_task` calls of one response together up to the same limit; all its other tools run one by one.
+`agent.maxConcurrentDelegates` (whole number 1 to 4, default 4; `GET` and `PATCH /api/runtime/settings`) limits how many `delegate_task` calls of one run work at once, Penguin and external targets together. Further calls wait first come, first served, at most 16 per run; the next one is an error. A waiting call reports `agent_started` with `status: "queued"`, then `agent_status` with `status: "running"` when it starts. It can be stopped while it waits. Stopping the run, or disconnecting the MCP client that made the call, removes it from the queue. A Penguin lead runs adjacent `delegate_task` calls of one response together up to the same limit; all its other tools run one by one.
 
 Successful configuration writes add two fields to their response:
 

@@ -29,6 +29,7 @@
       <symbol id="i-new-chat" data-tabler="outline/message-plus" viewBox="0 0 24 24"><path d="M8 9h8" /><path d="M8 13h6" /><path d="M12.01 18.594l-4.01 2.406v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v5.5" /><path d="M16 19h6" /><path d="M19 16v6" /></symbol>
       <symbol id="i-plus" data-tabler="outline/plus" viewBox="0 0 24 24"><path d="M12 5l0 14" /><path d="M5 12l14 0" /></symbol>
       <symbol id="i-attach" data-tabler="outline/paperclip" viewBox="0 0 24 24"><path d="M15 7l-6.5 6.5a1.5 1.5 0 0 0 3 3l6.5 -6.5a3 3 0 0 0 -6 -6l-6.5 6.5a4.5 4.5 0 0 0 9 9l6.5 -6.5" /></symbol>
+      <symbol id="i-microphone" data-tabler="outline/microphone" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 3 -3a3 3 0 0 1 3 3v5a3 3 0 0 1 -3 3a3 3 0 0 1 -3 -3l0 -5" /><path d="M5 10a7 7 0 0 0 14 0" /><path d="M8 21l8 0" /><path d="M12 17l0 4" /></symbol>
       <symbol id="i-file" data-tabler="outline/file-text" viewBox="0 0 24 24"><path d="M14 3v4a1 1 0 0 0 1 1h4" /><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2" /><path d="M9 9l1 0" /><path d="M9 13l6 0" /><path d="M9 17l6 0" /></symbol>
       <symbol id="i-pin" data-tabler="outline/pin" viewBox="0 0 24 24"><path d="M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4" /><path d="M9 15l-4.5 4.5" /><path d="M14.5 4l5.5 5.5" /></symbol>
       <symbol id="i-archive" data-tabler="outline/archive" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-10" /><path d="M10 12l4 0" /></symbol>
@@ -299,6 +300,7 @@
         <div class="composer-wrap">
           <button type="button" id="jump-latest" hidden>Jump to latest ↓</button>
           <div id="handoff-hint" class="muted" role="status" hidden></div>
+          <div id="subagent-strip" role="group" aria-label="Working subagents" hidden></div>
           <div id="run-note" role="status" hidden></div>
           <template id="resume-controls">
             <form class="autonomy-strip paused">
@@ -350,6 +352,7 @@
               </div>
               <textarea id="code-composer-input" aria-label="Code block content" placeholder="Paste or type code… (Tab indents · Ctrl+Enter inserts · Esc keeps raw ```)" rows="7" spellcheck="false"></textarea>
             </div>
+            <div id="dictation-strip" role="group" aria-label="Voice input" hidden></div>
             <div class="composer-controls">
               <details id="permission-picker">
                 <summary aria-label="Permissions for this chat" title="Permissions for this chat"><svg class="icon-svg" aria-hidden="true"><use id="permission-icon" href="#i-adjustments"></use></svg><span id="permission-label">Custom</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
@@ -370,6 +373,7 @@
                 </details>
               </div>
               <button id="insert-code" type="button" class="quiet-button" aria-label="Insert code block" title="Insert code block (```)" aria-expanded="false" disabled><svg class="icon-svg" aria-hidden="true"><use href="#i-raw"></use></svg></button>
+              <button id="dictation" type="button" class="quiet-button" aria-label="Dictate; hold to talk" aria-pressed="false"><svg class="icon-svg" aria-hidden="true"><use href="#i-microphone"></use></svg></button>
               <details id="model-picker">
                 <summary title="Provider and model"><svg class="icon-svg runtime-logo" aria-hidden="true"><use id="runtime-logo" href="#i-penguin"></use></svg><span id="provider-label"></span><span id="model-label">Model</span><span aria-hidden="true"><svg class="icon-svg" aria-hidden="true"><use href="#i-down"></use></svg></span></summary>
                 <div class="model-popover runtime-picker">
@@ -566,6 +570,7 @@
                 <p id="settings-group-general" class="settings-group">General</p>
                 <button type="button" data-settings="interface" title="Interface"><svg class="icon-svg" aria-hidden="true"><use href="#i-interface"></use></svg><span>Interface</span><i class="nav-dot" data-nav-dot="interface" role="img" hidden></i></button>
                 <button type="button" data-settings="chat-input" title="Chat &amp; Input"><svg class="icon-svg" aria-hidden="true"><use href="#i-chat"></use></svg><span>Chat &amp; Input</span><i class="nav-dot" data-nav-dot="chat-input" role="img" hidden></i></button>
+                <button type="button" data-settings="voice" title="Voice"><svg class="icon-svg" aria-hidden="true"><use href="#i-microphone"></use></svg><span>Voice</span><i class="nav-dot" data-nav-dot="voice" role="img" hidden></i></button>
                 <button type="button" data-settings="notifications" title="Notifications"><svg class="icon-svg" aria-hidden="true"><use href="#i-bell"></use></svg><span>Notifications</span><i class="nav-dot" data-nav-dot="notifications" role="img" hidden></i></button>
                 <button type="button" data-settings="shortcuts" title="Shortcuts"><svg class="icon-svg" aria-hidden="true"><use href="#i-keyboard"></use></svg><span>Shortcuts</span><i class="nav-dot" data-nav-dot="shortcuts" role="img" hidden></i></button>
               </div>
@@ -716,6 +721,38 @@
                 <div class="section-actions"><h2>Stopping runs <button type="button" class="scope" data-scope-chip="device">Device</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
                 <div class="setting" data-setting-id="chat-input.escape-interrupt"><label class="runtime-check"><input type="checkbox" id="escape-interrupt"> Stop the active run with Escape in the composer (this device)</label></div>
               </section>
+            </div>
+            <div data-settings-panel="voice" hidden>
+              <section class="section-block" data-subsection="model" data-label="Speech model" data-setting-id="voice.model">
+                <div class="section-actions"><h2>Speech model</h2><button id="voice-unload" type="button" hidden>Unload now</button></div>
+                <p>Speech is turned into text on this computer. Recordings are never uploaded or saved.</p>
+                <p id="voice-state" class="muted" role="status"></p>
+                <p id="voice-download-error" class="dictation-problem" role="alert"></p>
+                <div id="voice-models"></div>
+                <p class="muted">Stored in <code id="voice-directory"></code></p>
+              </section>
+              <section class="section-block" data-subsection="test" data-label="Test" data-setting-id="voice.test">
+                <h2>Test</h2>
+                <div class="row-actions"><button id="voice-test" type="button" disabled>Test microphone and model</button><meter id="voice-test-level" max="1" aria-label="Microphone level" hidden></meter></div>
+                <p id="voice-test-result" role="status"></p>
+              </section>
+              <form id="voice-settings" class="section-block" data-subsection="transcript" data-label="Transcript" data-save="auto">
+                <div class="section-actions"><h2>Transcript <button type="button" class="scope" data-scope-chip="global">Global</button></h2><span class="save-hint" data-save-status>Saves automatically</span></div>
+                <fieldset class="plain-fields">
+                  <div class="fields">
+                    <div class="setting" data-setting-id="voice.language"><label>Spoken language<select name="language"><option value="">Detect automatically</option></select></label></div>
+                    <div class="setting" data-setting-id="voice.device"><label>Run the model on<select name="device"><option value="auto">Graphics card if possible</option><option value="cpu">Processor only</option></select></label></div>
+                    <div class="setting" data-setting-id="voice.unload-after"><label>Free its memory after<select name="unloadAfter"><option value="1">1 minute without use</option><option value="5">5 minutes without use</option><option value="15">15 minutes without use</option><option value="60">1 hour without use</option></select></label></div>
+                  </div>
+                  <div class="setting" data-setting-id="voice.trim-silence"><label class="runtime-check"><input type="checkbox" name="trimSilence" checked> Skip long silent parts</label></div>
+                  <div class="setting" data-setting-id="voice.remove-fillers"><label class="runtime-check"><input type="checkbox" name="removeFillers" checked> Remove filler sounds such as “uh” and “ähm”</label></div>
+                  <div class="setting" data-setting-id="voice.cleanup"><label class="runtime-check"><input type="checkbox" name="cleanup"> Correct the text with the chat’s model</label></div>
+                  <p class="muted">Correcting sends the transcript, never the recording, to the provider selected in the chat. It works with Code Penguin’s own runtime.</p>
+                  <div class="setting" data-setting-id="voice.dictionary"><label>Your words<textarea name="dictionary" rows="4" maxlength="16000" spellcheck="false" placeholder="Kubernetes&#10;pen win =&gt; Penguin"></textarea></label></div>
+                  <div class="setting" data-setting-id="voice.project-dictionary"><label><span id="voice-project-label">Words for this project</span><textarea name="projectDictionary" rows="4" maxlength="16000" spellcheck="false"></textarea></label></div>
+                  <p class="muted">One per line. A plain word helps the model recognize it. “heard =&gt; written” replaces a mistake it keeps making.</p>
+                </fieldset>
+              </form>
             </div>
             <div data-settings-panel="notifications" hidden>
               <section class="section-block" data-subsection="messages" data-label="Status messages" data-save="auto">
@@ -941,7 +978,7 @@ SOFTWARE.</pre>
       </section>
     </main>
     <dialog id="subagent-chat" aria-labelledby="subagent-name">
-      <header><h2 id="subagent-name"></h2><span id="subagent-status"></span><button type="button" class="quiet-button" autofocus>Back</button></header>
+      <header><h2 id="subagent-name"></h2><span id="subagent-status"></span><button type="button" class="subagent-stop" id="subagent-stop" aria-label="Stop this subagent" title="Stop this subagent" hidden></button><button type="button" class="quiet-button" id="subagent-back" autofocus>Back</button></header>
       <small id="subagent-meta"></small>
       <div id="subagent-entries" tabindex="0" aria-label="Subagent transcript"></div>
     </dialog>
@@ -949,7 +986,7 @@ SOFTWARE.</pre>
       <form id="model-inspector-form" novalidate>
         <header><div><h2 id="model-inspector-title" tabindex="-1"></h2><p id="model-inspector-id"></p></div><button type="button" class="icon" id="model-inspector-close" aria-label="Close model details"><svg class="icon-svg" aria-hidden="true"><use href="#i-close"></use></svg></button></header>
         <div id="model-inspector-body"></div>
-        <footer><p id="model-inspector-error" role="alert"></p><button type="button" id="model-inspector-discard">Cancel</button><button class="primary" type="submit">Save model</button></footer>
+        <footer><p id="model-inspector-error" role="alert"></p><button type="button" class="danger" id="model-inspector-remove">Remove model</button><button type="button" id="model-inspector-discard">Cancel</button><button class="primary" type="submit">Save model</button></footer>
       </form>
     </dialog>
     <div id="setting-popover" class="setting-popover" popover aria-label="Setting options"></div>

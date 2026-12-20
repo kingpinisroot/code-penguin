@@ -9,6 +9,7 @@ import type { InteractionResponse } from "../runtime/agent.js";
 import { CostAccumulator, type CostEstimate } from "../usage/cost.js";
 import type { ApprovalRisk } from "./approval-cache.js";
 import { RequestError } from "./request.js";
+import { RunSubagents, type LiveSubagent } from "./run-subagents.js";
 
 export const RUN_LIMITS = {
   /** Concurrent runs per desktop window (chat, tool, review and runtime switch runs). */
@@ -80,6 +81,8 @@ export interface PendingApproval {
    * native subagent. A deny-with-instruction note still reaches only the lead.
    */
   requester?: "delegate" | "subagent";
+  /** The helper that asked (its agent_started ID). */
+  subagentId?: string;
 }
 
 /** How a user decided an approval, beyond allow/deny. */
@@ -296,6 +299,8 @@ export interface RunSlot {
   phase: RunPhase;
   /** Tool or helper name for the `tool`/`delegating` phases. */
   phaseDetail?: string | null;
+  /** The helpers working for this run, and the means to stop one of them. */
+  subagents: RunSubagents;
   /** The run's event stream, for reattaching clients. */
   events: RunEventLog;
   /** Queued guidance not yet delivered (native runs). */
@@ -326,6 +331,8 @@ export interface RunSummary {
   status: "running" | "awaiting_approval" | "pausing" | "stopping" | "detached";
   phase: RunPhase;
   phaseDetail: string | null;
+  /** Helpers that wait, work or are stopping, oldest first. Absent when there are none. */
+  subagents?: LiveSubagent[];
   runtime: string | null;
   model: RunInfo["model"] | null;
   reasoning: string | null;
@@ -387,6 +394,7 @@ export class RunRegistry {
       id: input.id, kind: input.kind, abort: new AbortController(), startedAt: this.now(),
       projectId: input.projectId, sessionId: input.sessionId, clientRequestId: requestId, approvals: new Map(),
       pending: new Map(), batch: { total: 0, done: 0 }, info: {}, phase: "starting", events: new RunEventLog(undefined, this.now),
+      subagents: new RunSubagents(this.now),
       guidanceItems: new Map(),
     };
     this.#runs.set(slot.id, slot);
@@ -435,6 +443,7 @@ export class RunRegistry {
     const attached = slot.events.subscribers;
     const steering = slot.guidance ? "queued" : slot.steer ? "immediate" : null;
     const guidanceItems = [...slot.guidanceItems.values()];
+    const subagents = slot.subagents.list();
     return {
       id: slot.id, kind: slot.kind, sessionId: slot.sessionId ?? null, projectId: slot.projectId ?? null, startedAt: slot.startedAt,
       steering, pendingApprovals: slot.approvals.size,
@@ -442,6 +451,7 @@ export class RunRegistry {
       status: stopRequested ? "stopping" : slot.pauseRequested ? "pausing" : approvals.length ? "awaiting_approval"
         : slot.detachedAt !== undefined && !attached ? "detached" : "running",
       phase: approvals.length ? "approval" : slot.phase, phaseDetail: slot.phaseDetail ?? null,
+      ...(subagents.length ? { subagents } : {}),
       runtime: slot.info.runtime ?? null, model: slot.info.model ?? null, reasoning: slot.info.reasoning ?? null,
       permissionPreset: slot.info.permissionPreset ?? null, policy: slot.info.policy ?? null, label: slot.info.label ?? null,
       approvalIds: approvals.map(({ id }) => id),

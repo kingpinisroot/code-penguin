@@ -373,6 +373,36 @@ export function sourceLink(el, source) {
   return link;
 }
 
+// What a working subagent does. The saved states (completed, failed, stopped)
+// stay in `status`; while that is "running", `state` tells the difference.
+const helperStates = { queued: "queued", running: "working", waiting_approval: "waiting for approval", stopping: "stopping" };
+export const helperState = agent => agent.status === "running" ? helperStates[agent.state] ?? "working" : agent.status;
+
+export function ago(ms) {
+  const seconds = Math.floor(ms / 1000);
+  return !(seconds >= 2) ? "just now" : seconds < 60 ? seconds + "s ago" : Math.floor(seconds / 60) + "m ago";
+}
+
+/** "grep · 12s ago": the tool or phase, and when the subagent last did anything. Waiting states need neither. */
+export function helperActivity(agent, now) {
+  if (agent.status !== "running" || (agent.state ?? "running") !== "running") return "";
+  const activity = agent.activity?.startsWith("mcp__") ? agent.activity.slice(5).replace("__", " / ") : agent.activity;
+  return [activity, Number.isFinite(agent.lastActivityAt) && ago(now - agent.lastActivityAt)].filter(Boolean).join(" · ");
+}
+
+/** One line for all working subagents. A waiting approval comes first, then whoever moved last. */
+export function helperStatus(agents, now) {
+  const active = agents.filter(agent => agent.status === "running");
+  if (!active.length) return "";
+  const rank = { waiting_approval: 3, running: 2, stopping: 1, queued: 0 };
+  const lead = active.reduce((best, agent) => {
+    const order = rank[agent.state ?? "running"] - rank[best.state ?? "running"];
+    return order > 0 || (!order && (agent.lastActivityAt ?? 0) > (best.lastActivityAt ?? 0)) ? agent : best;
+  });
+  const same = active.filter(agent => helperState(agent) === helperState(lead)).length;
+  return [(same > 1 ? same + " subagents " : "Subagent ") + helperState(lead), helperActivity(lead, now)].filter(Boolean).join(" · ");
+}
+
 export function helperTarget(el, agent) {
   const host = agent.providerLabel || (agent.runtime === "penguin" && agent.provider) ||
     agent.runtimeLabel || agent.provider || agent.runtime;
@@ -431,12 +461,24 @@ export function conversationActivity(saved) {
   const sources = new Map(saved?.sources?.map(source => [source.id, source]));
   const agents = new Map(saved?.subagents?.map(agent => [agent.id, agent]));
   const truncated = { ...saved?.truncated };
-  function receive(type, data) {
+  function receive(type, data, at) {
+    if (type === "agent_status") {
+      const agent = agents.get(data.id);
+      if (agent?.status !== "running") return false;
+      if (Number.isFinite(at)) agent.lastActivityAt = at;
+      // Nothing but the end follows a stop.
+      if (data.status && agent.state !== "stopping") agent.state = data.status;
+      if (data.activity) agent.activity = data.activity;
+      if (data.startedAt) agent.startedAt = data.startedAt;
+      return true;
+    }
     if (type === "agent_delta" || type === "agent_event") {
       const agent = agents.get(data.id);
       if (agent?.status !== "running" || agent.turnId !== data.turnId) return false;
       const entries = agent.entries;
+      if (Number.isFinite(at)) agent.lastActivityAt = at;
       if (type === "agent_delta") {
+        agent.activity = "writing";
         if (entries.at(-1)?.kind !== "assistant") entries.push({ kind: "assistant", text: "" });
         const entry = entries.at(-1);
         entry.text += data.text;
@@ -446,6 +488,7 @@ export function conversationActivity(saved) {
         }
       } else {
         const { type: kind, data: call } = data.event;
+        if (["tool_start", "tool_end", "tool_error"].includes(kind)) agent.activity = kind === "tool_start" ? call.name : "thinking";
         if (!["tool_start", "tool_end", "tool_error"].includes(kind) || !call.display) return false;
         agent.toolRevision++;
         const row = entries.find(item => item.kind === "tool" && item.toolCallId === call.id);
@@ -462,7 +505,8 @@ export function conversationActivity(saved) {
       // Merge only display fields. Finishes may omit the target and task, or include raw output.
       const { id } = data;
       const starting = type === "agent_started";
-      const agent = starting ? { id, status: "running", toolRevision: 0 } : { ...agents.get(id), id };
+      const agent = starting ? { id, status: "running", state: data.status === "queued" ? "queued" : "running", canStop: data.canStop === true,
+        activity: data.status === "queued" ? undefined : "starting", lastActivityAt: at, toolRevision: 0 } : { ...agents.get(id), id };
       for (const key of ["name", "turnId", "parentToolCallId", "startedAt", "finishedAt", "runtime", "runtimeLabel",
         "model", "provider", "providerLabel", "effort", "delegated", "taskTruncated", "summary", "summaryTruncated",
         "error", "turns", "toolsUsed", "durationMs", "hasTranscript"]) {

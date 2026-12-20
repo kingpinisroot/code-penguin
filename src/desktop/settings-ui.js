@@ -5,6 +5,7 @@ const pages = {
   overview: { group: "", terms: "start home summary" },
   interface: { group: "General", terms: "general appearance theme themes gallery colors look density" },
   "chat-input": { group: "General", terms: "composer queue steer send" },
+  voice: { group: "General", terms: "dictation microphone speech transcribe whisper parakeet stt" },
   notifications: { group: "General", terms: "alerts toasts messages sound" },
   shortcuts: { group: "General", terms: "keyboard keymap hotkeys keys" },
   models: { group: "Intelligence", terms: "providers reasoning effort pricing fallbacks runtimes api key" },
@@ -20,6 +21,7 @@ const pages = {
 };
 const aliases = {
   general: "interface", appearance: "interface", theme: "interface", chat: "chat-input", composer: "chat-input",
+  dictation: "voice", microphone: "voice", speech: "voice",
   keyboard: "shortcuts", keymap: "shortcuts", providers: "models", reasoning: "models", behavior: "agent",
   prompts: "prompt", instructions: "prompt", mcp: "integrations", skills: "integrations", hooks: "integrations",
   plugins: "integrations", extensions: "integrations", project: "workspace", trust: "workspace",
@@ -32,7 +34,10 @@ const sectionKey = value => Object.hasOwn(pages, value) ? value : Object.hasOwn(
 const defaults = {
   "interface.light-theme": "", "interface.dark-theme": "", "interface.theme": "system", "interface.accent": "green", "interface.system-color": "penguin", "interface.density": "normal",
   "chat-input.enter-to-send": "true", "chat-input.during-run": "queue", "chat-input.queue-after-run": true,
-  "chat-input.escape-interrupt": false, "notifications.message-duration": "normal",
+  "chat-input.escape-interrupt": false,
+  "voice.language": "", "voice.device": "auto", "voice.unload-after": "5", "voice.trim-silence": true, "voice.remove-fillers": true,
+  "voice.cleanup": false, "voice.dictionary": "", "voice.project-dictionary": "",
+  "notifications.message-duration": "normal",
   "models.max-turns": "", "models.auto-continue": "0",
   "agent.autonomy": "50", "agent.max-concurrent-delegates": "4", "agent.communication": "adaptive", "agent.always-plan": false, "agent.plan-complex": true,
   "agent.clarify-early": true, "agent.implement-after-confirmation": true, "agent.confirm-approach": true,
@@ -1068,13 +1073,34 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
     return guard(toggle);
   }
 
+  // A provider keeps at least one model, so its last one goes with the provider.
+  const lastModel = item => modelsOf(item.profile).length < 2;
+  const removeHelp = item => lastModel(item) ? "The provider’s only model. Remove the provider instead." : "";
+  function removeModel(item) {
+    modal("Remove " + item.name + "?", "Remove model", async () => {
+      // Read the list again: it can have changed while the dialog was open.
+      const profile = profiles().find(({ id }) => id === item.profile.id);
+      if (!profile) return;
+      const models = modelsOf(profile).filter(model => model !== item.id);
+      if (!models.length) throw new Error(removeHelp(item));
+      explainSelection(await save({ kind: "provider", id: profile.id, label: profile.label, baseUrl: profile.baseUrl,
+        models: models.join("\n"), includeDisabled: true }));
+      report(item.name + " removed", "saved");
+    }, [], item.id + " and its settings are removed from " + item.profile.label +
+      ". Chats keep their history. Add the model again at any time with Edit or Refresh model list.");
+  }
+
   function modelMenu(item, owner) {
     const id = "models." + anchorOf(item);
     const standard = ui.action("Set as default", "check", () => void makeDefault(item));
     standard.disabled = locked() || isDefault(item) || !item.enabled;
     standard.title = isDefault(item) ? "Already the default." : !item.enabled ? "Enable the model first." : "";
+    const remove = ui.action("Remove model…", "trash", () => removeModel(item));
+    remove.classList.add("danger");
+    remove.disabled = locked() || lastModel(item);
+    remove.title = removeHelp(item);
     ui.openPopover(owner, "Options for " + item.name, [el("strong", item.name), el("code", item.id),
-      ui.action("Details and pricing…", "adjustments", () => inspect(item)), standard, ...ui.linkActions(id)]);
+      ui.action("Details and pricing…", "adjustments", () => inspect(item)), standard, ...ui.linkActions(id), remove]);
   }
 
   // ---- Cards ------------------------------------------------------------------
@@ -1545,6 +1571,9 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
       group("Identity", name, enabled), group("Limits", context, output), group("Reasoning", support, levels, standard),
       group("Price per 1M tokens", priceFields, el("small", shared || "Used for cost estimates. Penguin never downloads prices.", "muted")), group("Capabilities", capabilities));
     if (locked()) for (const control of $("model-inspector-body").querySelectorAll("input, select")) control.disabled = true;
+    const remove = $("model-inspector-remove");
+    remove.disabled = locked() || lastModel(item);
+    remove.title = removeHelp(item);
     const submit = inspectorForm.querySelector("[type=submit]");
     submit.disabled = locked();
     describeDisabled(submit, lockNote());
@@ -1565,6 +1594,10 @@ export function mountModelAtelier({ $, el, button, icon, state, ui, request, sav
   }
   inspector.oncancel = event => { event.preventDefault(); closeInspector(); };
   $("model-inspector-close").onclick = $("model-inspector-discard").onclick = closeInspector;
+  $("model-inspector-remove").onclick = () => {
+    inspector.close();
+    removeModel(inspected);
+  };
   inspectorForm.oninput = () => {
     if (!discardArmed) return;
     discardArmed = false;

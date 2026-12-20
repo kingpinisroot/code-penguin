@@ -254,6 +254,8 @@ export interface MainOptions {
     hostTools?: import("./core/loop.js").HostToolProvider;
     /** Queued guidance for this run; delivered at model-turn boundaries. */
     guidance?: import("./core/guidance.js").GuidanceSource;
+    /** Lets the desktop stop one `task` helper of this run. */
+    subagentControls?: import("./subagents/control.js").SubagentControls;
     /** True once the user asked to pause this run at the next safe boundary. */
     pauseRequested?: () => boolean;
   };
@@ -1171,6 +1173,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
         },
         trackAgents: Boolean(desktop),
+        subagentControls: desktop?.subagentControls,
         // Helper transcripts belong to the desktop conversation and are deleted with it.
         onSubagentTranscript: desktop && sessionCtx.session ? (() => {
           const store = new SubagentTranscriptStore(ctx.penguinHome);

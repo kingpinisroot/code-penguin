@@ -91,6 +91,7 @@ import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setS
 import type { ShadowedSkill } from "../skills/codex.js";
 import { isPermissionPreset, isShellMode, PERMISSION_PRESETS, requiresFullAccessConfirmation, resolveEffectiveAccess,
   resolvePermissionPreset } from "./permissions.js";
+export { allowsMicrophone } from "./microphone.js";
 export { desktopMcpServers, grantMcpServers, mcpServerScope, migrateMcpPreferences, storedMcpOAuth } from "./mcp-preferences.js";
 export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
 export { migrateSkillActivation, readSkillActivation } from "../skills/activation.js";
@@ -110,6 +111,8 @@ export type { BrowserPoolBindOptions, BrowserPoolOptions, BrowserPoolRunHost, Br
 export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
+import { DICTATION_PREFIX, handleDictationRoute } from "./dictation-api.js";
+import { DictationService, type DictationServiceOptions } from "../dictation/service.js";
 import { handleReviewRoute } from "./review-api.js";
 import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type ApprovalDecisionDetail, type ApprovalKind, type PendingApproval,
   type RunEventSink, type RunPhase, type RunSlot } from "./run-registry.js";
@@ -122,6 +125,7 @@ import { searchThreads } from "../sessions/threads.js";
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/app.mjs", ["app.mjs", "text/javascript; charset=utf-8"]],
+  ["/dictation-recorder.mjs", ["dictation-recorder.mjs", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/code-penguin.png", ["256.png", "image/png"]],
   ["/provider-logos/brave.svg", ["brave.svg", "image/svg+xml"]],
@@ -401,6 +405,8 @@ interface DesktopOptions {
   runLimit?: number;
   /** Plugin installation overrides (tests): a clone stand-in and the Claude Code home to import from. */
   pluginInstaller?: { cloneImpl?: CloneImpl; claudeHome?: string };
+  /** Other speech models or another speech worker (tests). */
+  dictation?: Omit<DictationServiceOptions, "penguinHome">;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -559,7 +565,8 @@ function trackPhase(slot: RunSlot, type: string, data: unknown): void {
     type === "message_start" || type === "message_delta" || type === "delta" ? ["responding", null]
       : type === "message_reasoning" ? ["thinking", null]
         : type === "tool_start" ? ["tool", name]
-          : type === "tool_end" || type === "tool_error" || type === "turn_start" || type === "agent_finished" ? ["thinking", null]
+          : type === "tool_end" || type === "tool_error" || type === "turn_start" ||
+            (type === "agent_finished" && !slot.subagents.list().length) ? ["thinking", null]
             : type === "agent_started" ? ["delegating", name]
               : type === "result" || type === "finished" ? ["finishing", null]
                 : undefined;
@@ -828,6 +835,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // View state per project and the onboarding checklist (PENGUIN_HOME/desktop-ui-state.json).
   const uiState = new UiStateStore(penguinHome);
   const themes = new ThemeStore(penguinHome);
+  // Voice input: speech models, the local speech process and its settings (PENGUIN_HOME/speech).
+  const dictation = new DictationService({ ...settings.dictation, penguinHome });
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
     if (!projectId) return;
@@ -2839,6 +2848,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         })) {
       return;
     }
+    if (pathname === DICTATION_PREFIX || pathname.startsWith(`${DICTATION_PREFIX}/`)) {
+      await handleDictationRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+        service: dictation, body: bodyOf, json,
+        textModel: async (input) => {
+          const { runWorkspace, runPrefs } = chatContext(input.projectId);
+          if (typeof input.provider !== "string" || typeof input.model !== "string") {
+            throw new RequestError(400, "Choose a text model first.", "invalid_parameter", { parameter: "model" });
+          }
+          try { assertModelSelection(runPrefs, input.provider, input.model); }
+          catch (error) { throw new RequestError(400, (error as Error).message, "invalid_parameter", { parameter: "model" }); }
+          const target = namedTarget(await chatConfig(runWorkspace, runPrefs), runPrefs, { provider: input.provider, model: input.model });
+          if (!target) throw new RequestError(409, "The chat's text model is not available.", "chat_model_required");
+          return target.resolve();
+        },
+      });
+      return;
+    }
     if (pathname.startsWith("/api/sessions/") && /\/sidechat(?:\/(?:messages|stop))?$/i.test(pathname) &&
         await handleSidechatRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           store: sidechatStore, manager: sidechats, sessionById, body: bodyOf, json,
@@ -3437,6 +3463,29 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { stopping: true, id: slot.id, sessionId: slot.sessionId ?? null });
       return;
     }
+    if (request.method === "POST" && pathname === "/api/subagent/stop") {
+      const { id, subagentId } = await bodyOf(request);
+      const slot = runs.get(id);
+      if (!slot) throw new RequestError(409, "This run has already ended.", "run_ended");
+      const agent = slot.subagents.get(subagentId);
+      if (!agent) throw new RequestError(409, "This subagent has already finished.", "subagent_ended");
+      // Helpers a vendor runtime runs inside its own process end only with the run.
+      if (!slot.subagents.controls.has(agent.id)) {
+        throw new RequestError(409, "This subagent can only be stopped together with the run.", "subagent_not_stoppable");
+      }
+      // Announce it first: denying its open approvals must not read as "working again".
+      if (agent.status !== "stopping") {
+        const data = { id: agent.id, status: "stopping" };
+        slot.subagents.track("agent_status", data);
+        slot.events.push("agent_status", data);
+      }
+      slot.subagents.controls.stop(agent.id);
+      for (const approval of [...slot.pending.values()]) {
+        if (approval.subagentId === agent.id) slot.approvals.get(approval.id)?.({ allow: false });
+      }
+      json(response, { stopping: true, id: slot.id, subagentId: agent.id });
+      return;
+    }
     if (request.method === "POST" && pathname === "/api/pause") {
       const { id } = await bodyOf(request);
       // Pauses exactly this run at its next safe boundary: a running tool
@@ -3768,6 +3817,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     // writes to each attached stream. See GET /api/runs/:id/events.
     const log = active.events;
     const send = (type: string, data?: unknown, stored?: unknown): number => {
+      active.subagents.track(type, data);
       trackPhase(active, type, data);
       // Per-run token, context and cost figures for GET /api/runs (prices only from user configuration).
       if (type === "model_usage") {
@@ -3970,8 +4020,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         // A batch is every request queued while earlier ones are open: the UI shows "n of m".
         if (active.batch.total === active.batch.done) active.batch = { total: 0, done: 0 };
         active.batch.total++;
+        const { scope, ...publicRequest } = request;
+        const [, asker, subagentId] = /^(delegate|subagent):(.+)$/s.exec(typeof scope === "string" ? scope : "") ?? [];
+        const requester = asker as "delegate" | "subagent" | undefined;
+        // A helper waits from the moment it asks, also behind another open request.
+        const waiting = (change: 1 | -1) => {
+          const status = subagentId && active.subagents.approval(subagentId, change);
+          if (status) send("agent_status", { id: subagentId, status });
+        };
+        waiting(1);
         const pending = queue.then(() => new Promise<InteractionResponse>((resolve) => {
-          if (!accepting || abort.signal.aborted) {
+          if (!accepting || abort.signal.aborted || (subagentId && active.subagents.controls.isStopping(subagentId))) {
             active.batch.done++;
             return resolve({ allow: false });
           }
@@ -3992,9 +4051,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }
           active.approvals.set(approvalId, (reply, detail) => decide(reply, undefined, detail));
           abort.signal.addEventListener("abort", deny, { once: true });
-          const { scope, ...publicRequest } = request;
-          const requester = typeof scope === "string" && scope.startsWith("delegate:") ? "delegate" as const
-            : typeof scope === "string" && scope.startsWith("subagent:") ? "subagent" as const : undefined;
           // The server keeps (and re-delivers) only a redacted copy: secrets, the
           // run's own credentials and every environment or header value are removed.
           const requestKind = (publicRequest as { kind?: unknown }).kind;
@@ -4020,22 +4076,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           const meta = { sessionId: active.sessionId ?? null, projectId: projectId ?? null, createdAt, expiresAt,
             batchIndex: active.batch.done + 1, batchCount: active.batch.total };
           const stored = { ...extra, id: approvalId, runId: id, tool: tool.text, reason: reason.text, args, ...meta, kind, summary,
-            ...(risk ? { risk } : {}), ...(requester ? { requester } : {}), redacted: true, ...(truncated ? { truncated: true } : {}) };
+            ...(risk ? { risk } : {}), ...(requester ? { requester, subagentId } : {}), redacted: true, ...(truncated ? { truncated: true } : {}) };
           const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, summary, ...(risk ? { risk } : {}),
-            ...(requester ? { requester } : {}) }, stored);
+            ...(requester ? { requester, subagentId } : {}) }, stored);
           const record: PendingApproval = { id: approvalId, runId: id, sessionId: meta.sessionId, projectId: meta.projectId, kind,
             tool: tool.text, reason: reason.text, summary, args, ...(truncated ? { truncated: true } : {}), ...(risk ? { risk } : {}),
             ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}),
             ...(typeof publicRequest.callId === "string" ? { callId: publicRequest.callId } : {}),
             canRemember: Boolean(publicRequest.canRemember), createdAt, expiresAt, batchIndex: meta.batchIndex,
-            batchCount: meta.batchCount, eventSeq, ...(requester ? { requester } : {}), redacted: true };
+            batchCount: meta.batchCount, eventSeq, ...(requester ? { requester, subagentId } : {}), redacted: true };
           active.pending.set(approvalId, record);
           notify({ kind: "approval", runId: id, sessionId: meta.sessionId, projectId: meta.projectId,
             title: kind === "input" || kind === "elicitation" ? "Input needed" : "Approval needed",
             body: `${requestedSession?.title ? `${redactedLabel(requestedSession.title, 100)}: ` : ""}${kind === "input" || kind === "elicitation"
               ? "a question is waiting for your answer." : "a request is waiting for your approval."}` });
         }));
-        queue = pending.then(() => undefined);
+        queue = pending.then(() => waiting(-1));
         return pending;
       };
       const approve = async (request: ToolApprovalRequest): Promise<boolean> => {
@@ -4088,7 +4144,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             return { servers: [...shared.shared, ...proxied.servers], secrets: [...shared.secrets, ...proxied.secrets],
               cleanup: proxied.cleanup };
           },
-          nativeSecurity,
+          nativeSecurity, controls: active.subagents.controls,
           maxConcurrent: runSettings.agent.maxConcurrentDelegates,
           context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
         });
@@ -4182,6 +4238,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           providerName: selected?.label, overrides: { ...runOverrides, skills: config.skills, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
           memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance, hostTools,
+          subagentControls: active.subagents.controls,
           pauseRequested: active.canPause ? () => Boolean(active.pauseRequested) : undefined,
         } },
       }).finally(() => { accepting = false; });
@@ -4321,6 +4378,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     void stopPreview();
     void sidechats.shutdown();
     void stdioMcpProxies.closeAll();
+    void dictation.shutdown();
     return closeServer(callback);
   }) as typeof server.close;
   let shuttingDown: Promise<{ runsStopped: boolean }> | undefined;
@@ -4339,6 +4397,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       bounded(stdioMcpProxies.closeAll(), undefined),
       bounded(Promise.resolve().then(() => sidechats.shutdown()), undefined),
       bounded(stopPreview(), undefined),
+      bounded(dictation.shutdown(), undefined),
       bounded(watchers.closeAll("shutdown"), undefined),
     ]);
     server.closeAllConnections();

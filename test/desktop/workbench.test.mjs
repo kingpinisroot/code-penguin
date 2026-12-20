@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -336,7 +337,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+      ["overview", "interface", "chat-input", "voice", "notifications", "shortcuts", "models", "agent", "prompt",
         "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
@@ -1887,7 +1888,7 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
+async function threadPage(t, seed, preferences, initScript, pluginInstaller, { dictation, switches } = {}) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
@@ -1908,9 +1909,9 @@ async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
   await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
-  const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller });
+  const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller, dictation });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const { send, evaluate } = await browserPage(t, join(root, "browser"));
+  const { send, evaluate } = await browserPage(t, join(root, "browser"), switches);
   // A navigation drops the query in flight. The next one reads the new page.
   const until = expression => waitFor(() => evaluate(expression).catch(error => {
     if (error.message !== "Inspected target navigated or closed") throw error;
@@ -2440,7 +2441,7 @@ test("tool argument progress is literal text in the run status and pending respo
     [{ toolName: "writeFile", target, bytes: 34 * 1024, elapsedMs: 12500 }, `Writing ${target}… 34 KB`],
     [{ toolName: "applyPatch", bytes: 1536 }, "Editing file… 1.5 KB"],
     [{ toolName: "bash", bytes: 42 }, "Preparing command… 42 B"],
-    [{ toolName: "delegate_task", bytes: 1572864 }, "Preparing helper… 1.5 MB"],
+    [{ toolName: "delegate_task", bytes: 1572864 }, "Preparing subagent… 1.5 MB"],
     [{ toolName: target, bytes: 0 }, `Preparing ${target}`],
   ]) {
     await evaluate(`emit("run_status", {phase:"tool_args",attempt:1,maxAttempts:2,...${JSON.stringify(data)}})`);
@@ -3420,18 +3421,17 @@ test("assistant Copy message sits between Quote and Regenerate and copies the or
   await evaluate('q(".session").click()');
   await until(`document.querySelectorAll(".message.assistant").length === 2 && q(".tool-status") &&
     q('.message.assistant .message-actions [aria-label="Copy message"]')`);
-  // The toolbar reads Quote, Copy, Regenerate, Fork. A response with tool calls keeps Quote and Copy.
+  // The toolbar reads Quote, Copy, Regenerate, Fork. Text followed by tool calls is not the finished answer.
   assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant .message-actions")].map(actions =>
     [...actions.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))`), [
     ["Quote in reply", "Copy message", "Regenerate this response", "Start new session with this message"],
-    ["Quote in reply", "Copy message"],
   ]);
   // Exactly one icon-only Copy message per response, even though saved actions also list copy.
   assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant")].map(message =>
     [message.querySelectorAll('.message-actions [aria-label="Copy message"]').length,
       message.querySelectorAll('[data-message-action="copy"]').length,
-      message.querySelector('.message-actions [aria-label="Copy message"]').textContent])`),
-  [[1, 0, ""], [1, 0, ""]]);
+      message.querySelector('.message-actions [aria-label="Copy message"]')?.textContent])`),
+  [[1, 0, ""], [0, 0, null]]);
   // The visible Markdown keeps its table and highlighted code.
   assert.ok(await evaluate(`q(".message.assistant .assistant-response > .markdown table") &&
     q(".message.assistant .assistant-response > .markdown .code-block code")`));
@@ -3446,12 +3446,6 @@ test("assistant Copy message sits between Quote and Regenerate and copies the or
   await until(`copyButton.querySelector("use").getAttribute("href") === "#i-check" && copyButton.classList.contains("done")`);
   assert.equal(await evaluate("copyButton.getAttribute('aria-label')"), "Copy message");
   await until(`copyButton.querySelector("use").getAttribute("href") === "#i-copy" && !copyButton.classList.contains("done")`);
-  // A tool-call response copies its own text, never its reasoning or the tool log beside it.
-  await evaluate(`window.copied = undefined;
-    document.querySelectorAll('.message.assistant .message-actions [aria-label="Copy message"]')[1].click()`);
-  await until("window.copied !== undefined");
-  assert.equal(await evaluate("window.copied"), "Checked the workspace.");
-  assert.doesNotMatch(await evaluate("window.copied"), /Tool reasoning|secret tool output/);
 });
 
 test("chat menu entries are unified between the titlebar and session rows", threadBrowser, async t => {
@@ -5280,7 +5274,7 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.equal(await evaluate('q("[name=theme]:checked").value'), "light");
   assert.equal(appearance.density, "compact");
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
-  for (const category of ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+  for (const category of ["overview", "interface", "chat-input", "voice", "notifications", "shortcuts", "models", "agent", "prompt",
     "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]) {
     assert.ok(await evaluate(`q("[data-settings=${category}]").click();
       q(".settings-detail").scrollWidth <= q(".settings-detail").clientWidth + 1`), category);
@@ -5766,7 +5760,7 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
       q("#subagent-entries .danger").textContent, !!q(".panel-helpers img, #subagent-chat img, .helper-detail img")]`),
       [label, status, reason, false]);
     if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1.2 s · grep/);
-    await evaluate('q("#subagent-chat button").click()');
+    await evaluate('q("#subagent-back").click()');
   }
 });
 
@@ -5821,7 +5815,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
   await until('q("#subagent-entries .markdown strong")?.textContent==="All good"');
   assert.ok(await evaluate(`transcriptPath.endsWith("/subagents/2%2Fx") && q("#subagent-entries .reasoning") && q("#subagent-entries .tool-group") &&
     q("#subagent-entries").textContent.includes("Transcript shortened") && !q(".panel-sources").hidden`));
-  await evaluate('q("#subagent-chat button").click()');
+  await evaluate('q("#subagent-back").click()');
   assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12" && q(".tool-label").textContent==="Searched for needle"'));
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
@@ -6523,7 +6517,7 @@ test("steer mode settings, configured MCP icons, and full collapsible subagent c
   const fullText = await evaluate('q("#subagent-entries").textContent');
   assert.ok(fullText.includes("TASK_START") && fullText.includes("TASK_TAIL"), "full task must render without truncation");
   assert.ok(fullText.includes("REPLY_START") && fullText.includes("REPLY_TAIL"), "full reply must render without truncation");
-  await evaluate('q("#subagent-chat button").click()');
+  await evaluate('q("#subagent-back").click()');
   await evaluate('__emit("finished", { code: 0, stopped: false }); __finish()');
 });
 
@@ -9059,3 +9053,275 @@ test("agent settings persist the parallel subagent limit across reload",
     await openAgentSettings();
     assert.equal(await evaluate(`document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]').value`), "2");
   });
+
+test("only the finished answer gets icons, blank model text leaves no gap, and Settings hides the run status", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Finished answer");
+    const save = (role, content, extra) => appendSessionEvent(chat, { type: role, role, content, ...extra });
+    const call = id => ({ tool_calls: [{ id, name: "bash", args: { command: "ls" } }] });
+    await save("user", "Build it");
+    await save("assistant", "\n\n", call("one"));
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: "a" }), { tool_call_id: "one" });
+    await save("assistant", "Looking at the files.\n\n```js\nconst a = 1;\n```", call("two"));
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: "b" }), { tool_call_id: "two" });
+    await save("assistant", "\n", call("three"));
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: "c" }), { tool_call_id: "three" });
+    await save("assistant", "All done.");
+    await appendSessionEvent(chat, { type: "meta", runtimeState: "completed" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".message.assistant .message-actions")');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant > .assistant-response")].map(node =>
+    [node.textContent.trim().slice(0, 9), !!node.querySelector(":scope > .message-actions")])`),
+  [["Looking a", false], ["All done.", true]]);
+  // Two activities instead of three: blank text does not split one.
+  assert.equal(await evaluate('document.querySelectorAll(".message.assistant > .tool-group").length'), 2);
+  assert.ok(await evaluate('q(".assistant-response .code-head button")'), "code blocks keep their own copy button");
+  const shown = 'q("#run-status").checkVisibility() && q("#run-status").textContent === "Completed"';
+  assert.ok(await evaluate(shown));
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#settings").hidden');
+  assert.equal(await evaluate('q("#run-status").checkVisibility() || q("#run-timing").checkVisibility()'), false);
+  await evaluate('q("#back-to-chat").click()');
+  await until(shown);
+});
+
+test("a working subagent shows its live state and can be stopped without stopping the run", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Delegation"); });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent==="Delegation"');
+  await evaluate(`const original=window.fetch; window.stops=[];
+    window.fetch=(path,opts)=>path==="/api/subagent/stop" ? (stops.push(JSON.parse(opts.body)), Promise.resolve(Response.json({stopping:true})))
+      : path!=="/api/run" ? original(path,opts) : Promise.resolve(new Response(new ReadableStream({start(c){
+      window.emit=(type,data,at=Date.now())=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at})+"\\n"));
+      window.finish=()=>c.close();
+      emit("started",{id:"live"});emit("turn_start",{turnId:"t",cause:"prompt"});
+      emit("message",{turnId:"t",role:"user",content:"Check"});
+      emit("tool_start",{turnId:"t",id:"a",name:"task",display:{category:"agent",title:"task",status:"running",summary:"Delegated to explore"}});
+      emit("agent_started",{id:"a",turnId:"t",name:"explore",task:"Look around",status:"running",canStop:true});
+      emit("agent_started",{id:"b",turnId:"t",name:"review",task:"Wait",status:"queued",canStop:true});
+      emit("agent_event",{id:"a",turnId:"t",event:{type:"tool_start",data:{id:"n",name:"grep"}}},Date.now()-12000);
+    }})));
+    q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q("#run-status").textContent.startsWith("Subagent working · grep · 1")');
+  assert.match(await evaluate('q("#run-status").textContent'), /^Subagent working · grep · 1[0-5]s ago$/);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".subagent-row")].map(row =>
+    [row.dataset.state, row.querySelector("strong").textContent, row.querySelector(".subagent-stop").ariaLabel])`),
+  [["running", "explore", "Stop subagent explore"], ["queued", "review", "Stop subagent review"]]);
+  // The age keeps counting without another event.
+  const age = await evaluate('q("#run-status").textContent');
+  await until(`q("#run-status").textContent !== ${JSON.stringify(age)}`);
+  await evaluate('emit("agent_status",{id:"a",status:"waiting_approval"})');
+  await until('q("#run-status").textContent==="Subagent waiting for approval" && q(".subagent-row span").textContent==="waiting for approval"');
+  await evaluate('emit("agent_status",{id:"a",status:"running"}); q(".subagent-row .subagent-stop").click()');
+  assert.deepEqual(await evaluate('[stops, q(".subagent-row").dataset.state, q(".subagent-stop").disabled]'), [[{ id: "live", subagentId: "a" }], "stopping", true]);
+  await evaluate(`emit("agent_finished",{id:"a",turnId:"t",name:"explore",status:"stopped",error:"The user stopped this subagent before it finished.",hasTranscript:false});
+    emit("agent_status",{id:"b",status:"running",activity:"starting"})`);
+  await until('document.querySelectorAll(".subagent-row").length===1 && q("#run-status").textContent.startsWith("Subagent working · starting")');
+  // The run itself still works, and the transcript keeps the reason.
+  assert.ok(await evaluate('!q("#stop").hidden && !q("#stop").disabled'));
+  assert.match(await evaluate(`q('[data-call-id="a"]').dataset.state + q('[data-call-id="a"] .helper-detail').textContent`), /^stopped.*user stopped this subagent/);
+  await evaluate('emit("agent_finished",{id:"b",name:"review",status:"completed",hasTranscript:false})');
+  await until('q("#subagent-strip").hidden && !q("#run-status").textContent.startsWith("Subagent working")');
+  await evaluate('emit("finished",{code:0});finish()');
+});
+
+test("the chat minimap previews each question and jumps to it", threadBrowser, async t => {
+  const { send, evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Long chat");
+    for (let index = 1; index <= 8; index++) {
+      await appendSessionEvent(chat, { type: "user", role: "user", content: `Question ${index} with more words than one line of the card can hold` });
+      await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: `**Answer ${index}.** ${"A longer explanation follows here. ".repeat(30)}` });
+    }
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".turn-rail button").length === 8 && !q(".turn-rail").hidden && q(".turn-rail .visible")');
+  const spot = await evaluate('(() => { const r = q(".turn-rail button:nth-child(3)").getBoundingClientRect(); return [r.x + 5, r.y + r.height / 2]; })()');
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: spot[0], y: spot[1] });
+  await until('!q(".turn-preview").hidden');
+  assert.match(await evaluate('q(".turn-preview strong").textContent'), /^Question 3 /);
+  assert.match(await evaluate('q(".turn-preview p").textContent'), /^Answer 3\./);
+  assert.ok(await evaluate(`(() => { const card = q(".turn-preview").getBoundingClientRect(), p = q(".turn-preview p"), strong = q(".turn-preview strong");
+    return card.left > 0 && p.scrollHeight > p.clientHeight && strong.scrollWidth > strong.clientWidth; })()`), "long text is cut");
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await send("Input.dispatchMouseEvent", { type, x: spot[0], y: spot[1], button: "left", clickCount: 1 });
+  }
+  await until(`(() => { const top = document.querySelectorAll(".chat-turn")[2].getBoundingClientRect().top - q("#scroll").getBoundingClientRect().top;
+    return top > -4 && top < 60 && q(".turn-rail button:nth-child(3)").classList.contains("visible"); })()`);
+  assert.equal(await evaluate('document.querySelectorAll(".turn-rail [tabindex=\\"0\\"]").length'), 1);
+  await send("Emulation.setDeviceMetricsOverride", { width: 700, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until('q(".turn-rail").hidden');
+});
+
+test("a model can be removed from its card menu, and a provider keeps its last one", threadBrowser, async t => {
+  const updates = [];
+  const providers = [{ id: "profile-one", label: "North", models: ["alpha", "beta"], adapter: "openai", baseUrl: "http://127.0.0.1:1/v1" }];
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({ providers: structuredClone(providers), defaults: { provider: "profile-one", model: "alpha" } }),
+    keyStorage: () => false, key: async () => "fixture-key",
+    save: async update => { updates.push(update); if (update.kind === "provider") providers[0].models = update.models.split("\n"); },
+  });
+  await evaluate('q("[data-view=settings]").click()');
+  await until('q(\'.model-card[data-model="beta"]\')');
+  const menu = model => evaluate(`q('.model-card[data-model="${model}"] [aria-haspopup]').click()`);
+  const remove = '[...document.querySelectorAll(".popover-action")].find(item => item.textContent === "Remove model…")';
+  await menu("beta");
+  assert.ok(await evaluate(`${remove} && !${remove}.disabled`));
+  await evaluate(`${remove}.click()`);
+  await until('q("#dialog").open && /^Remove .*\\?$/.test(q("#dialog-title").textContent)');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && !q(\'.model-card[data-model="beta"]\')');
+  assert.deepEqual(updates.map(({ kind, id, models, includeDisabled }) => [kind, id, models, includeDisabled]), [["provider", "profile-one", "alpha", true]]);
+  await menu("alpha");
+  assert.ok(await evaluate(`${remove}.disabled && /only model/.test(${remove}.title)`));
+});
+
+// Chromium's test microphone beeps once a second; a stand-in worker "transcribes" it.
+async function voicePage(t, { content = "plain model", microphone = true, provider, gate } = {}) {
+  const model = Buffer.from(content), vad = Buffer.from("vad");
+  const asked = [];
+  const host = createServer(async (request, response) => {
+    asked.push(request.url);
+    const body = request.url === "/vad" ? vad : model;
+    response.writeHead(200);
+    if (request.url !== "/vad" && gate) { response.write(body.subarray(0, 4)); await gate; response.end(body.subarray(4)); }
+    else response.end(body);
+  });
+  await new Promise(resolve => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => { host.close(resolve); host.closeAllConnections(); }));
+  const base = `http://127.0.0.1:${host.address().port}`;
+  const file = (name, data) => ({ file: name + ".gguf", url: `${base}/${name}`, size: data.length, sha256: createHash("sha256").update(data).digest("hex") });
+  const entry = (id, name) => ({ ...file(id, model), id, name, summary: "Test model.", languages: ["de", "en"],
+    licence: { name: "CC-BY-4.0", url: "https://example.com/licence" }, source: "https://example.com/source", credit: "Model by Tests." });
+  const page = await threadPage(t, create => create("Voice"), provider, undefined, undefined, {
+    dictation: { supported: true, models: [entry("one", "Model One"), entry("two", "Model Two")], vad: file("vad", vad),
+      workerFile: fileURLToPath(new URL("../dictation/fake-worker.mjs", import.meta.url)) },
+    switches: ["--use-fake-device-for-media-stream", ...(microphone ? ["--use-fake-ui-for-media-stream"] : ["--deny-permission-prompts"])],
+  });
+  await page.evaluate(`window.press = (type, key, options = {}) => document.activeElement.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...options }));
+    window.dictate = type => press(type, "D", { ctrlKey: true, shiftKey: true });
+    window.stripButton = name => [...q("#dictation-strip").querySelectorAll("button")].find(item => item.textContent.startsWith(name));
+    window.draft = value => { q("#prompt").value = value; q("#prompt").dispatchEvent(new Event("input")); q("#prompt").focus(); }; void 0`);
+  const state = name => page.until(`q("#dictation").dataset.state === "${name}"`);
+  return { ...page, asked, state };
+}
+
+test("the first dictation downloads the model once, then text lands in the draft and is never sent", threadBrowser, async t => {
+  let open;
+  const { evaluate, until, asked, state, home } = await voicePage(t, { gate: new Promise(resolve => { open = resolve; }) });
+  await evaluate('draft("Please "); q("#dictation").click()');
+  await state("setup");
+  assert.match(await evaluate('q("#dictation-strip").innerText'), /Recordings never leave it.*Model by Tests.*CC-BY-4.0/s);
+  assert.deepEqual(asked, [], "nothing downloads before the user agrees");
+  await evaluate('q("#dictation-download").click()');
+  await until('/Downloading Model One/.test(q("#dictation-strip").innerText)');
+  // The composer keeps working during the download.
+  await evaluate('stripButton("Hide").click()');
+  await state("downloading");
+  await evaluate('draft("Please say:")');
+  open();
+  await state("idle");
+  await until('/Voice input is ready/.test(document.body.innerText)');
+  assert.deepEqual(asked, ["/vad", "/one"]);
+
+  await evaluate('dictate("keydown"); dictate("keyup")');
+  await state("recording");
+  await until('parseFloat(q("#dictation-strip meter").value) > 0');
+  assert.equal(await evaluate('document.activeElement.id'), "prompt", "typing goes on while recording");
+  await evaluate('draft("Please do this:")');
+  await delay(600);
+  await evaluate('dictate("keydown")');
+  await until('q("#prompt").value === "Please do this: Öffne pen win."');
+  await state("idle");
+  assert.equal(await evaluate('document.querySelectorAll(".message.user").length'), 0);
+  assert.deepEqual(asked, ["/vad", "/one"], "no more network traffic");
+});
+
+test("Escape discards a dictation, holding is push-to-talk and errors stay visible", threadBrowser, async t => {
+  const { evaluate, until, state } = await voicePage(t, { content: "slow" });
+  await evaluate('q("#dictation").click()');
+  await state("setup");
+  await evaluate('press("keydown", "Escape")');
+  await state("idle");
+  await evaluate('q("#dictation").click()');
+  await state("setup");
+  await evaluate('q("#dictation-download").click()');
+  await state("idle");
+
+  await evaluate('draft("Keep this"); q("#dictation").click()');
+  await state("recording");
+  await evaluate('draft("Keep this edit"); press("keydown", "Escape")');
+  await state("idle");
+  assert.equal(await evaluate('q("#prompt").value'), "Keep this edit");
+  assert.equal(await evaluate('q("#dictation-strip").hidden'), true);
+
+  // Escape also stops the transcription.
+  await evaluate('q("#dictation").click()');
+  await state("recording");
+  await delay(600);
+  await evaluate('q("#dictation").click()');
+  await state("transcribing");
+  await evaluate('q("#prompt").focus(); press("keydown", "Escape")');
+  await state("idle");
+  await delay(900);
+  assert.equal(await evaluate('q("#prompt").value'), "Keep this edit");
+
+  // Holding the shortcut records until it is released.
+  await evaluate('dictate("keydown")');
+  await state("recording");
+  await delay(900);
+  await evaluate('dictate("keyup")');
+  await until('q("#prompt").value === "Keep this edit Öffne pen win."');
+
+  // Leaving the chat ends the recording; its text waits in the draft.
+  await evaluate('draft(""); q("#dictation").click()');
+  await state("recording");
+  await delay(600);
+  await evaluate('q("[data-view=settings]").click()');
+  await state("idle");
+  assert.equal(await evaluate('q("#prompt").value'), "Öffne pen win.");
+});
+
+test("a blocked microphone explains itself and offers the voice settings", threadBrowser, async t => {
+  const { evaluate, until, state } = await voicePage(t, { microphone: false });
+  await evaluate('q("#dictation").click()');
+  await state("setup");
+  await evaluate('q("#dictation-download").click()');
+  await state("idle");
+  await evaluate('q("#dictation").click()');
+  await state("error");
+  assert.match(await evaluate('q("#dictation-strip [role=alert]").innerText'), /Microphone access is blocked/);
+  await evaluate('stripButton("Voice settings").click()');
+  await until('!q("[data-settings-panel=voice]").hidden && q("#voice-models").children.length === 2');
+});
+
+test("the Voice page manages models, words and a test recording", threadBrowser, async t => {
+  const { evaluate, until } = await voicePage(t, { content: "echo" });
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=voice]").click()');
+  await until('q("#voice-models").children.length === 2');
+  const card = id => `q('.voice-model[data-model="${id}"]')`;
+  const action = (id, name) => evaluate(`[...${card(id)}.querySelectorAll("button")].find(item => item.textContent.startsWith("${name}")).click()`);
+  assert.equal(await evaluate('q("#voice-test").disabled'), true);
+  await action("two", "Download");
+  await until(`/In use/.test(${card("two")}.innerText) && !q("#voice-test").disabled`);
+
+  await evaluate(`{ const form = q("#voice-settings"); form.elements.language.value = "de"; form.elements.dictionary.value = "Geist";
+    form.elements.projectDictionary.value = "Penguin"; form.elements.trimSilence.click(); }`);
+  await until('q("#voice-settings [data-save-status]").textContent === "Saved"');
+  await evaluate('q("#voice-test").click()');
+  await until('!q("#voice-test-level").hidden');
+  await delay(600);
+  await evaluate('q("#voice-test").click()');
+  await until('/took/.test(q("#voice-test-result").textContent)');
+  const heard = JSON.parse((await evaluate('q("#voice-test-result").textContent')).match(/\{.*\}/)[0]);
+  assert.deepEqual([heard.language, heard.vocabulary, heard.trimSilence], ["de", ["Penguin", "Geist"], false]);
+
+  await until('!q("#voice-unload").hidden');
+  await evaluate('q("#voice-unload").click()');
+  await until('q("#voice-unload").hidden');
+  await action("two", "Delete");
+  await until(`/Download/.test(${card("two")}.innerText) && q("#voice-test").disabled`);
+});

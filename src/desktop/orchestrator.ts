@@ -22,7 +22,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { PenguinConfig } from "../config/index.js";
-import type { HostToolParent, ToolApprovalRequest } from "../core/loop.js";
+import { providerActivity, type HostToolParent, type ToolApprovalRequest } from "../core/loop.js";
 import type { McpManager } from "../mcp/client.js";
 import { HookManager } from "../hooks/manager.js";
 import { HOOK_EVENTS, type HookEvent } from "../hooks/index.js";
@@ -44,6 +44,7 @@ import { createRuntimeSandbox } from "../sandbox/manager.js";
 import type { SubagentDef } from "../subagents/index.js";
 import { SubagentManager, type SubagentLoopOptions } from "../subagents/manager.js";
 import type { SubagentTranscript, SubagentTranscriptEntry, SubagentTranscriptStore } from "../subagents/transcript.js";
+import { activityPulse, SUBAGENT_STOPPED, SUBAGENT_STOPPED_NOTE, type SubagentControls } from "../subagents/control.js";
 import type { Ui, UiEvent } from "../ui/index.js";
 import { VERSION } from "../version.js";
 import type { ApprovalMode } from "./permissions.js";
@@ -89,7 +90,7 @@ const DELEGATE_AGENT: SubagentDef = Object.freeze({
 });
 
 export type DelegateStatus = "completed" | "failed" | "stopped";
-export type DelegateEventType = "agent_started" | "agent_delta" | "agent_event" | "agent_finished";
+export type DelegateEventType = "agent_started" | "agent_status" | "agent_delta" | "agent_event" | "agent_finished";
 export type DelegateEmitter = (type: DelegateEventType, data: Record<string, unknown>) => void | Promise<void>;
 
 /** A Penguin API provider and the models saved for it. */
@@ -175,6 +176,8 @@ export interface OrchestratorOptions {
   maxConcurrent?: number;
   /** Values redacted from delegate output, events and transcripts (for example the run's MCP token). */
   secrets?: readonly string[];
+  /** Lets the user stop one delegate while the run continues. */
+  controls?: SubagentControls;
 }
 
 export interface DelegateContext {
@@ -201,6 +204,8 @@ export interface DelegateResult {
   toolsUsed: string[];
   durationMs: number;
   turns?: number;
+  /** What the lead should do next, for a delegate the user stopped. */
+  note?: string;
 }
 
 export interface RunOrchestrator {
@@ -451,9 +456,6 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
   /** Take a slot, first come first served. Rejects when `signal` aborts first, leaving no trace in the queue. */
   async function acquireSlot(signal: AbortSignal): Promise<void> {
     if (running < maxConcurrent) { running += 1; return; }
-    if (waiting.length >= MAX_QUEUED_DELEGATES) {
-      throw new Error(`${maxConcurrent} delegated tasks are running and ${MAX_QUEUED_DELEGATES} are waiting. Wait for one to finish, then delegate again.`);
-    }
     await new Promise<void>((resolve, reject) => {
       const grant = () => { signal.removeEventListener("abort", cancel); resolve(); };
       const cancel = () => {
@@ -764,6 +766,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const ui: Ui = { onEvent: async (event) => {
       await emit("agent_event", { id, event: scrub.scrubValue(helperEvent(event)) });
     } };
+    const pulse = activityPulse((activity) => { void emit("agent_status", { id, activity: scrub.scrub(activity) }); });
     const loopOptions: SubagentLoopOptions = {
       workspace: options.workspace, provider, model,
       ...(reasoning ? { reasoning } : sameAsParent && parent?.reasoning ? { reasoning: parent.reasoning } : {}),
@@ -775,6 +778,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
       approveTool: requests.approve, mcpManager: parent?.mcpManager ?? security.mcpManager, env: parent?.env,
       maxTurns: 30, signal, ui,
       onDelta: (delta) => { void emit("agent_delta", { id, text: scrub.scrub(delta) }); },
+      onReasoningDelta: () => pulse("thinking"), onStatus: (status) => pulse(providerActivity(status)),
       // Depth one: a delegate gets no orchestrator, host tools, browser, guidance or helpers of its own.
       hostTools: undefined, browser: undefined, guidance: undefined, subagentManager: undefined, subagents: undefined,
       trackAgents: false, onSubagentTranscript: undefined,
@@ -808,6 +812,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const scrub = scrubber(shared.secrets);
     const requests = delegateRequests(label, `delegate:${id}`, scrub);
     const transcript = new ExternalTranscript(args.task);
+    const pulse = activityPulse((activity) => { void emit("agent_status", { id, activity }); });
     const toolsUsed = new Set<string>();
     let answer = "";
     const selection: RuntimeSelection | undefined = resolved.model || resolved.effort
@@ -829,7 +834,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
           if (event.type === "text") {
             answer = clip(answer + event.delta, 4 * ORCHESTRATOR_LIMITS.output);
             void emit("agent_delta", { id, text: scrub.scrub(event.delta) });
-          }
+          } else pulse("thinking");
         } else if (event.type === "activity" && !event.nativeEvent) {
           const name = scrub.scrub(event.name).slice(0, 160);
           const display = runtimeActivityDisplay({ name, status: scrub.scrub(event.status),
@@ -858,21 +863,27 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     if (insideDelegate()) throw new Error("Delegated tasks cannot delegate further.");
     if (closer.signal.aborted || options.signal.aborted || context.native?.signal?.aborted) throw new Error("The run has stopped.");
     const args = parseDelegateArgs(raw);
-    const links = linkedSignal([options.signal, closer.signal, context.signal, context.native?.signal]);
-    try {
-      links.signal.throwIfAborted();
-      await acquireSlot(links.signal);
-    } catch (error) {
-      links.dispose();
-      throw error;
+    if (running >= maxConcurrent && waiting.length >= MAX_QUEUED_DELEGATES) {
+      throw new Error(`${maxConcurrent} delegated tasks are running and ${MAX_QUEUED_DELEGATES} are waiting. Wait for one to finish, then delegate again.`);
     }
+    const subagentId = `delegate-${randomUUID()}`;
+    const handle = options.controls?.register(subagentId);
+    const run = linkedSignal([options.signal, closer.signal, context.signal, context.native?.signal]);
+    const links = linkedSignal([run.signal, handle?.signal]);
+    // The place in the queue is taken before the target is resolved, so calls start in the order they were made.
+    const leave = new AbortController();
+    const wait = linkedSignal([links.signal, leave.signal]);
+    const mustWait = running >= maxConcurrent;
+    const slot = acquireSlot(wait.signal);
+    slot.catch(() => undefined);
     try {
-      links.signal.throwIfAborted();
+      if (!mustWait) {
+        links.signal.throwIfAborted();
+        await slot;
+      }
       const resolved = await resolveTarget(args);
-      links.signal.throwIfAborted();
-      const subagentId = `delegate-${randomUUID()}`;
-      const started = Date.now();
-      const startedAt = new Date(started).toISOString();
+      if (!mustWait) links.signal.throwIfAborted();
+      let started = Date.now();
       const label = runtimeLabel(resolved.runtime);
       const modelLabel = resolved.modelName || resolved.model || label;
       const scrub = scrubber([]);
@@ -884,10 +895,18 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
         ...(resolved.effort ? { effort: resolved.effort } : {}) };
       const task = scrub.scrub(args.task);
       await emit("agent_started", { ...identity, task: task.slice(0, ORCHESTRATOR_LIMITS.task),
-        ...(task.length > ORCHESTRATOR_LIMITS.task ? { taskTruncated: true } : {}), status: "running", startedAt,
-        delegated: true, ...(context.callId ? { parentToolCallId: context.callId } : {}) });
+        ...(task.length > ORCHESTRATOR_LIMITS.task ? { taskTruncated: true } : {}), status: mustWait ? "queued" : "running",
+        startedAt: new Date(started).toISOString(), delegated: true, ...(handle ? { canStop: true } : {}),
+        ...(context.callId ? { parentToolCallId: context.callId } : {}) });
       let execution: Execution;
+      let neverStarted: unknown;
       try {
+        if (mustWait) {
+          try { await slot; }
+          catch (error) { neverStarted = error; throw error; }
+          started = Date.now();
+          await emit("agent_status", { id: subagentId, status: "running", activity: "starting", startedAt: new Date(started).toISOString() });
+        }
         execution = await delegateScope.run(subagentId, () => resolved.runtime === "penguin"
           ? executeNative(resolved, args, context, links.signal, emit, subagentId, `${name} (delegate)`)
           : executeExternal(resolved, args, links.signal, emit, subagentId, `${name} (delegate)`));
@@ -896,6 +915,10 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
         execution = { status: stopped ? "stopped" : "failed", output: "", toolsUsed: [], entries: [{ kind: "task", text: task }], truncated: false,
           error: stopped ? "Run stopped" : scrub.scrub(error instanceof Error ? error.message : String(error)) };
       }
+      // Stopped alone: the lead keeps working and learns why this result is missing.
+      const alone = execution.status === "stopped" && handle?.signal.aborted === true && !run.signal.aborted;
+      if (alone) execution.error = SUBAGENT_STOPPED;
+      const startedAt = new Date(started).toISOString();
       const finished = Date.now();
       const finishedAt = new Date(finished).toISOString();
       const output = execution.output.slice(0, ORCHESTRATOR_LIMITS.output);
@@ -918,12 +941,17 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
         ...(execution.turns !== undefined ? { turns: execution.turns } : {}), toolsUsed: execution.toolsUsed.slice(0, 20),
         durationMs: finished - started, hasTranscript, startedAt, finishedAt, delegated: true,
         ...(context.callId ? { parentToolCallId: context.callId } : {}) });
+      // A call that ended while it waited has no result to report, unless the user stopped just this one.
+      if (neverStarted && !alone) throw neverStarted;
       return { subagentId, name, status: execution.status, runtime: resolved.runtime, runtimeLabel: label, model: resolved.model ?? null,
         provider: identity.provider, output, ...(error ? { error } : {}), toolsUsed: execution.toolsUsed,
-        durationMs: finished - started, ...(execution.turns !== undefined ? { turns: execution.turns } : {}) };
+        durationMs: finished - started, ...(execution.turns !== undefined ? { turns: execution.turns } : {}),
+        ...(alone ? { note: SUBAGENT_STOPPED_NOTE } : {}) };
     } finally {
-      releaseSlot();
-      links.dispose();
+      leave.abort();
+      await slot.then(releaseSlot, () => undefined);
+      handle?.dispose();
+      for (const signals of [wait, links, run]) signals.dispose();
     }
   }
 

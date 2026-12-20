@@ -1,6 +1,6 @@
-import { activityDisclosures, appendActivity, helperMetadata, helperTarget, sourceLink } from "./chat-activity.js";
+import { activityDisclosures, appendActivity, helperActivity, helperMetadata, helperState, helperTarget, sourceLink } from "./chat-activity.js";
 
-function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActivity, reasoningBlock }) {
+function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActivity, reasoningBlock, serverNow, stopHelper }) {
   const dialog = $("subagent-chat");
   const body = $("subagent-entries");
   let selected, frame;
@@ -24,7 +24,19 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
       fallback?.focus();
     }
   }
-  dialog.querySelector("button").onclick = close;
+  $("subagent-back").onclick = close;
+  $("subagent-stop").onclick = () => { if (selected) stopHelper(selected.id); };
+  // Also runs once a second, so the last activity never goes stale.
+  function renderStatus(agent) {
+    const label = [helperState(agent), helperActivity(agent, serverNow())].filter(Boolean).join(" · ");
+    if ($("subagent-status").textContent !== label) $("subagent-status").textContent = label;
+    $("subagent-status").dataset.status = agent.status;
+    const stop = $("subagent-stop");
+    const focused = document.activeElement === stop;
+    stop.hidden = agent.status !== "running" || !agent.canStop;
+    stop.disabled = agent.state === "stopping";
+    if (focused && (stop.hidden || stop.disabled)) $("subagent-back").focus();
+  }
   dialog.oncancel = event => { event.preventDefault(); close(); };
 
   function renderCollapsible(label, text, contentNode, key, extraClass) {
@@ -42,6 +54,7 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
 
   function render(agent) {
     const running = agent.status === "running";
+    renderStatus(agent);
     const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
     // Only reparse the streaming reply while the surrounding entries stay unchanged.
     const last = agent.entries?.at(-1);
@@ -52,8 +65,6 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
     }
     const restore = activityDisclosures(body);
     $("subagent-name").textContent = agent.name;
-    $("subagent-status").textContent = agent.status;
-    $("subagent-status").dataset.status = agent.status;
     $("subagent-meta").replaceChildren(...helperMetadata(el, agent, formatDuration));
     body.replaceChildren();
     if (agent.error) body.append(el("p", agent.error, "danger"));
@@ -116,6 +127,10 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
   }
   return {
     update,
+    tick(agents) {
+      const agent = selected && agents.get(selected.id);
+      if (agent?.status === "running") renderStatus(agent);
+    },
     open(session, id, agents) {
       selected = { session, id };
       center();
@@ -127,7 +142,7 @@ function subagentChat({ $, el, icon, request, formatDuration, markdown, toolActi
 }
 
 export function mountActivityPanel(options) {
-  const { $, el, button, icon, request, reveal, closeDetails } = options;
+  const { $, el, button, icon, request, reveal, closeDetails, serverNow } = options;
   const chat = subagentChat(options);
   const panel = $("activity-panel");
   const toggle = $("activity-toggle");
@@ -235,6 +250,16 @@ export function mountActivityPanel(options) {
       return link;
     }));
   }
+  const rowStatus = agent => [helperState(agent), helperActivity(agent, serverNow())].filter(Boolean).join(" · ");
+  function tick() {
+    if (!current) return;
+    chat.tick(current.agents);
+    for (const row of helpers.children) {
+      const agent = current.agents.get(row.dataset.id);
+      const status = row.querySelector(".helper-status");
+      if (agent && status.textContent !== rowStatus(agent)) status.textContent = rowStatus(agent);
+    }
+  }
   function sync(id, activity, force = false) {
     if (owner === id && current === activity && !force) return;
     if (owner !== id) {
@@ -264,7 +289,7 @@ export function mountActivityPanel(options) {
         chat.open(id, agent.id, agents);
       }, "quiet-button");
       row.dataset.id = agent.id;
-      const status = el("small", agent.status, "helper-status");
+      const status = el("small", rowStatus(agent), "helper-status");
       status.dataset.status = agent.status;
       row.append(el("strong", agent.name), status);
       const target = helperTarget(el, agent);
@@ -293,7 +318,11 @@ export function mountActivityPanel(options) {
       chat.open(owner, targetId, current.agents);
       return true;
     },
-    progress: chat.update,
+    tick,
+    progress(agents) {
+      void chat.update(agents);
+      tick();
+    },
     context(usage) {
       context.hidden = !usage;
       if (usage) {

@@ -6,6 +6,7 @@ export type UiEventType =
   | "tool_error"
   | "agent_thought"
   | "agent_started"
+  | "agent_status"
   | "agent_event"
   | "agent_delta"
   | "agent_finished"

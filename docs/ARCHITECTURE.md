@@ -336,6 +336,7 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/desktop/theme.ts` | Theme schema, color resolution and contrast audit, shared by server and renderer |
 | `src/desktop/catalog.ts` | Theme storage, the bundled local catalog and their routes |
 | `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
+| `src/dictation/` | Voice input: verified model download and the local speech process ([Voice input](VOICE_INPUT.md)) |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
 

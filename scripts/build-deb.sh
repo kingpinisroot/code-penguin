@@ -21,12 +21,19 @@ install -m 644 electron.mjs preload.cjs "$app/resources/app/"
 install -m 644 dist/penguin.mjs "$app/resources/app/dist/"
 install -m 755 bin/penguin.js "$app/resources/app/bin/"
 install -d "$app/resources/app/dist/desktop"
-install -m 644 dist/desktop/{server.mjs,app.mjs,index.html,style.css,256.png,brave.svg,geist.woff2,geist-mono.woff2} \
+install -m 644 dist/desktop/{server.mjs,app.mjs,dictation-worker.mjs,dictation-recorder.mjs,index.html,style.css,256.png,brave.svg,geist.woff2,geist-mono.woff2} \
   "$app/resources/app/dist/desktop/"
 for logos in provider-logos plugin-logos; do
   install -d "$app/resources/app/dist/desktop/$logos"
   install -m 644 "dist/desktop/$logos/"*.svg "$app/resources/app/dist/desktop/$logos/"
 done
+# Speech recognition loads native libraries, so its packages ship unbundled.
+for package in transcribe-cpp @transcribe-cpp/linux-x64-cpu-vulkan koffi @koromix/koffi-linux-x64; do
+  install -d "$app/resources/app/node_modules/$package"
+  cp -a "node_modules/$package/." "$app/resources/app/node_modules/$package/"
+done
+rm -rf -- "$app/resources/app/node_modules/koffi/"{vendor,doc,CHANGELOG.md} "$app/resources/app/node_modules/transcribe-cpp/scripts"
+chmod -R u=rwX,go=rX "$app/resources/app/node_modules"
 tar -xzf dist/code-penguin-tui-linux-x64.tar.gz -C "$app/resources/app" tui
 find "$app/resources/app/dist" -name '*.map' -delete
 for size in 16 32 48 64 128 256; do
@@ -38,6 +45,10 @@ install -m 644 node_modules/@fontsource-variable/geist-mono/LICENSE "$stage/usr/
 install -m 644 docs/tabler-icons-LICENSE "$stage/usr/share/doc/code-penguin/tabler-icons-license"
 install -m 644 node_modules/marked/LICENSE "$stage/usr/share/doc/code-penguin/marked-license"
 install -m 644 node_modules/highlight.js/LICENSE "$stage/usr/share/doc/code-penguin/highlight-license"
+install -m 644 node_modules/transcribe-cpp/LICENSE "$stage/usr/share/doc/code-penguin/transcribe-cpp-license"
+install -m 644 node_modules/koffi/LICENSE.txt "$stage/usr/share/doc/code-penguin/koffi-license"
+install -d "$stage/usr/share/doc/code-penguin/transcribe-cpp-native"
+install -m 644 node_modules/@transcribe-cpp/linux-x64-cpu-vulkan/licenses/* "$stage/usr/share/doc/code-penguin/transcribe-cpp-native/"
 printf '{"name":"code-penguin","version":"%s","type":"module","main":"electron.mjs"}\n' "$version" > "$app/resources/app/package.json"
 cat > "$stage/usr/bin/code-penguin-desktop" <<'LAUNCHER'
 #!/bin/sh
@@ -76,8 +87,8 @@ Priority: optional
 Architecture: amd64
 Maintainer: Code Penguin contributors
 Installed-Size: $size
-Depends: libasound2t64 | libasound2, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatspi2.0-0t64 | libatspi2.0-0, libc6, libcairo2, libcups2t64 | libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libnspr4, libnss3, libpango-1.0-0, libudev1, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2
-Recommends: bubblewrap (>= 0.8), gnome-keyring, libsecret-1-0
+Depends: libasound2t64 | libasound2, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatspi2.0-0t64 | libatspi2.0-0, libc6, libcairo2, libcups2t64 | libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libnspr4, libnss3, libpango-1.0-0, libudev1, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2, libstdc++6
+Recommends: libvulkan1, bubblewrap (>= 0.8), gnome-keyring, libsecret-1-0
 Description: Code Penguin AI coding workspace
  Chat with coding agents, review workspace actions and connect MCP servers.
  The Electron runtime and Code Penguin agent harness are bundled.

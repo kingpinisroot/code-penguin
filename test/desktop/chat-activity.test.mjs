@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activityDisclosures, activityTitle, conversationActivity, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
+import { activityDisclosures, activityTitle, conversationActivity, helperState, helperStatus, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
 
 test("activity headings keep the first occurrence of each phrase", () => {
   assert.equal(activityTitle(["command", "web", "command", "mcp", "other"]), "Ran commands, searched the web, used tools");
@@ -113,4 +113,30 @@ test("activity disclosures restore open state, focus and running timers per turn
     if (previous === undefined) delete globalThis.document;
     else globalThis.document = previous;
   }
+});
+
+test("a working subagent reports its state, its tool and when it last moved", () => {
+  const { agents, receive } = conversationActivity();
+  const line = now => helperStatus([...agents.values()], now);
+  receive("agent_started", { id: "a", name: "explore", task: "Look", status: "queued", canStop: true }, 1000);
+  assert.deepEqual([line(60_000), agents.get("a").canStop], ["Subagent queued", true]);
+  receive("agent_status", { id: "a", status: "running", activity: "starting" }, 2000);
+  receive("agent_event", { id: "a", event: { type: "tool_start", data: { id: "t", name: "mcp__exa__search", display: {} } } }, 3000);
+  assert.equal(line(15_000), "Subagent working · exa / search · 12s ago");
+  receive("agent_status", { id: "a", status: "waiting_approval" }, 4000);
+  assert.equal(line(90_000), "Subagent waiting for approval");
+  receive("agent_status", { id: "a", status: "running" }, 5000);
+  receive("agent_event", { id: "a", event: { type: "tool_end", data: { id: "t", name: "mcp__exa__search", display: {} } } }, 6000);
+  assert.equal(line(7000), "Subagent working · thinking · just now");
+
+  receive("agent_started", { id: "b", name: "review", task: "Check", status: "running" }, 7000);
+  receive("agent_delta", { id: "b", text: "Hi" }, 8000);
+  assert.equal(line(130_000), "2 subagents working · writing · 2m ago");
+  receive("agent_status", { id: "a", status: "stopping" }, 9000);
+  receive("agent_status", { id: "a", status: "running" }, 9500);
+  assert.equal(helperState(agents.get("a")), "stopping", "nothing but the end follows a stop");
+  receive("agent_finished", { id: "b", status: "completed" }, 10_000);
+  assert.equal(line(10_000), "Subagent stopping");
+  receive("agent_finished", { id: "a", status: "stopped", error: "The user stopped this subagent before it finished." }, 11_000);
+  assert.deepEqual([line(11_000), helperState(agents.get("a"))], ["", "stopped"]);
 });
