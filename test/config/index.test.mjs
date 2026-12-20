@@ -22,6 +22,8 @@ import {
   setProjectTrust,
   trustFromEnvironment,
 } from "../../src/config/index.ts";
+import { resolveProvider } from "../../src/llm/provider.ts";
+import "../../src/llm/registry.ts";
 
 const tmpDirs = [];
 function tmpDir(prefix = "penguin-config-test-") {
@@ -125,6 +127,41 @@ test("loadConfig CLI overrides win over files", async () => {
   });
   assert.equal(config.model.name, "cli-model");
   assert.equal(config.model.provider, "deepseek");
+});
+
+test("the default endpoint and model only apply to the default provider", async () => {
+  const home = tmpDir();
+  await fs.mkdir(home, { recursive: true });
+  const load = async (model, options = {}) => {
+    await fs.writeFile(path.join(home, "penguin.json"), JSON.stringify({ model, profiles: {
+      claude: { model: { provider: "anthropic" } }, deepseek: { model: { provider: "deepseek" } } } }));
+    const { model: { provider, baseUrl, name, apiKeyEnv } } = await loadConfig({ penguinHome: home, env: {}, ...options });
+    return [provider, baseUrl, name, apiKeyEnv];
+  };
+  const [url, name, key] = ["https://api.deepseek.com/v1", "deepseek-chat", "PENGUIN_API_KEY"];
+  for (const provider of ["openai", "anthropic", "ollama", "openai-compatible"]) {
+    assert.deepEqual(await load({ provider }), [provider, undefined, undefined, key]);
+  }
+  // The same holds for a provider chosen by a profile, the environment or an override, and for switching back.
+  assert.deepEqual(await load(undefined, { profile: "claude" }), ["anthropic", undefined, undefined, key]);
+  assert.deepEqual(await load(undefined, { env: { PENGUIN_MODEL__PROVIDER: "openai" } }), ["openai", undefined, undefined, key]);
+  assert.deepEqual(await load(undefined, { overrides: { model: { provider: "openai" } } }), ["openai", undefined, undefined, key]);
+  assert.deepEqual(await load({ provider: "openai" }, { profile: "deepseek" }), ["deepseek", url, name, key]);
+  // Configured values always stay, whichever layer they come from.
+  assert.deepEqual(await load({ provider: "openai", name: "gpt-x" }), ["openai", undefined, "gpt-x", key]);
+  assert.deepEqual(await load({ baseUrl: "https://gateway.test", name: "claude-x", apiKeyEnv: "GATEWAY_KEY" }, { profile: "claude" }),
+    ["anthropic", "https://gateway.test", "claude-x", "GATEWAY_KEY"]);
+  assert.deepEqual(await load({ provider: "openai-compatible", baseUrl: url }), ["openai-compatible", url, name, key]);
+  assert.deepEqual(await load({ provider: "deepseek", name: "deepseek-reasoner" }), ["deepseek", url, "deepseek-reasoner", key]);
+  assert.deepEqual(await load({ baseUrl: "http://127.0.0.1:9/v1" }), ["deepseek", "http://127.0.0.1:9/v1", name, key]);
+
+  // The provider then resolves its own endpoint and model.
+  for (const [provider, baseUrl, model] of [["openai", "https://api.openai.com/v1", "gpt-4o-mini"],
+    ["anthropic", "https://api.anthropic.com", "claude-sonnet-4-5"]]) {
+    await load({ provider });
+    const resolved = await resolveProvider((await loadConfig({ penguinHome: home, env: {} })).model, { PENGUIN_API_KEY: "fixture" });
+    assert.deepEqual([resolved.baseUrl, resolved.model], [baseUrl, model]);
+  }
 });
 
 test("getConfigValue / setConfigValue dotted paths", () => {

@@ -788,7 +788,8 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     path.join(effectiveEnv.HOME || homedir(), ".penguin");
   const userConfigFile = path.join(home, PENGUIN_CONFIG_FILE_NAME);
 
-  let merged: PenguinConfig = { ...DEFAULT_CONFIG };
+  const { baseUrl: defaultBaseUrl, name: defaultName, ...defaultModel } = DEFAULT_CONFIG.model!;
+  let merged: PenguinConfig = { ...DEFAULT_CONFIG, model: defaultModel };
 
   // 1. defaults (already in merged)
   // 2. user config
@@ -853,6 +854,13 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   // 5. explicit CLI overrides (win)
   if (overrides) {
     merged = deepMerge(merged, overrides);
+  }
+
+  // The default endpoint and model belong to the default provider. Another
+  // provider keeps what was configured and otherwise uses its own defaults.
+  const { model } = merged;
+  if (model && (model.provider === defaultModel.provider || model.baseUrl === defaultBaseUrl)) {
+    merged = { ...merged, model: { ...model, baseUrl: model.baseUrl ?? defaultBaseUrl, name: model.name ?? defaultName } };
   }
 
   validateConfig(merged, "merged config");

@@ -38,8 +38,12 @@ const DEEPSEEK_REASONING: ReasoningOptions = { control: "reasoning_effort", leve
  */
 export function documentedReasoning(baseUrl: string, model: string): ReasoningOptions | undefined {
   let host: string;
-  try { host = new URL(baseUrl).hostname; } catch { return undefined; }
-  if (host === "api.deepseek.com") return DEEPSEEK_REASONING;
+  let pathname: string;
+  try { ({ hostname: host, pathname } = new URL(baseUrl)); } catch { return undefined; }
+  if (host === "api.deepseek.com") {
+    return /^\/anthropic(?:\/|$)/.test(pathname)
+      ? { control: "output_config.effort", levels: ["low", "high", "max"], reasoningSupported: true } : DEEPSEEK_REASONING;
+  }
   // Savant always reasons: `none` is refused with a 400.
   if (host === "api.subq.ai" && /^subq-savant(?:-|$)/.test(model)) {
     return { control: "reasoning_effort", levels: ["low", "high", "max"], reasoningSupported: true };
