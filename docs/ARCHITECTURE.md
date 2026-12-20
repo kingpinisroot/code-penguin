@@ -393,7 +393,8 @@ Desktop profiles store the endpoint and manually editable model IDs. Saving
 does not contact the endpoint. **Refresh model list** can append discovered
 models to the saved list. OpenAI-compatible endpoints use their `/models`
 route. Code Penguin uses the Anthropic Messages adapter for the official API
-and for explicit `/messages` endpoints. Discovery uses the configured credential
+for explicit `/messages` endpoints, and for DeepSeek's
+`https://api.deepseek.com/anthropic`. Discovery uses the configured credential
 and follows pagination for Anthropic. Both adapters reject redirects.
 
 Desktop migration preserves saved profile IDs and encrypted keys. Older
@@ -416,6 +417,13 @@ tools only after receiving a complete turn and coalesces identical tool IDs
 within that turn. It rejects conflicting duplicate IDs. Switching providers does
 not rerun a completed tool turn. Partial output can still fail, and distinct
 tool IDs can represent separate requests for the same operation.
+
+Environment keys that the configuration does not name are limited by endpoint.
+`OPENAI_API_KEY`, `DEEPSEEK_API_KEY` and `ANTHROPIC_API_KEY` go only to their
+own vendor's host, or to a loopback server when that vendor's provider is
+selected. `OPENAI_BASE_URL` is paired with `OPENAI_API_KEY`. Every other custom
+endpoint gets `PENGUIN_API_KEY` or no key; set `model.apiKeyEnv` to send a
+different one.
 
 ### Model settings
 
@@ -517,10 +525,25 @@ launcher and cancellation policy as user hooks. Claude Code directories with
 `.claude-plugin/plugin.json` can contribute Markdown skills, commands and
 agents through the conventional `skills/`, `commands/` and `agents/` paths.
 These contributions become available after permission grants and enablement.
-Namespaced commands use `/plugin:command`. Foreign executable hooks, MCP
-declarations, custom manifest component paths, script interpolation, and
-marketplace installation are outside the adapter. Use the native MCP settings
-for supported stdio and HTTP servers. [Claude Code plugin structure](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/plugin-dev/skills/plugin-structure/SKILL.md)
+Namespaced commands use `/plugin:command`. The catalog also supports
+OpenAI plugins with portable `plugin.json` or `.codex-plugin/plugin.json`.
+For portable packages, an inline `extensions["com.openai"]` replaces the
+Codex overlay. The importer reads skills and supported MCP definitions.
+It reports skipped components such as ChatGPT apps and OpenAI hooks.
+The catalog is curated from repositories. It does not call the experimental
+Codex marketplace API. Installations start disabled with no grants.
+
+Plugin MCP supports stdio and Streamable HTTP. Legacy SSE is reported as
+unsupported. Configure servers requiring OAuth separately in MCP settings.
+Reinstall a previously imported plugin to pick up executable permissions.
+
+A session uses a JSONL file and an optional rebuildable metadata index.
+A single event is appended under the session lock. Edits and batch writes
+replace the active log atomically. At 10,000 lines or 25 MiB, the writer
+can move older events into up to 16 immutable files in `<id>.history/`.
+After that, the existing per-file limits and reasoning pruning apply.
+Read sessions with `loadSession` or `readSessionHeader` to include history
+and current metadata. Keep the whole sessions directory together for backup.
 
 Subagents inherit the active sandbox, cancellation signal, approval callback,
 and parent tool limits. Their definitions can narrow permission mode and
