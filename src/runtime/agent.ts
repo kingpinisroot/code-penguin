@@ -118,7 +118,8 @@ export interface RuntimeOrchestratorMcp {
 /** Desktop tools (artifacts, memory drafts) served beside delegation; see DESKTOP_TOOL_NAMES. */
 export interface RuntimeToolset {
   readonly specs: readonly ToolSpec[];
-  call(name: string, args: Record<string, unknown>, callId?: string): Promise<unknown>;
+  /** `signal` stops this call only, for example when the MCP client disconnects. */
+  call(name: string, args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<unknown>;
 }
 
 /**

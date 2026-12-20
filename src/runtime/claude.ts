@@ -20,7 +20,7 @@ import { defineRuntime, type RuntimeModel, type RuntimeOrchestratorMcp, type Run
 import { inside } from "./acp.js";
 import { ClaudeControlError, claudeTransport, type ClaudeTransport } from "./claude-protocol.js";
 import { CLAUDE_SIGN_IN, claudeStream, claudeTerminal } from "./claude-stream.js";
-import { isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
+import { isRunTool, ORCHESTRATOR_MCP_NAME, orchestratorHint } from "./orchestrator-tools.js";
 import { array, object, runtimeAbort, runtimeExecutable, string, type RpcObject } from "./rpc.js";
 
 export const CLAUDE_MODEL_PROBE = Object.freeze({ timeoutMs: 20_000, cacheMs: 60_000, maxEntries: 32 });
@@ -34,14 +34,23 @@ const READ_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "NotebookRead", "TodoW
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const PATH_FIELDS = ["file_path", "path", "notebook_path", "cwd"] as const;
 
-/** CLI flags for the permission policy. */
-export function claudePermissionArgs(policy: RuntimePolicy): string[] {
+/**
+ * CLI flags for the permission policy. `penguinShell`: commands go through
+ * Penguin's sandboxed shell tool, so Claude Code's own Bash, which runs without
+ * an OS sandbox, is turned off.
+ */
+export function claudePermissionArgs(policy: RuntimePolicy, penguinShell = false): string[] {
   if (policy === "full-access") return ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"];
   // Reads inside the working directory need no prompt in either mode. Everything
   // else asks Penguin, which checks paths and the policy (claudePermission).
   return policy === "read-only"
     ? ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]
-    : ["--permission-mode", "default", "--permission-prompt-tool", "stdio"];
+    : ["--permission-mode", "default", ...(penguinShell ? ["--disallowedTools", "Bash"] : []), "--permission-prompt-tool", "stdio"];
+}
+
+/** Whether the turn's orchestrator server offers Penguin's sandboxed shell. */
+export function offersPenguinShell(orchestrator: RuntimeOrchestratorMcp | undefined): boolean {
+  return claudeOrchestratorTools(orchestrator).includes(`mcp__${ORCHESTRATOR_MCP_NAME}__shell`);
 }
 
 /** Claude Code's names for the delegation tools of a turn's orchestrator server. */
@@ -63,7 +72,7 @@ export function claudeArgs(turn: Pick<RuntimeTurn, "policy" | "selection" | "orc
     ...(session.resume ? ["--resume", session.id] : ["--session-id", session.id]),
     ...(model && model !== "default" ? ["--model", model] : []),
     ...(effort && effort !== "default" ? ["--effort", effort] : []),
-    ...claudePermissionArgs(turn.policy),
+    ...claudePermissionArgs(turn.policy, offersPenguinShell(turn.orchestratorMcp)),
     ...(mcpConfig && allowedOrchestratorTools.length
       ? ["--mcp-config", mcpConfig, "--allowedTools", allowedOrchestratorTools.join(",")] : [])];
 }
@@ -139,6 +148,9 @@ export async function claudePermission(turn: Pick<RuntimeTurn, "cwd" | "policy" 
   }
   if (EDIT_TOOLS.has(name)) return paths.length ? allow : deny("Penguin could not verify the file this tool changes.");
   if (READ_TOOLS.has(name)) return allow;
+  if (name === "Bash" && offersPenguinShell(turn.orchestratorMcp)) {
+    return deny("Your built-in shell is off in this session. Run the command with the penguin_orchestrator shell tool.");
+  }
   if (name === "Bash") return ask("Allow this shell command once? A shell command is not limited to the workspace.");
   return ask("Allow this operation once?");
 }
@@ -220,7 +232,7 @@ async function userMessage(turn: RuntimeTurn) {
   const content: RpcObject[] = [{ type: "text", text: turn.prompt }];
   for (const skill of turn.skills ?? []) content.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}` });
   if (turn.preferences) content.push({ type: "text", text: turn.preferences });
-  if (turn.orchestratorMcp) content.push({ type: "text", text: ORCHESTRATOR_HINT });
+  if (turn.orchestratorMcp) content.push({ type: "text", text: orchestratorHint(turn.orchestratorMcp.toolNames) });
   let bytesLeft = 20 * 1024 * 1024;
   for (const attachment of turn.attachments) {
     const image = await readAttachedImage(attachment, bytesLeft);

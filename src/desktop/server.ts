@@ -13,7 +13,7 @@ import type { PermissionRule } from "../permissions/index.js";
 import { priceFor } from "../usage/cost.js";
 import { handleStdioMcpProxyRequest, MAX_PROXIED_STDIO_PER_RUN, STDIO_MCP_PROXY_PREFIX, StdioMcpProxyRegistry,
   type StdioMcpProxyRegistration } from "./stdio-mcp-proxy.js";
-import { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
+import { isReservedOrchestratorName, PENGUIN_SHELL_RUNTIMES, SHELL_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
 import { delegateMcpLoader } from "./delegate-mcp.js";
 import { EXTERNAL_RUNTIME_IDS, type RuntimeMcpHttpServer, type RuntimeOrchestratorMcp } from "../runtime/agent.js";
 import { runtimeExecutable } from "../runtime/rpc.js";
@@ -89,7 +89,7 @@ import { handleHookRoute, hookItems, hookSummary } from "./hooks-api.js";
 export { updateGlobalHooks } from "./hooks-api.js";
 import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
-import { desktopTools, externalDesktopTools, type DesktopToolBinding } from "./agent-tools.js";
+import { desktopTools, externalDesktopTools, externalShellTools, type DesktopToolBinding, type ExternalShell } from "./agent-tools.js";
 import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
 import type { ShadowedSkill } from "../skills/codex.js";
 import { isPermissionPreset, isShellMode, PERMISSION_PRESETS, requiresFullAccessConfirmation, resolveEffectiveAccess,
@@ -4247,6 +4247,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           return true;
         } catch { return false; }
       };
+      // Claude Code and OpenCode have no working OS sandbox of their own here, and Antigravity asks for
+      // every command: in a chat and in its delegates their shell is replaced by Penguin's, which runs
+      // in the same sandbox as a Penguin run. Without a fully enforced sandbox they keep their own
+      // shell, which asks for every command.
+      const penguinShellFor = async (runtimeId: string, approveShell: ExternalShell["approve"]): Promise<ExternalShell | undefined> => {
+        if (!PENGUIN_SHELL_RUNTIMES.has(runtimeId) || policy === "full-access") return undefined;
+        const shellSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only", "workspace-write");
+        // A workspace a Penguin run could not use (such as the home folder) keeps the runtime's own shell too.
+        if (shellSandbox.enforcement().status !== "full" ||
+          !await shellSandbox.validateWorkspace().then(() => true, () => false)) return undefined;
+        return { workspace: runWorkspace, sandbox: shellSandbox, approve: approveShell,
+          // The explicit presets never prompt: the sandbox is the boundary (resolvePermissionPreset).
+          prompts: permissionPreset !== "read-only" && permissionPreset !== "workspace-write" && approval !== "bypass" };
+      };
+      const shellPermissions = () => new PermissionEngine((config.permissions?.rules ?? []) as PermissionRule[],
+        config.permissions?.default ?? "ask", process.env);
       // Cross-runtime delegation (src/desktop/orchestrator.ts): chat runs only,
       // one level deep. Delegates inherit this run's policy and approvals.
       if (isChatRun) {
@@ -4282,6 +4298,16 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             return { servers: [...shared.shared, ...proxied.servers], secrets: [...shared.secrets, ...proxied.secrets],
               cleanup: proxied.cleanup };
           },
+          // A delegate's shell is served on its own token, without delegation (OrchestratorEndpoint).
+          penguinShell: async (item, signal, approveDelegate) => {
+            const shell = await penguinShellFor(item.id, approveDelegate);
+            if (!shell) return undefined;
+            const registration = orchestrators.register({ tools: externalShellTools(shell, shellPermissions(), signal),
+              addSecrets: (secrets) => orchestrator?.addSecrets(secrets), scrub: (value) => orchestrator?.scrub(value) ?? value }, signal);
+            runSecrets.push(registration.token, `Bearer ${registration.token}`);
+            return { revoke: registration.revoke, mcp: { name: ORCHESTRATOR_MCP_NAME, url: `http://${host}${ORCHESTRATOR_MCP_PATH}`,
+              token: registration.token, toolNames: [SHELL_TOOL_SPEC.name] } };
+          },
           nativeSecurity, controls: active.subagents.controls,
           maxConcurrent: runSettings.agent.maxConcurrentDelegates,
           context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
@@ -4307,8 +4333,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       };
       const hostTools = isChatRun && runtime.id === defaultRuntime.id ? desktopTools({ ...toolBinding, orchestrator }) : undefined;
       if (orchestrator && runtime.id !== defaultRuntime.id) {
-        orchestrator.attachTools?.(externalDesktopTools(toolBinding, new PermissionEngine((config.permissions?.rules ?? []) as PermissionRule[],
-          config.permissions?.default ?? "ask", process.env), abort.signal));
+        orchestrator.attachTools?.(externalDesktopTools(toolBinding, shellPermissions(), abort.signal,
+          await penguinShellFor(runtime.id, approve)));
       }
       // Vendor runtimes that reach tools over MCP get a loopback server with a
       // bearer token for this run only; Codex receives dynamic tools instead.

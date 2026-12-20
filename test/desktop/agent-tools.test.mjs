@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { desktopTools, externalDesktopTools } from "../../src/desktop/agent-tools.ts";
+import { desktopTools, externalDesktopTools, externalShellTools } from "../../src/desktop/agent-tools.ts";
 import { ArtifactStore } from "../../src/desktop/artifacts.ts";
 import { MemoryDraftStore } from "../../src/desktop/memory-drafts.ts";
 import { PermissionEngine } from "../../src/permissions/engine.ts";
+import { SandboxManager } from "../../src/sandbox/manager.ts";
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "penguin-desktop-tools-")));
@@ -125,4 +126,56 @@ test("external conversation search requires a scope and never bypasses ask or de
     assert.ok(!tools.specs.some(spec => spec.name === "conversationSearch"));
     await assert.rejects(tools.call("conversationSearch", { query: "test" }), /permission rule/);
   }
+});
+
+test("external shell runs in Penguin's sandbox, hides other folders and keeps the command rules", async (t) => {
+  const { root, workspace, binding } = await fixture(t);
+  const probe = await new SandboxManager("workspace-write", [], workspace).diagnose();
+  if (probe.status !== "available") return t.skip(`Bubblewrap unavailable: ${probe.detail}`);
+  await mkdir(join(root, "neighbour"));
+  await writeFile(join(root, "neighbour", "solution.txt"), "NEIGHBOUR-SECRET");
+  const signal = new AbortController().signal;
+  const asked = [];
+  const shellFor = (mode, prompts = false) => ({ workspace, sandbox: new SandboxManager(mode, [], workspace), prompts,
+    approve: async (request) => { asked.push(request.args.command); return false; } });
+
+  const tools = externalDesktopTools(binding, new PermissionEngine([], "ask"), signal, shellFor("workspace-write"));
+  assert.ok(tools.specs.some(({ name }) => name === "shell"));
+  const written = await tools.call("shell", { command: "echo inside > made.txt && cat made.txt" });
+  assert.equal(written.exitCode, 0);
+  assert.equal(written.stdout.trim(), "inside");
+  assert.equal(await readFile(join(workspace, "made.txt"), "utf8"), "inside\n");
+  const peek = await tools.call("shell", { command: `cat ${join(root, "neighbour", "solution.txt")}; cat ../neighbour/solution.txt; ls ..` });
+  assert.doesNotMatch(peek.stdout + peek.stderr, /NEIGHBOUR-SECRET/);
+  assert.doesNotMatch(peek.stdout, /neighbour/, "the parent folder's entries are not visible");
+  await tools.call("shell", { command: `echo x > ${join(root, "neighbour", "planted.txt")}` });
+  await assert.rejects(readFile(join(root, "neighbour", "planted.txt")), { code: "ENOENT" });
+  await assert.rejects(tools.call("shell", { command: "rm -rf /" }), /dangerous-command check/);
+  await assert.rejects(tools.call("shell", {}), /non-empty string/);
+  assert.deepEqual(asked, [], "the explicit presets never prompt");
+
+  // An ask rule prompts only when the run's approval mode prompts.
+  const rules = new PermissionEngine([{ tool: "bash", pattern: "echo.*", decision: "ask" }], "ask");
+  await assert.rejects(externalDesktopTools(binding, rules, signal, shellFor("workspace-write", true)).call("shell", { command: "echo hi" }),
+    /declined/);
+  assert.deepEqual(asked, ["echo hi"]);
+  assert.equal((await externalDesktopTools(binding, rules, signal, shellFor("workspace-write")).call("shell", { command: "echo hi" })).exitCode, 0);
+
+  // Read Only: commands run, but nothing can be written.
+  const readOnly = externalDesktopTools(binding, new PermissionEngine([], "ask"), signal, shellFor("read-only"));
+  assert.equal((await readOnly.call("shell", { command: "cat made.txt" })).stdout.trim(), "inside");
+  assert.notEqual((await readOnly.call("shell", { command: "echo no > other.txt" })).exitCode, 0);
+  await assert.rejects(readFile(join(workspace, "other.txt")), { code: "ENOENT" });
+
+  // Without a shell the tool is neither offered nor callable.
+  const none = externalDesktopTools(binding, new PermissionEngine([], "ask"), signal);
+  assert.ok(!none.specs.some(({ name }) => name === "shell"));
+  await assert.rejects(none.call("shell", { command: "echo hi" }), /Unknown tool: shell/);
+
+  // A delegate gets the same shell and no other desktop tool.
+  const delegate = externalShellTools(shellFor("workspace-write"), new PermissionEngine([], "ask"), signal);
+  assert.deepEqual(delegate.specs.map(({ name }) => name), ["shell"]);
+  assert.equal((await delegate.call("shell", { command: "cat made.txt" })).stdout.trim(), "inside");
+  await assert.rejects(delegate.call("shell", { command: "rm -rf /" }), /dangerous-command check/);
+  await assert.rejects(delegate.call("artifactWrite", { title: "T", content: "C" }), /Unknown tool: artifactWrite/);
 });

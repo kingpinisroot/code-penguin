@@ -18,6 +18,19 @@ const PERMISSION_KEYS = ["*", "read", "edit", "write", "patch", "apply_patch", "
   "bash", "shell", "task", "subagent", "webfetch", "websearch", "codesearch", "external_directory", "todowrite",
   "todoread", "skill", "lsp", "doom_loop", "question"];
 const OPENCODE_ASK_PERMISSION = Object.freeze(Object.fromEntries(PERMISSION_KEYS.map((key) => [key, "ask"])));
+/** OpenCode's own shell runs without an OS sandbox; with Penguin's shell available it is denied outright. */
+const OPENCODE_SHELL_KEYS = ["bash", "shell"];
+/**
+ * Code Mode (`execute`) runs model-written scripts that call any tool and
+ * OpenCode's own API, which no path check can confine. Denying it turns Code
+ * Mode off, so MCP tools, Penguin's included, are offered as direct tools.
+ */
+const OPENCODE_DENIED_KEYS = ["execute"];
+
+function opencodePermission(penguinShell: boolean): Readonly<Record<string, string>> {
+  const denied = [...OPENCODE_DENIED_KEYS, ...(penguinShell ? OPENCODE_SHELL_KEYS : [])];
+  return Object.freeze({ ...OPENCODE_ASK_PERMISSION, ...Object.fromEntries(denied.map((key) => [key, "deny"])) });
+}
 /** Built-in agents whose own permission blocks could otherwise relax the global setting. */
 const AGENTS = ["build", "plan", "general", "explore"];
 
@@ -25,7 +38,8 @@ const AGENTS = ["build", "plan", "general", "explore"];
  * The OPENCODE_CONFIG_CONTENT a restricted session runs with: the user's own
  * inline configuration, if any, with every permission forced to "ask".
  */
-export function opencodeConfigContent(policy: RuntimePolicy, existing = process.env.OPENCODE_CONFIG_CONTENT): string | undefined {
+export function opencodeConfigContent(policy: RuntimePolicy, existing = process.env.OPENCODE_CONFIG_CONTENT,
+  penguinShell = false): string | undefined {
   if (policy === "full-access") return undefined;
   let base: Record<string, unknown> = {};
   try {
@@ -34,15 +48,16 @@ export function opencodeConfigContent(policy: RuntimePolicy, existing = process.
   } catch { /* An unreadable inline configuration is replaced. */ }
   const agents = base.agent && typeof base.agent === "object" && !Array.isArray(base.agent) ? base.agent as Record<string, unknown> : {};
   const agent = { ...agents };
+  const permission = opencodePermission(penguinShell);
   for (const name of AGENTS) {
     const current = agents[name] && typeof agents[name] === "object" && !Array.isArray(agents[name]) ? agents[name] as Record<string, unknown> : {};
-    agent[name] = { ...current, permission: OPENCODE_ASK_PERMISSION };
+    agent[name] = { ...current, permission };
   }
   for (const [name, value] of Object.entries(agents)) {
     if (AGENTS.includes(name) || !value || typeof value !== "object" || Array.isArray(value)) continue;
-    agent[name] = { ...value, permission: OPENCODE_ASK_PERMISSION };
+    agent[name] = { ...value, permission };
   }
-  return JSON.stringify({ ...base, permission: OPENCODE_ASK_PERMISSION, agent });
+  return JSON.stringify({ ...base, permission, agent });
 }
 
 const AUTO_ALLOW: Record<RuntimePolicy, ReadonlySet<string>> = {
@@ -61,11 +76,12 @@ export const opencodeProfile: AcpProfile = {
   signIn: OPENCODE_SIGN_IN,
   args: () => ["acp"],
   probeArgs: ["acp"],
-  env(policy) {
-    const content = opencodeConfigContent(policy);
+  env(policy, options) {
+    const penguinShell = Boolean(options?.penguinShell);
+    const content = opencodeConfigContent(policy, process.env.OPENCODE_CONFIG_CONTENT, penguinShell);
     return content ? {
       OPENCODE_CONFIG_CONTENT: content,
-      OPENCODE_PERMISSION: JSON.stringify(OPENCODE_ASK_PERMISSION),
+      OPENCODE_PERMISSION: JSON.stringify(opencodePermission(penguinShell)),
       OPENCODE_DISABLE_PROJECT_CONFIG: "true",
       OPENCODE_CONFIG: undefined,
       OPENCODE_CONFIG_DIR: undefined,

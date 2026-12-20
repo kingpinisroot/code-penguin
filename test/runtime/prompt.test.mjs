@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT, buildPromptLayers, capabilityGuidance, promptMessages } from "../../src/runtime/prompt.ts";
+import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT, buildPromptLayers, capabilityGuidance, externalAgentPreferences, promptMessages,
+  webResearchGuidance } from "../../src/runtime/prompt.ts";
+import { DEFAULT_AGENT } from "../../src/runtime/settings.ts";
 import { ARTIFACT_GUIDANCE, MEMORY_DRAFT_GUIDANCE } from "../../src/runtime/orchestrator-tools.ts";
 
 const base = { workspace: "/w", permission: "default", isolation: "", tools: ["readFile"], request: "hi", history: false, projectFiles: {}, userFiles: {} };
@@ -52,4 +54,28 @@ test("capability guidance tells the model to propose durable memory and artifact
   const plain = promptMessages(buildPromptLayers(base)).content;
   assert.doesNotMatch(plain, /propose it with proposeMemory/);
   assert.doesNotMatch(plain, /substantial standalone document/);
+});
+
+test("every runtime gets the web research rule: a named tool first, then search and read, with sources", () => {
+  const withBrowser = webResearchGuidance(true);
+  for (const rule of [
+    /"Browser" means Code Penguin's integrated browser \(the browser\* tools\)/,
+    /such as Brave Search, means its search tool/,
+    /"MCP" means a fitting MCP tool/,
+    /If the named tool is not available, say so instead of quietly using another one/,
+    /search with a web search tool first, then open the most relevant results in the integrated browser/,
+    /Without a search tool, search directly in the integrated browser/,
+    /End your answer with the sources you used/,
+  ]) assert.match(withBrowser, rule);
+  const withoutBrowser = webResearchGuidance(false);
+  assert.match(withoutBrowser, /integrated browser, which this session does not have/);
+  assert.match(withoutBrowser, /Without any web tool, say that you cannot search the web/);
+  assert.doesNotMatch(withoutBrowser, /browser\* tools|in the integrated browser and read/);
+
+  // Native runs: in the task context, matched to the browser tools they have.
+  const task = (tools) => promptMessages(buildPromptLayers({ ...base, tools })).content.split("Task context")[1];
+  assert.ok(task(["readFile", "browserNavigate"]).includes(withBrowser));
+  assert.ok(task(["readFile"]).includes(withoutBrowser));
+  // Vendor runtimes: with the preferences sent each turn, never with the integrated browser.
+  assert.ok(externalAgentPreferences(DEFAULT_AGENT).endsWith(withoutBrowser));
 });

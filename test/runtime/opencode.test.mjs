@@ -43,6 +43,23 @@ test("restricted sessions force every OpenCode permission to ask and keep the us
   assert.equal(JSON.parse(opencodeConfigContent("read-only", "not json")).permission.read, "ask");
 });
 
+test("with Penguin's shell available, OpenCode's own shell is denied for every agent", () => {
+  const content = JSON.parse(opencodeConfigContent("workspace-write", JSON.stringify({ agent: { custom: {} } }), true));
+  for (const permission of [content.permission, content.agent.build.permission, content.agent.custom.permission]) {
+    assert.equal(permission.bash, "deny");
+    assert.equal(permission.shell, "deny");
+    assert.equal(permission.edit, "ask");
+  }
+  assert.equal(JSON.parse(opencodeProfile.env("read-only", { penguinShell: true }).OPENCODE_PERMISSION).bash, "deny");
+  assert.equal(JSON.parse(opencodeProfile.env("workspace-write").OPENCODE_PERMISSION).bash, "ask");
+  for (const penguinShell of [false, true]) {
+    const content = JSON.parse(opencodeConfigContent("workspace-write", undefined, penguinShell));
+    assert.equal(content.permission.execute, "deny", "Code Mode stays off in restricted sessions");
+    assert.equal(content.agent.build.permission.execute, "deny");
+  }
+  assert.equal(opencodeProfile.env("full-access", { penguinShell: true }), undefined);
+});
+
 test("restricted OpenCode sessions override host OPENCODE_PERMISSION and disable project config", () => {
   const saved = { perm: process.env.OPENCODE_PERMISSION, cfg: process.env.OPENCODE_CONFIG, dir: process.env.OPENCODE_CONFIG_DIR };
   process.env.OPENCODE_PERMISSION = '{"*":"allow"}';

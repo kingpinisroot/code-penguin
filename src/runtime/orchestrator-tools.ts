@@ -25,9 +25,10 @@ export function isOrchestratorTool(name: unknown): name is OrchestratorToolName 
 /**
  * Desktop tools a top-level run may get beside delegation (src/desktop/agent-tools.ts).
  * Conversation search is read-only. Writes are limited to artifacts and drafts the
- * user must accept. Offered to a turn only when its toolset names them.
+ * user must accept, and to the project through `shell`, which runs in Penguin's
+ * sandbox. Offered to a turn only when its toolset names them.
  */
-export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory", "conversationSearch"] as const);
+export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory", "conversationSearch", "shell"] as const);
 export type DesktopToolName = typeof DESKTOP_TOOL_NAMES[number];
 
 export function isDesktopTool(name: unknown): name is DesktopToolName {
@@ -47,9 +48,41 @@ export const MEMORY_DRAFT_GUIDANCE = "Project memory: when you learn a durable f
 export const ARTIFACT_GUIDANCE = "Artifacts: put a substantial standalone document (report, plan, specification) in artifactWrite instead of " +
   "a long reply, and update the same artifact when it changes.";
 
-/** Instructions of the MCP server: the hint, with guidance for the desktop tools it serves. */
-export function orchestratorInstructions(toolNames: readonly string[] = []): string {
-  return [ORCHESTRATOR_HINT,
+/**
+ * Runtimes whose own shell has no working sandbox here (Claude Code, OpenCode) or asks for every command
+ * (Antigravity): Penguin's `shell` tool replaces it under Read Only and Workspace Write.
+ */
+export const PENGUIN_SHELL_RUNTIMES: ReadonlySet<string> = new Set(["claude", "opencode", "antigravity"]);
+
+export const SHELL_GUIDANCE = "Shell: your built-in shell is turned off in this session. Run commands with the shell tool of the " +
+  "penguin_orchestrator server instead. It runs Bash in Penguin's sandbox, where the project is the working directory (/workspace) " +
+  "and files outside it are not visible.";
+
+export const SHELL_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "shell",
+  description: "Run a Bash command in the project, inside Code Penguin's sandbox. The project is /workspace and the working " +
+    "directory; folders outside it are not visible, and in a read-only session nothing can be written. Each call starts a " +
+    "fresh shell: chain dependent steps with && in one command. Output and run time are bounded; long-running servers stop " +
+    "when the command ends. Returns exitCode, stdout, stderr and timedOut.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      command: { type: "string", description: "The Bash command to run." },
+      cwd: { type: "string", description: "Working directory relative to the project (default: the project root)." },
+      timeoutMs: { type: "number", description: "Timeout in milliseconds (default 30000, at most 300000).", minimum: 100, maximum: 300000 },
+    },
+    required: ["command"],
+    additionalProperties: false,
+  },
+});
+
+/**
+ * Instructions of the MCP server: the delegation hint when it serves delegation (a delegate's
+ * endpoint serves Penguin's shell alone), with guidance for the desktop tools it serves.
+ */
+export function orchestratorInstructions(toolNames: readonly string[] = [], delegation = true): string {
+  return [...(delegation ? [ORCHESTRATOR_HINT] : []),
+    ...(toolNames.includes("shell") ? [`[Code Penguin] ${SHELL_GUIDANCE}`] : []),
     ...(toolNames.includes("proposeMemory") ? [`[Code Penguin] ${MEMORY_DRAFT_GUIDANCE}`] : []),
     ...(toolNames.includes("artifactWrite") ? [`[Code Penguin] ${ARTIFACT_GUIDANCE}`] : [])].join("\n");
 }
@@ -110,3 +143,13 @@ export const ORCHESTRATOR_HINT = "[Code Penguin] Delegation is available: orches
   "and models; delegate_task runs a self-contained task on one of them with this session's permissions and returns its result.\n" +
   "[Code Penguin] Delegate only when the user asks for another model or runtime, or when independent subtasks clearly benefit; " +
   "give each delegate all needed context because it does not see this conversation.";
+
+/**
+ * The hint for a turn: the delegation lines when delegate_task is served (or no tool list is
+ * given), and the shell guidance when Penguin's shell replaces the runtime's own.
+ */
+export function orchestratorHint(toolNames?: readonly string[]): string {
+  return [...(!toolNames || toolNames.includes("delegate_task") ? [ORCHESTRATOR_HINT] : []),
+    ...(toolNames?.includes("shell") ? [`[Code Penguin] ${SHELL_GUIDANCE}`] : [])].join("\n");
+}
+

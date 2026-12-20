@@ -35,8 +35,29 @@ test("turn flags use an explicit session UUID, the selected model and effort, an
   assert.deepEqual(claudePermissionArgs("read-only"),
     ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash", "--permission-prompt-tool", "stdio"]);
   assert.deepEqual(claudePermissionArgs("full-access"), ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
+  assert.deepEqual(claudePermissionArgs("full-access", true), ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
+  // With Penguin's sandboxed shell offered, Claude Code's own Bash is off and the shell tool needs no prompt.
+  const orchestratorMcp = { name: "penguin_orchestrator", url: "http://127.0.0.1:9/x", token: "t",
+    toolNames: ["orchestrator_capabilities", "delegate_task", "shell"] };
+  const shelled = claudeArgs({ policy: "workspace-write", orchestratorMcp }, { id: ID, resume: false }, "/tmp/mcp.json");
+  assert.deepEqual(shelled.slice(shelled.indexOf("--disallowedTools"), shelled.indexOf("--disallowedTools") + 2), ["--disallowedTools", "Bash"]);
+  assert.match(shelled[shelled.indexOf("--allowedTools") + 1], /mcp__penguin_orchestrator__shell/);
+  assert.ok(!claudeArgs({ policy: "workspace-write", orchestratorMcp: { ...orchestratorMcp, toolNames: ["delegate_task"] } },
+    { id: ID, resume: false }, "/tmp/mcp.json").includes("--disallowedTools"));
   assert.throws(() => claudeArgs({ policy: "read-only" }, { id: "not-a-uuid", resume: true }), /Invalid saved/);
   assert.throws(() => claudeArgs({ policy: "read-only", selection: { model: "bad model; rm" } }, { id: ID, resume: false }), /valid Claude Code model/);
+});
+
+test("a Bash request is refused without a prompt when Penguin's shell replaces it", async () => {
+  const asked = [];
+  const orchestratorMcp = { name: "penguin_orchestrator", url: "http://127.0.0.1:9/x", token: "t", toolNames: ["shell"] };
+  const turn = { cwd: "/work", policy: "workspace-write", signal: new AbortController().signal, canEdit: async () => true,
+    approve: async (request) => { asked.push(request.tool); return true; }, orchestratorMcp };
+  const reply = await claudePermission(turn, { tool_name: "Bash", input: { command: "ls" } });
+  assert.equal(reply.behavior, "deny");
+  assert.match(reply.message, /shell tool/);
+  assert.equal((await claudePermission(turn, { tool_name: "mcp__penguin_orchestrator__shell", input: { command: "ls" } })).behavior, "allow");
+  assert.deepEqual(asked, []);
 });
 
 test("the permission callback fails closed under each policy", async () => {
