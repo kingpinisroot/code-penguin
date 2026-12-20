@@ -10,6 +10,7 @@ import {
 } from "../../src/desktop/orchestrator.ts";
 import { DEFAULT_AGENT } from "../../src/runtime/settings.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
+import { ORCHESTRATOR_HINT, SHELL_TOOL_SPEC } from "../../src/runtime/orchestrator-tools.ts";
 import { SUBAGENT_STOPPED, SubagentControls } from "../../src/subagents/control.ts";
 
 const model = (id, extra = {}) => ({ id, name: id, efforts: [], ...extra });
@@ -214,6 +215,41 @@ test("an external delegate inherits the policy, opens a fresh thread and never s
   const failure = await second.delegate({ task: "x", target: { runtime: "codex" } });
   assert.equal(failure.status, "failed");
   assert.doesNotMatch(failure.error, /secret-pass/);
+});
+
+test("a Claude Code or OpenCode delegate gets Penguin's shell on a token of its own, revoked when it ends", async (t) => {
+  const token = "a".repeat(64);
+  const shells = [];
+  let revoked = 0;
+  const opencode = fakeRuntime("opencode", "OpenCode", async (turn) => {
+    assert.equal(revoked, 0, "the token lives while the delegate runs");
+    turn.onEvent({ type: "text", delta: `token ${token} done` });
+    return { state: "completed", code: 0 };
+  });
+  const codex = fakeRuntime("codex", "Codex");
+  const { orchestrator, approvals } = orchestratorFor(t, {
+    runtimes: { opencode: opencode.runtime, codex: codex.runtime },
+    penguinShell: async (runtime, signal, approve) => {
+      shells.push({ runtime: runtime.id, signal });
+      assert.equal(await approve({ tool: "shell", args: { command: "ls" }, reason: "Allow?", turn: 1 }), true);
+      if (runtime.id !== "opencode") return undefined;
+      return { revoke() { revoked += 1; },
+        mcp: { name: ORCHESTRATOR_MCP_NAME, url: "http://127.0.0.1:9/mcp", token, toolNames: [SHELL_TOOL_SPEC.name] } };
+    },
+  });
+  const result = await orchestrator.delegate({ task: "Run the tests", target: { runtime: "opencode" } });
+  assert.equal(result.status, "completed", result.error);
+  assert.equal(revoked, 1);
+  assert.doesNotMatch(result.output, new RegExp(token), "the delegate's token is redacted");
+  const [turn] = opencode.turns;
+  assert.equal(turn.orchestrator, undefined);
+  assert.deepEqual(turn.orchestratorMcp, { name: ORCHESTRATOR_MCP_NAME, url: "http://127.0.0.1:9/mcp", token, toolNames: ["shell"] });
+  assert.ok(shells[0].signal instanceof AbortSignal, "penguinShell receives the delegate's stop signal");
+  assert.match(approvals[0].tool, /\(delegate\): shell$/, "the shell asks with the delegate's label");
+
+  // A runtime that keeps its own shell gets no endpoint at all.
+  assert.equal((await orchestrator.delegate({ task: "x", target: { runtime: "codex" } })).status, "completed");
+  assert.equal(codex.turns[0].orchestratorMcp, undefined);
 });
 
 test("delegation is one level deep", async (t) => {
@@ -603,6 +639,33 @@ test("distinct delegates sharing a title receive distinct approval scopes and sc
   assert.ok(!JSON.stringify({ failed, events, saved, approvals }).includes(dynamicSecret),
     "lazily unlocked nativeSecurity secrets are scrubbed even when executeNative throws");
   assert.match(failed.error, /\[redacted\]/);
+});
+
+test("a delegate's loopback MCP endpoint serves Penguin's shell alone, without delegation", async (t) => {
+  const { registry, post } = await mcpServer(t);
+  const calls = [];
+  const endpoint = {
+    tools: { specs: [SHELL_TOOL_SPEC], async call(name, args, _callId, signal) {
+      calls.push([name, args, signal instanceof AbortSignal]);
+      return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    } },
+    addSecrets() {},
+    scrub: (value) => value,
+  };
+  const { token } = registry.register(endpoint, new AbortController().signal);
+  const rpc = (method, params, id = 1) => post({ jsonrpc: "2.0", id, method, params }, { Authorization: `Bearer ${token}` });
+  const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  assert.ok(!init.body.result.instructions.includes(ORCHESTRATOR_HINT), "no delegation hint");
+  assert.match(init.body.result.instructions, /shell tool of the penguin_orchestrator server/);
+  assert.deepEqual((await rpc("tools/list", {})).body.result.tools.map(({ name }) => name), ["shell"]);
+  for (const name of ORCHESTRATOR_TOOL_NAMES) {
+    const refused = await rpc("tools/call", { name, arguments: { task: "x" } });
+    assert.equal(refused.body.error.code, -32602, name);
+    assert.equal(refused.body.error.message, "Unknown tool. Available: shell.");
+  }
+  const ran = await rpc("tools/call", { name: "shell", arguments: { command: "ls" } });
+  assert.equal(ran.body.result.isError, false);
+  assert.deepEqual(calls, [["shell", { command: "ls" }, true]]);
 });
 
 test("the loopback MCP endpoint serves the run's desktop tools beside delegation and redacts their output", async (t) => {

@@ -31,7 +31,7 @@ import type { LlmProvider } from "../llm/provider.js";
 import { isReasoningMode } from "../llm/reasoning.js";
 import type { ProviderTarget } from "../llm/routing.js";
 import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeEvent, RuntimeInteraction, RuntimeMcpHttpServer,
-  RuntimeModel, RuntimeOrchestrator, RuntimePolicy, RuntimeSelection, RuntimeId,
+  RuntimeModel, RuntimeOrchestrator, RuntimeOrchestratorMcp, RuntimePolicy, RuntimeSelection, RuntimeId,
   RuntimeToolset } from "../runtime/agent.js";
 import { EXTERNAL_RUNTIME_IDS } from "../runtime/agent.js";
 import { externalAgentPreferences } from "../runtime/prompt.js";
@@ -163,6 +163,13 @@ export interface OrchestratorOptions {
    */
   sharedMcp?(runtime: AgentRuntime, signal: AbortSignal): Promise<{ servers: RuntimeMcpHttpServer[]; secrets: string[];
     cleanup?(): Promise<void> }>;
+  /**
+   * Penguin's sandboxed shell for a delegate on Claude Code, OpenCode or Antigravity, served on a loopback MCP
+   * token of its own (an OrchestratorEndpoint without delegation), or undefined when the runtime
+   * keeps its own shell. `approve` is the delegate's labelled approval; `revoke` runs when it ends.
+   */
+  penguinShell?(runtime: AgentRuntime, signal: AbortSignal, approve: (request: ToolApprovalRequest) => Promise<boolean>):
+    Promise<{ mcp: RuntimeOrchestratorMcp; revoke(): void } | undefined>;
   /** The lead run's saved settings, for delegates of an external lead (a native lead passes its own). */
   context?: Pick<HostToolParent, "agentSettings" | "projectContext" | "penguinHome">;
   /** Penguin delegate security when the lead is an external runtime. */
@@ -811,6 +818,9 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     registerSecrets(shared.secrets);
     const scrub = scrubber(shared.secrets);
     const requests = delegateRequests(label, `delegate:${id}`, scrub);
+    // Like a chat on Claude Code, OpenCode or Antigravity, the delegate runs commands in Penguin's sandbox.
+    const shell = await options.penguinShell?.(runtime, signal, requests.approve);
+    if (shell) registerSecrets([shell.mcp.token, `Bearer ${shell.mcp.token}`]);
     const transcript = new ExternalTranscript(args.task);
     const pulse = activityPulse((activity) => { void emit("agent_status", { id, activity }); });
     const toolsUsed = new Set<string>();
@@ -822,8 +832,8 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
       prompt: args.task, attachments: [],
       ...(options.context?.agentSettings ? { preferences: externalAgentPreferences(options.context.agentSettings) } : {}),
       mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),
-      // Depth one: the delegate gets no delegation tools of its own.
-      orchestratorMcp: undefined, orchestrator: undefined,
+      // Depth one: the delegate gets no delegation tools of its own, only Penguin's shell where it replaces the runtime's.
+      orchestratorMcp: shell?.mcp, orchestrator: undefined,
       signal, canEdit: options.canEdit, approve: requests.approve, interact: requests.interact,
       async onThread() { /* A delegate's vendor session is not linked to the chat. */ },
       onSteer() { /* Delegates take no guidance. */ },
@@ -847,7 +857,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
             ...(type === "tool_error" && display.error ? { error: display.error } : {}) } } });
         }
       },
-    });
+    }).finally(() => shell?.revoke());
     const status: DelegateStatus = signal.aborted || terminal.state === "cancelled" ? "stopped"
       : terminal.state === "completed" ? "completed" : "failed";
     const error = status === "stopped" ? "Run stopped"
@@ -981,13 +991,20 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
 }
 
 /**
+ * What the loopback MCP endpoint serves for one token: a run's orchestrator (delegation and the
+ * lead's desktop tools), or a delegate's Penguin shell alone, without delegate or capabilities.
+ */
+export type OrchestratorEndpoint = Pick<RunOrchestrator, "tools" | "addSecrets" | "scrub">
+  & Partial<Pick<RunOrchestrator, "delegate" | "capabilities">>;
+
+/**
  * Per-run bearer tokens for the loopback MCP endpoint. A token is 32 random
  * bytes (hex), compared in constant time, and revoked when its run ends.
  */
 export class OrchestratorRegistry {
-  private readonly entries = new Map<string, { token: Buffer; orchestrator: RunOrchestrator; dispose(): void }>();
+  private readonly entries = new Map<string, { token: Buffer; orchestrator: OrchestratorEndpoint; dispose(): void }>();
 
-  register(orchestrator: RunOrchestrator, signal?: AbortSignal): { token: string; revoke(): void } {
+  register(orchestrator: OrchestratorEndpoint, signal?: AbortSignal): { token: string; revoke(): void } {
     const token = randomBytes(32).toString("hex");
     orchestrator.addSecrets?.([token, `Bearer ${token}`]);
     const key = createHash("sha256").update(token).digest("hex");
@@ -1005,7 +1022,7 @@ export class OrchestratorRegistry {
   }
 
   /** The run for an `Authorization: Bearer <token>` header, if the token is live. */
-  lookup(authorization: unknown): RunOrchestrator | undefined {
+  lookup(authorization: unknown): OrchestratorEndpoint | undefined {
     if (typeof authorization !== "string") return undefined;
     const match = /^Bearer ([a-f0-9]{64})$/.exec(authorization.trim());
     if (!match) return undefined;
@@ -1067,6 +1084,7 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
     sendJson(response, 401, rpcError(null, -32000, "Unauthorized."));
     return;
   }
+  const delegation = Boolean(orchestrator.delegate && orchestrator.capabilities);
   const rawType = request.headers["content-type"];
   const mediaType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
   if (mediaType !== "application/json") {
@@ -1119,20 +1137,21 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
       ? params.protocolVersion : "2025-06-18";
     reply({ protocolVersion: requested, capabilities: { tools: { listChanged: false } },
       serverInfo: { name: ORCHESTRATOR_MCP_NAME, title: "Code Penguin orchestrator", version: VERSION },
-      instructions: orchestratorInstructions(orchestrator.tools?.specs.map(({ name }) => name)) });
+      instructions: orchestratorInstructions(orchestrator.tools?.specs.map(({ name }) => name), delegation) });
   } else if (method === "ping") reply({});
   else if (method === "tools/list") {
     // Antigravity loads MCP tools lazily behind `call_mcp_tool` unless a tool asks to be loaded eagerly.
     reply({
-      tools: [...ORCHESTRATOR_TOOL_SPECS, ...(orchestrator.tools?.specs ?? [])].map(({ name, description, inputSchema }) => ({
+      tools: [...(delegation ? ORCHESTRATOR_TOOL_SPECS : []), ...(orchestrator.tools?.specs ?? [])].map(({ name, description, inputSchema }) => ({
         name, description, inputSchema, _meta: { "antigravity/alwaysLoad": true },
       })),
     });
   } else if (method === "tools/call") {
     const name = params.name;
     const desktopTools = orchestrator.tools?.specs.map((spec) => spec.name) ?? [];
-    if (!isOrchestratorTool(name) && !(isDesktopTool(name) && desktopTools.includes(name))) {
-      sendJson(response, 200, rpcError(id, -32602, `Unknown tool. Available: ${[...ORCHESTRATOR_TOOL_NAMES, ...desktopTools].join(", ")}.`));
+    if (!(delegation && isOrchestratorTool(name)) && !(isDesktopTool(name) && desktopTools.includes(name))) {
+      sendJson(response, 200, rpcError(id, -32602,
+        `Unknown tool. Available: ${[...(delegation ? ORCHESTRATOR_TOOL_NAMES : []), ...desktopTools].join(", ")}.`));
       return;
     }
     const args = params.arguments === undefined ? {} : params.arguments;
@@ -1151,9 +1170,9 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
       return orchestrator.scrub ? orchestrator.scrub(stripped) : redactSecretsInString(stripped);
     };
     try {
-      const value = isDesktopTool(name) ? await orchestrator.tools!.call(name, args) : name === "delegate_task"
-        ? await orchestrator.delegate(args, { signal: controller.signal })
-        : await orchestrator.capabilities(args);
+      const value = isDesktopTool(name) ? await orchestrator.tools!.call(name, args, undefined, controller.signal) : name === "delegate_task"
+        ? await orchestrator.delegate!(args, { signal: controller.signal })
+        : await orchestrator.capabilities!(args);
       const serialized = scrubText(typeof value === "string" ? value : JSON.stringify(value));
       reply(toolResult(serialized, name === "delegate_task" && (value as DelegateResult).status !== "completed"));
     } catch (error) {

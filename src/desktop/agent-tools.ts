@@ -7,9 +7,12 @@
 // A top-level run also gets the delegation tools (orchestrator_capabilities,
 // delegate_task) when it has an orchestrator; see src/desktop/orchestrator.ts.
 import { randomUUID } from "node:crypto";
-import type { HostToolProvider } from "../core/loop.js";
+import type { HostToolProvider, ToolApprovalRequest } from "../core/loop.js";
 import type { PermissionEngine } from "../permissions/engine.js";
 import type { RuntimeToolset } from "../runtime/agent.js";
+import { SHELL_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
+import type { SandboxManager } from "../sandbox/manager.js";
+import { bash } from "../tools/bash.js";
 import { conversationSearch, conversationSearchSpec } from "../tools/conversations.js";
 import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { ARTIFACT_LIMITS, type Artifact, type ArtifactStore } from "./artifacts.js";
@@ -86,17 +89,75 @@ function toolFailure(error: unknown): never {
 }
 
 /**
+ * Penguin's sandboxed shell for an external runtime whose own shell has no OS
+ * sandbox (see PENGUIN_SHELL_RUNTIMES). Commands follow the same rules as a
+ * Penguin run: the dangerous-command check and deny rules refuse, and an ask
+ * decision prompts only when the run's approval mode prompts.
+ */
+export interface ExternalShell {
+  /** The run's workspace, the sandbox's root. */
+  workspace: string;
+  /** Read-only for Read Only, workspace-write for Workspace Write. */
+  sandbox: SandboxManager;
+  /** False for the explicit presets, which bypass prompts because the sandbox is the boundary. */
+  prompts: boolean;
+  approve(request: ToolApprovalRequest): Promise<boolean>;
+  env?: NodeJS.ProcessEnv;
+}
+
+async function runExternalShell(shell: ExternalShell, permissions: Pick<PermissionEngine, "checkTool">,
+  args: Record<string, unknown>, signal: AbortSignal) {
+  const { command, cwd, timeoutMs } = args;
+  if (typeof command !== "string" || !command.trim()) throw new Error("shell: command must be a non-empty string.");
+  if (cwd !== undefined && typeof cwd !== "string") throw new Error("shell: cwd must be a string.");
+  if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs))) {
+    throw new Error("shell: timeoutMs must be a number.");
+  }
+  const decision = permissions.checkTool("bash", { command }, true);
+  if (decision === "deny") throw new Error("A permission rule or Penguin's dangerous-command check does not allow this command.");
+  if (decision === "ask" && shell.prompts && !await shell.approve({ turn: 1, tool: "shell", args: { command, ...(cwd ? { cwd } : {}) },
+    reason: "Allow this shell command once?" })) {
+    throw new Error("The user declined this command.");
+  }
+  signal.throwIfAborted();
+  const result = await bash({ command, ...(cwd !== undefined ? { cwd } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}) },
+    { workspace: shell.workspace, sandbox: shell.sandbox, signal, env: shell.env ?? process.env,
+      readOnly: shell.sandbox.getMode() === "read-only" });
+  return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, timedOut: result.timedOut };
+}
+
+/**
+ * Penguin's shell alone, for a delegate on Claude Code, OpenCode or Antigravity. Delegates get no other
+ * desktop tools (artifacts, memory drafts, conversation search).
+ */
+export function externalShellTools(shell: ExternalShell, permissions: Pick<PermissionEngine, "checkTool">,
+  signal: AbortSignal): RuntimeToolset {
+  return {
+    specs: [SHELL_TOOL_SPEC],
+    async call(name, args, _callId, callSignal) {
+      if (name !== SHELL_TOOL_SPEC.name) throw new Error(`Unknown tool: ${name}`);
+      return runExternalShell(shell, permissions, args, callSignal ? AbortSignal.any([signal, callSignal]) : signal);
+    },
+  };
+}
+
+/**
  * The same tools for an external runtime's lead model. There is no approval
- * prompt on this path, so a tool with a deny or ask rule is withheld.
+ * prompt on this path, so a tool with a deny or ask rule is withheld. The
+ * optional `shell` is the exception: it follows ExternalShell's rules.
  */
 export function externalDesktopTools(binding: Omit<DesktopToolBinding, "orchestrator">, permissions: Pick<PermissionEngine, "checkTool">,
-  signal: AbortSignal): RuntimeToolset {
+  signal: AbortSignal, shell?: ExternalShell): RuntimeToolset {
   const tools = desktopTools(binding);
   const { conversations } = binding;
   const allowed = (name: string, args?: Record<string, unknown>) => permissions.checkTool(name, args, true) === "allow";
   return {
-    specs: [...tools.specs, ...(conversations ? [conversationSearchSpec] : [])].filter(({ name }) => allowed(name)),
-    async call(name, args, callId) {
+    specs: [...tools.specs, ...(conversations ? [conversationSearchSpec] : [])].filter(({ name }) => allowed(name))
+      .concat(shell ? [SHELL_TOOL_SPEC] : []),
+    async call(name, args, callId, callSignal) {
+      if (shell && name === SHELL_TOOL_SPEC.name) {
+        return runExternalShell(shell, permissions, args, callSignal ? AbortSignal.any([signal, callSignal]) : signal);
+      }
       if (!allowed(name, args)) throw new Error("A permission rule does not allow this tool.");
       if (conversations && name === conversationSearchSpec.name) return conversationSearch(args, { ...conversations(), signal });
       return tools.execute(name, args, { signal, callId: callId ?? `call-${randomUUID()}` } as Parameters<typeof tools.execute>[2]);

@@ -9293,20 +9293,24 @@ function permissionNote(preset) {
   if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
     return permissionNote(permissionShell(preset));
   }
+  // Shell commands of Claude Code, OpenCode and Antigravity run in Penguin's sandbox (PENGUIN_SHELL_RUNTIMES) when it is available.
+  const sandboxedShell = preset === "read-only"
+    ? "Shell commands run in Penguin’s read-only sandbox without approval. "
+    : "Shell commands run in Penguin’s sandbox, limited to the project, without approval. ";
   if (runtime === "opencode") {
-    const gate = "OpenCode forces tools to ask Penguin through ACP. No OS sandbox. ";
-    return gate + (preset === "read-only" ? "Plan mode limits access to workspace reads and approved fetches."
-      : "Build mode allows workspace reads and edits. Commands, fetches and other tools need approval.");
+    const gate = "OpenCode asks Penguin before each tool. " + sandboxedShell;
+    return gate + (preset === "read-only" ? "Plan mode limits files to workspace reads. Fetches need approval."
+      : "Build mode allows workspace reads and edits. Fetches and other tools need approval.");
   }
   if (runtime === "claude") {
-    const gate = "Penguin checks Claude Code’s can_use_tool requests. No OS sandbox. ";
-    return gate + (preset === "read-only" ? "Plan mode blocks edits and shell commands. Network tools need approval."
-      : "Default mode allows workspace reads and edits. Shell, network and MCP tools need approval.");
+    const gate = "Penguin checks Claude Code’s can_use_tool requests. " + sandboxedShell;
+    return gate + (preset === "read-only" ? "Plan mode blocks edits. Network tools need approval."
+      : "Default mode allows workspace reads and edits. Network and MCP tools need approval.");
   }
   if (runtime === "antigravity") {
     if (preset === "custom") return "Antigravity uses its configured permissions.";
-    return preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed."
-      : "Antigravity: tool permissions are limited to the workspace.";
+    return (preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed. "
+      : "Antigravity: tool permissions are limited to the workspace. ") + sandboxedShell.trim();
   }
   const shell = preset === "read-only" ? "Read-only shell" : "Workspace write shell";
   return preset === "custom" ? "Uses permissions.mode and sandbox.mode from configuration."

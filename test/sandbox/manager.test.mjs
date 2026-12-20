@@ -30,6 +30,17 @@ test("deny paths expand home and basename patterns at any depth", () => {
   assert.ok(new SandboxManager("off", ["/"], workspace).isPathDenied("/etc/passwd"));
 });
 
+test("the sign-ins of the agent CLIs are denied to file tools in every mode, but a project's .claude folder is not", () => {
+  for (const mode of ["read-only", "workspace-write", "off"]) {
+    const sandbox = new SandboxManager(mode, [], workspace);
+    for (const file of [".claude/.credentials.json", ".claude.json", ".codex/auth.json", ".gemini/oauth_creds.json",
+      ".gemini/antigravity/state.json", ".local/share/opencode/auth.json", ".config/gcloud/credentials.db"]) {
+      assert.ok(sandbox.isPathDenied(join(homedir(), file)), `${mode}: ${file}`);
+    }
+    assert.equal(sandbox.isPathDenied(join(workspace, ".claude/settings.json")), false, mode);
+  }
+});
+
 test("sandbox environment strips credentials, including unknown providers", () => {
   const sandbox = new SandboxManager("workspace-write", [], workspace);
   const cleaned = sandbox.sanitizeEnv({

@@ -30,6 +30,23 @@ function permissionTurn(policy, extra = {}) {
 const request = (toolCall, sessionId = "s") => ({ sessionId, toolCall: { title: "tool", ...toolCall }, options });
 const chosen = (reply) => reply.outcome.outcome === "selected" ? reply.outcome.optionId : reply.outcome.outcome;
 
+test("with Penguin's shell offered, the agent's own commands are refused without a prompt", async () => {
+  const shellMcp = { name: "penguin_orchestrator", url: "http://127.0.0.1:9/x", token: "t", toolNames: ["delegate_task", "shell"] };
+  const active = () => true;
+  const execute = request({ kind: "execute", rawInput: { command: "ls" } });
+  for (const policy of ["read-only", "workspace-write"]) {
+    const { asked, turn } = permissionTurn(policy, { orchestratorMcp: shellMcp });
+    assert.equal(chosen(await acpPermission(profile(), turn, execute, active)), "cancelled", policy);
+    assert.deepEqual(asked, [], policy);
+  }
+  // Without the shell tool (or under Full Access) the old behavior stays: ask, or allow.
+  const { asked, turn } = permissionTurn("workspace-write", { orchestratorMcp: { ...shellMcp, toolNames: ["delegate_task"] } });
+  assert.equal(chosen(await acpPermission(profile(), turn, execute, active)), "once");
+  assert.equal(asked.length, 1);
+  const full = permissionTurn("full-access", { orchestratorMcp: shellMcp });
+  assert.equal(chosen(await acpPermission(profile(), full.turn, execute, active)), "once");
+});
+
 test("containment rejects relative, escaping and denied paths", () => {
   assert.equal(inside("/work", "/work/a/b"), true);
   assert.equal(inside("/work", "/work"), true);

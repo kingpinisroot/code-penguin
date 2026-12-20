@@ -12,7 +12,7 @@ import { runtimeActivityDisplay, type RuntimeActivityDetails } from "../core/too
 import { redactSecretsInString } from "../sessions/index.js";
 import type { RuntimeConfiguration, RuntimeEvent, RuntimeMcpHttpServer, RuntimeModel, RuntimeOrchestratorMcp, RuntimePolicy, RuntimeTerminal,
   RuntimeTurn } from "./agent.js";
-import { isReservedOrchestratorName, isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_MCP_NAME } from "./orchestrator-tools.js";
+import { isReservedOrchestratorName, isRunTool, ORCHESTRATOR_MCP_NAME, orchestratorHint } from "./orchestrator-tools.js";
 import { array, count, object, runtimeAbort, runtimeExecutable, RuntimeRpcError, runtimeRpc, string,
   type RpcObject, type RuntimeEnvironment } from "./rpc.js";
 
@@ -86,8 +86,12 @@ export interface AcpProfile {
   signIn: string;
   args(policy: RuntimePolicy): string[];
   probeArgs: string[];
-  /** Explicit variables for the spawned process (undefined removes an inherited key). */
-  env?(policy: RuntimePolicy): Record<string, string | undefined> | undefined;
+  /**
+   * Explicit variables for the spawned process (undefined removes an inherited key).
+   * `penguinShell`: the turn runs commands through Penguin's sandboxed shell tool,
+   * so the agent's own shell should be turned off.
+   */
+  env?(policy: RuntimePolicy, options?: { penguinShell?: boolean }): Record<string, string | undefined> | undefined;
   /** Vendor `_meta` sent in `clientCapabilities` (never `fs` or `terminal`). */
   clientMeta?: Record<string, unknown>;
   /** The session mode to select for a policy, when the session advertises it. */
@@ -114,10 +118,16 @@ export interface AcpProfile {
 
 type Rpc = ReturnType<typeof runtimeRpc>;
 
-async function connect(profile: AcpProfile, cwd: string, policy: RuntimePolicy, args: string[]) {
+async function connect(profile: AcpProfile, cwd: string, policy: RuntimePolicy, args: string[], penguinShell = false) {
   const command = await runtimeExecutable(profile.command, profile.searchDirectories);
   if (!command) throw new Error(profile.missing);
-  return runtimeRpc({ command, args, cwd, acp: true, environment: profile.environment, env: profile.env?.(policy) });
+  return runtimeRpc({ command, args, cwd, acp: true, environment: profile.environment, env: profile.env?.(policy, { penguinShell }) });
+}
+
+/** Whether the turn's orchestrator server offers Penguin's sandboxed shell (never under Full Access). */
+export function acpPenguinShell(turn: Pick<RuntimeTurn, "policy" | "orchestratorMcp">): boolean {
+  return turn.policy !== "full-access" && turn.orchestratorMcp?.name === ORCHESTRATOR_MCP_NAME &&
+    turn.orchestratorMcp.toolNames.includes("shell");
 }
 
 async function initialize(profile: AcpProfile, rpc: Rpc, timeout?: number) {
@@ -504,6 +514,8 @@ export async function acpPermission(profile: AcpProfile, turn: Pick<RuntimeTurn,
       return [string(view.title), string(view.name)].some((value) => /^mcp_/i.test(value) || value === LAZY_MCP_TOOL ||
         matchesMcpServerPrefix(value, mcpServerNames)) || Boolean(string(meta.mcpServer) || object(meta.mcp).server);
     });
+  // The agent's own shell is off when Penguin's sandboxed shell replaces it; refuse without asking.
+  if (kind === "execute" && !isMcp && acpPenguinShell(turn)) return cancelled;
   const needsLocatedPath = kind === "read" || kind === "search" || LOCATED_KINDS.has(kind);
   const autoAllowed = !isMcp && (!needsLocatedPath || checkedPaths.length > 0)
     && Boolean(profile.autoAllow?.(turn.policy, kind));
@@ -654,7 +666,7 @@ function childError(value: unknown) {
 /** Run one ACP turn: open or reopen the session, apply settings, prompt, and stream updates. */
 export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promise<RuntimeTerminal | void> {
   turn.signal.throwIfAborted();
-  const rpc = await connect(profile, turn.cwd, turn.policy, profile.args(turn.policy));
+  const rpc = await connect(profile, turn.cwd, turn.policy, profile.args(turn.policy), acpPenguinShell(turn));
   let sessionId: string | undefined;
   let model: string | undefined;
   let prompting = false;
@@ -892,7 +904,7 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
         headers: [{ name: "Authorization", value: `Bearer ${orchestrator.token}` }] });
     } else if (orchestrator) {
       turn.onEvent({ type: "notice", name: "log",
-        data: `${profile.label} did not advertise HTTP MCP support, so delegation is unavailable in this turn.` });
+        data: `${profile.label} did not advertise HTTP MCP support, so delegation${acpPenguinShell(turn) ? " and Penguin's shell are" : " is"} unavailable in this turn.` });
     }
     const sessionOptions = { cwd: turn.cwd, mcpServers };
     canClose = Boolean(object(capabilities.sessionCapabilities).close);
@@ -941,7 +953,7 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     const prompt: Array<Record<string, string>> = [{ type: "text", text: turn.prompt }];
     for (const skill of turn.skills ?? []) prompt.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}` });
     if (turn.preferences) prompt.push({ type: "text", text: turn.preferences });
-    if (orchestrator && http) prompt.push({ type: "text", text: ORCHESTRATOR_HINT });
+    if (orchestrator && http) prompt.push({ type: "text", text: orchestratorHint(orchestrator.toolNames) });
     if (object(capabilities.promptCapabilities).image === true) {
       let bytesLeft = 20 * 1024 * 1024;
       for (const attachment of turn.attachments) {

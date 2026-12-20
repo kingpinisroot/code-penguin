@@ -328,6 +328,8 @@ When the browser tools are available to a native run, the system prompt's task c
 
 The core prompt does not mention browsers. No general desktop or "computer use" capability is claimed: screenshots cover the workbench page only. Runs without the tools (CLI, helpers, reviewer, external runtimes) do not get this text.
 
+**Web research.** Every run also gets `webResearchGuidance` (`src/runtime/prompt.ts`): native runs in the task context, external runtimes with the preferences sent each turn (`externalAgentPreferences`). A tool the user names comes first: "Browser" is the integrated browser, a named search service such as Brave Search is its search tool, and "MCP" is a fitting MCP tool. A named tool that is not available is reported, not silently replaced. Otherwise the model searches first and then reads the most relevant results, in the integrated browser when the run has it. With the browser tools but no search tool, it searches in the integrated browser. It ends with the sources it used. Runs without the browser tools are told that the integrated browser is not available in their session.
+
 ## Cancellation
 
 Stopping the run (`POST /api/stop`, closing the stream, or Stop and delete):

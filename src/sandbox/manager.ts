@@ -15,6 +15,8 @@ import { resolveRuntimeVisibility } from "./runtime.js";
 
 export const DEFAULT_DENY_PATHS = [
   "~/.ssh", "~/.gnupg", "~/.config", "~/.local/share/keyrings", "~/.password-store",
+  // Sign-ins of the agent CLIs Penguin runs (Claude Code, Gemini and Antigravity, OpenCode).
+  "~/.claude", "~/.claude.json", "~/.gemini", "~/.local/share/opencode",
   ".env", ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".docker", ".git-credentials", ".pypirc", ".codex",
   // The application's own process environment and memory are visible here.
   "/proc",
