@@ -11,6 +11,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { VERSION } from "../version.js";
+import { MCP_PROTOCOL_VERSION } from "./index.js";
 
 export interface OAuthMetadata {
   authorizationEndpoint: string;
@@ -102,7 +103,7 @@ export async function probeMcpAuthorization(fetchImpl: FetchLike, serverUrl: str
     method: "POST",
     headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
-      protocolVersion: "2024-11-05", capabilities: {},
+      protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {},
       clientInfo: { name: "code-penguin", version: VERSION },
     } }),
     redirect: "error",
@@ -117,8 +118,20 @@ export async function probeMcpAuthorization(fetchImpl: FetchLike, serverUrl: str
   const parameter = /(?:^|[,\s])resource_metadata\s*=\s*"([^"]+)"/i.exec(header)?.[1]
     ?? /(?:^|[,\s])resource_metadata\s*=\s*([^,\s]+)/i.exec(header)?.[1];
   const metadataUrl = parameter ? secureUrl(parameter, "The protected resource metadata URL").href
-    : new URL("/.well-known/oauth-protected-resource", url).href;
+    : await wellKnownResourceMetadata(fetchImpl, url, signal);
   return { resource: url.href, metadataUrl };
+}
+
+/** RFC 9728 without a header: metadata for the endpoint's own path first, then for the whole origin. */
+async function wellKnownResourceMetadata(fetchImpl: FetchLike, url: URL, signal?: AbortSignal): Promise<string> {
+  const root = `${url.origin}/.well-known/oauth-protected-resource`;
+  const path = url.pathname.replace(/\/+$/, "");
+  if (!path) return root;
+  try {
+    const metadata = await getJson(fetchImpl, root + path, "The protected resource metadata", signal);
+    if (Array.isArray(metadata.authorization_servers)) return root + path;
+  } catch { signal?.throwIfAborted(); }
+  return root;
 }
 
 /** Resolve protected-resource metadata to the authorization server metadata. */
@@ -134,6 +147,7 @@ export async function discoverOAuth(fetchImpl: FetchLike, metadataUrl: string,
   const candidates = [
     `${issuerUrl.origin}/.well-known/oauth-authorization-server${suffix}`,
     `${issuerUrl.origin}/.well-known/openid-configuration${suffix}`,
+    `${issuerUrl.origin}${suffix}/.well-known/openid-configuration`,
     `${issuerUrl.origin}/.well-known/openid-configuration`,
   ];
   let lastError: unknown;

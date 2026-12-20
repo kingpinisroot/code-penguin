@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { RuntimeLink, RuntimeMount, SandboxPolicy } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
+import { mountsPluginRoot } from "./linux.js";
 
 const MAX_PACKAGE_DEPENDENCIES = 256;
 const SYSTEM_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/workspace"];
@@ -160,6 +161,9 @@ export async function resolveRuntimeVisibility(
   const visitedExecutables = new Set<string>();
   const visitedPackages = new Set<string>();
   let dependencyCount = 0;
+  const workspace = await fs.realpath(policy.workspaceRoot).catch(() => policy.workspaceRoot);
+  const pluginRoots = (policy.pluginReadRoots ?? []).filter((root) => mountsPluginRoot(root, workspace));
+  const pluginRootOf = (file: string) => pluginRoots.find((root) => inside(root, file));
 
   const addMount = async (source: string, destination: string, directory: boolean): Promise<void> => {
     const resolved = await fs.realpath(source);
@@ -168,12 +172,23 @@ export async function resolveRuntimeVisibility(
     if (visibleSystemPath(resolved) && visibleSystemPath(destination)) return;
     if (inside(policy.workspaceRoot, resolved) && inside(policy.workspaceRoot, destination)) return;
     if (mountedDirectories.some((root) => inside(root, destination))) return;
+    // The plugin mount already shows this path. A second mount would fail on the
+    // read-only root, or put masked files back.
+    const pluginRoot = pluginRootOf(destination);
+    if (pluginRoot && inside(pluginRoot, resolved)) return;
     const info = await fs.stat(resolved, { bigint: true });
     const mount: RuntimeMount = {
       source: resolved, destination, dev: info.dev.toString(), ino: info.ino.toString(), directory,
     };
     mounts.set(destination, mount);
     if (directory) mountedDirectories.push(destination);
+  };
+
+  /** The package around `file`. A plugin's files never pull in a package that contains the plugin. */
+  const ownPackage = async (file: string): Promise<string | undefined> => {
+    const root = await packageRoot(file);
+    const pluginRoot = pluginRootOf(file);
+    return root && pluginRoot && !inside(pluginRoot, root) ? undefined : root;
   };
 
   const addPackage = async (root: string): Promise<void> => {
@@ -236,7 +251,7 @@ export async function resolveRuntimeVisibility(
 
     const script = await shebang(real);
     if (!visibleSystemPath(real) && !inside(policy.workspaceRoot, real)) {
-      const root = await packageRoot(real);
+      const root = await ownPackage(real);
       if (root) await addPackage(root);
       else await addMount(real, real, false);
       if (lexical !== real) links.set(lexical, { target: real, destination: lexical });
@@ -255,7 +270,7 @@ export async function resolveRuntimeVisibility(
       const interpreterPath = await findExecutable(interpreter, env, cwd);
       await addExecutable(interpreterPath);
       if (/^(node|nodejs)$/.test(path.basename(interpreterPath))) {
-        const root = await packageRoot(real);
+        const root = await ownPackage(real);
         if (root) await addPackage(root);
         else await addMount(path.dirname(real), path.dirname(real), true);
       }

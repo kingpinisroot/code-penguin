@@ -1,5 +1,5 @@
-// Curated plugin catalog for the desktop: well-known Claude Code plugins that
-// install from their GitHub repositories, with bundled logos under
+// Curated plugin catalog for the desktop: well-known Claude Code and OpenAI
+// plugins that install from their GitHub repositories, with bundled logos under
 // /plugin-logos/. Installation state comes from the plugin registry.
 import type { InstalledPlugin } from "./index.js";
 
@@ -20,6 +20,8 @@ export interface PluginCatalogEntry {
   category: PluginCatalogCategory;
   provider: { name: string; type: "official" | "community" };
   logoUrl: string;
+  /** Which plugin format the entry uses; plugins of both kinds may share a name. */
+  format: "claude-code" | "openai";
   featured?: boolean;
   /** A GitHub repository; `path` is the plugin folder inside it, `pluginName` its marketplace entry. */
   install: { kind: "github"; repo: string; pluginName: string; path?: string; ref?: string };
@@ -39,15 +41,29 @@ function official(id: string, name: string, category: PluginCatalogCategory, log
   highlights: string[]): PluginCatalogEntry {
   const tree = `https://github.com/${OFFICIAL_REPO}/tree/main/plugins/${id}`;
   return {
-    id, name, description, category, provider: anthropic, logoUrl: `/plugin-logos/${logo}.svg`,
+    id, name, description, category, format: "claude-code", provider: anthropic, logoUrl: `/plugin-logos/${logo}.svg`,
     install: { kind: "github", repo: OFFICIAL_REPO, pluginName: id, path: `plugins/${id}` },
     homepage: tree, repository: `https://github.com/${OFFICIAL_REPO}`, documentationUrl: `${tree}/README.md`, highlights,
   };
 }
 
+// Entries with skills only: plugin MCP servers cannot sign in with OAuth yet.
+// Checked against openai/plugins at 9eb71b6f05d57134d5f7ec35875f9e6bf0338eb4.
+const OPENAI_REPO = "openai/plugins";
+
+function openai(pluginName: string, name: string, category: PluginCatalogCategory, logo: string, description: string,
+  highlights: string[], provider: PluginCatalogEntry["provider"] = { name: "OpenAI", type: "official" }): PluginCatalogEntry {
+  const tree = `https://github.com/${OPENAI_REPO}/tree/main/plugins/${pluginName}`;
+  return {
+    id: `openai-${pluginName}`, name, description, category, format: "openai", provider, logoUrl: `/plugin-logos/${logo}.svg`,
+    install: { kind: "github", repo: OPENAI_REPO, pluginName, path: `plugins/${pluginName}` },
+    homepage: tree, repository: `https://github.com/${OPENAI_REPO}`, documentationUrl: tree, license: "MIT", highlights,
+  };
+}
+
 const entries: readonly PluginCatalogEntry[] = Object.freeze([
   {
-    id: "egm", name: "Elephant-Goldfish Model", category: "development", featured: true,
+    id: "egm", name: "Elephant-Goldfish Model", category: "development", format: "claude-code", featured: true,
     description: "Plan, build and review with a long-memory author (the elephant) and fresh-context reviewers (the goldfish) " +
       "that see only the work, never the conversation.",
     provider: { name: "Google LLC", type: "official" }, logoUrl: "/plugin-logos/egm.svg",
@@ -57,7 +73,7 @@ const entries: readonly PluginCatalogEntry[] = Object.freeze([
     highlights: ["10 specialized reviewers", "9 EGM skills", "Fresh-eyes Goldfish isolation"],
   },
   {
-    id: "superpowers", name: "Superpowers", category: "development", featured: true,
+    id: "superpowers", name: "Superpowers", category: "development", format: "claude-code", featured: true,
     description: "Structured engineering workflows with brainstorming, implementation planning, subagent execution and TDD discipline.",
     provider: { name: "Obra", type: "community" }, logoUrl: "/plugin-logos/superpowers.svg",
     install: { kind: "github", repo: "obra/superpowers", pluginName: "superpowers" },
@@ -113,6 +129,18 @@ const entries: readonly PluginCatalogEntry[] = Object.freeze([
   official("plugin-dev", "Plugin Development", "development", "plugin-dev",
     "A toolkit for building plugins: skills, commands, agents, hooks, MCP servers and manifests.",
     ["Plugin scaffolding", "Component guides", "Validation agents"]),
+  openai("build-web-apps", "Build Web Apps", "development", "web-apps",
+    "OpenAI skills for building, reviewing and testing web apps.",
+    ["Frontend testing & debugging", "React & shadcn/ui practices", "Stripe & Supabase guidance"]),
+  openai("build-web-data-visualization", "Web Data Visualization", "design", "data-viz",
+    "Design, critique, implement and test charts, maps, dashboards and diagrams for the web.",
+    ["18 visualization skills", "Accessible charts", "D3, Canvas & three.js"]),
+  openai("game-studio", "Game Studio", "development", "game-studio",
+    "Design, prototype and playtest 2D and 3D browser games.",
+    ["Phaser & three.js", "Sprite & asset pipelines", "Playtesting"]),
+  openai("expo", "Expo", "development", "mobile-apps",
+    "Build, deploy, upgrade and debug Expo and React Native apps.",
+    ["Native UI", "Deployment & CI/CD", "SDK upgrades"], { name: "Expo", type: "official" }),
 ]);
 
 export function findCatalogPlugin(id: string): PluginCatalogEntry | undefined {
@@ -122,7 +150,7 @@ export function findCatalogPlugin(id: string): PluginCatalogEntry | undefined {
 /** The installed plugin a catalog entry corresponds to: by recorded catalog ID, then by plugin ID. */
 export function installedCatalogPlugin(entry: PluginCatalogEntry, installed: readonly InstalledPlugin[]): InstalledPlugin | undefined {
   return installed.find((plugin) => plugin.installOrigin?.catalogId === entry.id) ??
-    installed.find((plugin) => plugin.id === entry.install.pluginName);
+    installed.find((plugin) => plugin.id === entry.install.pluginName && (plugin.format === "openai") === (entry.format === "openai"));
 }
 
 export function pluginCatalog(installed: readonly InstalledPlugin[]) {

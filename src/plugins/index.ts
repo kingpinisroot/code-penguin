@@ -3,8 +3,9 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { VERSION } from "../version.js";
-import { claudeComponents, type PluginAuthor, type PluginMcpServer } from "./claude.js";
-import { expandClaudePluginVars } from "./markdown.js";
+import { claudeComponents, distinctServerName, pluginMetadata, type PluginAuthor, type PluginMcpServer } from "./claude.js";
+import { CODEX_MANIFEST, isPortableManifest, openAiComponents, PORTABLE_MANIFEST } from "./openai.js";
+import { expandClaudePluginVars, expandOpenAiPluginVars } from "./markdown.js";
 import type { McpServerDef } from "../mcp/index.js";
 import type { SkillConfig } from "../config/index.js";
 import type { SubagentDef } from "../subagents/index.js";
@@ -35,9 +36,10 @@ export interface PluginManifest {
   contributes: Contribution[];
   commands?: Array<{ name: string; skillId: string; description?: string }>;
   hooks?: HookDef[];
-  format?: "claude-code";
+  format?: "claude-code" | "openai";
   skills?: SkillConfig[];
   agents?: SubagentDef[];
+  /** Parts of the plugin Penguin does not load, with the reason where it is not obvious. */
   ignored?: string[];
   displayName?: string;
   author?: PluginAuthor;
@@ -49,7 +51,7 @@ export interface PluginManifest {
   /** Plugin-relative PNG or SVG icon. */
   iconPath?: string;
   /** Where the definition came from. */
-  source?: "penguin" | "claude-code";
+  source?: "penguin" | "claude-code" | "openai";
   /** Plugin MCP servers, namespaced `plugin-<id>-<server>`. */
   mcpServers?: PluginMcpServer[];
   /** Installed plugin directory; set only for installed plugins. */
@@ -257,9 +259,12 @@ function compatibilityError(manifest: PluginManifest): string | undefined {
 /** Concrete component definitions for a plugin installed at `pluginRoot`. */
 function materialize(manifest: PluginManifest, pluginRoot: string, pluginData: string): PluginManifest {
   const plugin = { ...manifest, pluginRoot, pluginData };
-  if (manifest.format !== "claude-code") return plugin;
+  if (!manifest.format) return plugin;
   const vars = { pluginRoot, pluginData };
-  const expand = (value: string) => expandClaudePluginVars(value, vars);
+  const openai = manifest.format === "openai";
+  const expand = (value: string) => openai ? expandOpenAiPluginVars(value, vars) : expandClaudePluginVars(value, vars);
+  const pluginEnv = { CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData,
+    ...(openai ? { PLUGIN_ROOT: pluginRoot, PLUGIN_DATA: pluginData } : {}) };
   const expandRecord = (value?: Record<string, string>) =>
     value && Object.fromEntries(Object.entries(value).map(([key, item]) => [key, expand(item)]));
   const inside = (relative: string) => {
@@ -273,13 +278,13 @@ function materialize(manifest: PluginManifest, pluginRoot: string, pluginData: s
       ...(skill.sourcePath ? { sourcePath: inside(skill.sourcePath) } : {}) })),
     agents: manifest.agents?.map((agent) => ({ ...agent, prompt: expand(agent.prompt) })),
     // Commands keep their ${CLAUDE_PLUGIN_*} references; the shell expands them from env.
-    hooks: manifest.hooks?.map((hook) => ({ ...hook, env: { ...(hook.env ?? {}), CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData } })),
+    hooks: manifest.hooks?.map((hook) => ({ ...hook, env: { ...(hook.env ?? {}), ...pluginEnv } })),
     mcpServers: manifest.mcpServers?.map((server) => ({
       ...server,
       ...(server.command ? { command: expand(server.command) } : {}),
       ...(server.args ? { args: server.args.map(expand) } : {}),
-      ...(server.env ? { env: { ...expandRecord(server.env), CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData } }
-        : server.transport === "stdio" ? { env: { CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_DATA: pluginData } } : {}),
+      ...(server.env ? { env: { ...expandRecord(server.env), ...pluginEnv } }
+        : server.transport === "stdio" ? { env: pluginEnv } : {}),
       ...(server.url ? { url: expand(server.url) } : {}),
       ...(server.headers ? { headers: expandRecord(server.headers) } : {}),
     })),
@@ -291,9 +296,44 @@ function claudeVersion(value: unknown): string {
   return /^(\d+\.\d+\.\d+)/.exec(value.trim())?.[1] ?? (/^\d+\.\d+$/.test(value.trim()) ? `${value.trim()}.0` : "0.0.0");
 }
 
+const NATIVE_FIELDS = new Set(["$schema", "manifestVersion", "id", "name", "version", "description", "compatibility", "permissions",
+  "contributes", "commands", "hooks", "displayName", "author", "homepage", "repository", "license", "keywords", "documentation", "documentationUrl"]);
+const NATIVE_CONTRIBUTIONS = new Set(["commands", "hooks"]);
+
+/** What a valid `penguin-plugin.json` names but Penguin has no loader for. */
+function nativeIgnored(manifest: Record<string, unknown>, contributes: readonly string[]): string[] {
+  return [
+    ...contributes.filter((item) => !NATIVE_CONTRIBUTIONS.has(item))
+      .map((item) => `contributes.${item} (not loaded from ${PLUGIN_MANIFEST})`),
+    ...Object.keys(manifest).filter((key) => !NATIVE_FIELDS.has(key)).slice(0, 64)
+      .map((key) => `${key.slice(0, 60)} (not supported in ${PLUGIN_MANIFEST})`),
+  ];
+}
+
+/** Permissions and contributions for imported components. */
+function componentAccess({ skills, agents, hooks, mcpServers }:
+  Pick<Awaited<ReturnType<typeof claudeComponents>>, "skills" | "agents" | "hooks" | "mcpServers">) {
+  const stdio = mcpServers.some((server) => server.transport === "stdio");
+  const remote = mcpServers.some((server) => server.transport === "http");
+  const permissions = [
+    ...(skills.length ? ["commands.register"] : []),
+    ...(agents.length ? ["agents.register"] : []),
+    ...(hooks.length ? ["hooks.register"] : []),
+    ...(mcpServers.length ? ["mcp.register"] : []),
+    ...(hooks.length || stdio ? ["shell.execute"] : []),
+    ...(remote ? ["network"] : []),
+  ];
+  const contributes: Contribution[] = [
+    ...(skills.length ? ["commands" as const] : []), ...(agents.length ? ["agents" as const] : []),
+    ...(hooks.length ? ["hooks" as const] : []), ...(mcpServers.length ? ["mcp" as const] : []),
+  ];
+  return { permissions, contributes };
+}
+
 /**
  * Read and validate the plugin manifest in `directory`: `penguin-plugin.json`,
- * or a Claude Code `.claude-plugin/plugin.json` with its components.
+ * a Claude Code `.claude-plugin/plugin.json`, or an OpenAI `plugin.json` /
+ * `.codex-plugin/plugin.json`, in that order, with its components.
  */
 export async function readPluginManifest(directory: string): Promise<PluginManifest> {
   const dirInfo = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
@@ -315,37 +355,77 @@ export async function readPluginManifest(directory: string): Promise<PluginManif
     }
   };
   const native = await readManifest(file);
-  if (native) return { ...validatePluginManifest(native.value), source: "penguin" };
+  if (native) {
+    const manifest = validatePluginManifest(native.value);
+    const ignored = nativeIgnored(native.value as Record<string, unknown>, manifest.contributes);
+    for (const other of [".claude-plugin/plugin.json", CODEX_MANIFEST]) {
+      if (await fs.lstat(path.join(realDirectory, other)).catch(() => undefined)) {
+        ignored.push(`${other} (${PLUGIN_MANIFEST} is used instead)`);
+      }
+    }
+    return { ...manifest, source: "penguin", ...pluginMetadata(native.value as Record<string, unknown>), ...(ignored.length ? { ignored } : {}) };
+  }
   const claudeDir = path.join(realDirectory, ".claude-plugin");
   const claudeInfo = await fs.lstat(claudeDir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
-  if (!claudeInfo?.isDirectory() || claudeInfo.isSymbolicLink()) invalid(`${PLUGIN_MANIFEST} or .claude-plugin/plugin.json is required.`);
+  if (!claudeInfo) {
+    const openai = await readOpenAiManifest(realDirectory, readManifest);
+    if (openai) return openai;
+    invalid(`${PLUGIN_MANIFEST}, .claude-plugin/plugin.json, ${CODEX_MANIFEST} or an Agent Plugins ${PORTABLE_MANIFEST} is required.`);
+  }
+  if (!claudeInfo.isDirectory() || claudeInfo.isSymbolicLink()) invalid(".claude-plugin must be a regular directory.");
   const claude = (await readManifest(path.join(claudeDir, "plugin.json")))?.value;
   if (!object(claude) || typeof claude.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(claude.name)) {
     invalid("Claude plugin manifest needs a lowercase plugin name.");
   }
   const { skills, agents, hooks, mcpServers, ignored, metadata } = await claudeComponents(realDirectory, claude.name, claude)
     .catch((error: unknown) => invalid(error instanceof Error ? error.message : "Invalid Claude plugin components."));
-  const stdio = mcpServers.some((server) => server.transport === "stdio");
-  const remote = mcpServers.some((server) => server.transport === "http");
-  const permissions = [
-    ...(skills.length ? ["commands.register"] : []),
-    ...(agents.length ? ["agents.register"] : []),
-    ...(hooks.length ? ["hooks.register"] : []),
-    ...(mcpServers.length ? ["mcp.register"] : []),
-    ...(hooks.length || stdio ? ["shell.execute"] : []),
-    ...(remote ? ["network"] : []),
-  ];
-  const contributes: Contribution[] = [
-    ...(skills.length ? ["commands" as const] : []), ...(agents.length ? ["agents" as const] : []),
-    ...(hooks.length ? ["hooks" as const] : []), ...(mcpServers.length ? ["mcp" as const] : []),
-  ];
+  const { permissions, contributes } = componentAccess({ skills, agents, hooks, mcpServers });
   const description = typeof claude.description === "string" ? claude.description.trim().slice(0, 1000) : undefined;
   return { ...validatePluginManifest({ manifestVersion: 1, id: claude.name, name: claude.name,
     version: claudeVersion(claude.version), ...(description ? { description } : {}), permissions, contributes }),
     format: "claude-code", source: "claude-code", ...metadata, skills, agents,
     ...(hooks.length ? { hooks } : {}), ...(mcpServers.length ? { mcpServers } : {}), ignored };
+}
+
+/** The OpenAI plugin in `directory`; undefined when it has no OpenAI manifest. */
+async function readOpenAiManifest(directory: string,
+  readManifest: (file: string) => Promise<{ value: unknown } | undefined>): Promise<PluginManifest | undefined> {
+  const folder = await fs.lstat(path.join(directory, ".codex-plugin")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (folder && (!folder.isDirectory() || folder.isSymbolicLink())) invalid(".codex-plugin must be a regular directory.");
+  const codex = folder && await readManifest(path.join(directory, CODEX_MANIFEST));
+  // Other tools also use a root plugin.json; next to a Codex manifest an unrelated one is not an error.
+  const root = (await readManifest(path.join(directory, PORTABLE_MANIFEST)))?.value;
+  const portable = isPortableManifest(root) ? root : undefined;
+  if (!portable && !codex) return undefined;
+  const { id, manifest, skills, mcpServers, ignored, metadata } = await openAiComponents(directory, { portable, codex: codex?.value })
+    .catch((error: unknown) => invalid(error instanceof Error ? error.message : "Invalid OpenAI plugin components."));
+  const description = typeof manifest.description === "string" ? manifest.description.trim().slice(0, 1000) : undefined;
+  return { ...validatePluginManifest({ manifestVersion: 1, id, name: manifest.name, version: claudeVersion(manifest.version),
+    ...(description ? { description } : {}), ...componentAccess({ skills, agents: [], hooks: [], mcpServers }) }),
+    format: "openai", source: "openai", ...metadata, skills, ...(mcpServers.length ? { mcpServers } : {}), ignored };
+}
+
+/**
+ * Plugins "a" (server "b-c") and "a-b" (server "c") both yield
+ * `plugin-a-b-c`. The plugin installed first keeps the name, enabled or not,
+ * so a tool approval can never move to another plugin's server.
+ */
+function distinctMcpNames(plugins: InstalledPlugin[]): InstalledPlugin[] {
+  const taken = new Set<string>();
+  const renamed = new Map<string, PluginMcpServer[]>();
+  for (const plugin of [...plugins].sort((a, b) => a.installedAt.localeCompare(b.installedAt) || a.id.localeCompare(b.id))) {
+    if (!plugin.mcpServers) continue;
+    renamed.set(plugin.id, plugin.mcpServers.map((server) => {
+      const name = taken.has(server.name) ? distinctServerName(server.name, plugin.id, server.pluginServer) : server.name;
+      taken.add(name);
+      return name === server.name ? server : { ...server, name };
+    }));
+  }
+  return plugins.map((plugin) => renamed.has(plugin.id) ? { ...plugin, mcpServers: renamed.get(plugin.id) } : plugin);
 }
 
 export class PluginRegistry {
@@ -432,15 +512,13 @@ export class PluginRegistry {
 
   async get(id: string): Promise<InstalledPlugin | undefined> {
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(id)) return undefined;
-    const store = await this.readStore();
-    const record = store.plugins.find((item) => item.id === id);
-    return record ? this.hydrate(record) : undefined;
+    return (await this.list()).find((item) => item.id === id);
   }
 
   async list(): Promise<InstalledPlugin[]> {
     const store = await this.readStore();
     const result = await Promise.all(store.plugins.map((record) => this.hydrate(record)));
-    return result.sort((a, b) => a.name.localeCompare(b.name));
+    return distinctMcpNames(result).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   /**
@@ -488,7 +566,8 @@ export class PluginRegistry {
           totalBytes += info.size;
           if (totalBytes > MAX_PLUGIN_BYTES) invalid("Plugin exceeds the 25 MiB installation limit.");
           const { data } = await readBoundedFile(src, { strictPath: true, maxBytes: info.size });
-          await fs.writeFile(dest, data, { mode: 0o600, flag: "wx" });
+          // Keep only the owner's execute bit, so bundled launchers start; never group, other, setuid or setgid.
+          await fs.writeFile(dest, data, { mode: info.mode & 0o100 ? 0o700 : 0o600, flag: "wx" });
         } else invalid("Plugin directories may contain only regular files and folders.");
       }
     };

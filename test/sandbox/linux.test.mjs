@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 import { linuxSandboxArgs } from "../../src/sandbox/linux.ts";
+import { resolveRuntimeVisibility } from "../../src/sandbox/runtime.ts";
 import { bash } from "../../src/tools/bash.ts";
 import { HookManager } from "../../src/hooks/manager.ts";
 
@@ -284,4 +285,79 @@ test("plugin read roots mount cleanly even when readPaths covers an ancestor of 
   }, { workspace, sandbox });
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(result.stdout.trim(), "plugin contentro");
+});
+
+/** An active plugin below a masked state directory, and a way to run one of its files as an MCP server would. */
+async function pluginSandbox(t, files, readRoots = () => []) {
+  const root = await fs.realpath(await mkdtemp(join(tmpdir(), "penguin-plugin-exec-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "project");
+  const state = join(root, "state");
+  const plugin = join(state, "plugins", "demo");
+  await mkdir(workspace);
+  await mkdir(join(plugin, "bin"), { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    await mkdir(join(plugin, name, ".."), { recursive: true });
+    await writeFile(join(plugin, name), content, { mode: 0o755 });
+  }
+  await writeFile(join(state, "registry.json"), "{}");
+  const tool = join(root, "penguin-granted-tool");
+  await writeFile(tool, "#!/bin/sh\necho granted\n", { mode: 0o755 });
+  const sandbox = new SandboxManager("workspace-write", [], workspace, [], "blocked", state, true, [tool], readRoots(root), undefined, [plugin]);
+  const diagnostic = await new SandboxManager("workspace-write", [], workspace).diagnose();
+  const run = async (command, args = []) => {
+    const { child } = await sandbox.executeMcp(command, args, undefined, { PATH: "/usr/bin:/bin" }, { PLUGIN_ROOT: plugin });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.stdin.end("ping\n");
+    const [code] = await once(child, "close");
+    return { code, stdout, stderr };
+  };
+  return { root, workspace, state, plugin, tool, run, unavailable: diagnostic.status !== "available" && diagnostic.detail };
+}
+
+const SERVE = [
+  "#!/bin/sh", "read line", 'echo "reply $line"',
+  '(echo x > "$0") 2>/dev/null && echo writable || echo readonly',
+  'touch "$PLUGIN_ROOT/new" 2>/dev/null && echo writable || echo readonly',
+  'test -e "$PLUGIN_ROOT/../../registry.json" && echo visible || echo hidden',
+  "penguin-granted-tool", "for fd in /proc/self/fd/*; do case $(readlink $fd) in /*state*) echo leaked;; esac; done", "",
+].join("\n");
+const SERVED = "reply ping\nreadonly\nreadonly\nhidden\ngranted\n";
+
+test("a bundled plugin executable runs from its read-only plugin root next to other granted runtimes", async (t) => {
+  const { plugin, run, unavailable } = await pluginSandbox(t, { "bin/serve": SERVE });
+  if (unavailable) return t.skip(`Bubblewrap unavailable: ${unavailable}`);
+  assert.deepEqual(await run(join(plugin, "bin", "serve")), { code: 0, stdout: SERVED, stderr: "" });
+});
+
+test("a granted executable below a configured read root runs", async (t) => {
+  const { plugin, run, unavailable } = await pluginSandbox(t, { "bin/serve": SERVE }, (root) => [root]);
+  if (unavailable) return t.skip(`Bubblewrap unavailable: ${unavailable}`);
+  assert.deepEqual(await run(join(plugin, "bin", "serve")), { code: 0, stdout: SERVED, stderr: "" });
+});
+
+test("plugin executables stay behind the plugin mount: no extra mounts, masks kept, outer packages ignored", async (t) => {
+  const { root, workspace, plugin, run, unavailable } = await pluginSandbox(t, {
+    "bin/serve": SERVE, "bin/linked": SERVE, "server.js": "", "package.json": '{"name":"demo"}',
+  });
+  // A package.json above the plugin must not turn its parent folders into a runtime package.
+  await writeFile(join(root, "package.json"), '{"name":"outer"}');
+  await link(join(plugin, "bin", "linked"), join(root, "outside-link"));
+  const { policy } = new SandboxManager("workspace-write", [], workspace, [], "blocked", join(root, "state"), true, [], [], undefined, [plugin]);
+  const visibility = (command, args) => resolveRuntimeVisibility([], policy, { PATH: "/usr/bin:/bin" }, workspace, command, args);
+  assert.deepEqual((await visibility(join(plugin, "bin", "serve"))).mounts, []);
+  await rm(join(plugin, "package.json"));
+  const bare = await visibility(join(plugin, "bin", "serve"));
+  assert.deepEqual([bare.mounts, bare.links, bare.command], [[], [], join(plugin, "bin", "serve")]);
+  // Files outside an active plugin root are still mounted one by one.
+  await rm(join(root, "package.json"));
+  assert.deepEqual((await visibility(join(root, "penguin-granted-tool"))).mounts.map(({ destination }) => destination),
+    [join(root, "penguin-granted-tool")]);
+  if (unavailable) return t.skip(`Bubblewrap unavailable: ${unavailable}`);
+  const linked = await run(join(plugin, "bin", "linked"));
+  assert.notEqual(linked.code, 0);
+  assert.equal(linked.stdout, "", "a multiply linked plugin file stays masked");
 });

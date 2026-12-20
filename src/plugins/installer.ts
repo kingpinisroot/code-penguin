@@ -20,8 +20,9 @@ import path from "node:path";
 import { readTextFile } from "../util/fsx.js";
 import { findCatalogPlugin } from "./catalog.js";
 import {
-  PluginRegistryError, readPluginManifest, type InstalledPlugin, type PluginInstallOrigin, type PluginManifest, type PluginRegistry,
+  PLUGIN_MANIFEST, PluginRegistryError, readPluginManifest, type InstalledPlugin, type PluginInstallOrigin, type PluginManifest, type PluginRegistry,
 } from "./index.js";
+import { CODEX_MANIFEST, isPortableManifest, PORTABLE_MANIFEST } from "./openai.js";
 
 const MAX_MARKETPLACE_BYTES = 256 * 1024;
 const MAX_CLAUDE_INDEX_BYTES = 1024 * 1024;
@@ -413,11 +414,15 @@ async function insideDirectory(root: string, relative: string): Promise<string |
 }
 
 async function hasPluginManifest(directory: string): Promise<boolean> {
-  for (const file of ["penguin-plugin.json", ".claude-plugin/plugin.json"]) {
+  for (const file of [PLUGIN_MANIFEST, ".claude-plugin/plugin.json", CODEX_MANIFEST]) {
     const info = await fs.lstat(path.join(directory, file)).catch(() => undefined);
     if (info) return true;
   }
-  return false;
+  // Other tools use a root plugin.json too; only an Agent Plugins manifest counts.
+  try {
+    return isPortableManifest(JSON.parse(await readTextFile(path.join(directory, PORTABLE_MANIFEST),
+      { strictPath: true, maxBytes: MAX_MARKETPLACE_BYTES })));
+  } catch { return false; }
 }
 
 export type MarketplaceSource =
@@ -442,6 +447,7 @@ export interface MarketplacePlugin {
 
 export interface Marketplace {
   name: string;
+  displayName?: string;
   description?: string;
   owner?: string;
   /** Marketplace file, relative to the inspected folder. */
@@ -470,6 +476,14 @@ function remoteEntrySource(value: Record<string, unknown>): MarketplaceSource {
     return github ? { kind: "github", repo: githubRepo(github[1], github[2]), ...pin, ...sub } : { kind: "git", url, ...pin, ...sub };
   }
   return { kind: "unsupported", type: type.slice(0, 40) || "unknown" };
+}
+
+/** A marketplace-relative folder: a string, or OpenAI's `{ "source": "local", "path": "./x" }`. */
+function localEntryPath(source: unknown): string | undefined {
+  if (typeof source === "string") return source.trim();
+  if (!record(source) || source.source !== "local") return undefined;
+  if (typeof source.path !== "string") bad("Local marketplace sources need a path.");
+  return source.path.trim();
 }
 
 /**
@@ -512,7 +526,8 @@ export async function inspectMarketplaceDirectory(dir: string): Promise<Marketpl
   }
   const owner = typeof parsed.owner === "string" ? text(parsed.owner, 200) : record(parsed.owner) ? text(parsed.owner.name, 200) : undefined;
   const description = text(parsed.description, 1000) ?? text(metadata.description, 1000);
-  const marketplace: Marketplace = { name: text(parsed.name, 100) ?? path.basename(root), ...(description ? { description } : {}),
+  const displayName = record(parsed.interface) ? text(parsed.interface.displayName, 100) : undefined;
+  const marketplace: Marketplace = { name: text(parsed.name, 100) ?? path.basename(root), ...(displayName ? { displayName } : {}), ...(description ? { description } : {}),
     ...(owner ? { owner } : {}), file, plugins: [], ignored: [] };
   for (const [index, item] of parsed.plugins.entries()) {
     const name = record(item) && typeof item.name === "string" && PLUGIN_NAME.test(item.name) ? item.name : undefined;
@@ -529,8 +544,8 @@ export async function inspectMarketplaceDirectory(dir: string): Promise<Marketpl
       ...(homepage && /^https:\/\//i.test(homepage) ? { homepage } : {}),
       ...(author ? { author } : {}) };
     try {
-      if (typeof item.source === "string") {
-        const raw = item.source.trim();
+      const raw = localEntryPath(item.source);
+      if (raw !== undefined) {
         // "./x" is relative to the marketplace root; a bare "x" to metadata.pluginRoot.
         const relative = /^\.(?:\/|$)/.test(raw) || pluginRoot === "." ? subdirectory(raw, "Marketplace plugin source")
           : subdirectory(path.posix.join(pluginRoot, subdirectory(raw, "Marketplace plugin source")), "Marketplace plugin source");
@@ -538,6 +553,7 @@ export async function inspectMarketplaceDirectory(dir: string): Promise<Marketpl
         const directory = await insideDirectory(root, relative);
         if (directory) entry.directory = directory;
         else entry.error = `Plugin folder not found: ${relative}`;
+        if (record(item.policy) && item.policy.installation === "NOT_AVAILABLE") entry.error = "The marketplace marks this plugin as not available.";
       } else if (record(item.source)) {
         entry.source = remoteEntrySource(item.source);
         if (entry.source.kind === "unsupported") entry.error = `Marketplace source type ${entry.source.type} is not supported.`;
@@ -583,12 +599,18 @@ export interface InspectedPlugin {
   mcpCount?: number;
   hasIcon?: boolean;
   alreadyInstalled?: boolean;
+  /** Undefined for native Penguin plugins. */
+  format?: PluginManifest["format"];
+  /** Permissions the plugin will ask for. */
+  permissions?: string[];
+  /** Parts of the plugin Penguin will not load. */
+  ignored?: string[];
 }
 
 export interface PluginSourceInspection {
   kind: "plugin" | "marketplace";
   source: PluginSource;
-  marketplace?: { name: string; description?: string; owner?: string; pluginCount: number };
+  marketplace?: { name: string; displayName?: string; description?: string; owner?: string; pluginCount: number };
   plugins: InspectedPlugin[];
 }
 
@@ -598,6 +620,7 @@ function manifestSummary(manifest: PluginManifest, installed?: readonly Installe
     ...(manifest.displayName ? { displayName: manifest.displayName } : {}),
     ...(manifest.description ? { description: manifest.description } : {}),
     version: manifest.version,
+    ...(manifest.format ? { format: manifest.format } : {}), permissions: manifest.permissions, ignored: manifest.ignored ?? [],
     skillCount: manifest.skills?.length ?? 0, agentCount: manifest.agents?.length ?? 0,
     hookCount: manifest.hooks?.length ?? 0, mcpCount: manifest.mcpServers?.length ?? 0,
     hasIcon: Boolean(manifest.iconPath),
@@ -669,7 +692,7 @@ export async function inspectPluginSource(input: string | PluginSource, options:
         }
       }
       return { kind: "marketplace", source: parsed, plugins,
-        marketplace: { name: marketplace.name, ...(marketplace.description ? { description: marketplace.description } : {}),
+        marketplace: { name: marketplace.name, ...(marketplace.displayName ? { displayName: marketplace.displayName } : {}), ...(marketplace.description ? { description: marketplace.description } : {}),
           ...(marketplace.owner ? { owner: marketplace.owner } : {}), pluginCount: marketplace.plugins.length } };
     }
     if (!await hasPluginManifest(directory)) bad("No plugin manifest or marketplace was found at this source.");

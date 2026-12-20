@@ -75,6 +75,22 @@ interface LinuxSandboxOptions {
   denied: (absolute: string, relative: string) => boolean;
 }
 
+/**
+ * /tmp is a private writable tmpfs; /proc, /dev, /sys and /run are kernel or
+ * host interfaces that must not be exposed to an isolated shell.
+ */
+function isPrivateRuntime(root: string): boolean {
+  return root === "/tmp" || root === "/" ||
+    ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || inside(root, guard) || inside(guard, root));
+}
+
+/** Whether the sandbox mounts `root` (a real `.../plugins/<id>` path) read-only next to the real `workspace` path. */
+export function mountsPluginRoot(root: string, workspace: string): boolean {
+  return path.isAbsolute(root) && path.basename(path.dirname(root)) === "plugins" &&
+    /^[a-z0-9][a-z0-9-]{0,62}$/.test(path.basename(root)) && !isPrivateRuntime(root) &&
+    !inside(workspace, root) && !inside(root, workspace);
+}
+
 export async function dedicatedWorkspace(directory: string): Promise<string> {
   const workspace = await fs.realpath(directory);
   const userHome = await fs.realpath(homedir());
@@ -133,10 +149,6 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
   // so a workspace nested inside a read root stays writable. Deny paths below
   // a read root are masked again; basename deny rules cannot be enumerated for
   // an arbitrary host tree and are enforced by the built-in tools instead.
-  // /tmp is a private writable tmpfs; /proc, /dev, /sys and /run are kernel or
-  // host interfaces that must not be exposed to an isolated shell.
-  const isPrivateRuntime = (root: string) => root === "/tmp" || root === "/" ||
-    ["/proc", "/dev", "/sys", "/run"].some((guard) => root === guard || inside(root, guard) || inside(guard, root));
   // The actual launcher passes its fd table. Keep each root pinned until
   // Bubblewrap takes over, including during the potentially long tree scan.
   async function bindRoot(source: string, destination: string, expected: BigIntStats, writable = false) {
@@ -199,9 +211,7 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
   // They are mounted after the read-root deny masks so a masked state
   // directory under a broad read root cannot hide them.
   for (const root of options.pluginReadRoots ?? []) {
-    if (!path.isAbsolute(root) || path.basename(path.dirname(root)) !== "plugins" ||
-        !/^[a-z0-9][a-z0-9-]{0,62}$/.test(path.basename(root)) || isPrivateRuntime(root) ||
-        inside(workspace, root) || inside(root, workspace) || options.denied(root, ".")) continue;
+    if (!mountsPluginRoot(root, workspace) || options.denied(root, ".")) continue;
     const info = await fs.lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
@@ -304,7 +314,8 @@ export async function linuxSandboxArgs(options: LinuxSandboxOptions, handles?: f
   }
   for (const [index, mount] of (options.runtimeMounts ?? []).entries()) {
     if (mount.directory) args.push("--dir", mount.destination);
-    else args.push("--file", "5", mount.destination);
+    // A read root already holds the file, and no mount point can be created on its read-only mount.
+    else if (!readRoots.some((root) => inside(root, mount.destination))) args.push("--file", "5", mount.destination);
     args.push("--ro-bind-fd", String(6 + index), mount.destination);
   }
   for (const link of options.runtimeLinks ?? []) args.push("--symlink", link.target, link.destination);
