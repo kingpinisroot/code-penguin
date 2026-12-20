@@ -1,30 +1,68 @@
-# Repository Guidelines
+# Code Penguin contributor guide
 
-## Project Structure & Module Organization
+## Repository map
 
-`src/` contains the TypeScript implementation: `core/` runs the agent loop, `llm/` handles providers, `tools/` implements tools, and `desktop/` contains the desktop interface. Related tests live under `test/` in matching directories. CLI launchers are in `bin/`, default configuration in `configs/`, documentation in `docs/`, and packaging scripts in `scripts/`. The build writes generated files to `dist/`; edit source files instead.
+- `src/core/` runs the agent loop. `src/runtime/` integrates Penguin, Codex, Claude Code, OpenCode and Antigravity. `src/llm/` handles model providers.
+- `src/tools/`, `src/permissions/` and `src/sandbox/` govern tool execution. Preserve permission checks, sandbox boundaries and project configuration validation.
+- `src/plugins/`, `src/skills/`, `src/mcp/` and `src/hooks/` implement extensions and integrations.
+- `src/desktop/` contains the desktop UI and server. Check the relevant `*_CONTRACT.md` before changing shared behavior. Electron starts in `electron.mjs`.
+- Tests mirror the source tree under `test/`. CLI launchers live in `bin/`, defaults in `configs/` and packaging scripts in `scripts/`. Edit sources and rebuild generated files in `dist/`.
 
-## Build, Test, and Development Commands
+## Working documents
 
-- `npm ci` installs the locked development dependencies. Node.js 20 or newer is required.
-- `npm run build` bundles the application; `npm run watch` rebuilds on changes.
-- `npm test` builds first and runs the full test suite.
-- `npm run typecheck` checks TypeScript without emitting files.
-- `npm start -- --help` runs the CLI; `npm run desktop` launches Electron.
-- `npm run package:deb` builds a Debian package; see the README for its additional requirements.
+Keep public guides in `docs/`. The npm package includes that directory, even when a local document has never been committed. Keep durable API and UI contracts with the code that uses them. Check incoming links before moving existing documentation.
 
-## Coding Style & Naming Conventions
+Use the ignored `.local/` directory at the repository root for private working material. Create subdirectories as needed.
 
-Follow `.editorconfig`: two spaces, LF line endings, UTF-8, and a final newline. TypeScript uses strict checking and ESM imports; follow the existing `.js` import suffix convention in source files. Use descriptive camelCase for functions and variables, PascalCase for types and classes, and match the surrounding file naming. No dedicated lint or formatting script is configured.
+| Directory | Contents |
+| --- | --- |
+| `.local/concepts/` | Product ideas and prototypes |
+| `.local/research/` | Source notes and comparisons |
+| `.local/reports/` | Analysis and review reports |
+| `.local/audits/` | Audit findings and backlogs |
+| `.local/handoffs/` | Temporary agent handoffs |
+| `.local/planning/` | Draft plans and milestone notes |
 
-## Testing Guidelines
+Keep builds and tests independent of local files. Git does not back them up. Never put credentials in notes, logs, fixtures or commits. Use environment variables or the configured credential store.
 
-Tests use Node's `node:test` and `node:assert/strict`, executed through `tsx`. Name files `*.test.mjs` and place them alongside the relevant area under `test/`, for example `test/permissions/engine.test.mjs`. Add focused tests for behavior changes. During iteration, run only the targeted test file(s) (`npx tsx --test test/.../*.test.mjs`) to save time and output tokens; run `npm run typecheck` and `npm test -- --test-reporter=dot` once before finishing to verify the full suite cleanly without noisy logs. No coverage threshold is configured.
+## Collaboration
 
-## Commit & Pull Request Guidelines
+When delegation is requested, use the agreed roles when available.
 
-Recent commits use scoped conventional subjects such as `feat(sandbox): unify process execution policy` and `fix(runtime): cancel lifecycle hooks with the active run`. Keep subjects concise and imperative. For pull requests, explain the change and its motivation, link relevant issues, and report checks run; include screenshots for visible desktop changes.
+- Astra coordinates work and owns frontend, architecture and integration.
+- Opus handles complex backend implementation and can take over coordination.
+- SubQ Savant handles analysis, tests, long logs and reviews.
+- DeepSeek Flash handles small fixes and checks selectively because usage is billed.
 
-## Security & Configuration
+### Shared work and handoffs
 
-Keep credentials out of commits and configuration files; use environment variables for secrets. Preserve permission checks, sandbox boundaries, and validation when changing tool execution or project configuration.
+- Agree on file ownership and scope before editing shared files.
+- Coordinate parallel work to avoid overlapping changes.
+- Hand off modified files, implementation decisions, test results and known limitations.
+- Independently verify contributed changes before integration.
+
+## Implementation conventions
+
+Follow `.editorconfig` with two spaces, LF, UTF-8 and a final newline. Use strict TypeScript, ESM imports with `.js` suffixes, descriptive camelCase names and PascalCase types and classes. Match surrounding file names.
+
+- For model logos, update the SVG symbols in `src/desktop/index.html` and family matching in `src/desktop/app.js`. Prefer the model family over its hosting provider. Check fallback behavior and light and dark themes.
+- For catalog plugins, verify the upstream manifest, install path, supported components, author and license. Update `src/plugins/catalog.ts`, add safe SVGs under `src/desktop/plugin-logos/` and register them in both `build.js` and `src/desktop/server.ts`. Check catalog filters and installation metadata.
+
+## Build and verification
+
+Use Node.js 20+ and `npm ci` for locked dependencies. Run `npm run build` to bundle or `npm run watch` during development. Launch with `npm start -- --help` or `npm run desktop`. See the README for Debian prerequisites before `npm run package:deb`.
+
+Use `node:test` and `node:assert/strict` in focused `*.test.mjs` files. Add tests for behavior changes. During iteration, run only relevant tests, for example `npx tsx --test test/plugins/catalog-installer.test.mjs`.
+
+Desktop workbench tests import the built server from `dist/`. Rebuild after source changes before running them directly. Use Node.js 22+ and a Chromium-compatible executable. On resource-constrained machines, run affected browser tests individually. For example, with Brave installed on Linux, run
+
+```sh
+npm run build
+PENGUIN_TEST_BROWSER=/usr/bin/brave-browser npx tsx --test --test-name-pattern='Plugins catalog filters' test/desktop/workbench.test.mjs
+```
+
+Before finishing, run `npm run typecheck` and `npm test -- --test-reporter=dot` once. The test script rebuilds first. Leave `PENGUIN_TEST_BROWSER` unset for the routine suite and report skipped tests separately. Reserve full browser runs for release verification. When changing package contents, inspect `npm pack --dry-run --ignore-scripts`.
+
+## Commits and pull requests
+
+Review `git status --short` and the staged diff. Include required assets and keep unrelated edits separate. Use concise imperative subjects such as `feat(desktop): add provider logos`. Explain the motivation, link relevant issues and report checks in the PR. Include screenshots for visible desktop changes.

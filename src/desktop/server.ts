@@ -1,3 +1,4 @@
+import { subscriptionLimits } from "./subscription-limits.js";
 import { mcpShareRuntimes, prepareRuntimeMcp, sharedMcpRuntimes } from "./runtime-mcp.js";
 import { capabilityInventory, CapabilityStore, carryHookChoices, hookId, hookSources, resolveCapabilities, type HookSource } from "../runtime/capabilities.js";
 import type { AgentRuntime, InteractionResponse, RuntimeSelection, RuntimeTerminal } from "../runtime/agent.js";
@@ -179,6 +180,10 @@ const assets = new Map([
   ["/plugin-logos/web-apps.svg", ["plugin-logos/web-apps.svg", "image/svg+xml"]],
   ["/plugin-logos/data-viz.svg", ["plugin-logos/data-viz.svg", "image/svg+xml"]],
   ["/plugin-logos/game-studio.svg", ["plugin-logos/game-studio.svg", "image/svg+xml"]],
+  ["/plugin-logos/skill-creator.svg", ["plugin-logos/skill-creator.svg", "image/svg+xml"]],
+  ["/plugin-logos/math-olympiad.svg", ["plugin-logos/math-olympiad.svg", "image/svg+xml"]],
+  ["/plugin-logos/remotion.svg", ["plugin-logos/remotion.svg", "image/svg+xml"]],
+  ["/plugin-logos/hyperframes.svg", ["plugin-logos/hyperframes.svg", "image/svg+xml"]],
   ["/plugin-logos/mobile-apps.svg", ["plugin-logos/mobile-apps.svg", "image/svg+xml"]],
   ["/plugin-logos/claude-plugin.svg", ["plugin-logos/claude-plugin.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
@@ -393,6 +398,7 @@ export interface DesktopNotification {
 }
 
 interface DesktopOptions {
+  subscriptionLimits?: typeof subscriptionLimits;
   cwd?: string;
   /**
    * The hidden scratch folder the launcher opens when no project was chosen
@@ -1040,6 +1046,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     }
     if (request.method !== "GET" && request.headers.origin !== `http://${host}`) {
       throw new RequestError(403, "Invalid request origin.");
+    }
+
+    if (request.method === "GET" && pathname === "/api/usage/subscriptions") {
+      const { providers } = await (settings.subscriptionLimits ?? subscriptionLimits)();
+      return json(response, { version: 1, providers });
     }
 
     const prefs = settings.preferences?.get(workspace) ?? {};
@@ -4286,6 +4297,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const toolBinding: DesktopToolBinding = {
         runId: id, projectId, memoryWorkspace: project.workspace, sessionId: () => active.sessionId,
         artifacts: artifactStore, drafts: memoryDrafts, scrub: scrubRunError,
+        conversations: () => ({ workspace: runWorkspace, conversations: { penguinHome, projectId, sessionId: active.sessionId } }),
         onArtifact: publishArtifact,
         onDraft: (draft, duplicate, toolCallId) => {
           send("memory_draft", { action: "proposed", runId: id, sessionId: active.sessionId ?? null, projectId, toolCallId, duplicate,

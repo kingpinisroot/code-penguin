@@ -30,7 +30,12 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
       },
     },
   }));
-  const { url, server } = await startDesktop({ cwd: workspace });
+  let checks = 0;
+  const providers = [{ id: "codex", name: "Codex", windows: [{ label: "Weekly", usedPercent: 0 }] }];
+  const { url, server } = await startDesktop({ cwd: workspace, subscriptionLimits: async () => {
+    checks++;
+    return { providers };
+  } });
   const { origin, hash } = new URL(url);
   const headers = { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" };
 
@@ -59,6 +64,13 @@ test("desktop serves its assets and uses the harness for sessions, approvals and
 
   const eventOf = (events, type) => events.find((event) => event.type === type)?.data;
   try {
+    assert.equal((await fetch(origin + "/api/usage/subscriptions")).status, 401);
+    assert.equal(checks, 0);
+    const limits = await send("/api/usage/subscriptions");
+    assert.equal(limits.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await limits.json(), { version: 1, providers });
+    assert.equal(checks, 1);
+
     assert.match(await (await fetch(origin)).text(), /<title>Code Penguin<\/title>/);
     assert.match((await fetch(origin + "/app.mjs")).headers.get("content-type"), /javascript/);
     assert.equal((await fetch(origin + "/api/bootstrap")).status, 401);

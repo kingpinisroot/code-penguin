@@ -432,9 +432,69 @@ export function mountThreads(ui) {
     }, [keep, focus, force], "Keep the transcript intact and shorten the context for the next run. No files are changed.");
   }
 
-  function usage(id, fields = []) {
+  function usage(id, fields = [], openLimits = false) {
     const root = el("div", undefined, "thread-usage");
-    modal("Chat usage", "Done", () => {}, [...fields, root]);
+    const tokens = el("div", undefined, "usage-pane");
+    tokens.append(...fields, root);
+    const limits = el("div", undefined, "usage-pane");
+    const nav = el("div", undefined, "usage-switch");
+    nav.setAttribute("role", "group");
+    nav.ariaLabel = "Usage views";
+    const tokenButton = button("Token usage", () => select(false));
+    const limitButton = button("Limits", () => select(true));
+    nav.append(tokenButton, limitButton);
+    let lastCheck = 0;
+    function select(showLimits) {
+      tokens.hidden = showLimits;
+      limits.hidden = !showLimits;
+      tokenButton.setAttribute("aria-pressed", String(!showLimits));
+      limitButton.setAttribute("aria-pressed", String(showLimits));
+      if (showLimits && (!limits.childElementCount || Date.now() - lastCheck >= 60_000)) void loadLimits();
+    }
+    async function loadLimits() {
+      lastCheck = Date.now();
+      limits.replaceChildren(hint("Checking subscription limits…"));
+      try {
+        const { providers } = await api("/api/usage/subscriptions");
+        if (!visible(limits)) return;
+        limits.replaceChildren();
+        const header = el("div", undefined, "limit-heading");
+        header.append(el("strong", "Subscription usage"), button("Refresh", loadLimits, "quiet-button"));
+        limits.append(header, hint("Account limits across chats. Readings may be cached for up to a minute."));
+        if (!providers.length) limits.append(hint("No subscription limits reported."));
+        for (const provider of providers) {
+          const card = el("section", undefined, "limit-provider");
+          const title = el("h3");
+          const glyph = ["codex", "claude", "antigravity", "opencode"].includes(provider.id) ? provider.id : "plugin";
+          title.append(icon(glyph), displayText(provider.name));
+          card.append(title);
+          if (!provider.windows.length) card.append(hint(displayText(provider.unavailable || "Not reported")));
+          for (const bucket of provider.windows) {
+            const percent = bucket.usedPercent;
+            if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+              card.append(hint("Usage unavailable"));
+              continue;
+            }
+            const label = displayText(bucket.label);
+            const line = el("div", undefined, "limit-heading");
+            line.append(el("span", label), el("strong", percent.toLocaleString(undefined, { maximumFractionDigits: 1 }) + "% used"));
+            const bar = el("progress");
+            bar.max = 100;
+            bar.value = percent;
+            bar.ariaLabel = displayText(provider.name) + " · " + label;
+            card.append(line, bar);
+            if (Number.isFinite(Date.parse(bucket.resetAt))) {
+              card.append(hint("Resets " + new Date(bucket.resetAt).toLocaleString()));
+            }
+          }
+          limits.append(card);
+        }
+      } catch {
+        if (visible(limits)) limits.replaceChildren(hint("Could not load subscription limits."), button("Retry", loadLimits));
+      }
+    }
+    modal("Chat usage", "Done", () => {}, [nav, tokens, limits]);
+    select(openLimits);
     $("cancel").hidden = true;
     async function load() {
       root.replaceChildren(hint("Loading usage…"));

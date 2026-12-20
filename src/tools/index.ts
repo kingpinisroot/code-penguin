@@ -1,5 +1,5 @@
 // PENGUIN: tool registry and tool specification.
-export type { ToolSpec, ToolContext } from "./types.js";
+export type { ConversationScope, ToolSpec, ToolContext } from "./types.js";
 import type { ToolContext } from "./types.js";
 export { TOOL_REGISTRY } from "./types.js";
 
@@ -28,6 +28,7 @@ import "./memory.js";
 import "./sources.js";
 import { loadSkill } from "./skills.js";
 import "./rules.js";
+import { conversationSearch } from "./conversations.js";
 import { loadRuleTool } from "../context/rules.js";
 
 // Tool execution dispatcher. context.workspace defaults to process.cwd().
@@ -55,6 +56,8 @@ export async function executeTool(name: string, args: unknown, context?: ToolCon
       return memoryReadImpl(args, context ?? { workspace: process.cwd() });
     case "memoryWrite":
       return memoryWriteImpl(args, context ?? { workspace: process.cwd() });
+    case "conversationSearch":
+      return conversationSearch(args, context);
     case "sourceList":
       return sourceListImpl(args as import("./sources.js").SourceListArgs, context?.sources ?? [], context?.isPathDenied);
     case "loadSkill":

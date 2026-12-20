@@ -19,7 +19,7 @@ import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-displ
 import { redactSecretsInString, redactUnknown } from "../sessions/index.js";
 import { attachInlineImages, type InlineImage } from "../llm/images.js";
 import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
-import type { ToolContext, ToolSpec } from "../tools/types.js";
+import type { ConversationScope, ToolContext, ToolSpec } from "../tools/types.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionDecision, PermissionRule } from "../permissions/index.js";
 import { buildPromptLayers, promptMessages, type RuntimeSkill } from "../runtime/prompt.js";
@@ -48,7 +48,8 @@ import { isContextLimitError } from "../llm/errors.js";
 import { isRetryableProviderError, PROVIDER_RETRY, providerRetryDelay } from "../llm/routing.js";
 import type { ModelPrice } from "../config/index.js";
 
-const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "sourceList", "sourceRead", "loadSkill", "loadRule"]);
+const READ_ONLY_TOOLS = new Set(["readFile", "glob", "grep", "listFiles", "memorySearch", "memoryRead", "conversationSearch", "sourceList", "sourceRead",
+  "loadSkill", "loadRule"]);
 const EDIT_TOOLS = new Set(["writeFile", "editFile", "applyPatch", "memoryWrite"]);
 
 export type PermissionMode = PlanPermissionMode | "bypass";
@@ -101,6 +102,12 @@ export interface AgentLoopOptions {
   agentSettings?: AgentSettings;
   projectContext?: ProjectContext;
   penguinHome?: string;
+  /**
+   * The project whose earlier conversations this run may search. Adds the
+   * conversationSearch tool; permission rules can deny it or require approval.
+   * Helper agents never receive it.
+   */
+  conversations?: ConversationScope;
   temperature?: number;
   /** Completion budget per provider request; unset leaves the provider's own setting. */
   maxTokens?: number;
@@ -1302,6 +1309,7 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
   const byName = new Map<string, PreparedTool>();
   for (const spec of TOOL_REGISTRY.values()) {
     if ((spec.name === "sourceList" || spec.name === "sourceRead") && !opts.sources?.length) continue;
+    if (spec.name === "conversationSearch" && !opts.conversations) continue;
     if (spec.name === "loadSkill" && !opts.skills?.some((skill) => skill.sourcePath && skill.allowImplicit)) continue;
     byName.set(spec.name, { spec, source: "builtin" });
   }
@@ -1441,6 +1449,7 @@ async function runOneTool(
       isPathDenied: (absolutePath: string) => ctx.sandbox.isToolPathDenied(absolutePath),
       sources: ctx.opts.sources,
       skills: ctx.opts.skills,
+      conversations: ctx.opts.conversations,
       rules: ctx.rules,
       memoryDirectory: ctx.opts.memoryDirectory,
     };

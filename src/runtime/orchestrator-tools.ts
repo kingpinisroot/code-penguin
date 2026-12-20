@@ -24,10 +24,10 @@ export function isOrchestratorTool(name: unknown): name is OrchestratorToolName 
 
 /**
  * Desktop tools a top-level run may get beside delegation (src/desktop/agent-tools.ts).
- * Both write only application records: artifacts, and memory drafts that the
+ * Conversation search is read-only. Writes are limited to artifacts and drafts the
  * user must accept. Offered to a turn only when its toolset names them.
  */
-export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory"] as const);
+export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory", "conversationSearch"] as const);
 export type DesktopToolName = typeof DESKTOP_TOOL_NAMES[number];
 
 export function isDesktopTool(name: unknown): name is DesktopToolName {

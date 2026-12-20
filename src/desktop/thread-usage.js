@@ -57,6 +57,10 @@ export function renderUsage({ el, usageTable, tokenUsageTable, formatDuration },
   }
   root.append(tokenUsageTable(data.totals));
   const totals = extras(data);
+  for (const [source, label] of [["reported", "Reported"], ["estimated", "Estimated"], ["legacy", "Legacy"]]) {
+    const reasoning = data.totals[source]?.reasoningOutputTokens;
+    if (Number.isFinite(reasoning)) totals.push([label + " reasoning tokens", count(reasoning)]);
+  }
   if (totals.length) root.append(usageTable(totals));
   if (!data.runs.length) root.append(el("p", "No recorded runs yet.", "muted"));
   else {
@@ -71,16 +75,19 @@ export function renderUsage({ el, usageTable, tokenUsageTable, formatDuration },
     const runs = section(`Recorded runs · ${data.runs.length}`);
     for (const run of [...data.runs].reverse()) {
       const group = section([new Date(run.timestamp).toLocaleString(), run.runtime, run.actualModel ?? run.model].filter(Boolean).map(safe).join(" · "));
-      const rows = [...metrics(run), ...extras(run)];
-      if (run.providerName || run.provider) rows.unshift(["Provider", safe(run.providerName || run.provider)]);
-      if (Number.isFinite(run.durationMs)) rows.push(["Duration", formatDuration(run.durationMs)]);
-      if (Number.isFinite(run.turns)) rows.push(["Turns", count(run.turns)]);
-      if (run.stopReason) rows.push(["Stop reason", safe(run.stopReason)]);
-      if (run.cost?.reasons?.length && priced) {
-        rows.push([run.cost.status === "unknown" ? "Cost unknown" : "Pricing gaps", run.cost.reasons.map(key => reasons[key] ?? "Unknown").join(", ")]);
-      }
-      group.append(usageTable(rows));
-      if (run.rateLimits?.buckets?.length) group.append(el("h3", "Rate limits"), limits(run.rateLimits));
+      // Build the detailed breakdown only for runs the reader opens.
+      group.addEventListener("toggle", () => {
+        const rows = [...metrics(run), ...extras(run)];
+        if (run.providerName || run.provider) rows.unshift(["Provider", safe(run.providerName || run.provider)]);
+        if (Number.isFinite(run.durationMs)) rows.push(["Duration", formatDuration(run.durationMs)]);
+        if (Number.isFinite(run.turns)) rows.push(["Turns", count(run.turns)]);
+        if (run.stopReason) rows.push(["Stop reason", safe(run.stopReason)]);
+        if (run.cost?.reasons?.length && priced) {
+          rows.push([run.cost.status === "unknown" ? "Cost unknown" : "Pricing gaps", run.cost.reasons.map(key => reasons[key] ?? "Unknown").join(", ")]);
+        }
+        group.append(usageTable(rows));
+        if (run.rateLimits?.buckets?.length) group.append(el("h3", "Rate limits"), limits(run.rateLimits));
+      }, { once: true });
       runs.append(group);
     }
     root.append(runs);
