@@ -8,7 +8,7 @@ const pages = {
   voice: { group: "General", terms: "dictation microphone speech transcribe whisper parakeet stt" },
   notifications: { group: "General", terms: "alerts toasts messages sound" },
   shortcuts: { group: "General", terms: "keyboard keymap hotkeys keys" },
-  models: { group: "Intelligence", terms: "providers reasoning effort pricing fallbacks runtimes api key" },
+  models: { group: "Intelligence", terms: "providers reasoning effort pricing fallbacks runtimes api key usage subscriptions limits tokens" },
   agent: { group: "Intelligence", terms: "behavior autonomy planning" },
   prompt: { group: "Intelligence", terms: "prompts system instructions agent behavior" },
   integrations: { group: "Extensions", terms: "mcp servers skills hooks plugins extensions" },
@@ -1744,7 +1744,7 @@ const entryKind = { theme: "Theme", model: "Model", mcp: "MCP server", plugin: "
  * what is not set up yet; models appear only there, beside their providers. `install` and `manage` hold the next step for
  * each kind and return the sentence that reports it.
  */
-export function mountCatalog({ hosts, el, button, icon, statePanel, request, native, install, manage, sources }) {
+export function mountCatalog({ modelFamilyLogo, hosts, el, button, icon, statePanel, request, native, install, manage, sources }) {
   let data = null, phase = "idle", failure = "", generation = 0, wanted = "";
   const working = new Set();
   const results = new Map();
@@ -1825,6 +1825,7 @@ export function mountCatalog({ hosts, el, button, icon, statePanel, request, nat
     const tile = el("span", entry.icon || entry.name.slice(0, 2).toUpperCase(), "catalog-monogram");
     tile.ariaHidden = "true";
     tile.dataset.kind = entry.kind;
+    if (entry.kind === "model") tile.replaceChildren(icon(modelFamilyLogo(entry.model?.modelId || entry.id, entry.name)));
     if (entry.theme) {
       tile.style.setProperty("--tile", entry.theme.seeds.background);
       tile.style.setProperty("--tile-ink", entry.theme.seeds.accent);

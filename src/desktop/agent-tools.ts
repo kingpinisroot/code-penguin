@@ -1,3 +1,4 @@
+// External lead agents also get scoped read-only conversation search when permitted.
 // Desktop tools for chat runs: artifactWrite and proposeMemory. Native runs get
 // them as host tools; external runtimes through the run's orchestrator
 // (externalDesktopTools), with the user's permission rules applied here.
@@ -9,7 +10,8 @@ import { randomUUID } from "node:crypto";
 import type { HostToolProvider } from "../core/loop.js";
 import type { PermissionEngine } from "../permissions/engine.js";
 import type { RuntimeToolset } from "../runtime/agent.js";
-import type { ToolSpec } from "../tools/types.js";
+import { conversationSearch, conversationSearchSpec } from "../tools/conversations.js";
+import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { ARTIFACT_LIMITS, type Artifact, type ArtifactStore } from "./artifacts.js";
 import { MEMORY_DRAFT_LIMITS, type MemoryDraft, type MemoryDraftStore } from "./memory-drafts.js";
 import { DELEGATE_TASK_TOOL_SPEC, ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, type RunOrchestrator } from "./orchestrator.js";
@@ -73,6 +75,8 @@ export interface DesktopToolBinding {
    * delegation tools are not offered.
    */
   orchestrator?: RunOrchestrator;
+  /** Workspace and project scope of conversationSearch. External runtimes only; native runs have the built-in tool. */
+  conversations?(): Pick<ToolContext, "workspace" | "conversations">;
 }
 
 /** Turn API errors into tool errors that keep their stable code. */
@@ -88,11 +92,13 @@ function toolFailure(error: unknown): never {
 export function externalDesktopTools(binding: Omit<DesktopToolBinding, "orchestrator">, permissions: Pick<PermissionEngine, "checkTool">,
   signal: AbortSignal): RuntimeToolset {
   const tools = desktopTools(binding);
+  const { conversations } = binding;
   const allowed = (name: string, args?: Record<string, unknown>) => permissions.checkTool(name, args, true) === "allow";
   return {
-    specs: tools.specs.filter(({ name }) => allowed(name)),
+    specs: [...tools.specs, ...(conversations ? [conversationSearchSpec] : [])].filter(({ name }) => allowed(name)),
     async call(name, args, callId) {
       if (!allowed(name, args)) throw new Error("A permission rule does not allow this tool.");
+      if (conversations && name === conversationSearchSpec.name) return conversationSearch(args, { ...conversations(), signal });
       return tools.execute(name, args, { signal, callId: callId ?? `call-${randomUUID()}` } as Parameters<typeof tools.execute>[2]);
     },
   };

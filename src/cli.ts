@@ -229,6 +229,8 @@ export interface MainOptions {
     continueSession?: boolean;
     reasoning?: ReasoningMode;
     requireReasoningEffort?: boolean;
+    /** Context window saved or discovered for the chosen model, in tokens. */
+    contextWindow?: number;
     persistReasoning?: boolean;
     /** The chat's explicitly chosen model, saved on the session when it changes. */
     persistModel?: { provider: string; model: string };
@@ -1119,6 +1121,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         agentSettings: runtime.agent,
         projectContext: runtime.project,
         penguinHome: ctx.penguinHome,
+        conversations: { penguinHome: ctx.penguinHome, projectId: ctx.desktop?.projectId ?? sessionCtx.session?.projectId, sessionId: sessionCtx.session?.id },
         history,
         provider: prepared.provider,
         model: prepared.model,
@@ -1133,6 +1136,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         compactionThreshold: savedChat.compact ? 30 : config.compaction?.thresholdMessages,
         compactionKeep: config.compaction?.keepMessages,
         compactionTokenThreshold: config.compaction?.thresholdTokens,
+        contextWindow: desktop?.contextWindow,
         compactionFocus: savedChat.compactFocus ?? config.compaction?.focus,
         priorCompaction: sessionCtx.priorCompaction,
         onCompaction,
@@ -1303,6 +1307,7 @@ async function desktopToolCommand(ctx: Ctx, config: PenguinConfig): Promise<numb
       agentSettings: runtime.agent,
       projectContext: runtime.project,
       penguinHome: ctx.penguinHome,
+      conversations: { penguinHome: ctx.penguinHome, projectId: desktop.projectId },
       sources: desktop.sources,
       prompt: call.name === "task" ? String(call.args.prompt ?? "") : call.name,
       provider: prepared?.provider,

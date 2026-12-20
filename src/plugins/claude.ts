@@ -13,6 +13,7 @@ import type { SkillConfig } from "../config/index.js";
 import type { SubagentDef } from "../subagents/index.js";
 import type { HookDef, HookEvent } from "../hooks/index.js";
 import { isSafeHookMatcher } from "../hooks/manager.js";
+import { findSkillIcon } from "../skills/icon.js";
 
 const COMPONENT_NAME = /^[a-z][a-z0-9-]{0,62}$/;
 const MAX_COMPONENT_BYTES = 256 * 1024;
@@ -271,11 +272,10 @@ export async function claudeComponents(directory: string, id: string, manifest: 
     if (existing && existing.sourcePath !== relative) ignore(`${relative} (duplicate name; ${existing.sourcePath} is used)`);
     return Boolean(existing);
   };
-  /** OpenAI skills turn off automatic use in agents/openai.yaml. */
-  const explicitPolicy = async (folder: string) => {
+  /** OpenAI skills name their icons and turn off automatic use in agents/openai.yaml. */
+  const openAiYaml = async (folder: string) => {
     const file = await inspect(folder === "." ? "agents/openai.yaml" : `${folder}/agents/openai.yaml`);
-    return Boolean(file?.info.isFile()) &&
-      /^policy:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(await readFile(file!));
+    return file?.info.isFile() ? readFile(file) : "";
   };
   const appendSkill = async (entry: Inspected, fallback: string, requireFrontmatter: boolean, folder?: string) => {
     const item = await readMarkdown(entry, fallback, requireFrontmatter).catch((error: unknown) => {
@@ -289,9 +289,11 @@ export async function claudeComponents(directory: string, id: string, manifest: 
     if (!name) { ignore(entry.relative); return; }
     const skillId = `${id}:${name}`;
     if (duplicateSkill(skillId, entry.relative)) return;
-    const iconPath = folder ? await firstIcon(["assets/icon.svg", "assets/icon.png", "icon.svg", "icon.png"]
-      .map((file) => folder === "." ? file : `${folder}/${file}`)) : undefined;
-    const explicitOnly = item.explicitOnly || Boolean(openai && folder && await explicitPolicy(folder));
+    const yaml = openai && folder ? await openAiYaml(folder) : "";
+    // OpenAI plugins may share icons between skills; any file inside the plugin is allowed.
+    const iconPath = folder ? await findSkillIcon(realRoot, folder, yaml) : undefined;
+    const explicitOnly = item.explicitOnly ||
+      /^policy:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(yaml);
     skills.push({
       id: skillId, name: item.name, description: item.description, instructions: item.instructions, enabled: true,
       ...(item.tags.length ? { tags: item.tags } : {}), ...(item.paths ? { paths: item.paths } : {}),

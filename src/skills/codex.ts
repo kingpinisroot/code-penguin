@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { SkillConfig } from "../config/index.js";
 import { parseSkillMarkdown } from "../plugins/markdown.js";
+import { findSkillIcon } from "./icon.js";
 
 /**
  * Where a discovered skill lives:
@@ -21,6 +22,8 @@ export interface CodexSkill extends SkillConfig {
   /** False for project skills discovered without explicit project trust. */
   trusted: boolean;
   location: SkillLocation;
+  /** The skill's own PNG or SVG icon, relative to its folder. Never set for untrusted skills. */
+  iconPath?: string;
 }
 
 /** A discovered definition hidden by a higher-precedence skill with the same ID. */
@@ -123,7 +126,9 @@ export async function discoverCodexSkills(options: DiscoveryOptions, nativeIds: 
             ? readManifest(policyPath, 16 * 1024) : undefined).catch(() => undefined);
         const allowImplicit = trusted && !explicitOnly &&
           !/^policy:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(policy ?? "");
-        skills.push({ ...metadata, name: metadata.name || id, id, sourcePath, allowImplicit, trusted, location });
+        const iconPath = trusted ? await findSkillIcon(folder, ".", policy, options.isPathDenied) : undefined;
+        skills.push({ ...metadata, name: metadata.name || id, id, sourcePath, allowImplicit, trusted, location,
+          ...(iconPath ? { iconPath } : {}) });
         names.add(id);
         manifests.add(sourcePath);
       } catch { /* An incomplete or malformed skill does not block the rest of the catalog. */ }

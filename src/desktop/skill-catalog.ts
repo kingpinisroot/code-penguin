@@ -7,6 +7,7 @@ import { pluginIconUrl } from "../plugins/index.js";
 import type { ResolvedCapability } from "../runtime/capabilities.js";
 import type { SkillActivation } from "../skills/activation.js";
 import type { CodexSkill, ShadowedSkill, SkillLocation } from "../skills/codex.js";
+import { skillIconUrl } from "../skills/icon.js";
 
 export const SKILLS_API_VERSION = 1;
 export const SKILL_LIMITS = Object.freeze({
@@ -55,8 +56,8 @@ export interface CatalogSkill {
   shadows: SkillSource[];
   /** Other skill IDs with the same display name. */
   sameName?: string[];
-  /** Plugin skills: the plugin and its plugin-relative icon (served by /api/plugins/icon). */
   pluginId?: string;
+  /** Plugin skills: plugin-relative (served by /api/plugins/icon). Discovered skills: relative to the skill folder (/api/skills/:id/icon). */
   iconPath?: string;
   /** Desktop URL of `iconPath`. */
   iconUrl?: string;
@@ -132,6 +133,8 @@ export interface CatalogInput {
   projectChoices: Readonly<Record<string, boolean | string>>;
   /** Native-runtime resolution for the requested project. */
   resolved: readonly ResolvedCapability[];
+  /** The requested project; icon URLs of project skills name it. */
+  projectId?: string;
 }
 
 /** Build the catalog: precedence user > configured/built-in > plugin > discovered. */
@@ -181,9 +184,10 @@ export function buildSkillCatalog(input: CatalogInput): CatalogSkill[] {
       extra: { pluginId, ...(iconPath ? { iconPath } : {}), ...(iconUrl ? { iconUrl } : {}), ...(skill.argumentHint ? { argumentHint: skill.argumentHint } : {}) } });
   }
   for (const skill of input.discovered) {
+    const iconUrl = skill.trusted ? skillIconUrl(skill, skill.location === "project" ? input.projectId : undefined) : undefined;
     add(skill, { kind: skill.location, label: LOCATION_LABELS[skill.location], path: skill.sourcePath }, {
       scope: skill.location === "project" ? "project" : "global", invocation: skill.allowImplicit ? "model" : "explicit",
-      untrusted: !skill.trusted,
+      untrusted: !skill.trusted, ...(iconUrl ? { extra: { iconPath: skill.iconPath, iconUrl } } : {}),
     });
   }
   for (const item of input.shadowed) {

@@ -18,7 +18,7 @@ import type { CostEstimate } from "../usage/cost.js";
 import type { RateLimitSnapshot } from "../llm/usage.js";
 import { selectedSessionEvents } from "./variants.js";
 import {
-  appendSessionEvent, createSessionBranch, deleteSession, DEFAULT_SESSIONS_DIR_NAME, messagesFromEvents, runtimeLink,
+  appendSessionEvent, createSessionBranch, deleteSession, DEFAULT_SESSIONS_DIR_NAME, loadSession, messagesFromEvents, runtimeLink,
   patchSessionHeader, readSessionHeader, redactSecretsInString, sessionPreview, summarizeTokenUsage, writeSessionEvents,
   type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTokenUsage,
 } from "./index.js";
@@ -333,14 +333,36 @@ export interface ThreadSearchHit {
 export const THREAD_SEARCH_LIMIT = 50;
 const SNIPPET_RADIUS = 60;
 
-function excerpt(text: string, term: string): string | undefined {
+/** The part of `text` around the first occurrence of a term that has the most other terms near it. */
+function excerpt(text: string, terms: readonly string[], radius = SNIPPET_RADIUS): string | undefined {
   // Redact the whole text first, so a slice boundary cannot split a secret into an unrecognisable fragment.
   const flat = redactSecretsInString(text).replace(/\s+/g, " ").trim();
-  const at = flat.toLowerCase().indexOf(term);
-  if (at < 0) return undefined;
-  const start = Math.max(0, at - SNIPPET_RADIUS);
-  const end = Math.min(flat.length, at + term.length + SNIPPET_RADIUS);
-  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+  const lower = flat.toLowerCase();
+  let best: { start: number; end: number; terms: number } | undefined;
+  for (const term of terms) {
+    const at = lower.indexOf(term);
+    if (at < 0) continue;
+    const start = Math.max(0, at - radius);
+    const end = Math.min(flat.length, at + term.length + radius);
+    const near = lower.slice(start, end);
+    const count = terms.filter((other) => near.includes(other)).length;
+    if (!best || count > best.terms) best = { start, end, terms: count };
+  }
+  if (!best) return undefined;
+  // A cut through a surrogate pair would leave half a character at the edge.
+  const cut = flat.slice(best.start, best.end).replace(/^[\udc00-\udfff]|[\ud800-\udbff]$/g, "");
+  return `${best.start > 0 ? "…" : ""}${cut}${best.end < flat.length ? "…" : ""}`;
+}
+
+function searchTerms(query: string): string[] {
+  return query.trim().toLowerCase().slice(0, 200).split(/\s+/).filter(Boolean).slice(0, 8);
+}
+
+/** Value of `term` in one field; a match at the start of the field or of a word counts more. Zero means no match. */
+function termValue(text: string, term: string, weight: number): number {
+  const at = text.indexOf(term);
+  if (at < 0) return 0;
+  return weight * (at === 0 ? 2 : /[\s\-_/.:]/.test(text[at - 1] ?? "") ? 1.5 : 1);
 }
 
 /**
@@ -361,7 +383,7 @@ export async function searchThreads(options: {
 }): Promise<{ hits: ThreadSearchHit[]; total: number }> {
   const limit = Math.max(1, Math.min(THREAD_SEARCH_LIMIT, Math.floor(options.limit ?? 8)));
   const query = options.query.trim().toLowerCase().slice(0, 200);
-  const terms = query.split(/\s+/).filter(Boolean).slice(0, 8);
+  const terms = searchTerms(query);
   const summaries = (await readThreadSummaries(options))
     .filter((summary) => !options.projectId || summary.projectId === options.projectId);
   const hits: ThreadSearchHit[] = [];
@@ -384,10 +406,8 @@ export async function searchThreads(options: {
     for (const term of terms) {
       let termScore = 0;
       for (const [field, text, weight] of fields) {
-        const at = text.indexOf(term);
-        if (at < 0) continue;
-        const bonus = at === 0 ? 2 : /[\s\-_/.:]/.test(text[at - 1] ?? "") ? 1.5 : 1;
-        const value = weight * bonus;
+        const value = termValue(text, term, weight);
+        if (!value) continue;
         if (value > termScore) termScore = value;
         if (!best || value > best[1]) best = [field, value];
       }
@@ -400,11 +420,134 @@ export async function searchThreads(options: {
     if (summary.archived) score *= 0.5;
     const field = best[0];
     const preview = field === "firstPrompt" ? summary.preview.firstPrompt : field === "lastMessage" ? summary.preview.lastMessage : undefined;
-    const snippet = preview ? excerpt(preview, terms.find((term) => preview.toLowerCase().includes(term)) ?? terms[0]) : undefined;
+    const snippet = preview ? excerpt(preview, [terms.find((term) => preview.toLowerCase().includes(term)) ?? terms[0]]) : undefined;
     hits.push({ summary, score, field, ...(snippet ? { snippet } : {}) });
   }
   hits.sort((a, b) => b.score - a.score || compareDesc([a.summary.updatedAt, a.summary.id], [b.summary.updatedAt, b.summary.id]));
   return { hits: hits.slice(0, limit), total: hits.length };
+}
+
+export interface ThreadContentMatch {
+  role: "user" | "assistant";
+  timestamp: string;
+  /** Position of the message in its conversation's event log. */
+  eventIndex: number;
+  /** Redacted, whitespace-collapsed text around the match. */
+  excerpt: string;
+}
+
+export interface ThreadContentHit {
+  summary: ThreadSummary;
+  score: number;
+  /** The best matching messages, at most `matches` (or `threadMatches`) of them. Empty when only the title or tags matched. */
+  matches: ThreadContentMatch[];
+  /** All messages that contain at least one term. */
+  matchCount: number;
+}
+
+export interface ThreadContentResult {
+  hits: ThreadContentHit[];
+  total: number;
+  /** Conversations left out because the time budget ran out or their file could not be read. */
+  skipped: number;
+}
+
+export const CONTENT_SEARCH_LIMITS = Object.freeze({
+  query: 200, threads: 10, defaultThreads: 5,
+  /** Excerpts per conversation, and when a single conversation is searched. */
+  matches: 3, threadMatches: 10,
+  /** Characters kept on each side of a match. */
+  excerptRadius: 160,
+  /** No further conversation is opened after this time. */
+  budgetMs: 5000,
+});
+
+/**
+ * Search what the user and the assistant wrote in one project's conversations.
+ * Unlike `searchThreads` this reads the messages themselves, newest
+ * conversation first. Every term must occur in the title, the tags or some
+ * message of a conversation. Only visible messages count: tool calls and
+ * results, reasoning, reverted turns and unselected response variants are
+ * never searched. Text is matched after redaction, so a query cannot confirm
+ * a stored secret either. `projectId` is required; there is no search across
+ * projects.
+ */
+export async function searchThreadContent(options: {
+  penguinHome?: string;
+  projects?: readonly { id: string; workspace: string | null }[];
+  projectId: string;
+  query: string;
+  /** Search only this conversation. It still has to belong to the project. */
+  threadId?: string;
+  /** The conversation that is asking. */
+  excludeThreadId?: string;
+  limit?: number;
+  budgetMs?: number;
+  signal?: AbortSignal;
+}): Promise<ThreadContentResult> {
+  const { projectId, threadId, signal } = options;
+  if (!projectId) throw new ThreadError(400, "invalid_parameter", "Choose a project to search.", { parameter: "projectId" });
+  const terms = searchTerms(options.query);
+  if (!terms.length) throw new ThreadError(400, "invalid_parameter", "Enter search terms.", { parameter: "query" });
+  const limit = Math.max(1, Math.min(CONTENT_SEARCH_LIMITS.threads, Math.floor(options.limit ?? CONTENT_SEARCH_LIMITS.defaultThreads)));
+  const deadline = Date.now() + (options.budgetMs ?? CONTENT_SEARCH_LIMITS.budgetMs);
+  const summaries = (await readThreadSummaries(options)).filter((summary) => summary.projectId === projectId &&
+    summary.id !== options.excludeThreadId && (threadId === undefined || summary.id === threadId));
+  if (threadId !== undefined && !summaries.length) {
+    // The same answer for an unknown ID and for one of another project.
+    throw new ThreadError(404, "not_found", "There is no earlier conversation with this ID in the current project.");
+  }
+  summaries.sort((a, b) => compareDesc([a.updatedAt, a.id], [b.updatedAt, b.id]));
+
+  type Candidate = { event: SessionEvent; eventIndex: number; terms: number };
+  const found: Array<Omit<ThreadContentHit, "matches" | "matchCount"> & { messages: Candidate[] }> = [];
+  let skipped = 0;
+  for (const summary of summaries) {
+    signal?.throwIfAborted();
+    if (Date.now() >= deadline) { skipped++; continue; }
+    const events = await loadSession({ id: summary.id, penguinHome: options.penguinHome }).then((session) => session.events, () => undefined);
+    if (!events) { skipped++; continue; }
+    const messages: Candidate[] = [];
+    const inMessages = new Set<string>();
+    for (const { event, eventIndex } of selectedSessionEvents(events)) {
+      if ((event.type !== "user" && event.type !== "assistant") || event.role !== event.type || typeof event.content !== "string") continue;
+      const raw = event.content.toLowerCase();
+      if (!terms.some((term) => raw.includes(term))) continue;
+      const text = redactSecretsInString(event.content).toLowerCase();
+      const matched = terms.filter((term) => text.includes(term));
+      if (!matched.length) continue;
+      for (const term of matched) inMessages.add(term);
+      messages.push({ event, eventIndex, terms: matched.length });
+    }
+    const title = redactSecretsInString(summary.title ?? "").toLowerCase();
+    const tags = summary.tags.join(" ").toLowerCase();
+    const values = terms.map((term) => Math.max(termValue(title, term, 40), termValue(tags, term, 25), inMessages.has(term) ? 10 : 0));
+    if (values.includes(0)) continue;
+    messages.sort((a, b) => b.terms - a.terms || b.eventIndex - a.eventIndex);
+    const score = values.reduce((sum, value) => sum + value, 0) + 20 * (messages[0]?.terms ?? 0) / terms.length;
+    found.push({ summary, score: summary.archived ? score * 0.5 : score, messages });
+  }
+  found.sort((a, b) => b.score - a.score); // Stable: equal scores keep the newest first.
+
+  // Forks and edits copy messages verbatim. Leave out a conversation whose matches all appear in a better-ranked one.
+  const reported = new Set<string>();
+  const hits = found.filter(({ messages }) => {
+    const keys = messages.map(({ event }) => `${event.timestamp}\n${event.content}`);
+    const repeated = keys.length > 0 && keys.every((key) => reported.has(key));
+    for (const key of keys) reported.add(key);
+    return !repeated;
+  });
+  const perThread = threadId === undefined ? CONTENT_SEARCH_LIMITS.matches : CONTENT_SEARCH_LIMITS.threadMatches;
+  return {
+    total: hits.length, skipped,
+    hits: hits.slice(0, limit).map(({ summary, score, messages }) => ({
+      summary, score, matchCount: messages.length,
+      matches: messages.slice(0, perThread).map(({ event, eventIndex }) => ({
+        role: event.type as ThreadContentMatch["role"], timestamp: event.timestamp, eventIndex,
+        excerpt: excerpt(event.content!, terms, CONTENT_SEARCH_LIMITS.excerptRadius) ?? "",
+      })),
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------

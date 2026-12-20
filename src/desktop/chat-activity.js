@@ -200,19 +200,28 @@ export function appendReasoning(group, details) {
 function renderActivity(group) {
   // Older runtimes saved one text summary per run. That is not a tool call.
   const rows = [...group.querySelectorAll(".tool-status:not([data-recorded])")];
-  const having = (...states) => rows.filter(row => states.includes(row.dataset.lifecycle));
   const { startedAt, action } = group.dataset;
   const live = startedAt !== undefined;
-  const active = having("pending", "running");
-  const running = having("running");
-  const failed = having("error").length;
-  const stopped = having("cancelled").length;
-  const waiting = active.find(row => row.dataset.state.startsWith("waiting"));
+  let active = 0, running = 0, failed = 0, stopped = 0;
+  let waiting, lastRunning;
+  for (const row of rows) {
+    const { lifecycle, state } = row.dataset;
+    if (lifecycle === "error") failed++;
+    if (lifecycle === "cancelled") stopped++;
+    if (lifecycle === "running" || lifecycle === "pending") {
+      active++;
+      if (state.startsWith("waiting")) waiting ??= row;
+      if (lifecycle === "running") {
+        running++;
+        lastRunning = row;
+      }
+    }
+  }
   const duration = group.dataset.untimed === undefined ? formatDuration(elapsedTime(group)) : "";
   let title;
-  if (live || active.length) {
-    title = waiting ? currentAction(waiting) : running.length
-      ? currentAction(running.at(-1)) + (running.length > 1 ? " and " + (running.length - 1) + " more" : "")
+  if (live || active) {
+    title = waiting ? currentAction(waiting) : running
+      ? currentAction(lastRunning) + (running > 1 ? " and " + (running - 1) + " more" : "")
       : action || "Working…";
   } else if (duration) title = (rows.length ? "Worked for " : "Thought for ") + duration;
   else title = rows.length ? activityTitle(rows.map(row => row.dataset.category)) : "Reasoning";
@@ -226,7 +235,7 @@ function renderActivity(group) {
   set("count", rows.length ? " · " + rows.length + (rows.length === 1 ? " tool call" : " tool calls") : "");
   set("failed", failed ? " · " + failed + " failed" : "");
   set("stopped", stopped ? " · " + stopped + " stopped" : "");
-  group.classList.toggle("running", live || !!active.length);
+  group.classList.toggle("running", live || !!active);
   group.classList.toggle("waiting", !!waiting);
   group.classList.toggle("failed", !!failed);
 }
@@ -270,7 +279,13 @@ export function addActivityTime(group, ms) {
 }
 
 export function updateActivityTimers(root) {
-  for (const group of root.querySelectorAll(".tool-group[data-started-at]")) renderActivity(group);
+  // Tool transitions already update the summary. A clock tick only changes elapsed time.
+  for (const group of root.querySelectorAll(".tool-group[data-started-at]")) {
+    const elapsed = elapsedTime(group);
+    const label = group.firstElementChild.querySelector(".activity-elapsed");
+    const text = group.dataset.untimed === undefined && elapsed >= 1000 ? " · " + formatDuration(elapsed) : "";
+    if (label.textContent !== text) label.textContent = text;
+  }
 }
 
 const repeats = { command: "commands", mcp: "MCP calls", read: "file reads", search: "file searches", web: "web searches" };

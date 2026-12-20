@@ -558,8 +558,8 @@ else {
           const theme = update.theme === undefined ? previous.theme : field(update.theme);
           const accent = update.accent === undefined ? previous.accent : field(update.accent);
           const systemColor = update.systemColor === undefined ? previous.systemColor ?? "penguin" : field(update.systemColor);
-          if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose"].includes(accent) ||
-              !["penguin", "slate", "ocean", "sand"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
+          if (!["system", "light", "dark"].includes(theme) || !["green", "blue", "purple", "orange", "rose", "lime", "coral"].includes(accent) ||
+              !["penguin", "slate", "ocean", "sand", "grove", "clay"].includes(systemColor)) throw new Error("Choose supported appearance settings.");
           const density = update.density ?? previous.density ?? "normal";
           if (!["normal", "compact"].includes(density)) throw new Error("Choose a supported density.");
           const palette = normalizePalette(update.palette ?? previous.palette);

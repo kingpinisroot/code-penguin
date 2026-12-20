@@ -2,3 +2,12 @@ node_modules/
 dist/
 *.log
 .env
+
+# Local working documents and legacy output paths
+/.local/
+/.audit/
+/reports/
+/research_notes/
+
+# Local AWS configuration
+/.aws/

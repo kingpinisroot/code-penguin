@@ -2247,7 +2247,7 @@ test("Slice A usage distinguishes missing metrics, reported cache, partial price
     await create("Empty");
     const chat = await create("Measured");
     await appendSessionEvent(chat, { type: "meta", model: "alpha",
-      runUsageDetails: { reported: { promptTokens: 100, completionTokens: 0, cachedInputTokens: 80 }, estimated: {} },
+      runUsageDetails: { reported: { promptTokens: 100, completionTokens: 0, cachedInputTokens: 80, reasoningOutputTokens: 0 }, estimated: {} },
       runCache: { readTokens: 80, hitRate: 0.8, reportedResponses: 1, unreportedResponses: 0 },
       runCost: { status: "priced", currency: "USD", amount: 0.5, pricedResponses: 1, unpricedResponses: 0, reasons: [], priceSource: "user-config" },
       runAttribution: { version: 1, basis: "estimated-context", runtime: "penguin", requests: 1,
@@ -2262,10 +2262,27 @@ test("Slice A usage distinguishes missing metrics, reported cache, partial price
   await browse("Measured");
   await evaluate('press("Usage")');
   await until('q(".thread-usage")?.textContent.includes("Recorded runs")');
+  await evaluate('const run=[...document.querySelectorAll(".thread-usage details details")].find(d=>d.textContent.includes("alpha"));run.parentElement.open=true;run.open=true');
+  await until('q(".thread-usage details details dl")');
   const usage = await evaluate('q(".thread-usage").textContent');
+  assert.match(usage, /Reported reasoning tokens0/);
   for (const match of [/By model · 2/, /At least 0[.,]5 USD/, /Cache hit rate80%/, /Reported output0/, /Estimated outputUnknown/,
     /Estimated context/, /mcp · github/, /Not reported/]) assert.match(usage, match);
   assert.doesNotMatch(usage, /cache write/i);
+  await evaluate(`const original = window.fetch;
+    window.fetch = (url, opts) => url === "/api/usage/subscriptions"
+      ? Response.json({version:1, providers:[
+        {id:"codex", name:"Codex", windows:[{label:"Weekly", usedPercent:42, resetAt:"2026-12-27T00:00:00Z"}]},
+        {id:"claude", name:"Claude Code", windows:[], unavailable:"Not reported"}]})
+      : original(url, opts);
+    press("Limits")`);
+  await until('q(".limit-provider progress")');
+  assert.equal(await evaluate('q(".limit-provider progress").value'), 42);
+  assert.equal(await evaluate('q(".limit-provider use").getAttribute("href")'), "#i-codex");
+  assert.match(await evaluate('q(".limit-provider").textContent'), /Weekly42% usedResets/);
+  assert.equal(await evaluate('document.querySelectorAll(".limit-provider progress").length'), 1);
+  await evaluate('press("Token usage")');
+  assert.ok(await evaluate('q(".thread-usage").getClientRects().length && !q(".limit-provider").getClientRects().length'));
 });
 
 test("Slice A retry, safe error messages, pending tools and workspace context", threadBrowser, async t => {
@@ -2563,6 +2580,7 @@ test("turn renderer keeps Bash, approvals, browser failures and streamed respons
   assert.match(await evaluate('heading()'), /and 1 more.* · 2 tool calls$/);
   await evaluate('activity.querySelector("summary").click()');
   assert.match(await evaluate('tool("shell").innerText'), /npm test && echo <ok>/);
+  assert.ok(await evaluate('tool("shell").querySelector(".hljs-built_in") && !tool("shell").querySelector("ok")'));
   await evaluate('emit("approval",{id:"ask",callId:"shell",tool:"bash",args:{command:"npm test"}})');
   await until('q(".assistant #approval form") && tool("shell").innerText.includes("Waiting for approval")');
   assert.equal(await evaluate('tool("browser").dataset.state'), "running");
@@ -3607,6 +3625,7 @@ test("compact display rows pair Codex commands by ID and explain browser screens
   assert.equal(await evaluate('document.querySelectorAll(".assistant header").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 11);
   assert.doesNotMatch(await evaluate('q("#messages").textContent'), /RAW|enforcement|timeoutMs|Arguments/);
+  assert.ok(await evaluate('row("cmd").querySelector(".ansi-3")?.textContent === "warning"'));
   assert.equal(await evaluate('row("cmd").textContent.split("echo <safe>").length'), 2);
   assert.ok(await evaluate('!row("cmd").open && !row("cmd").innerText.includes("line one")'));
   await evaluate('row("cmd").open=true');
@@ -3948,6 +3967,21 @@ test("vendor model and effort changes persist together and long lists stay above
   assert.deepEqual(await evaluate('[q("#codex-model").value, q("#codex-effort").value]'), ["option-1", "option-20"]);
 });
 
+test("Penguin renders provider and model family logos across hosts", threadBrowser, async t => {
+  const models = ["hunyuan-2", "nemotron-3", "kilo/auto", "amazon.nova-pro", "sensenova-v6", "ernie-4", "pangu-5", "kilo/claude-4"];
+  const providers = [{ id: "host", label: "Host", models, adapter: "openai", baseUrl: "https://example.com/v1" }];
+  const { evaluate, until } = await threadPage(t, create => create("Logos"), {
+    get: () => ({ providers }), keyStorage: () => false, key: async () => undefined,
+  });
+  await evaluate('q("#model-picker summary").click()');
+  await until('q("#model-choices button use")');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("#model-choices button"), button => {
+    const use = button.querySelector("use");
+    return use.getBBox().width > 0 && use.getAttribute("href");
+  })`), ["#i-brand-tencent", "#i-brand-nvidia", "#i-brand-kilo", "#i-brand-amazon",
+    "#i-brand-sensenova", "#i-brand-baidu", "#i-brand-huawei", "#i-claude"]);
+});
+
 test("Penguin groups models by provider and identifies families across hosts", threadBrowser, async t => {
   const providers = [
     { id: "profile-one", label: "North", models: ["kimi-k3-pro", "claude-fable"], modelPreferences: { "kimi-k3-pro": { name: "Custom name" } } },
@@ -4051,9 +4085,11 @@ test("Plugins catalog filters by category and search and installs EGM by catalog
   await until(`loaded('#plugins-catalog img[src="/plugin-logos/egm.svg"]')`);
   await evaluate('window.filterFormat = format => { const field = q("#plugin-catalog-format"); field.value = format; field.dispatchEvent(new Event("change")); }; filterFormat("openai")');
   assert.ok(await evaluate('q("#plugin-catalog-list").textContent.includes("Build Web Apps")'));
+  await until(`loaded('#plugins-catalog img[src="/plugin-logos/remotion.svg"]') && loaded('#plugins-catalog img[src="/plugin-logos/hyperframes.svg"]')`);
   assert.ok(await evaluate('[...q("#plugin-catalog-list").children].every(card => card.textContent.includes("OpenAI / Codex"))'));
   await evaluate('filterFormat("claude-code")');
   assert.ok(await evaluate('!q("#plugin-catalog-list").textContent.includes("Build Web Apps")'));
+  await until(`loaded('#plugins-catalog img[src="/plugin-logos/skill-creator.svg"]') && loaded('#plugins-catalog img[src="/plugin-logos/math-olympiad.svg"]')`);
   await evaluate('filterFormat("")');
   assert.equal(await evaluate('q("#plugins-catalog h3").textContent'), "Elephant-Goldfish Model");
   await evaluate(`window.category = id => {
@@ -8659,11 +8695,11 @@ test("Theme Shelf previews, applies, reverts and filters bundled themes with slo
       value: { writeText: async text => { window.copiedTheme = text; } } });
     void 0`);
   await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 10');
 
-  // The eight bundled themes, each with a real preview scene drawn in its own colors.
+  // The ten bundled themes, each with a real preview scene drawn in its own colors.
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#theme-grid .theme-card-copy strong")].map(node => node.textContent)'),
-    ["Arctic Obsidian", "Ice Shelf", "Deep Core", "Glacier Bay", "Midnight Sun", "Sastrugi", "Twilight Tundra", "Whiteout"]);
+    ["Arctic Obsidian", "Ice Shelf", "Deep Core", "Glacier Bay", "Midnight Sun", "Sastrugi", "Twilight Tundra", "Whiteout", "Boreal Moss", "Coral Dawn"]);
   assert.ok(await evaluate(`[...document.querySelectorAll("#theme-grid .theme-card")].every(card => {
     const scene = card.querySelector(".theme-card-use .theme-scene");
     return scene && scene.querySelector(".scene-rail") && scene.querySelector(".scene-main") &&
@@ -8728,16 +8764,16 @@ test("Theme Shelf previews, applies, reverts and filters bundled themes with slo
   await until('q("#theme-grid").querySelectorAll(".theme-card").length === 1');
   assert.equal(await evaluate('q("#theme-grid .theme-card-copy strong").textContent'), "Glacier Bay");
   await evaluate('q("#theme-search").value = "dark penguin"; q("#theme-search").dispatchEvent(new Event("input"))');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 5');
   await evaluate('q("#theme-search").value = ""; q("#theme-search").dispatchEvent(new Event("input")); q(\'[data-theme-filter="light"]\').click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 4');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 5');
   assert.deepEqual(await evaluate('[...q("#theme-grid").querySelectorAll(".theme-card-copy strong")].map(node => node.textContent)'),
-    ["Ice Shelf", "Glacier Bay", "Sastrugi", "Whiteout"]);
+    ["Ice Shelf", "Glacier Bay", "Sastrugi", "Whiteout", "Coral Dawn"]);
   await evaluate('q(\'[data-theme-filter="all"]\').click(); q("#theme-search").value = "zzz"; q("#theme-search").dispatchEvent(new Event("input"))');
   await until('q("#theme-grid .state-panel[data-state=empty]")');
   assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /No matching themes/);
   await evaluate('q("#theme-grid .state-panel .state-action").click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 10');
 
   // Import rejects invalid JSON and an ID that is already installed.
   await evaluate('q("#theme-import").click()');
@@ -8818,7 +8854,21 @@ test("Catalog tabs, search, installed state, theme install, model setup and MCP 
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-catalog-host=model] .catalog-item")].map(node => node.dataset.catalogEntry)'),
     ["model.claude-sonnet-5-5", "model.claude-haiku-5-5", "model.deepseek-chat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-settings-panel=models] > [data-subsection]")].map(node => node.dataset.subsection)'),
-    ["default", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
+    ["default", "usage", "providers", "quick-setup", "fallbacks", "runtimes", "models-danger"]);
+
+  assert.equal(await evaluate(`q('[data-catalog-entry="model.deepseek-chat"] .catalog-monogram use').getAttribute("href")`), "#i-brand-deepseek");
+  await evaluate('q("#settings-usage").click()');
+  await until('q("#dialog").open && q(".usage-switch button").ariaPressed === "true"');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open');
+
+  await evaluate(`window.beforeLimits = window.fetch;
+    window.fetch = (url, opts) => url === "/api/usage/subscriptions"
+      ? Response.json({version:1, providers:[]}) : beforeLimits(url, opts);
+    q("#settings-limits").click()`);
+  await until('q("#dialog").open && q(".usage-switch button:last-child").ariaPressed === "true" && q("#dialog-body").textContent.includes("No subscription limits")');
+  await evaluate('window.fetch = beforeLimits; q("#confirm").click()');
+  await until('!q("#dialog").open');
 
   // A model entry exposes configuration, not an install: it opens the provider form with the suggestion filled in.
   assert.equal(await evaluate(`q('[data-catalog-action="model.deepseek-chat"]').textContent`), "Set up…");
@@ -8888,7 +8938,7 @@ test("Theme Shelf and Catalog report missing and failed libraries and retry", th
   await until('q("#theme-grid .state-panel[data-state=error]")');
   assert.match(await evaluate('q("#theme-grid .state-panel").textContent'), /Could not load themes[\s\S]*Theme library failed/);
   await evaluate('window.__mock.themes = 0; q("#theme-grid .state-panel .state-action").click()');
-  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 8');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length === 10');
 
   // A 404 catalog says it is unavailable; a 500 offers Retry.
   await evaluate('q("[data-settings=catalog]").click()');

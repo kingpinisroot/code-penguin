@@ -3,13 +3,17 @@
 //   GET    /api/skills?projectId=          catalog: one entry per skill ID, with source and activation
 //   POST   /api/skills                     create a user skill
 //   GET    /api/skills/:id?projectId=      one entry with its instructions
+//   GET    /api/skills/:id/icon            the own icon of a discovered skill (plugin icons: /api/plugins/icon)
 //   PATCH  /api/skills/:id                 { enabled } — the single activation control
 //   PUT    /api/skills/:id                 edit a user skill
 //   DELETE /api/skills/:id?revision=       remove a user skill
 //
 // Built-in, penguin.json, plugin and discovered skills are read-only here.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import type { SkillConfig } from "../config/index.js";
+import { ICON_RESPONSE_HEADERS, readPluginIcon } from "../plugins/icon.js";
+import { skillIconVersion } from "../skills/icon.js";
 import { RequestError, record } from "./request.js";
 import { SKILL_LIMITS, SKILLS_API_VERSION, skillRevision, type CatalogSkill } from "./skill-catalog.js";
 
@@ -34,7 +38,7 @@ export interface SkillRouteContext {
   exclusive<T>(action: () => Promise<T>): Promise<T>;
 }
 
-const ROUTE = /^\/api\/skills(?:\/([^/]+))?$/;
+const ROUTE = /^\/api\/skills(?:\/([^/]+)(\/icon)?)?$/;
 const SKILL_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const CATALOG_SKILL_ID = /^[a-z0-9][a-z0-9-]{0,62}(?::[a-z0-9][a-z0-9-]{0,62})?$/;
 
@@ -105,6 +109,18 @@ export async function handleSkillRoute(request: IncomingMessage, response: Serve
     catch { invalid("id", "Invalid skill ID."); }
   }
   const method = request.method ?? "GET";
+  if (match[2]) {
+    if (method !== "GET") return false;
+    const skill = find(await ctx.catalog(url.searchParams.get("projectId")), id!);
+    const { iconPath, source } = skill;
+    // Only the icon discovery found for this trusted skill is served, re-verified on every read.
+    const icon = iconPath && source.path && !skill.pluginId && url.searchParams.get("v") === skillIconVersion(source.path, iconPath)
+      ? await readPluginIcon(path.dirname(source.path), iconPath) : undefined;
+    if (!icon) throw new RequestError(404, "Icon not found.", "icon_not_found");
+    response.writeHead(200, { "Content-Type": icon.contentType, ...ICON_RESPONSE_HEADERS });
+    response.end(icon.data);
+    return true;
+  }
   if (method === "GET") {
     const view = await ctx.catalog(url.searchParams.get("projectId"));
     if (id === undefined) {

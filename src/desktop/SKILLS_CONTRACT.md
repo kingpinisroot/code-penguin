@@ -4,13 +4,14 @@ The desktop has one global skill catalog. Each skill ID appears once, with its s
 
 Implementation:
 - `src/skills/codex.ts`: discovery.
+- `src/skills/icon.ts`: finds a skill's own icon.
 - `src/skills/activation.ts`: the global activation store and its migration.
 - `src/desktop/skill-catalog.ts`: precedence, merging, the catalog and the profile migration.
 - `src/desktop/skills-api.ts`: routes.
 - `src/desktop/server.ts`: wiring and runtime resolution.
 - `src/cli.ts`: the CLI applies the same choices.
 
-Tests: `test/desktop/skills-api.test.mjs`, `test/skills/codex.test.mjs` and `test/runtime/capabilities.test.mjs`.
+Tests: `test/desktop/skills-api.test.mjs`, `test/skills/codex.test.mjs`, `test/skills/icon.test.mjs` and `test/runtime/capabilities.test.mjs`.
 
 ## Audit before this change
 
@@ -94,8 +95,22 @@ interface CatalogSkill {
   revision: string;                   // send back with edits
   shadows: Array<{ kind; label; path? }>;
   sameName?: string[];
+  pluginId?: string; argumentHint?: string;
+  iconPath?: string;                  // plugin-relative, or relative to a discovered skill's folder
+  iconUrl?: string;                   // absent: show initials
 }
 ```
+
+## Icons
+
+A skill shows the first usable icon in this order:
+
+1. `interface.icon_large`, then `interface.icon_small`, from `agents/openai.yaml` (discovered skills and OpenAI plugins). The large icon is the colored logo; the small one is often a single dark color.
+2. `assets/icon.svg`, `assets/icon.png`, `icon.svg` or `icon.png` in the skill folder.
+3. Plugin skills: the plugin's icon.
+4. The skill's initials.
+
+Paths are relative to the skill folder. A discovered skill's icon must stay inside that folder; a plugin skill's icon must stay inside the plugin. URLs, absolute paths, links, files over 256 KiB, and files that are not a PNG or a script-free SVG are skipped. Untrusted repository skills have no icon.
 
 ## HTTP API (version 1)
 
@@ -105,6 +120,7 @@ All routes need the app token. `projectId` defaults to the active project; it ma
 | --- | --- | --- |
 | `GET /api/skills?projectId=` | | `{ version: 1, skills: CatalogSkill[], limits }`. No instructions. |
 | `GET /api/skills/:id?projectId=` | | `{ version, skill: CatalogSkill & { instructions, path? } }` |
+| `GET /api/skills/:id/icon?v=&projectId=` | | The icon of a discovered skill. Use `iconUrl` as given: `v` names the icon file, and any other value is `icon_not_found`. The file is checked again on every read. |
 | `PATCH /api/skills/:id` | `{ enabled: boolean, projectId? }` | `{ version, skill }` |
 | `POST /api/skills` | `{ name, instructions, description?, tags?, id? }` | 201 `{ version, skill }`. The ID defaults to the name in lowercase with hyphens. |
 | `PUT /api/skills/:id` | `{ name, instructions, description?, tags?, revision }` | `{ version, skill }`. User skills only. |
@@ -118,6 +134,7 @@ The existing routes keep working and follow the same rules:
 | Code | Status | Meaning |
 | --- | --- | --- |
 | `skill_not_found` | 404 | Not in the catalog. |
+| `icon_not_found` | 404 | The skill has no icon of its own, or it changed. |
 | `skill_protected` | 403 | Built-in, `penguin.json`, plugin or discovered skill. `details.source` names the source. |
 | `skill_not_toggleable` | 409 | Untrusted repository skill or plugin skill. |
 | `skill_exists` | 409 | `POST` with an ID already in the catalog. |

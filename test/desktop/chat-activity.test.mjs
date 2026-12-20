@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activityDisclosures, activityTitle, conversationActivity, helperState, helperStatus, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
+import { updateActivityTimers, activityDisclosures, activityTitle, conversationActivity, helperState, helperStatus, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
 
 test("activity headings keep the first occurrence of each phrase", () => {
   assert.equal(activityTitle(["command", "web", "command", "mcp", "other"]), "Ran commands, searched the web, used tools");
@@ -144,4 +144,22 @@ test("a working subagent reports its state, its tool and when it last moved", ()
   assert.equal(line(10_000), "Subagent stopping");
   receive("agent_finished", { id: "a", status: "stopped", error: "The user stopped this subagent before it finished." }, 11_000);
   assert.deepEqual([line(11_000), helperState(agents.get("a"))], ["", "stopped"]);
+});
+
+test("timer ticks only touch the elapsed label, independent of tool chain length", () => {
+  const label = { textContent: "" };
+  const group = {
+    dataset: { startedAt: String(Date.now() - 3000) },
+    firstElementChild: { querySelector(selector) {
+      assert.equal(selector, ".activity-elapsed");
+      return label;
+    } },
+    querySelectorAll() { assert.fail("a tick must not rescan the tool rows"); },
+  };
+  const root = { querySelectorAll: () => [group] };
+  updateActivityTimers(root);
+  assert.match(label.textContent, /3.*s/);
+  group.dataset.untimed = "";
+  updateActivityTimers(root);
+  assert.equal(label.textContent, "");
 });

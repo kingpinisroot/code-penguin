@@ -1,6 +1,7 @@
 import type { SkillConfig } from "../config/index.js";
 import { pluginIconUrl, type InstalledPlugin } from "../plugins/index.js";
 import { selectedSessionEvents } from "../sessions/variants.js";
+import { skillIconUrl } from "../skills/icon.js";
 import type { RuntimeId } from "../runtime/agent.js";
 import type { SessionEvent } from "../sessions/index.js";
 import { isChangeArtifact } from "../core/changes.js";
@@ -18,7 +19,7 @@ export interface ChatCommand {
   pluginId?: string;
   /** Plugin-relative icon of the skill or, failing that, of its plugin. */
   iconPath?: string;
-  /** Desktop URL of `iconPath` (served by /api/plugins/icon). */
+  /** Desktop URL of the icon: `iconPath`, or the own icon of a discovered skill. */
   iconUrl?: string;
   argumentHint?: string;
 }
@@ -28,7 +29,7 @@ export function skillIconPath(skill: Pick<SkillConfig, "iconPath">, plugin?: Pic
   return skill.iconPath ?? plugin?.iconPath;
 }
 
-export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]): ChatCommand[] {
+export function commandCatalog(skills: Array<SkillConfig & { location?: string }>, plugins: InstalledPlugin[], projectId?: string): ChatCommand[] {
   const commands = new Map<string, ChatCommand>();
   commands.set("continue", {
     name: "continue", kind: "continue", label: "Continue conversation",
@@ -55,7 +56,10 @@ export function commandCatalog(skills: SkillConfig[], plugins: InstalledPlugin[]
   const enabled = new Map(skills.filter((skill) => skill.enabled !== false).map((skill) => [skill.id, skill]));
   for (const [id, skill] of enabled) {
     if (COMMAND_NAME.test(id) && !commands.has(id)) {
-      commands.set(id, { name: id, kind: "skill", label: skill.name, description: skill.description, requiresSession: false, skillId: id });
+      // Only discovered skills have a location; their icons come from the skill folder.
+      const iconUrl = skill.location ? skillIconUrl(skill, skill.location === "project" ? projectId : undefined) : undefined;
+      commands.set(id, { name: id, kind: "skill", label: skill.name, description: skill.description, requiresSession: false, skillId: id,
+        ...(iconUrl ? { iconUrl } : {}) });
     }
   }
   for (const plugin of [...plugins].sort((a, b) => a.id.localeCompare(b.id))) {

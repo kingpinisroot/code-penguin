@@ -267,6 +267,8 @@ function describeCall(name: string, args: unknown): Description {
       input: pick(input, ["query"]) };
     case "memoryRead": return { category: "memory", summary: str(input, "name") ? `Read memory note ${shown(str(input, "name")!)}` : "Read a memory note", input: pick(input, ["name"]) };
     case "memoryWrite": return { category: "memory", summary: str(input, "name") ? `Saved memory note ${shown(str(input, "name")!)}` : "Saved a memory note", input: pick(input, ["name"]) };
+    case "conversationSearch": return { category: "memory",
+      summary: str(input, "query") ? `Searched earlier conversations for ${quoted(str(input, "query")!)}` : "Searched earlier conversations", input: pick(input, ["query"]) };
     case "proposeMemory": return { category: "memory", summary: str(input, "title") ? `Proposed memory ${quoted(str(input, "title")!)}` : "Proposed a memory",
       input: pick(input, ["title", "reason"]) };
     case "artifactWrite": return { category: "edit",

@@ -52,12 +52,13 @@ function official(id: string, name: string, category: PluginCatalogCategory, log
 const OPENAI_REPO = "openai/plugins";
 
 function openai(pluginName: string, name: string, category: PluginCatalogCategory, logo: string, description: string,
-  highlights: string[], provider: PluginCatalogEntry["provider"] = { name: "OpenAI", type: "official" }): PluginCatalogEntry {
+  highlights: string[], provider: PluginCatalogEntry["provider"] = { name: "OpenAI", type: "official" },
+  license = "MIT"): PluginCatalogEntry {
   const tree = `https://github.com/${OPENAI_REPO}/tree/main/plugins/${pluginName}`;
   return {
     id: `openai-${pluginName}`, name, description, category, format: "openai", provider, logoUrl: `/plugin-logos/${logo}.svg`,
     install: { kind: "github", repo: OPENAI_REPO, pluginName, path: `plugins/${pluginName}` },
-    homepage: tree, repository: `https://github.com/${OPENAI_REPO}`, documentationUrl: tree, license: "MIT", highlights,
+    homepage: tree, repository: `https://github.com/${OPENAI_REPO}`, documentationUrl: tree, license, highlights,
   };
 }
 
@@ -129,6 +130,18 @@ const entries: readonly PluginCatalogEntry[] = Object.freeze([
   official("plugin-dev", "Plugin Development", "development", "plugin-dev",
     "A toolkit for building plugins: skills, commands, agents, hooks, MCP servers and manifests.",
     ["Plugin scaffolding", "Component guides", "Validation agents"]),
+  official("skill-creator", "Skill Creator", "development", "skill-creator",
+    "Create skills, refine their instructions and measure how well they work.",
+    ["Skill authoring", "Test cases", "Performance benchmarks"]),
+  official("math-olympiad", "Math Olympiad", "productivity", "math-olympiad",
+    "Solve competition math problems and check proofs for gaps.",
+    ["Competition problems", "Proof verification"]),
+  openai("remotion", "Remotion", "design", "remotion",
+    "Build and render videos with React, from animated scenes to captioned clips.",
+    ["React compositions", "Audio and captions", "Video rendering"], { name: "Remotion", type: "official" }),
+  openai("hyperframes", "HyperFrames", "design", "hyperframes",
+    "Create video compositions with HTML and GSAP, or turn a website into a video.",
+    ["HTML compositions", "GSAP animation", "Website capture"], { name: "HeyGen", type: "official" }, "Apache-2.0"),
   openai("build-web-apps", "Build Web Apps", "development", "web-apps",
     "OpenAI skills for building, reviewing and testing web apps.",
     ["Frontend testing & debugging", "React & shadcn/ui practices", "Stripe & Supabase guidance"]),

@@ -23,6 +23,8 @@ import { RequestError } from "./request.js";
 import { SKILL_LIMITS } from "./skill-catalog.js";
 import { auditTheme, isThemeId, parseTheme, THEME_LIMITS, ThemeError, type ThemeDefinition } from "./theme.js";
 import arcticObsidian from "./themes/arctic-obsidian.json";
+import borealMoss from "./themes/boreal-moss.json";
+import coralDawn from "./themes/coral-dawn.json";
 import deepCore from "./themes/deep-core.json";
 import glacierBay from "./themes/glacier-bay.json";
 import iceShelf from "./themes/ice-shelf.json";
@@ -45,7 +47,7 @@ function shippedTheme(input: unknown): ThemeDefinition {
 
 /** The themes shipped with the app, in gallery order: each dark theme before its light partner. */
 export const BUNDLED_THEMES: readonly ThemeDefinition[] = Object.freeze([
-  arcticObsidian, iceShelf, deepCore, glacierBay, midnightSun, sastrugi, twilightTundra, whiteout,
+  arcticObsidian, iceShelf, deepCore, glacierBay, midnightSun, sastrugi, twilightTundra, whiteout, borealMoss, coralDawn,
 ].map(shippedTheme));
 
 export interface ThemeSummary extends ThemeDefinition {

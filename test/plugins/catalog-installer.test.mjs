@@ -103,10 +103,17 @@ test("the curated catalog lists EGM and Anthropic plugins and tracks not-install
     hookify: ["productivity", "hookify"], "mcp-server-dev": ["development", "mcp-dev"],
     "frontend-design": ["design", "frontend-design"], playground: ["design", "playground"],
     "ralph-loop": ["development", "ralph-loop"], "code-modernization": ["development", "modernize"],
-    "plugin-dev": ["development", "plugin-dev"],
+    "plugin-dev": ["development", "plugin-dev"], "skill-creator": ["development", "skill-creator"],
+    "math-olympiad": ["productivity", "math-olympiad"],
   };
-  assert.equal(catalog.entries.length, 22);
-  assert.equal(new Set(catalog.entries.map(({ id }) => id)).size, 22);
+  for (const name of ["remotion", "hyperframes"]) {
+    const entry = catalog.entries.find(item => item.id === "openai-" + name);
+    assert.equal(entry.format, "openai");
+    assert.equal(entry.license, name === "hyperframes" ? "Apache-2.0" : "MIT");
+    assert.deepEqual(entry.install, { kind: "github", repo: "openai/plugins", pluginName: name, path: "plugins/" + name });
+  }
+  assert.equal(catalog.entries.length, 26);
+  assert.equal(new Set(catalog.entries.map(({ id }) => id)).size, catalog.entries.length);
   const superpowers = catalog.entries.find(({ id }) => id === "superpowers");
   assert.deepEqual(superpowers.provider, { name: "Obra", type: "community" });
   assert.equal(superpowers.featured, true);

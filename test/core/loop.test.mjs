@@ -389,6 +389,43 @@ test("compaction keeps the original task and never starts with orphan tool outpu
   }
 });
 
+const toolTranscript = (count, output) => Array.from({ length: count }, (_, index) => [
+  { role: "assistant", content: "", toolCalls: [{ id: `t${index}`, name: "readFile", args: { path: "x" } }] },
+  { role: "tool", content: output, toolCallId: `t${index}` },
+]).flat();
+
+test("compaction keeps a long task whole once its message is dropped", () => {
+  const prompt = `START ${"rule ".repeat(1800)}END: write RESULT.json`;
+  const messages = [{ role: "system", content: "system prompt" }, { role: "user", content: prompt }, ...toolTranscript(10, "result")];
+  const limits = { prompt, compactionThreshold: 4, compactionKeep: 4 };
+  assert.ok(compactMessages(messages, limits)[1].content.includes(prompt));
+  assert.ok(compactMessages(messages, { ...limits, compactionTokenThreshold: 100_000 })[1].content.includes(prompt));
+  // While the message itself is still sent, the marker does not repeat all of it.
+  const [, marker, ...kept] = compactMessages(messages.slice(0, 4), { prompt, priorCompaction: { droppedMessages: 12 } });
+  assert.ok(kept.some((message) => message.content === prompt));
+  assert.ok(marker.content.length < 5000);
+});
+
+test("an oversized task is shortened in the middle, never at its end", () => {
+  const prompt = `START ${"x".repeat(50_000)} END`;
+  const messages = [{ role: "system", content: "s" }, { role: "user", content: prompt }, ...toolTranscript(10, "result")];
+  const marker = compactMessages(messages, { prompt, compactionKeep: 4, compactionTokenThreshold: 8000 })[1].content;
+  assert.match(marker, /START x/);
+  assert.match(marker, /characters of the task omitted here[^]*x END\n/);
+  assert.ok(marker.length < 9000);
+});
+
+test("many small messages stay; real context size or an explicit count compacts", () => {
+  const messages = (output) => [{ role: "system", content: "s" }, { role: "user", content: "task" }, ...toolTranscript(60, output)];
+  const small = messages("ok");
+  assert.equal(compactMessages(small, { prompt: "task" }).length, small.length);
+  assert.equal(compactMessages(small, { prompt: "task", compactionTokenThreshold: 800_000 }).length, small.length);
+  assert.ok(compactMessages(small, { prompt: "task", compactionThreshold: 80 }).length < small.length);
+  const large = messages("x".repeat(8000));
+  assert.ok(compactMessages(large, { prompt: "task" }).length < large.length);
+  assert.ok(compactMessages(large, { prompt: "task", compactionTokenThreshold: 800_000 }).length < large.length);
+});
+
 test("post_tool can replace or withhold results before delivery to the model and UI", async (t) => {
   const ws = await workspace();
   t.after(ws.cleanup);

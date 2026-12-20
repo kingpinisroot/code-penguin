@@ -112,3 +112,17 @@ test("external runtime tools honour permission rules and withhold denied or appr
   assert.equal((await binding.drafts.list("project-1")).length, 1);
   assert.equal(typeof context, "function");
 });
+
+test("external conversation search requires a scope and never bypasses ask or deny", async t => {
+  const { binding } = await fixture(t);
+  const signal = new AbortController().signal;
+  const scoped = { ...binding, conversations: () => { throw new Error("scope reached"); } };
+  const allowed = externalDesktopTools(scoped, new PermissionEngine([], "ask"), signal);
+  assert.ok(allowed.specs.some(spec => spec.name === "conversationSearch"));
+  await assert.rejects(allowed.call("conversationSearch", { query: "test" }), /scope reached/);
+  for (const decision of ["deny", "ask"]) {
+    const tools = externalDesktopTools(scoped, new PermissionEngine([{ tool: "conversationSearch", decision }], "ask"), signal);
+    assert.ok(!tools.specs.some(spec => spec.name === "conversationSearch"));
+    await assert.rejects(tools.call("conversationSearch", { query: "test" }), /permission rule/);
+  }
+});

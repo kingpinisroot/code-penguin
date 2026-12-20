@@ -34,13 +34,14 @@ function icon(name) {
   svg.append(use);
   return svg;
 }
-const pluginIconPattern = /^\/(?:plugin-logos\/[a-z0-9-]+\.svg|api\/plugins\/(?:claude-local\/)?icon\?[a-zA-Z0-9_%&=.+-]+)$/;
+const pluginIconPattern = /^\/(?:plugin-logos\/[a-z0-9-]+\.svg|api\/(?:plugins\/(?:claude-local\/)?|skills\/[a-z0-9-]+\/)icon\?[a-zA-Z0-9_%&=.+-]+)$/;
 const pendingIcons = new Map();
 
 function prependPluginIcon(parent, url, cls, fallback = "plugin") {
   if (typeof url !== "string" || !pluginIconPattern.test(url)) return;
   const image = el("img", undefined, cls);
   image.alt = "";
+  if (fallback === "skills") image.classList.add("skill-art");
   image.onerror = () => {
     const replacement = icon(fallback);
     replacement.classList.add(cls);
@@ -851,6 +852,13 @@ const modelFamilies = [
   ["brand-xai", /^grok(?=\d|$)/],
   ["brand-glm", /^(glm|chatglm)(?=\d|$)/],
   ["brand-subq", /^(subq|savant)(?=\d|$)/],
+  ["brand-tencent", /^(tencent|tencentcloud|hunyuan)(?=\d|$)/],
+  ["brand-nvidia", /^(nvidia|nemotron)(?=\d|$)/],
+  ["brand-kilo", /^(kilo|kilocode)(?=\d|$)/],
+  ["brand-amazon", /^(amazon|aws|bedrock|nova)(?=\d|$)/],
+  ["brand-sensenova", /^(sensenova|sensetime)(?=\d|$)/],
+  ["brand-baidu", /^(baidu|ernie)(?=\d|$)/],
+  ["brand-huawei", /^(huawei|huaweicloud|pangu)(?=\d|$)/],
 ];
 
 function modelFamilyLogo(modelId, modelName) {
@@ -2205,6 +2213,30 @@ function activity(label, value, error = false) {
   return item;
 }
 
+// Only use a known grammar. Preserve the literal command for selection and copying.
+function toolText(tag, text, language, cls) {
+  const node = el(tag, text, cls);
+  if (typeof text !== "string" || text.length > 24000) return node;
+  if (!language && /^\s*[[{]/.test(text)) {
+    try { JSON.parse(text); language = "json"; } catch { /* ordinary output */ }
+  }
+  if (language && hljs.getLanguage(language)) {
+    node.innerHTML = hljs.highlight(text, { language, ignoreIllegals: true }).value;
+  } else if (tag === "pre" && /error|fail|fatal|warn|pass|success|ok|✔|✖/i.test(text)) {
+    const lines = text.split("\n");
+    if (lines.length > 500) return node;
+    const fragment = document.createDocumentFragment();
+    for (const [index, line] of lines.entries()) {
+      if (index) fragment.append("\n");
+      const status = /^\s*(?:\[)?(error|failed?|fatal|warn(?:ing)?|pass(?:ed)?|success|ok|✔|✖)(?=[\s:\]]|$)/i.exec(line)?.[1];
+      if (!status) fragment.append(line);
+      else fragment.append(el("span", line, /^warn/i.test(status) ? "ansi-3" : /^(error|fail|fatal|✖)/i.test(status) ? "ansi-1" : "ansi-2"));
+    }
+    node.replaceChildren(fragment);
+  }
+  return node;
+}
+
 // Tool streams are untrusted output. Only format standalone fenced code,
 // never interpret arbitrary stdout as a document or a collection of links.
 function toolResult(text) {
@@ -2220,7 +2252,7 @@ function toolResult(text) {
       return blocks;
     }
   }
-  const pre = el("pre", text, "tool-result");
+  const pre = toolText("pre", text, undefined, "tool-result");
   return codeWindow(pre.textContent, "output", false, pre);
 }
 
@@ -2267,11 +2299,11 @@ function toolActivity(call = {}) {
     output.replaceChildren();
     if (!input || screenshot) return;
     if (bash && input.command) {
-      label.replaceChildren(el("code", displayText(input.command)));
+      label.replaceChildren(toolText("code", displayText(input.command), "bash"));
     } else {
       const safe = name === "browserFill" ? { ...input, value: "[hidden]" } : input;
       if (name === "grep") label.textContent = ["grep", input.pattern, input.path].filter(Boolean).join(" ");
-      output.append(el("h3", "Arguments"), el("pre", pretty(safe)));
+      output.append(el("h3", "Arguments"), toolText("pre", pretty(safe), "json"));
     }
   }
   function showStreams(streams, agent) {
@@ -2336,14 +2368,14 @@ function toolActivity(call = {}) {
     row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
     row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
     summary = display.summary;
-    if (display.command && !display.summary) label.replaceChildren(el("code", display.command));
+    if (display.command && !display.summary) label.replaceChildren(toolText("code", display.command, "bash"));
     else label.textContent = display.summary || display.title;
     label.title = label.textContent;
     badge.textContent = display.mcp?.server ?? "";
     badge.title = display.mcp ? display.mcp.server + " / " + display.mcp.tool : "";
     output.replaceChildren();
     function field(title, text, shortened) {
-      output.append(el("h3", title), el("pre", text));
+      output.append(el("h3", title), toolText("pre", text, title === "Command" ? "bash" : undefined));
       if (shortened) output.append(el("small", title + " shortened"));
     }
     if (display.command && display.summary) field("Command", display.command, display.commandTruncated);
@@ -4410,7 +4442,7 @@ function catalogSources() {
     entry("claude", "Claude Code", "Review plugins already installed for Claude Code and import a copy.", "Import from Claude Code", plugins("claude")),
     entry("skills", "Skill files", "Preview a SKILL.md from disk before enabling it.", "Import skill…", () => { show("skills"); importSkill(); }, true)];
 }
-const catalogUi = mountCatalog({ hosts: document.querySelectorAll("[data-catalog-host]"), el, button, icon, statePanel, request,
+const catalogUi = mountCatalog({ modelFamilyLogo, hosts: document.querySelectorAll("[data-catalog-host]"), el, button, icon, statePanel, request,
   native: () => Boolean(state.boot?.native), sources: catalogSources,
   install: {
     async theme(entry) {
@@ -5572,7 +5604,7 @@ function updateSlash() {
         row.addEventListener("mousedown", (event) => event.preventDefault());
         const first = el("span", undefined, "slash-row1");
         const kind = command.pluginId ? "Plugin skill" : command.kind === "skill" ? "Skill" : "Built-in";
-        prependPluginIcon(first, command.iconUrl, "slash-icon");
+        prependPluginIcon(first, command.iconUrl, "slash-icon", command.pluginId ? "plugin" : "skills");
         first.append(el("code", `/${command.name}`, "slash-name"));
         if (command.argumentHint) first.append(el("span", command.argumentHint, "slash-hint"));
         first.append(
@@ -5660,7 +5692,7 @@ function updateCommandHint() {
   hint.hidden = false;
   if (command) {
     const plugin = command.pluginId && (state.boot?.plugins ?? []).find(item => item.id === command.pluginId);
-    if (plugin) prependPluginIcon(chip, command.iconUrl, "slash-icon");
+    prependPluginIcon(chip, command.iconUrl, "slash-icon", plugin ? "plugin" : "skills");
     chip.append(el("span", plugin ? (plugin.displayName || plugin.name) + " · " + pluginSkillLabel(plugin, command) : command.label, "chip-label"));
     if (command.description) hint.append(el("span", command.description, "hint-desc"));
     if (command.requiresSession && !state.session?.id) hint.append(el("span", "Needs an existing chat", "hint-warn"));
@@ -7013,6 +7045,7 @@ const toolPhases = {
   browserScreenshot: "Requesting a browser screenshot…",
   readFile: "Reading a file…", listFiles: "Listing files…", glob: "Finding files…", grep: "Searching files…",
   bash: "Running a command…", writeFile: "Writing a file…", editFile: "Editing a file…", applyPatch: "Applying changes…",
+  conversationSearch: "Searching earlier conversations…",
   memorySearch: "Checking project memory…", memoryRead: "Reading project memory…", memoryWrite: "Saving to project memory…",
   task: "Starting a subagent…", delegate_task: "Starting a subagent…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
 };
@@ -7467,7 +7500,7 @@ function installPlugin() {
       [picker, detail, summary], marketplace.displayName || marketplace.name);
     select.focus();
     return false;
-  }, fields, "Install Penguin, Claude Code or OpenAI / Codex plugins from a repository or local folder. New plugins start disabled.");
+  }, fields, "Install Claude Code or OpenAI / Codex plugins from a repository or local folder. New plugins start disabled.");
 }
 
 const permissionNames = {
@@ -11323,9 +11356,11 @@ function renderContextUsage() {
   const indicator = $("context-indicator");
   $("context-label").textContent = describe(compactTokens.format);
   $("context-label").title = label;
+  $("settings-context").textContent = "Current chat · " + label;
   indicator.title = usage ? `Last request context (${usage.source}): ${label}` : label;
   indicator.setAttribute("aria-label", indicator.title);
   indicator.style.setProperty("--context-progress", usage ? `${Math.min(1, usage.utilization) * 100}%` : "0%");
+  $("settings-context").parentElement.style.setProperty("--context-progress", indicator.style.getPropertyValue("--context-progress"));
   indicator.disabled = false;
   projectContext(snapshot);
 }
@@ -11356,12 +11391,13 @@ $("context-indicator").onclick = () => {
     $("dialog").close();
     showUsage();
   }, "quiet-button"));
+  fields.push(button("Subscription limits", () => showUsage(true), "quiet-button"));
   fields.push(button("Preview workspace context", threads.context, "quiet-button"));
   modal("Context usage", "Done", () => {}, fields);
   $("cancel").hidden = true;
 };
 
-function showUsage() {
+function showUsage(openLimits = false) {
   const events = transcript(state.session?.events);
   const usage = usageTable([["Messages", events.length], ["Tool calls", events.filter((item) => item.role === "tool").length]]);
   $("model-picker").open = false;
@@ -11369,7 +11405,13 @@ function showUsage() {
   const { metadata, usage: context } = contextSnapshot();
   const details = [];
   if (metadata) details.push(el("p", `Last response used ${displayText(displayResponseIdentity(metadata))}`));
-  if (context) details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"));
+  if (context) {
+    const meter = el("progress");
+    meter.max = context.window;
+    meter.value = context.tokens;
+    meter.ariaLabel = "Last request context";
+    details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"), meter);
+  }
   if (metadata?.durationMs !== undefined) details.push(el("p",
     `Run took ${formatDuration(metadata.durationMs)}${metadata.firstTokenMs !== undefined ? ` · first token after ${formatDuration(metadata.firstTokenMs)}` : ""}`, "muted"));
   const timing = metadata?.runTiming;
@@ -11380,9 +11422,10 @@ function showUsage() {
       ["Sandbox setup", formatDuration(timing.sandboxSetupMs)],
     ]), el("small", "Cumulative times can overlap. Tool calls include their sandbox setup and approval waits.", "muted"));
   }
-  threads.usage(state.session?.id, [usage, ...details]);
+  threads.usage(state.session?.id, [usage, ...details], openLimits);
 }
-$("usage-open").onclick = showUsage;
+$("usage-open").onclick = $("settings-usage").onclick = () => showUsage();
+$("settings-limits").onclick = () => showUsage(true);
 // The welcome composer is centered, so a tall picker can extend past the titlebar.
 function fitComposerMenus() {
   const available = $("composer").getBoundingClientRect().top - $("chat").getBoundingClientRect().top - 12;
