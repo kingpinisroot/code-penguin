@@ -109,6 +109,24 @@ test("workspaces with thousands of protected hard links can launch without expos
   assert.equal(await readFile(outside, "utf8"), "outside");
 });
 
+test("every protected entry in a directory larger than one stat batch is masked", async (t) => {
+  const { workspace } = await setup(t);
+  const many = join(workspace, "many");
+  await mkdir(many);
+  await mkdir(join(many, "secret-dir"));
+  await writeFile(join(many, "secret-dir", "nested"), "nested");
+  // 300 entries force several batches of concurrent lstat calls.
+  await Promise.all(Array.from({ length: 300 }, (_, index) => writeFile(join(many, `secret-${index}.txt`), "secret")));
+  const args = await linuxSandboxArgs({
+    workspace, cwd: workspace, mode: "workspace-write", network: "blocked",
+    denied: (absolute) => absolute.startsWith(join(many, "secret-")) || absolute.startsWith(join(many, "secret-dir")),
+  });
+  const masked = args.filter((value, index) => value === "--ro-bind" && args[index + 1] === "/dev/null" &&
+    /^\/workspace\/many\/secret-\d+\.txt$/.test(args[index + 2] ?? ""));
+  assert.equal(masked.length, 300);
+  assert.ok(args.join(" ").includes(`--tmpfs /workspace/many/secret-dir --remount-ro /workspace/many/secret-dir`));
+});
+
 test("Bubblewrap masks protected files and aliases and only writes to the configured project", async (t) => {
   const { temp, workspace } = await setup(t);
   const external = join(temp, "outside.txt");

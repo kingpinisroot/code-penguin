@@ -336,6 +336,7 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/desktop/theme.ts` | Theme schema, color resolution and contrast audit, shared by server and renderer |
 | `src/desktop/catalog.ts` | Theme storage, the bundled local catalog and their routes |
 | `src/desktop/pasted-images.ts` | Pasted composer images: validation, private storage, discard and expiry |
+| `src/dictation/` | Voice input: verified model download and the local speech process ([Voice input](VOICE_INPUT.md)) |
 | `src/plan/` | Read-only planning-mode tool policy |
 | `src/ui/` | Null/terminal event rendering; status stays on stderr |
 
@@ -521,7 +522,11 @@ loaded, and changes to the running conversation itself. See
 
 The local plugin registry supports native command aliases and shell hooks.
 Hooks need both `hooks.register` and `shell.execute`, and run under the same
-launcher and cancellation policy as user hooks. Claude Code directories with
+launcher and cancellation policy as user hooks. Each plugin hook can be
+switched off per project below the plugin's own switch. `session_start` hooks
+may return `additionalContext`. The run's lead agent gets it as delimited,
+untrusted prompt text of at most 16,000 characters; a denial still stops the
+run and discards the context. Claude Code directories with
 `.claude-plugin/plugin.json` can contribute Markdown skills, commands and
 agents through the conventional `skills/`, `commands/` and `agents/` paths.
 These contributions become available after permission grants and enablement.

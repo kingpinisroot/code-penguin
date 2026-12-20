@@ -85,3 +85,11 @@ test("older chats recover the context count source when their prompt usage has o
   saved.runUsageDetails.estimated.promptTokens = 10;
   assert.equal(contextUsage(latestModel([saved])), null);
 });
+
+test("latest response keeps model, tool and sandbox timings separate", () => {
+  const runTiming = { providerMs: 1200, toolMs: 500, sandboxSetupMs: 100 };
+  const last = latestModel([{ runUsage: {}, firstTokenMs: 450, runTiming }]);
+  assert.deepEqual(last.runTiming, runTiming);
+  assert.equal(last.firstTokenMs, 450);
+  assert.equal(latestModel([{ runUsage: {} }]).runTiming, undefined);
+});

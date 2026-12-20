@@ -1,12 +1,14 @@
 // PENGUIN: Sandbox manager - path validation and env sanitization (M3).
 import path from "path";
 import { homedir } from "node:os";
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import type { SandboxMode, SandboxNetwork } from "./index.js";
 import type { SandboxConfig } from "../config/index.js";
 import { dedicatedWorkspace, LinuxBubblewrapProvider, LINUX_ISOLATION } from "./linux.js";
+import { nativeFsSync } from "./native-fs.js";
+
+const { lstatSync, readlinkSync, realpathSync } = nativeFsSync;
 import type { EnforcementReport, ProcessCompletion, SandboxExecution, SandboxPolicy, SandboxProcess, SandboxProvider, SandboxRequest } from "./contract.js";
 import { SandboxFailure } from "./contract.js";
 import { resolveRuntimeVisibility } from "./runtime.js";

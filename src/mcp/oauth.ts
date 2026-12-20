@@ -5,6 +5,10 @@
 //       -> authorization server metadata -> dynamic client registration
 //       -> authorization code + PKCE -> token exchange -> refresh on expiry.
 //
+// GitHub offers no dynamic registration and its code exchange requires a client
+// secret even with PKCE, so a configured GitHub client ID uses the device
+// authorization grant (RFC 8628), which needs no secret.
+//
 // Everything here is transport-level and dependency-free. Tokens are handled by
 // the caller (the desktop server) and stored by the Electron preference layer;
 // this module never logs or persists a credential.
@@ -17,6 +21,7 @@ export interface OAuthMetadata {
   authorizationEndpoint: string;
   tokenEndpoint: string;
   registrationEndpoint?: string;
+  deviceAuthorizationEndpoint?: string;
   scopesSupported?: string[];
   codeChallengeMethodsSupported?: string[];
   authorizationServer: string;
@@ -39,6 +44,31 @@ export interface OAuthTokens {
   resource?: string;
   authorizationServer?: string;
 }
+
+export interface DeviceAuthorization {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresInMs: number;
+  intervalMs: number;
+}
+
+/** An OAuth error response. The message never repeats server-provided text. */
+export class OAuthError extends Error {
+  constructor(public code: string, label: string) {
+    super(ERROR_HINTS[code] ?? `${label} was refused (${code}).`);
+  }
+}
+
+const ERROR_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  access_denied: "Authorization was declined.",
+  expired_token: "The sign-in code expired. Start again.",
+  device_flow_disabled: "Device flow is turned off for this OAuth app. Select “Enable Device Flow” in the app's settings, then try again.",
+  incorrect_client_credentials: "The authorization server did not accept the OAuth client ID. Check it in the server settings.",
+  invalid_client: "The authorization server did not accept the OAuth client ID. Check it in the server settings.",
+});
+
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 
 export type FetchLike = typeof fetch;
 
@@ -64,8 +94,8 @@ function secureUrl(value: unknown, label: string): URL {
   return url;
 }
 
-async function readJson(response: Response, label: string): Promise<Record<string, unknown>> {
-  const text = await response.text();
+async function readJson(response: Response, label: string, body?: string): Promise<Record<string, unknown>> {
+  const text = body ?? await response.text();
   if (text.length > MAX_METADATA_BYTES) throw new Error(`${label} returned too much data.`);
   if (!response.ok) throw new Error(`${label} failed (HTTP ${response.status}).`);
   let parsed: unknown;
@@ -92,7 +122,12 @@ async function postForm(fetchImpl: FetchLike, url: string, body: URLSearchParams
     method: "POST", headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(), redirect: "error", signal: boundedSignal(signal),
   });
-  return readJson(response, label);
+  // RFC 6749 reports errors with HTTP 400; GitHub reports them with HTTP 200.
+  const text = await response.text();
+  let code: unknown;
+  try { code = JSON.parse(text.length > MAX_METADATA_BYTES ? "" : text)?.error; } catch { /* readJson reports it */ }
+  if (typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(code)) throw new OAuthError(code, label);
+  return readJson(response, label, text);
 }
 
 /** Probe an MCP endpoint and read the OAuth protected-resource metadata location. */
@@ -160,6 +195,8 @@ export async function discoverOAuth(fetchImpl: FetchLike, metadataUrl: string,
         authorizationEndpoint, tokenEndpoint,
         ...(typeof metadata.registration_endpoint === "string"
           ? { registrationEndpoint: secureUrl(metadata.registration_endpoint, "The registration endpoint").href } : {}),
+        ...(typeof metadata.device_authorization_endpoint === "string"
+          ? { deviceAuthorizationEndpoint: secureUrl(metadata.device_authorization_endpoint, "The device authorization endpoint").href } : {}),
         ...(Array.isArray(metadata.scopes_supported)
           ? { scopesSupported: metadata.scopes_supported.filter((scope): scope is string => typeof scope === "string") } : {}),
         ...(Array.isArray(metadata.code_challenge_methods_supported)
@@ -180,11 +217,69 @@ export function createState(): string {
   return randomBytes(24).toString("base64url");
 }
 
+/** github.com and GitHub Enterprise Cloud with data residency. */
+function isGitHub(metadata: OAuthMetadata): boolean {
+  const { hostname } = new URL(metadata.authorizationServer);
+  return hostname === "github.com" || hostname.endsWith(".ghe.com");
+}
+
+/** What to do when the server has no client registration and no client ID is configured. */
+export function clientRequiredMessage(metadata: OAuthMetadata): string {
+  if (!isGitHub(metadata)) {
+    return "This authorization server requires a pre-registered client. Enter its public OAuth client ID and scopes in the server settings.";
+  }
+  const { origin } = new URL(metadata.authorizationServer);
+  return `GitHub requires a pre-registered client. Register an OAuth app at ${origin}/settings/applications/new with “Enable Device Flow” selected, ` +
+    "then edit this server and enter the app's client ID and the scopes you need. No client secret is needed. You can use a personal access token instead.";
+}
+
+/** Whether a pre-registered client must use the device grant because the code exchange needs a secret. */
+export function usesDeviceFlow(metadata: OAuthMetadata): boolean {
+  return isGitHub(metadata) && Boolean(metadata.deviceAuthorizationEndpoint);
+}
+
+/** Ask for a device code and the user code to enter in the browser (RFC 8628). */
+export async function startDeviceAuthorization(fetchImpl: FetchLike, metadata: OAuthMetadata,
+  options: { clientId: string; scope?: string; resource: string; signal?: AbortSignal }): Promise<DeviceAuthorization> {
+  const data = await postForm(fetchImpl, secureUrl(metadata.deviceAuthorizationEndpoint, "The device authorization endpoint").href,
+    new URLSearchParams({ client_id: options.clientId, resource: options.resource, ...(options.scope ? { scope: options.scope } : {}) }),
+    "Device authorization", options.signal);
+  const { device_code: deviceCode, user_code: userCode, expires_in: expiresIn, interval } = data;
+  if (typeof deviceCode !== "string" || !deviceCode || typeof userCode !== "string" || !userCode || userCode.length > 64) {
+    throw new Error("The authorization server did not return a device code.");
+  }
+  return {
+    deviceCode, userCode,
+    verificationUri: secureUrl(data.verification_uri, "The verification address").href,
+    expiresInMs: (typeof expiresIn === "number" && expiresIn > 0 ? expiresIn : 900) * 1000,
+    intervalMs: (typeof interval === "number" && interval > 0 ? interval : 5) * 1000,
+  };
+}
+
+/** Check a device authorization once. `pending` and `slow_down` mean ask again later; other errors throw. */
+export async function pollDeviceAuthorization(fetchImpl: FetchLike, options: {
+  metadata: OAuthMetadata; deviceCode: string; clientId: string; resource: string; scope?: string; signal?: AbortSignal;
+}): Promise<OAuthTokens | "pending" | "slow_down"> {
+  try {
+    const data = await postForm(fetchImpl, options.metadata.tokenEndpoint, new URLSearchParams({
+      grant_type: DEVICE_GRANT, device_code: options.deviceCode, client_id: options.clientId, resource: options.resource,
+    }), "Device sign-in", options.signal);
+    return tokensFrom(data, {
+      tokenEndpoint: options.metadata.tokenEndpoint, clientId: options.clientId, scope: options.scope,
+      resource: options.resource, authorizationServer: options.metadata.authorizationServer,
+    });
+  } catch (error) {
+    if (error instanceof OAuthError && error.code === "authorization_pending") return "pending";
+    if (error instanceof OAuthError && error.code === "slow_down") return "slow_down";
+    throw error;
+  }
+}
+
 /** Register a public client (PKCE, no secret) when the server supports it. */
 export async function registerOAuthClient(fetchImpl: FetchLike, metadata: OAuthMetadata,
   options: { redirectUri: string; scope?: string; signal?: AbortSignal }): Promise<OAuthClient> {
   if (!metadata.registrationEndpoint) {
-    throw new Error("This authorization server requires a pre-registered client. Enter its public OAuth client ID and scopes in the server settings.");
+    throw new Error(clientRequiredMessage(metadata));
   }
   const data = await postJson(fetchImpl, metadata.registrationEndpoint, {
     client_name: "Code Penguin",

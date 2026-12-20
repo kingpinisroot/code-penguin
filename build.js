@@ -85,9 +85,21 @@ const desktopOptions = {
   bundle: true,
   sourcemap: true,
 };
+// Runs in its own process. The speech library loads native files, so it stays a package.
+const dictationOptions = {
+  entryPoints: ["src/dictation/worker.ts"],
+  outfile: "dist/desktop/dictation-worker.mjs",
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  bundle: true,
+  external: ["transcribe-cpp"],
+};
 const rendererOptions = {
-  entryPoints: ["src/desktop/app.js"],
-  outfile: "dist/desktop/app.mjs",
+  // An AudioWorklet loads from its own address, so it cannot be part of app.mjs.
+  entryPoints: { app: "src/desktop/app.js", "dictation-recorder": "src/desktop/dictation-recorder.js" },
+  outdir: "dist/desktop",
+  outExtension: { ".js": ".mjs" },
   platform: "browser",
   target: "chrome130",
   format: "esm",
@@ -129,9 +141,10 @@ if (process.argv.includes("--watch")) {
   await context.watch();
   await (await esbuild.context(desktopOptions)).watch();
   await (await esbuild.context(rendererOptions)).watch();
+  await (await esbuild.context(dictationOptions)).watch();
   console.log("penguin: watching for changes...");
 } else {
   const result = await esbuild.build(options);
   await emit(result);
-  await Promise.all([esbuild.build(desktopOptions), esbuild.build(rendererOptions)]);
+  await Promise.all([esbuild.build(desktopOptions), esbuild.build(rendererOptions), esbuild.build(dictationOptions)]);
 }

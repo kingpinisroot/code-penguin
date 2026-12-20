@@ -258,7 +258,8 @@ function compatibilityError(manifest: PluginManifest): string | undefined {
 
 /** Concrete component definitions for a plugin installed at `pluginRoot`. */
 function materialize(manifest: PluginManifest, pluginRoot: string, pluginData: string): PluginManifest {
-  const plugin = { ...manifest, pluginRoot, pluginData };
+  const plugin = { ...manifest, pluginRoot, pluginData,
+    ...(manifest.hooks ? { hooks: manifest.hooks.map((hook) => ({ ...hook, pluginId: manifest.id })) } : {}) };
   if (!manifest.format) return plugin;
   const vars = { pluginRoot, pluginData };
   const openai = manifest.format === "openai";
@@ -278,7 +279,7 @@ function materialize(manifest: PluginManifest, pluginRoot: string, pluginData: s
       ...(skill.sourcePath ? { sourcePath: inside(skill.sourcePath) } : {}) })),
     agents: manifest.agents?.map((agent) => ({ ...agent, prompt: expand(agent.prompt) })),
     // Commands keep their ${CLAUDE_PLUGIN_*} references; the shell expands them from env.
-    hooks: manifest.hooks?.map((hook) => ({ ...hook, env: { ...(hook.env ?? {}), ...pluginEnv } })),
+    hooks: plugin.hooks?.map((hook) => ({ ...hook, env: { ...(hook.env ?? {}), ...pluginEnv } })),
     mcpServers: manifest.mcpServers?.map((server) => ({
       ...server,
       ...(server.command ? { command: expand(server.command) } : {}),

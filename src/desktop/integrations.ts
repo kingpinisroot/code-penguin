@@ -41,7 +41,7 @@ export const REASON_LABELS: Readonly<Record<IntegrationReason, string>> = Object
   "missing-permission": "Grant the plugin's requested permissions",
   "incompatible": "Not compatible with this version of Code Penguin",
   "conflict": "Conflicts with another integration of the same ID",
-  "dependency": "Depends on a skill that is not active",
+  "dependency": "Depends on a plugin or skill that is not active",
   "runtime": "Not supported by this runtime",
   "vendor": "The runtime manages its own integrations",
   "oauth-disconnected": "Sign in with OAuth to connect",

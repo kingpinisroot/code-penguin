@@ -4,6 +4,7 @@
 // and helper-agent details. It is added to tool events and history items next
 // to the existing raw `args`/`result`, which stay unchanged for compatibility.
 // Contracts: src/desktop/TOOL_EVENTS_CONTRACT.md, src/desktop/ACTIVITY_CONTRACT.md.
+import { isStoppedError } from "../subagents/control.js";
 import { redactSecretsInString } from "../sessions/index.js";
 import { browserResultSources, makeSource, mcpResultSources, redactUrlForDisplay, revalidateSources, uniqueSources,
   type ToolSource } from "./tool-sources.js";
@@ -386,7 +387,7 @@ function subagentResult(display: ToolDisplay, data: Record<string, unknown> | un
   }
   const error = typeof data.error === "string" ? data.error : undefined;
   const status: ToolDisplayStatus = data.success === false
-    ? error === "Run stopped" ? "stopped" : "failed" : "completed";
+    ? isStoppedError(error) ? "stopped" : "failed" : "completed";
   const output = typeof data.output === "string" && data.output.trim()
     ? clip(redactSecretsInString(data.output), TOOL_DISPLAY_LIMITS.subagentSummary) : undefined;
   const tools = Array.isArray(data.toolsUsed)
@@ -417,7 +418,7 @@ function delegateResult(display: ToolDisplay, data: Record<string, unknown> | un
   const agent = display.subagent ?? { name: "delegate", status: display.status, delegated: true };
   const error = typeof data.error === "string" && data.error ? data.error : undefined;
   const status: ToolDisplayStatus = DELEGATE_STATUSES.has(data.status as string) ? data.status as ToolDisplayStatus
-    : error ? error === "Run stopped" ? "stopped" : "failed" : "completed";
+    : error ? isStoppedError(error) ? "stopped" : "failed" : "completed";
   const answer = str(data, "output") ?? str(data, "summary");
   const output = answer ? clip(redactSecretsInString(answer), TOOL_DISPLAY_LIMITS.subagentSummary) : undefined;
   const tools = Array.isArray(data.toolsUsed)

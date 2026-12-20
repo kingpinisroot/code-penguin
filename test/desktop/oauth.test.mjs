@@ -161,3 +161,126 @@ test("desktop completes an MCP OAuth flow and uses the stored token", { timeout:
   assert.equal((await send("/api/mcp/oauth?name=fixture", "DELETE")).status, 200);
   assert.equal(stored.size, 0);
 });
+
+test("GitHub signs in with a client ID through the device flow, without a secret", { timeout: 20_000 }, async (t) => {
+  const resource = "https://api.githubcopilot.com/mcp/";
+  const metadataUrl = "https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp/";
+  const forms = [];
+  const replies = [];
+  let refreshes = 0;
+  const realFetch = globalThis.fetch;
+  // Answers for GitHub only; nothing leaves this machine.
+  globalThis.fetch = async (input, options = {}) => {
+    const url = String(input);
+    if (new URL(url).hostname === "127.0.0.1") return realFetch(input, options);
+    const form = () => { const value = Object.fromEntries(new URLSearchParams(options.body)); forms.push(value); return value; };
+    if (url === resource || url === "https://example.org/mcp/") return new Response(null, { status: 401, headers: { "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}"` } });
+    if (url === metadataUrl) return Response.json({ resource, authorization_servers: ["https://github.com/login/oauth"] });
+    if (url === "https://github.com/.well-known/oauth-authorization-server/login/oauth") {
+      return Response.json({ issuer: "https://github.com/login/oauth", authorization_endpoint: "https://github.com/login/oauth/authorize",
+        token_endpoint: "https://github.com/login/oauth/access_token", device_authorization_endpoint: "https://github.com/login/device/code" });
+    }
+    if (url === "https://github.com/login/device/code") {
+      form();
+      return Response.json({ device_code: "device-secret", user_code: "WDJB-MJHT", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 0.05 });
+    }
+    if (url === "https://github.com/login/oauth/access_token") {
+      if (form().grant_type === "refresh_token") {
+        refreshes++;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return Response.json({ access_token: "gho-2", refresh_token: "ghr-2", expires_in: 28800, token_type: "bearer" });
+      }
+      return Response.json(replies.shift());
+    }
+    throw new Error(`Unexpected request to ${url}`);
+  };
+  const workspace = await mkdtemp(join(tmpdir(), "penguin-oauth-github-"));
+  const previous = process.env.PENGUIN_HOME;
+  process.env.PENGUIN_HOME = join(workspace, "home");
+  t.after(async () => {
+    globalThis.fetch = realFetch;
+    if (previous === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = previous;
+    await rm(workspace, { recursive: true, force: true });
+  });
+  const stored = new Map();
+  const opened = [];
+  const { url, server } = await startDesktop({
+    cwd: workspace,
+    openExternal: async (target) => { opened.push(target); },
+    preferences: {
+      get: () => ({ mcp: {
+        github: { transport: "http", url: resource, oauth: { clientId: "Iv1.public", scopes: ["repo"] } },
+        unregistered: { transport: "http", url: "https://example.org/mcp/" },
+        hosted: { transport: "http", url: resource },
+      } }),
+      save: async () => {}, key: async () => undefined, keyStorage: () => true, mcpAuthToken: async () => undefined,
+      mcpOAuth: async (name) => stored.get(name),
+      saveMcpOAuth: async (name, tokens) => { if (tokens) stored.set(name, tokens); else stored.delete(name); },
+    },
+  });
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { origin, hash } = new URL(url);
+  const send = (path, method = "GET", body) => realFetch(origin + path, {
+    method, headers: { "X-Penguin-Token": hash.slice(1), Origin: origin, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const start = (name) => send("/api/mcp/oauth/start", "POST", { name });
+  const status = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    return send("/api/mcp/oauth/status?name=github");
+  };
+
+  const missing = await start("unregistered");
+  assert.equal(missing.status, 409);
+  const problem = await missing.text();
+  assert.match(problem, /oauth_client_required/);
+  assert.match(problem, /settings\/applications\/new/);
+  assert.equal(opened.length, 0);
+
+  const body = await (await start("github")).text();
+  assert.doesNotMatch(body, /device-secret/);
+  const page = JSON.parse(body).authorizationUrl;
+  assert.deepEqual(opened, [page]);
+  assert.equal(new URL(page).origin, origin);
+  assert.deepEqual(forms[0], { client_id: "Iv1.public", resource, scope: "repo" });
+  const html = await (await realFetch(page)).text();
+  assert.match(html, /WDJB-MJHT/);
+  assert.match(html, /href="https:\/\/github\.com\/login\/device"/);
+  assert.doesNotMatch(html, /device-secret/);
+  assert.equal((await realFetch(`${origin}/oauth/device?state=guess`)).status, 400);
+
+  replies.push({ error: "authorization_pending" },
+    { access_token: "gho-1", refresh_token: "ghr-1", expires_in: 28800, token_type: "bearer", scope: "repo" });
+  assert.equal((await (await status()).json()).connected, false);
+  assert.equal((await (await status()).json()).connected, true);
+  assert.equal(stored.get("github").accessToken, "gho-1");
+  assert.equal(stored.get("github").resource, resource);
+  assert.equal((await realFetch(page)).status, 400, "the code page closes with the sign-in");
+
+  // GitHub's refresh tokens are single-use: simultaneous requests must share one refresh.
+  stored.get("github").expiresAt = Date.now() - 1;
+  const both = await Promise.all([start("github"), start("github")]);
+  for (const response of both) assert.deepEqual(await response.json(), { connected: true });
+  assert.equal(refreshes, 1);
+  assert.equal(stored.get("github").refreshToken, "ghr-2");
+  assert.ok(forms.every((form) => !("client_secret" in form)));
+
+  // A refusal ends the sign-in with its reason; disconnecting cancels a pending one.
+  await send("/api/mcp/oauth?name=github", "DELETE");
+  await start("github");
+  replies.push({ error: "access_denied" });
+  const declined = await status();
+  assert.equal(declined.status, 409);
+  assert.match(await declined.text(), /declined/);
+  await start("github");
+  await send("/api/mcp/oauth?name=github", "DELETE");
+  const count = forms.length;
+  assert.equal((await (await status()).json()).connected, false);
+  assert.equal(forms.length, count, "a cancelled sign-in is not polled");
+
+  assert.equal((await start("hosted")).status, 200);
+  assert.equal(forms.at(-1).client_id, "Ov23liBMp3fpf3qnoLwU");
+  assert.equal(forms.at(-1).scope, undefined);
+  assert.equal(forms.at(-1).client_secret, undefined);
+});

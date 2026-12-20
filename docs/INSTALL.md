@@ -78,7 +78,7 @@ penguin doctor
 Expected version output:
 
 ```text
-penguin version 0.5.0
+penguin version 0.5.3
 ```
 
 `penguin doctor` prints the environment report. It exits with status 1 only when
@@ -86,6 +86,16 @@ a required check fails; optional warnings (for example an optional tool or an
 unconfigured API key) do not invalidate the installation.
 
 ## Desktop package
+
+For published versions, download the amd64 Debian package and `SHA256SUMS`
+from the same [GitHub release](https://github.com/kingpinisroot/code-penguin/releases/latest).
+In the download directory, run `sha256sum --check SHA256SUMS` before installing
+the matching file with `sudo apt install ./code-penguin-desktop_<version>_amd64.deb`.
+
+For maintainers, pushing a tag such as `v0.5.3` that matches the version in
+`package.json` starts the release workflow. It typechecks, tests, builds the
+package and publishes it with checksums and generated notes. Ordinary branch
+pushes do not publish releases.
 
 The Debian package bundles Electron, the CLI and the terminal UI. Building it
 needs Node.js 22.12 or newer and Bun 1.4.5 or newer:

@@ -61,7 +61,7 @@ const entries: McpCatalogEntry[] = [
     provider: { name: "GitHub", logoUrl: "/provider-logos/github.svg", type: "official" },
     documentationUrl: githubDocs,
     installation: { kind: "hosted", url: "https://api.githubcopilot.com/mcp/", instructionsUrl: githubDocs },
-    authentication: { type: "oauth", detail: "Browser OAuth when supported, or a GitHub personal access token" },
+    authentication: { type: "oauth", detail: "Browser sign-in with Code Penguin (optional custom client ID for your own GitHub OAuth app), or a GitHub personal access token" },
     permissions: ["external-mcp", "outbound-network"],
     compatibility: { transports: ["http"] },
   },

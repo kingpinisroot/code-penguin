@@ -10,6 +10,7 @@ import {
 } from "../../src/desktop/orchestrator.ts";
 import { DEFAULT_AGENT } from "../../src/runtime/settings.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
+import { SUBAGENT_STOPPED, SubagentControls } from "../../src/subagents/control.ts";
 
 const model = (id, extra = {}) => ({ id, name: id, efforts: [], ...extra });
 const PROVIDERS = [
@@ -370,7 +371,35 @@ test("a waiting delegate can be cancelled alone, the queue is bounded, and stopp
   assert.ok((await outcomes).every(({ status }) => status === "rejected"));
   assert.deepEqual([orchestrator.running, orchestrator.queued], [0, 0]);
   assert.equal(held.length, 2);
-  assert.equal(events.filter(({ type }) => type === "agent_started").length, 2);
+  // Waiting delegates are visible, and each one that was reported also ends.
+  const started = events.filter(({ type }) => type === "agent_started").map(({ data }) => data);
+  assert.deepEqual([started.length, started.filter(({ status }) => status === "queued").length], [19, 18]);
+  assert.equal(events.filter(({ type }) => type === "agent_finished").length, 19);
+});
+
+test("one delegate can be stopped alone, working or waiting, and the lead gets a result that says so", async (t) => {
+  const { codex, held } = heldCodex();
+  const controls = new SubagentControls();
+  const { orchestrator, events, saved } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, maxConcurrent: 1, controls });
+  const delegate = (task) => orchestrator.delegate({ task, target: { runtime: "codex" } });
+  const working = delegate("working");
+  const waiting = delegate("waiting");
+  const last = delegate("last");
+  await settle();
+  const ids = ["working", "waiting", "last"].map((task) => events.find(({ type, data }) => type === "agent_started" && data.task === task).data.id);
+  assert.equal(controls.stop(ids[1]), true);
+  const skipped = await waiting;
+  assert.deepEqual([skipped.status, skipped.error, orchestrator.queued], ["stopped", SUBAGENT_STOPPED, 1]);
+  assert.match(skipped.note, /Do not start it again/);
+  assert.equal(controls.stop(ids[0]), true);
+  assert.deepEqual([(await working).status, (await working).error], ["stopped", SUBAGENT_STOPPED]);
+  await settle();
+  assert.deepEqual(events.filter(({ type, data }) => type === "agent_status" && data.id === ids[2]).map(({ data }) => data.status), ["running"]);
+  held[1].end();
+  assert.equal((await last).status, "completed");
+  assert.deepEqual(saved.map(({ record }) => [record.status, record.error]),
+    [["stopped", SUBAGENT_STOPPED], ["stopped", SUBAGENT_STOPPED], ["completed", null]]);
+  assert.equal(controls.has(ids[2]), false);
 });
 
 test("unknown or ambiguous models are errors and no other model is used", async (t) => {

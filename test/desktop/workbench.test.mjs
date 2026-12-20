@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -336,7 +337,7 @@ test("Settings keeps behavior and read-only sandbox diagnostics without duplicat
     await evaluate(`document.querySelector('[data-view="settings"]').click(); document.querySelector('[data-settings="security"]').click(); document.querySelector("#runtime-diagnostics").open = true;`);
     const status = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll("[data-settings]")].map(item => item.dataset.settings)`),
-      ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+      ["overview", "interface", "chat-input", "voice", "notifications", "shortcuts", "models", "agent", "prompt",
         "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]);
     assert.equal(await evaluate(`document.querySelector("#sandbox-settings, #policy") === null`), true);
     await waitFor(async () => (await status("runtime-sandbox-summary")).includes("Host shell network"), "host networking");
@@ -1785,14 +1786,35 @@ test("HTTP MCP browser sign-in uses a public client without a PAT and reports un
     await until(`q("#alert").textContent.includes("did not advertise OAuth")`);
     await evaluate('act("github", "Edit")');
     assert.ok(await evaluate(`q("[name=authType]").textContent.includes("personal access token") && q("[name=authToken]").disabled`));
-    await evaluate(`q("[name=oauthClientId]").value = "public-id"; q("[name=oauthScopes]").value = "repo read:user"; q("#confirm").click()`);
+    assert.equal(await evaluate('q("[name=oauthScopes]").value'), "");
+    const scopeChoices = await evaluate(`[...document.querySelectorAll("#dialog input[data-oauth-scope]")].map(box => ({
+      scope: box.dataset.oauthScope, checked: box.checked, label: box.closest("label").textContent,
+    }))`);
+    assert.match(scopeChoices.find(item => item.scope === "repo").label, /repo.*write/);
+    assert.ok(scopeChoices.find(item => item.scope === "read:org") && scopeChoices.find(item => item.scope === "read:user"));
+    assert.ok(scopeChoices.every(item => !item.checked));
+    assert.equal(await evaluate(`(() => {
+      const scopes = q("[name=oauthScopes]");
+      scopes.value = "custom:scope";
+      scopes.dispatchEvent(new Event("input", { bubbles: true }));
+      const box = scope => [...document.querySelectorAll("#dialog input[data-oauth-scope]")]
+        .find(item => item.dataset.oauthScope === scope);
+      box("repo").click();
+      box("read:user").click();
+      q("[name=oauthClientId]").value = "public-id";
+      return scopes.value;
+    })()`), "custom:scope repo read:user");
+    assert.ok(await evaluate(`[...document.querySelectorAll("#dialog input[data-oauth-scope]")]
+      .filter(box => box.checked).map(box => box.dataset.oauthScope).join(" ") === "repo read:user"`));
+    await evaluate('q("#confirm").click()');
     await until('!q("#dialog").open');
     assert.equal(saved.authToken, undefined);
+    assert.equal(saved.oauthScopes, "custom:scope repo read:user");
     await evaluate('act("github", "Sign in")');
     await until('q("#dialog[open] code")?.textContent.includes("/authorize")');
     const authorization = new URL(await evaluate('q("#dialog code").textContent'));
     assert.equal(authorization.searchParams.get("client_id"), "public-id");
-    assert.equal(authorization.searchParams.get("scope"), "repo read:user");
+    assert.equal(authorization.searchParams.get("scope"), "custom:scope repo read:user");
     const callback = new URL(authorization.searchParams.get("redirect_uri"));
     callback.searchParams.set("state", authorization.searchParams.get("state"));
     callback.searchParams.set("code", "test-code");
@@ -1887,7 +1909,7 @@ test("Quick Open bounds parallel tree requests, preserves selection, cancels and
 
 const threadBrowser = { skip: (!executable || typeof WebSocket !== "function") && "Requires Chromium", timeout: 35_000 };
 
-async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
+async function threadPage(t, seed, preferences, initScript, pluginInstaller, { dictation, switches } = {}) {
   const root = await mkdtemp(join(tmpdir(), "penguin-threads-ui-"));
   const workspace = join(root, "project");
   const previous = process.env.PENGUIN_HOME;
@@ -1908,9 +1930,9 @@ async function threadPage(t, seed, preferences, initScript, pluginInstaller) {
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
   await seed(title => createSession({ workspace, penguinHome: home, model: "fixture", title }), { workspace, home });
-  const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller });
+  const { url, server } = await startDesktop({ cwd: workspace, preferences, pluginInstaller, dictation });
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const { send, evaluate } = await browserPage(t, join(root, "browser"));
+  const { send, evaluate } = await browserPage(t, join(root, "browser"), switches);
   // A navigation drops the query in flight. The next one reads the new page.
   const until = expression => waitFor(() => evaluate(expression).catch(error => {
     if (error.message !== "Inspected target navigated or closed") throw error;
@@ -2440,7 +2462,7 @@ test("tool argument progress is literal text in the run status and pending respo
     [{ toolName: "writeFile", target, bytes: 34 * 1024, elapsedMs: 12500 }, `Writing ${target}… 34 KB`],
     [{ toolName: "applyPatch", bytes: 1536 }, "Editing file… 1.5 KB"],
     [{ toolName: "bash", bytes: 42 }, "Preparing command… 42 B"],
-    [{ toolName: "delegate_task", bytes: 1572864 }, "Preparing helper… 1.5 MB"],
+    [{ toolName: "delegate_task", bytes: 1572864 }, "Preparing subagent… 1.5 MB"],
     [{ toolName: target, bytes: 0 }, `Preparing ${target}`],
   ]) {
     await evaluate(`emit("run_status", {phase:"tool_args",attempt:1,maxAttempts:2,...${JSON.stringify(data)}})`);
@@ -2614,7 +2636,7 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
   assert.equal(await evaluate('document.querySelectorAll(".code-language svg use").length'), 6);
   assert.ok(await evaluate('q(".assistant-response h2").textContent === "Samples" && !q(".code-block tag")'));
   await evaluate(`window.penguinDesktop = {copyCode: text => window.copied = text};
-    q(".code-language[data-language=custom-lang]").nextElementSibling.click()`);
+    q(".code-language[data-language=custom-lang]").closest(".code-head").querySelector("[data-code-action=copy]").click()`);
   assert.equal(await evaluate("window.copied.trim()"), "const value = '<tag>';");
   assert.ok(await evaluate('document.querySelectorAll(".markdown-card").length === 1 && !q(".message-actions .markdown-modes")'));
   assert.ok(await evaluate(`[...document.querySelectorAll(".standalone-code")].at(-1).querySelector(".code-language").textContent === "Python" &&
@@ -2685,7 +2707,7 @@ test("structured Markdown without a Markdown fence stays an ordinary message aft
   }
 });
 
-test("one Markdown surface owns both views, keyboard focus and icon-only copy actions", threadBrowser, async t => {
+test("one Markdown surface owns both views, keyboard focus and icon-only code actions", threadBrowser, async t => {
   const source = "# Example\n\nRead this.\n\n```rust\nfn main() {}\n```";
   const { evaluate, until, send } = await threadPage(t, async create => {
     const session = await create("Document frame");
@@ -2712,6 +2734,34 @@ test("one Markdown surface owns both views, keyboard focus and icon-only copy ac
     frameCard.querySelector(".code-language[data-language=rust]") && frameCard.querySelector("code .hljs-keyword") &&
     getComputedStyle(frameCard).boxShadow === "none" &&
     getComputedStyle(frameCard).backgroundColor === getComputedStyle(q(".code-block")).backgroundColor`));
+  const codeActions = await evaluate(`(() => {
+    const head = frameCard.querySelector(".code-block .code-head");
+    const group = head.querySelector(".code-actions");
+    const meta = head.querySelector(".code-meta").getBoundingClientRect();
+    const box = group.getBoundingClientRect(), headBox = head.getBoundingClientRect();
+    return { justify: getComputedStyle(group).justifyContent, rightGap: headBox.right - box.right,
+      leftGap: box.left - meta.right, controls: [...group.querySelectorAll("button")].map(control => {
+        const rect = control.getBoundingClientRect();
+        const glyph = control.querySelector("svg.icon-svg use")?.getAttribute("href");
+        return { name: control.dataset.codeAction, classes: [...control.classList],
+          label: control.getAttribute("aria-label"), title: control.title, text: control.textContent.trim(),
+          glyph, symbol: !!document.querySelector(glyph ?? "#missing"),
+          inside: rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.width > 0 && rect.height > 0 };
+      }) };
+  })()`);
+  assert.deepEqual(codeActions.controls.map(control => control.name), ["copy", "wrap", "insert"]);
+  for (const control of codeActions.controls) {
+    assert.ok(control.label, JSON.stringify(control));
+    assert.equal(control.title, control.label, "the title repeats the accessible label");
+    assert.equal(control.text, "", "code actions are icon-only");
+    assert.deepEqual(control.classes, [control.name === "copy" ? "msg-action" : "quiet-button"]);
+    assert.match(control.glyph, /^#i-/);
+    assert.ok(control.symbol, "the icon is drawn: " + JSON.stringify(control));
+    assert.ok(control.inside, JSON.stringify(control));
+  }
+  assert.equal(codeActions.justify, "flex-end");
+  assert.ok(codeActions.rightGap >= 0 && codeActions.rightGap <= 10, JSON.stringify(codeActions));
+  assert.ok(codeActions.leftGap >= 0, "the actions sit after the code meta: " + JSON.stringify(codeActions));
   for (const width of [1100, 360]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
     assert.ok(await evaluate(`toolbar.scrollWidth <= toolbar.clientWidth && [...toolbar.querySelectorAll("button")].every(b =>
@@ -3420,18 +3470,17 @@ test("assistant Copy message sits between Quote and Regenerate and copies the or
   await evaluate('q(".session").click()');
   await until(`document.querySelectorAll(".message.assistant").length === 2 && q(".tool-status") &&
     q('.message.assistant .message-actions [aria-label="Copy message"]')`);
-  // The toolbar reads Quote, Copy, Regenerate, Fork. A response with tool calls keeps Quote and Copy.
+  // The toolbar reads Quote, Copy, Regenerate, Fork. Text followed by tool calls is not the finished answer.
   assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant .message-actions")].map(actions =>
     [...actions.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))`), [
     ["Quote in reply", "Copy message", "Regenerate this response", "Start new session with this message"],
-    ["Quote in reply", "Copy message"],
   ]);
   // Exactly one icon-only Copy message per response, even though saved actions also list copy.
   assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant")].map(message =>
     [message.querySelectorAll('.message-actions [aria-label="Copy message"]').length,
       message.querySelectorAll('[data-message-action="copy"]').length,
-      message.querySelector('.message-actions [aria-label="Copy message"]').textContent])`),
-  [[1, 0, ""], [1, 0, ""]]);
+      message.querySelector('.message-actions [aria-label="Copy message"]')?.textContent])`),
+  [[1, 0, ""], [0, 0, null]]);
   // The visible Markdown keeps its table and highlighted code.
   assert.ok(await evaluate(`q(".message.assistant .assistant-response > .markdown table") &&
     q(".message.assistant .assistant-response > .markdown .code-block code")`));
@@ -3446,12 +3495,6 @@ test("assistant Copy message sits between Quote and Regenerate and copies the or
   await until(`copyButton.querySelector("use").getAttribute("href") === "#i-check" && copyButton.classList.contains("done")`);
   assert.equal(await evaluate("copyButton.getAttribute('aria-label')"), "Copy message");
   await until(`copyButton.querySelector("use").getAttribute("href") === "#i-copy" && !copyButton.classList.contains("done")`);
-  // A tool-call response copies its own text, never its reasoning or the tool log beside it.
-  await evaluate(`window.copied = undefined;
-    document.querySelectorAll('.message.assistant .message-actions [aria-label="Copy message"]')[1].click()`);
-  await until("window.copied !== undefined");
-  assert.equal(await evaluate("window.copied"), "Checked the workspace.");
-  assert.doesNotMatch(await evaluate("window.copied"), /Tool reasoning|secret tool output/);
 });
 
 test("chat menu entries are unified between the titlebar and session rows", threadBrowser, async t => {
@@ -4060,6 +4103,12 @@ test("Plugins enable refreshes helper, skill and slash icons and permissions wit
   await until('!q("#dialog").open && !pluginAction("Enable").disabled');
   await evaluate('pluginAction("Enable").click()');
   await until('!q("#plugin-controls").disabled && q("#plugin-list .status").textContent === "Enabled"');
+  await evaluate('q("#integration-hub [data-view=hooks]").click()');
+  await until('q("#hooks-list [data-hook-scope=plugin] [role=switch]")?.ariaChecked === "true"');
+  assert.match(await evaluate('q("#hooks-list [data-hook-scope=plugin]").innerText'), /Plugin · .*Goldfish/i);
+  assert.ok(await evaluate('!q("#hooks-list [data-hook-scope=plugin] [data-edit]")'));
+  await evaluate('q("#hooks-list [data-hook-scope=plugin] [role=switch]").click()');
+  await until('q("#hooks-list [data-hook-scope=plugin] [role=switch]")?.ariaChecked === "false"');
   await evaluate('location.hash = "agents"');
   await until('!q("#agents").hidden && loaded("#agent-roster img.agent-icon")');
   assert.match(await evaluate('q("#agent-roster [data-agent-color=orange]").parentElement.textContent'), /egm:goldfish/);
@@ -4278,6 +4327,9 @@ test("global MCP access is project-specific and automatic continuations are save
     await evaluate('q("#servers [role=switch]").click()');
     await until(`q("#servers [role=switch]").getAttribute("aria-checked")==="${enabled}"`);
   }
+  // The first blocked step offers the same choice as the switch.
+  await evaluate('q("#servers [data-scope=global] .step-action").click()');
+  await until('q("#servers [role=switch]").getAttribute("aria-checked") === "true"');
   await evaluate('q("#add-mcp").click()');
   assert.match(await evaluate('q("#dialog-body").innerText'), /Enable it in other projects/);
   await evaluate('q("#dialog").close();q("#defaults").elements.autoContinue.value="3";q("#defaults").requestSubmit()');
@@ -5280,7 +5332,7 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
   assert.equal(await evaluate('q("[name=theme]:checked").value'), "light");
   assert.equal(appearance.density, "compact");
   await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
-  for (const category of ["overview", "interface", "chat-input", "notifications", "shortcuts", "models", "agent", "prompt",
+  for (const category of ["overview", "interface", "chat-input", "voice", "notifications", "shortcuts", "models", "agent", "prompt",
     "integrations", "catalog", "workspace", "memory", "security", "advanced", "about"]) {
     assert.ok(await evaluate(`q("[data-settings=${category}]").click();
       q(".settings-detail").scrollWidth <= q(".settings-detail").clientWidth + 1`), category);
@@ -5290,14 +5342,32 @@ test("Ice Line themes, keyboard focus, Settings search and serialized appearance
 });
 
 test("Settings starts on Overview and deep links, modified scope, copy actions and reset stay addressable", threadBrowser, async t => {
-  const { evaluate, until } = await threadPage(t, create => create("Settings shell"), {
+  const { evaluate, until, send } = await threadPage(t, create => create("Settings shell"), {
     get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
   }, `
     window.copied = [];
     Object.defineProperty(navigator, "clipboard", { configurable: true,
       value: { writeText: async text => { window.copied.push(text); } } });
   `);
-  await evaluate('q("[data-view=settings]").click()');
+  // The whole Settings row is the button, version included.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await until('q("#version").checkVisibility()');
+  await until('q("#version").textContent.length > 0');
+  assert.deepEqual(await evaluate(`(() => {
+    const control = q('button[data-view=settings]');
+    return { parent: q("#version").parentElement === control, stray: !!q(".workspace-footer > #version") };
+  })()`), { parent: true, stray: false });
+  const settingsRow = await evaluate(`(() => {
+    const control = q('button[data-view=settings]'), nav = control.closest("nav"), version = q("#version");
+    const c = control.getBoundingClientRect(), n = nav.getBoundingClientRect(), v = version.getBoundingClientRect();
+    return { control: c.width, nav: n.width, left: v.left - c.left, right: c.right - v.right,
+      text: version.textContent, visible: version.checkVisibility() };
+  })()`);
+  assert.ok(settingsRow.visible && settingsRow.text.length > 0, JSON.stringify(settingsRow));
+  assert.ok(Math.abs(settingsRow.control - settingsRow.nav) <= 1, "the Settings button fills its row: " + JSON.stringify(settingsRow));
+  assert.ok(settingsRow.left > settingsRow.control / 2 && settingsRow.right >= -0.5 && settingsRow.right <= 12,
+    "the version sits at the row's trailing edge: " + JSON.stringify(settingsRow));
+  await evaluate('q("#version").click()');
   await until('!q("#settings").hidden && q("[data-settings=overview]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=overview]").hidden');
   assert.equal(await evaluate('q("#settings-page-title").textContent'), "Overview");
   await evaluate('q("[data-settings=overview]").click()');
@@ -5701,7 +5771,7 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
     "docked Details persists on outside clicks");
   await evaluate('q(".panel-section > summary").click(); q(".panel-helpers button").click()');
   await until('q("#subagent-chat").open && q("#subagent-chat").innerText.includes("Found the entry point")');
-  assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1.2 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
+  assert.match(await evaluate('q("#subagent-chat").innerText'), /2 turns.*1 s.*grep[\s\S]*Map the code[\s\S]*Found the entry point/);
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await until('!q("#subagent-chat").open && document.activeElement === q("#tab-details")');
   assert.ok(await evaluate('!q("#activity-panel").hidden && q("#tab-details").ariaSelected === "true"'));
@@ -5765,8 +5835,8 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
     assert.deepEqual(await evaluate(`[q("#subagent-meta .helper-target").textContent, q("#subagent-status").textContent,
       q("#subagent-entries .danger").textContent, !!q(".panel-helpers img, #subagent-chat img, .helper-detail img")]`),
       [label, status, reason, false]);
-    if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1.2 s · grep/);
-    await evaluate('q("#subagent-chat button").click()');
+    if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1 s · grep/);
+    await evaluate('q("#subagent-back").click()');
   }
 });
 
@@ -5821,7 +5891,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
   await until('q("#subagent-entries .markdown strong")?.textContent==="All good"');
   assert.ok(await evaluate(`transcriptPath.endsWith("/subagents/2%2Fx") && q("#subagent-entries .reasoning") && q("#subagent-entries .tool-group") &&
     q("#subagent-entries").textContent.includes("Transcript shortened") && !q(".panel-sources").hidden`));
-  await evaluate('q("#subagent-chat button").click()');
+  await evaluate('q("#subagent-back").click()');
   assert.ok(await evaluate('!q(".tool-group").open && q(".tool-status").open && q(".tool-result").textContent==="line 12" && q(".tool-label").textContent==="Searched for needle"'));
   assert.equal(await evaluate('document.querySelectorAll(".panel-links a").length'), 1);
   assert.equal(await evaluate('document.querySelectorAll(".tool-status").length'), 1);
@@ -6523,7 +6593,7 @@ test("steer mode settings, configured MCP icons, and full collapsible subagent c
   const fullText = await evaluate('q("#subagent-entries").textContent');
   assert.ok(fullText.includes("TASK_START") && fullText.includes("TASK_TAIL"), "full task must render without truncation");
   assert.ok(fullText.includes("REPLY_START") && fullText.includes("REPLY_TAIL"), "full reply must render without truncation");
-  await evaluate('q("#subagent-chat button").click()');
+  await evaluate('q("#subagent-back").click()');
   await evaluate('__emit("finished", { code: 0, stopped: false }); __finish()');
 });
 
@@ -7618,6 +7688,12 @@ test("Integrations dockyard overview cards, status dot, MCP stepper and runtime 
   assert.ok(matrix, "runtime matrix is shown for the MCP server");
   assert.equal(matrix.summary, "Runtime availability");
   assert.equal(matrix.caption, "docs in each runtime");
+  const widths = await evaluate(`(() => {
+    const node = q('#servers [data-server="docs"] .runtime-matrix');
+    node.open = true;
+    return [...node.querySelectorAll("td:last-child")].map(cell => cell.getBoundingClientRect().width);
+  })()`);
+  assert.ok(widths.every(width => width >= 150), JSON.stringify(widths));
   const runtimes = (await api("/api/runtimes")).descriptors.map(({ id }) => id);
   assert.ok(matrix.rows.length >= 1);
   const positions = matrix.rows.map(row => runtimes.indexOf(row.runtime));
@@ -7906,10 +7982,10 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
   await until('q(\'[data-call-id="ok"]\').dataset.lifecycle === "success"');
   ok = await state("ok");
   assert.deepEqual(ok, {
-    state: "completed", lifecycle: "success", text: "Completed · exit 0", elapsed: "2.5 s", ticking: false,
+    state: "completed", lifecycle: "success", text: "Completed · exit 0", elapsed: "2 s", ticking: false,
     streams: [["stdout", "ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ duration_ms 1200\n"], ["stderr", "warning: deprecation\n"]],
     tests: "1 passed · 0 failed", card: "passed", cardTitle: "Tests passed",
-    cardNumbers: "1 passed · 0 failed", cardDuration: "1.2 s",
+    cardNumbers: "1 passed · 0 failed", cardDuration: "1 s",
   });
   assert.ok(await evaluate(`!q('[data-call-id="ok"]').innerText.includes("warning: deprecation")`));
   await evaluate('emit("tool_start", { turnId: "s:0", id: "fail", name: "bash", args: { command: "false" } })');
@@ -7920,7 +7996,7 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
   assert.equal(fail.state, "failed");
   assert.equal(fail.text, "Failed · exit 1");
   assert.equal(fail.ticking, false);
-  assert.match(fail.elapsed, /^\d+ ms$|^\d+\.\d s$/);
+  assert.match(fail.elapsed, /^\d+ ms$|^\d+ s$/);
   assert.deepEqual(fail.streams, [["stdout", "partial out\n"], ["stderr", "boom\n"]]);
   assert.equal(fail.card, null);
   await evaluate('emit("tool_start", { turnId: "s:0", id: "stop", name: "bash", args: { command: "sleep 1" } })');
@@ -7936,20 +8012,20 @@ test("tool cards track lifecycle, elapsed time and separate stdout from stderr",
 test("test summary cards recognize node:test, Vitest, Jest, pytest, cargo, Bun, Mocha and Playwright output", threadBrowser, async t => {
   const runners = [
     { id: "node", exitCode: 1, stdout: "ℹ tests 4\nℹ pass 2\nℹ fail 1\nℹ skipped 1\nℹ duration_ms 1234\n",
-      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "1.2 s" },
+      result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "1 s" },
     { id: "vitest", exitCode: 0, stdout: " Test Files  1 passed (1)\n      Tests  3 passed | 1 skipped (4)\n   Duration  1.50s (transform 10ms, setup 0ms)\n",
-      result: "passed", title: "Tests passed", numbers: "3 passed · 0 failed · 1 skipped", duration: "1.5 s" },
+      result: "passed", title: "Tests passed", numbers: "3 passed · 0 failed · 1 skipped", duration: "1 s" },
     { id: "jest", exitCode: 1, stdout: "Tests:       1 failed, 2 passed, 1 skipped, 3 total\nTime:        0.75 s\n",
       result: "failed", title: "Tests failed", numbers: "2 passed · 1 failed · 1 skipped", duration: "750 ms" },
     { id: "pytest", exitCode: 1, stdout: "===== 2 failed, 5 passed, 1 skipped in 3.20s =====\n",
-      result: "failed", title: "Tests failed", numbers: "5 passed · 2 failed · 1 skipped", duration: "3.2 s" },
+      result: "failed", title: "Tests failed", numbers: "5 passed · 2 failed · 1 skipped", duration: "3 s" },
     { id: "cargo", exitCode: 1, stdout: "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.50s\n" +
       "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
       result: "failed", title: "Tests failed", numbers: "3 passed · 2 failed · 1 skipped", duration: "750 ms" },
     { id: "bun", exitCode: 1, stdout: " 4 pass\n 1 fail\n 2 skip\n",
       result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: null },
     { id: "mocha", exitCode: 1, stdout: "  4 passing (1.5s)\n  1 failing\n  2 pending\n",
-      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: "1.5 s" },
+      result: "failed", title: "Tests failed", numbers: "4 passed · 1 failed · 2 skipped", duration: "1 s" },
     { id: "playwright", exitCode: 1, stdout: "  6 passed (2.5m)\n  1 failed\n  1 skipped\n",
       result: "failed", title: "Tests failed", numbers: "6 passed · 1 failed · 1 skipped", duration: "2m 30s" },
   ];
@@ -8039,7 +8115,7 @@ test("turn summaries expand to tool activity and turn diffs review with Keep, Un
   await evaluate('q(".session").click()');
   await until('q(".turn-summary") && q(\'.review-file[data-path="src/app.js"] .undo-change:not(:disabled)\')');
   assert.equal(await evaluate('q(".turn-summary > summary > span").textContent'),
-    "1 command · 2 files changed +1 −1 · 5.5 s");
+    "1 command · 2 files changed +1 −1 · 5 s");
   assert.equal(await evaluate('q(".turn-summary").open'), false);
   await evaluate('q(".turn-summary > summary").click()');
   await until('q(".turn-summary").open && document.querySelectorAll(".turn-activity button").length === 2');
@@ -8966,6 +9042,11 @@ test("identical fenced blocks keep independent wrap and collapse state across a 
   };
   const states = () => evaluate(`[...document.querySelectorAll(".code-block")].map(block =>
     [block.dataset.wrap, block.dataset.collapsed])`);
+  const collapseAction = () => evaluate(`(() => {
+    const control = document.querySelector('.code-block [data-code-action="collapse"]');
+    return [control.title, control.getAttribute("aria-label"), control.textContent.trim(),
+      control.querySelector("use").getAttribute("href"), control.getAttribute("aria-expanded")];
+  })()`);
   await open();
   await evaluate(`(() => {
     const blocks = [...document.querySelectorAll(".code-block")];
@@ -8973,9 +9054,13 @@ test("identical fenced blocks keep independent wrap and collapse state across a 
     blocks[0].querySelector('[data-code-action="collapse"]').click();
   })()`);
   assert.deepEqual(await states(), [["on", "true"], ["off", "false"]]);
+  assert.deepEqual(await collapseAction(), ["Expand code", "Expand code", "", "#i-down", "false"]);
   await reload('q(".session")');
   await open();
   assert.deepEqual(await states(), [["on", "true"], ["off", "false"]]);
+  assert.deepEqual(await collapseAction(), ["Expand code", "Expand code", "", "#i-down", "false"]);
+  await evaluate('document.querySelector(\'[data-code-action="collapse"]\').click()');
+  assert.deepEqual(await collapseAction(), ["Collapse code", "Collapse code", "", "#i-up", "true"]);
 });
 
 test("a new turn keeps old code DOM and run completion keeps focus", threadBrowser, async t => {
@@ -9059,3 +9144,339 @@ test("agent settings persist the parallel subagent limit across reload",
     await openAgentSettings();
     assert.equal(await evaluate(`document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]').value`), "2");
   });
+
+test("only the finished answer gets icons, blank model text leaves no gap, and Settings hides the run status", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Finished answer");
+    const save = (role, content, extra) => appendSessionEvent(chat, { type: role, role, content, ...extra });
+    const call = id => ({ tool_calls: [{ id, name: "bash", args: { command: "ls" } }] });
+    await save("user", "Build it");
+    await save("assistant", "\n\n", call("one"));
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: "a" }), { tool_call_id: "one" });
+    await save("assistant", "Looking at the files.\n\n```js\nconst a = 1;\n```", call("two"));
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: "b" }), { tool_call_id: "two" });
+    await save("assistant", "\n", call("three"));
+    await save("tool", JSON.stringify({ exitCode: 0, stdout: "c" }), { tool_call_id: "three" });
+    await save("assistant", "All done.");
+    await appendSessionEvent(chat, { type: "meta", runtimeState: "completed" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".message.assistant .message-actions")');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".message.assistant > .assistant-response")].map(node =>
+    [node.textContent.trim().slice(0, 9), !!node.querySelector(":scope > .message-actions")])`),
+  [["Looking a", false], ["All done.", true]]);
+  // Two activities instead of three: blank text does not split one.
+  assert.equal(await evaluate('document.querySelectorAll(".message.assistant > .tool-group").length'), 2);
+  assert.ok(await evaluate('q(".assistant-response .code-head button")'), "code blocks keep their own copy button");
+  const shown = 'q("#run-status").checkVisibility() && q("#run-status").textContent === "Completed"';
+  assert.ok(await evaluate(shown));
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#settings").hidden');
+  assert.equal(await evaluate('q("#run-status").checkVisibility() || q("#run-timing").checkVisibility()'), false);
+  await evaluate('q("#back-to-chat").click()');
+  await until(shown);
+});
+
+test("trailing blank lines in model prose are trimmed instead of adding visual space", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Trailing blanks");
+    const save = (role, content) => appendSessionEvent(chat, { type: role, role, content });
+    await save("user", "Answer briefly");
+    await save("assistant", "One line.");
+    await save("user", "Answer with trailing blanks");
+    await save("assistant", "One line.\n\n\n  \n");
+  });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".assistant-response > .chat-text").length === 2');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".assistant-response > .chat-text")].map(node => node.textContent)`),
+    ["One line.", "One line."]);
+  const boxes = await evaluate(`[...document.querySelectorAll(".assistant-response > .chat-text")].map(node => ({
+    height: node.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(node).lineHeight) }))`);
+  assert.ok(Math.abs(boxes[1].height - boxes[0].height) <= 1, `trailing blanks add height: ${JSON.stringify(boxes)}`);
+  assert.ok(boxes[1].height < boxes[1].lineHeight * 1.5, `one line tall: ${JSON.stringify(boxes[1])}`);
+});
+
+test("a working subagent shows its live state and can be stopped without stopping the run", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => { await create("Delegation"); });
+  await evaluate('q(".session").click()');
+  await until('q("#breadcrumb").textContent==="Delegation"');
+  await evaluate(`const original=window.fetch; window.stops=[];
+    window.fetch=(path,opts)=>path==="/api/subagent/stop" ? (stops.push(JSON.parse(opts.body)), Promise.resolve(Response.json({stopping:true})))
+      : path!=="/api/run" ? original(path,opts) : Promise.resolve(new Response(new ReadableStream({start(c){
+      window.emit=(type,data,at=Date.now())=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data,at})+"\\n"));
+      window.finish=()=>c.close();
+      emit("started",{id:"live"});emit("turn_start",{turnId:"t",cause:"prompt"});
+      emit("message",{turnId:"t",role:"user",content:"Check"});
+      emit("tool_start",{turnId:"t",id:"a",name:"task",display:{category:"agent",title:"task",status:"running",summary:"Delegated to explore"}});
+      emit("agent_started",{id:"a",turnId:"t",name:"explore",task:"Look around",status:"running",canStop:true});
+      emit("agent_started",{id:"b",turnId:"t",name:"review",task:"Wait",status:"queued",canStop:true});
+      emit("agent_event",{id:"a",turnId:"t",event:{type:"tool_start",data:{id:"n",name:"grep"}}},Date.now()-12000);
+    }})));
+    q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q("#run-status").textContent.startsWith("Subagent working · grep · 1")');
+  assert.match(await evaluate('q("#run-status").textContent'), /^Subagent working · grep · 1[0-5]s ago$/);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".subagent-row")].map(row =>
+    [row.dataset.state, row.querySelector("strong").textContent, row.querySelector(".subagent-stop").ariaLabel])`),
+  [["running", "explore", "Stop subagent explore"], ["queued", "review", "Stop subagent review"]]);
+  // The age keeps counting without another event.
+  const age = await evaluate('q("#run-status").textContent');
+  await until(`q("#run-status").textContent !== ${JSON.stringify(age)}`);
+  await evaluate('emit("agent_status",{id:"a",status:"waiting_approval"})');
+  await until('q("#run-status").textContent==="Subagent waiting for approval" && q(".subagent-row span").textContent==="waiting for approval"');
+  await evaluate('emit("agent_status",{id:"a",status:"running"}); q(".subagent-row .subagent-stop").click()');
+  assert.deepEqual(await evaluate('[stops, q(".subagent-row").dataset.state, q(".subagent-stop").disabled]'), [[{ id: "live", subagentId: "a" }], "stopping", true]);
+  await evaluate(`emit("agent_finished",{id:"a",turnId:"t",name:"explore",status:"stopped",error:"The user stopped this subagent before it finished.",hasTranscript:false});
+    emit("agent_status",{id:"b",status:"running",activity:"starting"})`);
+  await until('document.querySelectorAll(".subagent-row").length===1 && q("#run-status").textContent.startsWith("Subagent working · starting")');
+  // The run itself still works, and the transcript keeps the reason.
+  assert.ok(await evaluate('!q("#stop").hidden && !q("#stop").disabled'));
+  assert.match(await evaluate(`q('[data-call-id="a"]').dataset.state + q('[data-call-id="a"] .helper-detail').textContent`), /^stopped.*user stopped this subagent/);
+  await evaluate('emit("agent_finished",{id:"b",name:"review",status:"completed",hasTranscript:false})');
+  await until('q("#subagent-strip").hidden && !q("#run-status").textContent.startsWith("Subagent working")');
+  await evaluate('emit("finished",{code:0});finish()');
+});
+
+test("the chat minimap previews each question and jumps to it", threadBrowser, async t => {
+  const { send, evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Long chat");
+    for (let index = 1; index <= 8; index++) {
+      await appendSessionEvent(chat, { type: "user", role: "user", content: `Question ${index} with more words than one line of the card can hold` });
+      await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: `**Answer ${index}.** ${"A longer explanation follows here. ".repeat(30)}` });
+    }
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".turn-rail button").length === 8 && !q(".turn-rail").hidden && q(".turn-rail .visible")');
+  const spot = await evaluate('(() => { const r = q(".turn-rail button:nth-child(3)").getBoundingClientRect(); return [r.x + 5, r.y + r.height / 2]; })()');
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: spot[0], y: spot[1] });
+  await until('!q(".turn-preview").hidden');
+  assert.match(await evaluate('q(".turn-preview strong").textContent'), /^Question 3 /);
+  assert.match(await evaluate('q(".turn-preview p").textContent'), /^Answer 3\./);
+  assert.ok(await evaluate(`(() => { const card = q(".turn-preview").getBoundingClientRect(), p = q(".turn-preview p"), strong = q(".turn-preview strong");
+    return card.left > 0 && p.scrollHeight > p.clientHeight && strong.scrollWidth > strong.clientWidth; })()`), "long text is cut");
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await send("Input.dispatchMouseEvent", { type, x: spot[0], y: spot[1], button: "left", clickCount: 1 });
+  }
+  await until(`(() => { const top = document.querySelectorAll(".chat-turn")[2].getBoundingClientRect().top - q("#scroll").getBoundingClientRect().top;
+    return top > -4 && top < 60 && q(".turn-rail button:nth-child(3)").classList.contains("visible"); })()`);
+  assert.equal(await evaluate('document.querySelectorAll(".turn-rail [tabindex=\\"0\\"]").length'), 1);
+  await send("Emulation.setDeviceMetricsOverride", { width: 700, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until('!q(".turn-rail").hidden && q(".turn-rail").getBoundingClientRect().right <= q(".chat-inner").getBoundingClientRect().left');
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
+  await until('q(".turn-rail").hidden');
+});
+
+test("the chat minimap is there from the first question", threadBrowser, async t => {
+  const { send, evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Short chat");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "Only question" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Only answer" });
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q("#new").click()');
+  await until('q(".turn-rail").hidden');
+  await evaluate('q(".session").click()');
+  await until('!q(".turn-rail").hidden && document.querySelectorAll(".turn-rail .visible").length === 1');
+});
+
+test("a model can be removed from its card menu, and a provider keeps its last one", threadBrowser, async t => {
+  const updates = [];
+  const providers = [{ id: "profile-one", label: "North", models: ["alpha", "beta"], adapter: "openai", baseUrl: "http://127.0.0.1:1/v1" }];
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({ providers: structuredClone(providers), defaults: { provider: "profile-one", model: "alpha" } }),
+    keyStorage: () => false, key: async () => "fixture-key",
+    save: async update => { updates.push(update); if (update.kind === "provider") providers[0].models = update.models.split("\n"); },
+  });
+  await evaluate('q("[data-view=settings]").click()');
+  await until('q(\'.model-card[data-model="beta"]\')');
+  const menu = model => evaluate(`q('.model-card[data-model="${model}"] [aria-haspopup]').click()`);
+  const remove = '[...document.querySelectorAll(".popover-action")].find(item => item.textContent === "Remove model…")';
+  await menu("beta");
+  assert.ok(await evaluate(`${remove} && !${remove}.disabled`));
+  await evaluate(`${remove}.click()`);
+  await until('q("#dialog").open && /^Remove .*\\?$/.test(q("#dialog-title").textContent)');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && !q(\'.model-card[data-model="beta"]\')');
+  assert.deepEqual(updates.map(({ kind, id, models, includeDisabled }) => [kind, id, models, includeDisabled]), [["provider", "profile-one", "alpha", true]]);
+  await menu("alpha");
+  assert.ok(await evaluate(`${remove}.disabled && /only model/.test(${remove}.title)`));
+});
+
+// Chromium's test microphone beeps once a second; a stand-in worker "transcribes" it.
+async function voicePage(t, { content = "plain model", microphone = true, provider, gate } = {}) {
+  const model = Buffer.from(content), vad = Buffer.from("vad");
+  const asked = [];
+  const host = createServer(async (request, response) => {
+    asked.push(request.url);
+    const body = request.url === "/vad" ? vad : model;
+    response.writeHead(200);
+    if (request.url !== "/vad" && gate) { response.write(body.subarray(0, 4)); await gate; response.end(body.subarray(4)); }
+    else response.end(body);
+  });
+  await new Promise(resolve => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => { host.close(resolve); host.closeAllConnections(); }));
+  const base = `http://127.0.0.1:${host.address().port}`;
+  const file = (name, data) => ({ file: name + ".gguf", url: `${base}/${name}`, size: data.length, sha256: createHash("sha256").update(data).digest("hex") });
+  const entry = (id, name) => ({ ...file(id, model), id, name, summary: "Test model.", languages: ["de", "en"],
+    licence: { name: "CC-BY-4.0", url: "https://example.com/licence" }, source: "https://example.com/source", credit: "Model by Tests." });
+  const page = await threadPage(t, create => create("Voice"), provider, undefined, undefined, {
+    dictation: { supported: true, models: [entry("one", "Model One"), entry("two", "Model Two")], vad: file("vad", vad),
+      workerFile: fileURLToPath(new URL("../dictation/fake-worker.mjs", import.meta.url)) },
+    switches: ["--use-fake-device-for-media-stream", ...(microphone ? ["--use-fake-ui-for-media-stream"] : ["--deny-permission-prompts"])],
+  });
+  await page.evaluate(`window.press = (type, key, options = {}) => document.activeElement.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...options }));
+    window.dictate = type => press(type, "D", { ctrlKey: true, shiftKey: true });
+    window.stripButton = name => [...q("#dictation-strip").querySelectorAll("button")].find(item => item.textContent.startsWith(name));
+    window.draft = value => { q("#prompt").value = value; q("#prompt").dispatchEvent(new Event("input")); q("#prompt").focus(); }; void 0`);
+  const state = name => page.until(`q("#dictation").dataset.state === "${name}"`);
+  return { ...page, asked, state };
+}
+
+test("the first dictation downloads the model once, then text lands in the draft and is never sent", threadBrowser, async t => {
+  let open;
+  const { evaluate, until, asked, state, home } = await voicePage(t, { gate: new Promise(resolve => { open = resolve; }) });
+  await evaluate('draft("Please "); q("#dictation").click()');
+  await state("setup");
+  assert.match(await evaluate('q("#dictation-strip").innerText'), /Recordings never leave it.*Model by Tests.*CC-BY-4.0/s);
+  assert.deepEqual(asked, [], "nothing downloads before the user agrees");
+  await evaluate('q("#dictation-download").click()');
+  await until('/Downloading Model One/.test(q("#dictation-strip").innerText)');
+  // The composer keeps working during the download.
+  await evaluate('stripButton("Hide").click()');
+  await state("downloading");
+  await evaluate('draft("Please say:")');
+  open();
+  await state("idle");
+  await until('/Voice input is ready/.test(document.body.innerText)');
+  assert.deepEqual(asked, ["/vad", "/one"]);
+
+  await evaluate('dictate("keydown"); dictate("keyup")');
+  await state("recording");
+  await until('parseFloat(q("#dictation-strip meter").value) > 0');
+  assert.equal(await evaluate('document.activeElement.id'), "prompt", "typing goes on while recording");
+  await evaluate('draft("Please do this:")');
+  await delay(600);
+  await evaluate('dictate("keydown")');
+  await until('q("#prompt").value === "Please do this: Öffne pen win."');
+  await state("idle");
+  assert.equal(await evaluate('document.querySelectorAll(".message.user").length'), 0);
+  assert.deepEqual(asked, ["/vad", "/one"], "no more network traffic");
+});
+
+test("Escape discards a dictation, holding is push-to-talk and errors stay visible", threadBrowser, async t => {
+  const { evaluate, until, state } = await voicePage(t, { content: "slow" });
+  await evaluate('q("#dictation").click()');
+  await state("setup");
+  await evaluate('press("keydown", "Escape")');
+  await state("idle");
+  await evaluate('q("#dictation").click()');
+  await state("setup");
+  await evaluate('q("#dictation-download").click()');
+  await state("idle");
+
+  await evaluate('draft("Keep this"); q("#dictation").click()');
+  await state("recording");
+  await evaluate('draft("Keep this edit"); press("keydown", "Escape")');
+  await state("idle");
+  assert.equal(await evaluate('q("#prompt").value'), "Keep this edit");
+  assert.equal(await evaluate('q("#dictation-strip").hidden'), true);
+
+  // Escape also stops the transcription.
+  await evaluate('q("#dictation").click()');
+  await state("recording");
+  await delay(600);
+  await evaluate('q("#dictation").click()');
+  await state("transcribing");
+  await evaluate('q("#prompt").focus(); press("keydown", "Escape")');
+  await state("idle");
+  await delay(900);
+  assert.equal(await evaluate('q("#prompt").value'), "Keep this edit");
+
+  // Holding the shortcut records until it is released.
+  await evaluate('dictate("keydown")');
+  await state("recording");
+  await delay(900);
+  await evaluate('dictate("keyup")');
+  await until('q("#prompt").value === "Keep this edit Öffne pen win."');
+
+  // Leaving the chat ends the recording; its text waits in the draft.
+  await evaluate('draft(""); q("#dictation").click()');
+  await state("recording");
+  await delay(600);
+  await evaluate('q("[data-view=settings]").click()');
+  await state("idle");
+  assert.equal(await evaluate('q("#prompt").value'), "Öffne pen win.");
+});
+
+test("a blocked microphone explains itself and offers the voice settings", threadBrowser, async t => {
+  const { evaluate, until, state } = await voicePage(t, { microphone: false });
+  await evaluate('q("#dictation").click()');
+  await state("setup");
+  await evaluate('q("#dictation-download").click()');
+  await state("idle");
+  await evaluate('q("#dictation").click()');
+  await state("error");
+  assert.match(await evaluate('q("#dictation-strip [role=alert]").innerText'), /Microphone access is blocked/);
+  await evaluate('stripButton("Voice settings").click()');
+  await until('!q("[data-settings-panel=voice]").hidden && q("#voice-models").children.length === 2');
+});
+
+test("the Voice page manages models, words and a test recording", threadBrowser, async t => {
+  const { evaluate, until } = await voicePage(t, { content: "echo" });
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=voice]").click()');
+  await until('q("#voice-models").children.length === 2');
+  const card = id => `q('.voice-model[data-model="${id}"]')`;
+  const action = (id, name) => evaluate(`[...${card(id)}.querySelectorAll("button")].find(item => item.textContent.startsWith("${name}")).click()`);
+  assert.equal(await evaluate('q("#voice-test").disabled'), true);
+  await action("two", "Download");
+  await until(`/In use/.test(${card("two")}.innerText) && !q("#voice-test").disabled`);
+
+  await evaluate(`{ const form = q("#voice-settings"); form.elements.language.value = "de"; form.elements.dictionary.value = "Geist";
+    form.elements.projectDictionary.value = "Penguin"; form.elements.trimSilence.click(); }`);
+  await until('q("#voice-settings [data-save-status]").textContent === "Saved"');
+  await evaluate('q("#voice-test").click()');
+  await until('!q("#voice-test-level").hidden');
+  await delay(600);
+  await evaluate('q("#voice-test").click()');
+  await until('/took/.test(q("#voice-test-result").textContent)');
+  const heard = JSON.parse((await evaluate('q("#voice-test-result").textContent')).match(/\{.*\}/)[0]);
+  assert.deepEqual([heard.language, heard.vocabulary, heard.trimSilence], ["de", ["Penguin", "Geist"], false]);
+
+  await until('!q("#voice-unload").hidden');
+  await evaluate('q("#voice-unload").click()');
+  await until('q("#voice-unload").hidden');
+  await action("two", "Delete");
+  await until(`/Download/.test(${card("two")}.innerText) && q("#voice-test").disabled`);
+});
+
+test("hook editor defaults to project scope and separates file hooks from desktop hooks", threadBrowser, async t => {
+  const { evaluate, until, workspace } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({
+      version: 1, hooks: [{ event: "pre_tool", command: "echo hidden-command" }],
+    }));
+    await create("Hook management");
+  }, { get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {} });
+  await evaluate('q("#sidebar [data-view=integrations]").click(); q("#integration-hub [data-view=hooks]").click()');
+  await until('q("#hooks-list [data-hook-scope=config]")');
+  assert.ok(await evaluate('!q("#hooks-list").textContent.includes("hidden-command") && !q("#hooks-list [data-edit]")'));
+  await evaluate('q("#add-hook").click()');
+  await until('q("#dialog").open');
+  assert.equal(await evaluate('q("#dialog [name=scope]:checked").value'), "project");
+  assert.ok(await evaluate(`(() => {
+    const button = q("#dialog-x").getBoundingClientRect();
+    const glyph = q("#dialog-x svg").getBoundingClientRect();
+    return Math.abs(button.left + button.right - glyph.left - glyph.right) < 2 &&
+      Math.abs(button.top + button.bottom - glyph.top - glyph.bottom) < 2;
+  })()`));
+  await evaluate('q("#dialog [value=global]").click()');
+  assert.match(await evaluate('q("#dialog-body").innerText'), /including untrusted folders/);
+  await evaluate('q("#dialog [value=project]").click(); q("#dialog [name=command]").value = "true"; q("#confirm").click()');
+  await until('!q("#dialog").open || !q("#dialog-error").hidden');
+  assert.equal(await evaluate('q("#dialog-error").textContent'), "");
+  await until('q("#hooks-list [data-hook-scope=project]")');
+  const settings = JSON.parse(await readFile(join(workspace, ".penguin/settings.json"), "utf8"));
+  assert.deepEqual(settings.hooks.map(hook => hook.command), ["true"]);
+  assert.ok(await evaluate('q("#hooks-list [data-hook-scope=config]") && !q("#hooks-list [data-hook-scope=global]")'));
+});

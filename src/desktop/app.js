@@ -1,6 +1,8 @@
 import { mountSkills } from "./skills-ui.js";
+import { mountTurnRail } from "./turn-rail.js";
+import { mountDictation } from "./dictation-ui.js";
 import { conversationTurns, retainedTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
-import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperDetail, openActivity, placeDocument, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
+import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperActivity, helperDetail, helperState, helperStatus, openActivity, placeDocument, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
 import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
@@ -162,8 +164,9 @@ const keymap = {
   history: ["Mod+r", "Search prompt history", "prompt-history"],
   older: ["ArrowUp", "Recall an earlier prompt on the first line"],
   newer: ["ArrowDown", "Recall a newer prompt on the last line"],
+  dictate: ["Mod+Shift+d", "Dictate a message, or hold to talk"],
   stash: ["Mod+s", "Stash a draft or restore the latest stash"],
-  interrupt: ["Escape", "Stop the run from the composer when enabled in Chat input"],
+  interrupt: ["Escape", "Press twice to stop the run from the composer when enabled in Chat input"],
   escape: ["Escape", "Close the active menu, dialog or workbench", "workbench-close"],
 };
 const shortcut = key => keymap[key][0].replace("Mod", /Mac/.test(navigator.platform) ? "⌘" : "Ctrl")
@@ -183,7 +186,7 @@ function shortcutLists() {
   const list = el("div", undefined, "shortcut-list");
   const chatList = el("div", undefined, "shortcut-list");
   const composerList = el("div", undefined, "shortcut-list composer-shortcuts");
-  const composerKeys = ["history", "cycle", "older", "newer", "stash", "interrupt"];
+  const composerKeys = ["history", "cycle", "older", "newer", "dictate", "stash", "interrupt"];
   for (const [key, [, label]] of Object.entries(keymap)) {
     if (key === "send" && !state.boot?.defaults.enterToSend) continue;
     const text = key === "alternate" && !state.boot?.defaults.enterToSend ? keymap.send[1] : label;
@@ -766,6 +769,9 @@ function show(name, { push = true, cancelRestore = true } = {}) {
   hideSessionPreview();
   const changed = state.view !== name;
   state.view = name;
+  // The title bar shows the run status of the open chat, so only the chat view shows it.
+  // Not data-view: that marks the navigation buttons.
+  document.documentElement.dataset.shownView = name;
   if (changed && name === "chat" && !state.busy) void threads.shown();
   void loadCapabilities();
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== name;
@@ -1169,6 +1175,7 @@ function syncControls() {
   $("attach-mention").disabled = !project || state.picking || !(runtimeInfo()?.features.localTools || runtimeInfo()?.features.commands);
   $("attach").title = picker ? "Attach files" : "File selection is available in the desktop app";
   $("insert-code").disabled = !project || state.picking;
+  $("dictation").hidden = !project;
   describeDisabled($("insert-code"), state.picking ? "Finish choosing attachments." : "Select a project first.");
   for (const control of $("pending-attachments").querySelectorAll(".attachment-remove")) control.disabled = state.picking;
   $("files-open").disabled = $("memory-open").disabled = !project;
@@ -1883,7 +1890,7 @@ function renderChatContent(container, text, assistant, streaming = false, messag
   const tokens = marked.lexer(text);
   const segments = assistant ? chatSegments(tokens) : [];
   if (!segments.some(segment => segment.fence)) {
-    const body = proseBody(tokens, text, streaming, scope);
+    const body = proseBody(tokens, assistant ? text.trimEnd() : text, streaming, scope);
     if (streaming) container.replaceChildren(body);
     else container.append(body);
     return;
@@ -2027,9 +2034,15 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
   block.append(head, pre);
   const copy = copyIcon(() => raw, "Copy code");
   copy.dataset.codeAction = "copy";
-  head.firstElementChild.after(copy);
+  actions.append(copy);
+  function setActionIcon(control, glyph, label) {
+    control.replaceChildren(icon(glyph));
+    control.title = label;
+    control.setAttribute("aria-label", label);
+  }
   function action(name, label, handler) {
-    const control = button(label, handler, "quiet-button");
+    const control = button(undefined, handler, "quiet-button");
+    setActionIcon(control, ({ open: "workbench", run: "terminal", collapse: "up" })[name] ?? name, label);
     control.dataset.codeAction = name;
     actions.append(control);
     return control;
@@ -2047,14 +2060,14 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
     view[key] ??= initial;
     set();
   }
-  toggle("wrap", "Wrap", "on", "off", "wrap", ["log", "output"].includes(kind));
+  toggle("wrap", "Wrap long lines", "on", "off", "wrap", ["log", "output"].includes(kind));
   if (streaming) {
     block.dataset.collapsed = "false";
     pre.append(el("code", text));
     return block;
   }
-  if (kind === "diff") toggle("diff", "Split", "split", "unified", "split");
-  if (filename) action("open", "Open", () => workbench.openFile(filename)).title = "Open in workbench";
+  if (kind === "diff") toggle("diff", "Show diff side by side", "split", "unified", "split");
+  if (filename) action("open", "Open in workbench", () => workbench.openFile(filename));
   if (!output && !["log", "output"].includes(kind)) {
     const insert = run => {
       if (codeComposer.open || state.picking || $("dialog").open) return notice("Finish the current edit first.", "warning");
@@ -2075,8 +2088,8 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
         insertCodeBlock();
       }
     };
-    action("insert", "Insert", () => insert(false));
-    if (["bash", "sh", "shell", "zsh"].includes(language)) action("run", "Run…", () => insert(true)).title = "Review the command first. Nothing runs automatically.";
+    action("insert", "Insert into message", () => insert(false));
+    if (["bash", "sh", "shell", "zsh"].includes(language)) action("run", "Review command before inserting a run request", () => insert(true));
   }
   const grip = el("div", undefined, "code-resize");
   grip.tabIndex = 0;
@@ -2139,7 +2152,7 @@ function codeWindow(raw, info = "", streaming = false, output, occurrence) {
     more.hidden = !collapsed;
     pre.style.height = !collapsed && view.height ? view.height + "px" : "";
     if (collapse) {
-      collapse.textContent = collapsed ? "Expand" : "Collapse";
+      setActionIcon(collapse, collapsed ? "down" : "up", collapsed ? "Expand code" : "Collapse code");
       collapse.setAttribute("aria-expanded", String(!collapsed));
       more.textContent = "Show " + (lines.length - visible) + " more lines";
     }
@@ -2508,7 +2521,7 @@ function splitAttachedSkills(content) {
 }
 
 function appendUser(turns, item, session, previous) {
-  const node = messageNode(item, session, false, previous);
+  const node = messageNode(item, session, { previous });
   turns.user(item, node);
   if (!node) return;
   const turn = turns.resolve();
@@ -2610,11 +2623,15 @@ function actionButton(action, sessionId, item) {
 const responseNode = (eventIndex) => $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
 const followingChat = (scroll) => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
 
+const turnRail = mountTurnRail({ el, chat: $("chat"), scroll: $("scroll"), inner: $("scroll").querySelector(".chat-inner") });
 function syncJump() {
   $("jump-latest").hidden = followingChat($("scroll")) || !$("empty").hidden;
 }
 $("scroll").addEventListener("scroll", syncJump, { passive: true });
-const chatSize = new ResizeObserver(syncJump);
+const chatSize = new ResizeObserver(() => {
+  syncJump();
+  turnRail.layout();
+});
 chatSize.observe($("scroll"));
 chatSize.observe($("scroll").querySelector(".chat-inner"));
 $("jump-latest").onclick = () => {
@@ -2855,9 +2872,12 @@ function appendSavedActivities(item, block, turn) {
 // Cache only the rendered message body. Surrounding controls, permissions,
 // attachment links and activity groups are derived from the latest session.
 const messageBodies = new WeakMap();
-function messageNode(item, session = state.session, completed = false, previous) {
+// `final` marks the answer that ends a run. Only that one gets a footer: text
+// followed by tool calls, and text of a run that still works, stays plain.
+function messageNode(item, session = state.session, { completed = false, final = false, previous } = {}) {
   const isAssistant = item.role === "assistant";
-  const hasBody = Boolean(item.content);
+  // Some models send only line breaks before a tool call.
+  const hasBody = Boolean(isAssistant ? item.content?.trim() : item.content);
   if (!hasBody && !isAssistant && !item.command && !item.attachments?.length) return null;
   if (isAssistant && !hasBody && !item.reasoning && !item.variants) return null;
   const isHandoff = session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
@@ -2938,7 +2958,7 @@ function messageNode(item, session = state.session, completed = false, previous)
     if (isAssistant && cards.length && item.id && sessionId && !item.runtimeInterrupted) {
       actions.append(workbench.docs.saveMenu(sessionId, item.id));
     }
-    if (actions.children.length) item0.append(actions);
+    if (actions.children.length && (!isAssistant || final)) item0.append(actions);
   }
   return item0;
 }
@@ -3205,6 +3225,8 @@ function mountConversation(session) {
   if (view.error) notice(view.error);
   $("empty").hidden = Boolean(live || view.messages.children.length);
   renderRunNote();
+  renderHelperStrip(helpersOf(view));
+  turnRail.sync();
   if (focusedAction?.isConnected) focusedAction.focus({ preventScroll: true });
   syncJump();
 }
@@ -3247,7 +3269,84 @@ function clearRetry(view) {
 }
 
 // Helper output and queued guidance arrive while the provider wait goes on.
-const keepsRetry = new Set(["agent_delta", "agent_event", "guidance", "ping"]);
+const keepsRetry = new Set(["agent_delta", "agent_event", "agent_status", "guidance", "ping"]);
+
+// ---- Working subagents ------------------------------------------------------
+// A live chat knows them from its own stream. A reattached one gets the same
+// states from the run list every two seconds.
+const serverNow = () => Date.now() + clockOffset;
+const liveHelpers = run => (run.subagents ?? []).map(({ status, ...agent }) => ({ ...agent, state: status, status: "running" }));
+const helpersOf = view => !view.running || view.finished ? []
+  : view.restored ? view.helpers ?? [] : [...view.activity.agents.values()].filter(agent => agent.status === "running");
+
+/** The run status names the working subagents for as long as there are any, never the call that started them. */
+function showHelperStatus(view) {
+  const helpers = helpersOf(view);
+  const leadWaits = [...view.approvals.values()].some(entry => !entry.helper);
+  if (helpers.length && !view.stopping && !view.retry && !leadWaits) {
+    const text = helperStatus(helpers, serverNow());
+    if (view.status.textContent !== text) view.status.textContent = text;
+  }
+  if (view === currentView) renderHelperStrip(helpers);
+}
+
+const followHelpers = (view, handle) => event => {
+  handle(event);
+  showHelperStatus(view);
+};
+
+// Rows are updated in place, so a click or the focus never lands on a replaced button.
+function renderHelperStrip(helpers) {
+  const strip = $("subagent-strip");
+  const rows = new Map([...strip.children].map(row => [row.dataset.id, row]));
+  for (const agent of helpers) {
+    let row = rows.get(agent.id);
+    rows.delete(agent.id);
+    if (!row) {
+      row = el("div", undefined, "subagent-row");
+      row.dataset.id = agent.id;
+      const open = button("", () => workbench.activity.openAgent(agent.id), "quiet-button subagent-open");
+      open.title = "Open subagent chat";
+      open.disabled = Boolean(currentView.restored);
+      open.append(icon("reason"), el("strong", agent.name), el("span"));
+      const stop = button("", () => void stopHelper(agent.id), "subagent-stop");
+      stop.ariaLabel = stop.title = "Stop subagent " + agent.name;
+      row.append(open, stop);
+      strip.append(row);
+    }
+    const label = [helperState(agent), helperActivity(agent, serverNow())].filter(Boolean).join(" · ");
+    const status = row.querySelector("span");
+    if (status.textContent !== label) status.textContent = label;
+    row.dataset.state = agent.state ?? "running";
+    const stop = row.lastElementChild;
+    // A runtime's own inner subagents end only with the run.
+    stop.hidden = !agent.canStop;
+    stop.disabled = agent.state === "stopping";
+  }
+  for (const row of rows.values()) {
+    if (row.contains(document.activeElement)) focusComposer();
+    row.remove();
+  }
+  strip.hidden = !helpers.length;
+}
+
+async function stopHelper(subagentId) {
+  const view = currentView;
+  const agent = helpersOf(view).find(({ id }) => id === subagentId);
+  if (!agent || agent.state === "stopping") return;
+  const before = agent.state;
+  agent.state = "stopping";
+  showHelperStatus(view);
+  workbench.activity.tick();
+  try { await request("/api/subagent/stop", "POST", { id: view.id, subagentId }); }
+  catch (error) {
+    // Finished in the meantime: its result is already on the way.
+    if (["subagent_ended", "run_ended"].includes(error.code)) return;
+    agent.state = before;
+    showHelperStatus(view);
+    notice(error.message);
+  }
+}
 
 // A request retry reports the attempt that failed, out of all attempts. A run
 // recovery already counts its own retries.
@@ -3258,8 +3357,11 @@ const backoffRetry = data => ({ retry: data.attempt, retries: data.maxAttempts,
 const isBackoff = data => data.kind === "provider_backoff" && (Number.isFinite(data.nextRetryAt) || Number.isFinite(data.delayMs));
 
 function restoredStatus(view) {
-  view.status.textContent = view.reconnecting ? "Reconnecting…" : view.pendingApprovals ? "Waiting for approval"
-    : view.stopping ? "Stopping…" : view.retry?.text || view.phase || "Running…";
+  const helpers = helpersOf(view);
+  view.status.textContent = view.reconnecting ? "Reconnecting…"
+    : view.pendingApprovals ? helpers.some(({ state }) => state === "waiting_approval") ? "Subagent waiting for approval" : "Waiting for approval"
+    : view.stopping ? "Stopping…" : view.retry?.text || helperStatus(helpers, serverNow()) || view.phase || "Running…";
+  if (view === currentView) renderHelperStrip(helpers);
   view.info = view.pendingApprovals ? "Approval details in the inbox." : "";
   if (view === currentView) renderRunNote();
 }
@@ -3306,6 +3408,7 @@ let runSummaries = [];
 let clockOffset = 0;
 function runPhase(run) {
   return run.stopRequested ? "Stopping…" : run.pauseRequested ? "Pausing…"
+    : run.phase !== "approval" && run.subagents?.length ? helperStatus(liveHelpers(run), serverNow())
     : [formatModelName(run.phase || "running"), run.phaseDetail].filter(Boolean).join(" · ");
 }
 
@@ -3318,6 +3421,7 @@ function updateTimers() {
     timer.textContent = formatDuration(Math.max(0, Date.now() - Number(timer.dataset.startedAt)));
   }
   updateActivityTimers(document);
+  workbench.activity.tick();
   for (const timer of document.querySelectorAll(".approval-countdown")) {
     const seconds = Math.max(0, Math.ceil((Number(timer.dataset.expiresAt) - now) / 1000));
     timer.style.setProperty("--time-left", Math.min(1, seconds * 1000 / Number(timer.dataset.duration)));
@@ -3421,6 +3525,7 @@ async function finishRestored(view) {
   runs.delete(view.id);
   clearRetry(view);
   view.running = view.reconnecting = false;
+  if (view === currentView) renderHelperStrip([]);
   clearTimeout(view.transcriptTimer);
   const stopped = view.outcome?.stopped ?? view.stopping;
   view.stopping = false;
@@ -3502,7 +3607,7 @@ async function restoreRuns(recoverId) {
       if (view.sessionId !== info.sessionId) view.guidance.bind(info.sessionId);
       Object.assign(view, {
         sessionId: info.sessionId, pendingApprovals: info.pendingApprovals, steer: Boolean(info.steering),
-        phase: runPhase(info), canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || view.pausePending),
+        phase: runPhase(info), helpers: liveHelpers(info), canPause: Boolean(info.canPause), pauseRequested: Boolean(info.pauseRequested || view.pausePending),
       });
       if (!known && Number.isInteger(info.lastSeq) && ["chat", "tool"].includes(info.kind)) void watchRestored(view);
       if (recoverId === info.id && view.sessionId && !state.session && !state.run) {
@@ -3787,7 +3892,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
         : !stopped && !currentView.limit && (!currentView.running || currentView.completed);
       const terminal = boundary && state.session.events?.slice(runStart, next?.eventIndex)
         .findLast(event => event.runtimeState)?.runtimeState;
-      const completed = boundary && item.content && !item.toolCalls?.length && !item.runtimeInterrupted &&
+      const completed = boundary && item.content?.trim() && !item.toolCalls?.length && !item.runtimeInterrupted &&
         (!terminal || terminal === "completed");
       if (!next || startsRun(next)) {
         if (cacheable && completed && !openTools.size && first === (kept.at(-1)?.end ?? 0) &&
@@ -3796,10 +3901,12 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
           kept.push({ turn, review, runtime, entries, end: index + 1, models: entries.map(entry => models.get(entry.eventIndex)) });
         } else cacheable = false;
       }
-      const node = messageNode(item, state.session, completed, previous);
+      const final = !item.toolCalls?.length &&
+        (next ? startsRun(next) : !currentView.running || currentView.finished || currentView.completed);
+      const node = messageNode(item, state.session, { completed, final, previous });
       const group = placeResponse(block, node);
       // A response with text also spent its step writing. That share is unknown.
-      if (group && !item.content) addActivityTime(group, step);
+      if (group && !item.content?.trim()) addActivityTime(group, step);
       if (item.timestamp && previousTimestamp && !turn.header.querySelector(".response-duration")) {
         const elapsed = Date.parse(item.timestamp) - Date.parse(previousTimestamp);
         if (Number.isFinite(elapsed) && elapsed >= 0) {
@@ -3815,7 +3922,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
         openTools.set(call.id, tool);
         appendActivity(block, tool.row, el, icon);
       }
-      if (!group && !item.content && item.toolCalls?.length) addActivityTime(openActivity(block, el, icon), step);
+      if (!group && !item.content?.trim() && item.toolCalls?.length) addActivityTime(openActivity(block, el, icon), step);
     }
     if (item.timestamp) previousTimestamp = item.timestamp;
     previousIndex = item.eventIndex;
@@ -3853,6 +3960,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     : currentView.loopGuard ? "Repeated tool errors" : currentView.limit ? "Limit reached"
     : terminal === "running" ? "Interrupted" : formatModelName(terminal);
   $("empty").hidden = $("messages").childElementCount > 0;
+  turnRail.sync();
   for (const details of $("messages").querySelectorAll("[data-response-key]")) {
     restoreReasoning(details, open.get(details.dataset.responseKey));
   }
@@ -4057,8 +4165,9 @@ function fallbackIntegrationGroup(kind) {
       });
     } else if (kind === "hooks") {
       items = (state.boot.hooks ?? []).map((hook, index) => {
-        add("active");
-        return { id: "hook:" + index, name: hook.event, status: "active", toggleable: false };
+        const status = hook.status ?? "active";
+        add(status);
+        return { id: hook.id ?? "hook:" + index, name: hook.event, status, toggleable: Boolean(hook.toggleable) };
       });
     } else {
       items = (state.boot.plugins ?? []).filter((plugin) => plugin.kind === "penguin").map((plugin) => {
@@ -6282,6 +6391,22 @@ function replaceRange(range, text, token) {
   editContext(tokens.sort(byPosition));
 }
 
+// Dictated text goes to the caret, or to the end of a draft that is not open
+// any more. It never replaces text and never sends.
+function insertDictation(text, key) {
+  const here = key === composerKey();
+  const input = $("prompt");
+  const draft = here ? input.value : state.drafts.get(key) ?? "";
+  const at = here ? input.selectionEnd : draft.length;
+  const spaced = (/\S$/.test(draft.slice(0, at)) ? " " : "") + text + (/^\S/.test(draft.slice(at)) ? " " : "");
+  if (draft.length + spaced.length > input.maxLength) throw new Error("The transcript does not fit into this message.");
+  if (here) replaceRange({ start: at, end: at }, spaced);
+  else {
+    state.drafts.set(key, draft + spaced);
+    notice("The dictated text is in the draft of the chat where you started.", "info");
+  }
+}
+
 function addMention(range, text, file, excerpt, skill) {
   const files = pendingAttachments();
   const duplicate = file && files.some(item => item.path === file.path);
@@ -6691,6 +6816,7 @@ const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copy
   onNavigate: (push, restoring) => {
     if (settingsAnchor?.section !== selectedSection()?.dataset.settings) settingsAnchor = null;
     if (selectedSection()?.dataset.settings === "catalog") catalogUi.open();
+    if (selectedSection()?.dataset.settings === "voice") void dictation.refresh();
     if (state.view !== "settings") return;
     if (!restoring) cancelRouteRestore();
     updateRoute(push);
@@ -6711,6 +6837,15 @@ const settingsUi = mountSettings({ $, show, button, el, icon, notice, copy: copy
   },
   entities: settingsEntities,
   facts: settingsFacts,
+});
+
+const dictation = mountDictation({ $, el, button, icon, request, notice, focusComposer, settings: settingsUi,
+  token: () => token, shortcut: shortcut("dictate"), openSettings: () => { show("settings"); selectSettings("voice"); },
+  inChat: () => state.view === "chat", draftKey: composerKey, insert: insertDictation,
+  projectId: () => activeProject()?.id, projectName: () => displayText(activeProject()?.name ?? ""),
+  // Only Code Penguin's own runtime offers its model for correcting the text.
+  textModel: () => providerRuntime() && $("provider").value && $("model").value
+    ? { provider: $("provider").value, model: $("model").value } : null,
 });
 
 // Searchable things that live on settings pages but are not settings themselves.
@@ -6874,7 +7009,7 @@ const toolPhases = {
   readFile: "Reading a file…", listFiles: "Listing files…", glob: "Finding files…", grep: "Searching files…",
   bash: "Running a command…", writeFile: "Writing a file…", editFile: "Editing a file…", applyPatch: "Applying changes…",
   memorySearch: "Checking project memory…", memoryRead: "Reading project memory…", memoryWrite: "Saving to project memory…",
-  task: "Delegating to a helper…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
+  task: "Starting a subagent…", delegate_task: "Starting a subagent…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
 };
 const toolPhase = (name) => toolPhases[name] ?? (name ? `Running ${name}…` : "Running a tool…");
 
@@ -6887,7 +7022,7 @@ function toolArgsLabel({ toolName, target, bytes }) {
     case "readFile": label = `Reading ${target || "file"}`; break;
     case "bash": label = "Preparing command"; break;
     case "task":
-    case "delegate_task": label = "Preparing helper"; break;
+    case "delegate_task": label = "Preparing subagent"; break;
     default: label = `Preparing ${toolName || "tool"}`;
   }
   if (!Number.isFinite(bytes) || bytes <= 0) return label;
@@ -7869,13 +8004,16 @@ function renderMcpCatalog() {
 }
 
 function projectMcpSwitch(server) {
-  const enabled = Boolean(server.enabledInProject);
+  return projectSwitch("mcp:" + server.name, server.name, Boolean(server.enabledInProject));
+}
+
+function projectSwitch(id, name, enabled) {
   const line = el("div", undefined, "mcp-access");
   const label = "Enabled in this project";
   const toggle = button("", async () => {
     toggle.disabled = true;
     try {
-      await request("/api/capabilities", "PATCH", { runtime: "penguin", id: "mcp:" + server.name,
+      await request("/api/capabilities", "PATCH", { runtime: "penguin", id,
         projectId: activeProject().id, enabled: !enabled });
       await reloadBoot();
     } catch (error) {
@@ -7884,7 +8022,7 @@ function projectMcpSwitch(server) {
     }
   }, "capability-toggle");
   toggle.setAttribute("role", "switch");
-  toggle.setAttribute("aria-label", label + " · " + server.name + " · Penguin");
+  toggle.setAttribute("aria-label", label + " · " + name + " · Penguin");
   toggle.setAttribute("aria-checked", String(enabled));
   toggle.disabled = settingsBusy();
   line.append(toggle, el("span", label + " · Penguin"));
@@ -7951,7 +8089,7 @@ function renderServers() {
       if (!server.disabled) copy.append(projectMcpSwitch(server));
       copy.append(el("small", "Access is granted per project. " + (remote ? "Browser sign-in is shared by enabled projects." : "Runs in the calling project’s sandbox.")));
     } else if (scope === "project") copy.append(el("small", "Legacy workspace entry. A local definition takes precedence over a global one with the same name."));
-    row.firstElementChild.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
+    if (!(remote && server.oauthStatus === "connected" && server.credentialSource === "none")) copy.append(el("small", credentialLabel[server.credentialSource] ?? "Credential status unknown"));
     if (remote) {
       const status = server.oauthStatus ?? "disconnected";
       const badge = el("small", `OAuth · ${status}`, "oauth-state");
@@ -8022,8 +8160,8 @@ async function oauthConnect({ name }) {
       try {
         const status = await request(`/api/mcp/oauth/status?name=${encodeURIComponent(name)}`);
         if (status.connected) return finish(`${name} is connected.`, "success");
-      } catch {
-        return finish(`Could not check sign-in for ${name}. Try again.`);
+      } catch (error) {
+        return finish(error.message || `Could not check sign-in for ${name}. Try again.`);
       }
       if (current()) flow.timer = setTimeout(poll, 2000);
     }
@@ -8032,7 +8170,15 @@ async function oauthConnect({ name }) {
     const message = /protected resource metadata.*HTTP (404|405)|did not advertise/i.test(error.message)
       ? `${name} did not advertise usable OAuth metadata. Check the URL or configure an API key or bearer token.`
       : error.message;
+    const needsClient = current() && error.code === "oauth_client_required";
     await finish(message);
+    if (needsClient && !$("dialog").open && !$("mcp").hidden) {
+      const server = state.boot.mcp.find(item => item.name === name);
+      if (server && (server.custom || ["global", "project"].includes(server.scope))) {
+        mcpDialog(server);
+        $("dialog").querySelector("[name=oauthClientId]")?.focus();
+      }
+    }
   }
 }
 
@@ -8076,20 +8222,37 @@ function renderHooks() {
   const empty = $("hooks-empty");
   const hooks = state.boot.hooks ?? [];
   const labels = new Map(hookEvents);
-  const rows = hooks.map((hook, index) => {
-    const row = record(labels.get(hook.event) ?? hook.event,
-      hook.matcher ? `Matches ${hook.matcher} / ${hook.timeoutMs ?? 5000} ms timeout` : `${hook.timeoutMs ?? 5000} ms timeout`, [
-      editorButton("Edit", () => hookDialog(hook)),
-      editorButton("Remove", () => modal("Remove hook?", "Remove hook", () => save({ kind: "removeHook", event: hook.event, command: hook.command }), [], hook.command), "danger"),
-    ]);
-    const entry = integrationModel()?.hooks?.items?.[index];
-    const target = integrationGroupFor("hooks").items?.[index];
-    const item = entry?.name === hook.event ? entry : null;
-    const statusKey = item?.status ?? "active";
-    row.dataset.integrationStatus = statusKey;
-    // Attention lists and search link to this row.
-    if (target?.name === hook.event) row.dataset.integration = target.id;
-    row.firstElementChild.append(el("code", hook.command), statusChip(statusKey, item?.reason ?? (statusKey === "needs-trust" ? "untrusted" : undefined)));
+  const projectId = activeProject()?.id;
+  const rows = hooks.map(hook => {
+    const title = labels.get(hook.event) ?? hook.event;
+    const source = hook.scope === "plugin" ? "Plugin · " + hook.source : hook.source;
+    const description = [hook.claudeEvent, hook.matcher && "Matches " + hook.matcher,
+      (hook.timeoutMs ?? 5000) + " ms timeout"].filter(Boolean).join(" · ");
+    const actions = [];
+    if (hook.editable) {
+      const path = "/api/hooks/" + encodeURIComponent(hook.id) + "?projectId=" + encodeURIComponent(projectId ?? "");
+      const open = async remove => {
+        try {
+          const { hook: detail } = await request(path);
+          if (projectId !== activeProject()?.id || $("dialog").open) return;
+          if (!remove) return hookDialog(detail);
+          modal("Remove hook?", "Remove hook", async () => {
+            await request(path, "DELETE");
+            await reloadBoot();
+          }, [el("pre", detail.command)], title + " · " + source);
+        } catch (error) { notice(error.message); }
+      };
+      actions.push(editorButton("Edit", () => open(false)), editorButton("Remove", () => open(true), "danger"));
+    }
+    if (hook.status === "needs-trust") actions.push(editorButton("Review trust", manageTrust));
+    const row = record(title, description, actions);
+    row.dataset.integrationStatus = hook.status;
+    row.dataset.integration = hook.id;
+    row.dataset.hookScope = hook.scope;
+    const copy = row.firstElementChild;
+    copy.querySelector("h3").append(el("span", source, "mcp-scope"), statusChip(hook.status, hook.reason));
+    if (hook.reasonLabel && !hook.enabled) copy.append(el("small", hook.reasonLabel));
+    if (hook.toggleable && projectId) copy.append(projectSwitch(hook.id, title + " · " + source, hook.enabled));
     return row;
   });
   container.replaceChildren(...rows);
@@ -8107,9 +8270,35 @@ function hookDialog(item) {
   const command = field("Shell command", "command", item?.command, { required: true, multiline: true });
   const matcher = field("Matcher (optional regex)", "matcher", item?.matcher);
   const timeout = field("Timeout (ms)", "timeoutMs", item?.timeoutMs ?? 5000, { type: "number", required: true, min: 50, max: 60000 });
-  modal(item ? "Edit hook" : "Add hook", "Save hook", (form) =>
-    save({ ...Object.fromEntries(form), kind: "hook", previous: item && { event: item.event, command: item.command } }),
-  [event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
+  const projectId = activeProject()?.id;
+  const scope = el("fieldset", undefined, "hook-scope");
+  scope.append(el("legend", "Run in"));
+  const hint = el("p", undefined, "muted");
+  const hasFolder = Boolean(activeProject()?.workspace);
+  const selected = item?.scope ?? (hasFolder ? "project" : "global");
+  for (const [value, label] of [["project", "This project"], ["global", "All projects"]]) {
+    const option = el("label");
+    const input = el("input");
+    input.type = "radio";
+    input.name = "scope";
+    input.value = value;
+    input.checked = value === selected;
+    input.disabled = value === "project" ? !hasFolder : item?.scope === "project" && !state.boot.trust?.trusted;
+    input.onchange = () => {
+      hint.textContent = value === "global" ? "Runs in all projects, including untrusted folders."
+        : state.boot.trust?.trusted ? "Saved in this project’s .penguin/settings.json."
+        : "This hook stays inactive until you trust this folder.";
+    };
+    if (input.checked) input.onchange();
+    option.append(input, label);
+    scope.append(option);
+  }
+  modal(item ? "Edit hook" : "Add hook", "Save hook", async form => {
+    if (projectId !== activeProject()?.id) throw new Error("Project changed. Open the hook again.");
+    await request(item ? "/api/hooks/" + encodeURIComponent(item.id) : "/api/hooks",
+      item ? "PATCH" : "POST", { ...Object.fromEntries(form), projectId });
+    await reloadBoot();
+  }, [scope, hint, event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
 }
 
 function mcpDialog(item, entry) {
@@ -8143,8 +8332,46 @@ function mcpDialog(item, entry) {
   const oauthScopes = field("OAuth scopes (optional)", "oauthScopes", (item?.oauthScopes ?? []).join(" "), {
     placeholder: "Space-separated scopes",
   });
+  const githubScopeOptions = [
+    ["repo", "repo — grants read and write access to repositories"],
+    ["read:org", "read:org — read-only access to organizations and teams"],
+    ["read:user", "read:user — read-only access to your user profile"],
+    ["user:email", "user:email — read-only access to your email addresses"],
+    ["workflow", "workflow — read and write access to GitHub Actions workflows"],
+    ["gist", "gist — read and write access to gists"],
+  ];
+  const scopeBoxes = [];
+  const syncScopeBoxes = () => {
+    const selected = new Set(oauthScopes.lastElementChild.value.split(/\s+/).filter(Boolean));
+    for (const { scope, input } of scopeBoxes) input.checked = selected.has(scope);
+  };
+  if (github) {
+    for (const [scope, label] of githubScopeOptions) {
+      const choice = field(label, "", false, { type: "checkbox" });
+      const input = choice.lastElementChild;
+      input.removeAttribute("name");
+      input.value = scope;
+      input.dataset.oauthScope = scope;
+      input.onchange = () => {
+        const tokens = oauthScopes.lastElementChild.value.split(/\s+/).filter(Boolean);
+        const next = input.checked
+          ? tokens.includes(scope) ? tokens : [...tokens, scope]
+          : tokens.filter(token => token !== scope);
+        oauthScopes.lastElementChild.value = next.join(" ");
+        syncScopeBoxes();
+      };
+      scopeBoxes.push({ scope, choice, input });
+    }
+  }
+  const scopeGroup = scopeBoxes.length ? el("div") : undefined;
+  if (scopeGroup) {
+    scopeGroup.append(el("p", "Optional GitHub scopes (unchecked by default)", "muted"),
+      ...scopeBoxes.map(({ choice }) => choice));
+  }
   const oauthHelp = el("p", "After saving an HTTP server, use “Sign in with browser” if it advertises OAuth. Servers without dynamic client registration may require a public client ID and scopes.", "muted");
-  if (github) oauthHelp.prepend("GitHub browser sign-in needs no personal access token. ");
+  if (["https://api.githubcopilot.com/mcp/", "https://api.githubcopilot.com/mcp"].includes(item?.url ?? install?.url)) {
+    oauthHelp.textContent = "Leave the client ID blank to sign in with Code Penguin. To use your own GitHub OAuth app, enable Device Flow and enter its public client ID. Never enter a client secret.";
+  }
   const shared = sharedMcpRuntimes(item);
   const shares = state.runtimes.filter(runtime => runtime.mcp === "shared-https").map(runtime => {
     const share = field("", "shareWithRuntimes", shared.includes(runtime), { type: "checkbox" });
@@ -8161,6 +8388,7 @@ function mcpDialog(item, entry) {
     const http = transport.lastElementChild.value === "http";
     const method = authType.lastElementChild.value;
     const envName = authEnv.lastElementChild.value.trim();
+    syncScopeBoxes();
     const saved = item?.hasAuth && item.transport === transport.lastElementChild.value && (http
       ? method === item.authType && url.lastElementChild.value.trim() === item.url &&
         (method !== "header" || authHeaderName.lastElementChild.value.trim() === item.authHeaderName)
@@ -8179,6 +8407,7 @@ function mcpDialog(item, entry) {
     authType.hidden = !http;
     authHeaderName.hidden = !http || method !== "header";
     oauthClientId.hidden = oauthScopes.hidden = !http;
+    if (scopeGroup) scopeGroup.hidden = !http;
     oauthHelp.hidden = !http;
     authEnv.hidden = http;
     authToken.hidden = http ? !method : !envName;
@@ -8190,6 +8419,7 @@ function mcpDialog(item, entry) {
     authHeaderName.lastElementChild.disabled = authHeaderName.hidden;
     oauthClientId.lastElementChild.disabled = !http;
     oauthScopes.lastElementChild.disabled = !http;
+    for (const { input } of scopeBoxes) input.disabled = !http;
     authHeaderName.lastElementChild.required = !authHeaderName.hidden;
     credential.disabled = authToken.hidden;
     credential.required = !credential.disabled && !saved;
@@ -8208,13 +8438,14 @@ function mcpDialog(item, entry) {
     update();
   };
   for (const input of [name, authEnv, authHeaderName, command, args, url]) input.lastElementChild.oninput = update;
+  oauthScopes.lastElementChild.oninput = syncScopeBoxes;
   update();
   modal(item ? "Edit MCP server" : entry ? `Configure ${entry.name}` : "Add MCP server", entry ? "Save disabled server" : "Save server", (form) =>
     save({ ...Object.fromEntries(form), kind: "mcp", disabled: item?.disabled ?? Boolean(entry),
       shareWithRuntimes: form.getAll("shareWithRuntimes"),
       ...(entry ? { catalogId: entry.id } : {}) }),
   [name, transport, command, args, url, authType, authHeaderName, authEnv, authToken,
-    oauthClientId, oauthScopes, oauthHelp, ...shares.map(({ share }) => share), help],
+    oauthClientId, oauthScopes, ...(scopeGroup ? [scopeGroup] : []), oauthHelp, ...shares.map(({ share }) => share), help],
   entry ? "Available in all projects. Enable this server and grant access per project when ready."
     : !item ? "Available in all projects, enabled here. Enable it in other projects from their settings."
     : item.scope === "global" ? "Changing this definition affects every project that uses it." : undefined);
@@ -8237,7 +8468,8 @@ function agentRow(agent, live = false) {
   const row = el("div", undefined, "record");
   const detail = el("details");
   const name = agent.name ?? agent.agent;
-  detail.append(el("summary", `${name} / ${!live || agent.done ? agent.success ? "Completed" : "Unsuccessful" : "Running"}`));
+  const ended = agent.success ? "Completed" : agent.status === "stopped" ? "Stopped" : "Unsuccessful";
+  detail.append(el("summary", `${name} / ${!live || agent.done ? ended : agent.status === "queued" ? "Queued" : "Running"}`));
   if (agent.prompt) detail.append(el("p", agent.prompt));
   if (agent.output || agent.error || live) {
     const output = el("pre", agent.output || agent.error || agent.partial || "");
@@ -9560,6 +9792,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }
     state.contextDrafts.delete(draftKey);
     for (const failure of failedSends.values()) if (failure.key === draftKey) failure.key = key;
+    dictation.moved(draftKey, key);
     draftKey = key;
   };
   state.busy = true;
@@ -9692,7 +9925,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   }
   // The activity shows this label. The response itself stays hidden until it has text.
   function showThinking(entry, label = "Thinking…", action = label) {
-    if (!entry || entry.text) return;
+    if (!entry || entry.text.trim()) return;
     entry.node.classList.remove("answering");
     keepFollowing(() => liveActivity(openActivity(responseBlock(entry.turn), el, icon, entry.node), action));
     const current = entry.stage.querySelector(".thinking-label");
@@ -9700,7 +9933,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     else if (current.textContent !== label) current.textContent = label;
   }
   function showAnswer(entry) {
-    if (!entry.text) return;
+    if (!entry.text.trim()) return;
     keepFollowing(() => {
       entry.node.classList.add("answering");
       settleActivity(liveGroup);
@@ -9870,13 +10103,13 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       permissionPreset: permission,
       ...(confirmFullAccess ? { confirmFullAccess: true } : {}),
       options,
-    }, ({ type, data, at }) => {
+    }, followHelpers(view, ({ type, data, at }) => {
       if (!keepsRetry.has(type)) clearRetry(view);
-      if (type === "agent_delta" || type === "agent_event") {
-        if (view.activity.receive(type, data) && visible()) workbench.activity.progress(view.activity.agents);
+      if (type === "agent_delta" || type === "agent_event" || type === "agent_status") {
+        if (view.activity.receive(type, data, at) && visible()) workbench.activity.progress(view.activity.agents);
       }
       if (["agent_started", "agent_finished", "tool_end", "runtime_activity", "message"].includes(type)
-          && view.activity.receive(type, data) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
+          && view.activity.receive(type, data, at) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
       if (type === "started") {
         announceResponse(view, "Response started");
         const model = data.model;
@@ -9895,6 +10128,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         clearInterval(runTick);
         runTick = setInterval(() => {
           timing.textContent = formatDuration(Date.now() - runStartedAt);
+          showHelperStatus(view);
           if (visible() && $("run-elapsed")) $("run-elapsed").textContent = formatDuration(Date.now() - view.startedAt);
         }, 1000);
         runs.delete(requestId);
@@ -10059,7 +10293,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           }
           entry.text = next.value;
           // A later tool status may update or remove the label before the next paint.
-          if (entry.text) showAnswer(entry);
+          if (entry.text.trim()) showAnswer(entry);
           else showThinking(entry);
           scheduleRender();
         }
@@ -10085,6 +10319,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           const scroll = $("scroll");
           const follow = visible() && followingChat(scroll);
           appendUser(turns, data, view.session);
+          turnRail.sync();
           if (follow) scroll.scrollTop = scroll.scrollHeight;
           status.textContent = "Waiting for the model…";
         } else if (data.role === "tool") {
@@ -10121,7 +10356,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
               restoreReasoning(details, open);
             });
           } else keepFollowing(() => placeResponse(responseBlock(turn), node));
-          if (data.content) keepFollowing(() => settleActivity(liveGroup));
+          if (data.content?.trim()) keepFollowing(() => settleActivity(liveGroup));
           else if (liveGroup?.dataset.startedAt) startActivity(liveGroup, "Working…");
           for (const call of data.toolCalls ?? []) getTool(call, turn, true);
         }
@@ -10141,7 +10376,8 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         status.textContent = type === "tool_error" ? "Tool failed · continuing…" : "Reading the tool result…";
       } else if (type === "approval") {
         if ((data.runId && data.runId !== view.id) || view.approvals.has(data.id)) return;
-        status.textContent = ["input", "elicitation"].includes(data.kind) ? "Waiting for input" : "Waiting for approval";
+        const subject = data.subagentId ? "Subagent waiting" : "Waiting";
+        status.textContent = subject + (["input", "elicitation"].includes(data.kind) ? " for input" : " for approval");
         status.dataset.state = "approval";
         const tool = data.callId ? toolCalls.get(data.callId) : undefined;
         if (tool) tool.set("Waiting for approval");
@@ -10153,7 +10389,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           append(view.approval, tool?.turn ?? turns.resolve(data.turnId));
         });
         void refreshInbox();
-        view.approvals.set(data.id, { panel, tool });
+        view.approvals.set(data.id, { panel, tool, helper: Boolean(data.subagentId) });
         view.pendingApprovals = view.approvals.size;
         announceResponse(view, status.textContent, true);
         renderSessions();
@@ -10186,6 +10422,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         }
       } else if (type === "agent_finished") {
         finishHelper(view.activity.agents.get(data.id));
+        status.textContent = "Reading the subagent’s result…";
         const agent = state.agents.get(data.id);
         state.agents.set(data.id, { ...agent, ...data, done: true });
         renderAgents();
@@ -10269,7 +10506,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
             : "Total run time";
         }
       }
-    }, view);
+    }), view);
     if (!finished) throw new Error("The connection closed before the run ended.");
   } catch (error) {
     clearRetry(view);
@@ -10361,6 +10598,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     runs.delete(view.id ?? requestId);
     discardUnusedPastes();
     view.running = view.reconnecting = false;
+    if (visible()) renderHelperStrip([]);
     if (!view.recover) void restoreRuns();
     view.stopping = false;
     if (visible()) state.run = null;
@@ -11121,6 +11359,14 @@ function showUsage() {
   if (context) details.push(el("p", `${formatTokens.format(context.tokens)} / ${formatTokens.format(context.window)} context tokens (${context.source})`, "muted"));
   if (metadata?.durationMs !== undefined) details.push(el("p",
     `Run took ${formatDuration(metadata.durationMs)}${metadata.firstTokenMs !== undefined ? ` · first token after ${formatDuration(metadata.firstTokenMs)}` : ""}`, "muted"));
+  const timing = metadata?.runTiming;
+  if (timing && [timing.providerMs, timing.toolMs, timing.sandboxSetupMs].every(Number.isFinite)) {
+    details.push(usageTable([
+      ["Model requests", formatDuration(timing.providerMs)],
+      ["Tool calls", formatDuration(timing.toolMs)],
+      ["Sandbox setup", formatDuration(timing.sandboxSetupMs)],
+    ]), el("small", "Cumulative times can overlap. Tool calls include their sandbox setup and approval waits.", "muted"));
+  }
   threads.usage(state.session?.id, [usage, ...details]);
 }
 $("usage-open").onclick = showUsage;
@@ -11147,6 +11393,11 @@ document.addEventListener("keydown", (event) => {
   if (state.view === "chat" && matchesKey(event, "detail")) {
     event.preventDefault();
     if (!event.repeat) cycleDetailLevel();
+    return;
+  }
+  if (state.view === "chat" && matchesKey(event, "dictate")) {
+    event.preventDefault();
+    if (!event.repeat && !$("dictation").disabled) dictation.shortcut();
     return;
   }
   if (matchesKey(event, "shortcuts") && !event.target.isContentEditable &&
@@ -11181,6 +11432,10 @@ document.addEventListener("keydown", (event) => {
       focusComposer();
       return;
     }
+    if (state.view === "chat" && dictation.escape()) {
+      event.preventDefault();
+      return;
+    }
   }
   if (event.key === "Escape" && $("sidebar").classList.contains("open")) {
     closeSidebar();
@@ -11193,7 +11448,14 @@ document.addEventListener("keydown", (event) => {
   }
   if (matchesKey(event, "interrupt") && escapeInterrupt.checked && state.run && event.target === promptEditor()) {
     event.preventDefault();
-    if (!event.repeat && !$("stop").disabled) $("stop").click();
+    if (event.repeat || event.isComposing || $("stop").disabled) return;
+    const now = performance.now();
+    if (pendingEscape?.run === state.run && now - pendingEscape.time <= 600) {
+      pendingEscape = null;
+      $("stop").click();
+    } else {
+      pendingEscape = { run: state.run, time: now };
+    }
     return;
   }
   if (matchesKey(event, "settings")) {
@@ -11425,8 +11687,13 @@ $("prompt-history").onclick = openPromptHistory;
 for (const editor of [inlinePrompt, $("prompt")]) {
   editor.setAttribute("aria-keyshortcuts", ["cycle", "history", "stash"].map(ariaShortcut).join(" "));
 }
+let pendingEscape = null;
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") pendingEscape = null;
+}, true);
+window.addEventListener("blur", () => { pendingEscape = null; }, true);
 const escapeInterrupt = $("escape-interrupt");
-try { escapeInterrupt.checked = localStorage.getItem("penguin.escapeInterrupt") === "true"; } catch { /* Private window. */ }
+try { escapeInterrupt.checked = localStorage.getItem("penguin.escapeInterrupt") !== "false"; } catch { /* Private window. */ }
 escapeInterrupt.onchange = () => {
   try { localStorage.setItem("penguin.escapeInterrupt", String(escapeInterrupt.checked)); }
   catch { notice("Escape preference applies only in this window.", "warning"); }
@@ -11580,7 +11847,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.busy && state.sessions.some(item => item.id === state.session?.id && item.unread)) void threads.shown();
 });
 
-const workbench = mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration,
+const workbench = mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, formatDuration, serverNow, stopHelper,
   browserHost: { element: $("browser-viewport"), tab: "browser" },
   onNavigate: push => { cancelRouteRestore(); updateRoute(push); },
   documents: { field, modal, copyButton, codeLabel, openSession, native: () => state.boot?.native,

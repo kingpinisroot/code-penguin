@@ -7,7 +7,8 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Linux_amd64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux amd64" />
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
-  <img src="https://img.shields.io/badge/Version-0.5.0-blue?style=for-the-badge" alt="Version 0.5.0" />
+  <img src="https://img.shields.io/badge/Version-0.5.3-blue?style=for-the-badge" alt="Version 0.5.3" />
+  <a href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download latest release</a>
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
 
@@ -22,6 +23,24 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 - **Embedded browser:** a separate, isolated browser view that can also be driven by the native agent through its browser tools.
 - **Context and capabilities:** project memory, skills, plugins, MCP servers, and lifecycle hooks, with capability availability resolved for the selected runtime.
 - **Persistent sessions:** JSONL transcripts, resumable runtime segments, checkpoints, and project-specific context.
+
+## New in 0.5.3
+
+- Review hooks by source and choose whether a new hook runs in this project or all projects.
+- Choose optional GitHub permissions, compare MCP runtime availability and navigate chats from the left margin in narrower windows.
+- Run sandboxed shells and hooks in projects that contain Electron `.asar` archives, and see model, tool and sandbox time per run.
+
+## New in 0.5.2
+
+- Use the entire Settings row and press Escape twice in the composer to stop a run.
+- Code actions now sit together on the right. Chat trims trailing blank lines and shows whole seconds after the first second.
+
+## New in 0.5.1
+
+- **Voice input.** Dictate in the composer with the microphone or `Ctrl+Shift+D`. Speech is recognized on your computer with a model you download once, and the text lands in the draft. See [Voice input](docs/VOICE_INPUT.md).
+- **Subagents.** Each working subagent shows what it is doing and since when, and can be stopped without ending the run.
+- **Chat minimap.** One dash per question at the left edge of the chat; point at it for a preview, select it to jump there.
+- **Models.** Remove a model from its card menu in Settings → Models.
 
 ## New in 0.5.0
 
@@ -39,7 +58,7 @@ Build the Ubuntu/Debian amd64 desktop package from a checkout and install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.5.0_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.5.3_amd64.deb
 ```
 
 The package bundles Electron and the Penguin harness. The terminal interface is available as `code-penguin-tui`; it requires Node.js 20+ and Bun 1.4.5+ on `PATH`.
@@ -109,6 +128,7 @@ Read [Linux sandbox and agent runtime](docs/SANDBOX.md), [Desktop runtimes](docs
 - [Desktop runtimes and handoffs](docs/RUNTIMES.md)
 - [Linux sandbox and agent runtime](docs/SANDBOX.md)
 - [Installation](docs/INSTALL.md)
+- [Voice input](docs/VOICE_INPUT.md)
 - [Design notes](docs/DESIGN.md)
 
 ## License

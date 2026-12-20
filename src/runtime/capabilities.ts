@@ -1,14 +1,52 @@
 import path from "node:path";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { withFileLock } from "../util/fileLock.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { HookDef, PenguinConfig, SkillConfig } from "../config/index.js";
 import type { InstalledPlugin } from "../plugins/index.js";
 import type { CodexSkill } from "../skills/codex.js";
 import type { RuntimeId } from "./agent.js";
+import { HOOK_EVENTS, type HookEvent } from "../hooks/index.js";
 
-export function hookId(hook: HookDef) {
-  return `hook:${createHash("sha256").update(JSON.stringify([hook.event, hook.command, hook.matcher])).digest("hex").slice(0, 20)}`;
+/** Identity of a hook. A plugin's hook includes the plugin, so its switch never moves to another source's hook. */
+export function hookId(hook: HookDef & { pluginId?: string }) {
+  return `hook:${createHash("sha256").update(JSON.stringify([hook.event, hook.command, hook.matcher,
+    ...(hook.pluginId ? [hook.pluginId] : [])])).digest("hex").slice(0, 20)}`;
+}
+
+export type HookScope = "global" | "project" | "config" | "plugin";
+export interface HookSource {
+  hook: HookDef & { pluginId?: string; claudeEvent?: string };
+  scope: HookScope;
+  /** False holds a project hook back until its folder is trusted. */
+  trusted?: boolean;
+}
+const HOOK_SOURCE_LABELS = { global: "All projects", project: "This project", config: "penguin.json" };
+
+/**
+ * Hooks of every user-controlled source, in run order. They add up; no source
+ * replaces another. The same hook in two sources is kept once, as the user's
+ * own, so an untrusted project cannot hold back the user's copy. Project hooks
+ * run first: the user's hooks then check the final tool arguments.
+ */
+export function hookSources(layers: { user: readonly HookDef[]; project: readonly HookDef[] }, global: readonly HookDef[] = [],
+  trusted = false): HookSource[] {
+  const seen = new Set<string>();
+  const take = (hooks: readonly HookDef[], scope: HookScope, allowed = true) => hooks.flatMap((hook): HookSource[] => {
+    const id = hookId(hook);
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [{ hook, scope, trusted: allowed }];
+  });
+  const desktop = take(global, "global");
+  const user = take(layers.user, "config");
+  return [...take(layers.project, "project", trusted), ...user, ...desktop];
+}
+
+/** The user's hooks plus each installed plugin's, active or not. */
+export function withPluginHooks(sources: readonly HookSource[], installed: readonly InstalledPlugin[]): HookSource[] {
+  return [...sources, ...installed.flatMap((plugin) => (plugin.hooks ?? [])
+    .map((hook): HookSource => ({ hook: { ...hook, pluginId: plugin.id }, scope: "plugin" })))];
 }
 
 export interface Capability {
@@ -30,11 +68,12 @@ export interface Capability {
    * MCP only: where the definition lives. `global` desktop servers belong to
    * the user profile and are opt-in per project; `project` are legacy desktop
    * entries bound to this workspace; `config` comes from penguin.json.
+   * Hooks use the same names, plus `plugin`.
    */
-  scope?: "global" | "project" | "config";
+  scope?: HookScope;
   /** The project must enable this entry explicitly, whatever the runtime's default. */
   projectOptIn?: boolean;
-  /** Plugins only: presentation metadata from the plugin manifest. */
+  /** Plugins (and the hooks they contribute). The fields below are plugin presentation metadata. */
   pluginId?: string;
   displayName?: string;
   iconPath?: string;
@@ -68,7 +107,11 @@ function isShareableHttpsUrl(url: unknown): boolean {
  */
 export function capabilityInventory(config: PenguinConfig, discovered: readonly CodexSkill[], installed: readonly InstalledPlugin[],
   sharedMcp: ReadonlySet<string> | ReadonlyMap<string, readonly SharedMcpRuntimeId[]> = new Set(),
-  mcpScopes: Readonly<Record<string, "global" | "project">> = {}): Capability[] {
+  mcpScopes: Readonly<Record<string, "global" | "project">> = {},
+  hooks: readonly HookSource[] = hookSources({ user: config.hooks ?? [], project: [] })): Capability[] {
+  const pluginStatus = (plugin: InstalledPlugin): Capability["status"] => !plugin.compatible || plugin.error ? "incompatible"
+    : !plugin.enabled ? "disabled"
+      : plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)) ? "available" : "missing-permission";
   const skill = (entry: SkillConfig, source: string, configured = false): Capability => ({
     id: `skill:${entry.id}`, type: "skill", name: entry.name, description: entry.description, source,
     origin: configured ? "configured" : "discovered",
@@ -90,8 +133,7 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
       requires: plugin.commands?.filter((command) => !plugin.skills?.some(({ id }) => id === command.skillId))
         .map((command) => `skill:${command.skillId}`),
       version: plugin.version, supportedRuntimes: plugin.compatible ? ["penguin"] : [], permissions: plugin.permissions,
-      status: !plugin.compatible || plugin.error ? "incompatible" : !plugin.enabled ? "disabled"
-        : plugin.permissions.every((permission) => plugin.grantedPermissions.includes(permission)) ? "available" : "missing-permission",
+      status: pluginStatus(plugin),
       pluginId: plugin.id,
       ...(plugin.displayName ? { displayName: plugin.displayName } : {}),
       ...(plugin.iconPath ? { iconPath: plugin.iconPath } : {}),
@@ -117,12 +159,22 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
       scope: Object.hasOwn(mcpScopes, name) ? mcpScopes[name] : "config",
       ...(Object.hasOwn(mcpScopes, name) && mcpScopes[name] === "global" ? { projectOptIn: true, source: server.catalogId ?? "Desktop (all projects)" } : {}),
     })),
-    ...(config.hooks ?? []).map((hook): Capability => ({
-      id: hookId(hook),
-      type: "hook", name: hook.event, source: "Penguin configuration", supportedRuntimes: ["penguin"],
-      permissions: ["execute-shell"], status: "available",
-    })),
   ];
+  const hookIds = new Set<string>();
+  for (const { hook, scope, trusted } of withPluginHooks(hooks, installed)) {
+    const id = hookId(hook);
+    // One switch covers repeated entries of the same hook.
+    if (hookIds.has(id)) continue;
+    hookIds.add(id);
+    const plugin = scope === "plugin" ? installed.find((item) => item.id === hook.pluginId)! : undefined;
+    result.push({
+      id, type: "hook", name: hook.event, scope, supportedRuntimes: ["penguin"], permissions: ["execute-shell"],
+      source: scope === "plugin" ? plugin!.displayName ?? plugin!.name : HOOK_SOURCE_LABELS[scope],
+      ...(plugin ? { pluginId: plugin.id, requires: [`plugin:${plugin.id}`] } : {}),
+      status: plugin ? pluginStatus(plugin) : trusted === false ? "untrusted"
+        : HOOK_EVENTS.includes(hook.event as HookEvent) ? "available" : "incompatible",
+    });
+  }
   const entries = new Map<string, Capability>();
   for (const entry of result) {
     entries.set(entry.id, entries.has(entry.id) ? { ...entry, status: "conflict" } : entry);
@@ -216,6 +268,50 @@ export function resolveCapabilities(entries: readonly Capability[], adapter: Cap
   return results;
 }
 
+/**
+ * Carry every project's on/off choice from a hook's old ID to its new one after
+ * an edit, so editing never switches a hook back on. The old choice is kept.
+ */
+export async function carryHookChoices(home: string, from: string, to: string): Promise<void> {
+  if (from === to) return;
+  const folder = path.join(home, "capabilities");
+  const files = await readdir(folder).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  for (const name of files.filter((item) => /^[0-9a-f]{64}\.[a-z-]+\.json$/.test(item))) {
+    const file = path.join(folder, name);
+    await withFileLock(file + ".lock", async () => {
+      const choices = await readChoices(file);
+      if (choices[from] === choices[to]) return;
+      if (choices[from] === undefined) delete choices[to];
+      else choices[to] = choices[from];
+      await writeChoices(file, choices);
+    });
+  }
+}
+
+async function readChoices(file: string): Promise<Choices> {
+  try {
+    const data = JSON.parse(await readFile(file, "utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        Object.values(data).some((value) => typeof value !== "boolean" && typeof value !== "string")) {
+      throw new Error("Invalid runtime capability settings.");
+    }
+    return data;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+}
+
+async function writeChoices(file: string, choices: Choices): Promise<void> {
+  const temp = file + "." + randomUUID();
+  await writeFile(temp, JSON.stringify(choices), { mode: 0o600, flag: "wx" });
+  try { await rename(temp, file); }
+  finally { await rm(temp, { force: true }); }
+}
+
 export class CapabilityStore {
   private readonly file: string;
   constructor(home: string, workspace: string, runtime: RuntimeId) {
@@ -223,19 +319,7 @@ export class CapabilityStore {
     this.file = path.join(home, "capabilities", `${key}.${runtime}.json`);
   }
 
-  async read(): Promise<Choices> {
-    try {
-      const data = JSON.parse(await readFile(this.file, "utf8"));
-      if (!data || typeof data !== "object" || Array.isArray(data) ||
-          Object.values(data).some((value) => typeof value !== "boolean" && typeof value !== "string")) {
-        throw new Error("Invalid runtime capability settings.");
-      }
-      return data;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-      throw error;
-    }
-  }
+  read(): Promise<Choices> { return readChoices(this.file); }
 
   /** Enable entries that this project has not decided on yet; explicit choices are kept. */
   async grant(ids: readonly string[]) {
@@ -246,10 +330,7 @@ export class CapabilityStore {
       const missing = ids.filter((id) => choices[id] === undefined);
       if (!missing.length) return;
       for (const id of missing) choices[id] = true;
-      const temp = this.file + "." + randomUUID();
-      await writeFile(temp, JSON.stringify(choices), { mode: 0o600, flag: "wx" });
-      try { await rename(temp, this.file); }
-      finally { await rm(temp, { force: true }); }
+      await writeChoices(this.file, choices);
     });
   }
 
@@ -262,10 +343,7 @@ export class CapabilityStore {
       choices[id] = enabled ? entry.revision ?? true : false;
       const result = resolveCapabilities(entries, adapter, choices).find((item) => item.id === id)!;
       if (!result.toggleable || (enabled && result.state !== "active")) return { saved: false, entry: result };
-      const temp = this.file + "." + randomUUID();
-      await writeFile(temp, JSON.stringify(choices), { mode: 0o600, flag: "wx" });
-      try { await rename(temp, this.file); }
-      finally { await rm(temp, { force: true }); }
+      await writeChoices(this.file, choices);
       return { saved: true, entry: result };
     });
   }

@@ -907,7 +907,45 @@ export async function readUserSettings(penguinHome: string): Promise<PenguinConf
   return input === undefined ? { version: DEFAULT_CONFIG.version } : migrateStoredConfig(parseJsonFileForValidation(file, input)) as PenguinConfig;
 }
 
+/** A hook definition from a settings file; undefined when it has no event or command. `pluginId` is never taken from a file. */
+export function storedHook(value: unknown): HookDef | undefined {
+  if (!isPlainObject(value) || typeof value.event !== "string" || typeof value.command !== "string" || !value.command) return undefined;
+  const { pluginId: _pluginId, ...hook } = value;
+  return hook as unknown as HookDef;
+}
+
+/**
+ * Hooks of the user's and the project's settings files, kept apart so neither
+ * replaces the other and the project's can be held back until it is trusted.
+ */
+export async function loadHookLayers(workspace: string, penguinHome: string, profile?: string): Promise<{ user: HookDef[]; project: HookDef[] }> {
+  const raw = await readProjectSettings(workspace);
+  const layer = (config: unknown): HookDef[] => {
+    if (!isPlainObject(config)) return [];
+    const profiles = isPlainObject(config.profiles) ? config.profiles : {};
+    const selected = profile && Object.hasOwn(profiles, profile) ? profiles[profile] : undefined;
+    const hooks = isPlainObject(selected) && selected.hooks !== undefined ? selected.hooks : config.hooks;
+    return Array.isArray(hooks) ? hooks.flatMap((hook) => storedHook(hook) ?? []) : [];
+  };
+  return {
+    user: layer(await readUserSettings(penguinHome)),
+    project: raw === undefined ? [] : layer(parseJsonFileForValidation(path.join(workspace, PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILE_NAME), raw)),
+  };
+}
+
+/** Change the `hooks` list of the project settings file; an empty list removes the key. Grants no trust. */
+export async function updateProjectHooks(workspace: string, change: (hooks: unknown[]) => unknown[]): Promise<void> {
+  await updateProjectSettings(workspace, ({ hooks, ...current }) => {
+    const next = change(Array.isArray(hooks) ? hooks : []);
+    return next.length ? { ...current, hooks: next } : current;
+  });
+}
+
 export async function saveProjectContext(workspace: string, context: ProjectContext): Promise<void> {
+  await updateProjectSettings(workspace, (current) => ({ ...current, projectContext: context }));
+}
+
+async function updateProjectSettings(workspace: string, change: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void> {
   const directory = path.join(await fsPromises.realpath(workspace), PROJECT_CONFIG_DIR);
   await fsPromises.mkdir(directory, { recursive: true, mode: 0o700 });
   if (!(await fsPromises.lstat(directory)).isDirectory()) throw new Error("Project settings directory must not be a symlink.");
@@ -919,7 +957,7 @@ export async function saveProjectContext(workspace: string, context: ProjectCont
   const current = info ? parseJsonFileForValidation(file, await fsPromises.readFile(file, "utf8")) : { version: DEFAULT_CONFIG.version };
   if (!isPlainObject(current)) throw new Error("Project settings must be a JSON object.");
   const temp = `${file}.${randomUUID()}.tmp`;
-  await fsPromises.writeFile(temp, JSON.stringify({ ...current, projectContext: context }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  await fsPromises.writeFile(temp, JSON.stringify(change(current), null, 2) + "\n", { mode: 0o600, flag: "wx" });
   try { await fsPromises.rename(temp, file); }
   finally { await fsPromises.rm(temp, { force: true }); }
 }

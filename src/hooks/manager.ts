@@ -7,6 +7,9 @@ const MIN_TIMEOUT_MS = 50;
 const MAX_TIMEOUT_MS = 60_000;
 const MAX_HOOK_OUTPUT = 64 * 1024;
 const MAX_MATCHER_CHARS = 400;
+/** Most characters of context all session_start hooks of one run may add to the prompt. */
+export const MAX_HOOK_CONTEXT = 16_000;
+const CONTEXT_CUT = "\n[hook context truncated]";
 const TOOL_HOOK_EVENTS = new Set<HookEvent>(["pre_tool", "post_tool", "tool_start", "tool_end", "approval_request"]);
 
 /**
@@ -122,6 +125,8 @@ export interface HookResult {
   allowed: boolean;
   transformedData?: unknown;
   error?: string;
+  /** session_start only: bounded, untrusted text the hooks offered as context for the run. */
+  additionalContext?: string;
 }
 
 const ABORTED_HOOK: HookResult = { allowed: false, error: "Hook aborted" };
@@ -171,6 +176,7 @@ export class HookManager {
     }
 
     let currentData = data;
+    let context = "";
 
     for (const { hook, matcher } of eventHooks) {
       if (matcher) {
@@ -192,9 +198,13 @@ export class HookManager {
       if (result.transformedData !== undefined) {
         currentData = result.transformedData;
       }
+      if (result.additionalContext) {
+        context += `${context ? "\n\n" : ""}[from ${hook.pluginId ? `plugin ${hook.pluginId}` : "a configured hook"}]\n${result.additionalContext}`;
+      }
     }
 
-    return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: true, transformedData: currentData };
+    return signal?.aborted ? { ...ABORTED_HOOK } : { allowed: true, transformedData: currentData,
+      ...(context ? { additionalContext: boundedContext(context) } : {}) };
   }
 
   private async executeHook(hook: HookDef, event: HookEvent, data: unknown, signal?: AbortSignal): Promise<HookResult> {
@@ -288,6 +298,7 @@ export class HookManager {
             trimmed.startsWith("{") ? 0 : trimmed.indexOf("\n{");
           const candidate = firstBrace >= 0 ? trimmed.slice(firstBrace).trim() : "";
           let transformedData = data;
+          let additionalContext: string | undefined;
           if (candidate) {
             let parsed: unknown;
             try {
@@ -317,8 +328,9 @@ export class HookManager {
               return;
             }
             if (response.data !== undefined) transformedData = response.data;
+            if (event === "session_start") additionalContext = hookContext(parsed as Record<string, unknown>);
           }
-          finish({ allowed: true, transformedData });
+          finish({ allowed: true, transformedData, ...(additionalContext ? { additionalContext } : {}) });
         } else if (code === 2) {
           // Claude Code convention: exit status 2 blocks the action and stderr explains why.
           const reason = stderr.trim().slice(0, 4096) || stdout.trim().slice(0, 4096);
@@ -359,6 +371,19 @@ function matchesStringValue(matcher: RegExp, data: unknown): boolean {
   if (typeof data === "string") return matcher.test(data);
   return data !== null && typeof data === "object" &&
     Object.values(data).some((value) => matchesStringValue(matcher, value));
+}
+
+/** Context text of a session_start response (Claude Code's `hookSpecificOutput` or the top-level form). */
+function hookContext(response: Record<string, unknown>): string | undefined {
+  const specific = response.hookSpecificOutput;
+  const output = specific && typeof specific === "object" && !Array.isArray(specific) ? specific as Record<string, unknown> : {};
+  const value = [output.additionalContext, response.additionalContext].find((item) => typeof item === "string") as string | undefined;
+  // Control characters could hide text from the user or the transcript.
+  return value?.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").trim() || undefined;
+}
+
+function boundedContext(text: string): string {
+  return text.length <= MAX_HOOK_CONTEXT ? text : text.slice(0, MAX_HOOK_CONTEXT - CONTEXT_CUT.length) + CONTEXT_CUT;
 }
 
 /** Denial reason from a Claude Code hook response, or undefined when it allows the action. */

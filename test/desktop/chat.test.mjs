@@ -319,7 +319,7 @@ test("chat timelines, slash commands, streaming, and sidebar actions share sessi
     "higgsfield", "elevenlabs", "figma", "cloudflare", "vercel", "tavily", "context7", "stripe", "posthog", "supabase", "neon", "huggingface", "atlassian"]);
   assert.deepEqual(catalog.categories.map(({ id }) => id), ["search", "development", "data", "collaboration", "media", "design", "cloud"]);
   assert.equal(catalog.entries.find(({ id }) => id === "figma").installationStatus, "not-configured");
-  assert.match(catalog.entries.find(({ id }) => id === "github").authentication.detail, /Browser OAuth.*personal access token/);
+  assert.match(catalog.entries.find(({ id }) => id === "github").authentication.detail, /Browser sign-in.*client ID.*GitHub OAuth app.*personal access token/);
   assert.deepEqual((await invoke("/mcp catalog")).catalog, catalog);
   assert.equal(catalog.entries[0].installationStatus, "disabled");
   assert.equal(catalog.entries[0].compatibility.runtimeStatus, "unchecked");

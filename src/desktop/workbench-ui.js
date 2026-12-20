@@ -27,7 +27,7 @@ function failureText({ code, message, details }) {
   return message;
 }
 
-export function mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate, browserHost }) {
+export function mountWorkbench({ $, syncModalBackground, el, button, statePanel, icon, request, hljs, transientMenus, markdown, notice, syncProject, chat, documents, formatDuration, onNavigate, browserHost, serverNow, stopHelper }) {
   for (const [name, grammar] of Object.entries({ dart, dockerfile, elixir, haskell, protobuf, scala })) {
     hljs.registerLanguage(name, grammar);
   }
@@ -231,7 +231,7 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
     active = previous;
     rememberTabs();
   }
-  const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, markdown, reveal, closeDetails,
+  const activity = mountActivityPanel({ $, el, button, icon, request, formatDuration, markdown, reveal, closeDetails, serverNow, stopHelper,
     toolActivity: chat.toolActivity, reasoningBlock: chat.reasoningBlock,
     notice, modal: documents.modal, patch, canRestore: chat.canRestore,
     restored(session) {

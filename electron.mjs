@@ -8,10 +8,10 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
+  allowsMicrophone, BROWSER_PARTITION, BrowserPool, browserProxy, cleanProviderSelections, desktopMcpServers, grantMcpServers, isAllowedBrowserRequest, isAllowedBrowserUrl,
   isReservedOrchestratorName, mcpServerScope, migrateMcpPreferences, migrateProviderPreferences, migrateSkillActivation, migrateSkillPreferences,
   storedMcpOAuth, normalizeBrowserBounds, normalizeBrowserUrl, normalizePalette, PASTED_IMAGE_LIMITS, PastedImageError, performFileAction,
-  pngDimensions, savePastedImage, startDesktop, updateModelPreferences, updateProviderProfile,
+  pngDimensions, savePastedImage, startDesktop, updateGlobalHooks, updateModelPreferences, updateProviderProfile,
 } from "./dist/desktop/server.mjs";
 import { importDesktopProjects, penguinHomeFromEnv, projectNameForWorkspace, updateProjectRegistry } from "./dist/penguin.mjs";
 
@@ -813,30 +813,8 @@ else {
             else skills.push(entry);
           }
         } else if (["hook", "removeHook"].includes(update.kind)) {
-          const event = field(update.event);
-          const validEvents = new Set(["session_start", "pre_tool", "post_tool", "stop", "compact",
-            "agent_start", "agent_end", "tool_start", "tool_end", "approval_request"]);
-          if (!validEvents.has(event)) throw new Error("Choose a valid hook event.");
-          const command = field(update.command, 4000);
-          if (!command) throw new Error("Enter a shell command for the hook.");
-          next.hooks ??= structuredClone(config?.hooks ?? []);
-          const hooks = next.hooks;
-          const index = hooks.findIndex((item) => item.event === event && item.command === command);
-          if (update.kind === "removeHook") {
-            if (index >= 0) hooks.splice(index, 1);
-          } else {
-            const matcher = update.matcher ? field(update.matcher, 200) : undefined;
-            const timeoutMs = Number(field(update.timeoutMs, 10));
-            if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 60000) throw new Error("Timeout must be between 50 and 60000 ms.");
-            const entry = { event, command, ...(matcher ? { matcher } : {}), timeoutMs };
-            const previousIndex = update.previous
-              ? hooks.findIndex((item) => item.event === update.previous.event && item.command === update.previous.command)
-              : index;
-            if (update.previous && previousIndex < 0) throw new Error("This hook no longer exists.");
-            if (index >= 0 && index !== previousIndex) throw new Error("A hook already uses this event and command.");
-            if (previousIndex >= 0) hooks[previousIndex] = entry;
-            else hooks.push(entry);
-          }
+          next.hooks = updateGlobalHooks(next.hooks, update);
+          if (!next.hooks.length) delete next.hooks;
         } else throw new Error("Unknown settings change.");
         if (["projectCreate", "projectUpdate", "projectDelete", "projectSources", "projectActivate"].includes(update.kind)) {
           const shared = await updateProjectRegistry(penguinHome, (current) => {
@@ -891,8 +869,14 @@ else {
       }
       return { action: "deny" };
     });
-    window.webContents.session.setPermissionRequestHandler((_content, _permission, done) => done(false));
-    window.webContents.session.setPermissionCheckHandler(() => false);
+    // The app's own page may use the microphone for voice input. Everything
+    // else, the camera included, stays refused.
+    window.webContents.session.setPermissionRequestHandler((contents, permission, done, details) =>
+      done(allowsMicrophone({ permission, own: contents === window.webContents, origin: localOrigin,
+        url: details.securityOrigin || details.requestingUrl, isMainFrame: details.isMainFrame, mediaTypes: details.mediaTypes })));
+    window.webContents.session.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+      allowsMicrophone({ permission, own: contents === window.webContents, origin: localOrigin,
+        url: details.securityOrigin || requestingOrigin, isMainFrame: details.isMainFrame, mediaTypes: [details.mediaType] }));
     window.once("ready-to-show", () => window.show());
 
     // OS notifications for approvals and finished runs, only while the window

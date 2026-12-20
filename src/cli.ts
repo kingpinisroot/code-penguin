@@ -254,6 +254,8 @@ export interface MainOptions {
     hostTools?: import("./core/loop.js").HostToolProvider;
     /** Queued guidance for this run; delivered at model-turn boundaries. */
     guidance?: import("./core/guidance.js").GuidanceSource;
+    /** Lets the desktop stop one `task` helper of this run. */
+    subagentControls?: import("./subagents/control.js").SubagentControls;
     /** True once the user asked to pause this run at the next safe boundary. */
     pauseRequested?: () => boolean;
   };
@@ -905,6 +907,7 @@ function printRunResult(
       truncated: result.truncated,
       durationMs: result.durationMs,
       firstTokenMs: result.firstTokenMs,
+      runTiming: result.timing,
       stopReason: result.stopReason,
       ...(result.stopReason === "paused" ? { paused: true } : {}),
       turnLimit: result.turnLimit,
@@ -930,7 +933,9 @@ function printRunResult(
 async function runtimePlugins(ctx: Ctx) {
   const plugins = await new PluginRegistry(ctx.penguinHome).list();
   const ids = ctx.desktop?.capabilityIds;
-  return activePluginComponents(ids ? plugins.filter(({ id }) => ids.has(`plugin:${id}`)) : plugins);
+  const components = activePluginComponents(ids ? plugins.filter(({ id }) => ids.has(`plugin:${id}`)) : plugins);
+  // Each plugin hook has its own switch, below the plugin's.
+  return ids ? { ...components, hooks: components.hooks.filter((hook) => ids.has(hookId(hook))) } : components;
 }
 
 async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
@@ -1171,6 +1176,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           return desktop?.onResponse?.({ ...metadata, providerName: responseModel.providerName });
         },
         trackAgents: Boolean(desktop),
+        subagentControls: desktop?.subagentControls,
         // Helper transcripts belong to the desktop conversation and are deleted with it.
         onSubagentTranscript: desktop && sessionCtx.session ? (() => {
           const store = new SubagentTranscriptStore(ctx.penguinHome);
@@ -1210,6 +1216,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           truncated: result.truncated,
           runDurationMs: result.durationMs,
           firstTokenMs: result.firstTokenMs,
+          runTiming: result.timing,
           turns: result.turns,
           stopReason: result.stopReason,
           ...(result.turnLimit.autoContinued || result.turnLimit.reached ? { turnLimit: result.turnLimit } : {}),

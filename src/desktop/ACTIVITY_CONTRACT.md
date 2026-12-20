@@ -76,7 +76,8 @@ All lifecycle events carry `turnId`, plus optional target metadata (`runtime`, `
   prompt?: string;       // native `task` only: same redacted, bounded text as `task`
   task: string;          // redacted, ≤ 2000 characters
   taskTruncated?: true;
-  status: "running";
+  status: "running" | "queued"; // queued: waits for a free delegate slot
+  canStop?: boolean;     // POST /api/subagent/stop works for it
   startedAt: string;     // ISO time
   runtime?: string; runtimeLabel?: string; model?: string; provider?: string; delegated?: true;
   turnId?: string }
@@ -117,6 +118,21 @@ Before revision 2 a stopped run or a helper that threw sent no `agent_finished`;
 ```
 
 Render a running helper as a chat: its `task`, then rows from `agent_event` tool displays (match start/end by `event.data.id`), and the streaming text from `agent_delta`. After `agent_finished` with `hasTranscript: true`, replace the live view with the saved transcript.
+
+### Live state and stopping
+
+```ts
+// type "agent_status"
+{ id: string;
+  status?: "queued" | "running" | "waiting_approval" | "stopping";
+  activity?: string;     // tool or phase: "Grep", "thinking", "writing", …
+  startedAt?: string;    // when a queued helper starts
+  turnId?: string }
+```
+
+Every event of a helper counts as a sign of life: show the state, the activity and the time since the last event. During a long silent phase an unchanged activity repeats about once a second.
+
+`POST /api/subagent/stop { id, subagentId }` ends one helper. Its open approvals are denied, `agent_status` reports `stopping`, and `agent_finished` follows with `status: "stopped"` and `error: "The user stopped this subagent before it finished."`. The lead gets that as the tool result, with a note not to start the helper again, and continues. The transcript saves the same reason.
 
 ### Saved helper transcript (revision 3)
 

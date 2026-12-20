@@ -18,7 +18,7 @@ import type { PermissionPreset } from "./permissions.js";
 
 /** Helpers tracked per external runtime turn; later ones are forwarded live but not saved. */
 const TRACKED_SUBAGENTS = 100;
-const LIFECYCLE = new Set(["agent_started", "agent_delta", "agent_event", "agent_finished"]);
+const LIFECYCLE = new Set(["agent_started", "agent_status", "agent_delta", "agent_event", "agent_finished"]);
 const FINISHED = new Set(["completed", "failed", "stopped"]);
 /** Native loop notices that belong to the current conversation turn (self-healing recovery and safe pause). */
 const TURN_NOTICES = new Set(["recovery", "run_paused"]);

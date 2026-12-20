@@ -1,5 +1,5 @@
 import { mcpShareRuntimes, prepareRuntimeMcp, sharedMcpRuntimes } from "./runtime-mcp.js";
-import { capabilityInventory, CapabilityStore, resolveCapabilities } from "../runtime/capabilities.js";
+import { capabilityInventory, CapabilityStore, carryHookChoices, hookId, hookSources, resolveCapabilities, type HookSource } from "../runtime/capabilities.js";
 import type { AgentRuntime, InteractionResponse, RuntimeSelection, RuntimeTerminal } from "../runtime/agent.js";
 import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../runtime/registry.js";
 import { buildHandoff, openHandoff } from "./handoff.js";
@@ -24,7 +24,7 @@ import {
   DEFAULT_SUBAGENTS, penguinHomeFromEnv, sessionHistory, workspaceFromFlags,
 } from "../cli.js";
 import { ConfigError, loadConfig, normalizeTrustFolder, projectTrust, readProjectSettings, readTrustedProjects, readUserSettings, saveProjectContext, saveUserConfig,
-  withUserConfigLock, setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
+  withUserConfigLock, loadHookLayers, updateProjectHooks, setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ToolApprovalRequest } from "../core/loop.js";
 import { configuredTarget, createProviderRoute, PROVIDER_ALIASES } from "../llm/registry.js";
 import type { ProviderTarget } from "../llm/routing.js";
@@ -40,7 +40,7 @@ import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appen
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
-import { authorizationUrl, createPkce, createState, discoverOAuth, exchangeOAuthCode, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
+import { authorizationUrl, clientRequiredMessage, createPkce, createState, discoverOAuth, exchangeOAuthCode, OAuthError, pollDeviceAuthorization, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, startDeviceAuthorization, usesDeviceFlow, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
@@ -84,6 +84,8 @@ import { handleArtifactRoute } from "./artifacts-api.js";
 import { MemoryDraftStore, type MemoryDraft } from "./memory-drafts.js";
 import { draftView, handleMemoryDraftRoute } from "./memory-drafts-api.js";
 import { handleSkillRoute } from "./skills-api.js";
+import { handleHookRoute, hookItems, hookSummary } from "./hooks-api.js";
+export { updateGlobalHooks } from "./hooks-api.js";
 import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
 import { desktopTools, externalDesktopTools, type DesktopToolBinding } from "./agent-tools.js";
@@ -91,6 +93,7 @@ import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setS
 import type { ShadowedSkill } from "../skills/codex.js";
 import { isPermissionPreset, isShellMode, PERMISSION_PRESETS, requiresFullAccessConfirmation, resolveEffectiveAccess,
   resolvePermissionPreset } from "./permissions.js";
+export { allowsMicrophone } from "./microphone.js";
 export { desktopMcpServers, grantMcpServers, mcpServerScope, migrateMcpPreferences, storedMcpOAuth } from "./mcp-preferences.js";
 export { buildSkillCatalog, desktopSkills, migrateSkillPreferences } from "./skill-catalog.js";
 export { migrateSkillActivation, readSkillActivation } from "../skills/activation.js";
@@ -110,6 +113,8 @@ export type { BrowserPoolBindOptions, BrowserPoolOptions, BrowserPoolRunHost, Br
 export { isReservedOrchestratorName } from "../runtime/orchestrator-tools.js";
 export { performFileAction } from "./file-actions.js";
 import { handleThreadRoute } from "./threads-api.js";
+import { DICTATION_PREFIX, handleDictationRoute } from "./dictation-api.js";
+import { DictationService, type DictationServiceOptions } from "../dictation/service.js";
 import { handleReviewRoute } from "./review-api.js";
 import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type ApprovalDecisionDetail, type ApprovalKind, type PendingApproval,
   type RunEventSink, type RunPhase, type RunSlot } from "./run-registry.js";
@@ -122,6 +127,7 @@ import { searchThreads } from "../sessions/threads.js";
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/app.mjs", ["app.mjs", "text/javascript; charset=utf-8"]],
+  ["/dictation-recorder.mjs", ["dictation-recorder.mjs", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/code-penguin.png", ["256.png", "image/png"]],
   ["/provider-logos/brave.svg", ["brave.svg", "image/svg+xml"]],
@@ -192,16 +198,33 @@ interface PendingOAuth {
   expires: number;
 }
 
+interface PendingDevice {
+  name: string;
+  workspace: string;
+  clientId: string;
+  metadata: OAuthMetadata;
+  resource: string;
+  scope?: string;
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  intervalMs: number;
+  nextPoll: number;
+  expires: number;
+}
+
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g,
   (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 
-function oauthPage(response: ServerResponse, status: number, message: string): void {
+function oauthPage(response: ServerResponse, status: number, message: string, device?: PendingDevice): void {
+  const steps = device ? `<p>Your code: <strong><code>${escapeHtml(device.userCode)}</code></strong></p>
+<p><a href="${escapeHtml(device.verificationUri)}" rel="noreferrer">Continue to ${escapeHtml(new URL(device.verificationUri).host)}</a></p>` : "";
   response.writeHead(status, { "Content-Type": "text/html; charset=utf-8" });
   response.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Code Penguin authorization</title>
 <style>body{font:15px/1.6 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#141d27;color:#d8e0e6}
 main{max-width:34rem;padding:2rem;border:1px solid #2c3b47;border-radius:12px;background:#1a2530}h1{font-size:1.1rem;margin:0 0 .6rem}</style>
-</head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p></main></body></html>`);
+</head><body><main><h1>Code Penguin</h1><p>${escapeHtml(message)}</p>${steps}</main></body></html>`);
 }
 
 async function bodyOf(request: IncomingMessage, limitKiB = 512) {
@@ -329,15 +352,16 @@ function pluginInventory(config: PenguinConfig, installed: InstalledPlugin[] = [
 }
 
 /**
- * An installed plugin for the desktop APIs. MCP servers are summarized: their
- * environment and header values are never sent to the renderer.
+ * An installed plugin for the desktop APIs. MCP servers and hooks are summarized:
+ * environment and header values and hook commands are never sent to the renderer.
  */
 function pluginSummary(plugin: InstalledPlugin) {
-  const { mcpServers, ...rest } = plugin;
+  const { mcpServers, hooks, ...rest } = plugin;
   const iconUrl = pluginIconUrl(plugin.id, plugin.iconPath);
   return {
     ...rest,
     capabilities: plugin.contributes,
+    ...(hooks ? { hooks: hooks.map((hook) => hookSummary({ ...hook, pluginId: plugin.id })) } : {}),
     ...(iconUrl ? { iconUrl } : {}),
     ...(mcpServers ? { mcpServers: mcpServers.map((server) => ({ name: server.name, pluginServer: server.pluginServer,
       transport: server.transport, ...(server.transport === "http" ? { url: server.url } : { command: server.command }) })) } : {}),
@@ -401,6 +425,8 @@ interface DesktopOptions {
   runLimit?: number;
   /** Plugin installation overrides (tests): a clone stand-in and the Claude Code home to import from. */
   pluginInstaller?: { cloneImpl?: CloneImpl; claudeHome?: string };
+  /** Other speech models or another speech worker (tests). */
+  dictation?: Omit<DictationServiceOptions, "penguinHome">;
   preferences?: {
     get(workspace?: string): DesktopPreferences;
     save(update: Record<string, unknown>, workspace: string, config?: PenguinConfig): Promise<void>;
@@ -433,6 +459,7 @@ export interface DesktopPreferences {
    */
   mcpScopes?: Record<string, "global" | "project">;
   skills?: SkillConfig[];
+  /** The user's hooks for all projects. They add to penguin.json, project and plugin hooks. */
   hooks?: HookDef[];
   activeProjectId?: string;
   projects?: Array<{ id?: string; path?: string; workspace?: string | null; name: string; sources: SourceReference[] }>;
@@ -559,7 +586,8 @@ function trackPhase(slot: RunSlot, type: string, data: unknown): void {
     type === "message_start" || type === "message_delta" || type === "delta" ? ["responding", null]
       : type === "message_reasoning" ? ["thinking", null]
         : type === "tool_start" ? ["tool", name]
-          : type === "tool_end" || type === "tool_error" || type === "turn_start" || type === "agent_finished" ? ["thinking", null]
+          : type === "tool_end" || type === "tool_error" || type === "turn_start" ||
+            (type === "agent_finished" && !slot.subagents.list().length) ? ["thinking", null]
             : type === "agent_started" ? ["delegating", name]
               : type === "result" || type === "finished" ? ["finishing", null]
                 : undefined;
@@ -706,6 +734,47 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     try { return await action(); } finally { deleting = false; }
   };
   const oauthPending = new Map<string, PendingOAuth>();
+  const devicePending = new Map<string, PendingDevice>();
+  /** Drop expired sign-ins and any earlier one for this server. */
+  const dropOAuthFlows = (name: string, targetWorkspace: string) => {
+    for (const flows of [oauthPending, devicePending]) for (const [key, flow] of flows) {
+      if (flow.expires < Date.now() || (flow.name === name && flow.workspace === targetWorkspace)) flows.delete(key);
+    }
+  };
+  /**
+   * Advance a device sign-in while the app asks for its status, no faster than
+   * the server's interval. Nothing polls once the app stops asking.
+   */
+  const pollDevice = async (name: string, targetWorkspace: string): Promise<void> => {
+    const entry = [...devicePending].find(([, flow]) => flow.name === name && flow.workspace === targetWorkspace);
+    if (!entry) return;
+    const [key, flow] = entry;
+    if (flow.expires < Date.now()) {
+      devicePending.delete(key);
+      throw new RequestError(409, "The sign-in code expired. Start again.", "oauth_sign_in_failed");
+    }
+    if (Date.now() < flow.nextPoll) return;
+    flow.nextPoll = Infinity; // One request at a time.
+    let result: Awaited<ReturnType<typeof pollDeviceAuthorization>>;
+    try { result = await pollDeviceAuthorization(fetch, flow); }
+    catch (error) {
+      if (error instanceof OAuthError) {
+        devicePending.delete(key);
+        throw new RequestError(409, error.message, "oauth_sign_in_failed");
+      }
+      result = "slow_down"; // A network problem: back off and keep trying until the code expires.
+    }
+    if (typeof result === "string") {
+      if (result === "slow_down") flow.intervalMs += 5000;
+      flow.nextPoll = Date.now() + flow.intervalMs;
+      return;
+    }
+    // Disconnecting or restarting meanwhile cancels this sign-in.
+    if (!devicePending.delete(key)) return;
+    await settings.preferences!.saveMcpOAuth!(name, result, targetWorkspace);
+  };
+  // Refresh tokens can be single-use (GitHub), so concurrent runs share one refresh.
+  const oauthRefreshes = new Map<string, Promise<string | undefined>>();
   // Server names can be reused after editing or removing an endpoint.
   const matchesResource = (tokens: OAuthTokens, url?: string) =>
     Boolean(url && URL.canParse(url) && tokens.resource === new URL(url).href);
@@ -720,25 +789,38 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     const valid = validAccessToken(stored);
     if (valid) return valid;
     if (!stored.refreshToken || !preferences.saveMcpOAuth) return undefined;
-    try {
-      const refreshed = await refreshOAuthTokens(fetch, stored);
-      if (!refreshed) return undefined;
-      await preferences.saveMcpOAuth(serverName, refreshed, targetWorkspace);
-      return refreshed.accessToken;
-    } catch { return undefined; }
+    const { refreshToken } = stored;
+    const running = oauthRefreshes.get(refreshToken);
+    if (running) return running;
+    const refresh = (async () => {
+      try {
+        const refreshed = await refreshOAuthTokens(fetch, stored);
+        if (!refreshed) return undefined;
+        await preferences.saveMcpOAuth!(serverName, refreshed, targetWorkspace);
+        return refreshed.accessToken;
+      } catch { return undefined; }
+    })();
+    oauthRefreshes.set(refreshToken, refresh);
+    try { return await refresh; } finally { oauthRefreshes.delete(refreshToken); }
   };
 
-  // Desktop skills no longer replace the configured list; chatConfig merges
-  // them (see SKILLS_CONTRACT.md), so overrides carry no skills.
+  // Desktop skills and hooks no longer replace the configured lists; chatConfig
+  // merges them (see SKILLS_CONTRACT.md), so overrides carry neither.
   const desktopOverrides = (runPrefs: DesktopPreferences): Partial<PenguinConfig> => ({
     sandbox: { network: "host", allowExternalMcp: true },
     ...(runPrefs.mcp ? { mcpServers: runPrefs.mcp } : {}),
-    ...(runPrefs.hooks ? { hooks: runPrefs.hooks } : {}),
   });
+  /** Hooks of every user-controlled source, including a project's that are held back until it is trusted. */
+  const hooksFor = async (runWorkspace: string, runPrefs: DesktopPreferences, trusted?: boolean): Promise<HookSource[]> =>
+    hookSources(await loadHookLayers(runWorkspace, penguinHome, settings.profile), runPrefs.hooks, trusted ?? await trustFor(runWorkspace));
   /** Configuration before the desktop's own skills are merged in (built-ins or penguin.json). */
-  const baseConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => loadConfig({
-    workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject: await trustFor(runWorkspace), overrides: desktopOverrides(runPrefs),
-  });
+  const baseConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
+    const trustProject = await trustFor(runWorkspace);
+    const [config, hooks] = await Promise.all([loadConfig({
+      workspace: runWorkspace, penguinHome, profile: settings.profile, trustProject, overrides: desktopOverrides(runPrefs),
+    }), hooksFor(runWorkspace, runPrefs, trustProject)]);
+    return { ...config, hooks: hooks.filter(({ trusted }) => trusted !== false).map(({ hook }) => hook) };
+  };
   const skillActivation = () => readSkillActivation(penguinHome).catch(() => undefined);
   /** Effective configuration: user skills hide same-ID configured ones; global choices set `enabled`. */
   const chatConfig = async (runWorkspace: string, runPrefs: DesktopPreferences) => {
@@ -828,6 +910,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   // View state per project and the onboarding checklist (PENGUIN_HOME/desktop-ui-state.json).
   const uiState = new UiStateStore(penguinHome);
   const themes = new ThemeStore(penguinHome);
+  // Voice input: speech models, the local speech process and its settings (PENGUIN_HOME/speech).
+  const dictation = new DictationService({ ...settings.dictation, penguinHome });
   /** Send an event to every workbench event stream of a project. */
   const broadcast = (projectId: string | undefined, event: object) => {
     if (!projectId) return;
@@ -940,6 +1024,13 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       } catch (error) {
         oauthPage(response, 400, `Could not finish authorization: ${error instanceof Error ? error.message : "unknown error"}`);
       }
+      return;
+    }
+    // Shows the code to enter; like the callback, only the unguessable state opens it.
+    if (request.method === "GET" && pathname === "/oauth/device") {
+      const flow = devicePending.get(searchParams.get("state") ?? "");
+      if (!flow || flow.expires < Date.now()) oauthPage(response, 400, "This sign-in expired or was already completed. Return to Code Penguin.");
+      else oauthPage(response, 200, `To connect ${flow.name}, copy the code below, continue, and enter it there. Then return to Code Penguin.`, flow);
       return;
     }
     const key = request.headers["x-penguin-token"];
@@ -1262,9 +1353,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     };
     const inventoryFor = async (config: PenguinConfig, plugins: InstalledPlugin[], cwd: string, preferences: DesktopPreferences) => {
       const shadowed: ShadowedSkill[] = [];
-      const [discovered, activation] = await Promise.all([projectSkills(config, plugins, cwd, shadowed), skillActivation()]);
+      const [discovered, activation, hooks] = await Promise.all([projectSkills(config, plugins, cwd, shadowed), skillActivation(), hooksFor(cwd, preferences)]);
       const assigned = sharedMcpRuntimes(preferences.mcp);
-      const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {});
+      const entries = capabilityInventory(config, discovered, plugins, assigned, preferences.mcpScopes ?? {}, hooks);
       const store = (runtime: AgentRuntime) => new CapabilityStore(penguinHome, cwd, runtime.id);
       // Skills follow one global choice; repository skills keep the workspace's choice.
       const projectScoped = new Set(discovered.filter(({ location }) => location === "project").map(({ id }) => `skill:${id}`));
@@ -1285,7 +1376,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const resolve = async (runtime: AgentRuntime) => resolveCapabilities(entries, runtime.capabilities, await choices(runtime));
       const activeIds = async (runtime: AgentRuntime) => new Set((await resolve(runtime))
         .filter((entry) => entry.state === "active").map(({ id }) => id));
-      return { entries, discovered, shadowed, activation, resolve, store, activeIds, isGlobalSkill };
+      return { entries, discovered, shadowed, activation, hooks, resolve, store, activeIds, isGlobalSkill };
     };
     /**
      * OAuth status of each HTTP MCP server (as reported by the bootstrap) and
@@ -1369,6 +1460,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     if (pathname === "/api/mcp/oauth/status" && request.method === "GET") {
       const name = searchParams.get("name") ?? "";
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
+      await pollDevice(name, activeWorkspace);
       let stored: OAuthTokens | undefined;
       try { stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace); } catch { stored = undefined; }
       if (stored) {
@@ -1383,9 +1475,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to manage OAuth.");
       const name = searchParams.get("name") ?? "";
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
-      for (const [state, flow] of oauthPending) {
-        if (flow.name === name && flow.workspace === activeWorkspace) oauthPending.delete(state);
-      }
+      dropOAuthFlows(name, activeWorkspace);
       await settings.preferences.saveMcpOAuth(name, null, activeWorkspace);
       json(response, { disconnected: true, ...nextRun() });
       return;
@@ -1409,19 +1499,39 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "OAuth discovery failed."); }
       const redirectUri = `http://127.0.0.1:${new URL(`http://${host}`).port}/oauth/callback`;
       const scope = server.oauth?.scopes?.length ? server.oauth.scopes.join(" ") : undefined;
-      let client: OAuthClient;
-      try {
-        client = server.oauth?.clientId ? { clientId: server.oauth.clientId }
-          : await registerOAuthClient(fetch, metadata, { redirectUri, scope });
-      } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
-      const { verifier, challenge } = createPkce();
-      const state = createState();
-      for (const [key, pending] of oauthPending) {
-        if (pending.expires < Date.now() || (pending.name === name && pending.workspace === activeWorkspace)) oauthPending.delete(key);
+      // Public OAuth app identifier. Never use our registration for third-party MCP servers.
+      const hostedGitHub = /^https:\/\/api\.githubcopilot\.com\/mcp\/?$/.test(server.url) &&
+        metadata.authorizationServer === "https://github.com/login/oauth" &&
+        metadata.deviceAuthorizationEndpoint === "https://github.com/login/device/code" &&
+        metadata.tokenEndpoint === "https://github.com/login/oauth/access_token";
+      const clientId = server.oauth?.clientId || (hostedGitHub ? "Ov23liBMp3fpf3qnoLwU" : undefined);
+      if (!clientId && !metadata.registrationEndpoint) {
+        throw new RequestError(409, clientRequiredMessage(metadata), "oauth_client_required");
       }
-      oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
-        resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
-      const target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
+      const state = createState();
+      let target: string;
+      if (clientId && usesDeviceFlow(metadata)) {
+        let device;
+        try { device = await startDeviceAuthorization(fetch, metadata, { clientId, scope, resource: probe.resource }); }
+        catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Device authorization failed."); }
+        dropOAuthFlows(name, activeWorkspace);
+        devicePending.set(state, { name, workspace: activeWorkspace, clientId, metadata, resource: probe.resource, scope,
+          deviceCode: device.deviceCode, userCode: device.userCode, verificationUri: device.verificationUri,
+          intervalMs: device.intervalMs, nextPoll: Date.now() + device.intervalMs,
+          expires: Date.now() + Math.min(device.expiresInMs, 10 * 60_000) });
+        target = `http://${host}/oauth/device?state=${state}`;
+      } else {
+        let client: OAuthClient;
+        try {
+          client = clientId ? { clientId }
+            : await registerOAuthClient(fetch, metadata, { redirectUri, scope });
+        } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
+        const { verifier, challenge } = createPkce();
+        dropOAuthFlows(name, activeWorkspace);
+        oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
+          resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
+        target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
+      }
       let opened = false;
       if (settings.openExternal) {
         try {
@@ -2125,7 +2235,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       try {
         let config: PenguinConfig | undefined;
         if (update.kind === "mcp" && typeof update.name === "string") config = await mcpNameConfig(update.name.trim());
-        if (["hook", "removeHook"].includes(String(update.kind))) config = await chatConfig(activeWorkspace, activePrefs);
         // Saved defaults that remove the shell sandbox apply to every later
         // chat, so turning them on takes the same confirmation as a chat.
         const savedDefaults = structuredClone(settings.preferences.get(activeWorkspace).defaults);
@@ -2556,7 +2665,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           };
         }),
         skills: [...(config.skills ?? []), ...discoveredSkills.map(({ instructions: _instructions, ...skill }) => skill)],
-        hooks: config.hooks ?? [],
+        hooks: hookItems(integrations.resolvedByRuntime.find(({ runtime }) => runtime === defaultRuntime.id)?.entries ?? [], inventory.hooks, installed),
         integrations: integrations.model,
         viewState: viewState ? { projectId: selectedProjectId, ...viewState } : null,
         onboarding: { ...onboarding, steps: ONBOARDING_STEPS },
@@ -2807,6 +2916,31 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         })) {
       return;
     }
+    if ((pathname === "/api/hooks" || pathname.startsWith("/api/hooks/")) &&
+        await handleHookRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+          view: async (requestedProject) => {
+            const { project, projectId, runWorkspace, runPrefs } = chatContext(requestedProject);
+            const [config, installed, trusted] = await Promise.all([chatConfig(runWorkspace, runPrefs), pluginRegistry.list(), trustFor(runWorkspace)]);
+            const inventory = await inventoryFor(config, installed, runWorkspace, runPrefs);
+            return { projectId, workspace: runWorkspace, folder: project.workspace ?? null, trusted, sources: inventory.hooks, global: runPrefs.hooks ?? [],
+              items: hookItems(await inventory.resolve(defaultRuntime), inventory.hooks, installed) };
+          },
+          body: bodyOf, json, nextRun,
+          exclusive: async (action) => {
+            operationGuard();
+            deleting = true;
+            try { return await action(); } finally { deleting = false; }
+          },
+          saveGlobal: settings.preferences && ((update, target) => settings.preferences!.save(update, target)),
+          saveProject: updateProjectHooks,
+          carryChoices: (from, to) => carryHookChoices(penguinHome, from, to),
+          enable: async (projectId, id) => {
+            const { runWorkspace, runPrefs } = chatContext(projectId);
+            const inventory = await inventoryFor(await chatConfig(runWorkspace, runPrefs), await pluginRegistry.list(), runWorkspace, runPrefs);
+            const entry = (await inventory.resolve(defaultRuntime)).find((item) => item.id === id);
+            if (entry?.reason === "user") await inventory.store(defaultRuntime).toggle(inventory.entries, defaultRuntime.capabilities, id, true);
+          },
+        })) return;
     if ((pathname === "/api/skills" || (pathname.startsWith("/api/skills/") && pathname !== "/api/skills/import")) &&
         await handleSkillRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           catalog: (projectId) => skillCatalogFor(projectId),
@@ -2837,6 +2971,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           body: bodyOf, exclusive,
           json: (target, value, status) => json(target, request.method === "GET" ? value : { ...record(value), ...nextRun() }, status),
         })) {
+      return;
+    }
+    if (pathname === DICTATION_PREFIX || pathname.startsWith(`${DICTATION_PREFIX}/`)) {
+      await handleDictationRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
+        service: dictation, body: bodyOf, json,
+        textModel: async (input) => {
+          const { runWorkspace, runPrefs } = chatContext(input.projectId);
+          if (typeof input.provider !== "string" || typeof input.model !== "string") {
+            throw new RequestError(400, "Choose a text model first.", "invalid_parameter", { parameter: "model" });
+          }
+          try { assertModelSelection(runPrefs, input.provider, input.model); }
+          catch (error) { throw new RequestError(400, (error as Error).message, "invalid_parameter", { parameter: "model" }); }
+          const target = namedTarget(await chatConfig(runWorkspace, runPrefs), runPrefs, { provider: input.provider, model: input.model });
+          if (!target) throw new RequestError(409, "The chat's text model is not available.", "chat_model_required");
+          return target.resolve();
+        },
+      });
       return;
     }
     if (pathname.startsWith("/api/sessions/") && /\/sidechat(?:\/(?:messages|stop))?$/i.test(pathname) &&
@@ -3437,6 +3588,29 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       json(response, { stopping: true, id: slot.id, sessionId: slot.sessionId ?? null });
       return;
     }
+    if (request.method === "POST" && pathname === "/api/subagent/stop") {
+      const { id, subagentId } = await bodyOf(request);
+      const slot = runs.get(id);
+      if (!slot) throw new RequestError(409, "This run has already ended.", "run_ended");
+      const agent = slot.subagents.get(subagentId);
+      if (!agent) throw new RequestError(409, "This subagent has already finished.", "subagent_ended");
+      // Helpers a vendor runtime runs inside its own process end only with the run.
+      if (!slot.subagents.controls.has(agent.id)) {
+        throw new RequestError(409, "This subagent can only be stopped together with the run.", "subagent_not_stoppable");
+      }
+      // Announce it first: denying its open approvals must not read as "working again".
+      if (agent.status !== "stopping") {
+        const data = { id: agent.id, status: "stopping" };
+        slot.subagents.track("agent_status", data);
+        slot.events.push("agent_status", data);
+      }
+      slot.subagents.controls.stop(agent.id);
+      for (const approval of [...slot.pending.values()]) {
+        if (approval.subagentId === agent.id) slot.approvals.get(approval.id)?.({ allow: false });
+      }
+      json(response, { stopping: true, id: slot.id, subagentId: agent.id });
+      return;
+    }
     if (request.method === "POST" && pathname === "/api/pause") {
       const { id } = await bodyOf(request);
       // Pauses exactly this run at its next safe boundary: a running tool
@@ -3768,6 +3942,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     // writes to each attached stream. See GET /api/runs/:id/events.
     const log = active.events;
     const send = (type: string, data?: unknown, stored?: unknown): number => {
+      active.subagents.track(type, data);
       trackPhase(active, type, data);
       // Per-run token, context and cost figures for GET /api/runs (prices only from user configuration).
       if (type === "model_usage") {
@@ -3878,7 +4053,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     });
     const closeDelegateMcp = () => delegateMcp.close();
     const nativeSecurity = async (): Promise<NativeChildSecurity> => {
-      const security = await policySecurity(policy, config, runWorkspace, penguinHome, process.env, { approval });
+      // Delegates follow the hook switches captured with this run, like a Penguin lead.
+      const switches = capabilitiesOf(defaultRuntime);
+      const security = await policySecurity(policy, { ...config, hooks: config.hooks?.filter((hook) => switches.has(hookId(hook))) }, runWorkspace, penguinHome, process.env, { approval });
       if (runtime.id === defaultRuntime.id || delegateMcp.closed ||
           !security.sandboxManager.permitsExternalMcp()) return security;
       const loaded = await ensureDelegateMcp(security);
@@ -3970,8 +4147,17 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         // A batch is every request queued while earlier ones are open: the UI shows "n of m".
         if (active.batch.total === active.batch.done) active.batch = { total: 0, done: 0 };
         active.batch.total++;
+        const { scope, ...publicRequest } = request;
+        const [, asker, subagentId] = /^(delegate|subagent):(.+)$/s.exec(typeof scope === "string" ? scope : "") ?? [];
+        const requester = asker as "delegate" | "subagent" | undefined;
+        // A helper waits from the moment it asks, also behind another open request.
+        const waiting = (change: 1 | -1) => {
+          const status = subagentId && active.subagents.approval(subagentId, change);
+          if (status) send("agent_status", { id: subagentId, status });
+        };
+        waiting(1);
         const pending = queue.then(() => new Promise<InteractionResponse>((resolve) => {
-          if (!accepting || abort.signal.aborted) {
+          if (!accepting || abort.signal.aborted || (subagentId && active.subagents.controls.isStopping(subagentId))) {
             active.batch.done++;
             return resolve({ allow: false });
           }
@@ -3992,9 +4178,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           }
           active.approvals.set(approvalId, (reply, detail) => decide(reply, undefined, detail));
           abort.signal.addEventListener("abort", deny, { once: true });
-          const { scope, ...publicRequest } = request;
-          const requester = typeof scope === "string" && scope.startsWith("delegate:") ? "delegate" as const
-            : typeof scope === "string" && scope.startsWith("subagent:") ? "subagent" as const : undefined;
           // The server keeps (and re-delivers) only a redacted copy: secrets, the
           // run's own credentials and every environment or header value are removed.
           const requestKind = (publicRequest as { kind?: unknown }).kind;
@@ -4020,22 +4203,22 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           const meta = { sessionId: active.sessionId ?? null, projectId: projectId ?? null, createdAt, expiresAt,
             batchIndex: active.batch.done + 1, batchCount: active.batch.total };
           const stored = { ...extra, id: approvalId, runId: id, tool: tool.text, reason: reason.text, args, ...meta, kind, summary,
-            ...(risk ? { risk } : {}), ...(requester ? { requester } : {}), redacted: true, ...(truncated ? { truncated: true } : {}) };
+            ...(risk ? { risk } : {}), ...(requester ? { requester, subagentId } : {}), redacted: true, ...(truncated ? { truncated: true } : {}) };
           const eventSeq = send("approval", { id: approvalId, runId: id, ...publicRequest, ...meta, summary, ...(risk ? { risk } : {}),
-            ...(requester ? { requester } : {}) }, stored);
+            ...(requester ? { requester, subagentId } : {}) }, stored);
           const record: PendingApproval = { id: approvalId, runId: id, sessionId: meta.sessionId, projectId: meta.projectId, kind,
             tool: tool.text, reason: reason.text, summary, args, ...(truncated ? { truncated: true } : {}), ...(risk ? { risk } : {}),
             ...(typeof publicRequest.turn === "number" ? { turn: publicRequest.turn } : {}),
             ...(typeof publicRequest.callId === "string" ? { callId: publicRequest.callId } : {}),
             canRemember: Boolean(publicRequest.canRemember), createdAt, expiresAt, batchIndex: meta.batchIndex,
-            batchCount: meta.batchCount, eventSeq, ...(requester ? { requester } : {}), redacted: true };
+            batchCount: meta.batchCount, eventSeq, ...(requester ? { requester, subagentId } : {}), redacted: true };
           active.pending.set(approvalId, record);
           notify({ kind: "approval", runId: id, sessionId: meta.sessionId, projectId: meta.projectId,
             title: kind === "input" || kind === "elicitation" ? "Input needed" : "Approval needed",
             body: `${requestedSession?.title ? `${redactedLabel(requestedSession.title, 100)}: ` : ""}${kind === "input" || kind === "elicitation"
               ? "a question is waiting for your answer." : "a request is waiting for your approval."}` });
         }));
-        queue = pending.then(() => undefined);
+        queue = pending.then(() => waiting(-1));
         return pending;
       };
       const approve = async (request: ToolApprovalRequest): Promise<boolean> => {
@@ -4088,7 +4271,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             return { servers: [...shared.shared, ...proxied.servers], secrets: [...shared.secrets, ...proxied.secrets],
               cleanup: proxied.cleanup };
           },
-          nativeSecurity,
+          nativeSecurity, controls: active.subagents.controls,
           maxConcurrent: runSettings.agent.maxConcurrentDelegates,
           context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
         });
@@ -4128,7 +4311,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // Prices saved on the models this run may use, for the cost stored with the run.
       const runProfiles = providerTarget?.profileId ? [providerTarget, ...desktopFallbacks(runPrefs, providerTarget) ?? []]
         .flatMap(({ profileId }) => savedPrefs.providers?.find(({ id }) => id === profileId) ?? []) : [];
-      const runOverrides = { ...desktopOverrides(runPrefs), cost: { prices: desktopPrices(runProfiles) } };
+      const runOverrides = { ...desktopOverrides(runPrefs), hooks: config.hooks, cost: { prices: desktopPrices(runProfiles) } };
       // Penguin can authenticate harness-configured servers too. Vendor sharing
       // remains limited to explicit desktop assignments.
       const servers = runtime.mcp === "local" ? config.mcpServers : runPrefs.mcp;
@@ -4182,6 +4365,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           providerName: selected?.label, overrides: { ...runOverrides, skills: config.skills, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
           memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance, hostTools,
+          subagentControls: active.subagents.controls,
           pauseRequested: active.canPause ? () => Boolean(active.pauseRequested) : undefined,
         } },
       }).finally(() => { accepting = false; });
@@ -4321,6 +4505,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
     void stopPreview();
     void sidechats.shutdown();
     void stdioMcpProxies.closeAll();
+    void dictation.shutdown();
     return closeServer(callback);
   }) as typeof server.close;
   let shuttingDown: Promise<{ runsStopped: boolean }> | undefined;
@@ -4339,6 +4524,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       bounded(stdioMcpProxies.closeAll(), undefined),
       bounded(Promise.resolve().then(() => sidechats.shutdown()), undefined),
       bounded(stopPreview(), undefined),
+      bounded(dictation.shutdown(), undefined),
       bounded(watchers.closeAll("shutdown"), undefined),
     ]);
     server.closeAllConnections();
