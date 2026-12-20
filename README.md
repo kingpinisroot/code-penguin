@@ -7,7 +7,7 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Linux_amd64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux amd64" />
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
-  <img src="https://img.shields.io/badge/Version-0.5.5-blue?style=for-the-badge" alt="Version 0.5.5" />
+  <img src="https://img.shields.io/badge/Version-0.5.6-blue?style=for-the-badge" alt="Version 0.5.6" />
   <a href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download latest release</a>
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
@@ -24,47 +24,9 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 - **Context and capabilities:** project memory, skills, plugins, MCP servers, and lifecycle hooks, with capability availability resolved for the selected runtime.
 - **Persistent sessions:** JSONL transcripts, resumable runtime segments, checkpoints, and project-specific context.
 
-## New in 0.5.5
+## What’s new
 
-- Ask Penguin about earlier decisions in the same project. The `conversationSearch` tool returns short excerpts with their chat titles and IDs. As with other tool results, excerpts can be sent to the active model.
-- Choose Boreal Moss or Coral Dawn in the theme gallery, or mix the Grove and Clay palettes with Lime and Coral accents.
-- Open the context indicator by the composer or go to Settings → Models & Providers → Usage & Limits to view chat token usage or subscription limits. The Limits view shows reported usage and reset times when available. API rate limits remain separate.
-- Bash commands, JSON and common status lines now use theme colors in tool details. The elapsed timer for a long tool chain updates without scanning every call.
-- Long runs keep your whole task when Penguin compacts older messages. Compaction now follows the context size instead of a fixed count of 80 messages.
-- The catalog adds Skill Creator, Math Olympiad, Remotion and HyperFrames. Seven more model families have icons.
-
-## New in 0.5.4
-
-- Long runs with many tool calls stay responsive: new output no longer restyles the whole window.
-- Scrolling no longer shows repeated, misplaced or missing parts of the window on Wayland with NVIDIA.
-- The default model and the run defaults share one card, and Quick setup offers suggested models beside your providers instead of in the Catalog.
-
-## New in 0.5.3
-
-- Review hooks by source and choose whether a new hook runs in this project or all projects.
-- Choose optional GitHub permissions, compare MCP runtime availability and navigate chats from the left margin in narrower windows.
-- Run sandboxed shells and hooks in projects that contain Electron `.asar` archives, and see model, tool and sandbox time per run.
-
-## New in 0.5.2
-
-- Use the entire Settings row and press Escape twice in the composer to stop a run.
-- Code actions now sit together on the right. Chat trims trailing blank lines and shows whole seconds after the first second.
-
-## New in 0.5.1
-
-- **Voice input.** Dictate in the composer with the microphone or `Ctrl+Shift+D`. Speech is recognized on your computer with a model you download once, and the text lands in the draft. See [Voice input](docs/VOICE_INPUT.md).
-- **Subagents.** Each working subagent shows what it is doing and since when, and can be stopped without ending the run.
-- **Chat minimap.** One dash per question at the left edge of the chat; point at it for a preview, select it to jump there.
-- **Models.** Remove a model from its card menu in Settings → Models.
-
-## New in 0.5.0
-
-- **Long conversations.** The desktop reuses unchanged turns and remembers where you were reading when you switch chats. Repeated code snippets have independent wrap, collapse and height settings.
-- **Subagent scheduling.** In Settings → Agent, choose 1–4 simultaneous delegates per run. The default is four. On a smaller machine, start with one or two. Up to 16 additional requests wait in order.
-- **Plugins.** In Plugins → Catalog, filter by OpenAI / Codex or Claude Code. You can also install from a folder or repository. Review the requested permissions and any skipped components before enabling a plugin.
-- **Storage.** Older messages in large chats move to adjacent history files. Back up the entire sessions directory before upgrading. Older versions only see the newest part of a segmented chat. Export a full conversation in 0.5.0 before downgrading.
-- **MCP transports.** Legacy SSE servers are refused with a message. Use stdio or a Streamable HTTP endpoint.
-- **Custom gateways.** If you used a vendor key implicitly with a third-party endpoint, set `model.apiKeyEnv` explicitly to the variable intended for that endpoint.
+See the [changelog](CHANGELOG.md) for the changes in each release.
 
 ## Install
 
@@ -73,7 +35,7 @@ Build the Ubuntu/Debian amd64 desktop package from a checkout and install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.5.5_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.5.6_amd64.deb
 ```
 
 The package bundles Electron and the Penguin harness. The terminal interface is available as `code-penguin-tui`; it requires Node.js 20+ and Bun 1.4.5+ on `PATH`.
@@ -132,7 +94,7 @@ Code Penguin applies permission policy and sandboxing at the harness/runtime bou
 - Shell commands, MCP calls, hooks, and agent tools pass through permission and approval handling. A best-effort dangerous-command denylist is a heuristic, not an operating-system security boundary.
 - On Linux, Bubblewrap provides the protected shell modes. Host execution and broader access are separate choices.
 - Project settings are untrusted by default. Hooks, MCP servers, provider routing, and policy settings from a project require explicit project trust.
-- External runtimes retain their own tool rules. Code Penguin maps its permission presets to each adapter. OpenCode and Claude Code use permission checks without an OS sandbox. **Full Access** requires explicit confirmation.
+- External runtimes retain their own tool rules. Code Penguin maps its permission presets to each adapter. Under Read Only and Workspace Write, Claude Code, OpenCode and Antigravity run shell commands in Penguin’s sandbox instead of their own shell. Codex uses its own sandbox, which confines writes to the project but can read the rest of the disk. **Full Access** requires explicit confirmation.
 - The embedded browser runs in a separate Electron session with a restricted bridge and network policy.
 
 Read [Linux sandbox and agent runtime](docs/SANDBOX.md), [Desktop runtimes](docs/RUNTIMES.md), and [Architecture](docs/ARCHITECTURE.md) before changing trust or permission settings.
@@ -143,6 +105,7 @@ Read [Linux sandbox and agent runtime](docs/SANDBOX.md), [Desktop runtimes](docs
 - [Desktop runtimes and handoffs](docs/RUNTIMES.md)
 - [Linux sandbox and agent runtime](docs/SANDBOX.md)
 - [Installation](docs/INSTALL.md)
+- [Changelog](CHANGELOG.md)
 - [Voice input](docs/VOICE_INPUT.md)
 - [Design notes](docs/DESIGN.md)
 
