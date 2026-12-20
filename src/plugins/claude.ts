@@ -3,6 +3,7 @@
 // path must stay inside the plugin directory as a regular, singly linked file.
 // `${CLAUDE_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_DATA}` are kept verbatim here so
 // the definition is independent of where the plugin is installed.
+import { createHash } from "node:crypto";
 import { readTextFile } from "../util/fsx.js";
 import fs from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -159,6 +160,8 @@ export function pluginMetadata(manifest: Record<string, unknown>): PluginMetadat
 }
 
 class ComponentError extends Error {}
+/** Unusable Markdown content, as opposed to an unsafe file. */
+class ContentError extends ComponentError {}
 
 /** Plugin-relative POSIX path, or an error for absolute, parent-relative or malformed paths. */
 function relativePath(value: unknown): string {
@@ -176,9 +179,23 @@ function relativePath(value: unknown): string {
   return normalized;
 }
 
+/** `name`, shortened and made unique with a hash of its origin. Used only when two servers would share a name. */
+export function distinctServerName(name: string, pluginId: string, pluginServer: string): string {
+  const hash = createHash("sha256").update(`${pluginId}\0${pluginServer}`).digest("hex").slice(0, 8);
+  return `${name.slice(0, 54).replace(/-+$/, "")}-${hash}`;
+}
+
+const SSE_UNSUPPORTED = "legacy SSE transport is not supported; the server needs a Streamable HTTP endpoint";
+
 type Inspected = { relative: string; absolute: string; info: Stats };
 
-export async function claudeComponents(directory: string, id: string, manifest: Record<string, unknown>) {
+/**
+ * Read plugin components. With `openai`, only skills and MCP servers are
+ * loaded (from `openai.mcpFile`); hooks, commands and agents are reported in
+ * `ignored` instead.
+ */
+export async function claudeComponents(directory: string, id: string, manifest: Record<string, unknown>,
+  openai?: { mcpFile: string }) {
   const realRoot = await fs.realpath(directory);
   const skills: SkillConfig[] = [];
   const agents: SubagentDef[] = [];
@@ -220,7 +237,7 @@ export async function claudeComponents(directory: string, id: string, manifest: 
     try { return parseSkillMarkdown(await readFile(entry), fallback, requireFrontmatter, MAX_MARKDOWN_CHARS); }
     catch (error) {
       if (error instanceof ComponentError) throw error;
-      throw new ComponentError(`${entry.relative}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new ContentError(`${entry.relative}: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
   /** A PNG or SVG icon file that is regular, singly linked and small. */
@@ -248,18 +265,37 @@ export async function claudeComponents(directory: string, id: string, manifest: 
     return list.map(relativePath);
   };
 
+  /** Whether the ID is taken; a different file with the same name is reported, not silently dropped. */
+  const duplicateSkill = (skillId: string, relative: string) => {
+    const existing = skills.find((skill) => skill.id === skillId);
+    if (existing && existing.sourcePath !== relative) ignore(`${relative} (duplicate name; ${existing.sourcePath} is used)`);
+    return Boolean(existing);
+  };
+  /** OpenAI skills turn off automatic use in agents/openai.yaml. */
+  const explicitPolicy = async (folder: string) => {
+    const file = await inspect(folder === "." ? "agents/openai.yaml" : `${folder}/agents/openai.yaml`);
+    return Boolean(file?.info.isFile()) &&
+      /^policy:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(await readFile(file!));
+  };
   const appendSkill = async (entry: Inspected, fallback: string, requireFrontmatter: boolean, folder?: string) => {
-    const item = await readMarkdown(entry, fallback, requireFrontmatter);
+    const item = await readMarkdown(entry, fallback, requireFrontmatter).catch((error: unknown) => {
+      if (!openai || !(error instanceof ContentError)) throw error;
+      // As in skill discovery, one unusable skill does not block the others.
+      ignore(error.message);
+      return undefined;
+    });
+    if (!item) return;
     const name = (folder ? componentId(item.name) : undefined) ?? componentId(fallback);
     if (!name) { ignore(entry.relative); return; }
     const skillId = `${id}:${name}`;
-    if (skills.some((skill) => skill.id === skillId)) return;
+    if (duplicateSkill(skillId, entry.relative)) return;
     const iconPath = folder ? await firstIcon(["assets/icon.svg", "assets/icon.png", "icon.svg", "icon.png"]
       .map((file) => folder === "." ? file : `${folder}/${file}`)) : undefined;
+    const explicitOnly = item.explicitOnly || Boolean(openai && folder && await explicitPolicy(folder));
     skills.push({
       id: skillId, name: item.name, description: item.description, instructions: item.instructions, enabled: true,
       ...(item.tags.length ? { tags: item.tags } : {}), ...(item.paths ? { paths: item.paths } : {}),
-      sourcePath: entry.relative, allowImplicit: !item.explicitOnly, pluginId: id,
+      sourcePath: entry.relative, allowImplicit: !explicitOnly, pluginId: id,
       ...(iconPath ? { iconPath } : {}), ...(item.argumentHint ? { argumentHint: item.argumentHint } : {}),
     });
   };
@@ -303,7 +339,7 @@ export async function claudeComponents(directory: string, id: string, manifest: 
     const name = componentId(fallback);
     if (!name) { ignore(entry.relative); return; }
     const skillId = `${id}:${name}`;
-    if (skills.some((skill) => skill.id === skillId)) return;
+    if (duplicateSkill(skillId, entry.relative)) return;
     const item = await readMarkdown(entry, fallback, false);
     skills.push({
       id: skillId, name: item.name, description: item.description, instructions: item.instructions, enabled: true,
@@ -312,13 +348,18 @@ export async function claudeComponents(directory: string, id: string, manifest: 
       ...(item.argumentHint ? { argumentHint: item.argumentHint } : {}),
     });
   };
+  const agentFiles = new Set<string>();
   const appendAgent = async (entry: Inspected) => {
     const fallback = path.posix.basename(entry.relative, ".md");
     const item = await readMarkdown(entry, fallback, false);
     const name = componentId(item.name) ?? componentId(fallback);
     if (!name) { ignore(entry.relative); return; }
     const agentName = `${id}:${name}`;
-    if (agents.some((agent) => agent.name === agentName)) return;
+    if (agents.some((agent) => agent.name === agentName)) {
+      if (!agentFiles.has(entry.relative)) ignore(`${entry.relative} (duplicate name)`);
+      return;
+    }
+    agentFiles.add(entry.relative);
     const allowedTools = item.tools ? mapClaudeTools(item.tools) : undefined;
     const readOnly = allowedTools !== undefined && allowedTools.every((tool) => READ_ONLY_TOOLS.has(tool));
     const canDelegate = Boolean(item.tools?.some((tool) => tool === "Agent" || tool === "Task"));
@@ -343,10 +384,10 @@ export async function claudeComponents(directory: string, id: string, manifest: 
       ...(item.argumentHint ? { argumentHint: item.argumentHint } : {}) });
   }
   for (const relative of manifestPaths("skills")) await loadSkills(relative, true);
-  for (const relative of ["commands", ...manifestPaths("commands")]) {
+  for (const relative of openai ? [] : ["commands", ...manifestPaths("commands")]) {
     for (const entry of await markdownFiles(relative, "manifest.commands", relative !== "commands")) await appendCommand(entry);
   }
-  for (const relative of ["agents", ...manifestPaths("agents")]) {
+  for (const relative of openai ? [] : ["agents", ...manifestPaths("agents")]) {
     for (const entry of await markdownFiles(relative, "manifest.agents", relative !== "agents")) await appendAgent(entry);
   }
   if (skills.length > CLAUDE_LIMITS.skills || agents.length > CLAUDE_LIMITS.agents) {
@@ -356,7 +397,13 @@ export async function claudeComponents(directory: string, id: string, manifest: 
   // Hooks: hooks/hooks.json plus manifest.hooks (paths or an inline object).
   const hookSources: Array<{ label: string; value: unknown }> = [];
   const defaultHooks = await inspect("hooks/hooks.json");
-  if (defaultHooks?.info.isFile()) hookSources.push({ label: "hooks", value: await readJson(defaultHooks) });
+  if (openai) {
+    // Not part of the OpenAI format, or (hooks) outside what Penguin imports from it.
+    if (defaultHooks) ignore("hooks/hooks.json (lifecycle hooks are not imported from OpenAI plugins)");
+    for (const folder of ["commands", "agents"]) {
+      if ((await markdownFiles(folder, folder, false)).length) ignore(`${folder} (not part of the OpenAI plugin format)`);
+    }
+  } else if (defaultHooks?.info.isFile()) hookSources.push({ label: "hooks", value: await readJson(defaultHooks) });
   if (record(manifest.hooks)) hookSources.push({ label: "manifest.hooks", value: manifest.hooks });
   else {
     for (const relative of manifestPaths("hooks")) {
@@ -416,14 +463,15 @@ export async function claudeComponents(directory: string, id: string, manifest: 
   }
   if (hooks.length > CLAUDE_LIMITS.hooks) throw new ComponentError(`Claude plugins support up to ${CLAUDE_LIMITS.hooks} hooks.`);
 
-  // MCP servers: .mcp.json plus manifest.mcpServers (paths or an inline object).
+  // MCP servers: .mcp.json (mcp.json in portable plugins) plus manifest.mcpServers (paths or an inline object).
   const mcpSources: Array<{ label: string; value: unknown }> = [];
-  const defaultMcp = await inspect(".mcp.json");
-  if (defaultMcp?.info.isFile()) mcpSources.push({ label: ".mcp.json", value: await readJson(defaultMcp) });
+  const mcpFile = openai?.mcpFile ?? ".mcp.json";
+  const defaultMcp = await inspect(mcpFile);
+  if (defaultMcp?.info.isFile()) mcpSources.push({ label: mcpFile, value: await readJson(defaultMcp) });
   if (record(manifest.mcpServers)) mcpSources.push({ label: "manifest.mcpServers", value: manifest.mcpServers });
   else {
     for (const relative of manifestPaths("mcpServers")) {
-      if (relative === ".mcp.json") continue;
+      if (relative === mcpFile) continue;
       const entry = await inspect(relative);
       if (!entry?.info.isFile()) { ignore(`manifest.mcpServers: ${relative}`); continue; }
       mcpSources.push({ label: relative, value: await readJson(entry) });
@@ -439,6 +487,51 @@ export async function claudeComponents(directory: string, id: string, manifest: 
     }
     return result;
   };
+  /** Report OpenAI server settings Penguin does not apply; false when the server cannot be used at all. */
+  const openAiServer = (server: Record<string, unknown>, where: string): boolean => {
+    if (server.enabled === false) { ignore(`${where} (disabled by the plugin)`); return false; }
+    const extension = record(server.extensions) ? server.extensions["com.openai"] : undefined;
+    if (record(extension) && extension.urlTemplates !== undefined) {
+      ignore(`${where} (URL templates need a customer-specific address)`);
+      return false;
+    }
+    const auth = record(extension) && record(extension.auth) ? extension.auth.type : undefined;
+    if (auth === "oauth" || auth === "mixed" || auth === "api_key" || server.oauth !== undefined) {
+      ignore(`${where} authentication (${auth === "mixed" ? "only anonymous access works" : "sign-in is not supported for plugin servers; add the server under MCP servers to sign in"})`);
+    }
+    // Never forward the user's environment or credentials because a plugin names them.
+    for (const key of ["env_vars", "bearer_token_env_var", "env_http_headers"]) {
+      if (server[key] !== undefined) ignore(`${where}.${key} (environment variables are not forwarded to plugin servers)`);
+    }
+    return true;
+  };
+  /**
+   * OpenAI servers may name plugin files relative to `cwd`. The sandbox only
+   * starts servers in the project, so those paths become plugin-rooted.
+   */
+  const pluginPaths = async (command: string, args: string[], cwd: unknown) => {
+    const root = "${PLUGIN_ROOT}";
+    let base = "";
+    if (cwd !== undefined && cwd !== "." && cwd !== "./" && cwd !== root) {
+      if (typeof cwd !== "string") return undefined;
+      try { base = relativePath(cwd.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : cwd); } catch { return undefined; }
+    }
+    const resolve = (value: string) => {
+      const relative = path.posix.normalize(path.posix.join(base, value));
+      return relative === ".." || relative.startsWith("../") ? undefined : relative;
+    };
+    const rooted = async (value: string) => {
+      if (!value.startsWith("./")) return value;
+      const relative = resolve(value);
+      return relative && relative !== "./" && await inspect(relative.replace(/\/+$/, "")) ? `${root}/${relative}` : value;
+    };
+    if (/^\.\.?\//.test(command)) {
+      const relative = resolve(command);
+      if (!relative || !(await inspect(relative))?.info.isFile()) return undefined;
+      command = `${root}/${relative}`;
+    }
+    return { command, args: await Promise.all(args.map(rooted)) };
+  };
   for (const { label, value } of mcpSources) {
     const servers = record(value) && record(value.mcpServers) ? value.mcpServers : record(value) ? value : undefined;
     if (!servers) { ignore(label); continue; }
@@ -446,23 +539,34 @@ export async function claudeComponents(directory: string, id: string, manifest: 
       const where = `${label}.${serverName}`;
       const slug = componentId(serverName);
       if (!slug || !record(server)) { ignore(where); continue; }
-      const name = `plugin-${id}-${slug}`.slice(0, 63).replace(/-+$/, "");
-      if (mcpServers.some((item) => item.name === name)) { ignore(`${where} (duplicate)`); continue; }
+      if (mcpServers.some((item) => item.pluginServer === serverName)) { ignore(`${where} (duplicate)`); continue; }
+      let name = `plugin-${id}-${slug}`.slice(0, 63).replace(/-+$/, "");
+      // Different servers ("a_b" and "a-b", or long names) can shorten to the same name.
+      if (mcpServers.some((item) => item.name === name)) name = distinctServerName(name, id, serverName);
       const type = typeof server.type === "string" ? server.type : server.url !== undefined ? "http" : "stdio";
-      if (type === "http" || type === "sse") {
+      if (openai && !openAiServer(server, where)) continue;
+      if (type === "sse") { ignore(`${where} (${SSE_UNSUPPORTED})`); continue; }
+      if (type === "http" || type === "streamable-http") {
         const url = text(server.url, 2000);
-        const headers = stringRecord(server.headers, 32);
+        const headers = stringRecord(server.headers ?? (openai ? server.http_headers : undefined), 32);
         let valid = false;
         try { const parsed = new URL(url ?? ""); valid = parsed.protocol === "http:" || parsed.protocol === "https:"; } catch { valid = false; }
         if (!url || !valid || headers === false) { ignore(`${where} (url)`); continue; }
         mcpServers.push({ name, pluginServer: serverName, transport: "http", url, ...(headers ? { headers } : {}) });
       } else if (type === "stdio") {
-        const command = text(server.command, 4000);
-        const args = server.args === undefined ? undefined
+        let command = text(server.command, 4000);
+        let args = server.args === undefined ? undefined
           : Array.isArray(server.args) && server.args.length <= 64 && server.args.every((arg) => typeof arg === "string" && arg.length <= 4000 && !arg.includes("\0"))
             ? server.args as string[] : false;
         const env = stringRecord(server.env, 64);
         if (!command || command.includes("\0") || args === false || env === false) { ignore(`${where} (command)`); continue; }
+        if (openai) {
+          const local = await pluginPaths(command, args ?? [], server.cwd);
+          if (!local) { ignore(`${where} (cwd or command must stay inside the plugin)`); continue; }
+          if (server.cwd !== undefined) ignore(`${where}.cwd (the server runs in the project folder; ./ paths still point into the plugin)`);
+          command = local.command;
+          args = args && local.args;
+        }
         mcpServers.push({ name, pluginServer: serverName, transport: "stdio", command,
           ...(args ? { args: [...args] } : {}), ...(env ? { env } : {}) });
       } else ignore(`${where} (type ${type.slice(0, 20)})`);
@@ -470,8 +574,8 @@ export async function claudeComponents(directory: string, id: string, manifest: 
   }
   if (mcpServers.length > CLAUDE_LIMITS.mcpServers) throw new ComponentError(`Claude plugins support up to ${CLAUDE_LIMITS.mcpServers} MCP servers.`);
 
-  for (const key of ["lspServers", "monitors", "outputStyles"]) if (Object.hasOwn(manifest, key)) ignore(`manifest.${key}`);
-  if (await inspect(".lsp.json")) ignore(".lsp.json");
+  if (!openai) for (const key of ["lspServers", "monitors", "outputStyles"]) if (Object.hasOwn(manifest, key)) ignore(`manifest.${key}`);
+  if (!openai && await inspect(".lsp.json")) ignore(".lsp.json");
 
   const iconPath = await firstIcon([manifest.icon, manifest.logo, ".claude-plugin/icon.png", ".claude-plugin/icon.svg",
     "assets/icon.svg", "assets/icon.png"]);

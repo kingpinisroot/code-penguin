@@ -1,3 +1,5 @@
+import { MAX_CONCURRENT_DELEGATES } from "./orchestrator-tools.js";
+
 export interface AgentSettings {
   autonomy: number;
   alwaysPlan: boolean;
@@ -9,6 +11,8 @@ export interface AgentSettings {
   promptMode: "standard" | "customize" | "advanced";
   customInstructions: string;
   workflowInstructions: string;
+  /** Delegated tasks one run may have in flight, 1 to MAX_CONCURRENT_DELEGATES. Further calls wait in order. */
+  maxConcurrentDelegates: number;
 }
 
 export interface ProjectContext {
@@ -20,6 +24,7 @@ export const DEFAULT_AGENT: AgentSettings = {
   autonomy: 50, alwaysPlan: false, planComplex: true, clarifyEarly: true,
   implementAfterConfirmation: true, confirmApproach: true, communication: "adaptive",
   promptMode: "standard", customInstructions: "", workflowInstructions: "",
+  maxConcurrentDelegates: MAX_CONCURRENT_DELEGATES,
 };
 
 export const DEFAULT_PROJECT_CONTEXT: ProjectContext = { instructions: "", loadInstructionFiles: true };
@@ -46,6 +51,10 @@ export function readRuntimeSettings(input: unknown, project: unknown) {
   const agent = read(input, DEFAULT_AGENT, "agent");
   if (!Number.isInteger(agent.autonomy) || agent.autonomy < 0 || agent.autonomy > 100) {
     throw new Error("Agent autonomy must be an integer from 0 to 100.");
+  }
+  if (!Number.isInteger(agent.maxConcurrentDelegates) || agent.maxConcurrentDelegates < 1 ||
+      agent.maxConcurrentDelegates > MAX_CONCURRENT_DELEGATES) {
+    throw new Error(`Agent maxConcurrentDelegates must be an integer from 1 to ${MAX_CONCURRENT_DELEGATES}.`);
   }
   if (!["concise", "detailed", "adaptive"].includes(agent.communication) ||
       !["standard", "customize", "advanced"].includes(agent.promptMode)) {

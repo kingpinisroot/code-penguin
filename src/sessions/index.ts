@@ -1,17 +1,20 @@
 import { isExternalRuntime, type ExternalRuntimeId, type RuntimeConfiguration, type RuntimeLink, type RuntimeSelection } from "../runtime/agent.js";
 // PENGUIN: robust JSONL session store.
 // One `<id>.jsonl` per session under <penguinHome>/sessions.
-// Line 1 is the session meta; subsequent lines are events.
-// Appends are serialized per file (shared write queue), written to a temp
-// file, fsynced, then atomically renamed over the target so partial writes
-// cannot corrupt a session. Secret/env values are never logged.
+// Line 1 is the session meta; subsequent lines are events. Writes are
+// serialized per file (shared write queue and file lock). See ./log.ts for the
+// file layout, in-place appends and how full files continue in history
+// segments. Secret/env values are never logged.
 
-import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { withFileLock } from "../util/fileLock.js";
+import {
+  activeBytes, appendLine, canAppend, commitLog, headerBytes, isMaintenanceEvent, MAX_EVENTS_PER_SESSION, MAX_HISTORY_SEGMENTS,
+  MAX_SESSION_BYTES, openLog, readHeader, readLog, removeLog, retainLog, rewriteHeader, splitLines, type Header, type HeaderFile, type SessionLog,
+} from "./log.js";
 import { responseVariants, selectedSessionEvents } from "./variants.js";
 import type { ReasoningMode } from "../llm/reasoning.js";
 import type { SourceReference } from "../sources.js";
@@ -183,10 +186,10 @@ function previewText(value: string | undefined): string | undefined {
 }
 
 /** Compute the picker preview from canonical events (selected variants, visible turns only). */
-export function sessionPreview(events: SessionEvent[]): SessionPreview {
+export function sessionPreview(events: SessionEvent[], selected = selectedSessionEvents(events)): SessionPreview {
   let firstPrompt: string | undefined;
   let last: SessionEvent | undefined;
-  for (const { event } of selectedSessionEvents(events)) {
+  for (const { event } of selected) {
     if (event.reverted || event.runtimeHandoff) continue;
     if (event.type === "user" && event.role === "user") {
       firstPrompt ??= previewText(event.content);
@@ -276,9 +279,7 @@ export interface DeleteSessionOptions {
 // Bounds (kept small so JSONL stays practical)
 // ---------------------------------------------------------------------------
 
-const MAX_EVENTS_PER_SESSION = 10000;
 const MAX_EVENT_BYTES = 64 * 1024;
-const MAX_SESSION_BYTES = 25 * 1024 * 1024;
 const REASONING_OMITTED_MARKER = "[reasoning omitted: session size limit]";
 
 function nowIso(): string {
@@ -791,25 +792,12 @@ export function redactStreamingReasoning(text: string): string {
     .replace(/((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s{0,32}[=:]\s{0,32}["']?)[^\s"',;]*$/i, "$1[redacted]");
 }
 
-function eventToLine(event: SessionEvent): string {
-  return JSON.stringify(redactEvent(event));
-}
-
-function parseLine(line: string, file: string, lineNo: number): unknown {
-  try {
-    return JSON.parse(line);
-  } catch (err) {
-    const e = err as SyntaxError;
-    throw new Error(`Malformed JSONL at ${file}:${lineNo}: ${e.message}`);
-  }
-}
-
-function buildUsage(events: SessionEvent[]): SessionUsage {
+function buildUsage(events: SessionEvent[], selected = selectedSessionEvents(events)): SessionUsage {
   let messageCount = 0;
   let toolCallCount = 0;
   let totalChars = 0;
   let lastActivity = "";
-  for (const { event: ev } of selectedSessionEvents(events)) {
+  for (const { event: ev } of selected) {
     if (ev.type === "user" || ev.type === "assistant" || ev.type === "tool") {
       messageCount++;
     }
@@ -822,6 +810,24 @@ function buildUsage(events: SessionEvent[]): SessionUsage {
   return { messageCount, toolCallCount, totalChars, lastActivity };
 }
 
+/** The header is a materialized index: these fields always follow from the canonical events. */
+function derivedHeader(events: SessionEvent[], id: string, selected = selectedSessionEvents(events), usage = buildUsage(events, selected)) {
+  return { runtimeSegments: runtimeSegments(events, id), messageCount: usage.messageCount, toolCallCount: usage.toolCallCount,
+    totalChars: usage.totalChars, preview: sessionPreview(events, selected) };
+}
+
+const deriveHeader = (events: SessionEvent[], header: Header): Header => derivedHeader(events, String(header.id ?? ""));
+
+/** The current header of a session file, normally without reading its events. Rejects when there is none. */
+export function readSessionHeader(file: string): Promise<HeaderFile> {
+  return readHeader(file, deriveHeader);
+}
+
+/** Atomically replace the header; event lines are untouched. The caller must hold the session's file lock. */
+export function patchSessionHeader(file: string, patch: (header: Header) => Header): Promise<Header> {
+  return rewriteHeader(file, deriveHeader, patch);
+}
+
 /** Only the bounded handoff and this segment belong to the target model's context. */
 export function runtimeMessages(events: SessionEvent[], end = events.length): SessionMessage[] {
   const start = runtimeLink(events)?.startEventIndex ?? 0;
@@ -831,8 +837,12 @@ export function runtimeMessages(events: SessionEvent[], end = events.length): Se
 }
 
 export function messagesFromEvents(events: SessionEvent[], end = events.length, start = 0): SessionMessage[] {
+  return selectedMessages(selectedSessionEvents(events, end), start);
+}
+
+function selectedMessages(selected: ReturnType<typeof selectedSessionEvents>, start = 0): SessionMessage[] {
   const messages: SessionMessage[] = [];
-  for (const { event: ev, eventIndex } of selectedSessionEvents(events, end)) {
+  for (const { event: ev, eventIndex } of selected) {
     if (eventIndex < start) continue;
     if (ev.type === "meta" || !ev.role) continue;
     const msg: SessionMessage = { role: ev.role, content: ev.content ?? "" };
@@ -865,27 +875,11 @@ function queueFor(file: string): Promise<void> {
   return q;
 }
 
-async function fsyncDir(dir: string): Promise<void> {
-  let fd: fs.promises.FileHandle | null = null;
-  try {
-    fd = await fsPromises.open(dir, "r");
-    await fd.sync();
-  } catch {
-    // Best effort; some fs/open configs don't allow directory fd syncing.
-  } finally {
-    if (fd) await fd.close().catch(() => undefined);
-  }
-}
-
-async function writeJsonlFile(file: string, lines: string[]): Promise<void> {
-  const dir = path.dirname(file);
-  await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmp = file + `.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  const data = lines.join("\n") + (lines.length ? "\n" : "");
-  await fsPromises.writeFile(tmp, data, { encoding: "utf8", mode: 0o600 });
-  await fsPromises.rename(tmp, file);
-  await fsPromises.chmod(file, 0o600);
-  await fsyncDir(dir);
+/** Run `action` after this process's earlier writes to `file`, holding its lock. */
+function exclusively<T>(file: string, action: () => Promise<T>): Promise<T> {
+  const result = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", action));
+  writeQueues.set(file, result.then(() => undefined, () => undefined));
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -964,21 +958,17 @@ export async function createSessionBranch(options: CreateSessionBranchOptions): 
     branchFromEventIndex,
   });
   try {
-    for (const { event } of selectedSessionEvents(sourceEvents, eventCount)) {
+    const copies = selectedSessionEvents(sourceEvents, eventCount).map(({ event }) => {
       const { responseVariant: _variant, ...copied } = event;
-      await appendSessionEvent(branch, copied);
-    }
+      return { ...copied, timestamp: String(copied.timestamp ?? nowIso()) } as SessionEvent;
+    });
+    await writeSessionEvents(branch, () => copies);
     const updatedAt = nowIso();
-    const raw = await fsPromises.readFile(branch.filePath, "utf8");
-    const lines = raw.split("\n").filter(Boolean);
-    const meta = JSON.parse(lines[0]) as Record<string, unknown>;
-    meta.updatedAt = updatedAt;
-    lines[0] = JSON.stringify(meta);
-    await writeJsonlFile(branch.filePath, lines);
+    await exclusively(branch.filePath, () => patchSessionHeader(branch.filePath, (meta) => ({ ...meta, updatedAt })));
     branch.updatedAt = updatedAt;
     return branch;
   } catch (error) {
-    await fsPromises.rm(branch.filePath, { force: true }).catch(() => undefined);
+    await exclusively(branch.filePath, () => removeLog(branch.filePath)).catch(() => undefined);
     throw error;
   }
 }
@@ -988,30 +978,15 @@ export async function updateSessionAttachments(
   attachments: SourceReference[],
 ): Promise<void> {
   const file = session.filePath;
-  const update = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
-    const raw = await fsPromises.readFile(file, "utf8");
-    const lines = raw.split("\n").filter(Boolean);
-    const meta = JSON.parse(lines[0]);
-    meta.attachments = attachments;
-    lines[0] = eventToLine(meta);
-    await writeJsonlFile(file, lines);
+  await exclusively(file, async () => {
+    await patchSessionHeader(file, (meta) => redactEvent({ ...meta, attachments } as unknown as SessionEvent));
     session.attachments = [...attachments];
-  }));
-  writeQueues.set(file, update);
-  await update;
+  });
 }
 
 export async function renameSession(session: Session, title: string): Promise<void> {
   const file = session.filePath;
-  const update = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
-    const raw = await fsPromises.readFile(file, "utf8");
-    const lines = raw.split("\n").filter(Boolean);
-    const meta = JSON.parse(lines[0]);
-    lines[0] = eventToLine({ ...meta, title });
-    await writeJsonlFile(file, lines);
-  }));
-  writeQueues.set(file, update);
-  await update;
+  await exclusively(file, () => patchSessionHeader(file, (meta) => redactEvent({ ...meta, title } as unknown as SessionEvent)));
 }
 
 async function appendToFile(session: Session, event: SessionEvent) {
@@ -1054,7 +1029,8 @@ export async function revertSessionTurn(session: Session, direction: "undo" | "r
 
 /**
  * Internal: serialized, locked read-modify-write of a session's events. Event
- * indexes never shift for appended events; `retain` may rewrite existing ones.
+ * indexes never shift for appended events; `retain` may rewrite existing ones
+ * and must return events it does not change as the same objects.
  */
 export async function writeSessionEvents(
   session: Session,
@@ -1063,18 +1039,19 @@ export async function writeSessionEvents(
   retain?: (events: SessionEvent[]) => SessionEvent[],
 ) {
   const file = session.filePath;
-  const append = queueFor(file).catch(() => undefined).then(() => withFileLock(file + ".lock", async () => {
-    const lines = creating ? [] : (await fsPromises.readFile(file, "utf8")).split("\n").filter(Boolean);
-    let existing = lines.slice(1).map((line) => JSON.parse(line) as SessionEvent);
-    const retained = retain?.(existing);
-    const rewritten = retained !== undefined && retained !== existing;
-    if (rewritten) {
-      existing = retained;
-      lines.splice(1, lines.length - 1, ...existing.map((event) => JSON.stringify(event)));
+  return exclusively(file, async () => {
+    let log: SessionLog | undefined;
+    if (!creating) {
+      // Callers that rewrite events start from the file, never from objects shared with earlier writes.
+      log = retain && retain !== discardRedo ? await readLog(file, deriveHeader) : await openLog(file, deriveHeader);
+      if (retain === discardRedo && !log.lines && discardRedo(log.events) !== log.events) log = await readLog(file, deriveHeader);
     }
+    const original = log?.events ?? [];
+    const retained = retain?.(original);
+    const rewritten = retained !== undefined && retained !== original;
+    const existing = rewritten ? retained : original;
     const saved = buildEvents(existing).map(redactEvent);
     if (!saved.length && !rewritten) return [];
-    const firstLine = lines.length;
     const encode = (event: SessionEvent) => {
       let line = JSON.stringify(event);
       // Model and tool output is bounded with visible markers; user and metadata events must fit as written.
@@ -1124,61 +1101,93 @@ export async function writeSessionEvents(
       if (Buffer.byteLength(line) > MAX_EVENT_BYTES) throw new Error(`Session event exceeds ${MAX_EVENT_BYTES} bytes for ${file}`);
       return line;
     };
-    lines.push(...saved.map(encode));
-    if (lines.length > MAX_EVENTS_PER_SESSION) throw new Error(`Session ${session.id} exceeds ${MAX_EVENTS_PER_SESSION} events`);
+    const savedLines = saved.map(encode);
 
-    const events = creating ? [] : [...existing, ...saved];
-    const usage = buildUsage(events);
-    const metaRecord = JSON.parse(lines[0]);
-    // Variant selections, compaction boundaries and checkpoint restores are maintenance: they keep updatedAt (ordering and unread state).
-    const isSelectionOnly = saved.length === 1 && (saved[0].variantSelection || saved[0].compaction || saved[0].checkpointRestore) &&
-      !saved[0].runUsage;
-    const updatedAt = isSelectionOnly && typeof metaRecord.updatedAt === "string"
-      ? metaRecord.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
-    // The header is a materialized index. Rebuild it from the canonical events on every write.
-    metaRecord.runtimeSegments = runtimeSegments(events, session.id);
-    Object.assign(metaRecord, { updatedAt, messageCount: usage.messageCount, toolCallCount: usage.toolCallCount, totalChars: usage.totalChars,
-      preview: sessionPreview(events) });
-    lines[0] = JSON.stringify(metaRecord);
-    let sessionBytes = Buffer.byteLength(lines.join("\n") + "\n");
-    if (sessionBytes > MAX_SESSION_BYTES) {
-      // Older reasoning goes first, oldest first, so the active turn keeps its reasoning intact.
-      for (let line = 1; line < firstLine && sessionBytes > MAX_SESSION_BYTES; line++) {
-        const event = existing[line - 1];
-        if (!event?.reasoning || event.reasoning === REASONING_OMITTED_MARKER) continue;
-        const previous = Buffer.byteLength(lines[line]);
-        const candidate = JSON.stringify({ ...event, reasoning: REASONING_OMITTED_MARKER });
-        const nextBytes = Buffer.byteLength(candidate);
-        if (nextBytes >= previous) continue;
-        event.reasoning = REASONING_OMITTED_MARKER;
-        lines[line] = candidate;
-        sessionBytes += nextBytes - previous;
-      }
-      for (const [index, event] of saved.entries()) {
-        if (sessionBytes <= MAX_SESSION_BYTES) break;
-        if (!event.reasoning || event.reasoning === REASONING_OMITTED_MARKER) continue;
-        const previous = Buffer.byteLength(lines[firstLine + index]);
-        const candidate = JSON.stringify({ ...event, reasoning: REASONING_OMITTED_MARKER });
-        const nextBytes = Buffer.byteLength(candidate);
-        if (nextBytes >= previous) continue;
-        event.reasoning = REASONING_OMITTED_MARKER;
-        lines[firstLine + index] = candidate;
-        sessionBytes += nextBytes - previous;
-      }
-      if (sessionBytes > MAX_SESSION_BYTES) throw new Error(`Session ${session.id} exceeds ${MAX_SESSION_BYTES} bytes`);
+    // A new session's only event becomes its header.
+    let events = creating ? [] : [...existing, ...saved];
+    const selected = selectedSessionEvents(events);
+    const usage = buildUsage(events, selected);
+    const base: Header = log?.header ?? JSON.parse(savedLines[0]);
+    const isSelectionOnly = saved.length === 1 && isMaintenanceEvent(saved[0]);
+    const updatedAt = isSelectionOnly && typeof base.updatedAt === "string"
+      ? base.updatedAt : (retain ? saved[0] : saved.at(-1))?.timestamp ?? nowIso();
+    const derived = { ...derivedHeader(events, session.id, selected, usage), updatedAt };
+
+    if (log && !rewritten && saved.length === 1 && canAppend(log, Buffer.byteLength(savedLines[0]))) {
+      await appendLine(file, log, savedLines[0], derived);
+    } else {
+      events = await replaceLog(session.id, file, log, { ...base, ...derived }, events, rewritten, saved, creating ? [] : savedLines);
     }
-    await writeJsonlFile(file, lines);
+
+    retainLog(session, file);
 
     const initialMeta = creating ? saved[0] : session.events.find((item) => item.type === "meta" && item.id === session.id);
     session.events = initialMeta ? [initialMeta, ...events] : events;
-    session.runtimeSegments = metaRecord.runtimeSegments;
-    session.messages = messagesFromEvents(events);
+    session.runtimeSegments = derived.runtimeSegments;
+    session.messages = selectedMessages(selectedSessionEvents(events));
     session.updatedAt = updatedAt;
     session.usage = usage;
-    return saved.map((event, index) => ({ event, eventIndex: existing.length + index }));
-  }));
-  writeQueues.set(file, append.then(() => undefined, () => undefined));
-  return append;
+    const firstIndex = creating ? 0 : events.length - saved.length;
+    return saved.map((event, index) => ({ event, eventIndex: firstIndex + index }));
+  });
+}
+
+/**
+ * Write a new version of the session file. What no longer fits in it moves to
+ * history segments; event indexes do not change. Once all segments are used,
+ * older reasoning makes room, and then the limits are final. Returns the events as saved.
+ */
+async function replaceLog(id: string, file: string, log: SessionLog | undefined, header: Header, events: SessionEvent[],
+  rewritten: boolean, saved: SessionEvent[], savedLines: string[]): Promise<SessionEvent[]> {
+  const segments = log?.segments ?? [];
+  const existingCount = events.length - savedLines.length;
+  let kept = segments;
+  let lines: string[];
+  if (!rewritten) {
+    lines = [...(log ? log.lines ?? (await readLog(file, deriveHeader)).lines! : []), ...savedLines];
+  } else {
+    // History stays up to the first segment with a changed event.
+    let start = 0;
+    let unchanged = 0;
+    for (const segment of segments) {
+      const end = start + segment.events;
+      let index = start;
+      while (index < end && index < existingCount && events[index] === log!.events[index]) index++;
+      if (index < end) break;
+      start = end;
+      unchanged++;
+    }
+    kept = segments.slice(0, unchanged);
+    lines = [...events.slice(start, existingCount).map((event) => JSON.stringify(event)), ...savedLines];
+  }
+  let { segments: archive, active } = splitLines(lines, headerBytes(header));
+  if (kept.length + archive.length > MAX_HISTORY_SEGMENTS) {
+    archive = [];
+    active = lines;
+    if (active.length >= MAX_EVENTS_PER_SESSION) throw new Error(`Session ${id} exceeds ${MAX_EVENTS_PER_SESSION} events`);
+    let bytes = activeBytes(header, kept, events, active);
+    // Older reasoning goes first, oldest first, so the active turn keeps its reasoning intact.
+    const first = events.length - active.length;
+    for (let index = 0; index < active.length && bytes > MAX_SESSION_BYTES; index++) {
+      const event = events[first + index];
+      if (!event.reasoning || event.reasoning === REASONING_OMITTED_MARKER) continue;
+      const pruned = { ...event, reasoning: REASONING_OMITTED_MARKER };
+      const line = JSON.stringify(pruned);
+      const change = Buffer.byteLength(line) - Buffer.byteLength(active[index]);
+      if (change >= 0) continue;
+      active[index] = line;
+      bytes += change;
+      const savedIndex = first + index - existingCount;
+      // Saved events are reported to the caller, so they are updated in place.
+      if (savedIndex >= 0) saved[savedIndex].reasoning = REASONING_OMITTED_MARKER;
+      else events[first + index] = pruned;
+    }
+    if (bytes > MAX_SESSION_BYTES) throw new Error(`Session ${id} exceeds ${MAX_SESSION_BYTES} bytes`);
+  }
+  const canonical = [...events.slice(0, existingCount), ...savedLines.map((line, index) =>
+    JSON.parse(active[active.length - savedLines.length + index] ?? line) as SessionEvent)];
+  await commitLog(file, { header, events: canonical, kept, archive, active, hadHistory: segments.length > 0 });
+  return events;
 }
 
 /** Replace the edited turn atomically, retaining prefix variants and chat settings. */
@@ -1268,55 +1277,38 @@ export async function loadSession(options: LoadSessionOptions): Promise<Session>
   const home = penguinHome ?? process.env.PENGUIN_HOME ?? penguinHomeDefault();
   const file = sessionFilePath(home, id);
 
-  const raw = await fsPromises.readFile(file, "utf8");
-  const lines = raw.split("\n").filter((l) => l.length > 0);
-  if (lines.length === 0) {
-    throw new Error(`Empty session file: ${file}`);
-  }
-
-  const meta = parseLine(lines[0], file, 1);
-  if (!meta || typeof meta !== "object") {
-    throw new Error(`Invalid session meta at ${file}:1`);
-  }
-
-  const events: SessionEvent[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const parsed = parseLine(lines[i], file, i + 1);
-    if (!isPlainObject(parsed)) {
-      throw new Error(`Invalid event at ${file}:${i + 1}`);
-    }
-    events.push(parsed as SessionEvent);
-  }
+  const { header: meta, events } = await readLog(file, deriveHeader);
+  const selected = selectedSessionEvents(events);
 
   const resolvedWorkspace =
-    workspace ?? String((meta as Record<string, unknown>).workspace ?? "");
+    workspace ?? String(meta.workspace ?? "");
   const resolvedModel =
-    String((meta as Record<string, unknown>).model ?? "unknown");
+    String(meta.model ?? "unknown");
 
   const session: Session = {
     id,
-    createdAt: String((meta as Record<string, unknown>).createdAt ?? ""),
-    updatedAt: String((meta as Record<string, unknown>).updatedAt ?? ""),
+    createdAt: String(meta.createdAt ?? ""),
+    updatedAt: String(meta.updatedAt ?? ""),
     workspace: resolvedWorkspace,
-    projectId: typeof (meta as Record<string, unknown>).projectId === "string"
-      ? String((meta as Record<string, unknown>).projectId)
+    projectId: typeof meta.projectId === "string"
+      ? String(meta.projectId)
       : undefined,
-    parentSessionId: typeof (meta as Record<string, unknown>).parentSessionId === "string"
-      ? String((meta as Record<string, unknown>).parentSessionId) : undefined,
-    branchType: ["fork", "edit", "regenerate"].includes(String((meta as Record<string, unknown>).branchType))
-      ? (meta as Record<string, unknown>).branchType as Session["branchType"] : undefined,
-    branchFromEventIndex: Number.isInteger((meta as Record<string, unknown>).branchFromEventIndex)
-      ? Number((meta as Record<string, unknown>).branchFromEventIndex) : undefined,
+    parentSessionId: typeof meta.parentSessionId === "string"
+      ? String(meta.parentSessionId) : undefined,
+    branchType: ["fork", "edit", "regenerate"].includes(String(meta.branchType))
+      ? meta.branchType as Session["branchType"] : undefined,
+    branchFromEventIndex: Number.isInteger(meta.branchFromEventIndex)
+      ? Number(meta.branchFromEventIndex) : undefined,
     model: resolvedModel,
     // Titles written before the current patterns are scrubbed again on the way out.
-    title: redactSecretsInString(String((meta as Record<string, unknown>).title ?? undefined)),
-    attachments: Array.isArray((meta as Record<string, unknown>).attachments)
-      ? (meta as Record<string, unknown>).attachments as SourceReference[]
+    title: redactSecretsInString(String(meta.title ?? undefined)),
+    attachments: Array.isArray(meta.attachments)
+      ? meta.attachments as SourceReference[]
       : [],
-    messages: messagesFromEvents(events),
+    messages: selectedMessages(selected),
     events,
     runtimeSegments: runtimeSegments(events, id),
-    usage: buildUsage(events),
+    usage: buildUsage(events, selected),
     get filePath() {
       return sessionFilePath(home, id);
     },
@@ -1347,11 +1339,7 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
     if (!name.endsWith(".jsonl")) continue;
     const file = path.join(dir, name);
     try {
-      const raw = await fsPromises.readFile(file, "utf8");
-      const firstLine = raw.split("\n")[0];
-      if (!firstLine) continue;
-      const meta = JSON.parse(firstLine);
-      if (!isPlainObject(meta)) continue;
+      const { header: meta } = await readSessionHeader(file);
       const id = name.slice(0, -".jsonl".length);
       if (workspace && (meta as Record<string, unknown>).workspace !== workspace) {
         continue;
@@ -1478,7 +1466,7 @@ export async function deleteSession(options: DeleteSessionOptions): Promise<void
     throw new Error(`Refusing to delete session path outside ${root}`);
   }
   try {
-    await withFileLock(resolved + ".lock", async () => fsPromises.unlink(resolved));
+    await withFileLock(resolved + ".lock", () => removeLog(resolved));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(`Session not found: ${id}`);

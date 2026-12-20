@@ -22,6 +22,16 @@ export interface McpServerDef {
   disabled?: boolean;
 }
 
+/** Offered first; a server may answer with any of the supported versions. */
+export const MCP_PROTOCOL_VERSION = "2025-06-18";
+/**
+ * Versions Penguin can talk after the `initialize` handshake. 2025-11-25 is
+ * accepted but not offered: it lets a server end a stream early and expect
+ * the client to resume it, which Penguin does not do.
+ */
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS: readonly string[] = Object.freeze(
+  ["2025-11-25", MCP_PROTOCOL_VERSION, "2025-03-26", "2024-11-05", "2024-10-07"]);
+
 export type McpServerConfig = Record<string, McpServerDef>;
 
 /** Build the documented authentication header without normalizing or storing a credential. */

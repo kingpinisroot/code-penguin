@@ -1,5 +1,5 @@
 import { mountSkills } from "./skills-ui.js";
-import { conversationTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
+import { conversationTurns, retainedTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
 import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperDetail, openActivity, placeDocument, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
 import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
@@ -1816,10 +1816,10 @@ function frontMatterAsCode(source) {
 }
 
 /** Fill a Markdown surface with one fenced document; unchanged sources keep their DOM. */
-function fillMarkdownCard(card, source, streaming = false) {
+function fillMarkdownCard(card, source, streaming = false, scope) {
   const raw = card.querySelector(":scope > .markdown-source");
   if (raw.textContent === source && card.querySelector(":scope > .markdown").hasChildNodes()) return;
-  card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source)), streaming).childNodes);
+  card.querySelector(":scope > .markdown").replaceChildren(...renderMarkdown(marked.lexer(frontMatterAsCode(source)), streaming, scope).childNodes);
   raw.textContent = source;
 }
 
@@ -1828,8 +1828,8 @@ function codeOnly(tokens) {
     tokens.every(token => token.type === "code" || token.type === "space");
 }
 
-function standaloneCode(tokens, streaming = false) {
-  const blocks = renderMarkdown(tokens, streaming);
+function standaloneCode(tokens, streaming = false, scope) {
+  const blocks = renderMarkdown(tokens, streaming, scope);
   blocks.className = "standalone-code";
   return blocks;
 }
@@ -1849,9 +1849,9 @@ function markdownKind(tokens) {
   return formatted ? "markdown" : "plain";
 }
 
-function proseBody(tokens, text, streaming) {
+function proseBody(tokens, text, streaming, scope) {
   const kind = markdownKind(tokens);
-  return kind === "code" ? standaloneCode(tokens, streaming) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming);
+  return kind === "code" ? standaloneCode(tokens, streaming, scope) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming, scope);
 }
 
 /** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
@@ -1877,11 +1877,13 @@ function chatSegments(tokens) {
   return segments;
 }
 
-function renderChatContent(container, text, assistant, streaming = false) {
+function renderChatContent(container, text, assistant, streaming = false, messageKey) {
+  // All segments of one message share a fence counter, including embedded documents.
+  const scope = messageKey && { messageKey, index: 0 };
   const tokens = marked.lexer(text);
   const segments = assistant ? chatSegments(tokens) : [];
   if (!segments.some(segment => segment.fence)) {
-    const body = proseBody(tokens, text, streaming);
+    const body = proseBody(tokens, text, streaming, scope);
     if (streaming) container.replaceChildren(body);
     else container.append(body);
     return;
@@ -1893,10 +1895,10 @@ function renderChatContent(container, text, assistant, streaming = false) {
   const nodes = segments.map(segment => {
     if (segment.fence) {
       const card = reuse.shift() ?? markdownCard();
-      fillMarkdownCard(card, segment.fence.text, streaming);
+      fillMarkdownCard(card, segment.fence.text, streaming, scope);
       return card;
     }
-    const node = proseBody(segment.prose, segment.prose.map(token => token.raw).join("").trim(), streaming);
+    const node = proseBody(segment.prose, segment.prose.map(token => token.raw).join("").trim(), streaming, scope);
     node.classList.add("document-prose");
     return node;
   });
@@ -1965,11 +1967,12 @@ function codeLines(text, language, kind) {
 // The transcript is rebuilt when a run ends. Keep what the reader changed.
 const codeViews = new Map();
 try { for (const entry of JSON.parse(sessionStorage.getItem("penguin.codeViews") || "[]")) codeViews.set(...entry); } catch { /* Private window. */ }
-function codeView(text, info) {
+function codeView(text, info, occurrence) {
   let hash = 0;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash, 31) + text.charCodeAt(i) | 0;
-  const key = [state.session?.id, info, text.length, hash].join(":");
-  return { ...codeViews.get(key), save(change) {
+  const legacy = [state.session?.id, info, text.length, hash].join(":");
+  const key = occurrence ? legacy + ":" + occurrence : legacy;
+  return { ...(codeViews.get(key) ?? codeViews.get(legacy)), save(change) {
     Object.assign(this, change);
     codeViews.delete(key);
     codeViews.set(key, { wrap: this.wrap, split: this.split, collapsed: this.collapsed, height: this.height });
@@ -1994,7 +1997,7 @@ function firstLines(nodes, count) {
   return lines;
 }
 
-function codeWindow(raw, info = "", streaming = false, output) {
+function codeWindow(raw, info = "", streaming = false, output, occurrence) {
   const text = output ? raw.replace(/\n$/, "") : raw;
   const [first, second] = info.trim().split(/\s+/);
   const title = /^(?:file|path)=/.test(first) || first.includes(".") ? first : second;
@@ -2031,7 +2034,7 @@ function codeWindow(raw, info = "", streaming = false, output) {
     actions.append(control);
     return control;
   }
-  const view = codeView(streaming ? "" : text, info);
+  const view = codeView(streaming ? "" : text, info, occurrence);
   function toggle(name, label, yes, no, key, initial = false) {
     const control = action(name, label, () => {
       view.save({ [key]: !view[key] });
@@ -2148,7 +2151,7 @@ function codeWindow(raw, info = "", streaming = false, output) {
   return block;
 }
 
-function renderMarkdown(tokens, streaming = false) {
+function renderMarkdown(tokens, streaming = false, scope) {
   const body = el("div", undefined, "markdown");
   const fences = [];
   let codeIndex = 0;
@@ -2163,7 +2166,7 @@ function renderMarkdown(tokens, streaming = false) {
     if (!allowedTags.has(source.tagName)) return document.createTextNode(source.getAttribute?.("alt") ?? source.textContent);
     if (source.tagName === "PRE" && source.firstElementChild?.tagName === "CODE") {
       const token = fences[codeIndex++];
-      return codeWindow(token.text, token.lang, streaming);
+      return codeWindow(token.text, token.lang, streaming, undefined, scope && scope.messageKey + ":" + scope.index++);
     }
     const node = el(source.tagName.toLowerCase());
     if (source.tagName === "A") {
@@ -2504,8 +2507,8 @@ function splitAttachedSkills(content) {
   return { text, skills: parts.flatMap((id, index) => index % 2 ? [] : [{ id, instructions: parts[index + 1] }]) };
 }
 
-function appendUser(turns, item, session) {
-  const node = messageNode(item, session);
+function appendUser(turns, item, session, previous) {
+  const node = messageNode(item, session, false, previous);
   turns.user(item, node);
   if (!node) return;
   const turn = turns.resolve();
@@ -2849,7 +2852,10 @@ function appendSavedActivities(item, block, turn) {
   return group;
 }
 
-function messageNode(item, session = state.session, completed = false) {
+// Cache only the rendered message body. Surrounding controls, permissions,
+// attachment links and activity groups are derived from the latest session.
+const messageBodies = new WeakMap();
+function messageNode(item, session = state.session, completed = false, previous) {
   const isAssistant = item.role === "assistant";
   const hasBody = Boolean(item.content);
   if (!hasBody && !isAssistant && !item.command && !item.attachments?.length) return null;
@@ -2876,7 +2882,17 @@ function messageNode(item, session = state.session, completed = false) {
     if (isAssistant && item.reasoning) item0.append(reasoningBlock(item.reasoning, { interrupted: item.runtimeInterrupted }));
     if (hasBody) {
       const { text, skills } = isAssistant ? { text: item.content, skills: [] } : splitAttachedSkills(item.content);
-      renderChatContent(item0, text, isAssistant);
+      const key = Number.isInteger(item.eventIndex)
+        ? [session?.id, item.eventIndex, item.role, item.variants?.selected ?? 1].join(":") : null;
+      const cached = previous?.get(item.eventIndex);
+      if (key && cached?.key === key && cached.text === text) {
+        item0.append(...cached.nodes);
+        messageBodies.set(item0, cached);
+      } else {
+        const first = item0.childElementCount;
+        renderChatContent(item0, text, isAssistant, false, key);
+        if (key) messageBodies.set(item0, { key, text, nodes: [...item0.children].slice(first) });
+      }
       for (const skill of skills) {
         const details = el("details", undefined, "attached-skill");
         const summary = el("summary");
@@ -3676,8 +3692,22 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     activities.get(key).push(row);
   }
   const optimistic = currentView.messages.querySelector(":scope > .optimistic");
-  const focusedAction = currentView.messages.querySelector(".send-failure button:focus");
-  turns.reset();
+  const previous = new Map();
+  for (const article of currentView.messages.querySelectorAll("article[data-event-index]")) {
+    const body = messageBodies.get(article);
+    if (body) previous.set(Number(article.dataset.eventIndex), body);
+  }
+  const focusedAction = currentView.messages.contains(document.activeElement) ? document.activeElement : null;
+  const owner = focusedAction?.closest("[data-event-index]");
+  const focusIndex = owner && [...owner.querySelectorAll("button, a, summary, [tabindex]")].indexOf(focusedAction);
+  const runtime = activeRuntime();
+  const kept = retainedTurns(currentView.sealed, currentView.messages, timeline, models, runtime);
+  turns.reset(kept);
+  for (const { turn, review } of kept) reviews.set(turn, review);
+  currentView.sealed = kept;
+  const resume = kept.at(-1)?.end ?? 0;
+  let cacheable = true;
+  let first = resume;
   guidance.reconcile(timeline);
   guidance.show();
   const openTools = new Map();
@@ -3689,7 +3719,13 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     : Date.parse(item.timestamp) - Date.parse(previousTimestamp);
   const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id);
   let runStart = 0;
-  for (const [index, item] of timeline.entries()) {
+  for (let index = resume; index < timeline.length; index++) {
+    const item = timeline[index];
+    if (item.role === "user") first = index;
+    if (item.runtimeHandoff || item.guidance || item.command || item.attachments?.length ||
+        (index === resume && item.role !== "user") || (item.turnId && item.turnId !== (timeline[first].turnId ?? timeline[first].id))) {
+      cacheable = false;
+    }
     // Guidance starts a new visual turn within the same run.
     if (startsRun(item)) runStart = item.eventIndex;
     if (item.runtimeHandoff) {
@@ -3701,7 +3737,7 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       continue;
     }
     if (item.role === "user") {
-      appendUser(turns, item, state.session);
+      appendUser(turns, item, state.session, previous);
       reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: item.content, changes: [] });
       previousTimestamp = item.timestamp;
       previousIndex = item.eventIndex;
@@ -3753,7 +3789,14 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
         .findLast(event => event.runtimeState)?.runtimeState;
       const completed = boundary && item.content && !item.toolCalls?.length && !item.runtimeInterrupted &&
         (!terminal || terminal === "completed");
-      const node = messageNode(item, state.session, completed);
+      if (!next || startsRun(next)) {
+        if (cacheable && completed && !openTools.size && first === (kept.at(-1)?.end ?? 0) &&
+            turn.section.parentElement === currentView.messages) {
+          const entries = timeline.slice(first, index + 1);
+          kept.push({ turn, review, runtime, entries, end: index + 1, models: entries.map(entry => models.get(entry.eventIndex)) });
+        } else cacheable = false;
+      }
+      const node = messageNode(item, state.session, completed, previous);
       const group = placeResponse(block, node);
       // A response with text also spent its step writing. That share is unknown.
       if (group && !item.content) addActivityTime(group, step);
@@ -3824,7 +3867,15 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
     if (current && position !== undefined) scroll.scrollTop += current.getBoundingClientRect().top - position;
     else scroll.scrollTop = scrollTop;
   }
-  if (focusedAction?.isConnected) focusedAction.focus({ preventScroll: true });
+  if (focusedAction && document.activeElement === document.body) {
+    const replacement = owner && responseNode(owner.dataset.eventIndex);
+    const candidate = replacement?.querySelectorAll("button, a, summary, [tabindex]")[focusIndex];
+    const same = candidate && candidate.tagName === focusedAction.tagName &&
+      candidate.getAttribute("aria-label") === focusedAction.getAttribute("aria-label") &&
+      candidate.dataset.messageAction === focusedAction.dataset.messageAction &&
+      candidate.dataset.codeAction === focusedAction.dataset.codeAction;
+    (focusedAction.isConnected ? focusedAction : same ? candidate : replacement)?.focus({ preventScroll: true });
+  }
   syncJump();
 }
 
@@ -4875,7 +4926,8 @@ function mountCommandPalette() {
     }
   };
   dialog.onkeydown = event => {
-    if (event.isComposing || event.keyCode === 229) return;
+    // Focus stays here until the next frame after closing; those keys belong to the page.
+    if (!dialog.open || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       if (event.repeat) return;
@@ -5532,7 +5584,22 @@ function renderBranchOrigin() {
   }
 }
 
+// Keep a bounded set of reading positions, never whole offscreen chat trees.
+const readingPositions = new Map();
 function renderChat() {
+  const scroll = $("scroll");
+  const oldId = currentView.sessionId;
+  if (oldId && scroll.clientHeight) {
+    readingPositions.delete(oldId);
+    if (!followingChat(scroll)) {
+      const top = scroll.getBoundingClientRect().top;
+      const anchor = [...currentView.messages.querySelectorAll("[data-event-index]")]
+        .find(node => node.getBoundingClientRect().bottom > top);
+      readingPositions.set(oldId, { top: scroll.scrollTop, index: anchor?.dataset.eventIndex,
+        offset: anchor && anchor.getBoundingClientRect().top - top });
+      if (readingPositions.size > 100) readingPositions.delete(readingPositions.keys().next().value);
+    }
+  }
   mountConversation(state.session);
   syncControls();
   renderBranchOrigin();
@@ -5540,7 +5607,10 @@ function renderChat() {
   renderSources();
   renderModel();
   show("chat", { cancelRestore: false });
-  $("scroll").scrollTop = $("scroll").scrollHeight;
+  const saved = readingPositions.get(state.session?.id);
+  const anchor = saved?.index && responseNode(saved.index);
+  scroll.scrollTop = anchor ? scroll.scrollTop + anchor.getBoundingClientRect().top -
+    scroll.getBoundingClientRect().top - saved.offset : saved?.top ?? scroll.scrollHeight;
   syncJump();
 }
 
@@ -7164,12 +7234,29 @@ async function refreshIntegrationCounts() {
   return true;
 }
 
+function pluginFormat(entry) {
+  if (entry.format === "openai") return "OpenAI / Codex";
+  if (entry.format === "claude-code") return "Claude Code";
+  return "";
+}
+
+function pluginImportSummary(entry) {
+  const lines = [];
+  if (entry.format === "openai" && !entry.skillCount && !entry.mcpCount) {
+    lines.push("No supported skills or MCP servers were found.");
+  }
+  if (entry.permissions?.length) lines.push("Requested permissions: " +
+    entry.permissions.map(key => permissionNames[key] ?? key).join(", "));
+  if (entry.ignored?.length) lines.push("Not imported: " + entry.ignored.join(", "));
+  return lines.join("\n");
+}
+
 function installPlugin() {
   const path = field("GitHub repository, HTTPS URL or local folder", "path", "", {
     required: true, placeholder: "google/elephant-goldfish-model",
   });
   const input = path.lastElementChild;
-  const inspectFolder = field("Inspect folder as a marketplace", "marketplace", false, { type: "checkbox" });
+  const inspectFolder = field("Inspect folder before installing", "marketplace", false, { type: "checkbox" });
   const browse = browsePath(input, [["folder", "Choose folder…"]]);
   const install = data => changePlugin("/api/plugins/install", "POST", data);
   const fields = [path, ...browse, inspectFolder];
@@ -7181,8 +7268,9 @@ function installPlugin() {
       try {
         return await install({ path: source });
       } catch (error) {
-        // Marketplace-only folders have no root Penguin or Claude manifest.
-        if (!["penguin-plugin.json or .claude-plugin/plugin.json is required.",
+        // Marketplace-only folders have no root plugin manifest.
+        if (!["penguin-plugin.json, .claude-plugin/plugin.json, .codex-plugin/plugin.json or an Agent Plugins plugin.json is required.",
+          "penguin-plugin.json or .claude-plugin/plugin.json is required.",
           "Claude plugin manifest needs a lowercase plugin name."].includes(error.message)) throw error;
       }
     }
@@ -7208,29 +7296,38 @@ function installPlugin() {
       const [entry] = plugins;
       if (!entry.installable) throw new Error(entry.error || "This plugin cannot be installed.");
       if (entry.alreadyInstalled) throw new Error(`${entry.name} is already installed.`);
-      return install(marketplace ? { source, pluginName: entry.name } : { source });
+      const data = marketplace ? { source, pluginName: entry.name } : { source };
+      if (entry.format !== "openai") return install(data);
+      modal(entry.displayName || entry.name, "Install plugin", () => install(data),
+        [pluginPills(entry, [pluginFormat(entry)]), el("p", pluginImportSummary(entry), "plugin-import-summary")],
+        "The plugin starts disabled. Review permissions before enabling it.");
+      return false;
     }
     const picker = field("Plugin", "pluginName", "", { required: true, choices: [["", "Choose a plugin…"]] });
     const select = picker.lastElementChild;
     const detail = el("p", "", "muted");
     detail.id = "plugin-choice-description";
+    const summary = el("p", "", "plugin-import-summary");
+    summary.id = "plugin-choice-summary";
     detail.setAttribute("role", "status");
-    select.setAttribute("aria-describedby", detail.id);
+    select.setAttribute("aria-describedby", detail.id + " " + summary.id);
     for (const entry of plugins) {
       const status = entry.alreadyInstalled ? " · Installed" : !entry.installable ? " · Unavailable" : "";
-      const option = new Option((entry.displayName || entry.name) + status, entry.name);
+      const option = new Option([entry.displayName || entry.name, pluginFormat(entry)].filter(Boolean).join(" · ") + status, entry.name);
       option.disabled = entry.alreadyInstalled || !entry.installable;
       select.add(option);
     }
     select.onchange = () => {
-      detail.textContent = plugins.find(entry => entry.name === select.value)?.description ?? "";
+      const entry = plugins.find(entry => entry.name === select.value);
+      detail.textContent = entry?.description ?? "";
+      summary.textContent = entry ? pluginImportSummary(entry) : "";
     };
     if (!plugins.some(entry => entry.installable && !entry.alreadyInstalled)) detail.textContent = "No new plugins available.";
     modal("Choose a plugin", "Install plugin", choice => install({ source, pluginName: choice.get("pluginName") }),
-      [picker, detail], marketplace.name);
+      [picker, detail, summary], marketplace.displayName || marketplace.name);
     select.focus();
     return false;
-  }, fields, "Enter owner/repository, an HTTPS URL or an absolute folder path. New plugins start disabled.");
+  }, fields, "Install Penguin, Claude Code or OpenAI / Codex plugins from a repository or local folder. New plugins start disabled.");
 }
 
 const permissionNames = {
@@ -7322,7 +7419,10 @@ function renderPlugins() {
       const meta = el("p", [plugin.author?.name, pluginOrigin(plugin.installOrigin)].filter(Boolean).join(" · "), "plugin-meta");
       pluginLink(meta, "Homepage", plugin.homepage);
       pluginLink(meta, "Repository", plugin.repository);
-      details.append(meta, pluginPills(plugin, [plugin.enabled && !plugin.error && "Plugin loaded", plugin.format === "claude-code" && "Claude Code"]));
+      details.append(meta, pluginPills(plugin, [plugin.enabled && !plugin.error && "Plugin loaded", pluginFormat(plugin)]));
+      if (plugin.format === "openai" && !plugin.skills?.length && !plugin.mcpServers?.length) {
+        details.append(el("p", "No supported skills or MCP servers were found.", "plugin-issue"));
+      }
       if (plugin.ignored?.length) {
         const ignored = el("details", undefined, "plugin-ignored");
         ignored.append(el("summary", `Ignored (${plugin.ignored.length})`));
@@ -7396,16 +7496,18 @@ async function loadPluginView(view) {
 function renderPluginCatalog() {
   if (!pluginCatalog) return;
   const category = $("plugin-catalog-category").value;
+  const format = $("plugin-catalog-format").value;
   const query = $("plugin-catalog-search").value.trim().toLowerCase();
-  const entries = pluginCatalog.entries.filter(entry => (!category || entry.category === category) &&
-    [entry.id, entry.name, entry.description, entry.provider.name, ...(entry.highlights ?? [])].join(" ").toLowerCase().includes(query));
+  const entries = pluginCatalog.entries.filter(entry => (!category || entry.category === category) && (!format || entry.format === format) &&
+    [entry.id, entry.name, entry.description, entry.provider.name, pluginFormat(entry), ...(entry.highlights ?? [])].join(" ").toLowerCase().includes(query));
   $("plugin-catalog-status").textContent = entries.length
     ? `${entries.length} plugin${entries.length === 1 ? "" : "s"}` : "No matching plugins.";
   $("plugin-catalog-status").dataset.state = entries.length ? "" : "empty";
   $("plugin-catalog-list").replaceChildren(...(entries.length ? entries.map(entry => pluginCard(entry, true)) : [
-    statePanel("empty", "No matching plugins", "Try a different search or category.", "Clear filters", () => {
+    statePanel("empty", "No matching plugins", "Try a different search, format or category.", "Clear filters", () => {
       $("plugin-catalog-search").value = "";
       $("plugin-catalog-category").value = "";
+      $("plugin-catalog-format").value = "";
       renderPluginCatalog();
     }),
   ]));
@@ -7421,7 +7523,7 @@ function pluginCard(entry, catalog) {
   title.append(el("p", catalog ? `${entry.provider.name} · ${entry.provider.type}` : `v${entry.version}`, "muted"));
   header.append(pluginLogo(catalog ? entry.logoUrl : entry.iconUrl), title);
   const installed = catalog ? entry.installationStatus !== "not-installed" : entry.alreadyInstalled;
-  const labels = catalog ? [entry.featured && "Featured", entry.license,
+  const labels = catalog ? [pluginFormat(entry), entry.featured && "Featured", entry.license,
     installed && (entry.installationStatus === "enabled" ? "Enabled" : "Installed")] : [entry.scope, entry.marketplace];
   card.append(header, pluginPills(entry, labels));
   if (entry.description) card.append(el("p", entry.description));
@@ -9044,7 +9146,7 @@ function renderSettingsDanger() {
         await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
         await renderAppearance.themes.reset();
         await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
-        await saveRuntimeSettings("agent", { autonomy: 50, communication: "adaptive", alwaysPlan: false, planComplex: true, clarifyEarly: true,
+        await saveRuntimeSettings("agent", { autonomy: 50, maxConcurrentDelegates: 4, communication: "adaptive", alwaysPlan: false, planComplex: true, clarifyEarly: true,
           implementAfterConfirmation: true, confirmApproach: true, promptMode: "standard", customInstructions: "", workflowInstructions: "" }, { quiet: true });
         // The instructions draft goes with the reset. Other pages are not reset and keep theirs.
         restoreRuntimeForm("prompt-settings")();
@@ -9069,7 +9171,7 @@ $("copy-settings").onclick = async () => {
     version, appearance,
     defaults: pick(defaults, ["enterToSend", "duringRunMode", "queueAfterRun", "autoContinue"]),
     run: pick(preferences.defaults, ["model", "maxTurns", "permissionPreset"]),
-    agent: pick(runtimeSettings?.agent, ["autonomy", "communication", "alwaysPlan", "planComplex", "clarifyEarly", "implementAfterConfirmation", "confirmApproach", "promptMode"]),
+    agent: pick(runtimeSettings?.agent, ["autonomy", "maxConcurrentDelegates", "communication", "alwaysPlan", "planComplex", "clarifyEarly", "implementAfterConfirmation", "confirmApproach", "promptMode"]),
     models: profiles().map(profile => ({ provider: profile.label, protocol: profile.protocol, models: profile.models })),
   };
   try {
@@ -10770,7 +10872,8 @@ $("prompt-settings").elements.promptMode.onchange = describeAgentSettings;
 const agentFields = () => {
   const fields = $("agent-settings").elements;
   return {
-    autonomy: Number(fields.autonomy.value), communication: fields.communication.value,
+    autonomy: Number(fields.autonomy.value), maxConcurrentDelegates: Number(fields.maxConcurrentDelegates.value),
+    communication: fields.communication.value,
     alwaysPlan: fields.alwaysPlan.checked, planComplex: fields.planComplex.checked,
     clarifyEarly: fields.clarifyEarly.checked, implementAfterConfirmation: fields.implementAfterConfirmation.checked,
     confirmApproach: fields.confirmApproach.checked,
@@ -10851,6 +10954,7 @@ for (const view of ["installed", "catalog", "claude"]) {
 }
 $("plugin-catalog-search").oninput = renderPluginCatalog;
 $("plugin-catalog-category").onchange = renderPluginCatalog;
+$("plugin-catalog-format").onchange = renderPluginCatalog;
 $("refresh-claude-plugins").onclick = () => loadPluginView("claude");
 $("add-mcp").onclick = () => mcpDialog();
 $("mcp-configured-tab").onclick = () => showMcpCatalog(false);

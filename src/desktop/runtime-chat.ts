@@ -7,6 +7,8 @@ import type { ToolApprovalRequest, ResponseMetadata } from "../core/loop.js";
 import type { AgentRuntime, RuntimeInteraction, InteractionResponse, RuntimeConfiguration, RuntimeMcpHttpServer, RuntimeOrchestratorMcp,
   RuntimePolicy, RuntimeSelection } from "../runtime/agent.js";
 import type { RunOrchestrator } from "./orchestrator.js";
+import { externalAgentPreferences } from "../runtime/prompt.js";
+import type { AgentSettings } from "../runtime/settings.js";
 import { chatMessage, segmentMessage, turnIdFor } from "./chat.js";
 import { historyToolDisplay, runtimeActivityDisplay, storedActivities, storedToolDisplay, type RuntimeActivityDetails,
   type SubagentDisplay, type ToolDisplay, type ToolDisplayStatus } from "../core/tool-display.js";
@@ -61,6 +63,8 @@ function timeOf(value: unknown): number | undefined {
 export async function runRuntimeChat(options: {
   native?: MainOptions;
   skills?: Array<{ name: string; instructions: string }>;
+  /** Saved Agent settings. Vendor runtimes receive only the structured behavior part. */
+  agentSettings?: AgentSettings;
   messageAttachments: SourceReference[];
   interact(request: RuntimeInteraction): Promise<InteractionResponse>;
   runtime: AgentRuntime; policy: RuntimePolicy; signal: AbortSignal; workspace: string; penguinHome: string;
@@ -393,6 +397,7 @@ export async function runRuntimeChat(options: {
   });
   const result = await options.runtime.run({
     native: options.native, skills: options.skills,
+    ...(!local && options.agentSettings ? { preferences: externalAgentPreferences(options.agentSettings) } : {}),
     ...(delegation ? { orchestrator: options.orchestrator!.turn,
       ...(options.orchestratorMcp ? { orchestratorMcp: options.orchestratorMcp } : {}) } : {}),
     previousTurnId: uncertain && typeof prior?.vendorTurnId === "string" ? prior.vendorTurnId : undefined,

@@ -128,3 +128,39 @@ test("OAuth refuses insecure endpoints and non-loopback cleartext", async () => 
     authorizationServer: "https://example.com",
   }, { redirectUri: "http://127.0.0.1:1/callback" }), /pre-registered client/);
 });
+
+/** A fetch that answers each listed URL with JSON and everything else with 404 (the MCP endpoint with a bare 401). */
+function metadataFetch(documents, seen = []) {
+  return async (url, options = {}) => {
+    if (options.method === "POST") return new Response(null, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+    seen.push(String(url));
+    return documents[url] ? Response.json(documents[url]) : new Response("{}", { status: 404 });
+  };
+}
+
+test("without a metadata header the endpoint's own well-known path is tried before the origin", async () => {
+  const origin = "https://mcp.example.com";
+  const scoped = `${origin}/.well-known/oauth-protected-resource/team/mcp`;
+  const document = { resource: `${origin}/team/mcp`, authorization_servers: ["https://auth.example.com"] };
+  assert.equal((await probeMcpAuthorization(metadataFetch({ [scoped]: document }), `${origin}/team/mcp`)).metadataUrl, scoped);
+  const seen = [];
+  assert.equal((await probeMcpAuthorization(metadataFetch({}, seen), `${origin}/team/mcp/`)).metadataUrl,
+    `${origin}/.well-known/oauth-protected-resource`);
+  assert.deepEqual(seen, [scoped]);
+});
+
+test("authorization servers with a path are discovered in the specified order", async () => {
+  const resource = "https://mcp.example.com/.well-known/oauth-protected-resource";
+  const endpoints = { authorization_endpoint: "https://auth.example.com/a", token_endpoint: "https://auth.example.com/t" };
+  const seen = [];
+  const metadata = await discoverOAuth(metadataFetch({
+    [resource]: { authorization_servers: ["https://auth.example.com/tenant1"] },
+    "https://auth.example.com/tenant1/.well-known/openid-configuration": endpoints,
+  }, seen), resource);
+  assert.equal(metadata.tokenEndpoint, endpoints.token_endpoint);
+  assert.deepEqual(seen.slice(1), [
+    "https://auth.example.com/.well-known/oauth-authorization-server/tenant1",
+    "https://auth.example.com/.well-known/openid-configuration/tenant1",
+    "https://auth.example.com/tenant1/.well-known/openid-configuration",
+  ]);
+});

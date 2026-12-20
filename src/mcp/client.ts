@@ -1,6 +1,6 @@
 import { redactSecretsInString } from "../sessions/index.js";
 import { eligibleResource, resourceHandle, resourceResult, resourceSpec, RESOURCE_TOOL } from "./resources.js";
-import { mcpCredentialHeader } from "./index.js";
+import { MCP_PROTOCOL_VERSION, mcpCredentialHeader, SUPPORTED_MCP_PROTOCOL_VERSIONS } from "./index.js";
 import { isLoopbackHostname } from "../util/loopback.js";
 // PENGUIN: dependency-free MCP client for stdio and Streamable HTTP servers.
 // Protocol: JSON-RPC 2.0, MCP 2025-06-18. Stdio uses one JSON object per line.
@@ -15,8 +15,6 @@ import { requestSignal } from "../llm/stream.js";
 
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_HTTP_BODY_BYTES = 8 * 1024 * 1024;
-// Sent as the preferred version; a server may negotiate down in initialize.
-const PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RESOURCE_PAGES = 4;
 const MAX_RESOURCE_RESULTS = 100;
@@ -96,6 +94,8 @@ abstract class BaseMcpClient implements McpClient {
   protected pending = new Map<RpcId, Pending>();
   protected tools: ToolSpec[] = [];
   protected initialized = false;
+  /** Negotiated in initialize; HTTP requests repeat it from then on. */
+  protected protocolVersion?: string;
   private supportsResources = false;
   private supportsTools = true;
   private revision = 0;
@@ -131,7 +131,7 @@ abstract class BaseMcpClient implements McpClient {
     if (this.initialized) return;
     try {
       const result = await this.sendRequest("initialize", {
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
         clientInfo: { name: "code-penguin", version: this.clientVersion },
       });
@@ -139,6 +139,11 @@ abstract class BaseMcpClient implements McpClient {
       if (!info || typeof info.protocolVersion !== "string") {
         throw new McpProtocolError(`MCP server "${this.serverName}" returned an invalid initialize result`);
       }
+      if (!SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(info.protocolVersion)) {
+        throw new McpProtocolError(`MCP server "${this.serverName}" uses unsupported protocol version ` +
+          `${info.protocolVersion.slice(0, 40)}; supported: ${SUPPORTED_MCP_PROTOCOL_VERSIONS.join(", ")}`);
+      }
+      this.protocolVersion = info.protocolVersion;
       this.supportsResources = Boolean(asRecord(asRecord(info.capabilities)?.resources));
       this.supportsTools = !this.supportsResources || Boolean(asRecord(asRecord(info.capabilities)?.tools));
       await this.sendNotification("notifications/initialized");
@@ -567,6 +572,7 @@ export class HttpMcpClient extends BaseMcpClient {
       headers[name] = value;
     }
     if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
+    if (this.protocolVersion) headers["MCP-Protocol-Version"] = this.protocolVersion;
     let response: Response;
     try {
       response = await fetch(this.server.url as string, {
@@ -594,6 +600,7 @@ export class HttpMcpClient extends BaseMcpClient {
       if (response.status === 401) detail = " — check the configured credential";
       else if (response.status === 403) detail = " — access forbidden";
       else if (response.status === 404) detail = " — endpoint not found";
+      else if (response.status === 405) detail = " — the endpoint does not accept Streamable HTTP (legacy SSE servers are not supported)";
       else if (response.status >= 500) detail = " — server error";
       throw new McpProtocolError(`MCP HTTP server "${this.serverName}" returned ${response.status}${detail}`);
     }
@@ -697,6 +704,12 @@ export async function createMcpClient(
   if (!options?.sandbox) throw new McpProtocolError("MCP execution requires an explicit sandbox context.");
   if (!options.sandbox.permitsExternalMcp()) {
     throw new McpProtocolError("MCP is disabled by the sandbox policy.");
+  }
+  // Saved or hand-written definitions can carry other transports; never guess one.
+  if (server.transport !== "stdio" && server.transport !== "http") {
+    const transport = String(server.transport).slice(0, 40);
+    throw new McpProtocolError(`MCP server "${server.name}" uses the unsupported transport "${transport}"` +
+      (transport === "sse" ? "; legacy SSE servers need a Streamable HTTP endpoint" : "; use stdio or http"));
   }
   const client =
     server.transport === "stdio"

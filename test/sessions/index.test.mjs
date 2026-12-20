@@ -589,9 +589,22 @@ const filler = (seed, bytes) => {
   return unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
 };
 
-test("over the session size limit, older reasoning is pruned first and the active turn keeps its reasoning", async () => {
+/** Use up every history segment with one small event each, so the per-file limits are final. */
+async function fillHistory(session) {
+  const folder = session.filePath.replace(/\.jsonl$/, ".history");
+  await fs.mkdir(folder);
+  const line = JSON.stringify({ type: "system", role: "system", content: "archived", timestamp: "2026-01-01T00:00:00.000Z" }) + "\n";
+  const segments = Array.from({ length: 16 }, (_, index) => ({
+    file: `${String(index + 1).padStart(6, "0")}-00000000000${index.toString(16)}.jsonl`, events: 1, bytes: Buffer.byteLength(line) }));
+  for (const { file } of segments) await fs.writeFile(path.join(folder, file), line);
+  const header = JSON.parse((await fs.readFile(session.filePath, "utf8")).split("\n")[0]);
+  await fs.writeFile(session.filePath, JSON.stringify({ ...header, history: { segments } }) + "\n");
+}
+
+test("over the session size limit with no history left, older reasoning is pruned first and the active turn keeps its reasoning", async () => {
   const home = tmpDir();
   const session = await makeSession(home, tmpDir());
+  await fillHistory(session);
   // About 24.5 MiB of older reasoning in one batch write.
   await writeSessionEvents(session, () => Array.from({ length: 420 }, (_, index) => ({
     type: "assistant", role: "assistant", content: `answer ${index}`, reasoning: filler(index, 60 * 1024), timestamp: new Date().toISOString(),
@@ -615,9 +628,10 @@ test("over the session size limit, older reasoning is pruned first and the activ
   assert.ok(size <= 25 * 1024 * 1024);
 });
 
-test("the new events' reasoning is pruned only when older events cannot free enough room", async () => {
+test("with no history left, the new events' reasoning is pruned only when older events cannot free enough room", async () => {
   const home = tmpDir();
   const session = await makeSession(home, tmpDir());
+  await fillHistory(session);
   // Older answers without reasoning fill the session almost to the limit.
   await writeSessionEvents(session, () => Array.from({ length: 405 }, (_, index) => ({
     type: "assistant", role: "assistant", content: filler(index, 63 * 1024), timestamp: new Date().toISOString(),
@@ -639,6 +653,7 @@ test("redactSecretsInString redacts JSON-quoted keys cleanly and short reasoning
 
   const home = tmpDir();
   const session = await makeSession(home, tmpDir());
+  await fillHistory(session);
   // Leading event has tiny reasoning shorter than OMITTED_REASONING; second event has big reasoning.
   await writeSessionEvents(session, () => [
     { type: "assistant", role: "assistant", content: "tiny", reasoning: "ok", timestamp: new Date().toISOString() },

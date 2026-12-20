@@ -9,6 +9,15 @@ import { isLoopbackHostname } from "../util/loopback.js";
 
 export { isLoopbackHostname };
 
+const VENDOR_KEYS = [["api.openai.com", "OPENAI_API_KEY"], ["api.deepseek.com", "DEEPSEEK_API_KEY"], ["api.anthropic.com", "ANTHROPIC_API_KEY"]] as const;
+
+/** The vendor key variable that belongs to a first-party API host; undefined for gateways and local servers. */
+export function vendorKeyName(baseUrl: string): typeof VENDOR_KEYS[number][1] | undefined {
+  let host: string;
+  try { host = new URL(baseUrl).hostname.replace(/\.$/, ""); } catch { return undefined; }
+  return VENDOR_KEYS.find(([domain]) => host === domain)?.[1];
+}
+
 /** Throws a ConfigError unless `value` is an acceptable provider endpoint. */
 export function assertProviderEndpoint(value: string): URL {
   let url: URL;

@@ -24,6 +24,7 @@ import {
   readUserSettings,
   readProjectSettings,
   saveUserConfig,
+  withUserConfigLock,
   setConfigValue,
   untrustedProjectSettings,
   type PenguinConfig,
@@ -1641,16 +1642,18 @@ async function configCommand(ctx: Ctx): Promise<number> {
     const raw = ctx.args.join(" ").trim();
     if (!key || raw === "") throw new Error("config set requires <key> <value>");
     assertSafeConfigPath(key);
-    const updated = setConfigValue(await readUserSettings(ctx.penguinHome), key, parseConfigValue(raw));
-    // Re-run layered loading with the edited object as the final override to
-    // reuse the same validation rules as normal startup.
-    await loadConfig({
-      workspace: ctx.workspace,
-      penguinHome: ctx.penguinHome,
-      overrides: updated,
-      env: ctx.env,
+    const savedTo = await withUserConfigLock(ctx.penguinHome, async () => {
+      const updated = setConfigValue(await readUserSettings(ctx.penguinHome), key, parseConfigValue(raw));
+      // Re-run layered loading with the edited object as the final override to
+      // reuse the same validation rules as normal startup.
+      await loadConfig({
+        workspace: ctx.workspace,
+        penguinHome: ctx.penguinHome,
+        overrides: updated,
+        env: ctx.env,
+      });
+      return saveUserConfig(ctx.penguinHome, updated);
     });
-    const savedTo = await saveUserConfig(ctx.penguinHome, updated);
     line(ctx.stdout, `${key} updated in ${savedTo}`);
     return 0;
   }

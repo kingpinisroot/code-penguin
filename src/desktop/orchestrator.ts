@@ -34,7 +34,8 @@ import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeEvent
   RuntimeModel, RuntimeOrchestrator, RuntimePolicy, RuntimeSelection, RuntimeId,
   RuntimeToolset } from "../runtime/agent.js";
 import { EXTERNAL_RUNTIME_IDS } from "../runtime/agent.js";
-import { isDesktopTool, isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, orchestratorInstructions, ORCHESTRATOR_MCP_NAME,
+import { externalAgentPreferences } from "../runtime/prompt.js";
+import { isDesktopTool, isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, MAX_QUEUED_DELEGATES, orchestratorInstructions, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS } from "../runtime/orchestrator-tools.js";
 import { redactEvent, redactSecretsInString, redactStreamingReasoning } from "../sessions/index.js";
 import { PermissionEngine } from "../permissions/engine.js";
@@ -161,6 +162,8 @@ export interface OrchestratorOptions {
    */
   sharedMcp?(runtime: AgentRuntime, signal: AbortSignal): Promise<{ servers: RuntimeMcpHttpServer[]; secrets: string[];
     cleanup?(): Promise<void> }>;
+  /** The lead run's saved settings, for delegates of an external lead (a native lead passes its own). */
+  context?: Pick<HostToolParent, "agentSettings" | "projectContext" | "penguinHome">;
   /** Penguin delegate security when the lead is an external runtime. */
   nativeSecurity?(): Promise<NativeChildSecurity>;
   /** Test hook: the Penguin helper runner. */
@@ -168,6 +171,8 @@ export interface OrchestratorOptions {
   /** Where lifecycle events go when a call does not name a sink (see bindEvents). */
   emit?: DelegateEmitter;
   catalogTimeoutMs?: number;
+  /** Delegated tasks (Penguin and external together) that may run at once, 1 to MAX_CONCURRENT_DELEGATES (default). */
+  maxConcurrent?: number;
   /** Values redacted from delegate output, events and transcripts (for example the run's MCP token). */
   secrets?: readonly string[];
 }
@@ -202,6 +207,10 @@ export interface RunOrchestrator {
   readonly policy: RuntimePolicy;
   /** Delegated tasks currently running. */
   readonly running: number;
+  /** Delegated tasks waiting for a free slot. */
+  readonly queued: number;
+  /** Delegated tasks that may run at once in this run. */
+  readonly maxConcurrent: number;
   capabilities(args: Record<string, unknown>): Promise<Record<string, unknown>>;
   delegate(args: Record<string, unknown>, context?: DelegateContext): Promise<DelegateResult>;
   /** Default event sink for calls that do not name one (MCP and Codex calls). */
@@ -436,7 +445,31 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
   const closer = new AbortController();
   const catalogs = new Map<ExternalRuntimeId, Promise<RuntimeModel[]>>();
   let sink: DelegateEmitter | undefined = options.emit;
+  const maxConcurrent = Math.max(1, Math.min(MAX_CONCURRENT_DELEGATES, Math.floor(options.maxConcurrent ?? MAX_CONCURRENT_DELEGATES)));
   let running = 0;
+  const waiting: Array<() => void> = [];
+  /** Take a slot, first come first served. Rejects when `signal` aborts first, leaving no trace in the queue. */
+  async function acquireSlot(signal: AbortSignal): Promise<void> {
+    if (running < maxConcurrent) { running += 1; return; }
+    if (waiting.length >= MAX_QUEUED_DELEGATES) {
+      throw new Error(`${maxConcurrent} delegated tasks are running and ${MAX_QUEUED_DELEGATES} are waiting. Wait for one to finish, then delegate again.`);
+    }
+    await new Promise<void>((resolve, reject) => {
+      const grant = () => { signal.removeEventListener("abort", cancel); resolve(); };
+      const cancel = () => {
+        waiting.splice(waiting.indexOf(grant), 1);
+        reject(new Error("The delegated task was stopped before it started."));
+      };
+      waiting.push(grant);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
+  /** Hand the slot straight to the next waiting task, so a later call cannot overtake it. */
+  function releaseSlot() {
+    const next = waiting.shift();
+    if (next) next();
+    else running -= 1;
+  }
   const baseSecrets = (options.secrets ?? []).filter(Boolean);
 
   const runtimeLabel = (runtime: RuntimeId) => options.runtimes[runtime as ExternalRuntimeId]?.label ?? RUNTIME_LABELS[runtime];
@@ -512,7 +545,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     return {
       current: { runtime: options.parent.runtime, ...(options.parent.provider ? { provider: options.parent.provider } : {}),
         ...(options.parent.model ? { model: options.parent.model } : {}) },
-      policy: options.policy, maxConcurrent: MAX_CONCURRENT_DELEGATES,
+      policy: options.policy, maxConcurrent,
       ...(search ? { search } : {}),
       targets,
     };
@@ -734,8 +767,8 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const loopOptions: SubagentLoopOptions = {
       workspace: options.workspace, provider, model,
       ...(reasoning ? { reasoning } : sameAsParent && parent?.reasoning ? { reasoning: parent.reasoning } : {}),
-      sources: parent?.sources, memoryDirectory: parent?.memoryDirectory, agentSettings: parent?.agentSettings,
-      projectContext: parent?.projectContext, penguinHome: parent?.penguinHome, temperature: parent?.temperature,
+      sources: parent?.sources, memoryDirectory: parent?.memoryDirectory, agentSettings: (parent ?? options.context)?.agentSettings,
+      projectContext: (parent ?? options.context)?.projectContext, penguinHome: (parent ?? options.context)?.penguinHome, temperature: parent?.temperature,
       ...(sameAsParent && parent?.maxTokens !== undefined ? { maxTokens: parent.maxTokens } : {}),
       permissionMode: security.permissionMode, permissionEngine: security.permissionEngine, sandboxManager: security.sandboxManager,
       hookManager: security.hookManager, memoryManager: security.memoryManager, allowedTools: parent?.allowedTools,
@@ -782,6 +815,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     const terminal = await runtime.run({
       cwd: options.workspace, threadId: undefined, policy: options.policy, selection,
       prompt: args.task, attachments: [],
+      ...(options.context?.agentSettings ? { preferences: externalAgentPreferences(options.context.agentSettings) } : {}),
       mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),
       // Depth one: the delegate gets no delegation tools of its own.
       orchestratorMcp: undefined, orchestrator: undefined,
@@ -824,12 +858,16 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     if (insideDelegate()) throw new Error("Delegated tasks cannot delegate further.");
     if (closer.signal.aborted || options.signal.aborted || context.native?.signal?.aborted) throw new Error("The run has stopped.");
     const args = parseDelegateArgs(raw);
-    if (running >= MAX_CONCURRENT_DELEGATES) {
-      throw new Error(`At most ${MAX_CONCURRENT_DELEGATES} delegated tasks can run at once. Wait for one to finish, then delegate again.`);
-    }
-    running += 1;
     const links = linkedSignal([options.signal, closer.signal, context.signal, context.native?.signal]);
     try {
+      links.signal.throwIfAborted();
+      await acquireSlot(links.signal);
+    } catch (error) {
+      links.dispose();
+      throw error;
+    }
+    try {
+      links.signal.throwIfAborted();
       const resolved = await resolveTarget(args);
       links.signal.throwIfAborted();
       const subagentId = `delegate-${randomUUID()}`;
@@ -884,7 +922,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
         provider: identity.provider, output, ...(error ? { error } : {}), toolsUsed: execution.toolsUsed,
         durationMs: finished - started, ...(execution.turns !== undefined ? { turns: execution.turns } : {}) };
     } finally {
-      running -= 1;
+      releaseSlot();
       links.dispose();
     }
   }
@@ -893,6 +931,8 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
   const orchestrator: RunOrchestrator = {
     policy: options.policy,
     get running() { return running; },
+    get queued() { return waiting.length; },
+    maxConcurrent,
     capabilities,
     delegate,
     bindEvents(emit) { sink = emit; },

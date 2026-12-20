@@ -99,3 +99,54 @@ test("--repo-map is a boolean flag that never swallows the prompt", async () => 
   assert.equal(parseArgs(["run", "--repo-map=2048", "x"]).flags["repo-map"], "2048");
   assert.equal(parseArgs(["run", "--no-repo-map", "x"]).flags["no-repo-map"], true);
 });
+
+test("a rewrite that keeps size and mtime is still noticed", async (t) => {
+  const root = await fixture();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const cache = new RepoMapCache();
+  const file = path.join(root, "src/a.ts");
+  const stamp = new Date("2026-01-01T00:00:00Z");
+  await fs.writeFile(file, "export function beforeName() {}\n");
+  await fs.utimes(file, stamp, stamp);
+  assert.match((await buildRepoMap({ workspace: root, cache })).text, /beforeName/);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await fs.writeFile(file, "export function after_Name() {}\n");
+  await fs.utimes(file, stamp, stamp);
+  const next = await buildRepoMap({ workspace: root, cache });
+  assert.match(next.text, /after_Name/);
+  assert.doesNotMatch(next.text, /beforeName/);
+});
+
+test("the file limit state is part of the cache key", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "penguin-repomap-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const cache = new RepoMapCache();
+  await fs.writeFile(path.join(root, "a.ts"), "export function one() {}\n");
+  assert.equal((await buildRepoMap({ workspace: root, cache, maxFiles: 1 })).truncated, false);
+  await fs.writeFile(path.join(root, "b.ts"), "export function two() {}\n");
+  assert.equal((await buildRepoMap({ workspace: root, cache, maxFiles: 1 })).truncated, true);
+});
+
+test("the cache is bounded, keeps recent workspaces, and invalidates one workspace through a symlink", async (t) => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "penguin-repomap-")));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const cache = new RepoMapCache();
+  const roots = [];
+  for (let index = 0; index < 6; index++) {
+    const root = path.join(base, `w${index}`);
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, "a.ts"), `export function name${index}() {}\n`);
+    roots.push(root);
+    await buildRepoMap({ workspace: root, cache });
+  }
+  assert.equal(cache.files.size, 4);
+  assert.equal(cache.files.has(roots[0]), false);
+  const link = path.join(base, "link");
+  await fs.symlink(roots[5], link);
+  cache.invalidate(link, [path.join(link, "a.ts")]);
+  assert.equal(cache.files.get(roots[5]).size, 0);
+  assert.equal((await buildRepoMap({ workspace: roots[5], cache })).cached, false);
+  assert.equal((await buildRepoMap({ workspace: roots[4], cache })).cached, true);
+  for (let index = 0; index < 20; index++) await buildRepoMap({ workspace: roots[5], cache, tokenBudget: 100 + index });
+  assert.equal(cache.renders.size, 16);
+});

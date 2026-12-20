@@ -1411,7 +1411,9 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     assert.equal(await evaluate("liveDividers.at(-1)"), 2);
     const handoff = JSON.parse((await readFile(join(workspace, "handoffs.jsonl"), "utf8")).trim());
     assert.equal(handoff.acp, true);
-    assert.deepEqual(handoff.input.slice(1), [{ type: "text", text: ORCHESTRATOR_HINT }]);
+    assert.equal(handoff.input.length, 3);
+    assert.match(handoff.input[1].text, /^User preferences from Code Penguin settings\.[\s\S]*Autonomy 50\/100/);
+    assert.deepEqual(handoff.input[2], { type: "text", text: ORCHESTRATOR_HINT });
     assert.match(handoff.input[0].text, /keep the original title/);
     assert.match(handoff.input[0].text, /--- User message ---[\s\S]*Answer in the same turn/);
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
@@ -2642,7 +2644,7 @@ test("structured Markdown without a Markdown fence stays an ordinary message aft
       await save("user", "Show document");
       await save("assistant", text);
     }
-    await save("user", "Run tool");
+    await save("user", "```bash\necho hello\n```");
     await save("assistant", "Checking **now**.", { tool_calls: [{ id: "rust", name: "bash", args: { command: "example" } }] });
     await save("tool", JSON.stringify({ exitCode: 0, stdout: rust }), { tool_call_id: "rust" });
     await save("assistant", "Done.");
@@ -2659,6 +2661,15 @@ test("structured Markdown without a Markdown fence stays an ordinary message aft
       !turn.querySelector(".message-actions .save-artifact") && turn.querySelector('.message-actions [aria-label="Copy message"]'))`));
     assert.ok(await evaluate(`document.querySelector(".assistant-response > .markdown hr") &&
       document.querySelector(".assistant-response > .markdown a[href]")`));
+    const layout = await evaluate(`(() => {
+      const block = document.querySelector(".message.user .standalone-code .code-block");
+      const turn = block.closest(".chat-turn");
+      return { width: block.clientWidth, available: turn.clientWidth,
+        overflow: block.scrollWidth - block.clientWidth, header: block.querySelector(".code-head").offsetHeight };
+    })()`);
+    assert.ok(layout.width >= Math.min(650, layout.available * 0.91) - 4, JSON.stringify(layout));
+    assert.ok(layout.width <= layout.available && layout.overflow <= 1, JSON.stringify(layout));
+    if (width === 1100) assert.ok(layout.header < 60, JSON.stringify(layout));
     for (const container of [".assistant-response > .markdown", ".tool-output .standalone-code"]) {
       assert.ok(await evaluate(`(() => {
         const block = document.querySelector("${container} .code-block");
@@ -2858,6 +2869,9 @@ test("queued guidance cancels, delivers and restores the same turns after reload
   });
   await evaluate('q(".session").click()');
   await until('q(".session-row[aria-current]") && !q("#runtime").disabled');
+  // The runtime picker is available before the session's model settings finish loading.
+  await evaluate('q("#prompt").value="Look around"; q("#prompt").dispatchEvent(new Event("input", { bubbles: true }))');
+  await until('!q("#send").disabled');
   await evaluate('window.submit = text => {q("#prompt").value=text; q("#composer").requestSubmit()}; submit("Look around")');
   await waitFor(() => requests > 0, "first provider request");
   await until('q("#response-announcement[role=status]").textContent === "Response started"');
@@ -3992,6 +4006,12 @@ test("Plugins catalog filters by category and search and installs EGM by catalog
   const { evaluate, until, send } = await pluginPage(t);
   await evaluate('q("#plugins-catalog-tab").click()');
   await until(`loaded('#plugins-catalog img[src="/plugin-logos/egm.svg"]')`);
+  await evaluate('window.filterFormat = format => { const field = q("#plugin-catalog-format"); field.value = format; field.dispatchEvent(new Event("change")); }; filterFormat("openai")');
+  assert.ok(await evaluate('q("#plugin-catalog-list").textContent.includes("Build Web Apps")'));
+  assert.ok(await evaluate('[...q("#plugin-catalog-list").children].every(card => card.textContent.includes("OpenAI / Codex"))'));
+  await evaluate('filterFormat("claude-code")');
+  assert.ok(await evaluate('!q("#plugin-catalog-list").textContent.includes("Build Web Apps")'));
+  await evaluate('filterFormat("")');
   assert.equal(await evaluate('q("#plugins-catalog h3").textContent'), "Elephant-Goldfish Model");
   await evaluate(`window.category = id => {
     q("#plugin-catalog-category").value = id;
@@ -4088,6 +4108,26 @@ test("Plugins catalog rejects foreign icons and unsafe links and falls back on d
   await until(`document.querySelectorAll('#plugins-catalog svg.icon-svg use[href="#i-plugin"]').length === 3`);
   assert.equal(await evaluate('q("#plugins-catalog img")'), null);
   assert.equal(await evaluate('q("#plugins-catalog a").textContent'), "Documentation");
+});
+
+test("OpenAI plugin inspection explains skipped components and installs disabled", threadBrowser, async t => {
+  const { workspace, evaluate, until } = await pluginPage(t);
+  const folder = join(workspace, "codex-fixture");
+  await mkdir(join(folder, ".codex-plugin"), { recursive: true });
+  await mkdir(join(folder, "skills/check"), { recursive: true });
+  await writeFile(join(folder, ".codex-plugin/plugin.json"), JSON.stringify({
+    name: "codex-fixture", version: "1.0.0", skills: "./skills/", apps: "./.app.json",
+  }));
+  await writeFile(join(folder, "skills/check/SKILL.md"), "---\nname: check\ndescription: Check work\n---\nCheck the changes.");
+  await evaluate(`q("#install-plugin").click(); q("#dialog [name=path]").value = ${JSON.stringify(folder)};
+    q("#dialog [name=marketplace]").click(); q("#confirm").click()`);
+  await until('q("#dialog .plugin-import-summary") && !q("#confirm").disabled');
+  assert.match(await evaluate('q("#dialog-body").innerText'), /OpenAI \/ Codex[\s\S]*Register commands[\s\S]*ChatGPT apps/);
+  assert.deepEqual(await evaluate('installs'), []);
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && q("#plugin-list [data-plugin=codex-fixture]")');
+  assert.ok(await evaluate('pluginAction("Enable").disabled'));
+  assert.match(await evaluate('q("#plugin-list").innerText'), /OpenAI \/ Codex/);
 });
 
 test("Plugins local marketplace picker installs the selected plugin", threadBrowser, async t => {
@@ -5267,6 +5307,14 @@ test("Settings starts on Overview and deep links, modified scope, copy actions a
   assert.deepEqual(await evaluate(`[...document.querySelectorAll("#settings-categories [role=group] .settings-group")].map(node => node.textContent)`),
     ["General", "Intelligence", "Extensions", "Workspace", "System"]);
 
+  // Jumping between subsections should not flash an entire section as a search result.
+  await evaluate('q("[data-settings=workspace]").click()');
+  await until('q("[data-anchor=project-trust]")');
+  await evaluate('q("[data-anchor=project-trust]").click()');
+  await until('document.activeElement === q("[data-subsection=project-trust] h2")');
+  assert.equal(await evaluate('q("[data-subsection=project-trust]").classList.contains("setting-target")'), false);
+  await until('q("[data-anchor=project-trust]").getAttribute("aria-current") === "location"');
+
   // Deep links address a page, an anchor and an old section name.
   await evaluate('location.hash = "#settings/agent/autonomy"');
   await until('q("[data-settings=agent]").getAttribute("aria-current") === "true" && !q("[data-settings-panel=agent]").hidden');
@@ -5321,6 +5369,106 @@ test("Settings starts on Overview and deep links, modified scope, copy actions a
   assert.match(await evaluate('q("#setting-popover").textContent'), /Global scope/);
   assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".provenance-chain li")].map(node => node.textContent)`),
     ["Built-in default", "Configuration file", "Your profile"]);
+});
+
+test("Settings regressions: search icons stay apart, theme previews are styled, project instructions fill their row and autonomy saves", threadBrowser, async t => {
+  const { evaluate, until, send, url, reload } = await threadPage(t, create => create("Settings regressions"), {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  const api = desktopApi(url);
+  await evaluate('q("[data-view=settings]").click()');
+  await until('!q("#settings").hidden');
+  await until('q(".settings-search label svg").getBoundingClientRect().width > 0');
+
+  // The search and filter icons each stay inside their own control instead of stacking.
+  const icons = await evaluate(`(() => {
+    const box = selector => q(selector).getBoundingClientRect();
+    const overlap = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const input = box("#settings-search"), search = box(".settings-search label svg");
+    const filter = box("#settings-filter"), filterIcon = box("#settings-filter svg");
+    return { overlap: overlap(search, filterIcon),
+      searchInField: search.left >= input.left && search.right <= input.left + parseFloat(getComputedStyle(q("#settings-search")).paddingLeft),
+      filterInButton: filterIcon.left >= filter.left - 0.5 && filterIcon.right <= filter.right + 0.5 &&
+        filterIcon.top >= filter.top - 0.5 && filterIcon.bottom <= filter.bottom + 0.5 };
+  })()`);
+  assert.equal(icons.overlap, false, "search and filter icons overlap");
+  assert.ok(icons.searchInField, "the search icon sits in the field's leading padding");
+  assert.ok(icons.filterInButton, "the filter icon sits inside its button");
+
+  // Theme cards draw the sample scene with each theme's own colors.
+  await evaluate('q("[data-settings=interface]").click()');
+  await until('q("#theme-grid").querySelectorAll(".theme-card").length > 0');
+  const previews = await evaluate(`[...document.querySelectorAll("#theme-grid .theme-card")].map(card => {
+    const use = card.querySelector(".theme-card-use");
+    const scene = use.querySelector(".theme-scene");
+    const rail = scene.querySelector(".scene-rail").getBoundingClientRect();
+    const main = scene.querySelector(".scene-main").getBoundingClientRect();
+    const code = scene.querySelector(".scene-code");
+    const codeRect = code.getBoundingClientRect();
+    const bounds = scene.getBoundingClientRect();
+    const outer = use.getBoundingClientRect();
+    return { id: card.dataset.themeId, display: getComputedStyle(scene).display,
+      background: getComputedStyle(scene).backgroundColor,
+      railBackground: getComputedStyle(scene.querySelector(".scene-rail")).backgroundColor,
+      codeBackground: getComputedStyle(code).backgroundColor,
+      width: bounds.width, height: bounds.height,
+      fits: bounds.right <= outer.right + 1 && bounds.bottom <= outer.bottom + 1,
+      split: rail.width > 0 && main.width > 0 && rail.right <= main.left + 1,
+      codeInside: codeRect.width > 0 && codeRect.height > 0 && codeRect.right <= bounds.right + 1,
+      overflow: scene.scrollWidth - scene.clientWidth };
+  })`);
+  assert.ok(previews.length >= 2);
+  for (const preview of previews) {
+    assert.equal(preview.display, "grid", preview.id);
+    assert.ok(preview.width > 0 && preview.height > 0 && preview.fits, preview.id);
+    assert.ok(preview.split, preview.id);
+    assert.ok(preview.codeInside && preview.overflow <= 1, preview.id);
+    assert.notEqual(preview.codeBackground, "rgba(0, 0, 0, 0)", preview.id);
+    assert.notEqual(preview.railBackground, "rgba(0, 0, 0, 0)", preview.id);
+  }
+  assert.ok(new Set(previews.map(preview => preview.background)).size > 1, "themes paint different previews");
+
+  // Project instructions fill their row, wide or narrow.
+  await evaluate('q("[data-settings=workspace]").click()');
+  await until('!q("[data-settings-panel=workspace]").hidden && q("#project-behavior textarea").getClientRects().length > 0');
+  const instructionWidth = () => evaluate(`(() => {
+    const textarea = q("#project-behavior textarea").getBoundingClientRect();
+    const label = q('[data-setting-id="workspace.project-instructions"] > label').getBoundingClientRect();
+    const setting = q('[data-setting-id="workspace.project-instructions"]').getBoundingClientRect();
+    const fieldset = q("#project-behavior fieldset").getBoundingClientRect();
+    const form = q("#project-behavior").getBoundingClientRect();
+    return { textarea: textarea.width, label: label.width, setting: setting.width, fieldset: fieldset.width,
+      left: textarea.left - form.left, right: form.right - textarea.right };
+  })()`);
+  const wide = await instructionWidth();
+  assert.ok(wide.textarea > 0 && wide.label > 0 && wide.fieldset > 0);
+  assert.ok(Math.abs(wide.setting - wide.fieldset) <= 2, `wide setting fills its fieldset ${JSON.stringify(wide)}`);
+  assert.ok(Math.abs(wide.textarea - wide.label) <= 2, `wide instructions ${JSON.stringify(wide)}`);
+  assert.ok(wide.left >= -1 && wide.right >= -1, `wide instructions fit ${JSON.stringify(wide)}`);
+  await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 700, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => evaluate("innerWidth === 480"), "narrow settings");
+  const narrow = await instructionWidth();
+  assert.ok(Math.abs(narrow.setting - narrow.fieldset) <= 2, `narrow setting fills its fieldset ${JSON.stringify(narrow)}`);
+  assert.ok(Math.abs(narrow.textarea - narrow.label) <= 2, `narrow instructions ${JSON.stringify(narrow)}`);
+  assert.ok(narrow.left >= -1 && narrow.right >= -1, `narrow instructions fit ${JSON.stringify(narrow)}`);
+  await send("Emulation.clearDeviceMetricsOverride");
+  await waitFor(() => evaluate("innerWidth > 480"), "restored settings");
+
+  // Moving the autonomy slider saves the value, and a reload reads it back.
+  await evaluate('q("[data-settings=agent]").click()');
+  await until('!q("[data-settings-panel=agent]").hidden && !q("#agent-settings fieldset").disabled');
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = "85"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await until('q("#autonomy-value").textContent.startsWith("85")');
+  await waitFor(async () => (await api("/api/runtime/settings")).agent?.autonomy === 85, "saved autonomy");
+  await until('q("#settings-save-state").dataset.state === "saved"');
+  assert.ok(await evaluate('q("[data-setting-id=\\"agent.autonomy\\"]").hasAttribute("data-modified")'));
+  assert.ok(await evaluate('q("#autonomy-description").textContent.length > 0'));
+  await reload();
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=agent]").click()');
+  await until('!q("[data-settings-panel=agent]").hidden && !q("#agent-settings fieldset").disabled');
+  assert.equal(await evaluate('q("#autonomy").value'), "85");
+  await evaluate(`(() => { const field = q("#autonomy"); field.value = "50"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await waitFor(async () => (await api("/api/runtime/settings")).agent?.autonomy === 50, "restored autonomy");
 });
 
 test("Model Atelier keeps reasoning rows, filters disabled models, persists prices and routes fallbacks", threadBrowser, async t => {
@@ -8768,3 +8916,146 @@ test("a review finding opens its file and line in the workbench", threadBrowser,
   await writeFile(file, "changed\n");
   await until('q("#panel-diffs .wb-patch")?.textContent.includes("+changed") && !q("#panel-diffs .wb-target")');
 });
+
+test("chat view preserves the reading position across A to B and back", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const long = await create("Long chat");
+    for (let index = 0; index < 20; index++) {
+      await appendSessionEvent(long, { type: "user", role: "user", content: `Question ${index}` });
+      await appendSessionEvent(long, { type: "assistant", role: "assistant",
+        content: `Answer ${index}.\n\n` + "A paragraph of the conversation.\n\n".repeat(6) });
+    }
+    const short = await create("Short chat");
+    await appendSessionEvent(short, { type: "user", role: "user", content: "Only question" });
+    await appendSessionEvent(short, { type: "assistant", role: "assistant", content: "Only answer" });
+  });
+  const open = async title => {
+    await evaluate(`[...document.querySelectorAll("button.session")].find(node => node.querySelector("span").textContent === ${JSON.stringify(title)}).click()`);
+    await until(`q("#breadcrumb").textContent === ${JSON.stringify(title)}`);
+  };
+  await open("Long chat");
+  await until('document.querySelectorAll(".chat-turn").length >= 20');
+  const saved = await evaluate(`(() => {
+    const scroll = q("#scroll");
+    scroll.scrollTop = Math.round((scroll.scrollHeight - scroll.clientHeight) * 0.4);
+    scroll.dispatchEvent(new Event("scroll"));
+    return scroll.scrollTop;
+  })()`);
+  assert.ok(saved > 0, "the long chat scrolls");
+  await open("Short chat");
+  await open("Long chat");
+  await until('document.querySelectorAll(".chat-turn").length >= 20');
+  const restored = await evaluate('q("#scroll").scrollTop');
+  assert.ok(Math.abs(restored - saved) <= 4, `restored ${restored} from ${saved}`);
+  assert.ok(await evaluate(`(() => {
+    const scroll = q("#scroll");
+    return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 32;
+  })()`), "the restored view is not following the latest turn");
+});
+
+test("identical fenced blocks keep independent wrap and collapse state across a rebuild", threadBrowser, async t => {
+  const fence = "```js\n" + Array.from({ length: 14 }, (_, index) => `const same${index} = ${index};`).join("\n") + "\n```";
+  const { evaluate, until, reload } = await threadPage(t, async create => {
+    const session = await create("Repeated fences");
+    await appendSessionEvent(session, { type: "assistant", role: "assistant",
+      content: "First:\n\n" + fence + "\n\nSecond:\n\n" + fence });
+  });
+  const open = async () => {
+    await evaluate('q(".session").click()');
+    await until('document.querySelectorAll(".code-block").length === 2');
+  };
+  const states = () => evaluate(`[...document.querySelectorAll(".code-block")].map(block =>
+    [block.dataset.wrap, block.dataset.collapsed])`);
+  await open();
+  await evaluate(`(() => {
+    const blocks = [...document.querySelectorAll(".code-block")];
+    blocks[0].querySelector('[data-code-action="wrap"]').click();
+    blocks[0].querySelector('[data-code-action="collapse"]').click();
+  })()`);
+  assert.deepEqual(await states(), [["on", "true"], ["off", "false"]]);
+  await reload('q(".session")');
+  await open();
+  assert.deepEqual(await states(), [["on", "true"], ["off", "false"]]);
+});
+
+test("a new turn keeps old code DOM and run completion keeps focus", threadBrowser, async t => {
+  const gate = Promise.withResolvers();
+  let started = false;
+  const provider = createServer(async (req, res) => {
+    for await (const chunk of req) { /* drain */ }
+    started = true;
+    await gate.promise;
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      choices: [{ message: { content: "Done" }, finish_reason: "stop" }],
+    }));
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { gate.resolve(); provider.closeAllConnections(); provider.close(); });
+  const { evaluate, until } = await threadPage(t, async (create, { home }) => {
+    await writeFile(join(home, "penguin.json"), JSON.stringify({ version: 1, model: { name: "fixture",
+      provider: "openai-compatible", baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } }));
+    const session = await create("Stable transcript");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Show the code" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant",
+      content: "~~~js\nconst stable = 1;\n~~~" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".chat-turn .code-block")');
+  await evaluate(`window.old = { turn: q(".chat-turn"), code: q(".chat-turn .code-block"), inner: q(".chat-turn .code-block code") };
+    q("#prompt").value = "Another turn";
+    q("#prompt").dispatchEvent(new Event("input", { bubbles: true }));`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await waitFor(() => started, "provider request");
+  await evaluate('old.code.querySelector(".code-viewport").focus()');
+  assert.ok(await evaluate('document.activeElement === old.code.querySelector(".code-viewport")'));
+  gate.resolve();
+  // Run actions exist only after the completed transcript has rendered.
+  await until(`!q("#runtime").disabled && q("#messages").textContent.includes("Done") &&
+    [...document.querySelectorAll(".chat-turn")].at(-1).querySelector(".assistant-response:last-child .run-actions [data-run-action]")`);
+  assert.ok(await evaluate(`old.turn === q(".chat-turn") && old.code === q(".chat-turn .code-block") &&
+    old.inner === q(".chat-turn .code-block code")`), "the old turn and highlighted code survive completion");
+  assert.ok(await evaluate('document.activeElement === old.code.querySelector(".code-viewport")'),
+    "focus stays in the old code block when the run completes");
+});
+
+test("agent settings persist the parallel subagent limit across reload",
+  { skip: (!executable || typeof WebSocket !== "function") && "Use Node 22+ and set PENGUIN_TEST_BROWSER to a Chromium executable", timeout: 35_000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "penguin-delegate-limit-"));
+    const workspace = join(root, "project");
+    const home = join(root, "state");
+    await Promise.all([mkdir(workspace), mkdir(home)]);
+    const previous = process.env.PENGUIN_HOME;
+    process.env.PENGUIN_HOME = home;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PENGUIN_HOME;
+      else process.env.PENGUIN_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const { url, server } = await startDesktop({ cwd: workspace });
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const { send, evaluate } = await browserPage(t, join(root, "browser"));
+    const openAgentSettings = async () => {
+      await evaluate(`document.querySelector('[data-view="settings"]').click();
+        document.querySelector('[data-settings="agent"]').click()`);
+      await waitFor(() => evaluate(`!document.querySelector("#agent-settings fieldset").disabled`), "agent settings");
+    };
+    await send("Page.navigate", { url });
+    await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "desktop bootstrap");
+    await openAgentSettings();
+    assert.deepEqual(await evaluate(`[...document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]').options].map(option => option.value)`),
+      ["1", "2", "3", "4"]);
+    assert.equal(await evaluate(`document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]').value`), "4");
+    await evaluate(`(() => {
+      const field = document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]');
+      field.value = "2";
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitFor(() => evaluate(`document.querySelector('#agent-settings [data-save-status]').textContent === "Saved"`), "saved subagent limit");
+    assert.equal(JSON.parse(await readFile(join(home, "penguin.json"), "utf8")).agent.maxConcurrentDelegates, 2);
+    await send("Page.reload");
+    await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "reloaded desktop");
+    await openAgentSettings();
+    assert.equal(await evaluate(`document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]').value`), "2");
+  });

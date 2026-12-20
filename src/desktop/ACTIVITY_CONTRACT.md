@@ -73,7 +73,7 @@ All lifecycle events carry `turnId`, plus optional target metadata (`runtime`, `
 // type "agent_started"
 { id: string;            // task toolCallId, delegate_task subagentId, or external child session/tool ID
   name: string;          // helper or target model/title label
-  prompt?: string;       // present on native `task`
+  prompt?: string;       // native `task` only: same redacted, bounded text as `task`
   task: string;          // redacted, ≤ 2000 characters
   taskTruncated?: true;
   status: "running";

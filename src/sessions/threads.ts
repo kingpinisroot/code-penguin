@@ -19,7 +19,7 @@ import type { RateLimitSnapshot } from "../llm/usage.js";
 import { selectedSessionEvents } from "./variants.js";
 import {
   appendSessionEvent, createSessionBranch, deleteSession, DEFAULT_SESSIONS_DIR_NAME, messagesFromEvents, runtimeLink,
-  redactSecretsInString, sessionPreview, summarizeTokenUsage, writeSessionEvents,
+  patchSessionHeader, readSessionHeader, redactSecretsInString, sessionPreview, summarizeTokenUsage, writeSessionEvents,
   type Session, type SessionEvent, type SessionMessage, type SessionPreview, type SessionTokenUsage,
 } from "./index.js";
 
@@ -130,43 +130,6 @@ export function summaryFromHeader(id: string, meta: Header, projects?: readonly 
   };
 }
 
-/** Read size while looking for the end of the header line. */
-const HEADER_CHUNK_BYTES = 64 * 1024;
-/** Longest header line read; a longer first line is treated as damaged. */
-const MAX_HEADER_BYTES = 4 * 1024 * 1024;
-
-/**
- * The header (line 1) of a session file, read in chunks up to the first
- * newline, so the transcript itself is not read. `stat` identifies the
- * file version for the legacy preview cache.
- */
-async function readHeader(file: string): Promise<{ meta: Header; stat: { ino: number; size: number; mtimeMs: number } } | undefined> {
-  let handle: fsPromises.FileHandle | undefined;
-  try {
-    handle = await fsPromises.open(file, "r");
-    const stat = await handle.stat();
-    if (!stat.isFile()) return undefined;
-    const chunks: Buffer[] = [];
-    let length = 0;
-    for (;;) {
-      const chunk = Buffer.allocUnsafe(Math.min(HEADER_CHUNK_BYTES, MAX_HEADER_BYTES - length));
-      if (!chunk.length) return undefined;
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, length);
-      if (!bytesRead) break;
-      const newline = chunk.subarray(0, bytesRead).indexOf(0x0a);
-      chunks.push(chunk.subarray(0, newline < 0 ? bytesRead : newline));
-      length += bytesRead;
-      if (newline >= 0) break;
-    }
-    const line = Buffer.concat(chunks).toString("utf8");
-    if (!line) return undefined;
-    const meta = JSON.parse(line);
-    return meta && typeof meta === "object" && !Array.isArray(meta)
-      ? { meta, stat: { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs } } : undefined;
-  } catch { return undefined; }
-  finally { await handle?.close().catch(() => undefined); }
-}
-
 /**
  * Previews of sessions written before previews were kept in the header,
  * keyed by file and version: such a file is parsed once, not on every
@@ -212,10 +175,10 @@ export async function readThreadSummaries(options: {
     if (!SESSION_ID.test(id)) continue;
     options.signal?.throwIfAborted();
     const file = path.join(dir, name);
-    const header = await readHeader(file);
+    const header = await readSessionHeader(file).catch(() => undefined);
     if (!header) continue;
-    summaries.push(summaryFromHeader(id, header.meta, options.projects,
-      header.meta.preview ? undefined : await legacyPreview(file, header.stat)));
+    summaries.push(summaryFromHeader(id, header.header, options.projects,
+      header.header.preview ? undefined : await legacyPreview(file, header.stat)));
   }
   return summaries;
 }
@@ -452,17 +415,11 @@ export async function searchThreads(options: {
 export async function updateSessionHeader(session: Pick<Session, "filePath">, patch: (meta: Header) => Header): Promise<Header> {
   const file = session.filePath;
   return withFileLock(file + ".lock", async () => {
-    const raw = await fsPromises.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+    await fsPromises.access(file).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") throw new ThreadError(404, "not_found", "Session not found.");
       throw error;
     });
-    const lines = raw.split("\n").filter(Boolean);
-    const next = patch(JSON.parse(lines[0]) as Header);
-    lines[0] = JSON.stringify(next);
-    const temp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-    await fsPromises.writeFile(temp, lines.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
-    await fsPromises.rename(temp, file);
-    return next;
+    return patchSessionHeader(file, patch);
   });
 }
 

@@ -16,7 +16,7 @@ import {
 } from "./provider.js";
 import { OpenAICompatibleProvider } from "./openaiCompatible.js";
 import { AnthropicProvider } from "./anthropic.js";
-import { assertProviderEndpoint } from "./endpoint.js";
+import { assertProviderEndpoint, isLoopbackHostname, vendorKeyName } from "./endpoint.js";
 import { routeProviders, type ProviderTarget } from "./routing.js";
 
 export { ConfigError };
@@ -45,6 +45,38 @@ function keyNames(apiKeyEnv: string | undefined, fallbacks: string[]): string[] 
   return [...new Set([apiKeyEnv, ...fallbacks].filter((name): name is string => Boolean(name)))];
 }
 
+/**
+ * Key variables read without being named in the configuration. A vendor's key
+ * only goes to that vendor's API host, or to this computer for a provider
+ * alias of that vendor: a custom base URL (configured, or from a PENGUIN_*
+ * variable) gets just PENGUIN_API_KEY, Penguin's own vendor-neutral variable.
+ * OPENAI_BASE_URL and OPENAI_API_KEY are one pair, as in the OpenAI SDK.
+ * An explicit apiKey or apiKeyEnv applies to any endpoint.
+ */
+function implicitKeyNames(baseUrl: string, env: EnvLike, keys: ImplicitKeys): string[] {
+  const vendor = vendorKeyName(baseUrl) ?? (keys.own && isLoopbackUrl(baseUrl) ? keys.own : undefined);
+  const paired = keys.openaiPair && sameUrl(baseUrl, envValue(env, "OPENAI_BASE_URL")) ? "OPENAI_API_KEY" : undefined;
+  const names = [paired, vendor].filter((name): name is string => Boolean(name));
+  return keys.penguin === "first" ? ["PENGUIN_API_KEY", ...names] : [...names, "PENGUIN_API_KEY"];
+}
+
+interface ImplicitKeys {
+  /** The alias's own vendor key. */
+  own?: string;
+  /** The alias reads OPENAI_BASE_URL. */
+  openaiPair?: boolean;
+  /** Whether PENGUIN_API_KEY wins over the vendor key. */
+  penguin: "first" | "last";
+}
+
+function isLoopbackUrl(value: string): boolean {
+  try { return isLoopbackHostname(new URL(value).hostname); } catch { return false; }
+}
+
+function sameUrl(a: string, b: string | undefined): boolean {
+  return b !== undefined && a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+}
+
 function readApiKey(
   env: EnvLike,
   apiKeyEnv: string | undefined,
@@ -67,7 +99,7 @@ function requireApiKey(
   throw new ConfigError(
     `Missing API key for provider "${label}".${hint}${
       spec.apiKeyEnv ? ` apiKeyEnv points at "${spec.apiKeyEnv}".` : ""
-    }`,
+    } A vendor key reaches a custom endpoint only when model.apiKeyEnv names its variable.`,
     spec.apiKeyEnv ? "model.apiKeyEnv" : undefined,
   );
 }
@@ -82,7 +114,8 @@ interface OpenAICompatibleDefaults {
   baseUrlEnvs: string[];
   defaultModel: string;
   modelEnv: string;
-  keyFallbacks: string[];
+  /** "ollama": OLLAMA_API_KEY belongs to the user's own server, wherever it runs. */
+  keys: ImplicitKeys | "ollama";
   requiredKey: boolean;
 }
 
@@ -97,9 +130,11 @@ function openAICompatibleFactory(defaults: OpenAICompatibleDefaults) {
   baseUrls.set(defaults.id, defaultBaseUrl);
   return async (spec: ProviderSpec = {}, env: EnvLike = process.env): Promise<ProviderSetup> => {
     const baseUrl = spec.baseUrl ?? defaultBaseUrl(env);
+    const fallbacks = defaults.keys === "ollama" ? (vendorKeyName(baseUrl) ? [] : ["OLLAMA_API_KEY"])
+      : implicitKeyNames(baseUrl, env, defaults.keys);
     const apiKey = defaults.requiredKey
-      ? requireApiKey(defaults.id, spec, env, defaults.keyFallbacks)
-      : spec.apiKey ?? readApiKey(env, spec.apiKeyEnv, defaults.keyFallbacks);
+      ? requireApiKey(defaults.id, spec, env, fallbacks)
+      : spec.apiKey ?? readApiKey(env, spec.apiKeyEnv, fallbacks);
     const model = modelName(spec, env, defaults.modelEnv, defaults.defaultModel);
     const provider = new OpenAICompatibleProvider({
       id: defaults.id,
@@ -121,7 +156,7 @@ PROVIDER_REGISTRY["openai-compatible"] = openAICompatibleFactory({
   baseUrlEnvs: ["PENGUIN_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
   defaultModel: "gpt-4o-mini",
   modelEnv: "PENGUIN_OPENAI_MODEL",
-  keyFallbacks: ["PENGUIN_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"],
+  keys: { openaiPair: true, penguin: "first" },
   requiredKey: false,
 });
 
@@ -132,7 +167,7 @@ PROVIDER_REGISTRY["openai"] = openAICompatibleFactory({
   baseUrlEnvs: ["PENGUIN_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
   defaultModel: "gpt-4o-mini",
   modelEnv: "PENGUIN_OPENAI_MODEL",
-  keyFallbacks: ["OPENAI_API_KEY", "PENGUIN_API_KEY"],
+  keys: { own: "OPENAI_API_KEY", openaiPair: true, penguin: "last" },
   requiredKey: true,
 });
 
@@ -143,7 +178,7 @@ PROVIDER_REGISTRY["deepseek"] = openAICompatibleFactory({
   baseUrlEnvs: ["PENGUIN_DEEPSEEK_BASE_URL"],
   defaultModel: "deepseek-chat",
   modelEnv: "PENGUIN_DEEPSEEK_MODEL",
-  keyFallbacks: ["DEEPSEEK_API_KEY", "PENGUIN_API_KEY"],
+  keys: { own: "DEEPSEEK_API_KEY", penguin: "last" },
   requiredKey: true,
 });
 
@@ -154,7 +189,7 @@ PROVIDER_REGISTRY["ollama"] = openAICompatibleFactory({
   baseUrlEnvs: ["PENGUIN_OLLAMA_BASE_URL"],
   defaultModel: "llama3",
   modelEnv: "PENGUIN_OLLAMA_MODEL",
-  keyFallbacks: ["OLLAMA_API_KEY"],
+  keys: "ollama",
   requiredKey: false,
 });
 
@@ -167,10 +202,7 @@ PROVIDER_REGISTRY["anthropic"] = async (
 ): Promise<ProviderSetup> => {
   const baseUrl =
     spec.baseUrl ?? anthropicBaseUrl(env);
-  const apiKey = requireApiKey("anthropic", spec, env, [
-    "ANTHROPIC_API_KEY",
-    "PENGUIN_API_KEY",
-  ]);
+  const apiKey = requireApiKey("anthropic", spec, env, implicitKeyNames(baseUrl, env, { own: "ANTHROPIC_API_KEY", penguin: "last" }));
   const model = modelName(spec, env, "PENGUIN_ANTHROPIC_MODEL", "claude-sonnet-4-5");
   const provider = new AnthropicProvider({ baseUrl, apiKey, defaultModel: model,
     ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
@@ -193,7 +225,9 @@ export function normalizeProviderEndpoint(value: string): string {
 export function endpointAdapter(baseUrl: string): typeof PROVIDER_ALIASES[number] {
   const url = new URL(baseUrl);
   const pathname = url.pathname.replace(/\/+$/, "");
-  if (!pathname.endsWith("/chat/completions") && (url.hostname === "api.anthropic.com" || pathname.endsWith("/messages"))) {
+  if (!pathname.endsWith("/chat/completions") && (url.hostname === "api.anthropic.com" || pathname.endsWith("/messages") ||
+      // DeepSeek's Messages API; other gateways' saved profiles keep the adapter they were set up with.
+      (url.hostname === "api.deepseek.com" && /^\/anthropic(?:\/v1)?$/.test(pathname)))) {
     return "anthropic";
   }
   if (url.hostname === "api.openai.com") return "openai";

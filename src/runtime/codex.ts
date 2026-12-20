@@ -225,6 +225,7 @@ export const codexRuntime = defineRuntime({
       for (const skill of turn.skills ?? []) {
         userInput.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}`, text_elements: [] });
       }
+      if (turn.preferences) userInput.push({ type: "text", text: turn.preferences, text_elements: [] });
       if (dynamicTools) userInput.push({ type: "text", text: ORCHESTRATOR_HINT, text_elements: [] });
       let bytesLeft = 20 * 1024 * 1024;
       for (const attachment of images ? turn.attachments : []) {

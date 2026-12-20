@@ -24,7 +24,7 @@ import {
   DEFAULT_SUBAGENTS, penguinHomeFromEnv, sessionHistory, workspaceFromFlags,
 } from "../cli.js";
 import { ConfigError, loadConfig, normalizeTrustFolder, projectTrust, readProjectSettings, readTrustedProjects, readUserSettings, saveProjectContext, saveUserConfig,
-  setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
+  withUserConfigLock, setProjectTrust, trustFromEnvironment, untrustedProjectSettings, type PenguinConfig, type SkillConfig, type HookDef } from "../config/index.js";
 import type { ToolApprovalRequest } from "../core/loop.js";
 import { configuredTarget, createProviderRoute, PROVIDER_ALIASES } from "../llm/registry.js";
 import type { ProviderTarget } from "../llm/routing.js";
@@ -170,6 +170,10 @@ const assets = new Map([
   ["/plugin-logos/ralph-loop.svg", ["plugin-logos/ralph-loop.svg", "image/svg+xml"]],
   ["/plugin-logos/modernize.svg", ["plugin-logos/modernize.svg", "image/svg+xml"]],
   ["/plugin-logos/plugin-dev.svg", ["plugin-logos/plugin-dev.svg", "image/svg+xml"]],
+  ["/plugin-logos/web-apps.svg", ["plugin-logos/web-apps.svg", "image/svg+xml"]],
+  ["/plugin-logos/data-viz.svg", ["plugin-logos/data-viz.svg", "image/svg+xml"]],
+  ["/plugin-logos/game-studio.svg", ["plugin-logos/game-studio.svg", "image/svg+xml"]],
+  ["/plugin-logos/mobile-apps.svg", ["plugin-logos/mobile-apps.svg", "image/svg+xml"]],
   ["/plugin-logos/claude-plugin.svg", ["plugin-logos/claude-plugin.svg", "image/svg+xml"]],
   ["/geist.woff2", ["geist.woff2", "font/woff2"]],
   ["/geist-mono.woff2", ["geist-mono.woff2", "font/woff2"]],
@@ -1562,7 +1566,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
             }
             catch (error) { throw new RequestError(400, (error as Error).message); }
             await saveProjectContext(project.workspace, next);
-          } else {
+          } else await withUserConfigLock(penguinHome, async () => {
             const user = await readUserSettings(penguinHome);
             let pendingSandboxOff = false;
             let prevConfig: PenguinConfig | undefined;
@@ -1591,7 +1595,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               }
             }
             await saveUserConfig(penguinHome, user);
-          }
+          });
         } finally { deleting = false; }
       }
       const config = await chatConfig(runWorkspace, runPrefs);
@@ -3671,6 +3675,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
     }
     const config = await chatConfig(runWorkspace, runPrefs);
+    const runSettings = readRuntimeSettings(config.agent, config.projectContext);
     const plugins = await pluginRegistry.list();
     const inventory = await inventoryFor(config, plugins, runWorkspace, runPrefs);
     // Delegates and shared MCP servers start later in the run, so every runtime's
@@ -4084,6 +4089,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               cleanup: proxied.cleanup };
           },
           nativeSecurity,
+          maxConcurrent: runSettings.agent.maxConcurrentDelegates,
+          context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
         });
       }
       const publishArtifact = (action: "created" | "updated", artifact: Artifact, toolCallId: string | null) => {
@@ -4154,7 +4161,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
           settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
         signal: abort.signal, prompt, attachments, messageAttachments, selection: runtimeSelection,
-        skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)),
+        skills: config.skills?.filter(({ id }) => capabilityIds.has(`skill:${id}`)), agentSettings: runSettings.agent,
         mcpServers: [...mcp.shared, ...proxied.servers], secrets: runSecrets, orchestrator, orchestratorMcp, subagentTranscripts, responseId: (turn) => `${id}:${turn}`, send, permissionPreset,
         claimSession: async (sessionId) => {
           release ??= await claimSession(sessionId, id);

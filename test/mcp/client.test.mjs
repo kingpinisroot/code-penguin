@@ -530,3 +530,34 @@ test("HTTP MCP needs an explicit per-server opt-in for unauthenticated remote cl
     assert.equal(await policyError({ name: "local", transport: "http", url }), undefined, url);
   }
 });
+
+test("HTTP requests repeat the negotiated protocol version; unsupported versions and transports are refused", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let protocolVersion = "2025-03-26";
+  let sent = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    sent.push([request.method, options.headers["MCP-Protocol-Version"], request.params?.protocolVersion]);
+    if (request.id === undefined) return new Response(null, { status: 202 });
+    return Response.json({ jsonrpc: "2.0", id: request.id,
+      result: request.method === "initialize" ? { protocolVersion, capabilities: { tools: {} } } : { tools: [] } });
+  };
+  const remote = { name: "remote", transport: "http", url: "https://example.test/mcp" };
+  const client = await createHostClient(remote);
+  await client.disconnect();
+  assert.deepEqual(sent, [["initialize", undefined, "2025-06-18"],
+    ["notifications/initialized", "2025-03-26", undefined], ["tools/list", "2025-03-26", undefined]]);
+
+  protocolVersion = "2099-01-01";
+  sent = [];
+  await assert.rejects(createHostClient(remote), /unsupported protocol version 2099-01-01/);
+  assert.equal(sent.length, 1, "nothing is sent after a failed negotiation");
+
+  sent = [];
+  await assert.rejects(createHostClient({ ...remote, transport: "sse" }), /unsupported transport "sse".*Streamable HTTP/);
+  assert.equal(sent.length, 0);
+
+  globalThis.fetch = async () => new Response(null, { status: 405 });
+  await assert.rejects(createHostClient(remote), /405.*legacy SSE servers are not supported/);
+});

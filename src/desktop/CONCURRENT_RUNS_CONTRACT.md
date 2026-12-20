@@ -77,6 +77,10 @@ stream. Never apply an event to "the active chat" by position.
 
 A run captures its configuration, enabled capabilities, plugins and permission policy when it starts. Delegates and MCP servers that start later in the run use the same captured choices. A change saved meanwhile never reaches an active run.
 
+### Delegates of a run
+
+`agent.maxConcurrentDelegates` (whole number 1 to 4, default 4; `GET` and `PATCH /api/runtime/settings`) limits how many `delegate_task` calls of one run work at once, Penguin and external targets together. Further calls wait first come, first served, at most 16 per run; the next one is an error. A waiting call reports no `agent_started` yet. Stopping the run, or disconnecting the MCP client that made the call, removes it from the queue. A Penguin lead runs adjacent `delegate_task` calls of one response together up to the same limit; all its other tools run one by one.
+
 Successful configuration writes add two fields to their response:
 
 ```ts

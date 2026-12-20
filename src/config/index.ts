@@ -788,7 +788,8 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
     path.join(effectiveEnv.HOME || homedir(), ".penguin");
   const userConfigFile = path.join(home, PENGUIN_CONFIG_FILE_NAME);
 
-  let merged: PenguinConfig = { ...DEFAULT_CONFIG };
+  const { baseUrl: defaultBaseUrl, name: defaultName, ...defaultModel } = DEFAULT_CONFIG.model!;
+  let merged: PenguinConfig = { ...DEFAULT_CONFIG, model: defaultModel };
 
   // 1. defaults (already in merged)
   // 2. user config
@@ -853,6 +854,13 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<Pengu
   // 5. explicit CLI overrides (win)
   if (overrides) {
     merged = deepMerge(merged, overrides);
+  }
+
+  // The default endpoint and model belong to the default provider. Another
+  // provider keeps what was configured and otherwise uses its own defaults.
+  const { model } = merged;
+  if (model && (model.provider === defaultModel.provider || model.baseUrl === defaultBaseUrl)) {
+    merged = { ...merged, model: { ...model, baseUrl: model.baseUrl ?? defaultBaseUrl, name: model.name ?? defaultName } };
   }
 
   validateConfig(merged, "merged config");
@@ -938,10 +946,15 @@ export async function saveUserConfig(
   return file;
 }
 
+/** Serialize a read-modify-write of the user configuration with every other writer, in this process or another. */
+export async function withUserConfigLock<T>(penguinHome: string, action: () => Promise<T>): Promise<T> {
+  await fsPromises.mkdir(penguinHome, { recursive: true });
+  return withFileLock(`${path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME)}.lock`, action);
+}
+
 /** Save the applied desktop theme (`ui.theme`); undefined clears it. Other user settings are kept. */
 export async function saveUserTheme(penguinHome: string, theme: string | undefined): Promise<void> {
-  await fsPromises.mkdir(penguinHome, { recursive: true });
-  await withFileLock(`${path.join(penguinHome, PENGUIN_CONFIG_FILE_NAME)}.lock`, async () => {
+  await withUserConfigLock(penguinHome, async () => {
     const config = await readUserSettings(penguinHome);
     const { theme: _previous, ...ui } = config.ui ?? {};
     if (theme !== undefined) config.ui = { ...ui, theme };

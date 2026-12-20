@@ -4,6 +4,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { Readable, Writable } from "node:stream";
 import { loadConfig } from "../config/index.js";
+import { defaultModelFor } from "../llm/provider.js";
 import { activateProject, legacyProjectId, loadProjectRegistry, projectNameForWorkspace, updateProjectRegistry } from "../projects/index.js";
 import {
   appendSessionEvent, chatSettings, createSession, deleteSession, listSessions, loadSession, redactSecretsInString, renameSession, sessionHistoryActions,
@@ -92,7 +93,7 @@ export async function runApplicationHost(options: {
           const activeProject = registry.projects.find((item) => item.id === registry.activeProjectId);
           const config = await loadConfig({ penguinHome, workspace: activeProject?.workspace ?? cwd, env, trustProject });
           data = { version: TUI_PROTOCOL_VERSION, projects: registry.projects, activeProjectId: registry.activeProjectId,
-            provider: config.model?.provider ?? "openai-compatible", model: config.model?.name ?? "gpt-4o-mini" };
+            provider: config.model?.provider ?? "openai-compatible", model: config.model?.name ?? defaultModelFor(config.model?.provider ?? "openai-compatible") };
           break;
         }
         case "listSessions": {
@@ -328,7 +329,7 @@ export async function runApplicationHost(options: {
     if (!project) throw new Error("Project no longer exists.");
     const workspace = project.workspace ?? cwd;
     const config = await loadConfig({ penguinHome, workspace, env });
-    return createSession({ workspace, projectId, penguinHome, model: String(model ?? config.model?.name ?? "gpt-4o-mini"), title: "New session" });
+    return createSession({ workspace, projectId, penguinHome, model: String(model ?? config.model?.name ?? defaultModelFor(config.model?.provider ?? "openai-compatible")), title: "New session" });
   };
   send({ type: "event", event: "ready", data: { version: TUI_PROTOCOL_VERSION } });
   let requestQueue = Promise.resolve();

@@ -297,8 +297,9 @@ test("Claude MCP servers are parsed, namespaced, expanded and gated by mcp.regis
   assert.deepEqual(installed.permissions, ["mcp.register", "shell.execute", "network"]);
   assert.deepEqual(installed.contributes, ["mcp"]);
   assert.deepEqual(installed.mcpServers.map(({ name, transport }) => [name, transport]), [
-    ["plugin-egm-tools-design-server", "stdio"], ["plugin-egm-tools-docs", "http"], ["plugin-egm-tools-events", "http"]]);
-  for (const label of [".mcp.json.bad (url)", "manifest.lspServers", ".lsp.json"]) assert.ok(installed.ignored.includes(label), label);
+    ["plugin-egm-tools-design-server", "stdio"], ["plugin-egm-tools-docs", "http"]]);
+  const sse = "legacy SSE transport is not supported; the server needs a Streamable HTTP endpoint";
+  for (const label of [`.mcp.json.bad (${sse})`, `config/mcp.json.events (${sse})`, "manifest.lspServers", ".lsp.json"]) assert.ok(installed.ignored.includes(label), label);
 
   await registry.setPermissions("egm-tools", ["mcp.register", "shell.execute"]);
   await assert.rejects(registry.setEnabled("egm-tools", true), /Grant every requested plugin permission/);

@@ -76,6 +76,13 @@ export function expandClaudePluginVars(text: string, vars: { pluginRoot: string;
     .replaceAll("${CLAUDE_PLUGIN_DATA}", () => vars.pluginData);
 }
 
+/** The same for OpenAI plugins, which use `${PLUGIN_ROOT}` / `${PLUGIN_DATA}` and accept the Claude names. */
+export function expandOpenAiPluginVars(text: string, vars: { pluginRoot: string; pluginData: string }): string {
+  return expandClaudePluginVars(text, vars)
+    .replaceAll("${PLUGIN_ROOT}", () => vars.pluginRoot)
+    .replaceAll("${PLUGIN_DATA}", () => vars.pluginData);
+}
+
 /**
  * Substitute slash-command arguments: `$ARGUMENTS` receives the whole argument
  * string and `$1`..`$9` its whitespace-separated words. Without arguments, or

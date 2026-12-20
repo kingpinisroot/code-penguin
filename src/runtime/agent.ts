@@ -140,6 +140,8 @@ export interface RuntimeTurn {
   onTurnId?(id: string): Promise<void>;
   native?: MainOptions;
   skills?: Array<{ name: string; instructions: string }>;
+  /** Structured Agent behavior settings for a vendor runtime, never custom instructions (externalAgentPreferences). Native runs read them from configuration. */
+  preferences?: string;
   interact?(request: RuntimeInteraction): Promise<InteractionResponse>;
   policy: RuntimePolicy;
   selection?: RuntimeSelection;

@@ -29,8 +29,8 @@ import {
 } from "./errors.js";
 import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { listModelMetadata } from "./models.js";
-import { assertProviderEndpoint } from "./endpoint.js";
-import { reasoningSetting } from "./reasoning.js";
+import { assertProviderEndpoint, vendorKeyName } from "./endpoint.js";
+import { documentedReasoning, reasoningSetting } from "./reasoning.js";
 import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
 
 export interface AnthropicOptions {
@@ -96,19 +96,29 @@ export class AnthropicProvider implements LlmProvider {
       : `${this.baseUrl}/v1/messages`;
   }
 
+  /** DeepSeek serves the Messages API at https://api.deepseek.com/anthropic with a few documented differences. */
+  private get deepseek(): boolean {
+    return vendorKeyName(this.baseUrl) === "DEEPSEEK_API_KEY";
+  }
+
   async listModels(signal?: AbortSignal): Promise<string[]> {
     return (await this.listModelMetadata(signal)).map(({ id }) => id);
   }
 
   listModelMetadata(signal?: AbortSignal) {
     const headers: Record<string, string> = { "anthropic-version": ANTHROPIC_VERSION, Accept: "application/json" };
+    if (this.deepseek) {
+      // DeepSeek documents one model list, outside its /anthropic base path and with Bearer authentication.
+      if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+      return listModelMetadata(this.fetchImpl, new URL("/models", this.baseUrl).href, headers, this.apiKey, signal, true);
+    }
     if (this.apiKey) headers["x-api-key"] = this.apiKey;
     return listModelMetadata(this.fetchImpl, this.messagesUrl.replace(/messages$/, "models"), headers, this.apiKey, signal, true);
   }
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
     const model = req.model ?? this.defaultModel;
-    const { system, messages } = buildWireConversation(req.messages, await attachedImages(req.messages), inlineImages(req.messages));
+    const { system, messages } = buildWireConversation(req.messages, await attachedImages(req.messages), inlineImages(req.messages), this.deepseek);
     if (messages.length === 0) {
       throw new ProviderResponseError(
         "Anthropic: at least one non-system message is required",
@@ -130,7 +140,8 @@ export class AnthropicProvider implements LlmProvider {
       messages,
     };
     if (system) body.system = system;
-    const reasoning = reasoningSetting(this.id, model, req.reasoning, req.reasoningOptions, req.requireReasoningEffort);
+    const reasoning = reasoningSetting(this.id, model, req.reasoning,
+      req.reasoningOptions ?? documentedReasoning(this.baseUrl, model), req.requireReasoningEffort);
     if (reasoning) body.output_config = { effort: reasoning.effort };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map(toWireTool);
@@ -316,10 +327,13 @@ export class AnthropicProvider implements LlmProvider {
  * - consecutive same-role messages merged (Anthropic requires alternating
  *   turns; the common case is several tool results in a row),
  * - assistant tool calls become `tool_use` blocks,
- * - tool messages become `tool_result` blocks inside a user turn.
+ * - tool messages become `tool_result` blocks inside a user turn,
+ * - `replayThinking` sends saved reasoning back as `thinking` blocks. DeepSeek
+ *   requires it to continue tool calls and does not validate signatures;
+ *   Anthropic does, and signatures are not kept, so it never gets them.
  */
 function buildWireConversation(messages: ChatMessage[], images: Awaited<ReturnType<typeof attachedImages>>,
-  toolImages: ReturnType<typeof inlineImages> = new Map()): {
+  toolImages: ReturnType<typeof inlineImages> = new Map(), replayThinking = false): {
   system: string | undefined;
   messages: WireMessage[];
 } {
@@ -334,6 +348,9 @@ function buildWireConversation(messages: ChatMessage[], images: Awaited<ReturnTy
 
     const role: "user" | "assistant" = message.role === "assistant" ? "assistant" : "user";
     const blocks = toContentBlocks(message, images.get(message) ?? toolImages.get(message));
+    if (replayThinking && message.role === "assistant" && message.reasoning && blocks.length) {
+      blocks.unshift({ type: "thinking", thinking: message.reasoning });
+    }
     if (blocks.length === 0) continue;
 
     const last = wire[wire.length - 1];

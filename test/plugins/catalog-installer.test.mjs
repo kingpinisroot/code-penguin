@@ -105,8 +105,8 @@ test("the curated catalog lists EGM and Anthropic plugins and tracks not-install
     "ralph-loop": ["development", "ralph-loop"], "code-modernization": ["development", "modernize"],
     "plugin-dev": ["development", "plugin-dev"],
   };
-  assert.equal(catalog.entries.length, 18);
-  assert.equal(new Set(catalog.entries.map(({ id }) => id)).size, 18);
+  assert.equal(catalog.entries.length, 22);
+  assert.equal(new Set(catalog.entries.map(({ id }) => id)).size, 22);
   const superpowers = catalog.entries.find(({ id }) => id === "superpowers");
   assert.deepEqual(superpowers.provider, { name: "Obra", type: "community" });
   assert.equal(superpowers.featured, true);

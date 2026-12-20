@@ -17,6 +17,7 @@ import {
   createConfiguredProvider,
   PROVIDER_ALIASES,
   PROVIDER_REGISTRY,
+  endpointAdapter,
 } from "../../src/llm/registry.ts";
 
 /** Start an HTTP server that records requests and lets each test script replies. */
@@ -845,4 +846,106 @@ test("openai-compatible adapter pointing at api.openai.com strips reasoning_cont
     ],
   });
   assert.equal(Object.hasOwn(body.messages[1], "reasoning_content"), false);
+});
+
+/** The credential a provider spec would send, without any network access. */
+async function sentKey(spec, env) {
+  const original = globalThis.fetch;
+  let sent;
+  globalThis.fetch = async (url, { headers }) => {
+    sent = headers.Authorization?.replace("Bearer ", "") ?? headers["x-api-key"];
+    return Response.json({ choices: [{ message: { content: "ok" } }], content: [{ type: "text", text: "ok" }] });
+  };
+  try {
+    const { provider } = await createConfiguredProvider(spec, env);
+    await provider.chat({ messages: [{ role: "user", content: "hi" }] });
+    return sent;
+  } finally { globalThis.fetch = original; }
+}
+
+test("implicit vendor keys go only to their own vendor's host", async () => {
+  const vendors = { OPENAI_API_KEY: "openai-key", DEEPSEEK_API_KEY: "deepseek-key", ANTHROPIC_API_KEY: "anthropic-key" };
+  const generic = { provider: "openai-compatible" };
+  assert.equal(await sentKey(generic, { DEEPSEEK_API_KEY: "deepseek-key" }), undefined);
+  assert.equal(await sentKey(generic, vendors), "openai-key");
+  assert.equal(await sentKey({ ...generic, baseUrl: "https://api.deepseek.com/v1" }, vendors), "deepseek-key");
+  assert.equal(await sentKey({ provider: "anthropic", baseUrl: "https://api.deepseek.com/anthropic" }, vendors), "deepseek-key");
+  await assert.rejects(sentKey({ provider: "openai", baseUrl: "https://api.deepseek.com/v1" }, { OPENAI_API_KEY: "openai-key" }), /DEEPSEEK_API_KEY/);
+  await assert.rejects(sentKey({ provider: "openai", baseUrl: "https://api.openai.com/v1" }, { DEEPSEEK_API_KEY: "deepseek-key" }), /Missing API key/);
+});
+
+test("a custom endpoint never receives a vendor key implicitly", async () => {
+  const vendors = { OPENAI_API_KEY: "openai-key", DEEPSEEK_API_KEY: "deepseek-key", ANTHROPIC_API_KEY: "anthropic-key" };
+  const custom = "https://gateway.example/v1";
+  assert.equal(await sentKey({ provider: "openai-compatible", baseUrl: custom }, vendors), undefined);
+  assert.equal(await sentKey({ provider: "openai-compatible" }, { ...vendors, PENGUIN_OPENAI_BASE_URL: custom }), undefined);
+  for (const lookalike of ["https://api.openai.com.evil.example/v1", "https://notopenai.com/v1", "https://docs.openai.com/v1", "https://chat.deepseek.com/v1"]) {
+    assert.equal(await sentKey({ provider: "openai-compatible", baseUrl: lookalike }, vendors), undefined, lookalike);
+  }
+  for (const [provider, variable] of [["openai", "PENGUIN_OPENAI_BASE_URL"], ["deepseek", "PENGUIN_DEEPSEEK_BASE_URL"], ["anthropic", "PENGUIN_ANTHROPIC_BASE_URL"]]) {
+    await assert.rejects(sentKey({ provider, baseUrl: custom }, vendors), /Missing API key.*model\.apiKeyEnv/s, provider);
+    await assert.rejects(sentKey({ provider }, { ...vendors, [variable]: custom }), /Missing API key/, variable);
+    assert.equal(await sentKey({ provider, baseUrl: custom }, { ...vendors, PENGUIN_API_KEY: "penguin-key" }), "penguin-key");
+  }
+  // The key of a named provider may go to a proxy on this computer.
+  assert.equal(await sentKey({ provider: "deepseek", baseUrl: "http://127.0.0.1:9/v1" }, vendors), "deepseek-key");
+  assert.equal(await sentKey({ provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1" }, vendors), undefined);
+});
+
+test("OPENAI_BASE_URL is paired with OPENAI_API_KEY unless another base URL overrides it", async () => {
+  const pair = { OPENAI_BASE_URL: "https://gateway.example/v1", OPENAI_API_KEY: "openai-key", DEEPSEEK_API_KEY: "deepseek-key" };
+  for (const provider of ["openai", "openai-compatible"]) assert.equal(await sentKey({ provider }, pair), "openai-key");
+  const other = "https://other.example/v1";
+  assert.equal(await sentKey({ provider: "openai-compatible", baseUrl: other }, pair), undefined);
+  assert.equal(await sentKey({ provider: "openai-compatible" }, { ...pair, PENGUIN_OPENAI_BASE_URL: other }), undefined);
+});
+
+test("explicit key settings apply to any endpoint and PENGUIN_API_KEY keeps its precedence", async () => {
+  const env = { PENGUIN_API_KEY: "penguin-key", OPENAI_API_KEY: "openai-key", DEEPSEEK_API_KEY: "deepseek-key", MINE: "my-key" };
+  const gateway = { provider: "openai-compatible", baseUrl: "https://gateway.example/v1" };
+  assert.equal(await sentKey({ ...gateway, apiKeyEnv: "OPENAI_API_KEY" }, env), "openai-key");
+  assert.equal(await sentKey({ ...gateway, apiKeyEnv: "MINE" }, env), "my-key");
+  assert.equal(await sentKey({ ...gateway, apiKey: "typed-key" }, env), "typed-key");
+  assert.equal(await sentKey({ provider: "deepseek", baseUrl: gateway.baseUrl, apiKeyEnv: "DEEPSEEK_API_KEY" }, env), "deepseek-key");
+  // Before the vendor key for the generic provider, after it for named ones.
+  assert.equal(await sentKey({ provider: "openai-compatible" }, env), "penguin-key");
+  assert.equal(await sentKey({ provider: "openai" }, env), "openai-key");
+  assert.equal(await sentKey({ provider: "deepseek" }, env), "deepseek-key");
+  assert.equal(await sentKey({ provider: "deepseek", apiKeyEnv: "PENGUIN_API_KEY" }, env), "penguin-key");
+});
+
+test("DeepSeek's /anthropic endpoint uses the Messages API and replays thinking; Anthropic never gets unsigned thinking", async () => {
+  for (const url of ["https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/", "https://api.deepseek.com/anthropic/v1"]) {
+    assert.equal(endpointAdapter(url), "anthropic", url);
+  }
+  assert.equal(endpointAdapter("https://api.deepseek.com/v1"), "deepseek");
+  assert.equal(endpointAdapter("https://gateway.example/anthropic/v1"), "openai-compatible");
+
+  const history = [
+    { role: "user", content: "read it" },
+    { role: "assistant", content: "", reasoning: "I need the file.", toolCalls: [{ id: "c1", name: "read", args: { path: "a" } }] },
+    { role: "tool", toolCallId: "c1", content: "data" },
+  ];
+  const run = async (baseUrl) => {
+    const requests = [];
+    const provider = new AnthropicProvider({ baseUrl, apiKey: "fixture-key", defaultModel: "deepseek-flash", maxRetries: 0,
+      fetchImpl: async (url, init) => {
+        requests.push({ url: String(url), headers: init.headers, body: init.body && JSON.parse(init.body) });
+        return Response.json(init.body ? { content: [{ type: "text", text: "ok" }] } : { data: [{ id: "deepseek-flash" }] });
+      } });
+    await provider.chat({ messages: history, reasoning: "high" });
+    assert.deepEqual(await provider.listModels(), ["deepseek-flash"]);
+    return requests;
+  };
+  const [chat, models] = await run("https://api.deepseek.com/anthropic");
+  assert.equal(chat.url, "https://api.deepseek.com/anthropic/v1/messages");
+  assert.equal(chat.headers["x-api-key"], "fixture-key");
+  assert.deepEqual(chat.body.output_config, { effort: "high" });
+  assert.deepEqual(chat.body.messages[1].content, [
+    { type: "thinking", thinking: "I need the file." }, { type: "tool_use", id: "c1", name: "read", input: { path: "a" } }]);
+  assert.deepEqual([models.url, models.headers.Authorization], ["https://api.deepseek.com/models", "Bearer fixture-key"]);
+
+  const [anthropic, anthropicModels] = await run("https://api.anthropic.com");
+  assert.deepEqual(anthropic.body.messages[1].content.map(({ type }) => type), ["tool_use"]);
+  assert.deepEqual([anthropicModels.url, anthropicModels.headers["x-api-key"]], ["https://api.anthropic.com/v1/models", "fixture-key"]);
 });

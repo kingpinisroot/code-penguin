@@ -940,6 +940,7 @@ export async function runAcpTurn(profile: AcpProfile, turn: RuntimeTurn): Promis
     turn.signal.throwIfAborted();
     const prompt: Array<Record<string, string>> = [{ type: "text", text: turn.prompt }];
     for (const skill of turn.skills ?? []) prompt.push({ type: "text", text: `Selected skill: ${skill.name}\n${skill.instructions}` });
+    if (turn.preferences) prompt.push({ type: "text", text: turn.preferences });
     if (orchestrator && http) prompt.push({ type: "text", text: ORCHESTRATOR_HINT });
     if (object(capabilities.promptCapabilities).image === true) {
       let bytesLeft = 20 * 1024 * 1024;

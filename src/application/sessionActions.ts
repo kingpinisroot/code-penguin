@@ -10,6 +10,7 @@ import { activePluginComponents, PluginRegistry } from "../plugins/index.js";
 import { loadProjectRegistry } from "../projects/index.js";
 import { appendSessionEvent, chatSettings, exportSessionMarkdown, loadSession, redactSecretsInString,
   revertSessionTurn, summarizeTokenUsage, type Session } from "../sessions/index.js";
+import { defaultModelFor } from "../llm/provider.js";
 import { DEFAULT_SUBAGENTS } from "../subagents/index.js";
 import { withFileLock } from "../util/fileLock.js";
 import { claimSessionRun, sessionRunOwner } from "./sessionRunLease.js";
@@ -150,7 +151,7 @@ export function createSessionActions(options: {
         const saved = chatSettings(session?.events ?? []);
         const runId = session && await sessionRunOwner(penguinHome, session.id);
         const provider = saved.model?.provider ?? config.model?.provider ?? "openai-compatible";
-        const model = saved.model?.model ?? config.model?.name ?? "gpt-4o-mini";
+        const model = saved.model?.model ?? config.model?.name ?? defaultModelFor(provider);
         return { provider, model, runId, message: [`Workspace: ${workspace}`, `Session: ${session?.title || session?.id || "New conversation"}`,
           `Model: ${provider} / ${model}`, `Permissions: ${config.permissions?.mode ?? "default"}`, `Run: ${runId ? "active" : "idle"}`].join("\n") };
       }
