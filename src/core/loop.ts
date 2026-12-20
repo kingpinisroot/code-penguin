@@ -429,6 +429,8 @@ export interface ResponseMetadata {
 /** Desktop-supplied tools; see AgentLoopOptions.hostTools. */
 export interface HostToolProvider {
   specs: readonly ToolSpec[];
+  /** Adjacent calls of `tool` in one response may run together, up to `limit`. Other tools always run one by one. */
+  parallel?: { tool: string; limit: number };
   execute(name: string, args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
 }
 
@@ -628,7 +630,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
   let failingCount = 0;
   let loopGuardTripped = false;
   let lastRateLimits: RateLimitSnapshot | undefined;
-  const runCall = async (call: ProviderToolCall) => {
+  /** Execute a call without touching the conversation; commitCall records the outcome. */
+  const executeCall = async (call: ProviderToolCall) => {
     const prepared = tools.find((item) => item.spec.name === call.name);
     const toolSpan = telemetry.startSpan("penguin.tool", { "penguin.tool.name": call.name, "penguin.tool.source": prepared?.source ?? "unknown", "penguin.turn": turns }, runSpan);
     const started = Date.now();
@@ -638,6 +641,9 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     const durationMs = Date.now() - started;
     toolSpan.setAttributes({ "penguin.tool.outcome": toolResult.error ? "error" : "ok", "penguin.duration_ms": durationMs });
     toolSpan.end();
+    return { call, prepared, toolResult, durationMs };
+  };
+  const commitCall = async ({ call, prepared, toolResult, durationMs }: Awaited<ReturnType<typeof executeCall>>) => {
     if (prepared) {
       const capability = toolCapability(call.name, prepared.source === "browser" || prepared.source === "host" ? "builtin" : prepared.source, toolResult.args ?? call.args, prepared.server);
       attributor.recordToolCall(capability.kind, capability.id, { resultChars: toolResult.content.length, durationMs, error: Boolean(toolResult.error) });
@@ -680,6 +686,20 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
     if (toolResult.images) attachInlineImages(message, toolResult.images);
     messages.push(message);
     await opts.onMessage?.(message, { turn: turns, ...(toolResult.changes ? { changes: toolResult.changes } : {}) });
+  };
+  const runCall = async (call: ProviderToolCall) => commitCall(await executeCall(call));
+  /**
+   * Calls from `index` that may start together: one, unless the host allows adjacent calls of its tool in parallel.
+   * A call that needs approval runs alone, so a denial with guidance or a pause still skips the calls after it.
+   */
+  const batchSize = (pending: readonly ProviderToolCall[], index: number): number => {
+    const parallel = opts.hostTools?.parallel;
+    if (!parallel || tools.find((item) => item.spec.name === pending[index].name)?.source !== "host") return 1;
+    let size = 0;
+    const startsUnasked = (call: ProviderToolCall | undefined) => call?.name === parallel.tool &&
+      (permissionMode === "bypass" || permissions.checkTool(call.name, call.args, true) !== "ask");
+    while (size < parallel.limit && startsUnasked(pending[index + size])) size++;
+    return Math.max(1, size);
   };
   let preTakenGuidance: GuidanceItem[] = [];
   /** Commit waiting guidance as user messages for the next model turn. */
@@ -862,7 +882,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         ? { ...message, attachments: message.attachments.filter((source) => !sandbox.isToolPathDenied(source.path)) }
         : message);
       attributor.recordRequest(tools.map(({ spec, source, server }) => ({
-        ...toolCapability(spec.name, source === "browser" || source === "host" ? "builtin" : source, {}, server), schemaChars: JSON.stringify({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }).length,
+        ...toolCapability(spec.name, source === "browser" || source === "host" ? "builtin" : source, {}, server), schemaChars: jsonLength(spec, SCHEMA_KEYS),
       })), injectedInstructions());
       opts.onAssistantStart?.(turns);
       const requestSpan: TelemetrySpan = telemetry.startSpan("penguin.llm.request", {
@@ -915,7 +935,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       addUsage(turnReported, "cacheCreationInputTokens", response.usage?.cacheCreationInputTokens);
       addUsage(turnReported, "reasoningOutputTokens", response.usage?.reasoningOutputTokens);
       if (reportedPrompt === undefined) {
-        addUsage(turnEstimated, "promptTokens", estimateTokens(JSON.stringify(requestMessages)));
+        addUsage(turnEstimated, "promptTokens", estimateMessageTokens(requestMessages));
       }
       if (reportedCompletion === undefined) {
         addUsage(turnEstimated, "completionTokens", estimateTokens(response.content + JSON.stringify(response.toolCalls)));
@@ -961,7 +981,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
       knownContextWindow = positiveInteger(contextWindow) ?? initialContextWindow;
       compactedSinceResponse = false;
       const requestContextTokens = response.contextTokens ?? reportedPrompt;
-      contextTokens = requestContextTokens ?? estimateTokens(JSON.stringify(requestMessages));
+      contextTokens = requestContextTokens ?? estimateMessageTokens(requestMessages);
       contextTokensSource = requestContextTokens === undefined ? "estimated" : "reported";
       finishReason = response.finishReason;
       truncated = isTruncatedFinish(finishReason);
@@ -1043,7 +1063,7 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
         break;
       }
       const pending = [...calls.values()];
-      for (const [index, call] of pending.entries()) {
+      for (let index = 0, size = 1; index < pending.length; index += size) {
         // Safe pause: a running tool finishes; unstarted calls are recorded as not run.
         if (opts.pauseRequested?.() && !opts.signal?.aborted) {
           const skipped = pending.slice(index);
@@ -1061,9 +1081,11 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<LoopResult> 
           await closeCalls(skipped, TURN_STEERED_SKIPPED_RESULT);
           break;
         }
-        await runCall(call);
+        size = batchSize(pending, index);
+        // Results are recorded in call order, whichever finishes first.
+        for (const outcome of await Promise.all(pending.slice(index, index + size).map(executeCall))) await commitCall(outcome);
         if (loopGuardTripped) {
-          await closeCalls(pending.slice(index + 1), LOOP_GUARD_SKIPPED_RESULT);
+          await closeCalls(pending.slice(index + size), LOOP_GUARD_SKIPPED_RESULT);
           stopReason = "loop-guard";
           break;
         }
@@ -1132,6 +1154,34 @@ function addUsage(target: TokenUsage, key: keyof TokenUsage, value: number | und
 
 function estimateTokens(value: string): number {
   return Math.ceil(value.length / 4);
+}
+
+const SCHEMA_KEYS = ["name", "description", "inputSchema"];
+const jsonLengths = new WeakMap<object, { keys: readonly string[]; values: unknown[]; length: number }>();
+
+/**
+ * `JSON.stringify(value).length` (of `keys` only, when given), remembered per
+ * object. The conversation is measured several times each turn but only grows
+ * at its end. A replaced or added field is measured again; nested values
+ * (tool arguments, schemas) are never edited in place once recorded.
+ */
+function jsonLength(value: object, keys: readonly string[] = Object.keys(value)): number {
+  const record = value as Record<string, unknown>;
+  const known = jsonLengths.get(value);
+  if (known && known.keys.length === keys.length && keys.every((key, index) => key === known.keys[index] && record[key] === known.values[index])) {
+    return known.length;
+  }
+  const values = keys.map((key) => record[key]);
+  const length = JSON.stringify(Object.fromEntries(keys.map((key, index) => [key, values[index]]))).length;
+  jsonLengths.set(value, { keys, values, length });
+  return length;
+}
+
+/** Same result as `estimateTokens(JSON.stringify(messages))`: brackets, commas and each message. */
+export function estimateMessageTokens(messages: readonly ChatMessage[]): number {
+  let length = 2 + Math.max(0, messages.length - 1);
+  for (const message of messages) length += jsonLength(message);
+  return Math.ceil(length / 4);
 }
 
 /**
@@ -1492,7 +1542,7 @@ async function runSubagentTask(
   if (ctx.opts.trackAgents) {
     const prompt = redactSecretsInString(args.prompt);
     const task = prompt.slice(0, SUBAGENT_EVENT_LIMITS.task);
-    await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: args.prompt, task,
+    await emit(ctx.opts.ui, { type: "agent_started", data: { id, name: def.name, prompt: task, task,
       ...(task.length < prompt.length ? { taskTruncated: true } : {}), status: "running", startedAt } });
   }
   try {
@@ -1752,7 +1802,7 @@ export function planCompaction(messages: ChatMessage[], opts: CompactionOptions)
   const prior = Math.max(0, Math.floor(opts.priorCompaction?.droppedMessages ?? 0));
   const focus = opts.compactionFocus ?? opts.priorCompaction?.focus;
   const summary = opts.priorCompaction?.summary;
-  const overTokens = tokenThreshold !== undefined && estimateTokens(JSON.stringify(messages)) > tokenThreshold;
+  const overTokens = tokenThreshold !== undefined && estimateMessageTokens(messages) > tokenThreshold;
   const uncompacted = (): CompactionPlan => !prior
     ? { messages, dropped: 0, compactedNow: 0, kept: nonSystem.length }
     : { messages: [...system, compactionMarker(prior, opts.prompt, focus, summary), ...nonSystem], dropped: prior, compactedNow: 0, kept: nonSystem.length };
@@ -1761,7 +1811,7 @@ export function planCompaction(messages: ChatMessage[], opts: CompactionOptions)
   let keep = Math.max(2, Math.floor(opts.compactionKeep ?? 30));
   let recent = compactionWindow(nonSystem, keep);
   if (tokenThreshold !== undefined) {
-    while (keep > 2 && estimateTokens(JSON.stringify(recent)) > tokenThreshold / 2) {
+    while (keep > 2 && estimateMessageTokens(recent) > tokenThreshold / 2) {
       keep = Math.max(2, Math.floor(keep / 2));
       recent = compactionWindow(nonSystem, keep);
     }

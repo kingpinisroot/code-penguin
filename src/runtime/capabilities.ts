@@ -85,7 +85,8 @@ export function capabilityInventory(config: PenguinConfig, discovered: readonly 
     }),
     ...installed.map((plugin): Capability => ({
       id: `plugin:${plugin.id}`, type: "plugin", name: plugin.name, description: plugin.description,
-      source: plugin.format === "claude-code" ? "Imported Claude Code plugin" : "Installed Penguin plugin",
+      source: plugin.format === "openai" ? "Imported OpenAI plugin"
+        : plugin.format === "claude-code" ? "Imported Claude Code plugin" : "Installed Penguin plugin",
       requires: plugin.commands?.filter((command) => !plugin.skills?.some(({ id }) => id === command.skillId))
         .map((command) => `skill:${command.skillId}`),
       version: plugin.version, supportedRuntimes: plugin.compatible ? ["penguin"] : [], permissions: plugin.permissions,

@@ -6,7 +6,7 @@ import path from "node:path";
 import { loadRules, parseRule, selectRules, touchedPaths, loadRuleTool, RULE_LIMITS } from "../../src/context/rules.ts";
 import { parseSkillMarkdown } from "../../src/plugins/markdown.ts";
 import { buildPromptLayers, promptMessages } from "../../src/runtime/prompt.ts";
-import { runAgentLoop, compactMessages, planCompaction } from "../../src/core/loop.ts";
+import { runAgentLoop, compactMessages, estimateMessageTokens, planCompaction } from "../../src/core/loop.ts";
 import { SandboxManager } from "../../src/sandbox/manager.ts";
 
 async function workspace() {
@@ -167,4 +167,19 @@ test("token-threshold compaction and prior idle compaction markers", () => {
   const prior = planCompaction(messages.slice(0, 3), { prompt: "task", priorCompaction: { droppedMessages: 12, focus: "tests" } });
   assert.match(prior.messages[1].content, /Earlier 12 messages were compacted[\s\S]*focus \(preserve and prioritize\): tests/);
   assert.equal(prior.compactedNow, 0);
+});
+
+test("remembered message sizes always equal a fresh JSON estimate", () => {
+  const messages = [
+    { role: "system", content: "quotes \" and \n newlines" },
+    { role: "user", content: "ünï \ud83d\ude00 \ud800", attachments: [{ path: "a", kind: "file" }] },
+    { role: "assistant", content: "", toolCalls: [{ id: "1", name: "x", args: { deep: [1, null, undefined, { a: undefined }] } }], reasoning: undefined },
+    { role: "tool", content: "r", toolCallId: "1" },
+  ];
+  const fresh = (list) => Math.ceil(JSON.stringify(list).length / 4);
+  for (let end = 0; end <= messages.length; end++) assert.equal(estimateMessageTokens(messages.slice(0, end)), fresh(messages.slice(0, end)));
+  messages[0].content += "grown".repeat(50);
+  messages[3].reasoning = "added later";
+  delete messages[1].attachments;
+  assert.equal(estimateMessageTokens(messages), fresh(messages));
 });

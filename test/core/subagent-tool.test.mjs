@@ -304,6 +304,8 @@ test("tracked helpers report start and finish with timing, status and a bounded 
   assert.deepEqual(agents.map(({ type }) => type), ["agent_started", "agent_finished"]);
   const [started, finished] = agents.map(({ data }) => data);
   assert.deepEqual([started.id, started.name, started.status, started.task], ["call-9", "explore", "running", "Map it. token=[redacted]"]);
+  assert.equal(started.prompt, started.task);
+  assert.doesNotMatch(JSON.stringify(started), /abcdefgh1234/);
   assert.ok(!Number.isNaN(Date.parse(started.startedAt)));
   assert.deepEqual([finished.id, finished.name, finished.status, finished.success, finished.turns], ["call-9", "explore", "completed", true, 2]);
   assert.equal(finished.startedAt, started.startedAt);
@@ -331,4 +333,118 @@ test("stopping the run while a helper works finishes it as stopped", async () =>
   }, { signal: controller.signal });
   assert.equal(result.stopReason, "aborted");
   assert.deepEqual(agents.map(({ type, data }) => [type, data.status]), [["agent_started", "running"], ["agent_finished", "stopped"]]);
+});
+
+test("adjacent calls of the host's parallel tool run together up to its limit and are recorded in order", async () => {
+  const run = async (limit, names) => {
+    let active = 0;
+    let peak = 0;
+    const provider = scriptedProvider([
+      { toolCalls: names.map((name, index) => ({ id: `c${index}`, name, args: { index } })) },
+      { content: "done" },
+    ]);
+    const spec = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } });
+    const result = await runAgentLoop({
+      prompt: "go", workspace, provider, maxTurns: 3, approveTool: async () => true,
+      hostTools: { specs: [spec("delegate_task"), spec("other")], parallel: { tool: "delegate_task", limit },
+        async execute(name, args) {
+          peak = Math.max(peak, ++active);
+          // Later calls finish first.
+          await new Promise((resolve) => setTimeout(resolve, 40 - args.index * 8));
+          active--;
+          return { name, index: args.index };
+        } },
+    });
+    const ids = result.messages.filter(({ role }) => role === "tool").map(({ toolCallId }) => toolCallId);
+    assert.deepEqual(ids, names.map((_, index) => `c${index}`));
+    return peak;
+  };
+  const four = Array(4).fill("delegate_task");
+  assert.equal(await run(4, four), 4);
+  assert.equal(await run(2, four), 2);
+  assert.equal(await run(1, four), 1);
+  assert.equal(await run(4, ["other", "other", "delegate_task", "other"]), 1);
+});
+
+/** Three adjacent delegate_task calls. Returns tool results by call, the order of asks and starts, and the peak overlap. */
+async function delegateBatch({ rules = [], execute = async () => "ok", ...options } = {}) {
+  const log = [];
+  let active = 0;
+  let peak = 0;
+  const result = await runAgentLoop({
+    prompt: "go", workspace, maxTurns: 3, permissionEngine: new PermissionEngine(rules),
+    provider: scriptedProvider([
+      { toolCalls: [0, 1, 2].map((index) => ({ id: `c${index}`, name: "delegate_task", args: { index } })) }, { content: "done" }]),
+    hostTools: { specs: [{ name: "delegate_task", description: "d", inputSchema: { type: "object", properties: {} } }],
+      parallel: { tool: "delegate_task", limit: 4 },
+      async execute(_name, { index }, context) {
+        log.push(`start ${index}`);
+        peak = Math.max(peak, ++active);
+        try { await new Promise((resolve) => setTimeout(resolve, 10)); return await execute(index, context); }
+        finally { active--; }
+      } },
+    ...options,
+    ...(options.approve ? { approveTool: async ({ args }) => { log.push(`ask ${args.index}`); return options.approve(args.index); } } : {}),
+  });
+  return { result, log, peak, results: result.messages.filter(({ role }) => role === "tool").map(({ content }) => content) };
+}
+const ASK = [{ tool: "delegate_task", decision: "ask" }];
+
+test("parallel delegates that need approval are asked and run one at a time", async () => {
+  const asked = await delegateBatch({ rules: ASK, approve: (index) => index !== 1 });
+  assert.deepEqual(asked.log, ["ask 0", "start 0", "ask 1", "ask 2", "start 2"]);
+  assert.equal(asked.peak, 1);
+  assert.match(asked.results[1], /Permission denied by user/);
+
+  // Nothing to ask: bypass and allowed calls overlap, denied ones never start.
+  const never = () => assert.fail("must not ask");
+  assert.equal((await delegateBatch({ rules: ASK, permissionMode: "bypass", approve: never })).peak, 3);
+  assert.equal((await delegateBatch({ approve: never })).peak, 3);
+  const denied = await delegateBatch({ rules: [{ tool: "delegate_task", decision: "deny" }], approve: never });
+  assert.deepEqual(denied.log, []);
+  assert.ok(denied.results.every((content) => /Permission denied/.test(content)));
+});
+
+test("denying one delegate with guidance, or pausing, skips the delegates after it", async () => {
+  let steer = false;
+  const guidance = { hasPending: () => steer, hasSteerPending: () => steer, delivered() {}, close() {},
+    take() { steer = false; return [{ id: "g", text: "Do it yourself", submittedAt: 0 }]; } };
+  const steered = await delegateBatch({ rules: ASK, guidance, approve: () => { steer = true; return false; } });
+  assert.deepEqual(steered.log, ["ask 0"]);
+  assert.equal(steered.results.length, 3);
+
+  let paused = false;
+  const pause = await delegateBatch({ rules: ASK, pauseRequested: () => paused, approve: () => { paused = true; return true; } });
+  assert.deepEqual(pause.log, ["ask 0", "start 0"]);
+  assert.equal(pause.result.stopReason, "paused");
+});
+
+test("stopping the run ends every parallel delegate and records one result for each", async () => {
+  const controller = new AbortController();
+  const signals = [];
+  const { result, results } = await delegateBatch({ signal: controller.signal, execute: async (index, { signal }) => {
+    signals.push(signal.aborted);
+    if (index === 0) controller.abort();
+    if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    throw new Error("stopped");
+  } });
+  assert.equal(result.stopReason, "aborted");
+  assert.equal(signals.length, 3);
+  assert.equal(results.length, 3);
+  assert.ok(results.every((content) => /Run stopped/.test(content)));
+});
+
+test("a long helper task reaches the helper whole but is bounded in agent_started", async () => {
+  const prompt = "x".repeat(SUBAGENT_EVENT_LIMITS.task + 500);
+  const events = [];
+  let received;
+  await runAgentLoop({
+    prompt: "go", workspace, subagents: helpers, approveTool: async () => true, trackAgents: true, maxTurns: 3,
+    provider: scriptedProvider([{ toolCalls: [{ id: "c", name: "task", args: { agent: "explore", prompt } }] }, { content: "done" }]),
+    subagentManager: { async spawn(def, task) { received = task; return { name: def.name, output: "ok", toolsUsed: [], summary: "ok", success: true, turns: 1 }; } },
+    ui: { onEvent: (event) => { events.push(event); } },
+  });
+  const { data } = events.find(({ type }) => type === "agent_started");
+  assert.equal(received, prompt);
+  assert.deepEqual([data.prompt.length, data.task.length, data.taskTruncated], [SUBAGENT_EVENT_LIMITS.task, SUBAGENT_EVENT_LIMITS.task, true]);
 });

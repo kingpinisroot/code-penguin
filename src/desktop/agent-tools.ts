@@ -105,6 +105,7 @@ export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
   return {
     specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC,
       ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC] : [])],
+    ...(binding.orchestrator ? { parallel: { tool: DELEGATE_TASK_TOOL_SPEC.name, limit: binding.orchestrator.maxConcurrent } } : {}),
     async execute(name, input, { signal, callId, parent }) {
       if (signal?.aborted) throw new Error("Run stopped");
       const { scrub } = binding;

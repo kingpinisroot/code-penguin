@@ -9,8 +9,10 @@ import type { ToolSpec } from "../tools/types.js";
 export const ORCHESTRATOR_MCP_NAME = "penguin_orchestrator";
 export const ORCHESTRATOR_TOOL_NAMES = Object.freeze(["orchestrator_capabilities", "delegate_task"] as const);
 export type OrchestratorToolName = typeof ORCHESTRATOR_TOOL_NAMES[number];
-/** Delegated tasks one parent run may have in flight. */
+/** Most delegated tasks one parent run may have in flight; agent.maxConcurrentDelegates can lower it. */
 export const MAX_CONCURRENT_DELEGATES = 4;
+/** Delegated tasks of one run that may wait for a free slot. */
+export const MAX_QUEUED_DELEGATES = 16;
 
 export function isReservedOrchestratorName(name: string): boolean {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "_") === ORCHESTRATOR_MCP_NAME;
@@ -74,7 +76,7 @@ export const DELEGATE_TASK_TOOL_SPEC: ToolSpec = Object.freeze({
     "does not see this conversation, so include every needed detail, file path and constraint in task. It works in the same " +
     "workspace with this session's permissions (never more) and cannot delegate further. Omit target to use this session's own " +
     "runtime and model. Call orchestrator_capabilities first to find exact runtime, provider and model IDs. Independent tasks may " +
-    `be delegated in parallel, at most ${MAX_CONCURRENT_DELEGATES} at a time.`,
+    `be delegated in parallel: at most ${MAX_CONCURRENT_DELEGATES} run at a time (maxConcurrent in orchestrator_capabilities), further calls wait in order.`,
   inputSchema: {
     type: "object",
     properties: {

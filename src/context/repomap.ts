@@ -8,6 +8,7 @@
 // breaks) so the same inputs always render the same map.
 
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { compileGlob, normalizeRelativePath, type GlobMatcher } from "../util/glob.js";
@@ -100,23 +101,29 @@ export interface RepoMap {
   totalFiles: number;
   /** True when ranked files were left out to respect the budget or file limit. */
   truncated: boolean;
-  /** Stable hash of the discovered files (path, size, mtime) and the options that affect output. */
+  /** Stable hash of the discovered files (path, size, mtime, ctime) and the options that affect output. */
   fingerprint: string;
   cached: boolean;
 }
 
 interface FileEntry {
   mtimeMs: number;
+  /** Changes on every write, even one that restores the old mtime. */
+  ctimeMs: number;
   size: number;
   definitions: RepoMapSymbol[];
   identifiers: string[];
 }
 
+/** Workspaces whose file analyses stay cached; the least recently used is dropped first. */
+const MAX_CACHED_WORKSPACES = 4;
+const MAX_CACHED_RENDERS = 16;
+
 /**
- * Per-workspace cache. File analyses are reused while (mtime, size) are
+ * Per-workspace cache. File analyses are reused while (mtime, ctime, size) are
  * unchanged; rendered maps are reused while the fingerprint is unchanged.
  * Callers that write files should call `invalidate` with the written paths,
- * because two writes inside one mtime tick with an equal size cannot be told
+ * because two writes inside one clock tick with an equal size cannot be told
  * apart from metadata alone.
  */
 export class RepoMapCache {
@@ -124,26 +131,38 @@ export class RepoMapCache {
   private readonly renders = new Map<string, RepoMap>();
 
   entries(workspace: string): Map<string, FileEntry> {
-    let map = this.files.get(workspace);
-    if (!map) { map = new Map(); this.files.set(workspace, map); }
+    const map = this.files.get(workspace) ?? new Map<string, FileEntry>();
+    this.files.delete(workspace);
+    this.files.set(workspace, map);
+    while (this.files.size > MAX_CACHED_WORKSPACES) this.files.delete(this.files.keys().next().value!);
     return map;
   }
 
-  render(key: string): RepoMap | undefined { return this.renders.get(key); }
+  render(key: string): RepoMap | undefined {
+    const map = this.renders.get(key);
+    if (map) this.remember(key, map);
+    return map;
+  }
 
   remember(key: string, map: RepoMap): void {
     this.renders.delete(key);
     this.renders.set(key, map);
-    while (this.renders.size > 16) this.renders.delete(this.renders.keys().next().value!);
+    while (this.renders.size > MAX_CACHED_RENDERS) this.renders.delete(this.renders.keys().next().value!);
   }
 
   /** Drop cached analyses for specific workspace-relative or absolute paths, or for the whole workspace. */
   invalidate(workspace: string, paths?: readonly string[]): void {
-    this.renders.clear();
-    if (!paths) { this.files.delete(workspace); return; }
-    const entries = this.files.get(workspace);
+    // Entries are keyed by the real path, as in buildRepoMap.
+    let root = workspace;
+    try { root = realpathSync(workspace); } catch { /* A removed workspace keeps its given path. */ }
+    for (const key of [...this.renders.keys()]) if (key.startsWith(`${root}\0`)) this.renders.delete(key);
+    if (!paths) { this.files.delete(root); return; }
+    const entries = this.files.get(root);
     if (!entries) return;
-    for (const file of paths) entries.delete(relativeTo(workspace, file));
+    for (const file of paths) {
+      entries.delete(relativeTo(workspace, file));
+      entries.delete(relativeTo(root, file));
+    }
   }
 }
 
@@ -176,7 +195,7 @@ async function gitignorePatterns(workspace: string): Promise<GlobMatcher[]> {
   return patterns;
 }
 
-interface Discovered { relative: string; absolute: string; mtimeMs: number; size: number; language: Language }
+interface Discovered { relative: string; absolute: string; mtimeMs: number; ctimeMs: number; size: number; language: Language }
 
 async function discover(options: Required<Pick<RepoMapOptions, "maxFiles" | "maxFileBytes">> & RepoMapOptions, root: string) {
   const ignore = [...await gitignorePatterns(root), ...(options.exclude ?? []).map((pattern) => compileGlob(pattern))];
@@ -207,7 +226,7 @@ async function discover(options: Required<Pick<RepoMapOptions, "maxFiles" | "max
       const info = await fs.lstat(absolute).catch(() => undefined);
       if (!info?.isFile() || info.size > options.maxFileBytes || info.nlink > 1) continue;
       if (found.length >= options.maxFiles) { truncated = true; queue.length = 0; break; }
-      found.push({ relative, absolute, mtimeMs: info.mtimeMs, size: info.size, language });
+      found.push({ relative, absolute, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size, language });
     }
   }
   found.sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0));
@@ -254,12 +273,12 @@ function extractIdentifiers(content: string): string[] {
 
 async function analyze(file: Discovered, cache: Map<string, FileEntry>): Promise<FileEntry | undefined> {
   const previous = cache.get(file.relative);
-  if (previous && previous.mtimeMs === file.mtimeMs && previous.size === file.size) return previous;
+  if (previous && previous.mtimeMs === file.mtimeMs && previous.ctimeMs === file.ctimeMs && previous.size === file.size) return previous;
   const buffer = await readBoundedFile(file.absolute, { strictPath: true, maxBytes: file.size }).then(result => result.data).catch(() => undefined);
   if (!buffer || buffer.includes(0)) { cache.delete(file.relative); return undefined; }
   const content = buffer.toString("utf8");
   const entry: FileEntry = {
-    mtimeMs: file.mtimeMs, size: file.size,
+    mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs, size: file.size,
     definitions: extractDefinitions(content, file.language),
     identifiers: extractIdentifiers(content),
   };
@@ -320,7 +339,8 @@ export async function buildRepoMap(options: RepoMapOptions): Promise<RepoMap> {
   const mentioned = [...new Set(options.mentionedIdentifiers ?? [])].filter((name) => /^[A-Za-z_$][\w$]{1,127}$/.test(name)).sort();
   const fingerprint = createHash("sha256").update(JSON.stringify({
     v: REPO_MAP_VERSION, tokenBudget, maxFiles, maxFileBytes, focus, mentioned, exclude: options.exclude ?? [],
-    files: found.map(({ relative, mtimeMs, size }) => [relative, mtimeMs, size]),
+    fileLimitReached,
+    files: found.map(({ relative, mtimeMs, ctimeMs, size }) => [relative, mtimeMs, ctimeMs, size]),
   })).digest("hex");
   const rendered = cache.render(`${root}\0${fingerprint}`);
   if (rendered) return { ...rendered, cached: true };

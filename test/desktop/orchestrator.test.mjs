@@ -292,17 +292,85 @@ test("Penguin delegates of an external lead get the run's local MCP servers and 
   assert.match(JSON.stringify(events.filter(({ type }) => type === "agent_delta")), /\[redacted\]/);
 });
 
-test("at most four delegates run at once", async (t) => {
-  const gates = [];
-  const codex = fakeRuntime("codex", "Codex", () => new Promise((resolve) => gates.push(() => resolve({ state: "completed", code: 0 }))));
+/** A Codex stand-in whose turns end only when the test says so. */
+function heldCodex() {
+  const held = [];
+  const codex = fakeRuntime("codex", "Codex", (turn) => new Promise((resolve) => {
+    const end = () => resolve({ state: turn.signal.aborted ? "cancelled" : "completed", code: 0 });
+    turn.signal.addEventListener("abort", end, { once: true });
+    held.push({ prompt: turn.prompt, end });
+  }));
+  return { codex, held, prompts: () => held.map(({ prompt }) => prompt) };
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+test("four delegates run at once by default and further ones wait in order", async (t) => {
+  const { codex, held, prompts } = heldCodex();
   const { orchestrator } = orchestratorFor(t, { runtimes: { codex: codex.runtime } });
-  const running = Array.from({ length: 4 }, (_, index) => orchestrator.delegate({ task: `task ${index}`, target: { runtime: "codex" } }));
-  while (gates.length < 4) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(orchestrator.running, 4);
-  await assert.rejects(orchestrator.delegate({ task: "fifth", target: { runtime: "codex" } }), /At most 4 delegated tasks/);
-  for (const open of gates) open();
-  assert.deepEqual((await Promise.all(running)).map(({ status }) => status), ["completed", "completed", "completed", "completed"]);
+  const all = Array.from({ length: 6 }, (_, index) => orchestrator.delegate({ task: `task ${index}`, target: { runtime: "codex" } }));
+  await settle();
+  assert.deepEqual([orchestrator.running, orchestrator.queued, orchestrator.maxConcurrent], [4, 2, 4]);
+  assert.equal(held.length, 4);
+  held[2].end();
+  await settle();
+  assert.equal(prompts()[4], "task 4");
+  assert.deepEqual([orchestrator.running, orchestrator.queued], [4, 1]);
+  for (let index = 0; index < 6; index++) { held[index]?.end(); await settle(); }
+  assert.ok((await Promise.all(all)).every(({ status }) => status === "completed"));
+  assert.deepEqual([orchestrator.running, orchestrator.queued], [0, 0]);
+});
+
+test("the configured limit covers Penguin and external delegates together", async (t) => {
+  const { codex, held } = heldCodex();
+  const helper = fakeSubagents();
+  const { orchestrator } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, subagents: helper.subagents, maxConcurrent: 1 });
+  assert.equal((await orchestrator.capabilities({})).maxConcurrent, 1);
+  const external = orchestrator.delegate({ task: "external", target: { runtime: "codex" } });
+  const native = orchestrator.delegate({ task: "native", target: { provider: "faik", model: "gpt-6.2-sol" } });
+  await settle();
+  assert.equal(helper.calls.length, 0);
+  held[0].end();
+  assert.deepEqual([(await external).status, (await native).status, helper.calls.length], ["completed", "completed", 1]);
+
+  for (const [given, used] of [[0, 1], [9, 4]]) assert.equal(orchestratorFor(t, { maxConcurrent: given }).orchestrator.maxConcurrent, used);
+});
+
+test("a failed delegate gives its slot to the next one", async (t) => {
+  const helper = fakeSubagents();
+  const { orchestrator } = orchestratorFor(t, { subagents: helper.subagents, maxConcurrent: 1 });
+  const unknown = orchestrator.delegate({ task: "bad", target: { runtime: "codex" } });
+  const next = orchestrator.delegate({ task: "good", target: { provider: "faik", model: "gpt-6.2-sol" } });
+  await assert.rejects(unknown);
+  assert.equal((await next).status, "completed");
   assert.equal(orchestrator.running, 0);
+});
+
+test("a waiting delegate can be cancelled alone, the queue is bounded, and stopping the run empties it", async (t) => {
+  const { codex, held, prompts } = heldCodex();
+  const { orchestrator, controller, events } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, maxConcurrent: 1 });
+  const delegate = (task, signal) => orchestrator.delegate({ task, target: { runtime: "codex" } }, signal ? { signal } : {});
+  const first = delegate("first");
+  const disconnect = new AbortController();
+  const cancelled = delegate("cancelled", disconnect.signal);
+  const second = delegate("second");
+  await settle();
+  disconnect.abort();
+  await assert.rejects(cancelled, /stopped before it started/);
+  assert.equal(orchestrator.queued, 1);
+  held[0].end();
+  await first;
+  await settle();
+  assert.deepEqual(prompts(), ["first", "second"]);
+
+  const waiting = Array.from({ length: 16 }, (_, index) => delegate(`wait ${index}`));
+  const outcomes = Promise.allSettled(waiting);
+  await assert.rejects(delegate("one too many"), /16 are waiting/);
+  controller.abort();
+  assert.equal((await second).status, "stopped");
+  assert.ok((await outcomes).every(({ status }) => status === "rejected"));
+  assert.deepEqual([orchestrator.running, orchestrator.queued], [0, 0]);
+  assert.equal(held.length, 2);
+  assert.equal(events.filter(({ type }) => type === "agent_started").length, 2);
 });
 
 test("unknown or ambiguous models are errors and no other model is used", async (t) => {
