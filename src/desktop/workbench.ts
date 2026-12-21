@@ -80,7 +80,12 @@ export type WorkbenchErrorCode =
   | "not_a_git_repository" | "git_unavailable" | "git_timeout" | "git_failed"
   | "unsupported_preview" | "unsafe_to_open" | "not_active_project" | "unknown_revision" | "untracked_file"
   | "changeset_changed" | "too_many_streams" | "watch_unavailable"
-  | "checkpoint_not_found" | "confirmation_required" | "path_not_in_checkpoint" | "restore_conflict" | "workspace_changed";
+  | "checkpoint_not_found" | "confirmation_required" | "path_not_in_checkpoint" | "restore_conflict" | "workspace_changed"
+  // Git writes (git-write.ts)
+  | "not_trusted" | "unsafe_repository_config" | "operation_in_progress" | "index_locked" | "detached_head"
+  | "signing_required" | "nothing_to_commit" | "identity_missing" | "hook_failed" | "nothing_to_push" | "no_remote"
+  | "push_rejected" | "auth_required" | "push_failed" | "same_branch" | "pr_unavailable" | "push_first" | "pr_failed"
+  | "gh_unavailable" | "preview_changed";
 
 export class WorkbenchError extends RequestError {
   constructor(status: number, code: WorkbenchErrorCode, message: string, details?: Record<string, unknown>) {

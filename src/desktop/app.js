@@ -1983,11 +1983,20 @@ function markdown(text) {
 
 // Rebuild line spans from the highlighter DOM. Multi-line tokens keep their
 // classes across newlines, and neither the gutter nor the toolbar enters Copy.
+// Fences without a language are guessed among common grammars. A weak guess
+// (command output, prose, short snippets) stays plain.
+const AUTO_LANGUAGES = ["bash", "javascript", "typescript", "python", "json", "yaml", "css", "xml", "sql", "rust", "go",
+  "java", "c", "cpp", "csharp", "php", "ruby", "diff", "ini"];
+const AUTO_MIN_RELEVANCE = 4;
 function codeLines(text, language, kind) {
   const code = el("code");
   const source = el("code", text);
   if (kind === "code" && language && text.length < 100000 && hljs.getLanguage(language))
     source.innerHTML = hljs.highlight(text, { language, ignoreIllegals: true }).value;
+  else if (kind === "code" && !language && text.length < 20000) {
+    const guess = hljs.highlightAuto(text, AUTO_LANGUAGES);
+    if (guess.language && guess.relevance >= AUTO_MIN_RELEVANCE) source.innerHTML = guess.value;
+  }
   let line = el("span", undefined, "code-line");
   code.append(line);
   function visit(node, classes) {
@@ -6184,7 +6193,7 @@ function modal(title, action, submit, fields = [], description, closedBy = "clos
     $("dialog-error").hidden = true;
     $("dialog-x").disabled = $("cancel").disabled = true;
     try {
-      if (await submit(new FormData(form)) !== false) $("dialog").close();
+      if (await submit(new FormData(form), event.submitter) !== false) $("dialog").close();
     } catch (error) {
       // A dialog closed before the server refused must not hide the reason.
       if (!$("dialog").open) return notice(error.message);
@@ -8571,9 +8580,11 @@ function renderHooks() {
   const labels = new Map(hookEvents);
   const projectId = activeProject()?.id;
   const rows = hooks.map(hook => {
-    const title = labels.get(hook.event) ?? hook.event;
+    const when = labels.get(hook.event) ?? hook.event;
+    // A named hook shows its name; the event moves into the description, so several hooks of one event stay apart.
+    const title = hook.name || when;
     const source = hook.scope === "plugin" ? "Plugin · " + hook.source : hook.source;
-    const description = [hook.claudeEvent, hook.matcher && "Matches " + hook.matcher,
+    const description = [hook.name && when, hook.claudeEvent, hook.matcher && "Matches " + hook.matcher,
       (hook.timeoutMs ?? 5000) + " ms timeout"].filter(Boolean).join(" · ");
     const actions = [];
     if (hook.editable) {
@@ -8599,6 +8610,21 @@ function renderHooks() {
     const copy = row.firstElementChild;
     copy.querySelector("h3").append(el("span", source, "mcp-scope"), statusChip(hook.status, hook.reason));
     if (hook.reasonLabel && !hook.enabled) copy.append(el("small", hook.reasonLabel));
+    if (hook.editable) {
+      // Lists never carry commands (they can hold secrets): load it only when asked.
+      const details = el("details", undefined, "hook-command");
+      const command = el("pre", "Loading…");
+      details.append(el("summary", "Show command"), command);
+      details.ontoggle = async () => {
+        if (!details.open || details.dataset.loaded) return;
+        try {
+          const { hook: detail } = await request("/api/hooks/" + encodeURIComponent(hook.id) + "?projectId=" + encodeURIComponent(projectId ?? ""));
+          command.textContent = detail.command;
+          details.dataset.loaded = "true";
+        } catch (error) { command.textContent = error.message; }
+      };
+      copy.append(details);
+    }
     if (hook.toggleable && projectId) copy.append(projectSwitch(hook.id, title + " · " + source, hook.enabled));
     return row;
   });
@@ -8615,6 +8641,8 @@ function renderHooks() {
 function hookDialog(item) {
   const event = field("Run when", "event", item?.event ?? "pre_tool", { choices: hookEvents });
   const command = field("Shell command", "command", item?.command, { required: true, multiline: true });
+  const name = field("Name (optional)", "name", item?.name, { placeholder: "Block shell commands in tests" });
+  name.lastElementChild.maxLength = 80;
   const matcher = field("Matcher (optional regex)", "matcher", item?.matcher);
   const timeout = field("Timeout (ms)", "timeoutMs", item?.timeoutMs ?? 5000, { type: "number", required: true, min: 50, max: 60000 });
   const projectId = activeProject()?.id;
@@ -8645,7 +8673,7 @@ function hookDialog(item) {
     await request(item ? "/api/hooks/" + encodeURIComponent(item.id) : "/api/hooks",
       item ? "PATCH" : "POST", { ...Object.fromEntries(form), projectId });
     await reloadBoot();
-  }, [scope, hint, event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
+  }, [scope, hint, name, event, command, matcher, timeout], "Hooks receive event data as JSON on standard input.");
 }
 
 function mcpDialog(item, entry) {

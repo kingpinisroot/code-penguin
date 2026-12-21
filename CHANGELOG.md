@@ -2,6 +2,14 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## 0.5.9
+
+- The workbench Git panel can stage, unstage, commit, push and open a pull request in trusted projects. Push and pull request show what they will send first. Hooks run as in a terminal, and Penguin refuses force-pushes, signed commits and repositories whose own Git config names programs Git would run.
+- Code blocks without a language are colored when they clearly are code. Command output stays plain.
+- Hooks can have a name, and each hook in the list can show its command, so several hooks of one event stay apart.
+- An installed theme can be removed even while it is in use: Code Penguin returns to its preset colors first.
+- Theme import also takes T3 Code theme JSON. Penguin converts its colours, keeps the author and lists what it left out, such as custom CSS. A theme with a light and a dark variant becomes two themes.
+
 ## 0.5.8
 
 - Delegated tasks run in the background. The lead agent keeps working or ends its turn, and Penguin hands it each result when the task finishes. The chat stays active until then. Agents can check a task with `task_status` and stop it with `task_cancel`.

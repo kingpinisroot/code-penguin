@@ -19,12 +19,14 @@ import { record, RequestError } from "./request.js";
 
 const ROUTE = /^\/api\/hooks(?:\/([^/]+))?$/;
 const MAX_HOOKS = 64;
+const HOOK_NAME_CHARS = 80;
 
 export interface HookItem {
   id: string;
   event: string;
   claudeEvent?: string;
   matcher?: string;
+  name?: string;
   timeoutMs?: number;
   scope: HookScope;
   source: string;
@@ -44,6 +46,7 @@ export function hookSummary(hook: HookSource["hook"]) {
     id: hookId(hook), event: hook.event,
     ...(typeof hook.claudeEvent === "string" ? { claudeEvent: hook.claudeEvent } : {}),
     ...(typeof hook.matcher === "string" && hook.matcher ? { matcher: hook.matcher } : {}),
+    ...(typeof hook.name === "string" && hook.name.trim() ? { name: hook.name.trim().slice(0, HOOK_NAME_CHARS) } : {}),
     ...(typeof hook.timeoutMs === "number" ? { timeoutMs: hook.timeoutMs } : {}),
   };
 }
@@ -78,7 +81,12 @@ export function hookInput(input: Record<string, unknown>): HookDef {
   const timeoutMs = input.timeoutMs === undefined || input.timeoutMs === null || input.timeoutMs === "" ? 5000
     : typeof input.timeoutMs === "string" || typeof input.timeoutMs === "number" ? Number(input.timeoutMs) : NaN;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 60_000) invalid("Timeout must be between 50 and 60000 ms.");
-  return { event: input.event as HookEvent, command, ...(matcher.trim() ? { matcher: matcher.trim() } : {}), timeoutMs };
+  const name = input.name === undefined || input.name === null ? "" : input.name;
+  if (typeof name !== "string" || name.trim().length > HOOK_NAME_CHARS || /[\u0000-\u001f\u007f]/.test(name.trim())) {
+    invalid(`Hook names have up to ${HOOK_NAME_CHARS} characters on one line.`);
+  }
+  return { event: input.event as HookEvent, command, ...(matcher.trim() ? { matcher: matcher.trim() } : {}),
+    ...((name as string).trim() ? { name: (name as string).trim() } : {}), timeoutMs };
 }
 
 const indexOfHook = (hooks: readonly unknown[], id: string) => hooks.findIndex((item) => {
@@ -101,7 +109,7 @@ export function changeHooks(hooks: readonly unknown[], id: string | undefined, h
     if (next.length >= MAX_HOOKS) invalid(`Keep up to ${MAX_HOOKS} hooks in one place.`);
     next.push(hook);
   } else {
-    const { matcher: _matcher, ...kept } = next[index] as HookDef;
+    const { matcher: _matcher, name: _name, ...kept } = next[index] as HookDef;
     next[index] = { ...kept, ...hook };
   }
   return next;
@@ -169,7 +177,7 @@ export async function handleHookRoute(request: IncomingMessage, response: Server
   const input = method === "POST" || method === "PATCH" ? record(await ctx.body(request)) : {};
   const projectId = input.projectId ?? url.searchParams.get("projectId") ?? undefined;
   if (projectId !== undefined && typeof projectId !== "string") throw new RequestError(400, "Invalid project ID.");
-  const unknown = Object.keys(input).find((key) => !["projectId", "scope", "event", "command", "matcher", "timeoutMs"].includes(key));
+  const unknown = Object.keys(input).find((key) => !["projectId", "scope", "event", "command", "matcher", "name", "timeoutMs"].includes(key));
   if (unknown) invalid(`Unknown hook setting: ${unknown.slice(0, 60)}.`);
 
   const find = (view: HookView) => {

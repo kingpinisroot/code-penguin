@@ -126,6 +126,7 @@ import { integrationsModel, type IntegrationReason } from "./integrations.js";
 import { isEnvironmentFile, isTraversalQuery, MESSAGE_SEARCH_BUDGET_MS, MESSAGE_SEARCH_MIN_QUERY, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
 import { ONBOARDING_STEPS, UiStateStore, onboardingProgress, type OnboardingSignals, type OnboardingState } from "./ui-state.js";
 import { searchThreadContent, searchThreads } from "../sessions/threads.js";
+import { gitCommit, gitPullRequest, gitPush, gitStage, gitUnstage, type GitWriteScope } from "./git-write.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -873,6 +874,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
    * when it has none) and the sandbox deny list. Shared by the HTTP routes,
    * the event stream and the Electron file actions.
    */
+  /** The latest Git write per workspace: writes to one repository run one after another. */
+  const gitWrites = new Map<string, Promise<void>>();
   const workbenchContext = async (projectParam: string | null, requireActive = false) => {
     const { prefs, projects, selectedProjectId } = projectState();
     const projectId = projectParam ?? selectedProjectId ?? "";
@@ -1257,6 +1260,36 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // project, filtered by the same sandbox deny list as file mentions.
       const { projectId, scope } = await workbenchContext(searchParams.get("projectId"));
       json(response, { projectId, ...await workbenchRoutes[pathname](scope) });
+      return;
+    }
+    const gitWriteRoutes: Record<string, (scope: GitWriteScope, input: Record<string, unknown>, signal: AbortSignal) => Promise<object>> = {
+      "/api/git/stage": gitStage,
+      "/api/git/unstage": gitUnstage,
+      "/api/git/commit": gitCommit,
+      "/api/git/push": gitPush,
+      "/api/git/pull-request": gitPullRequest,
+    };
+    if (request.method === "POST" && Object.hasOwn(gitWriteRoutes, pathname)) {
+      // The user's own Git actions: trusted projects only, one write per repository at a time.
+      const input = await bodyOf(request);
+      const projectParam = typeof input.projectId === "string" ? input.projectId : null;
+      const { projectId, scope } = await workbenchContext(projectParam);
+      const trusted = await trustFor(scope.workspace);
+      const closed = new AbortController();
+      const onClose = () => { if (!response.writableEnded) closed.abort(); };
+      response.once("close", onClose);
+      try {
+        // One queue per real folder, so two spellings of one workspace still take turns.
+        const key = await realpath(scope.workspace).catch(() => scope.workspace);
+        const previous = gitWrites.get(key) ?? Promise.resolve();
+        const work = previous.catch(() => undefined).then(() => gitWriteRoutes[pathname]({ ...scope, trusted }, input, closed.signal));
+        const settled = work.then(() => undefined, () => undefined);
+        gitWrites.set(key, settled);
+        void settled.then(() => { if (gitWrites.get(key) === settled) gitWrites.delete(key); });
+        json(response, { projectId, ...await work });
+      } finally {
+        response.off("close", onClose);
+      }
       return;
     }
     if (pathname === "/api/mentions" && request.method === "GET") {

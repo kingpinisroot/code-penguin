@@ -1,4 +1,5 @@
-import { auditTheme, contrastRatio, hexToHsb, hsbToHex, normalizePalette, parseTheme, THEME_LIMITS, themeColors } from "./theme.js";
+import { convertThemeInput, THEME_INPUT_BYTES } from "./theme-convert.js";
+import { auditTheme, contrastRatio, hexToHsb, hsbToHex, normalizePalette, parseTheme, themeColors } from "./theme.js";
 
 const fields = ["theme", "accent", "systemColor", "density"];
 const roles = { background: "canvas", surface: "surface", text: "text", accent: "accent" };
@@ -307,6 +308,7 @@ function themeScene(el, colors, large = false) {
   const scene = el("div", undefined, "theme-scene");
   scene.ariaHidden = "true";
   if (large) scene.dataset.size = "large";
+  else scene.classList.add("theme-mini");
   const part = (cls, ...children) => {
     const node = el("div", undefined, cls);
     node.append(...children);
@@ -460,7 +462,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     return true;
   };
 
-  function choose(id) {
+  function choose(id, { useNow = false } = {}) {
     const theme = definitions.get(id);
     if (!theme || readOnly()) return;
     const slot = slotOf(saved());
@@ -469,7 +471,7 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
     undo = { slots, mode: saved().theme };
     const next = { ...slots, [theme.appearance]: id };
     if (slot === theme.appearance) return commit(next, theme.name + " is now your " + slot + " theme." + custom);
-    if (saved().theme === "system") return commit(next, theme.name + " is set for " + theme.appearance + " mode. Your system uses " + slot + " mode right now.");
+    if (!useNow && saved().theme === "system") return commit(next, theme.name + " is set for " + theme.appearance + " mode. Your system uses " + slot + " mode right now.");
     commit(next, "Switching to " + theme.appearance + " mode…");
     void setMode(theme.appearance).then(done => {
       if (done) say("Switched to " + theme.appearance + " mode with " + theme.name + "." + custom);
@@ -496,53 +498,137 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
 
   // ---- Import, export and removal ------------------------------------------------
   function importTheme() {
-    const source = field("Theme JSON", "theme", "", { multiline: true, rows: 9, required: true, placeholder: "Paste a theme here" });
+    const source = field("Theme JSON", "theme", "", { multiline: true, rows: 5, required: true, placeholder: "Paste a theme here" });
     const input = source.lastElementChild;
     input.spellcheck = false;
-    const picker = el("label", "Theme file");
+    const picker = el("div");
     const file = el("input");
     file.type = "file";
     file.accept = ".json,application/json";
-    picker.append(file);
+    file.hidden = true;
+    picker.append(button("Choose JSON file…", () => file.click()), file);
     const result = el("div", undefined, "theme-import-result");
     result.setAttribute("role", "status");
-    const read = () => {
-      const text = input.value.trim();
-      if (new Blob([text]).size > THEME_LIMITS.bytes) throw new Error("This theme is too large. The limit is " + THEME_LIMITS.bytes / 1024 + " KB.");
-      let data;
-      try { data = JSON.parse(text); } catch { throw new Error("This is not valid JSON."); }
-      return parseTheme(data);
+    const dialog = $("dialog");
+    const add = el("button", "Add");
+    add.type = "submit";
+    const use = $("confirm");
+    let revision = 0;
+    const reset = (message) => {
+      revision++;
+      add.disabled = use.disabled = true;
+      $("dialog-error").hidden = true;
+      result.replaceChildren();
+      if (message) result.append(el("p", message, "theme-import-error"));
+      repaint();
     };
-    const check = () => {
-      if (!input.value.trim()) return result.replaceChildren();
-      try {
-        const theme = read();
-        const facts = el("div");
-        facts.append(el("strong", theme.name), el("p", title(theme.appearance) + " theme · " + badgeText(theme), "muted"));
-        if (definitions.has(theme.id)) facts.append(el("p", "A theme with the ID “" + theme.id + "” is already installed. Change the ID to keep both.", "theme-import-error"));
-        result.replaceChildren(themeScene(el, colorsOf(theme)), facts);
-      } catch (error) { result.replaceChildren(el("p", error.message, "theme-import-error")); }
-    };
-    input.oninput = check;
-    file.onchange = async () => {
-      const [chosen] = file.files;
-      if (!chosen) return;
-      if (chosen.size > THEME_LIMITS.bytes) {
-        result.replaceChildren(el("p", "This file is too large. The limit is " + THEME_LIMITS.bytes / 1024 + " KB.", "theme-import-error"));
-        return;
+    function check() {
+      if (!input.value.trim()) return reset();
+      let converted;
+      try { converted = convertThemeInput(input.value); }
+      catch (error) { return reset(error.message); }
+      revision++;
+      $("dialog-error").hidden = true;
+      const { themes, format, notes } = converted;
+      const facts = el("div", undefined, "theme-import-facts");
+      const name = el("strong");
+      const contrast = el("span", undefined, "muted");
+      const sample = el("div", undefined, "theme-import-sample");
+      const details = el("div", undefined, "theme-import-details");
+      details.append(el("span", format === "t3" ? "T3 Code theme" : "Penguin theme", "theme-import-format"), name, contrast);
+      facts.append(sample, details);
+      result.replaceChildren(facts);
+      function preview(theme) {
+        apply(document.documentElement, { ...saved(), theme: theme.appearance }, theme);
+        sample.replaceChildren(themeScene(el, colorsOf(theme)));
+        name.textContent = theme.name;
+        contrast.textContent = title(theme.appearance) + " · " + badgeText(theme);
       }
-      try { input.value = await chosen.text(); } catch { return result.replaceChildren(el("p", "Could not read this file.", "theme-import-error")); }
-      check();
+      const initial = themes.find(theme => theme.appearance === slotOf(saved())) ?? themes[0];
+      preview(initial);
+      if (themes.length > 1) {
+        const variant = el("select");
+        variant.ariaLabel = "Preview variant";
+        for (const theme of themes) variant.add(new Option(title(theme.appearance), theme.id));
+        variant.value = initial.id;
+        variant.onchange = () => preview(themes[variant.selectedIndex]);
+        facts.append(variant);
+      }
+      if (notes.length) {
+        const list = el("ul", undefined, "muted");
+        const visible = notes.filter(note => note.startsWith("Custom CSS") || note.includes("was imported as a second theme"));
+        for (const note of notes) {
+          if (visible.length >= 5) break;
+          if (!visible.includes(note)) visible.push(note);
+        }
+        for (const note of visible) {
+          list.append(el("li", note.replace("was imported as a second theme", "will be added as a second theme")));
+        }
+        if (notes.length > 5) list.append(el("li", "Plus " + (notes.length - 5) + " more notes."));
+        result.append(list);
+      }
+      const duplicate = themes.find(theme => definitions.has(theme.id));
+      if (duplicate) result.append(el("p", "A theme with the ID “" + duplicate.id + "” is already installed. Change the ID to keep both.", "theme-import-error"));
+      add.disabled = use.disabled = Boolean(duplicate);
+    }
+    input.oninput = check;
+    async function readFile(chosen) {
+      if (!chosen || input.disabled) return;
+      input.value = "";
+      if (chosen.size > THEME_INPUT_BYTES) return reset("This file is too large. The limit is 256 KiB.");
+      reset();
+      const own = revision;
+      try {
+        const text = await chosen.text();
+        if (own !== revision || !dialog.open) return;
+        input.value = text;
+        check();
+      } catch {
+        if (own === revision) reset("Could not read this file.");
+      }
+    }
+    file.onchange = () => {
+      void readFile(file.files[0]);
+      file.value = "";
     };
-    modal("Import theme", "Import theme", async () => {
-      const theme = read();
-      await request("/api/themes/import", "POST", { data: theme });
-      filter = "all";
-      search.value = "";
-      wantedCard = theme.id;
-      await load();
-      say(theme.name + " was imported. Select it to use it.");
-    }, [picker, source, result], "Choose a file or paste its content. A theme contains colors only.");
+    const events = new AbortController();
+    dialog.addEventListener("dragover", event => event.preventDefault(), { signal: events.signal });
+    dialog.addEventListener("drop", event => {
+      event.preventDefault();
+      if (input.disabled) return;
+      if (event.dataTransfer.files.length) return readFile(event.dataTransfer.files[0]);
+      input.value = event.dataTransfer.getData("text/plain");
+      check();
+    }, { signal: events.signal });
+    dialog.addEventListener("close", () => {
+      revision++;
+      events.abort();
+      add.remove();
+      use.disabled = false;
+      repaint();
+    }, { once: true });
+    modal("Import theme", "Add and use", async (_, submitter) => {
+      add.disabled = input.disabled = file.disabled = true;
+      try {
+        const { themes } = await request("/api/themes/import", "POST", { data: input.value });
+        const primary = themes.find(theme => theme.appearance === slotOf(saved())) ?? themes[0];
+        filter = "all";
+        search.value = "";
+        wantedCard = primary.id;
+        await load();
+        if (phase !== "ready") return say("Imported. Reload the shelf to see your themes.", "failed");
+        if (submitter !== use) say(themes.map(theme => theme.name).join(" and ") + " imported.");
+        else if (themes.length === 1) choose(primary.id, { useNow: true });
+        else {
+          undo = { slots, mode: saved().theme };
+          commit(Object.fromEntries(themes.map(theme => [theme.appearance, theme.id])), "Light and dark themes set. " + primary.name + " is in use.");
+        }
+      } finally {
+        add.disabled = input.disabled = file.disabled = false;
+      }
+    }, [picker, source, result], "Paste Penguin or T3 Code theme JSON or drop a file here to preview its colors.");
+    use.before(add);
+    add.disabled = use.disabled = true;
     input.focus();
   }
 
@@ -572,22 +658,30 @@ function mountThemeShelf({ $, state, request, ui, onState, saved, repaint, setMo
   ];
 
   function remove(entry) {
+    const inUse = entry.id === active;
     modal("Remove " + entry.name + "?", "Remove theme", async () => {
+      // The theme in use cannot be deleted: return to the preset colors first.
+      await writing;
+      if (entry.id === active) {
+        await request("/api/themes/apply", "POST", { id: null });
+        active = null;
+      }
       await request("/api/themes/" + encodeURIComponent(entry.id), "DELETE");
       slots = Object.fromEntries(slotNames.map(slot => [slot, slots[slot] === entry.id ? "" : slots[slot]]));
       undo = null;
       remember();
       await load();
       say(entry.name + " was removed.");
-    }, [], "This deletes the theme file. Export it first if you want to keep it.");
+    }, [], (inUse ? "Code Penguin switches back to its preset colors first. " : "")
+      + "This deletes the theme file. Export it first if you want to keep it. A catalog theme can be added again from the catalog.");
   }
   function cardMenu(entry, owner) {
     const theme = definitions.get(entry.id);
     const children = [el("strong", entry.name), ...exportActions(() => theme)];
     if (!entry.builtin) {
       const item = action("Remove theme", "trash", () => remove(entry));
-      item.disabled = !native() || entry.id === active;
-      item.title = !native() ? "Available in the desktop app." : item.disabled ? "Choose another theme first." : "";
+      item.disabled = !native();
+      item.title = !native() ? "Available in the desktop app." : "";
       children.push(item);
     }
     menu(owner, "Options for " + entry.name, [...children, ...linkActions("interface.themes." + entry.id)]);

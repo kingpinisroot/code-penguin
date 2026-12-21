@@ -1080,6 +1080,8 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .record p, .record small { margin-top: 3px; color: var(--muted); font-size: 13px; }
 .record code { display: inline-block; margin-top: 6px; white-space: pre-wrap; }
 .record pre { margin-top: 7px; padding: 9px; max-height: 270px; border-radius: 6px; background: var(--sidebar); }
+.hook-command summary { margin-top: 6px; width: fit-content; color: var(--text-muted); font-size: 12px; cursor: pointer; }
+.hook-command pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .record .row-actions { justify-content: flex-end; }
 .record button:not(.capability-toggle) { font-size: 12px; min-height: 30px; }
 .record .danger { background: transparent; border-color: transparent; }
@@ -2187,6 +2189,17 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .wb-heading, .wb-path, .wb-row span { flex: 1; text-align: left; }
 .wb-heading { margin-left: 5px; font-size: 12px; font-weight: 600; }
 .wb-heading svg { display: inline-block; vertical-align: middle; margin-right: 7px; color: var(--accent); }
+.wb-git { padding: 3px 6px 6px; border-bottom: 1px solid var(--hairline); }
+.wb-git textarea { width: 100%; resize: vertical; font-size: 13px; }
+.wb-git-actions, .wb-git-file { display: flex; align-items: center; gap: 5px; }
+.wb-git-actions:not(:empty) { flex-wrap: wrap; margin-top: 6px; }
+.wb-git-file .wb-row { flex: 1; min-width: 0; }
+.wb-git .primary { background: var(--accent); color: var(--ink); }
+.wb-git .wb-git-index, .wb-git-file .wb-git-index { background: transparent; border-color: transparent; color: var(--muted); }
+.wb-git-feedback:not(:empty) { margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.wb-git-error { color: var(--bad); }
+.wb-git-commits, .wb-git-feedback pre { max-height: 25vh; overflow: auto; overflow-wrap: anywhere; }
+.wb-git-feedback pre { white-space: pre-wrap; user-select: text; }
 .wb-list { overflow: auto; min-height: 0; padding: 0 8px 8px; flex: 1; }
 .wb-list:has(+ .wb-viewer:not([hidden])) { flex: 0 1 32%; }
 .wb-children { border-left: 1px solid var(--stroke); margin-left: 14px; padding-left: 3px; }
@@ -3755,9 +3768,17 @@ label[for="autonomy"], .autonomy-scale { display: flex; justify-content: space-b
 .theme-card-copy small, .theme-badge { color: var(--muted); font: var(--type-small); }
 .theme-card-marks { padding-inline: 7px; }
 .theme-card-menu { position: absolute; top: 132px; right: 7px; }
-.theme-card .theme-scene { height: 100%; border-radius: 7px; font-size: 0; }
-.theme-card :is(.scene-main, .scene-rail) { padding: 10px; gap: 7px; }
-.theme-card .scene-rail > *, .theme-card .scene-head b, .theme-card .scene-main p, .theme-card .scene-code > div {
+.theme-import-result { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.theme-import-facts { display: flex; align-items: center; gap: 12px; }
+.theme-import-details { display: grid; justify-items: start; gap: 4px; }
+.theme-import-facts select { width: auto; margin-left: auto; }
+.theme-import-format { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); font: var(--type-small); padding: 2px 6px; border-radius: 5px; }
+.theme-import-result ul { margin: 0; padding-left: 18px; font: var(--type-small); max-height: 7em; overflow: auto; }
+.theme-import-sample { width: 130px; flex-shrink: 0; }
+@media (max-width: 480px) { .theme-import-facts .theme-import-sample { display: none; } }
+.theme-scene.theme-mini { height: 100%; border-radius: 7px; font-size: 0; }
+.theme-mini :is(.scene-main, .scene-rail) { padding: 10px; gap: 7px; }
+.theme-mini .scene-rail > *, .theme-mini .scene-head b, .theme-mini .scene-main p, .theme-mini .scene-code > div {
   height: 4px;
   padding: 0;
   border-radius: 2px;
@@ -3765,15 +3786,15 @@ label[for="autonomy"], .autonomy-scale { display: flex; justify-content: space-b
   opacity: .55;
   width: 78%;
 }
-.theme-card .scene-rail .scene-active { color: var(--accent); width: 100%; opacity: 1; }
-.theme-card .scene-head b { width: 46%; }
-.theme-card .scene-chip { background: currentColor; width: 6px; height: 6px; border-radius: 50%; }
-.theme-card .scene-prompt { width: 58%; margin: 0; padding: 5px; background: var(--accent); }
-.theme-card .scene-code { display: grid; gap: 4px; padding: 6px; font-size: 0; }
-.theme-card .scene-code > :first-child { color: var(--syntax-keyword); width: 60%; }
-.theme-card .scene-code > :last-child { width: 90%; }
-.theme-card .scene-composer { padding: 3px; }
-.theme-card .scene-composer b { padding: 4px; }
+.theme-mini .scene-rail .scene-active { color: var(--accent); width: 100%; opacity: 1; }
+.theme-mini .scene-head b { width: 46%; }
+.theme-mini .scene-chip { background: currentColor; width: 6px; height: 6px; border-radius: 50%; }
+.theme-mini .scene-prompt { width: 58%; margin: 0; padding: 5px; background: var(--accent); }
+.theme-mini .scene-code { display: grid; gap: 4px; padding: 6px; font-size: 0; }
+.theme-mini .scene-code > :first-child { color: var(--syntax-keyword); width: 60%; }
+.theme-mini .scene-code > :last-child { width: 90%; }
+.theme-mini .scene-composer { padding: 3px; }
+.theme-mini .scene-composer b { padding: 4px; }
 .role-group { margin-block: 20px; }
 .role-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px 16px; padding-block: 10px; border-top: 1px solid var(--hairline); }
 .role-name { display: flex; align-items: center; gap: 8px; justify-self: start; }

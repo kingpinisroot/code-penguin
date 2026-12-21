@@ -1,12 +1,13 @@
 # Desktop workbench contract
 
-This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, live refresh, inline change artifacts in chat, reveal/open file actions and an embedded browser. There is no terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` and `preload.cjs`.
+This is the backend and Electron contract for the right-side workbench: a read-only file viewer with image and PDF previews, Git changes, history and blame, user-started Git writes (stage, unstage, commit, push, pull request), live refresh, inline change artifacts in chat, reveal/open file actions and an embedded browser. There is no terminal. Field names, error codes and channel names are stable. Implementation: `src/desktop/workbench.ts`, `src/desktop/git-write.ts`, `src/desktop/workbench-watch.ts`, `src/desktop/file-actions.ts`, `src/core/changes.ts`, `src/desktop/browser-policy.ts`, `electron.mjs` and `preload.cjs`.
 
-Everything here is read-only. No endpoint or bridge method stages, unstages, commits, resets, checks out or otherwise changes the repository, and none writes to the workspace. "Viewed" markers in the changeset review are renderer state; the server does not store them.
+Everything here is read-only except the five `POST /api/git/*` write routes under "Git writes". Those change only the index, HEAD, the current branch and its remote branch, and only when the user starts them. No endpoint or bridge method resets, checks out, merges, rebases, force-pushes or writes workspace files. "Viewed" markers in the changeset review are renderer state; the server does not store them.
 
 Contents:
 
 - HTTP API: tree, file, preview, Git status, diff, changeset, log and blame
+- Git writes: stage, unstage, commit, push and pull request
 - Live refresh: `GET /api/workbench/events`
 - Inline change artifacts in chat
 - Reveal and open: `window.penguinDesktop.workbench`
@@ -14,7 +15,7 @@ Contents:
 
 ## HTTP API
 
-All endpoints are `GET` requests to the local desktop server and need the usual `X-Penguin-Token` header. They are read-only: nothing writes to the workspace, the index or the repository.
+The endpoints in this section are `GET` requests to the local desktop server and need the usual `X-Penguin-Token` header. They are read-only: nothing writes to the workspace, the index or the repository. The write routes are under "Git writes".
 
 **Workspace.** Each request uses the run workspace of the active project, the same folder agent runs use. A project without a workspace falls back to the workspace the desktop launched with. Pass `projectId=<id>` to target another project; an unknown ID returns 404. Every success response includes `projectId`, so a response that arrives after a project switch can be discarded.
 
@@ -68,6 +69,8 @@ Errors use an HTTP status and this body:
 | `watch_unavailable` | 503 | The workspace folder cannot be watched (for example, the OS watch limit is exhausted) |
 | `not_active_project` | 409 | Reveal/open for a project that is not the active one (bridge only) |
 | `unsafe_to_open` | 403 | Open requested for an executable or launcher file (bridge only) |
+
+The Git write routes add the codes listed under "Git writes".
 
 ### Limits
 
@@ -419,6 +422,66 @@ Git runs via `spawn("git", args)` with no shell. User input is passed only as a 
 Automatic Git operations use a temporary Git directory with a bounded HEAD snapshot, the original index, object store and refs. Only tracking branch, fetch refspec and basic file-mode, case and line-ending settings are carried over. Metadata discovery uses Git plumbing in the original repository. The workbench ignores global and system Git configuration and disables lazy fetching. Repository filter drivers, hooks and signature programs are unavailable to worktree commands. This can change how filtered files, including LFS files, appear. Shell Git commands retain their normal configuration and may run configured helpers.
 
 Additional flags include `-c core.fsmonitor=false`, `core.untrackedCache=false`, `core.quotePath=false`, `color.ui=false` and `log.showSignature=false`, plus `--no-ext-diff` and `--no-textconv` on diffs, log and blame, and `--no-show-signature` on logs. Each command is killed after 10 s or when it passes its output limit. Git's stderr is never returned, because it can contain absolute paths.
+
+## Git writes
+
+These routes change the repository. The user starts each one in the workbench; agents keep using their sandboxed shell and cannot call them. Each is a `POST` with a JSON body, the usual `X-Penguin-Token` header and a matching `Origin`. `projectId` in the body picks the project like the query parameter of the read routes, and every success response includes it. Writes to one workspace folder (resolved through symlinks) run one at a time, in order. Closing the request cancels a write that has not finished.
+
+| Route | Body | Success |
+| --- | --- | --- |
+| `/api/git/stage` | `{ paths: string[] }` | `{ staged: string[] }` |
+| `/api/git/unstage` | `{ paths: string[] }` | `{ unstaged: string[] }` |
+| `/api/git/commit` | `{ message: string }` | `{ commit: { sha, shortSha, subject, branch } }` |
+| `/api/git/push` | `{ confirm?: true, sha? }` | `{ preview }`, or with `confirm`: `{ pushed: boolean, preview }` |
+| `/api/git/pull-request` | `{ title?, body?, base?, confirm?: true, sha? }` | `{ preview }`, or with `confirm`: `{ created, via, url, existing?, preview }` |
+
+**Paths.** Workspace-relative, deduplicated, at most 500. They go through the same validation as the read routes: `.git` internals and protected paths return `denied`, `..` returns `outside_workspace`. Stage runs `git add -A`, so it also records deletions. A folder stages everything below it; if that includes a protected file, the protected files are unstaged again and the call returns `denied` with `details.paths`. Unstage runs `git restore --staged`, or removes the index entry before the first commit.
+
+**Commit.** Commits what is staged with the message as written, minus leading and trailing whitespace (up to 10,000 characters; `#` lines are kept). Hooks run.
+
+**Push preview.** `{ remote, url, branch, remoteBranch, setsUpstream, sha, ahead, behind, commits }`. `sha` is the HEAD commit; send it back with `confirm: true`, and the write returns `preview_changed` if HEAD has moved since. `commits` lists up to 20 `{ sha, subject }` that the push would send. `url` never contains credentials. Show it and ask before sending `confirm: true`. The push sends `HEAD` to the branch's own name on its upstream remote (or `origin`), adds `--set-upstream` when there is none and never forces. It never pushes tags or submodules. With an upstream and nothing to send it returns `pushed: false`.
+
+**Pull request preview.** `{ via: "gh" | "browser", base, head, sha, title, body, needsPush, commits, compareUrl? }`; `sha` works as for push. The title and body are suggested from the commits; `base` defaults to the remote's default branch. `via` is `gh` for `github.com` remotes when `gh auth status` succeeds, otherwise `browser` (also for GitLab). The browser compare page does not receive the edited title and body. With `confirm: true`, `gh` creates the pull request; with `browser` nothing is sent and `url` is the compare page to open. A pull request that already exists returns `existing: true` with its URL when `gh` reports it. Push the branch first: `needsPush` means `confirm` returns `push_first`.
+
+### Write errors
+
+Same body as the read routes. `details.output` is a redacted tail of Git's or `gh`'s output (up to 4000 characters), mainly for `hook_failed`, `push_rejected`, `auth_required`, `push_failed`, `pr_failed` and some `git_failed`; show it as plain text.
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
+| `not_trusted` | 403 | The project is not trusted; trust it first |
+| `unsafe_repository_config` | 409 | The repository's own config names a program or redirect Git would use, or `.git` points to another repository or working tree; `details.keys` |
+| `preview_changed` | 409 | `sha` no longer matches HEAD; show the new preview |
+| `operation_in_progress` | 409 | A merge, rebase, cherry-pick, revert or bisect is unfinished |
+| `index_locked` | 409 | `.git/index.lock` exists: another Git command is running or crashed |
+| `detached_head` | 409 | No branch is checked out |
+| `signing_required` | 409 | The repository signs commits; commit in a terminal |
+| `nothing_to_commit` | 409 | Nothing is staged |
+| `identity_missing` | 409 | Git has no user name or email |
+| `hook_failed` | 409 | A commit or pre-push hook rejected the write |
+| `nothing_to_push` | 409 | The branch has no commits |
+| `no_remote` | 409 | The repository has no remote |
+| `push_rejected` | 409 | The remote has commits this branch lacks |
+| `auth_required` | 401 | Git could not sign in to the remote |
+| `push_failed` | 502 | Another push error |
+| `same_branch` | 409 | The branch is the pull request base itself |
+| `pr_unavailable` | 409 | The remote is not on GitHub or GitLab |
+| `push_first` | 409 | The branch has unpushed commits or no upstream |
+| `pr_failed` | 502 | `gh pr create` failed |
+| `gh_unavailable` | 503 | `gh` disappeared while creating the pull request |
+
+`invalid_parameter` (`paths`, `message`, `title`, `body`, `base`), `denied`, `outside_workspace`, `not_a_git_repository`, `git_unavailable`, `git_timeout` and `git_failed` keep their meanings. Stage, unstage, commit, push and `gh pr create` time out after 120 s; the checks around them after 15 to 30 s.
+
+### Write safety
+
+- Untrusted projects are refused, because hooks run like in a terminal (`--no-verify` is never passed).
+- Inherited `GIT_*` variables and `SSH_ASKPASS` are removed. `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS` and `GIT_EDITOR` point to no-op programs and `GH_PROMPT_DISABLED=1`, so nothing waits for input.
+- The working tree must contain the workspace, and `.git` must be the repository's own folder, a linked worktree that points back to it, or a submodule's folder that names it.
+- An agent can write `.git/config`, so the repository's own config is checked first; a config that cannot be read is refused. Keys that run a program or redirect a remote are refused: `core.sshCommand`, `core.fsmonitor`, `credential.*`, `url.*.insteadOf`, `gpg.*`, `commit.gpgsign`, `filter.*`, `include*`, `alias.*`, `protocol.*`, `http.*`, `remote.*.mirror`, `core.bare=true` and similar. Git LFS filters are allowed with their standard values, `core.worktree` only when it names this working tree, and `core.hooksPath` only inside the repository (`~user/…` is refused).
+- Every push runs with `push.recurseSubmodules=no`, `push.followTags=false` and `push.gpgSign=false`.
+- `GH_REPO` and `GH_HOST` are removed for `gh`.
+- Global configuration and credential helpers stay in effect, so the user's normal sign-in works.
+- Each command is spawned without a shell in its own process group, which is killed on timeout or cancel. Output is capped at 256 KiB.
 
 ## Live refresh: `GET /api/workbench/events`
 
