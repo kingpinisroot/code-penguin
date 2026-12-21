@@ -3,7 +3,7 @@
 // chat timeline on every load, so nothing is stored twice and live events
 // (tool_end, runtime_activity, agent_*) carry the same identities.
 // Contract: src/desktop/ACTIVITY_CONTRACT.md.
-import type { SessionEvent } from "../sessions/index.js";
+import { redactSecretsInString, type SessionEvent } from "../sessions/index.js";
 import type { SubagentDisplay, ToolDisplay } from "../core/tool-display.js";
 import type { ToolSource } from "../core/tool-sources.js";
 
@@ -106,6 +106,31 @@ export function conversationActivity(timeline: readonly TimelineItem[], events: 
       // External runtime helpers (OpenCode child sessions, Claude Code Task/Agent) and their delegates.
       const agent = activity.display.subagent;
       if (agent) addSubagent(agent, agent.id ?? activity.id, item);
+    }
+  }
+  // A background helper's outcome is saved with the message that delivered it, or with the task_status result
+  // that read it; one never delivered counts as stopped.
+  const statusOutcome = (event: SessionEvent) => {
+    if (event.type !== "tool" || typeof event.content !== "string" || !event.content.startsWith("{") || !event.content.includes("\"taskId\"")) return [];
+    try {
+      const result = JSON.parse(event.content) as Record<string, unknown>;
+      return typeof result.taskId === "string" && "output" in result
+        ? [{ id: result.taskId, status: result.status, summary: result.output, error: result.error, durationMs: result.durationMs }] : [];
+    } catch { return []; }
+  };
+  for (const event of events) {
+    const outcomes = event.type === "user" && Array.isArray(event.background?.outcomes) ? event.background.outcomes : statusOutcome(event);
+    for (const outcome of outcomes as Array<Record<string, unknown> | undefined>) {
+      const known = typeof outcome?.id === "string" ? seen.get(outcome.id) : undefined;
+      if (known === undefined || typeof outcome?.status !== "string" || !["completed", "failed", "stopped"].includes(outcome.status)) continue;
+      const agent = subagents[known];
+      agent.status = outcome.status as typeof agent.status;
+      if (typeof outcome.summary === "string") agent.summary = redactSecretsInString(outcome.summary).slice(0, 4000);
+      if (typeof outcome.error === "string") agent.error = redactSecretsInString(outcome.error).slice(0, 1000);
+      if (typeof outcome.durationMs === "number" && Number.isFinite(outcome.durationMs) && outcome.durationMs >= 0) {
+        agent.durationMs = Math.round(outcome.durationMs);
+      }
+      if (typeof event.timestamp === "string") agent.finishedAt = event.timestamp;
     }
   }
   return { version: ACTIVITY_VERSION, sources: [...sources.values()], subagents, truncated, limits: ACTIVITY_LIMITS };

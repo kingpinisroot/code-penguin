@@ -697,6 +697,11 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; posit
 .message.assistant > header { margin: 0; }
 .message.assistant #approval { min-width: 0; scroll-margin-block: 12px; }
 .message.assistant .approval { margin: 0; }
+.helper-delivery { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.helper-delivery > summary { cursor: pointer; }
+.helper-delivery > summary:hover, .helper-delivery strong { color: var(--text); }
+.helper-delivery > div { margin: 8px 0 0 5px; padding-left: 12px; border-left: 2px solid var(--stroke); }
+.helper-delivery p { margin: 2px 0 0; }
 .guidance-delivered { display: block; text-align: right; color: var(--accent); font-size: 11px; margin-bottom: 5px; }
 .message-actions {
   display: flex;
@@ -1573,6 +1578,13 @@ dialog::backdrop { background: var(--scrim); }
 .command-option svg { flex: none; }
 .command-option span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-option span + span { margin-left: auto; color: var(--muted); max-width: 50%; font-size: 12px; }
+.command-option[data-kind="message"] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  row-gap: 3px;
+}
+.command-option[data-kind="message"] span + span { max-width: none; }
+.command-option[data-kind="message"] span:last-child { grid-column: 2 / -1; margin-left: 0; }
 .command-option mark { background: transparent; color: var(--accent); font-weight: 700; text-decoration: underline; }
 .command-option .status-chip { flex: none; margin-left: 6px; }
 .command-empty { text-align: center; padding: 28px 8px; color: var(--muted); }
@@ -2066,7 +2078,6 @@ button.capability-toggle[aria-checked="true"], button.capability-toggle[aria-che
 .helper-collapsible > summary .helper-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .helper-collapsible[open] > summary { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--hairline); }
 .helper-prompt-block .helper-prompt { width: 100%; max-width: 100%; margin-left: 0; }
-.helper-open-chat { margin-top: 8px; font-size: 12px; }
 #handoff-hint { font-size: 12px; padding: 4px 10px; }
 .helper-detail { padding: 4px 9px 10px; overflow-wrap: anywhere; }
 .helper-detail h3 { margin: 8px 0 3px; font-size: 12px; }
@@ -4462,3 +4473,72 @@ details.plugin-inclusions > .plugin-inclusion { margin: 4px 6px 0 0; }
 #dialog .hook-scope label:has(:disabled) { opacity: .6; cursor: default; }
 #dialog-body div:has(> label [data-oauth-scope]) { display: grid; gap: 6px; }
 #dialog-body label:has([data-oauth-scope]) { flex-direction: row-reverse; justify-content: flex-end; }
+
+/* Delegated work stays visible outside the collapsible tool history. */
+.session .session-helpers { color: var(--accent); }
+.tool-group.helpers-only { display: none; }
+.helper-worker {
+  container-type: inline-size;
+  min-width: 0;
+  margin-block: 8px;
+  border: 1px solid var(--stroke);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.helper-worker > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  padding: 10px 12px;
+  list-style: none;
+  cursor: pointer;
+}
+.helper-worker .runtime-logo { width: 20px; height: 20px; }
+.worker-identity { display: flex; flex: 1 1 135px; align-items: center; flex-wrap: wrap; gap: 2px 6px; min-width: 0; }
+.worker-identity strong { font-size: 13px; }
+.worker-identity strong, .worker-target, .worker-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.worker-target, .worker-preview { flex-basis: 100%; color: var(--muted); }
+.worker-preview { margin-left: 30px; }
+.worker-background { padding: 1px 5px; border: 1px solid var(--stroke); border-radius: 5px; }
+.worker-state { display: inline-flex; gap: 5px; align-items: center; color: var(--accent); }
+.worker-state svg { width: 14px; height: 14px; }
+.helper-worker:is([data-state="waiting_approval"], [data-state="stopping"]) .worker-state { color: var(--warn); }
+.helper-worker:is([data-state="queued"], [data-state="stopped"]) .worker-state { color: var(--muted); }
+.helper-worker[data-state="failed"] .worker-state, .helper-worker .worker-stop { color: var(--bad); }
+.helper-worker .tool-elapsed { color: var(--muted); font-size: inherit; font-variant-numeric: tabular-nums; }
+.helper-worker > summary button { margin: 0; padding: 4px 8px; min-height: 28px; font-size: inherit; }
+@container (max-width: 480px) {
+  .worker-identity { flex-basis: calc(100% - 32px); }
+  .worker-preview { margin-left: 0; }
+  .helper-worker > summary .tool-elapsed { margin-right: auto; }
+}
+
+#draft-links { display: flex; gap: 6px; overflow-x: auto; padding: 3px 7px; }
+#draft-links:empty { display: none; }
+#draft-links .chat-link { flex: none; }
+a.chat-link, .markdown a.chat-link {
+  display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%;
+  border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
+  background: var(--surface); color: var(--text); text-decoration: none;
+  font-size: 0.9em; font-weight: 550; line-height: 1.65; white-space: nowrap;
+  overflow: hidden;
+}
+.chat-link .icon-svg { width: 1.12em; height: 1.12em; margin-right: 5px; flex: none; }
+.chat-link span { overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); font-weight: 400; }
+a.chat-link:hover, .markdown a.chat-link:hover { border-color: var(--accent); background: var(--accent-surface); }
+#chat-find {
+  position: absolute; top: 10px; right: 16px; z-index: 10;
+  display: flex; align-items: center; gap: 3px; padding: 5px;
+  width: min(360px, calc(100% - 32px)); border: 1px solid var(--border-strong);
+  border-radius: 12px; background: var(--surface); box-shadow: var(--elev-1);
+}
+#chat-find input { flex: 1; min-width: 0; }
+#chat-find output { font-size: 12px; color: var(--text-muted); white-space: nowrap; padding-inline: 5px; }
+::highlight(chat-results) { background: #ffe083; color: #201600; }
+::highlight(chat-current) { background: #ff944d; color: #201600; }
+mark.chat-result { background: #ffe083; color: #201600; }
+mark.chat-result.current { background: #ff944d; }
+#chat-find:not([hidden]) ~ .chat-scroll .chat-inner { padding-top: 56px; }

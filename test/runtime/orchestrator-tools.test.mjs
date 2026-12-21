@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_NAMES, orchestratorHint, orchestratorInstructions, REQUEST_SECRET_TOOL_SPEC,
+import { callOrchestratorTool, failedDelegation, isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_NAMES, orchestratorHint, orchestratorInstructions, REQUEST_SECRET_TOOL_SPEC,
   SECRET_GUIDANCE, SHELL_GUIDANCE, SHELL_TOOL_SPEC } from "../../src/runtime/orchestrator-tools.ts";
 import { capabilityGuidance } from "../../src/runtime/prompt.ts";
 
@@ -26,4 +26,16 @@ test("request_secret is a served desktop tool with its own guidance, and the she
   assert.doesNotMatch(orchestratorHint(["shell"]), /request_secret/);
   assert.ok(capabilityGuidance(["bash", "request_secret"]).includes(SECRET_GUIDANCE));
   assert.ok(!capabilityGuidance(["bash"]).includes(SECRET_GUIDANCE));
+});
+
+test("every runtime reaches the four delegation tools the same way, and a background start is no failure", async () => {
+  const calls = [];
+  const orchestrator = Object.fromEntries(["capabilities", "delegate", "taskStatus", "taskCancel"].map((name) =>
+    [name, async (args, callId) => { calls.push([name, args, callId]); return { status: "running" }; }]));
+  for (const name of ORCHESTRATOR_TOOL_NAMES) await callOrchestratorTool(orchestrator, name, { taskId: "t" }, "call");
+  assert.deepEqual(calls.map(([name, , callId]) => [name, callId]),
+    [["capabilities", undefined], ["delegate", "call"], ["taskStatus", undefined], ["taskCancel", undefined]]);
+  assert.deepEqual(["running", "queued", "completed", "failed", "stopped"].map((status) => failedDelegation("delegate_task", { status })),
+    [false, false, false, true, true]);
+  assert.equal(failedDelegation("task_status", { status: "failed" }), false);
 });

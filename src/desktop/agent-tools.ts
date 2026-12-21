@@ -18,6 +18,7 @@ import type { ToolContext, ToolSpec } from "../tools/types.js";
 import { ARTIFACT_LIMITS, type Artifact, type ArtifactStore } from "./artifacts.js";
 import { MEMORY_DRAFT_LIMITS, type MemoryDraft, type MemoryDraftStore } from "./memory-drafts.js";
 import { DELEGATE_TASK_TOOL_SPEC, ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, type RunOrchestrator } from "./orchestrator.js";
+import { TASK_CANCEL_TOOL_SPEC, TASK_STATUS_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
 import { RequestError } from "./request.js";
 
 export const ARTIFACT_TOOL_SPEC: ToolSpec = Object.freeze({
@@ -201,7 +202,7 @@ export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
   const { secrets } = binding;
   return {
     specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC,
-      ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC] : []),
+      ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC, TASK_STATUS_TOOL_SPEC, TASK_CANCEL_TOOL_SPEC] : []),
       ...(secrets ? [REQUEST_SECRET_TOOL_SPEC] : [])],
     ...(binding.orchestrator ? { parallel: { tool: DELEGATE_TASK_TOOL_SPEC.name, limit: binding.orchestrator.maxConcurrent } } : {}),
     ...(secrets ? { secrets: { environment: (names: readonly string[]) => secrets.environment(names), scrub: (value: unknown) => secrets.scrub(value) } } : {}),
@@ -213,6 +214,8 @@ export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
         ? Object.fromEntries(Object.entries(input).map(([key, value]) => [key, typeof value === "string" ? scrub(value) : value])) : input;
       try {
         if (binding.orchestrator && name === ORCHESTRATOR_CAPABILITIES_TOOL_SPEC.name) return await binding.orchestrator.capabilities(args);
+        if (binding.orchestrator && name === TASK_STATUS_TOOL_SPEC.name) return binding.orchestrator.taskStatus(args);
+        if (binding.orchestrator && name === TASK_CANCEL_TOOL_SPEC.name) return binding.orchestrator.taskCancel(args);
         if (binding.orchestrator && name === DELEGATE_TASK_TOOL_SPEC.name) {
           // Lifecycle events go out on the calling run's own stream, so they carry its conversation turn.
           return await binding.orchestrator.delegate(args, { callId, native: parent, signal,

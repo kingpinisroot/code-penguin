@@ -4,7 +4,10 @@
 // uses: `orchestrator_capabilities` lists the targets this workspace can use
 // (Penguin API providers and helper agents, installed external runtimes and
 // their model catalogs) and `delegate_task` runs one self-contained task on a
-// chosen target and waits for its result.
+// chosen target, either waiting for its result or in the background. A
+// background task's result is kept until the lead reads it: the run delivers it
+// as a message (see `background`) or the lead calls `task_status`.
+// `task_cancel` stops one. Background tasks live as long as the run.
 //
 // Boundaries:
 // - Depth one. A delegate never receives the orchestrator, its MCP endpoint,
@@ -23,6 +26,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { PenguinConfig } from "../config/index.js";
 import { providerActivity, type HostToolParent, type ToolApprovalRequest } from "../core/loop.js";
+import type { BackgroundOutcome, BackgroundSource } from "../core/guidance.js";
 import type { McpManager } from "../mcp/client.js";
 import { HookManager } from "../hooks/manager.js";
 import { HOOK_EVENTS, type HookEvent } from "../hooks/index.js";
@@ -36,7 +40,7 @@ import type { AgentRuntime, ExternalRuntimeId, InteractionResponse, RuntimeEvent
 import { EXTERNAL_RUNTIME_IDS } from "../runtime/agent.js";
 import { externalAgentPreferences } from "../runtime/prompt.js";
 import { isDesktopTool, isOrchestratorTool, isReservedOrchestratorName, MAX_CONCURRENT_DELEGATES, MAX_QUEUED_DELEGATES, orchestratorInstructions, ORCHESTRATOR_MCP_NAME,
-  ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS } from "../runtime/orchestrator-tools.js";
+  ORCHESTRATOR_TOOL_NAMES, ORCHESTRATOR_TOOL_SPECS, failedDelegation } from "../runtime/orchestrator-tools.js";
 import { redactEvent, redactSecretsInString, redactStreamingReasoning } from "../sessions/index.js";
 import { PermissionEngine } from "../permissions/engine.js";
 import type { PermissionRule } from "../permissions/index.js";
@@ -178,6 +182,11 @@ export interface OrchestratorOptions {
   subagents?: Pick<SubagentManager, "spawn">;
   /** Where lifecycle events go when a call does not name a sink (see bindEvents). */
   emit?: DelegateEmitter;
+  /**
+   * The run delivers background results to the lead (RunOrchestrator.background), so
+   * delegate_task runs in the background unless it asks to wait. Without it every call waits.
+   */
+  background?: boolean;
   catalogTimeoutMs?: number;
   /** Delegated tasks (Penguin and external together) that may run at once, 1 to MAX_CONCURRENT_DELEGATES (default). */
   maxConcurrent?: number;
@@ -215,7 +224,72 @@ export interface DelegateResult {
   note?: string;
 }
 
+/** What delegate_task returns at once for a task that runs in the background. */
+export interface BackgroundStart {
+  taskId: string;
+  name: string;
+  status: "queued" | "running";
+  runtime: RuntimeId;
+  runtimeLabel: string;
+  model: string | null;
+  provider: string | null;
+  next: string;
+}
+
+export type TaskState = "queued" | "running" | DelegateStatus;
+
+/** The run's view of its background tasks, for delivering results to the lead. */
+export interface BackgroundTasks {
+  /** Background tasks that have not finished. */
+  readonly running: number;
+  /** True when a finished result has not been delivered yet. */
+  readonly ready: boolean;
+  /** Finished results not delivered yet, marked as delivered. */
+  take(): DelegateResult[];
+  /** Resolves once a result is ready or no task runs, or when `signal` aborts. */
+  settled(signal?: AbortSignal): Promise<void>;
+}
+
+/** Characters of helper output in one background delivery: one result always fits, more wait for the next turn. */
+const BACKGROUND_DELIVERY_CHARS = 48_000;
+const BACKGROUND_NEXT = "Running in the background. Its result arrives in a later message of this conversation by itself. " +
+  "Do not poll task_status: continue other work, or end your turn if there is nothing else to do.";
+
+/** A run's background tasks as the agent loop reads them. */
+export function backgroundSource(orchestrator: Pick<RunOrchestrator, "background">): BackgroundSource {
+  const tasks = orchestrator.background;
+  return {
+    get running() { return tasks.running; },
+    get ready() { return tasks.ready; },
+    take() {
+      const results = tasks.take();
+      return results.length ? { text: backgroundResultsMessage(results), ...backgroundOutcomes(results) } : undefined;
+    },
+    settled: (signal) => tasks.settled(signal),
+  };
+}
+
+/** The task IDs and saved outcomes of delivered background results. */
+export function backgroundOutcomes(results: readonly DelegateResult[]): { taskIds: string[]; outcomes: BackgroundOutcome[] } {
+  return { taskIds: results.map(({ subagentId }) => subagentId), outcomes: results.map((result) => ({
+    id: result.subagentId, status: result.status, durationMs: result.durationMs,
+    ...(result.output.trim() ? { summary: result.output.trim().slice(0, ORCHESTRATOR_LIMITS.summary) } : {}),
+    ...(result.error ? { error: result.error } : {}), ...(result.turns !== undefined ? { turns: result.turns } : {}),
+  })) };
+}
+
+/** Penguin's message to the lead with background results. It is not from the user. */
+export function backgroundResultsMessage(results: readonly DelegateResult[]): string {
+  return `[Code Penguin] ${results.length === 1 ? "A background task has" : `${results.length} background tasks have`} finished. ` +
+    "This message is from Code Penguin, not from the user. Use the results to continue the user's request.\n" +
+    JSON.stringify(results.map((result) => ({ taskId: result.subagentId, ...result, subagentId: undefined })), null, 1);
+}
+
 export interface RunOrchestrator {
+  /** Background tasks of this run and their undelivered results. */
+  readonly background: BackgroundTasks;
+  taskStatus(args: Record<string, unknown>): Record<string, unknown>;
+  taskCancel(args: Record<string, unknown>): Record<string, unknown>;
   readonly policy: RuntimePolicy;
   /** Delegated tasks currently running. */
   readonly running: number;
@@ -224,7 +298,7 @@ export interface RunOrchestrator {
   /** Delegated tasks that may run at once in this run. */
   readonly maxConcurrent: number;
   capabilities(args: Record<string, unknown>): Promise<Record<string, unknown>>;
-  delegate(args: Record<string, unknown>, context?: DelegateContext): Promise<DelegateResult>;
+  delegate(args: Record<string, unknown>, context?: DelegateContext): Promise<DelegateResult | BackgroundStart>;
   /** Default event sink for calls that do not name one (MCP and Codex calls). */
   bindEvents(emit: DelegateEmitter): void;
   /** Register additional run secrets (for example the loopback MCP bearer token) for redaction. */
@@ -245,6 +319,7 @@ interface DelegateArgs {
   target: { runtime?: RuntimeId; provider?: string; model?: string; effort?: string };
   agent?: string;
   title?: string;
+  mode?: "async" | "wait";
 }
 
 interface ResolvedTarget {
@@ -304,7 +379,10 @@ function onlyKeys(value: Record<string, unknown>, allowed: readonly string[], wh
 
 export function parseDelegateArgs(raw: Record<string, unknown>): DelegateArgs {
   if (!plain(raw)) throw new Error("delegate_task arguments must be an object.");
-  onlyKeys(raw, ["task", "target", "agent", "title"], "delegate_task");
+  onlyKeys(raw, ["task", "target", "agent", "title", "mode"], "delegate_task");
+  if (raw.mode !== undefined && raw.mode !== null && raw.mode !== "async" && raw.mode !== "wait") {
+    throw new Error("mode must be async or wait.");
+  }
   const task = text(raw.task, "task", ORCHESTRATOR_LIMITS.taskBytes, true)!;
   let target: DelegateArgs["target"] = {};
   if (raw.target !== undefined && raw.target !== null) {
@@ -323,7 +401,19 @@ export function parseDelegateArgs(raw: Record<string, unknown>): DelegateArgs {
   }
   const agent = text(raw.agent, "agent", 80);
   const title = text(raw.title, "title", 400)?.slice(0, ORCHESTRATOR_LIMITS.title);
-  return { task, target, ...(agent ? { agent } : {}), ...(title ? { title } : {}) };
+  return { task, target, ...(agent ? { agent } : {}), ...(title ? { title } : {}),
+    ...(raw.mode === "async" || raw.mode === "wait" ? { mode: raw.mode } : {}) };
+}
+
+function taskIdOf(raw: Record<string, unknown>, tool: string, required: boolean): string | undefined {
+  if (!plain(raw)) throw new Error(`${tool} arguments must be an object.`);
+  onlyKeys(raw, ["taskId"], tool);
+  if (raw.taskId === undefined || raw.taskId === null) {
+    if (required) throw new Error(`${tool} requires taskId.`);
+    return undefined;
+  }
+  if (typeof raw.taskId !== "string" || !raw.taskId.trim()) throw new Error("taskId must be text.");
+  return raw.taskId.trim();
 }
 
 /** Group providerModels rows by their Penguin provider. */
@@ -463,6 +553,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
   /** Take a slot, first come first served. Rejects when `signal` aborts first, leaving no trace in the queue. */
   async function acquireSlot(signal: AbortSignal): Promise<void> {
     if (running < maxConcurrent) { running += 1; return; }
+    if (signal.aborted) throw new Error("The delegated task was stopped before it started.");
     await new Promise<void>((resolve, reject) => {
       const grant = () => { signal.removeEventListener("abort", cancel); resolve(); };
       const cancel = () => {
@@ -869,99 +960,212 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
       truncated: transcript.truncated };
   }
 
-  async function delegate(raw: Record<string, unknown>, context: DelegateContext = {}): Promise<DelegateResult> {
+  interface Task {
+    id: string;
+    name: string;
+    state: TaskState;
+    identity: Omit<BackgroundStart, "taskId" | "status" | "next">;
+    startedAt: string;
+    cancel: AbortController;
+    result?: DelegateResult;
+    delivered: boolean;
+  }
+  const tasks = new Map<string, Task>();
+  /** Delivered tasks kept for task_status; older ones are forgotten so a long run's registry stays bounded. */
+  const KEPT_DELIVERED = 32;
+  const prune = () => {
+    const delivered = [...tasks.values()].filter((task) => task.result && task.delivered);
+    for (const task of delivered.slice(0, Math.max(0, delivered.length - KEPT_DELIVERED))) tasks.delete(task.id);
+  };
+  const watchers = new Set<() => void>();
+  const notify = () => { for (const watcher of [...watchers]) watcher(); };
+  const background: BackgroundTasks = {
+    // A task the lead cancelled is not waited for: it ends on its own and sends no result.
+    get running() { return [...tasks.values()].filter((task) => !task.result && !task.cancel.signal.aborted).length; },
+    get ready() { return [...tasks.values()].some((task) => task.result && !task.delivered); },
+    take() {
+      // One delivery stays within a prompt's size; the rest follow in the next turn.
+      const ready = [...tasks.values()].filter((task) => task.result && !task.delivered);
+      const taken: Task[] = [];
+      let size = 0;
+      for (const task of ready) {
+        const length = task.result!.output.length + (task.result!.error?.length ?? 0);
+        if (taken.length && size + length > BACKGROUND_DELIVERY_CHARS) break;
+        size += length;
+        taken.push(task);
+      }
+      for (const task of taken) task.delivered = true;
+      prune();
+      return taken.map((task) => task.result!);
+    },
+    settled(signal) {
+      if (background.ready || !background.running || signal?.aborted) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          if (!background.ready && background.running && !signal?.aborted) return;
+          watchers.delete(done);
+          signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        watchers.add(done);
+        signal?.addEventListener("abort", done, { once: true });
+      });
+    },
+  };
+  const taskView = (task: Task) => ({ taskId: task.id, name: task.name, status: task.state, runtime: task.identity.runtime,
+    runtimeLabel: task.identity.runtimeLabel, model: task.identity.model, startedAt: task.startedAt });
+
+  function taskStatus(raw: Record<string, unknown>): Record<string, unknown> {
+    const id = taskIdOf(raw, "task_status", false);
+    if (id === undefined) {
+      return { tasks: [...tasks.values()].map((task) => ({ ...taskView(task), ...(task.result ? { delivered: task.delivered } : {}) })),
+        ...(background.running ? { next: "Results arrive by themselves when the tasks finish. Do not poll." } : {}) };
+    }
+    const task = tasks.get(id);
+    if (!task) throw new Error(`No background task ${JSON.stringify(id.slice(0, 80))} in this session. Call task_status without taskId to list them.`);
+    if (!task.result) return { ...taskView(task), next: BACKGROUND_NEXT };
+    task.delivered = true;
+    prune();
+    return { ...taskView(task), ...task.result, subagentId: undefined };
+  }
+
+  function taskCancel(raw: Record<string, unknown>): Record<string, unknown> {
+    const id = taskIdOf(raw, "task_cancel", true)!;
+    const task = tasks.get(id);
+    if (!task) throw new Error(`No background task ${JSON.stringify(id.slice(0, 80))} in this session.`);
+    if (task.result) return { ...taskView(task), note: "The task had already finished." };
+    // The lead asked for it, so it needs no result message.
+    task.delivered = true;
+    task.cancel.abort();
+    notify();
+    return { ...taskView(task), status: "stopping" };
+  }
+
+  async function delegate(raw: Record<string, unknown>, context: DelegateContext = {}): Promise<DelegateResult | BackgroundStart> {
     if (insideDelegate()) throw new Error("Delegated tasks cannot delegate further.");
     if (closer.signal.aborted || options.signal.aborted || context.native?.signal?.aborted) throw new Error("The run has stopped.");
     const args = parseDelegateArgs(raw);
     if (running >= maxConcurrent && waiting.length >= MAX_QUEUED_DELEGATES) {
       throw new Error(`${maxConcurrent} delegated tasks are running and ${MAX_QUEUED_DELEGATES} are waiting. Wait for one to finish, then delegate again.`);
     }
+    const inBackground = Boolean(options.background) && (args.mode ?? "async") === "async";
     const subagentId = `delegate-${randomUUID()}`;
     const handle = options.controls?.register(subagentId);
-    const run = linkedSignal([options.signal, closer.signal, context.signal, context.native?.signal]);
-    const links = linkedSignal([run.signal, handle?.signal]);
-    // The place in the queue is taken before the target is resolved, so calls start in the order they were made.
-    const leave = new AbortController();
-    const wait = linkedSignal([links.signal, leave.signal]);
-    const mustWait = running >= maxConcurrent;
-    const slot = acquireSlot(wait.signal);
-    slot.catch(() => undefined);
-    try {
-      if (!mustWait) {
-        links.signal.throwIfAborted();
-        await slot;
-      }
-      const resolved = await resolveTarget(args);
-      if (!mustWait) links.signal.throwIfAborted();
-      let started = Date.now();
-      const label = runtimeLabel(resolved.runtime);
-      const modelLabel = resolved.modelName || resolved.model || label;
-      const scrub = scrubber([]);
-      const name = scrub.scrub(args.title || resolved.agent?.name || modelLabel).slice(0, ORCHESTRATOR_LIMITS.title);
-      const emit: DelegateEmitter = context.emit ?? sink ?? (() => undefined);
-      const identity = { id: subagentId, name, runtime: resolved.runtime, runtimeLabel: label, model: resolved.model ?? null,
-        provider: resolved.provider ?? (resolved.runtime === "penguin" ? null : resolved.runtime),
-        ...(resolved.providerLabel ? { providerLabel: resolved.providerLabel } : {}),
-        ...(resolved.effort ? { effort: resolved.effort } : {}) };
-      const task = scrub.scrub(args.task);
-      await emit("agent_started", { ...identity, task: task.slice(0, ORCHESTRATOR_LIMITS.task),
-        ...(task.length > ORCHESTRATOR_LIMITS.task ? { taskTruncated: true } : {}), status: mustWait ? "queued" : "running",
-        startedAt: new Date(started).toISOString(), delegated: true, ...(handle ? { canStop: true } : {}),
-        ...(context.callId ? { parentToolCallId: context.callId } : {}) });
-      let execution: Execution;
-      let neverStarted: unknown;
+    const cancel = new AbortController();
+    // A background task outlives the call that started it (and its MCP request), never the run.
+    const run = linkedSignal([options.signal, closer.signal, inBackground ? undefined : context.signal, context.native?.signal]);
+    const links = linkedSignal([run.signal, handle?.signal, cancel.signal]);
+    let announce: (start: BackgroundStart) => void = () => undefined;
+    const announced = new Promise<BackgroundStart>((resolve) => { announce = resolve; });
+    const work = execute();
+    if (!inBackground) return work;
+    // A call that fails before its helper is announced (an unknown model, say) fails as usual.
+    const start = await Promise.race([announced, work.then(() => { throw new Error("The delegated task ended before it started."); },
+      (error: unknown) => { throw links.signal.aborted ? new Error("The run has stopped.") : error; })]);
+    const task: Task = { id: subagentId, name: start.name, state: start.status, cancel, delivered: false,
+      identity: { name: start.name, runtime: start.runtime, runtimeLabel: start.runtimeLabel, model: start.model, provider: start.provider },
+      startedAt: new Date().toISOString() };
+    tasks.set(subagentId, task);
+    work.then((result) => { task.result = result; }, (error: unknown) => {
+      const stopped = links.signal.aborted;
+      task.result = { subagentId, name: start.name, status: stopped ? "stopped" : "failed", runtime: start.runtime,
+        runtimeLabel: start.runtimeLabel, model: start.model, provider: start.provider, output: "", toolsUsed: [], durationMs: 0,
+        error: stopped ? "Run stopped" : scrubber([]).scrub(error instanceof Error ? error.message : String(error)).slice(0, ORCHESTRATOR_LIMITS.error) };
+    }).finally(() => {
+      task.state = task.result!.status;
+      notify();
+    });
+    return start;
+
+    async function execute(): Promise<DelegateResult> {
+      // The place in the queue is taken before the target is resolved, so calls start in the order they were made.
+      const leave = new AbortController();
+      const wait = linkedSignal([links.signal, leave.signal]);
+      const mustWait = running >= maxConcurrent;
+      const slot = acquireSlot(wait.signal);
+      slot.catch(() => undefined);
       try {
-        if (mustWait) {
-          try { await slot; }
-          catch (error) { neverStarted = error; throw error; }
-          started = Date.now();
-          await emit("agent_status", { id: subagentId, status: "running", activity: "starting", startedAt: new Date(started).toISOString() });
+        if (!mustWait) {
+          links.signal.throwIfAborted();
+          await slot;
         }
-        execution = await delegateScope.run(subagentId, () => resolved.runtime === "penguin"
-          ? executeNative(resolved, args, context, links.signal, emit, subagentId, `${name} (delegate)`)
-          : executeExternal(resolved, args, links.signal, emit, subagentId, `${name} (delegate)`));
-      } catch (error) {
-        const stopped = links.signal.aborted;
-        execution = { status: stopped ? "stopped" : "failed", output: "", toolsUsed: [], entries: [{ kind: "task", text: task }], truncated: false,
-          error: stopped ? "Run stopped" : scrub.scrub(error instanceof Error ? error.message : String(error)) };
+        const resolved = await resolveTarget(args);
+        // A queued call that waits for its result reports a stopped result; a background call must not announce a stopped task.
+        if (!mustWait || inBackground) links.signal.throwIfAborted();
+        let started = Date.now();
+        const label = runtimeLabel(resolved.runtime);
+        const modelLabel = resolved.modelName || resolved.model || label;
+        const scrub = scrubber([]);
+        const name = scrub.scrub(args.title || resolved.agent?.name || modelLabel).slice(0, ORCHESTRATOR_LIMITS.title);
+        const emit: DelegateEmitter = context.emit ?? sink ?? (() => undefined);
+        const identity = { id: subagentId, name, runtime: resolved.runtime, runtimeLabel: label, model: resolved.model ?? null,
+          provider: resolved.provider ?? (resolved.runtime === "penguin" ? null : resolved.runtime),
+          ...(resolved.providerLabel ? { providerLabel: resolved.providerLabel } : {}),
+          ...(resolved.effort ? { effort: resolved.effort } : {}) };
+        const task = scrub.scrub(args.task);
+        await emit("agent_started", { ...identity, task: task.slice(0, ORCHESTRATOR_LIMITS.task),
+          ...(task.length > ORCHESTRATOR_LIMITS.task ? { taskTruncated: true } : {}), status: mustWait ? "queued" : "running",
+          startedAt: new Date(started).toISOString(), delegated: true, ...(handle ? { canStop: true } : {}),
+          ...(inBackground ? { background: true } : {}), ...(context.callId ? { parentToolCallId: context.callId } : {}) });
+        announce({ taskId: subagentId, name, status: mustWait ? "queued" : "running", runtime: resolved.runtime, runtimeLabel: label,
+          model: resolved.model ?? null, provider: identity.provider, next: BACKGROUND_NEXT });
+        let execution: Execution;
+        let neverStarted: unknown;
+        try {
+          if (mustWait) {
+            try { await slot; }
+            catch (error) { neverStarted = error; throw error; }
+            started = Date.now();
+            const task = tasks.get(subagentId);
+            if (task) task.state = "running";
+            await emit("agent_status", { id: subagentId, status: "running", activity: "starting", startedAt: new Date(started).toISOString() });
+          }
+          execution = await delegateScope.run(subagentId, () => resolved.runtime === "penguin"
+            ? executeNative(resolved, args, context, links.signal, emit, subagentId, `${name} (delegate)`)
+            : executeExternal(resolved, args, links.signal, emit, subagentId, `${name} (delegate)`));
+        } catch (error) {
+          const stopped = links.signal.aborted;
+          execution = { status: stopped ? "stopped" : "failed", output: "", toolsUsed: [], entries: [{ kind: "task", text: task }], truncated: false,
+            error: stopped ? "Run stopped" : scrub.scrub(error instanceof Error ? error.message : String(error)) };
+        }
+        // Stopped alone: the lead keeps working and learns why this result is missing.
+        const alone = execution.status === "stopped" && (handle?.signal.aborted === true || cancel.signal.aborted) && !run.signal.aborted;
+        if (alone) execution.error = SUBAGENT_STOPPED;
+        const startedAt = new Date(started).toISOString();
+        const finished = Date.now();
+        const finishedAt = new Date(finished).toISOString();
+        const output = execution.output.slice(0, ORCHESTRATOR_LIMITS.output);
+        const error = execution.error?.replace(/[\x00-\x08\x0b-\x1f]+/g, " ").slice(0, ORCHESTRATOR_LIMITS.error);
+        const summary = output.trim() || error || "";
+        const record: SubagentTranscript = {
+          id: subagentId, name, status: execution.status, task: task.slice(0, ORCHESTRATOR_LIMITS.task),
+          taskTruncated: task.length > ORCHESTRATOR_LIMITS.task, summary: summary.slice(0, ORCHESTRATOR_LIMITS.summary) || null,
+          summaryTruncated: summary.length > ORCHESTRATOR_LIMITS.summary, error: error ?? null, turns: execution.turns ?? null,
+          toolsUsed: execution.toolsUsed.slice(0, 20), durationMs: finished - started, startedAt, finishedAt,
+          truncated: execution.truncated, entries: execution.entries,
+          runtime: resolved.runtime, runtimeLabel: label, ...(resolved.model ? { model: resolved.model } : {}),
+          ...(identity.provider ? { provider: identity.provider } : {}), delegated: true,
+        };
+        const sessionId = options.sessionId();
+        const hasTranscript = await (sessionId && options.transcripts ? options.transcripts.save(sessionId, record)
+          : context.native?.onSubagentTranscript ? context.native.onSubagentTranscript(record) : Promise.resolve(false)).catch(() => false);
+        await emit("agent_finished", { ...identity, status: execution.status, summary: summary.slice(0, ORCHESTRATOR_LIMITS.summary),
+          ...(summary.length > ORCHESTRATOR_LIMITS.summary ? { summaryTruncated: true } : {}), ...(error ? { error } : {}),
+          ...(execution.turns !== undefined ? { turns: execution.turns } : {}), toolsUsed: execution.toolsUsed.slice(0, 20),
+          durationMs: finished - started, hasTranscript, startedAt, finishedAt, delegated: true,
+          ...(context.callId ? { parentToolCallId: context.callId } : {}) });
+        // A call that ended while it waited has no result to report, unless the user stopped just this one.
+        if (neverStarted && !alone) throw neverStarted;
+        return { subagentId, name, status: execution.status, runtime: resolved.runtime, runtimeLabel: label, model: resolved.model ?? null,
+          provider: identity.provider, output, ...(error ? { error } : {}), toolsUsed: execution.toolsUsed,
+          durationMs: finished - started, ...(execution.turns !== undefined ? { turns: execution.turns } : {}),
+          ...(alone ? { note: SUBAGENT_STOPPED_NOTE } : {}) };
+      } finally {
+        leave.abort();
+        await slot.then(releaseSlot, () => undefined);
+        handle?.dispose();
+        for (const signals of [wait, links, run]) signals.dispose();
       }
-      // Stopped alone: the lead keeps working and learns why this result is missing.
-      const alone = execution.status === "stopped" && handle?.signal.aborted === true && !run.signal.aborted;
-      if (alone) execution.error = SUBAGENT_STOPPED;
-      const startedAt = new Date(started).toISOString();
-      const finished = Date.now();
-      const finishedAt = new Date(finished).toISOString();
-      const output = execution.output.slice(0, ORCHESTRATOR_LIMITS.output);
-      const error = execution.error?.replace(/[\x00-\x08\x0b-\x1f]+/g, " ").slice(0, ORCHESTRATOR_LIMITS.error);
-      const summary = output.trim() || error || "";
-      const record: SubagentTranscript = {
-        id: subagentId, name, status: execution.status, task: task.slice(0, ORCHESTRATOR_LIMITS.task),
-        taskTruncated: task.length > ORCHESTRATOR_LIMITS.task, summary: summary.slice(0, ORCHESTRATOR_LIMITS.summary) || null,
-        summaryTruncated: summary.length > ORCHESTRATOR_LIMITS.summary, error: error ?? null, turns: execution.turns ?? null,
-        toolsUsed: execution.toolsUsed.slice(0, 20), durationMs: finished - started, startedAt, finishedAt,
-        truncated: execution.truncated, entries: execution.entries,
-        runtime: resolved.runtime, runtimeLabel: label, ...(resolved.model ? { model: resolved.model } : {}),
-        ...(identity.provider ? { provider: identity.provider } : {}), delegated: true,
-      };
-      const sessionId = options.sessionId();
-      const hasTranscript = await (sessionId && options.transcripts ? options.transcripts.save(sessionId, record)
-        : context.native?.onSubagentTranscript ? context.native.onSubagentTranscript(record) : Promise.resolve(false)).catch(() => false);
-      await emit("agent_finished", { ...identity, status: execution.status, summary: summary.slice(0, ORCHESTRATOR_LIMITS.summary),
-        ...(summary.length > ORCHESTRATOR_LIMITS.summary ? { summaryTruncated: true } : {}), ...(error ? { error } : {}),
-        ...(execution.turns !== undefined ? { turns: execution.turns } : {}), toolsUsed: execution.toolsUsed.slice(0, 20),
-        durationMs: finished - started, hasTranscript, startedAt, finishedAt, delegated: true,
-        ...(context.callId ? { parentToolCallId: context.callId } : {}) });
-      // A call that ended while it waited has no result to report, unless the user stopped just this one.
-      if (neverStarted && !alone) throw neverStarted;
-      return { subagentId, name, status: execution.status, runtime: resolved.runtime, runtimeLabel: label, model: resolved.model ?? null,
-        provider: identity.provider, output, ...(error ? { error } : {}), toolsUsed: execution.toolsUsed,
-        durationMs: finished - started, ...(execution.turns !== undefined ? { turns: execution.turns } : {}),
-        ...(alone ? { note: SUBAGENT_STOPPED_NOTE } : {}) };
-    } finally {
-      leave.abort();
-      await slot.then(releaseSlot, () => undefined);
-      handle?.dispose();
-      for (const signals of [wait, links, run]) signals.dispose();
     }
   }
 
@@ -973,6 +1177,9 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     maxConcurrent,
     capabilities,
     delegate,
+    background,
+    taskStatus,
+    taskCancel,
     bindEvents(emit) { sink = emit; },
     addSecrets(extra) {
       registerSecrets(extra);
@@ -981,11 +1188,16 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     turn: {
       capabilities: (args) => capabilities(args),
       delegate: (args, callId) => delegate(args, callId ? { callId } : {}),
+      taskStatus: async (args) => taskStatus(args),
+      taskCancel: async (args) => taskCancel(args),
       get tools() { return toolset; },
     },
     get tools() { return toolset; },
     attachTools(tools) { toolset = tools; },
-    close() { closer.abort(); },
+    close() {
+      closer.abort();
+      notify();
+    },
   };
   return orchestrator;
 }
@@ -995,7 +1207,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
  * lead's desktop tools), or a delegate's Penguin shell alone, without delegate or capabilities.
  */
 export type OrchestratorEndpoint = Pick<RunOrchestrator, "tools" | "addSecrets" | "scrub">
-  & Partial<Pick<RunOrchestrator, "delegate" | "capabilities">>;
+  & Partial<Pick<RunOrchestrator, "delegate" | "capabilities" | "taskStatus" | "taskCancel">>;
 
 /**
  * Per-run bearer tokens for the loopback MCP endpoint. A token is 32 random
@@ -1159,7 +1371,7 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
       reply(toolResult("Tool arguments must be an object.", true));
       return;
     }
-    // A client that disconnects stops its own delegated task.
+    // A client that disconnects stops its own delegated task, unless the task runs in the background.
     const controller = new AbortController();
     const disconnect = () => { if (!response.writableEnded) controller.abort(); };
     response.once("close", disconnect);
@@ -1172,9 +1384,10 @@ export async function handleOrchestratorMcpRequest(request: IncomingMessage, res
     try {
       const value = isDesktopTool(name) ? await orchestrator.tools!.call(name, args, undefined, controller.signal) : name === "delegate_task"
         ? await orchestrator.delegate!(args, { signal: controller.signal })
-        : await orchestrator.capabilities!(args);
+        : name === "task_status" ? orchestrator.taskStatus!(args) : name === "task_cancel" ? orchestrator.taskCancel!(args)
+          : await orchestrator.capabilities!(args);
       const serialized = scrubText(typeof value === "string" ? value : JSON.stringify(value));
-      reply(toolResult(serialized, name === "delegate_task" && (value as DelegateResult).status !== "completed"));
+      reply(toolResult(serialized, failedDelegation(name, value)));
     } catch (error) {
       reply(toolResult(scrubText(error instanceof Error ? error.message : String(error)), true));
     } finally {

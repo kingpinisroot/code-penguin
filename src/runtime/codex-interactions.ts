@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { RuntimeTurn } from "./agent.js";
 import { redactSecretsInString } from "../sessions/index.js";
-import { isDesktopTool, isRunTool } from "./orchestrator-tools.js";
+import { callOrchestratorTool, failedDelegation, isDesktopTool, isRunTool } from "./orchestrator-tools.js";
 import { array, object, string, type RpcObject } from "./rpc.js";
 
 const TOOL_OUTPUT_LIMIT = 60_000;
@@ -24,11 +24,10 @@ async function dynamicToolCall(turn: RuntimeTurn, params: RpcObject, active: boo
   const args = (params.arguments ?? {}) as Record<string, unknown>;
   try {
     const callId = string(params.callId) || undefined;
-    const result = isDesktopTool(tool) ? await turn.orchestrator.tools!.call(tool, args, callId) : tool === "delegate_task"
-      ? await turn.orchestrator.delegate(args, callId)
-      : await turn.orchestrator.capabilities(args);
+    const result = isDesktopTool(tool) ? await turn.orchestrator.tools!.call(tool, args, callId)
+      : await callOrchestratorTool(turn.orchestrator, tool, args, callId);
     const text = redactSecretsInString(JSON.stringify(result) ?? "null").slice(0, TOOL_OUTPUT_LIMIT);
-    const failed = tool === "delegate_task" && object(result).status !== "completed";
+    const failed = failedDelegation(tool, result);
     return { success: !failed, contentItems: [{ type: "inputText", text }] };
   } catch (error) {
     return failure(redactSecretsInString(error instanceof Error ? error.message : String(error)).slice(0, 1000));

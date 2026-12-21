@@ -2,28 +2,68 @@
 import path from "path";
 import fs from "fs/promises";
 import { writeAtomic, withParent } from "../tools/fsutil.js";
-import { MEMORY_DIRECTORY, MEMORY_FILES } from "./index.js";
+import { FALLBACK_INSTRUCTION_FILES, MEMORY_DIRECTORY, MEMORY_FILES } from "./index.js";
 import { readBoundedFile } from "../util/fsx.js";
 
 const MEMORY_NAMES = new Set<string>(MEMORY_FILES);
 const MAX_MEMORY_BYTES = 128 * 1024;
+/** All project instruction files of one prompt together: the workspace's own, its parents' and nested ones. */
+const MAX_PROJECT_INSTRUCTION_BYTES = 256 * 1024;
+/** Nested folders whose instruction files one prompt may include. */
+const MAX_NESTED_DIRECTORIES = 16;
 const BRAIN_NAME = /^[a-z0-9][a-z0-9-]{0,62}\.md$/;
 
 export class MemoryFileManager {
   constructor(private readonly directory = MEMORY_DIRECTORY) {}
 
-  async loadPromptFiles(projectPath: string, penguinHome?: string, readProject = true, readUser = true) {
+  /**
+   * Instruction files for the prompt. Project files come from the folders
+   * between the git root and the workspace (keyed `../AGENTS.md`), the
+   * workspace itself (keyed `AGENTS.md`), and the folders of `activePaths`
+   * below it (keyed `src/AGENTS.md`), most general first. A folder without
+   * PENGUIN.md or AGENTS.md contributes CLAUDE.md, else GEMINI.md.
+   */
+  async loadPromptFiles(projectPath: string, penguinHome?: string, readProject = true, readUser = true,
+    activePaths: readonly string[] = [], isPathDenied?: (file: string) => boolean) {
     const project: Record<string, string> = {};
     const user: Record<string, string> = {};
     const home = process.env.HOME ?? process.env.USERPROFILE;
     const directory = penguinHome ?? (home ? path.join(home, ".penguin") : undefined);
     for (const name of MEMORY_FILES) {
-      const projectFile = readProject ? await this.tryReadFile(path.join(projectPath, name)) : null;
       const userFile = readUser && directory ? await this.tryReadFile(path.join(directory, name)) : null;
-      if (projectFile !== null) project[name] = projectFile;
       if (userFile !== null) user[name] = userFile;
     }
+    if (!readProject) return { project, user };
+    const workspace = path.resolve(projectPath);
+    let budget = MAX_PROJECT_INSTRUCTION_BYTES;
+    for (const folder of [...await parentFolders(workspace), workspace, ...nestedFolders(workspace, activePaths)]) {
+      for (const [name, text] of await this.folderInstructions(folder, isPathDenied)) {
+        const size = Buffer.byteLength(text, "utf8");
+        if (size > budget) continue;
+        budget -= size;
+        project[path.relative(workspace, path.join(folder, name)).split(path.sep).join("/")] = text;
+      }
+    }
     return { project, user };
+  }
+
+  /** The instruction files of one folder, in prompt order. */
+  private async folderInstructions(folder: string, isPathDenied?: (file: string) => boolean): Promise<Array<[string, string]>> {
+    const read = async (name: string) => {
+      const file = path.join(folder, name);
+      return isPathDenied?.(file) ? null : this.tryReadFile(file);
+    };
+    const found: Array<[string, string]> = [];
+    for (const name of MEMORY_FILES) {
+      const text = await read(name);
+      if (text !== null) found.push([name, text]);
+    }
+    if (found.length) return found;
+    for (const name of FALLBACK_INSTRUCTION_FILES) {
+      const text = await read(name);
+      if (text !== null) return [[name, text]];
+    }
+    return [];
   }
 
   async loadMemoryFiles(projectPath: string): Promise<Record<string, string>> {
@@ -195,4 +235,29 @@ export class MemoryFileManager {
     }
   }
 
+}
+
+/** Folders above the workspace up to its git root, outermost first; none when the workspace is the root or not in a repository. */
+async function parentFolders(workspace: string): Promise<string[]> {
+  const real = await fs.realpath(workspace).catch(() => undefined);
+  if (!real || real !== workspace) return [];
+  const parents: string[] = [];
+  for (let dir = workspace; ; dir = path.dirname(dir)) {
+    if (dir !== workspace) parents.push(dir);
+    if (await fs.lstat(path.join(dir, ".git")).catch(() => undefined)) return parents.reverse();
+    if (dir === path.dirname(dir)) return [];
+  }
+}
+
+/** Folders between the workspace (exclusive) and each active path's folder (inclusive), shallowest first. */
+function nestedFolders(workspace: string, activePaths: readonly string[]): string[] {
+  const folders = new Set<string>();
+  for (const item of activePaths) {
+    const relative = path.relative(workspace, path.resolve(workspace, item));
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    const parts = path.dirname(relative).split(path.sep).filter((part) => part && part !== ".");
+    for (let index = 1; index <= parts.length; index++) folders.add(path.join(workspace, ...parts.slice(0, index)));
+  }
+  return [...folders].sort((a, b) => a.split(path.sep).length - b.split(path.sep).length || a.localeCompare(b))
+    .slice(0, MAX_NESTED_DIRECTORIES);
 }

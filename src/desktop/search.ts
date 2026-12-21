@@ -6,7 +6,11 @@
  */
 import { RequestError } from "./request.js";
 
-export const SEARCH_KINDS = ["threads", "files", "commands", "settings", "integrations"] as const;
+export const SEARCH_KINDS = ["threads", "messages", "files", "commands", "settings", "integrations"] as const;
+/** Message text is searched only from this many characters on: each search opens the project's chat files. */
+export const MESSAGE_SEARCH_MIN_QUERY = 3;
+/** Time the message search may spend opening chat files, inside the overall search budget. */
+export const MESSAGE_SEARCH_BUDGET_MS = 1500;
 export type SearchKind = typeof SEARCH_KINDS[number];
 
 export const SEARCH_LIMITS = Object.freeze({ query: 200, terms: 8, perGroup: 50, defaultPerGroup: 8 });
@@ -17,7 +21,7 @@ export interface SearchItem {
   sublabel?: string;
   /** Icon symbol ID from index.html (`i-…`), or a served icon URL starting with `/api/`. */
   icon?: string;
-  /** Thread hits only: a short redacted excerpt around the match. */
+  /** Thread and message hits only: a short redacted excerpt around the match. */
   snippet?: string;
   payload: Record<string, unknown>;
 }

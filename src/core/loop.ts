@@ -14,7 +14,7 @@ import {
   type ProviderStatus,
 } from "../llm/provider.js";
 import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
-import type { GuidanceItem, GuidanceSource } from "./guidance.js";
+import { backgroundMarker, type BackgroundMarker, type BackgroundSource, type GuidanceItem, type GuidanceSource } from "./guidance.js";
 import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
 import { redactSecretsInString, redactUnknown } from "../sessions/index.js";
 import { SECRETS_PROPERTY } from "../runtime/orchestrator-tools.js";
@@ -146,6 +146,12 @@ export interface AgentLoopOptions {
    */
   guidance?: GuidanceSource;
   /**
+   * Background delegated tasks of this run (desktop). Finished results reach the model as a
+   * message from Code Penguin at the next safe boundary, and the run waits for running tasks
+   * before it ends, unless it is stopped or paused. See src/desktop/RUN_TURNS_CONTRACT.md.
+   */
+  background?: BackgroundSource;
+  /**
    * When provided together with `subagents`, the model can delegate focused
    * work through the `task` tool. Helpers never receive the manager again.
    */
@@ -161,7 +167,8 @@ export interface AgentLoopOptions {
    * messages from writeFile/editFile/applyPatch carry `changes` when
    * `captureChanges` is set; it never enters the provider history.
    */
-  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string } }) =>
+  onMessage?: (message: ChatMessage, response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string };
+    background?: BackgroundMarker; interrupted?: true }) =>
     void | PersistedMessage | Promise<void | PersistedMessage>;
   /** Record bounded change artifacts for built-in file-writing tools. */
   captureChanges?: boolean;
@@ -533,7 +540,6 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
 
   const readProject = opts.projectContext?.loadInstructionFiles !== false;
   const readUser = opts.loadUserInstructionFiles !== false;
-  let files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject, readUser);
   const isDenied = (file: string) => sandbox.isToolPathDenied(file);
   const loadRuleSet = () => opts.rules === false ? Promise.resolve([] as InstructionRule[])
     : loadRules({ workspace, penguinHome: opts.penguinHome, readProject, isPathDenied: isDenied }).catch(() => [] as InstructionRule[]);
@@ -543,6 +549,11 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
     const relative = workspaceRelative(workspace, file);
     if (relative) activePaths.add(relative);
   }
+  // Instruction files of the folders the run works in join the prompt as those folders become active.
+  const loadFiles = () => memory.loadPromptFiles(workspace, opts.penguinHome, readProject, readUser, [...activePaths], isDenied);
+  const folderOf = (file: string) => file.slice(0, Math.max(0, file.lastIndexOf("/")));
+  const instructionFolders = new Set([...activePaths].map(folderOf));
+  let files = await loadFiles();
   const repoMapCache = opts.repoMap?.cache ?? defaultRepoMapCache;
   const renderRepoMap = async () => {
     if (!opts.repoMap) return "";
@@ -621,7 +632,7 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
   };
   /** Re-establish invariants from their current sources (after compaction). */
   const reloadInvariants = async (): Promise<string[]> => {
-    files = await memory.loadPromptFiles(workspace, opts.penguinHome, readProject, readUser);
+    files = await loadFiles();
     rules = await loadRuleSet();
     repoMapText = await renderRepoMap();
     ({ tools, toolSpecs } = await availableTools());
@@ -701,6 +712,11 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       let grew = false;
       for (const file of touched) if (!activePaths.has(file)) { activePaths.add(file); grew = true; }
       if (grew) {
+        const folders = touched.map(folderOf).filter((folder) => !instructionFolders.has(folder));
+        if (folders.length && readProject) {
+          for (const folder of folders) instructionFolders.add(folder);
+          files = await loadFiles();
+        }
         const before = new Set(selectedRules.inline.map((rule) => rule.id));
         if (refreshSystem()) {
           const activated = selectedRules.inline.map((rule) => rule.id).filter((id) => !before.has(id));
@@ -762,6 +778,40 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       const eventIndex = saved && typeof saved === "object" && Number.isInteger(saved.eventIndex) ? saved.eventIndex : undefined;
       queue.delivered(item.id, { turn: turns + 1, eventIndex });
     }
+  };
+  /** Commit finished background results as one message for the next model turn. */
+  const deliverBackground = async () => {
+    const delivery = opts.background?.take();
+    if (!delivery) return;
+    const message: ChatMessage = { role: "user", content: delivery.text };
+    messages.push(message);
+    await opts.onMessage?.(message, { turn: turns + 1, background: backgroundMarker(delivery) });
+    await emit(opts.ui, { type: "background", data: { action: "delivered", taskIds: delivery.taskIds } });
+  };
+  /**
+   * The model ended its turn while background tasks run: wait for a result, new guidance,
+   * a pause or a stop. True when the run continues with another model turn.
+   */
+  const awaitBackground = async (): Promise<boolean> => {
+    const tasks = opts.background;
+    if (!tasks || (!tasks.ready && !tasks.running) || opts.signal?.aborted || opts.pauseRequested?.()) return false;
+    if (!tasks.ready) {
+      await emit(opts.ui, { type: "background", data: { action: "waiting", running: tasks.running } });
+      let settled = tasks.settled(opts.signal);
+      let done = false;
+      settled.then(() => { done = true; }, () => { done = true; });
+      // Guidance and pause requests are checked every second while the tasks work.
+      while (!tasks.ready && tasks.running && !opts.signal?.aborted && !opts.guidance?.hasPending() && !opts.pauseRequested?.()) {
+        await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 1000))]);
+        if (done) {
+          done = false;
+          settled = tasks.settled(opts.signal);
+          settled.then(() => { done = true; }, () => { done = true; });
+        }
+      }
+    }
+    if (opts.signal?.aborted || opts.pauseRequested?.()) return false;
+    return (tasks.ready || Boolean(opts.guidance?.hasPending())) && (turns < turnLimit || await continueSegment());
   };
   const turnLimitState = () => ({ turns, maxTurns: Number.isFinite(turnLimit) ? turnLimit : 0, segmentTurns: maxTurns, autoContinued, autoContinueLimit });
   /**
@@ -910,6 +960,7 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       }
       // Safe boundary: no provider call or tool is running.
       if (preTakenGuidance.length || opts.guidance?.hasPending()) await deliverGuidance();
+      if (opts.background?.ready) await deliverBackground();
       turns++;
       if (turns > 1 && opts.mcpManager) ({ tools, toolSpecs } = await availableTools());
       // Run compact hook before compaction
@@ -938,6 +989,16 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       }, runSpan);
       // Visible output on this turn makes a transparent provider retry unsafe.
       let streamed = false;
+      // The answer streamed so far: kept as an interrupted message when the request stops or fails midway.
+      let partial = "";
+      const keepPartial = async () => {
+        const content = partial.trim() ? partial : "";
+        partial = "";
+        if (!content) return;
+        const message: ChatMessage = { role: "assistant", content };
+        messages.push(message);
+        await opts.onMessage?.(message, { turn: turns, interrupted: true });
+      };
       let response: Awaited<ReturnType<LlmProvider["chat"]>> | undefined;
       const requestStart = performance.now();
       try {
@@ -950,7 +1011,7 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
           reasoning: opts.reasoning,
           requireReasoningEffort: opts.requireReasoningEffort,
           signal: opts.signal,
-          onDelta: opts.onDelta ? (text) => { streamed = true; noteToken(); opts.onDelta?.(text, turns); } : undefined,
+          onDelta: opts.onDelta ? (text) => { streamed = true; partial += text; noteToken(); opts.onDelta?.(text, turns); } : undefined,
           onReasoning: opts.onReasoning ? (text) => { streamed = true; noteToken(); opts.onReasoning?.(turns, text); } : undefined,
           onReasoningDelta: opts.onReasoningDelta ? (delta) => { streamed = true; noteToken(); opts.onReasoningDelta?.(turns, delta); } : undefined,
           onStatus: opts.onStatus,
@@ -966,12 +1027,15 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
             turns--;
             continue;
           }
+          await keepPartial().catch(() => undefined);
           throw error;
         }
         response = undefined;
       }
       if (!response || opts.signal?.aborted) {
         requestSpan.end();
+        // Storage trouble must not turn a stop into a failure.
+        await keepPartial().catch(() => undefined);
         stopReason = "aborted";
         break;
       }
@@ -1095,6 +1159,18 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       if (!calls.size) {
         // Guidance that arrived during the final answer gets its own model turn.
         if ((preTakenGuidance.length || opts.guidance?.hasPending()) && !opts.signal?.aborted && (turns < turnLimit || await continueSegment())) continue;
+        // Background tasks still work: their results get their own model turn.
+        if (await awaitBackground()) continue;
+        if (opts.signal?.aborted) {
+          stopReason = "aborted";
+          break;
+        }
+        // Paused while helpers still work: a safe pause, like one between model turns.
+        if (opts.pauseRequested?.() && (opts.background?.running || opts.background?.ready)) {
+          stopReason = "paused";
+          await emit(opts.ui, { type: "run_paused", data: { turns, skippedToolCalls: 0 } });
+          break;
+        }
         if (!assistant.content.trim()) {
           await emit(opts.ui, { type: "log", data: "The model ended its turn without an answer or a tool call. Send the message again or choose another model." });
         }

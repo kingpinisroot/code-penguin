@@ -7,7 +7,7 @@ import type { ToolSpec } from "../tools/types.js";
 
 /** Reserved MCP server name. User MCP servers with this name are never shared with a runtime. */
 export const ORCHESTRATOR_MCP_NAME = "penguin_orchestrator";
-export const ORCHESTRATOR_TOOL_NAMES = Object.freeze(["orchestrator_capabilities", "delegate_task"] as const);
+export const ORCHESTRATOR_TOOL_NAMES = Object.freeze(["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel"] as const);
 export type OrchestratorToolName = typeof ORCHESTRATOR_TOOL_NAMES[number];
 /** Most delegated tasks one parent run may have in flight; agent.maxConcurrentDelegates can lower it. */
 export const MAX_CONCURRENT_DELEGATES = 4;
@@ -16,6 +16,21 @@ export const MAX_QUEUED_DELEGATES = 16;
 
 export function isReservedOrchestratorName(name: string): boolean {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "_") === ORCHESTRATOR_MCP_NAME;
+}
+
+/** Runs one delegation tool on a turn's orchestrator. */
+export function callOrchestratorTool(orchestrator: { capabilities(args: Record<string, unknown>): Promise<unknown>;
+  delegate(args: Record<string, unknown>, callId?: string): Promise<unknown>; taskStatus(args: Record<string, unknown>): Promise<unknown>;
+  taskCancel(args: Record<string, unknown>): Promise<unknown> }, name: OrchestratorToolName, args: Record<string, unknown>,
+  callId?: string): Promise<unknown> {
+  return name === "delegate_task" ? orchestrator.delegate(args, callId) : name === "task_status" ? orchestrator.taskStatus(args)
+    : name === "task_cancel" ? orchestrator.taskCancel(args) : orchestrator.capabilities(args);
+}
+
+/** A delegate_task result that reports a helper which did not complete. Background starts are not failures. */
+export function failedDelegation(name: string, result: unknown): boolean {
+  const status = result && typeof result === "object" ? (result as { status?: unknown }).status : undefined;
+  return name === "delegate_task" && (status === "failed" || status === "stopped");
 }
 
 export function isOrchestratorTool(name: unknown): name is OrchestratorToolName {
@@ -149,11 +164,14 @@ export const ORCHESTRATOR_CAPABILITIES_TOOL_SPEC: ToolSpec = Object.freeze({
 
 export const DELEGATE_TASK_TOOL_SPEC: ToolSpec = Object.freeze({
   name: "delegate_task",
-  description: "Run one self-contained task on another model or runtime and wait for its result. The delegate starts fresh: it " +
+  description: "Run one self-contained task on another model or runtime. The delegate starts fresh: it " +
     "does not see this conversation, so include every needed detail, file path and constraint in task. It works in the same " +
     "workspace with this session's permissions (never more) and cannot delegate further. Omit target to use this session's own " +
     "runtime and model. Call orchestrator_capabilities first to find exact runtime, provider and model IDs. Independent tasks may " +
-    `be delegated in parallel: at most ${MAX_CONCURRENT_DELEGATES} run at a time (maxConcurrent in orchestrator_capabilities), further calls wait in order.`,
+    `be delegated in parallel: at most ${MAX_CONCURRENT_DELEGATES} run at a time (maxConcurrent in orchestrator_capabilities), further calls wait in order. ` +
+    "With mode async (the default where the result says so) the call returns a taskId at once and the delegate works in the " +
+    "background: continue other work or end your turn, and its result arrives in a later message. Do not poll task_status. " +
+    "With mode wait the call returns the result when the delegate finishes.",
   inputSchema: {
     type: "object",
     properties: {
@@ -171,20 +189,48 @@ export const DELEGATE_TASK_TOOL_SPEC: ToolSpec = Object.freeze({
       },
       agent: { type: "string", description: "Penguin helper agent name (runtime penguin only), such as explore or general." },
       title: { type: "string", description: "Short label shown to the user for this delegated task." },
+      mode: { type: "string", enum: ["async", "wait"], description: "async: return a taskId at once and deliver the result later. " +
+        "wait: return the result when the delegate finishes. Default: async when this session supports background tasks, otherwise wait." },
     },
     required: ["task"],
     additionalProperties: false,
   },
 });
 
-export const ORCHESTRATOR_TOOL_SPECS: readonly ToolSpec[] = Object.freeze([ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC]);
+export const TASK_STATUS_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "task_status",
+  description: "Read the state of background delegated tasks of this session: queued, running, completed, failed or stopped, " +
+    "with the result once one has finished. Without taskId it lists every background task. Finished results also arrive by " +
+    "themselves in a later message, so use this only when you need a result early or the user asks; never call it in a loop.",
+  inputSchema: {
+    type: "object",
+    properties: { taskId: { type: "string", description: "The taskId delegate_task returned." } },
+    additionalProperties: false,
+  },
+});
+
+export const TASK_CANCEL_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "task_cancel",
+  description: "Stop a queued or running background delegated task, for example when its work is no longer needed. Its " +
+    "result is not delivered afterwards. Finished tasks are left unchanged.",
+  inputSchema: {
+    type: "object",
+    properties: { taskId: { type: "string", description: "The taskId delegate_task returned." } },
+    required: ["taskId"],
+    additionalProperties: false,
+  },
+});
+
+export const ORCHESTRATOR_TOOL_SPECS: readonly ToolSpec[] = Object.freeze([ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC,
+  TASK_STATUS_TOOL_SPEC, TASK_CANCEL_TOOL_SPEC]);
 
 /**
  * The two-line hint an external runtime receives beside the user's message
  * when delegation is attached. It is never saved as part of the user message.
  */
 export const ORCHESTRATOR_HINT = "[Code Penguin] Delegation is available: orchestrator_capabilities lists other runtimes, providers " +
-  "and models; delegate_task runs a self-contained task on one of them with this session's permissions and returns its result.\n" +
+  "and models; delegate_task runs a self-contained task on one of them with this session's permissions. A background task's result " +
+  "arrives in a later message by itself: do not poll task_status, and stop tasks you no longer need with task_cancel.\n" +
   "[Code Penguin] Delegate only when the user asks for another model or runtime, or when independent subtasks clearly benefit; " +
   "give each delegate all needed context because it does not see this conversation.";
 

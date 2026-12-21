@@ -888,7 +888,8 @@ test("\"allow for this run\" approvals are remembered in memory for the run only
     model: { provider: "openai-compatible", name: "fixture-model", baseUrl: await scriptedProvider(t, (messages) => {
       const done = toolResults(messages).length;
       if (done === 0) return { call: ["writeFile", { path: "one.txt", content: "1" }] };
-      if (done === 1) return { call: ["writeFile", { path: "two.txt", content: "2" }] };
+      if (done === 1) return { call: ["writeFile", { path: "one.txt", content: "1b" }] };
+      if (done === 2) return { call: ["writeFile", { path: "two.txt", content: "2" }] };
       return { content: "written" };
     }) },
   }) });
@@ -898,8 +899,9 @@ test("\"allow for this run\" approvals are remembered in memory for the run only
     approvals.push(event.data);
     assert.equal((await send("/api/approval", { id: event.data.id, allow: true, remember: true })).status, 200);
   });
-  assert.deepEqual(approvals.map(({ tool, canRemember }) => [tool, canRemember]), [["writeFile", true]]);
-  assert.equal(await readFile(join(workspace, "one.txt"), "utf8"), "1");
+  // The remembered approval covers more writes to the same file, not a write to another file.
+  assert.deepEqual(approvals.map(({ tool, canRemember }) => [tool, canRemember]), [["writeFile", true], ["writeFile", true]]);
+  assert.equal(await readFile(join(workspace, "one.txt"), "utf8"), "1b");
   assert.equal(await readFile(join(workspace, "two.txt"), "utf8"), "2");
 
   // A new run starts without remembered approvals; a plain "allow" is not remembered.
@@ -909,7 +911,7 @@ test("\"allow for this run\" approvals are remembered in memory for the run only
     approvals.push(event.data);
     await send("/api/approval", { id: event.data.id, allow: true });
   });
-  assert.equal(approvals.length, 2);
+  assert.equal(approvals.length, 3);
 });
 
 test("session titles are redacted in session API responses", { timeout: 20_000 }, async (t) => {
@@ -938,7 +940,8 @@ test("session titles are redacted in session API responses", { timeout: 20_000 }
   assert.equal(listedAfter.find((item) => item.id === created.id).title, "Rename [redacted]");
 });
 
-// A Codex App Server that delegates to a Penguin model when the prompt asks for it.
+// A Codex App Server that delegates to a Penguin model when the prompt asks for it: in the background
+// when the prompt says so, otherwise waiting. It logs tool results and Code Penguin's result messages.
 const delegatingCodex = `import process from "node:process";
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -952,14 +955,20 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (method === "account/read") emit({ id, result: { account: { type: "chatgpt" } } });
   else if (method === "model/list") emit({ id, result: { data: [{ model: "fixture-codex", displayName: "Fixture", isDefault: true,
     supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
-  else if (method === "thread/start") emit({ id, result: { thread: { id: threadId }, model: "fixture-codex", sandbox: { type: "workspaceWrite" },
+  else if (method === "thread/start" || method === "thread/resume") emit({ id, result: { thread: { id: threadId }, model: "fixture-codex", sandbox: { type: "workspaceWrite" },
     ...(params.permissions ? { activePermissionProfile: { id: params.permissions }, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots } : {}) } });
   else if (method === "turn/start") {
     emit({ id, result: { turn: { id: "turn-1" } } });
     emit({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
-    if (params.input[0].text.includes("delegate")) {
+    const text = params.input[0].text;
+    if (text.startsWith("[Code Penguin]")) {
+      appendFileSync(log, JSON.stringify({ wake: text }) + "\\n");
+      emit({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { id: "answer", type: "agentMessage", text: "Got the echo." } } });
+      done();
+    } else if (text.includes("delegate")) {
       emit({ id: "delegate-1", method: "item/tool/call", params: { threadId, turnId: "turn-1", callId: "call-1", tool: "delegate_task",
-        arguments: { task: "Echo the token", target: { runtime: "penguin", provider: "openai-compatible", model: "fixture-model" } } } });
+        arguments: { task: "Echo the token", target: { runtime: "penguin", provider: "openai-compatible", model: "fixture-model" },
+          ...(text.includes("background") ? {} : { mode: "wait" }) } } });
     } else done();
   } else if (id === "delegate-1" && !method) {
     appendFileSync(log, JSON.stringify(result) + "\\n");
@@ -967,6 +976,35 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (id !== undefined && method) emit({ id, result: {} });
 }
 `;
+
+test("an external lead gets a background result in a new turn of its thread, saved as Code Penguin's message", { timeout: 30_000 }, async (t) => {
+  const { root, run, send } = await desktopFixture(t, {
+    peer: delegatingCodex,
+    config: async () => ({ model: { provider: "openai-compatible", name: "fixture-model",
+      baseUrl: await scriptedProvider(t, () => ({ content: "echo done" })) } }),
+  });
+  const events = await run({ projectId: "fixture", runtime: "codex", permissionPreset: "workspace-write",
+    runtimeSelection: { model: "fixture-codex", effort: "low" }, prompt: "Please delegate this in the background" });
+  assert.equal(events.at(-1).data.code, 0, JSON.stringify(events));
+  const log = (await readFile(join(root, "codex.log"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const start = JSON.parse(log[0].contentItems[0].text);
+  assert.deepEqual([log[0].success, start.status, typeof start.taskId], [true, "running", "string"]);
+  assert.match(log[1].wake, /^\[Code Penguin\] A background task has finished\./);
+  assert.match(log[1].wake, /echo done/);
+  const types = events.map(({ type }) => type);
+  assert.ok(types.indexOf("background") < types.lastIndexOf("agent_finished") || types.includes("background"), types.join());
+  assert.deepEqual(events.filter(({ type }) => type === "background").map(({ data }) => data.action).at(-1), "delivered");
+  const finished = events.filter(({ type, data }) => type === "agent_finished" && data.id === start.taskId);
+  assert.deepEqual(finished.map(({ data }) => data.status), ["completed"], "the helper is not marked failed when the lead's turn ends");
+
+  const sessionId = events.find(({ type }) => type === "session").data;
+  const session = await (await send(`/api/sessions/${sessionId}`, undefined, "GET")).json();
+  const wake = session.timeline.find((item) => item.background);
+  assert.deepEqual([wake.role, wake.background.taskIds, wake.background.outcomes[0].status], ["user", [start.taskId], "completed"]);
+  assert.equal(session.timeline.at(-1).content, "Got the echo.");
+  const helper = session.activity.subagents.find(({ id }) => id === start.taskId);
+  assert.deepEqual([helper.status, helper.summary, helper.background], ["completed", "echo done", true]);
+});
 
 test("Penguin delegates of an external lead connect the run's local MCP servers lazily, redact them and close them with the run",
   { timeout: 30_000 }, async (t) => {

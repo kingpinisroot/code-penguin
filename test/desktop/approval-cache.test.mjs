@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,10 +78,10 @@ test("git, npm, shell syntax, globs, network contexts and mutating/unknown comma
 });
 
 test("other tools scope lazy MCP and fetch origins safely; multi-scope grants and generic fallbacks never cache", () => {
-  assert.equal(approvalCacheKey({ tool: "writeFile", args: { path: "a" }, reason: "", turn: 1 }),
-    "caller:lead\0tool:writeFile\0kind:");
-  assert.equal(approvalCacheKey({ tool: "Edit a.ts", args: { kind: "edit", locations: ["/w/a.ts"] }, reason: "", turn: 1 }),
-    "caller:lead\0tool:Edit a.ts\0kind:edit");
+  assert.match(approvalCacheKey({ tool: "writeFile", args: { path: "a" }, reason: "", turn: 1 }),
+    /^caller:lead\0tool:writeFile\0kind:\0paths:a\0op:[0-9a-f]{64}$/);
+  assert.match(approvalCacheKey({ tool: "Edit a.ts", args: { kind: "edit", locations: ["/w/a.ts"] }, reason: "", turn: 1 }),
+    /^caller:lead\0tool:Edit a.ts\0kind:edit\0paths:\/w\/a.ts\0op:[0-9a-f]{64}$/);
   assert.notEqual(
     approvalCacheKey({ tool: "Codex (delegate): writeFile", scope: "delegate:1", args: {}, reason: "", turn: 1 }),
     approvalCacheKey({ tool: "writeFile", args: {}, reason: "", turn: 1 }),
@@ -97,7 +98,7 @@ test("other tools scope lazy MCP and fetch origins safely; multi-scope grants an
   // Antigravity lazy call_mcp_tool keys by server+tool and refuses conflicts/missing fields.
   assert.equal(
     approvalCacheKey({ tool: "call_mcp_tool", args: { kind: "other", input: { ServerName: "docs", ToolName: "search" } }, reason: "", turn: 1 }),
-    "caller:lead\0mcp-lazy:docs\0search",
+    `caller:lead\0mcp-lazy:docs\0search\0args:${createHash("sha256").update('{"ServerName":"docs","ToolName":"search"}').digest("hex")}`,
   );
   assert.notEqual(
     approvalCacheKey({ tool: "call_mcp_tool", args: { input: { ServerName: "docs", ToolName: "search" } }, reason: "", turn: 1 }),
@@ -231,4 +232,40 @@ test("a run cache is bounded, in memory and never shared between runs", () => {
   const unbounded = createRunApprovalCache();
   for (let index = 0; index < 300; index++) unbounded.remember(`caller:lead\0tool:${index}\0kind:`);
   assert.equal(unbounded.size, 256);
+});
+
+test("allowing one file write or MCP call for the run never allows another file or other arguments", () => {
+  const key = (tool, args) => approvalCacheKey({ tool, args, reason: "", turn: 1 });
+  // More edits to the approved file stay allowed, whatever they write.
+  assert.equal(key("writeFile", { path: "src/app.ts", content: "a" }), key("writeFile", { path: "src/app.ts", content: "b" }));
+  assert.notEqual(key("writeFile", { path: "src/app.ts" }), key("writeFile", { path: ".git/hooks/pre-commit" }));
+  // Vendor tools that nest the path in input are pinned the same way.
+  assert.notEqual(key("Write", { input: { file_path: "/w/a.ts", content: "x" } }), key("Write", { input: { file_path: "/w/.bashrc", content: "x" } }));
+  assert.equal(key("Write", { input: { file_path: "/w/a.ts", content: "x" } }), key("Write", { input: { file_path: "/w/a.ts", content: "y" } }));
+  // A location list is pinned as a whole.
+  assert.notEqual(key("Edit", { kind: "edit", locations: ["/w/a.ts"] }), key("Edit", { kind: "edit", locations: ["/w/a.ts", "/w/b.ts"] }));
+  assert.equal(key("Edit", { kind: "edit", locations: [{ path: "/w/b.ts" }, "/w/a.ts"] }), key("Edit", { kind: "edit", locations: ["/w/a.ts", "/w/b.ts"] }));
+  // Every file a call names is pinned, including move targets and ACP diff entries.
+  const move = (newPath) => key("move_file", { kind: "move", locations: ["/w/a.txt"], input: { path: "/w/a.txt", newPath } });
+  assert.notEqual(move("/w/b.txt"), move("/w/.git/hooks/pre-commit"));
+  assert.notEqual(key("Edit", { kind: "edit", content: [{ type: "diff", path: "/w/a.ts", newText: "x" }] }),
+    key("Edit", { kind: "edit", content: [{ type: "diff", path: "/w/.bashrc", newText: "x" }] }));
+  assert.equal(key("Edit", { kind: "edit", content: [{ type: "diff", path: "/w/a.ts", newText: "x" }] }),
+    key("Edit", { kind: "edit", content: [{ type: "diff", path: "/w/a.ts", newText: "y" }] }));
+  // Options other than the file and its text still select the operation.
+  assert.notEqual(key("fileOp", { path: "a", operation: "append" }), key("fileOp", { path: "a", operation: "delete" }));
+  assert.equal(key("Edit", { input: { file_path: "/w/a", old_string: "a", new_string: "b" } }),
+    key("Edit", { input: { file_path: "/w/a", old_string: "c", new_string: "d" } }));
+  assert.notEqual(key("Edit", { input: { file_path: "/w/a", old_string: "a", replace_all: true } }),
+    key("Edit", { input: { file_path: "/w/a", old_string: "a" } }));
+  // A path in a form we cannot compare falls back to the exact arguments.
+  assert.match(key("writeFile", { path: ["a"] }), /\0args:[0-9a-f]{64}$/);
+  // Tools without a path are remembered for the same arguments only, in any key order, without storing their text.
+  const issue = key("mcp__github__create_issue", { title: "a", body: "token sk-secret" });
+  assert.equal(issue, key("mcp__github__create_issue", { body: "token sk-secret", title: "a" }));
+  assert.notEqual(issue, key("mcp__github__create_issue", { title: "b", body: "token sk-secret" }));
+  assert.doesNotMatch(issue, /sk-secret/);
+  const lazy = (input) => key("call_mcp_tool", { kind: "other", input: { ServerName: "github", ToolName: "create_issue", ...input } });
+  assert.equal(lazy({ Arguments: { title: "a" } }), lazy({ Arguments: { title: "a" } }));
+  assert.notEqual(lazy({ Arguments: { title: "a" } }), lazy({ Arguments: { title: "b" } }));
 });

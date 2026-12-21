@@ -467,6 +467,114 @@ test("stopping the run stops delegates and refuses new ones", async (t) => {
   await assert.rejects(orchestrator.capabilities({}), /The run has stopped/);
 });
 
+test("a background task returns at once and delivers its result exactly once", async (t) => {
+  const { codex, held } = heldCodex();
+  const { orchestrator, events } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, background: true });
+  const start = await orchestrator.delegate({ task: "audit", target: { runtime: "codex" }, title: "Audit" });
+  assert.deepEqual([start.status, start.name, start.runtime, typeof start.taskId], ["running", "Audit", "codex", "string"]);
+  assert.match(start.next, /Do not poll/);
+  assert.equal(events.find(({ type }) => type === "agent_started").data.background, true);
+  assert.deepEqual([orchestrator.background.running, orchestrator.background.ready], [1, false]);
+  assert.match(orchestrator.taskStatus({ taskId: start.taskId }).next, /arrives in a later message/);
+
+  const settled = orchestrator.background.settled();
+  held[0].end();
+  await settled;
+  assert.deepEqual([orchestrator.background.running, orchestrator.background.ready], [0, true]);
+  const [result] = orchestrator.background.take();
+  assert.deepEqual([result.subagentId, result.status], [start.taskId, "completed"]);
+  assert.deepEqual(orchestrator.background.take(), [], "a result is delivered once");
+  assert.equal(orchestrator.taskStatus({ taskId: start.taskId }).status, "completed");
+  assert.deepEqual(orchestrator.taskStatus({}).tasks.map(({ taskId, status, delivered }) => [taskId, status, delivered]),
+    [[start.taskId, "completed", true]]);
+  assert.throws(() => orchestrator.taskStatus({ taskId: "nope" }), /No background task/);
+});
+
+test("reading a finished task with task_status delivers it, and waiting stays available", async (t) => {
+  const { codex, held } = heldCodex();
+  const { orchestrator } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, background: true });
+  const start = await orchestrator.delegate({ task: "a", target: { runtime: "codex" } });
+  held[0].end();
+  await orchestrator.background.settled();
+  assert.equal(orchestrator.taskStatus({ taskId: start.taskId }).output, "");
+  assert.equal(orchestrator.background.ready, false);
+
+  const waited = orchestrator.delegate({ task: "b", target: { runtime: "codex" }, mode: "wait" });
+  await settle();
+  held[1].end();
+  assert.equal((await waited).status, "completed");
+  assert.equal(orchestrator.background.running, 0, "a waited call is no background task");
+  // Without background support every call waits, whatever it asks for.
+  const plain = orchestratorFor(t, { runtimes: { codex: codex.runtime } }).orchestrator;
+  const asked = plain.delegate({ task: "c", target: { runtime: "codex" }, mode: "async" });
+  await settle();
+  held[2].end();
+  assert.equal((await asked).status, "completed");
+  assert.throws(() => parseDelegateArgs({ task: "x", mode: "later" }), /mode must be async or wait/);
+});
+
+test("task_cancel stops running and queued background tasks without a result message", async (t) => {
+  const { codex, held } = heldCodex();
+  const { orchestrator, events } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, background: true, maxConcurrent: 1 });
+  const running = await orchestrator.delegate({ task: "running", target: { runtime: "codex" } });
+  const queued = await orchestrator.delegate({ task: "queued", target: { runtime: "codex" } });
+  const kept = await orchestrator.delegate({ task: "kept", target: { runtime: "codex" } });
+  assert.deepEqual([running.status, queued.status], ["running", "queued"]);
+  assert.equal(orchestrator.taskCancel({ taskId: queued.taskId }).status, "stopping");
+  assert.equal(orchestrator.taskCancel({ taskId: running.taskId }).status, "stopping");
+  await settle();
+  assert.deepEqual([orchestrator.taskStatus({ taskId: running.taskId }).status, orchestrator.taskStatus({ taskId: queued.taskId }).status],
+    ["stopped", "stopped"]);
+  assert.equal(held.length, 2, "the cancelled queued task never started");
+  held[1].end();
+  await orchestrator.background.settled();
+  assert.deepEqual(orchestrator.background.take().map(({ subagentId }) => subagentId), [kept.taskId]);
+  assert.match(orchestrator.taskCancel({ taskId: kept.taskId }).note, /already finished/);
+  assert.throws(() => orchestrator.taskCancel({}), /requires taskId/);
+  assert.equal(events.filter(({ type }) => type === "agent_finished").length, 3);
+});
+
+test("a background task survives its call and stops with the run", async (t) => {
+  const { codex, held } = heldCodex();
+  const { orchestrator, controller } = orchestratorFor(t, { runtimes: { codex: codex.runtime }, background: true });
+  const disconnect = new AbortController();
+  const start = await orchestrator.delegate({ task: "long", target: { runtime: "codex" } }, { signal: disconnect.signal });
+  disconnect.abort();
+  await settle();
+  assert.equal(orchestrator.taskStatus({ taskId: start.taskId }).status, "running", "a closed MCP request does not stop it");
+  // An unknown target still fails at once instead of in the background.
+  await assert.rejects(orchestrator.delegate({ task: "x", target: { runtime: "codex", model: "nope" } }), /not available|Close matches|No model/);
+  const settled = orchestrator.background.settled();
+  controller.abort();
+  await settled;
+  assert.equal(held.length, 1);
+  assert.equal(orchestrator.background.take()[0].status, "stopped");
+});
+
+test("one background delivery stays within a prompt's size, and a cancelled task is not waited for", async (t) => {
+  const big = fakeRuntime("codex", "Codex", async (turn) => {
+    turn.onEvent({ type: "text", delta: "x".repeat(30_000) });
+    return { state: "completed", code: 0 };
+  });
+  const { orchestrator } = orchestratorFor(t, { runtimes: { codex: big.runtime }, background: true });
+  for (const task of ["a", "b", "c"]) await orchestrator.delegate({ task, target: { runtime: "codex" } });
+  while (orchestrator.background.running) await settle();
+  assert.equal(orchestrator.background.take().length, 1, "two 30k results do not share one message");
+  assert.equal(orchestrator.background.ready, true, "the rest follows in the next turn");
+  assert.equal(orchestrator.background.take().length, 1);
+  assert.equal(orchestrator.background.take().length, 1);
+  assert.equal(orchestrator.background.ready, false);
+
+  const { codex, held } = heldCodex();
+  const second = orchestratorFor(t, { runtimes: { codex: codex.runtime }, background: true }).orchestrator;
+  const start = await second.delegate({ task: "slow", target: { runtime: "codex" } });
+  assert.equal(second.background.running, 1);
+  second.taskCancel({ taskId: start.taskId });
+  assert.equal(second.background.running, 0, "the run does not wait for a task the lead cancelled");
+  await second.background.settled();
+  assert.equal(held.length, 1);
+});
+
 async function mcpServer(t) {
   const registry = new OrchestratorRegistry();
   const server = createServer((request, response) => { void handleOrchestratorMcpRequest(request, response, registry); });

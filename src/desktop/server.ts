@@ -1,3 +1,4 @@
+import { backgroundMarker } from "../core/guidance.js";
 import { subscriptionLimits } from "./subscription-limits.js";
 import { mcpShareRuntimes, prepareRuntimeMcp, sharedMcpRuntimes } from "./runtime-mcp.js";
 import { capabilityInventory, CapabilityStore, carryHookChoices, hookId, hookSources, resolveCapabilities, type HookSource } from "../runtime/capabilities.js";
@@ -5,7 +6,7 @@ import type { AgentRuntime, InteractionResponse, RuntimeSelection, RuntimeTermin
 import { defaultRuntime, runtimeFor, runtimeDescriptors, runtimes } from "../runtime/registry.js";
 import { buildHandoff, openHandoff } from "./handoff.js";
 import { runRuntimeChat } from "./runtime-chat.js";
-import { createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
+import { backgroundOutcomes, backgroundResultsMessage, backgroundSource, createRunOrchestrator, groupNativeProviders, handleOrchestratorMcpRequest, OrchestratorRegistry, ORCHESTRATOR_MCP_NAME,
   ORCHESTRATOR_MCP_PATH, ORCHESTRATOR_TOOL_NAMES, policySecurity, type NativeChildSecurity, type RunOrchestrator } from "./orchestrator.js";
 import { approvalRisk, createRunApprovalCache } from "./approval-cache.js";
 import { PermissionEngine } from "../permissions/engine.js";
@@ -122,9 +123,9 @@ import { approvalSummary, recordRunUsage, RUN_LIMITS, RunRegistry, type Approval
   type RunEventSink, type RunPhase, type RunSlot } from "./run-registry.js";
 import { grantMcpServers } from "./mcp-preferences.js";
 import { integrationsModel, type IntegrationReason } from "./integrations.js";
-import { isEnvironmentFile, isTraversalQuery, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
+import { isEnvironmentFile, isTraversalQuery, MESSAGE_SEARCH_BUDGET_MS, MESSAGE_SEARCH_MIN_QUERY, parseSearchRequest, rankGroup, scoreFile, scoreMatch, searchSettings, type SearchGroup, type SearchItem } from "./search.js";
 import { ONBOARDING_STEPS, UiStateStore, onboardingProgress, type OnboardingSignals, type OnboardingState } from "./ui-state.js";
-import { searchThreads } from "../sessions/threads.js";
+import { searchThreadContent, searchThreads } from "../sessions/threads.js";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -594,6 +595,9 @@ function redactedLabel(text: string | null | undefined, limit: number): string |
   return redacted.length <= limit ? redacted : `${redacted.slice(0, limit - 1)}…`;
 }
 
+/** Turns an external lead gets for background results in one run, so a lead that keeps delegating cannot loop forever. */
+const BACKGROUND_WAKE_LIMIT = 8;
+
 /** Coarse run phase for the cockpit, from the run's own stream events. */
 function trackPhase(slot: RunSlot, type: string, data: unknown): void {
   const item = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
@@ -605,6 +609,7 @@ function trackPhase(slot: RunSlot, type: string, data: unknown): void {
           : type === "tool_end" || type === "tool_error" || type === "turn_start" ||
             (type === "agent_finished" && !slot.subagents.list().length) ? ["thinking", null]
             : type === "agent_started" ? ["delegating", name]
+              : type === "background" && item.action === "waiting" ? ["delegating", "Waiting for background tasks"]
               : type === "result" || type === "finished" ? ["finishing", null]
                 : undefined;
   if (next) [slot.phase, slot.phaseDetail] = next;
@@ -2544,6 +2549,23 @@ export async function startDesktop(settings: DesktopOptions = {}) {
               pinned: summary.pinned, unread: summary.unread, runtime: summary.runtime, matchField: field },
           })) };
         },
+        messages: async () => {
+          // Words inside messages, best conversation first, one item per conversation with its best excerpt.
+          if (search.query.length < MESSAGE_SEARCH_MIN_QUERY || !terms.length) return empty("messages");
+          const { hits, total } = await searchThreadContent({ penguinHome, projects, projectId, query: search.query, limit,
+            budgetMs: MESSAGE_SEARCH_BUDGET_MS, signal });
+          const items = hits.filter(({ matches }) => matches.length).map(({ summary, matches, matchCount }) => ({
+            id: `message:${summary.id}:${matches[0]!.eventIndex}`,
+            label: redactSecretsInString(summary.title ?? "").trim() ||
+              redactSecretsInString(summary.preview.firstPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "New chat",
+            sublabel: `${matches[0]!.role === "user" ? "You" : "Agent"}${matchCount > 1 ? ` · ${matchCount} messages` : ""}`,
+            icon: "i-chat",
+            snippet: matches[0]!.excerpt,
+            payload: { view: "chat", chatId: summary.id, projectId, eventIndex: matches[0]!.eventIndex, matchCount,
+              updatedAt: summary.updatedAt, archived: summary.archived, runtime: summary.runtime },
+          }));
+          return { kind: "messages", total, truncated: total > items.length, items };
+        },
         files: async () => {
           // Names inside the project only: no listing without a query, nothing for paths that leave the project.
           if (!project.workspace || !terms.length || isTraversalQuery(search.query)) return empty("files");
@@ -4441,6 +4463,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           },
           nativeSecurity, controls: active.subagents.controls,
           maxConcurrent: runSettings.agent.maxConcurrentDelegates,
+          // The run delivers background results to the lead and waits for them before it ends. A regenerated answer
+          // has no turn to receive them in, so its delegates finish before the call returns.
+          background: regenerateAt === undefined,
           context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
         });
         // Secrets entered in earlier runs of this chat are scrubbed from delegate output too.
@@ -4510,7 +4535,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         sessionId: () => active.sessionId, scrub: scrubRunError, onArtifact: (action, artifact) => publishArtifact(action, artifact, null),
       }) : undefined;
       const observed = checkpoints?.observe(runtime) ?? runtime;
-      terminal = await runRuntimeChat({
+      const chatOptions: Parameters<typeof runRuntimeChat>[0] = {
         runtime: capture?.observe(observed) ?? observed, policy, workspace: runWorkspace, penguinHome, session: runSession, projectId,
         handoff: handoffFrom && runSession ? { text: buildHandoff(runSession.events, mcp.secrets),
           settings: { ...handoffSettings, permissionPreset, ...(runtimeSelection ? { runtimeSelection } : {}) } } : undefined,
@@ -4538,9 +4563,29 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           overrides: { ...runOverrides, skills: config.skills, mcpServers: mcp.local },
           sources: agentSources(project.sources, attachments), messageAttachments, projectId,
           memoryDirectory: runMemory.manager.getBrainPath(), browser, guidance, hostTools,
+          ...(orchestrator ? { background: backgroundSource(orchestrator) } : {}),
           subagentControls: active.subagents.controls,
           pauseRequested: active.canPause ? () => Boolean(active.pauseRequested) : undefined,
         } },
+      };
+      terminal = await runRuntimeChat(chatOptions).then(async (first) => {
+        // An external lead's background tasks: each batch of results gets its own turn in the same thread.
+        let outcome = first;
+        for (let wakes = 0; orchestrator && runtime.id !== defaultRuntime.id && outcome.state === "completed" && !abort.signal.aborted &&
+          wakes < BACKGROUND_WAKE_LIMIT && (orchestrator.background.ready || orchestrator.background.running); wakes++) {
+          if (!orchestrator.background.ready) {
+            send("background", { action: "waiting", running: orchestrator.background.running });
+            await orchestrator.background.settled(abort.signal);
+          }
+          if (abort.signal.aborted || !orchestrator.background.ready || !active.sessionId) break;
+          const session = await loadSession({ id: active.sessionId, penguinHome });
+          const results = orchestrator.background.take();
+          const delivered = backgroundOutcomes(results);
+          send("background", { action: "delivered", taskIds: delivered.taskIds });
+          outcome = await runRuntimeChat({ ...chatOptions, session, handoff: undefined, prompt: backgroundResultsMessage(results),
+            attachments: [], messageAttachments: [], background: backgroundMarker(delivered) });
+        }
+        return outcome;
       }).finally(() => {
         accepting = false;
         // Secrets of a run that never got a conversation are dropped; otherwise they move to it.

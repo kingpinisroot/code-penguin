@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { updateActivityTimers, activityDisclosures, activityTitle, conversationActivity, helperState, helperStatus, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
+import { backgroundDelivery, updateActivityTimers, activityDisclosures, activityTitle, conversationActivity, helperState, helperStatus, formatDuration, helperDetail } from "../../src/desktop/chat-activity.js";
 
 test("activity headings keep the first occurrence of each phrase", () => {
   assert.equal(activityTitle(["command", "web", "command", "mcp", "other"]), "Ran commands, searched the web, used tools");
@@ -31,7 +31,7 @@ test("activity merges bounded displays and helper events independently for each 
 
 test("saved and streaming helpers keep target metadata across partial finishes", () => {
   const target = { runtime: "penguin", runtimeLabel: "Penguin", provider: "faik", providerLabel: "Faik",
-    model: "gpt-6.2-sol", effort: "high", delegated: true };
+    model: "gpt-6.2-sol", effort: "high", background: true, delegated: true };
   const chat = conversationActivity({ subagents: [{ id: "saved", status: "completed", ...target }] });
   chat.receive("agent_started", { id: "live", name: "Review", turnId: "t", prompt: "Check changes", ...target });
   const started = chat.agents.get("live");
@@ -162,4 +162,18 @@ test("timer ticks only touch the elapsed label, independent of tool chain length
   group.dataset.untimed = "";
   updateActivityTimers(root);
   assert.equal(label.textContent, "");
+});
+
+test("background delivery uses structured outcomes and falls back to known helpers or IDs", () => {
+  const agents = new Map([["a", { name: "Review", status: "running" }], ["b", { status: "completed", summary: "OK" }]]);
+  const delivery = backgroundDelivery({ taskIds: ["a", "b"], outcomes: [
+    { id: "a", status: "failed", error: "Access\n denied", summary: "Ignored" },
+  ] }, agents);
+  assert.deepEqual(delivery, { label: "Code Penguin delivered 2 helper results", results: [
+    { name: "Review", status: "failed", text: "Access denied" },
+    { name: "b", status: "completed", text: "OK" },
+  ] });
+  assert.deepEqual(backgroundDelivery({ taskIds: ["c"] }, agents), {
+    label: "Code Penguin delivered 1 helper result", results: [{ name: "c", status: "delivered", text: "" }],
+  });
 });

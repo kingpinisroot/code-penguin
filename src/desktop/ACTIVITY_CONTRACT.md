@@ -78,6 +78,7 @@ All lifecycle events carry `turnId`, plus optional target metadata (`runtime`, `
   taskTruncated?: true;
   status: "running" | "queued"; // queued: waits for a free delegate slot
   canStop?: boolean;     // POST /api/subagent/stop works for it
+  background?: true;     // delegate_task in the background: the lead does not wait for it (see below)
   startedAt: string;     // ISO time
   runtime?: string; runtimeLabel?: string; model?: string; provider?: string; delegated?: true;
   turnId?: string }

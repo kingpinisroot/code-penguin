@@ -140,7 +140,7 @@ test("search request parsing, ranking helpers and the settings catalog", () => {
   assert.throws(() => parseSearchRequest(new URLSearchParams("q=a%0Ab")), badRequest("q"));
   assert.throws(() => parseSearchRequest(new URLSearchParams("q=a%7Fb")), badRequest("q"));
   assert.throws(() => parseSearchRequest(new URLSearchParams("kinds=threads,bogus")), badRequest("kinds"));
-  assert.throws(() => parseSearchRequest(new URLSearchParams("kinds=threads,threads,threads,threads,threads,threads,threads,threads,threads,threads,threads")),
+  assert.throws(() => parseSearchRequest(new URLSearchParams("kinds=" + Array(SEARCH_KINDS.length * 2 + 1).fill("threads").join(","))),
     badRequest("kinds"));
   for (const limit of ["0", "51", "-1", "1.5", "abc"]) {
     assert.throws(() => parseSearchRequest(new URLSearchParams(`limit=${limit}`)), badRequest("limit"), limit);
@@ -636,4 +636,33 @@ test("thread search reads only the session header of a huge transcript", { timeo
   const item = hits.groups[0].items.find((entry) => entry.payload.chatId === session.id);
   assert.ok(item, "session header was found without reading the whole file");
   assert.match(item.snippet, /needle/);
+});
+
+test("search finds words inside earlier messages, redacted, in the project only", { timeout: 30_000 }, async (t) => {
+  const { home, alpha, beta, get } = await fixture(t);
+  const secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+  const decided = await seedThread({ home, workspace: alpha, projectId: "alpha", title: "Storage plan", prompt: "Which table layout?",
+    reply: `We decided on zebra tables. Token ${secret} stays out.` });
+  await appendSessionEvent(decided, { type: "user", role: "user", content: "Thanks, now the docs" });
+  await appendSessionEvent(decided, { type: "assistant", role: "assistant", content: "Docs are done." });
+  await seedThread({ home, workspace: beta, projectId: "beta", title: "Other", prompt: "zebra tables elsewhere" });
+
+  const found = await get("/api/search?q=zebra&projectId=alpha&kinds=messages");
+  assert.deepEqual(found.groups.map((group) => group.kind), ["messages"]);
+  const [item] = found.groups[0].items;
+  assert.equal(found.groups[0].items.length, 1);
+  assert.equal(item.label, "Storage plan");
+  assert.equal(item.sublabel, "Agent");
+  assert.match(item.snippet, /zebra tables/);
+  assert.match(item.snippet, /\[redacted\]/);
+  assert.ok(!JSON.stringify(found).includes(secret));
+  assert.equal(item.payload.view, "chat");
+  assert.equal(item.payload.chatId, decided.id);
+  assert.equal(typeof item.payload.eventIndex, "number");
+
+  // The title-only thread search does not see it; short queries do not open chat files.
+  const threads = await get("/api/search?q=zebra&projectId=alpha&kinds=threads");
+  assert.ok(!threads.groups[0].items.some((entry) => entry.payload.chatId === decided.id));
+  const short = await get("/api/search?q=ze&projectId=alpha&kinds=messages");
+  assert.deepEqual([short.groups[0].items.length, short.groups[0].total], [0, 0]);
 });

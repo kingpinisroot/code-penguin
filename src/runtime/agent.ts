@@ -135,6 +135,8 @@ export interface RuntimeToolset {
 export interface RuntimeOrchestrator {
   capabilities(args: Record<string, unknown>): Promise<unknown>;
   delegate(args: Record<string, unknown>, callId?: string): Promise<unknown>;
+  taskStatus(args: Record<string, unknown>): Promise<unknown>;
+  taskCancel(args: Record<string, unknown>): Promise<unknown>;
   readonly tools?: RuntimeToolset;
 }
 

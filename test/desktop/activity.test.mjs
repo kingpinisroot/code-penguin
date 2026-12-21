@@ -125,3 +125,41 @@ test("cross-runtime delegates and external subagent activities are extracted and
     ["ses-child", "Explore files", "opencode", "OpenCode", "subq/subq-savant-1.4", "opencode", true, true],
   ]);
 });
+
+test("a background helper takes its outcome from the message that delivered it, or counts as stopped", () => {
+  const start = (taskId) => JSON.stringify({ taskId, name: "Audit", status: "running", runtime: "codex", runtimeLabel: "Codex",
+    model: "gpt-x", provider: "codex", next: "Running in the background." });
+  const events = [
+    { type: "user", role: "user", content: "audit both", timestamp: at(0) },
+    { type: "assistant", role: "assistant", content: "", timestamp: at(1), tool_calls: [
+      { id: "c1", name: "delegate_task", args: { task: "audit a", target: { runtime: "codex", model: "gpt-x", effort: "high" }, title: "Audit" } },
+      { id: "c2", name: "delegate_task", args: { task: "audit b", target: { runtime: "codex" } } },
+    ] },
+    { type: "tool", role: "tool", tool_call_id: "c1", timestamp: at(2), content: start("delegate-a") },
+    { type: "tool", role: "tool", tool_call_id: "c2", timestamp: at(2), content: start("delegate-b") },
+    { type: "assistant", role: "assistant", content: "Both started.", timestamp: at(3) },
+    { type: "user", role: "user", content: "[Code Penguin] A background task has finished.", timestamp: at(30),
+      background: { taskIds: ["delegate-a"], outcomes: [{ id: "delegate-a", status: "completed", summary: "No issues.", durationMs: 27000 }] } },
+  ];
+  const timeline = chatTimeline("s1", events);
+  const started = timeline.find(({ toolCallId }) => toolCallId === "c1").display;
+  assert.deepEqual([started.status, started.subagent.status, started.subagent.background, started.subagent.id, started.subagent.effort],
+    ["completed", "running", true, "delegate-a", "high"]);
+  assert.deepEqual(timeline.at(-1).background.taskIds, ["delegate-a"]);
+  const activity = conversationActivity(timeline, events);
+  assert.deepEqual(activity.subagents.map(({ id, status, summary, durationMs, finishedAt, background }) =>
+    [id, status, summary, durationMs, finishedAt, background]), [
+    ["delegate-a", "completed", "No issues.", 27000, at(30), true],
+    ["delegate-b", "stopped", undefined, undefined, at(2), true],
+  ]);
+  // Wake messages are Code Penguin's: no edit or fork as if the user wrote them.
+  assert.deepEqual(timeline.at(-1).actions, ["copy"]);
+
+  // A result the lead read with task_status counts as delivered there.
+  const read = [...events.slice(0, -1),
+    { type: "assistant", role: "assistant", content: "", timestamp: at(20), tool_calls: [{ id: "c3", name: "task_status", args: { taskId: "delegate-b" } }] },
+    { type: "tool", role: "tool", tool_call_id: "c3", timestamp: at(21),
+      content: JSON.stringify({ taskId: "delegate-b", status: "failed", output: "", error: "Tests broke.", durationMs: 5000 }) }];
+  const fromStatus = conversationActivity(chatTimeline("s1", read), read).subagents.find(({ id }) => id === "delegate-b");
+  assert.deepEqual([fromStatus.status, fromStatus.error, fromStatus.durationMs, fromStatus.finishedAt], ["failed", "Tests broke.", 5000, at(21)]);
+});

@@ -20,7 +20,9 @@ export type UiEventType =
   /** Self-healing recovery: context overflow, truncation, provider backoff or loop guard. */
   | "recovery"
   /** The run stopped at a safe boundary because the user paused it. */
-  | "run_paused";
+  | "run_paused"
+  /** Background delegated tasks: the run waits for them, or delivered their results to the model. */
+  | "background";
 
 export interface ToolStartData {
   name: string;

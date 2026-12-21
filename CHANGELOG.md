@@ -2,6 +2,18 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## 0.5.8
+
+- Delegated tasks run in the background. The lead agent keeps working or ends its turn, and Penguin hands it each result when the task finishes. The chat stays active until then. Agents can check a task with `task_status` and stop it with `task_cancel`.
+- Each helper has its own row in the chat with its model, status, running time, latest progress or result, and Open and Stop buttons. The chat list shows how many helpers a chat is running.
+- "Allow for this run" is narrower. A file tool is allowed again only for the same file, and an MCP call or other tool only with the same arguments. One approved write no longer lets the agent write anywhere in the workspace.
+- A Penguin answer that you stop, or that fails midway, keeps the text streamed so far, marked as a partial answer. A failed or stopped turn now also shows after a reload.
+- Background results appear as a short Code Penguin line that you can expand, not as your own message.
+- Penguin reads `AGENTS.md` and `PENGUIN.md` from the git root down to the project folder, and from each folder it works in. A folder with neither file contributes its `CLAUDE.md` or `GEMINI.md`.
+- Search also finds words inside earlier messages, not just chat titles.
+- Web addresses in messages and in the composer show as chips with the site's logo, such as GitHub or npm. The logos ship with Penguin, so nothing is loaded from the web.
+- Ctrl+F (Cmd+F on macOS) finds text in the open chat.
+
 ## 0.5.7
 
 - Codex runs under Penguin’s permission profiles in Read Only and Workspace Write. Its commands see only the project: other folders and the sign-ins of every tool stay hidden. Under Workspace Write they get a private temp folder. Codex keeps its own shell.

@@ -83,6 +83,10 @@ export interface SubagentDisplay {
   provider?: string;
   /** True for cross-runtime `delegate_task` helpers. */
   delegated?: boolean;
+  /** Reasoning level the helper was asked to use. */
+  effort?: string;
+  /** A `delegate_task` helper that ran in the background: its outcome is saved with the message that delivered it. */
+  background?: boolean;
 }
 
 export interface ToolDisplay {
@@ -359,10 +363,12 @@ function base(name: string, args: unknown, status: ToolDisplayStatus): ToolDispl
     const runtime = label("runtime", 40);
     const provider = label("provider", 200);
     const model = label("model", 200);
+    const effort = label("effort", 40);
     const helper = str(input, "title") ?? str(input, "agent") ?? str(target, "model") ?? str(target, "runtime");
     display.subagent = { name: helper ? oneLine(redactSecretsInString(helper), 80) : "delegate", status,
       ...(task ? { task: task.text, ...(task.truncated ? { taskTruncated: true } : {}) } : {}),
-      ...(runtime ? { runtime } : {}), ...(model ? { model } : {}), ...(provider ? { provider } : {}), delegated: true };
+      ...(runtime ? { runtime } : {}), ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+      ...(effort ? { effort } : {}), delegated: true };
   }
   return display;
 }
@@ -426,6 +432,15 @@ function delegateResult(display: ToolDisplay, data: Record<string, unknown> | un
     return;
   }
   const agent = display.subagent ?? { name: "delegate", status: display.status, delegated: true };
+  const taskId = str(data, "taskId");
+  if (taskId && (data.status === "running" || data.status === "queued")) {
+    // A background start (BackgroundStart): the call succeeded, the helper's outcome comes later.
+    const name = str(data, "name");
+    display.status = "completed";
+    display.subagent = { ...agent, ...(name ? { name: oneLine(redactSecretsInString(name), 80) } : {}), status: "running",
+      background: true, delegated: true, ...(taskId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(taskId) ? { id: taskId } : {}) };
+    return;
+  }
   const error = typeof data.error === "string" && data.error ? data.error : undefined;
   const status: ToolDisplayStatus = DELEGATE_STATUSES.has(data.status as string) ? data.status as ToolDisplayStatus
     : error ? isStoppedError(error) ? "stopped" : "failed" : "completed";
@@ -683,6 +698,8 @@ function storedSubagent(value: unknown): SubagentDisplay | undefined {
     ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
     ...(model ? { model } : {}), ...(provider ? { provider } : {}),
     ...(agent.delegated === true ? { delegated: true } : {}),
+    ...(storedLine(agent.effort, 40) ? { effort: storedLine(agent.effort, 40) } : {}),
+    ...(agent.background === true ? { background: true } : {}),
   };
 }
 

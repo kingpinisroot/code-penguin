@@ -73,6 +73,8 @@ export interface SessionEvent {
   command?: { name: string; skillId?: string };
   /** A user message that was queued guidance during a native run. */
   guidance?: { id: string };
+  /** A message from Code Penguin with background task results, not from the user. */
+  background?: import("../core/guidance.js").BackgroundMarker;
   /** Audit record of files a user restored from a turn checkpoint (`meta` events only). */
   checkpointRestore?: CheckpointRestoreRecord;
   chatSettings?: ChatSettings;
@@ -191,6 +193,8 @@ export function sessionPreview(events: SessionEvent[], selected = selectedSessio
   let last: SessionEvent | undefined;
   for (const { event } of selected) {
     if (event.reverted || event.runtimeHandoff) continue;
+    // Background results are Code Penguin's messages, not the user's prompt.
+    if (event.type === "user" && event.role === "user" && event.background) continue;
     if (event.type === "user" && event.role === "user") {
       firstPrompt ??= previewText(event.content);
       last = event;

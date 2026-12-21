@@ -106,6 +106,154 @@ test("a blank reply is reported instead of ending the run silently", async (t) =
   assert.equal(await logs("done"), 0);
 });
 
+/** A fake run's background tasks: `finish` makes one result ready. */
+function backgroundTasks(running) {
+  const watchers = new Set();
+  const ready = [];
+  const wake = () => { for (const watcher of [...watchers]) watcher(); };
+  return {
+    get running() { return running; },
+    get ready() { return ready.length > 0; },
+    take() {
+      if (!ready.length) return undefined;
+      const ids = ready.splice(0);
+      return { text: `[Code Penguin] results ${ids.join(",")}`, taskIds: ids };
+    },
+    settled(signal) {
+      if (ready.length || !running || signal?.aborted) return Promise.resolve();
+      return new Promise((resolve) => {
+        const done = () => { watchers.delete(done); resolve(); };
+        watchers.add(done);
+        signal?.addEventListener("abort", done, { once: true });
+      });
+    },
+    finish(id) { running--; ready.push(id); wake(); },
+  };
+}
+
+test("the run waits for background tasks and gives their results their own model turn", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const requests = [];
+  const saved = [];
+  const events = [];
+  const tasks = backgroundTasks(1);
+  const run = runAgentLoop({
+    prompt: "audit in the background", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: providerFrom([final("Started the audit."), final("The audit found nothing.")], requests),
+    background: tasks, ui: { onEvent: (event) => events.push(event) },
+    onMessage: (message, response) => { saved.push({ role: message.role, content: message.content, background: response?.background }); },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(requests.length, 1, "the run waits instead of ending");
+  assert.deepEqual(events.filter(({ type }) => type === "background").map(({ data }) => data), [{ action: "waiting", running: 1 }]);
+  tasks.finish("task-1");
+  const result = await run;
+  assert.equal(result.stopReason, "complete");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].messages.at(-1).content, "[Code Penguin] results task-1");
+  assert.deepEqual(saved.filter(({ background }) => background), [{ role: "user", content: "[Code Penguin] results task-1",
+    background: { taskIds: ["task-1"] } }]);
+  assert.equal(events.filter(({ type, data }) => type === "log" && /without an answer/.test(data)).length, 0);
+});
+
+test("a result that is ready mid-run arrives at the next boundary, and Stop ends the wait", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const requests = [];
+  const tasks = backgroundTasks(2);
+  const controller = new AbortController();
+  const run = runAgentLoop({
+    prompt: "work", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: providerFrom([
+      () => { tasks.finish("early"); return { content: "", finishReason: "tool_calls", toolCalls: [{ id: "c1", name: "listFiles", args: {} }] }; },
+      final("Waiting for the other one."),
+    ], requests),
+    background: tasks, signal: controller.signal,
+  });
+  while (requests.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(requests[1].messages.some(({ content }) => content === "[Code Penguin] results early"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  controller.abort();
+  const result = await run;
+  assert.equal(result.stopReason, "aborted");
+  assert.equal(requests.length, 2);
+});
+
+test("a stopped or failed answer keeps the text streamed so far as an interrupted message", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const streaming = (fail) => ({
+    id: "fixture",
+    async chat({ onDelta, signal }) {
+      onDelta?.("Half an ");
+      onDelta?.("answer");
+      if (fail) throw Object.assign(new Error("provider exploded"), { retryable: false });
+      if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      throw new Error("aborted");
+    },
+  });
+  const controller = new AbortController();
+  const saved = [];
+  const stopped = runAgentLoop({
+    prompt: "talk", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: streaming(false), signal: controller.signal, onDelta: () => controller.abort(),
+    onMessage: (message, response) => { saved.push({ message, response }); },
+  });
+  const result = await stopped;
+  assert.equal(result.stopReason, "aborted");
+  const partial = saved.find(({ message }) => message.role === "assistant");
+  assert.ok(partial?.message.content.startsWith("Half an"));
+  assert.equal(partial.response.interrupted, true);
+  assert.equal(result.messages.at(-1).content, partial.message.content);
+
+  const failed = [];
+  await assert.rejects(runAgentLoop({
+    prompt: "talk", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: streaming(true), onDelta: () => undefined,
+    onMessage: (message, response) => { failed.push({ message, response }); },
+  }), /provider exploded/);
+  const kept = failed.find(({ message }) => message.role === "assistant");
+  assert.equal(kept?.message.content, "Half an answer");
+  assert.equal(kept.response.interrupted, true);
+});
+
+test("a folder's AGENTS.md joins the system prompt once the run touches a file there", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(join(ws.dir, "lib"));
+  await writeFile(join(ws.dir, "lib", "AGENTS.md"), "Lib rule: keep functions pure.", "utf8");
+  await writeFile(join(ws.dir, "lib", "math.ts"), "export const one = 1;\n", "utf8");
+  const requests = [];
+  await runAgentLoop({
+    prompt: "read math", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: providerFrom([
+      () => ({ content: "", finishReason: "tool_calls", toolCalls: [{ id: "r1", name: "readFile", args: { path: "lib/math.ts" } }] }),
+      final("done"),
+    ], requests),
+  });
+  assert.doesNotMatch(requests[0].messages[0].content, /Lib rule/);
+  assert.match(requests[1].messages[0].content, /--- lib\/AGENTS\.md ---\nLib rule: keep functions pure\./);
+});
+
+test("a pause while helpers still work ends the run paused", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const events = [];
+  let pause = false;
+  const run = runAgentLoop({
+    prompt: "work", workspace: ws.dir, permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir),
+    provider: providerFrom([final("Waiting for the helper.")]), background: backgroundTasks(1),
+    pauseRequested: () => pause, ui: { onEvent: (event) => events.push(event) },
+  });
+  while (!events.some(({ type, data }) => type === "background" && data.action === "waiting")) await delay(5);
+  pause = true;
+  const result = await run;
+  assert.equal(result.stopReason, "paused");
+  assert.ok(events.some(({ type }) => type === "run_paused"));
+});
+
 test("subagents inherit the active sandbox provider", async (t) => {
   const ws = await workspace();
   t.after(ws.cleanup);
