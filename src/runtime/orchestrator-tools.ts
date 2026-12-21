@@ -26,9 +26,10 @@ export function isOrchestratorTool(name: unknown): name is OrchestratorToolName 
  * Desktop tools a top-level run may get beside delegation (src/desktop/agent-tools.ts).
  * Conversation search is read-only. Writes are limited to artifacts and drafts the
  * user must accept, and to the project through `shell`, which runs in Penguin's
- * sandbox. Offered to a turn only when its toolset names them.
+ * sandbox. `request_secret` asks the user for values that only `shell` receives.
+ * Offered to a turn only when its toolset names them.
  */
-export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory", "conversationSearch", "shell"] as const);
+export const DESKTOP_TOOL_NAMES = Object.freeze(["artifactWrite", "proposeMemory", "conversationSearch", "shell", "request_secret"] as const);
 export type DesktopToolName = typeof DESKTOP_TOOL_NAMES[number];
 
 export function isDesktopTool(name: unknown): name is DesktopToolName {
@@ -58,6 +59,13 @@ export const SHELL_GUIDANCE = "Shell: your built-in shell is turned off in this 
   "penguin_orchestrator server instead. It runs Bash in Penguin's sandbox, where the project is the working directory (/workspace) " +
   "and files outside it are not visible.";
 
+/** The `secrets` argument of Penguin's shell tools. */
+export const SECRETS_PROPERTY = Object.freeze({
+  type: "array", maxItems: 8, items: { type: "string" },
+  description: "Names of secrets the user entered through request_secret. Each is set as an environment variable of the " +
+    "same name for this command only; use it as \"$NAME\". You never see the values, and they are removed from the output.",
+});
+
 export const SHELL_TOOL_SPEC: ToolSpec = Object.freeze({
   name: "shell",
   description: "Run a Bash command in the project, inside Code Penguin's sandbox. The project is /workspace and the working " +
@@ -70,8 +78,43 @@ export const SHELL_TOOL_SPEC: ToolSpec = Object.freeze({
       command: { type: "string", description: "The Bash command to run." },
       cwd: { type: "string", description: "Working directory relative to the project (default: the project root)." },
       timeoutMs: { type: "number", description: "Timeout in milliseconds (default 30000, at most 300000).", minimum: 100, maximum: 300000 },
+      secrets: SECRETS_PROPERTY,
     },
     required: ["command"],
+    additionalProperties: false,
+  },
+});
+
+export const SECRET_GUIDANCE = "Secrets: when a command needs an API key, token or password, call request_secret instead of asking " +
+  "the user to paste it in the chat. The user enters it in a private form; you get only its name. Pass the name in the secrets " +
+  "argument of the shell or bash tool and use it as an environment variable, such as curl -H \"Authorization: Bearer $API_KEY\". Never " +
+  "print, store or encode a secret, and never write it into project files.";
+
+export const REQUEST_SECRET_TOOL_SPEC: ToolSpec = Object.freeze({
+  name: "request_secret",
+  description: "Ask the user for secrets, such as API keys, tokens or passwords, in a private form in the chat. The values " +
+    "never reach you or the transcript: the result lists the stored names. Pass a name in the secrets argument of the shell " +
+    "or bash tool to set it as an environment variable for that command. Stored secrets stay available for this chat until Code Penguin " +
+    "quits; reuse a name instead of asking again. If the user declines, continue without it or explain what is missing.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      reason: { type: "string", description: "Why the secrets are needed, in one sentence shown to the user (up to 300 characters)." },
+      secrets: {
+        type: "array", minItems: 1, maxItems: 8,
+        description: "The secrets to ask for.",
+        items: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Environment variable name: capital letters, digits and underscores, such as GEMINI_API_KEY." },
+            label: { type: "string", description: "What to enter, shown to the user, such as Gemini API key (up to 80 characters)." },
+          },
+          required: ["name", "label"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["reason", "secrets"],
     additionalProperties: false,
   },
 });
@@ -83,6 +126,7 @@ export const SHELL_TOOL_SPEC: ToolSpec = Object.freeze({
 export function orchestratorInstructions(toolNames: readonly string[] = [], delegation = true): string {
   return [...(delegation ? [ORCHESTRATOR_HINT] : []),
     ...(toolNames.includes("shell") ? [`[Code Penguin] ${SHELL_GUIDANCE}`] : []),
+    ...(toolNames.includes("request_secret") ? [`[Code Penguin] ${SECRET_GUIDANCE}`] : []),
     ...(toolNames.includes("proposeMemory") ? [`[Code Penguin] ${MEMORY_DRAFT_GUIDANCE}`] : []),
     ...(toolNames.includes("artifactWrite") ? [`[Code Penguin] ${ARTIFACT_GUIDANCE}`] : [])].join("\n");
 }
@@ -150,6 +194,7 @@ export const ORCHESTRATOR_HINT = "[Code Penguin] Delegation is available: orches
  */
 export function orchestratorHint(toolNames?: readonly string[]): string {
   return [...(!toolNames || toolNames.includes("delegate_task") ? [ORCHESTRATOR_HINT] : []),
-    ...(toolNames?.includes("shell") ? [`[Code Penguin] ${SHELL_GUIDANCE}`] : [])].join("\n");
+    ...(toolNames?.includes("shell") ? [`[Code Penguin] ${SHELL_GUIDANCE}`] : []),
+    ...(toolNames?.includes("request_secret") ? [`[Code Penguin] ${SECRET_GUIDANCE}`] : [])].join("\n");
 }
 

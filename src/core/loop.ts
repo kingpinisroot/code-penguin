@@ -17,6 +17,7 @@ import { executeTool, TOOL_REGISTRY } from "../tools/index.js";
 import type { GuidanceItem, GuidanceSource } from "./guidance.js";
 import { toolEndDisplay, toolErrorDisplay, toolStartDisplay } from "./tool-display.js";
 import { redactSecretsInString, redactUnknown } from "../sessions/index.js";
+import { SECRETS_PROPERTY } from "../runtime/orchestrator-tools.js";
 import { attachInlineImages, type InlineImage } from "../llm/images.js";
 import { BROWSER_PLAN_TOOLS, BROWSER_READ_TOOLS, BROWSER_TOOL_SPECS, browserErrorData, type BrowserToolHost } from "../browser/agent.js";
 import type { ConversationScope, ToolContext, ToolSpec } from "../tools/types.js";
@@ -456,6 +457,15 @@ export interface HostToolProvider {
   /** Adjacent calls of `tool` in one response may run together, up to `limit`. Other tools always run one by one. */
   parallel?: { tool: string; limit: number };
   execute(name: string, args: Record<string, unknown>, context: HostToolContext): Promise<unknown>;
+  /**
+   * Secrets the user entered for this chat (request_secret). With it, bash takes a `secrets`
+   * argument, and every tool result and error is scrubbed of the values before hooks, the UI,
+   * the transcript or the model see it.
+   */
+  secrets?: {
+    environment(names: readonly string[]): Record<string, string>;
+    scrub(value: unknown): unknown;
+  };
 }
 
 /**
@@ -979,7 +989,7 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
         addUsage(turnEstimated, "promptTokens", estimateMessageTokens(requestMessages));
       }
       if (reportedCompletion === undefined) {
-        addUsage(turnEstimated, "completionTokens", estimateTokens(response.content + JSON.stringify(response.toolCalls)));
+        addUsage(turnEstimated, "completionTokens", estimateTokens(response.content + JSON.stringify(response.toolCalls.map(({ name, args }) => ({ name, args })))));
       }
       for (const [key, value] of Object.entries(turnReported)) addUsage(usageDetails.reported, key as keyof TokenUsage, value);
       for (const [key, value] of Object.entries(turnEstimated)) addUsage(usageDetails.estimated, key as keyof TokenUsage, value);
@@ -1085,6 +1095,9 @@ async function runMeasuredLoop(opts: AgentLoopOptions, timing: RunTiming): Promi
       if (!calls.size) {
         // Guidance that arrived during the final answer gets its own model turn.
         if ((preTakenGuidance.length || opts.guidance?.hasPending()) && !opts.signal?.aborted && (turns < turnLimit || await continueSegment())) continue;
+        if (!assistant.content.trim()) {
+          await emit(opts.ui, { type: "log", data: "The model ended its turn without an answer or a tool call. Send the message again or choose another model." });
+        }
         break;
       }
 
@@ -1362,6 +1375,13 @@ async function prepareTools(opts: AgentLoopOptions, sandbox: SandboxManager): Pr
   // Added last, so a same-named MCP tool can never stand in for them.
   if (opts.browser) for (const spec of BROWSER_TOOL_SPECS) byName.set(spec.name, { spec, source: "browser" });
   if (opts.hostTools) for (const spec of opts.hostTools.specs) byName.set(spec.name, { spec, source: "host" });
+  // The desktop's secrets reach bash by name only (ToolContext.secretEnvironment).
+  const bashTool = byName.get("bash");
+  if (opts.hostTools?.secrets && bashTool?.source === "builtin") {
+    const schema = bashTool.spec.inputSchema as { properties?: Record<string, unknown> };
+    byName.set("bash", { ...bashTool, spec: { ...bashTool.spec,
+      inputSchema: { ...schema, properties: { ...schema.properties, secrets: SECRETS_PROPERTY } } } });
+  }
   const allowed = opts.allowedTools ? new Set(opts.allowedTools) : undefined;
   return [...byName.values()].filter(({ spec }) => !allowed || allowed.has(spec.name));
 }
@@ -1465,6 +1485,7 @@ async function runOneTool(
       conversations: ctx.opts.conversations,
       rules: ctx.rules,
       memoryDirectory: ctx.opts.memoryDirectory,
+      ...(ctx.opts.hostTools?.secrets ? { secretEnvironment: ctx.opts.hostTools.secrets.environment } : {}),
     };
 
     let result: unknown;
@@ -1500,6 +1521,8 @@ async function runOneTool(
         changes = await captureAfter(call.name, call.id, captured, isDenied, ctx.changes).catch(() => undefined);
       }
     }
+    // The user's secrets never reach hooks, the UI, the transcript or the model.
+    if (ctx.opts.hostTools?.secrets) result = ctx.opts.hostTools.secrets.scrub(result);
     if (signal?.aborted) return toolError(call, "Run stopped");
     const post = await ctx.hooks.run("post_tool", {
       toolName: call.name,
@@ -1514,6 +1537,8 @@ async function runOneTool(
       throw new Error("Invalid post_tool hook response: expected data.result");
     }
     result = (postData as { result: unknown }).result;
+    // A hook that rewrote the result never saw a secret; scrub again in case it added one.
+    if (ctx.opts.hostTools?.secrets) result = ctx.opts.hostTools.secrets.scrub(result);
     // Run tool_end hook
     await ctx.hooks.run("tool_end", { toolName: call.name, args: effective, result, callId: call.id, turn: ctx.turns, workspace: ctx.workspace }, signal).catch(() => undefined);
     if (signal?.aborted) return toolError(call, "Run stopped");
@@ -1526,7 +1551,9 @@ async function runOneTool(
     return { content: encoded, args: effective, ...(changes ? { changes } : {}), ...(images ? { images } : {}) };
   } catch (error) {
     if (signal?.aborted) return toolError(call, "Run stopped");
-    const message = error instanceof Error ? error.message : String(error);
+    const raw = error instanceof Error ? error.message : String(error);
+    const scrubbed = ctx.opts.hostTools?.secrets?.scrub(raw);
+    const message = typeof scrubbed === "string" ? scrubbed : raw;
     // Browser failures carry a typed outcome (connection_refused, timeout, …) and the page state.
     const details = browserErrorData(error);
     await emit(ctx.opts.ui, { type: "tool_error", data: { id: call.id, tool: call.name, error: message, ...(details ? { details } : {}),

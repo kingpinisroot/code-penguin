@@ -24,8 +24,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
   else if (method === "thread/start" || method === "thread/resume") {
     appendFileSync(log, JSON.stringify({ method, threadId: params.threadId }) + "\\n");
+    const mode = params.permissions ? (params.permissions === "code-penguin-read-only" ? "read-only" : "workspace-write") : params.sandbox;
     emit({ id, result: { thread: { id: threadId }, model: "fixture-codex",
-      sandbox: { type: params.sandbox === "read-only" ? "readOnly" : "workspaceWrite" } } });
+      sandbox: { type: mode === "read-only" ? "readOnly" : mode === "danger-full-access" ? "dangerFullAccess" : "workspaceWrite" },
+      ...(params.permissions ? { activePermissionProfile: { id: params.permissions }, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots } : {}) } });
   } else if (method === "turn/start") {
     appendFileSync(log, JSON.stringify({ method, text: params.input[0].text }) + "\\n");
     emit({ id, result: { turn: { id: "turn-1" } } });

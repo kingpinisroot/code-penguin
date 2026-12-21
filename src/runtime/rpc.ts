@@ -143,6 +143,8 @@ export function runtimeRpc(options: { command: string; args: string[]; cwd: stri
     } catch { close(new Error(`${options.command} returned invalid runtime data.`)); }
   });
   return {
+    /** The spawned process, for adapters that inspect it (Codex finds its native executable). */
+    pid: child.pid,
     request(method: string, params: RpcObject, timeout = 20_000): Promise<RpcObject> {
       if (closed) return Promise.reject(closed);
       return new Promise((resolve, reject) => {

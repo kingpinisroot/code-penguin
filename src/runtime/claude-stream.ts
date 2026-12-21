@@ -105,7 +105,8 @@ const MAX_HELPERS = 64;
 
 /**
  * Stateful frame mapper for one turn. Returns the `system/init` frame for the
- * caller to verify, and the `result` frame when the turn ends.
+ * caller to verify, the `result` frame when the turn ends, and how many
+ * workflows and background agents run when that number changes.
  */
 export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
   const streamed = new Map<string, StreamedBlock[]>();
@@ -118,6 +119,48 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
   let context: number | undefined;
   let model: string | undefined;
   let answered = false;
+  let running = 0;
+  let separate = false;
+
+  /** Answer text. A follow-up turn after background work starts a new paragraph. */
+  function text(delta: string) {
+    if (!delta) return;
+    onEvent({ type: "text", delta: separate ? `\n\n${delta}` : delta });
+    separate = false;
+  }
+
+  /** Workflows and background agents only: a background shell command, such as a dev server, may never end. */
+  function backgroundTasks(frame: RpcObject): number {
+    running = array(frame.tasks).map(object).filter((task) => /^local_(?:workflow|agent)$/.test(string(task.task_type))).length;
+    return running;
+  }
+
+  /** A workflow shows as one helper: its phases as progress, its summary as the result. */
+  function workflow(frame: RpcObject) {
+    const id = string(frame.tool_use_id);
+    if (!id) return;
+    const key = `${id}:workflow`;
+    if (frame.subtype === "task_started" && frame.task_type === "local_workflow") {
+      if (helpers.has(key) || helpers.size >= MAX_HELPERS) return;
+      const name = redactSecretsInString(string(frame.workflow_name)).slice(0, 100) || "workflow";
+      helpers.set(key, { name, started: Date.now(), output: "", tools: new Set(), finished: false });
+      lifecycle("agent_started", key, { name, task: redactSecretsInString(string(frame.description)).slice(0, 2000), status: "running",
+        startedAt: new Date().toISOString(), runtime: "claude", runtimeLabel: "Claude Code" });
+      return;
+    }
+    const helper = helpers.get(key);
+    if (!helper || helper.finished) return;
+    if (frame.subtype === "task_progress") {
+      const step = redactSecretsInString(string(frame.description)).slice(0, 200);
+      if (!step || helper.output.split("\n").includes(step)) return;
+      helper.output = `${helper.output}${step}\n`.slice(-16_384);
+      lifecycle("agent_delta", key, { text: `${step}\n` });
+    } else if (frame.subtype === "task_notification") {
+      helper.output = string(frame.summary) || helper.output;
+      const status = string(frame.status);
+      finishHelper(key, status === "completed" ? "completed" : status === "failed" ? "failed" : "stopped");
+    }
+  }
 
   function lifecycle(type: "agent_started" | "agent_delta" | "agent_event" | "agent_finished", id: string, data: RpcObject) {
     // Keyed apart from the Task activity row itself; the event data carries the tool-use ID.
@@ -209,16 +252,16 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
         if (list![i].index === index) { current = list![i]; break; }
       }
       if (deltaType === "text_delta") {
-        const text = string(delta.text);
+        const value = string(delta.text);
         if (message && !current) {
           const nextList = list ?? [];
           current = { index, type: "text", text: "" };
           nextList.push(current);
           streamed.set(message, nextList);
         }
-        if (current?.type === "text") current.text += text;
-        answered ||= Boolean(text);
-        onEvent({ type: "text", delta: text });
+        if (current?.type === "text") current.text += value;
+        answered ||= Boolean(value);
+        text(value);
       } else if (deltaType === "thinking_delta") {
         const text = string(delta.thinking);
         if (message && !current) {
@@ -265,24 +308,26 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
         helper.output = (helper.output + value.slice(sent)).slice(-16_384);
         lifecycle("agent_delta", parent, { text: redactSecretsInString(value.slice(sent)) });
       } else if (!parent && (kind === "text" || kind === "thinking")) {
-        const text = kind === "text" ? string(block.text) : string(block.thinking);
-        if (!text) continue;
+        const full = kind === "text" ? string(block.text) : string(block.thinking);
+        if (!full) continue;
         // Message and per-block history: skip what this message already emitted across snapshots.
         const match = list.find((item) => !used.has(item) && item.type === kind
-          && (text.startsWith(item.text) || item.text.startsWith(text)));
-        let rest = text;
+          && (full.startsWith(item.text) || item.text.startsWith(full)));
+        let rest = full;
         if (match) {
           used.add(match);
-          rest = text.startsWith(match.text) ? text.slice(match.text.length) : "";
-          if (text.length > match.text.length) match.text = text;
+          rest = full.startsWith(match.text) ? full.slice(match.text.length) : "";
+          if (full.length > match.text.length) match.text = full;
         } else if (id) {
-          const entry: StreamedBlock = { type: kind, text };
+          const entry: StreamedBlock = { type: kind, text: full };
           list.push(entry);
           used.add(entry);
         }
         if (!rest) continue;
-        if (kind === "text") answered = true;
-        onEvent({ type: kind === "text" ? "text" : "reasoning", delta: rest });
+        if (kind === "text") {
+          answered = true;
+          text(rest);
+        } else onEvent({ type: "reasoning", delta: rest });
       }
     }
     if (!parent) {
@@ -314,12 +359,17 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
 
   return {
     /** Handle one frame. Returns the init or result frame when one arrives. */
-    frame(frame: RpcObject): { init?: RpcObject; result?: RpcObject } {
+    frame(frame: RpcObject): { init?: RpcObject; result?: RpcObject; background?: number } {
       const type = string(frame.type);
       const parent = string(frame.parent_tool_use_id) || undefined;
       if (type === "system" && frame.subtype === "init") {
         model = string(frame.model) || model;
         return { init: frame };
+      }
+      if (type === "system" && frame.subtype === "background_tasks_changed") return { background: backgroundTasks(frame) };
+      if (type === "system" && ["task_started", "task_progress", "task_notification"].includes(string(frame.subtype))) {
+        workflow(frame);
+        return {};
       }
       if (type === "stream_event") {
         if (!parent) streamEvent(object(frame.event));
@@ -328,11 +378,12 @@ export function claudeStream(onEvent: (event: RuntimeEvent) => void) {
       else if (type === "result") {
         const usage = claudeUsage(frame, model, context);
         if (usage) onEvent({ type: "usage", metadata: usage });
-        const text = string(frame.result);
-        if (!answered && text && frame.subtype === "success" && frame.is_error !== true) {
+        const answer = string(frame.result);
+        if (!answered && answer && frame.subtype === "success" && frame.is_error !== true) {
           answered = true;
-          onEvent({ type: "text", delta: text });
+          text(answer);
         }
+        separate = answered && running > 0;
         return { result: frame };
       }
       return {};

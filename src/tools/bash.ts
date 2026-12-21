@@ -12,6 +12,8 @@ export interface BashArgs {
   command: string;
   timeoutMs?: number;
   cwd?: string;
+  /** Names of the user's secrets to set as environment variables (ToolContext.secretEnvironment). */
+  secrets?: string[];
 }
 
 export interface BashResult {
@@ -29,7 +31,7 @@ function truncate(buf: Buffer): string {
 }
 
 export async function bash(args: BashArgs, context?: ToolContext): Promise<BashResult> {
-  const { command, timeoutMs = DEFAULT_TIMEOUT_MS, cwd } = args;
+  const { command, timeoutMs = DEFAULT_TIMEOUT_MS, cwd, secrets } = args;
   const workspace = context?.workspace ?? process.cwd();
   const env = context?.env;
 
@@ -42,6 +44,14 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   if (cwd !== undefined && typeof cwd !== "string") {
     throw new Error("bash: cwd must be a string");
   }
+  if (secrets !== undefined && (!Array.isArray(secrets) || secrets.length > 8 || secrets.some((name) => typeof name !== "string"))) {
+    throw new Error("bash: secrets must be a list of up to 8 secret names");
+  }
+  let secretEnvironment: Record<string, string> | undefined;
+  if (secrets?.length) {
+    if (!context?.secretEnvironment) throw new Error("bash: no secrets are available here. In the desktop app, ask the user with request_secret.");
+    secretEnvironment = context.secretEnvironment([...new Set(secrets)]);
+  }
   let resolvedCwd: string | undefined;
   if (cwd !== undefined) {
     resolvedCwd = await resolveToolPath(workspace, cwd || ".");
@@ -49,8 +59,9 @@ export async function bash(args: BashArgs, context?: ToolContext): Promise<BashR
   const timeout = Math.min(Math.max(timeoutMs, 100), MAX_TIMEOUT_MS);
 
   const sandbox = context?.sandbox ?? new SandboxManager(context?.readOnly ? "read-only" : "workspace-write", [], workspace);
+  // Secrets go through the sandbox's tool environment: set for this command only, never sanitized away.
   const execution = await sandbox.execute("/bin/bash", ["--noprofile", "--norc", "-c", command],
-    resolvedCwd ?? workspace, env ?? process.env, "ignore", context?.signal);
+    resolvedCwd ?? workspace, env ?? process.env, "ignore", context?.signal, secretEnvironment);
   const child = execution.child;
   return new Promise((resolve) => {
     let stdoutBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);

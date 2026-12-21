@@ -75,7 +75,7 @@ import { WatcherRegistry, WATCH_LIMITS, WorkspaceWatcher } from "./workbench-wat
 import { activePermissionPreset, permissionFallback, modelSelection, assertModelSelection, desktopFallbacks,
   parseRuntimeSelection, providerModels, planRuntimeTurn } from "./runtime-plan.js";
 import { desktopModelDetails, desktopModelPrice, desktopPrices, desktopReasoningDefault, desktopReasoningMetadata, desktopReasoningOptions, desktopReasoningSource,
-  desktopTarget, disabledModelState, modelEnabled, ModelSettingsError, offeredPreferences, profileAdapter, refreshProviderModelList, type ProviderProfile, type Selection } from "./providers.js";
+  desktopTarget, disabledModelState, modelEnabled, ModelSettingsError, offeredPreferences, profileAdapter, providerConnection, refreshProviderModelList, type ProviderProfile, type Selection } from "./providers.js";
 import { ApplicationProviders } from "../application/providers.js";
 import { SidechatManager, SidechatStore, type SidechatModel } from "./sidechat.js";
 import { handleSidechatRoute } from "./sidechat-api.js";
@@ -89,7 +89,8 @@ import { handleHookRoute, hookItems, hookSummary } from "./hooks-api.js";
 export { updateGlobalHooks } from "./hooks-api.js";
 import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
-import { desktopTools, externalDesktopTools, externalShellTools, type DesktopToolBinding, type ExternalShell } from "./agent-tools.js";
+import { desktopTools, externalDesktopTools, externalShellTools, type ChatSecrets, type DesktopToolBinding, type ExternalShell } from "./agent-tools.js";
+import { isSecretName, scrubSecretValue, SECRET_LIMITS, secretValueError, SecretVault } from "./secret-vault.js";
 import { clearSkillActivation, migrateSkillActivation, readSkillActivation, setSkillActivation } from "../skills/activation.js";
 import type { ShadowedSkill } from "../skills/codex.js";
 import { isPermissionPreset, isShellMode, PERMISSION_PRESETS, requiresFullAccessConfirmation, resolveEffectiveAccess,
@@ -386,8 +387,17 @@ function agentSources(project: SourceReference[], attachments: SourceReference[]
   ];
 }
 
+function notificationDefaults(values?: DesktopPreferences["defaults"]) {
+  return {
+    notifyApprovals: values?.notifyApprovals !== false,
+    notifyFinishedRuns: values?.notifyFinishedRuns !== false,
+    approvalSound: values?.approvalSound !== false,
+  };
+}
+
 /** A desktop notification the host may show (Electron: only while the window is not focused). */
 export interface DesktopNotification {
+  silent: boolean;
   kind: "approval" | "finished" | "failed";
   runId: string;
   sessionId: string | null;
@@ -455,7 +465,7 @@ export type DesktopBrowser =
 
 export interface DesktopPreferences {
   providers?: ProviderProfile[];
-  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean };
+  defaults?: { provider?: string; model?: string; fallbacks?: Array<{ provider: string; model: string }>; permission?: string; permissionPreset?: string; sandbox?: string; maxTurns?: string; autoContinue?: string; enterToSend?: boolean; duringRunMode?: "queue" | "steer"; queueAfterRun?: boolean; notifyApprovals?: boolean; notifyFinishedRuns?: boolean; approvalSound?: boolean };
   appearance?: { theme: "system" | "light" | "dark"; accent: "green" | "blue" | "purple" | "orange" | "rose" | "lime" | "coral"; density?: "normal" | "compact"; systemColor?: "penguin" | "slate" | "ocean" | "sand" | "grove" | "clay"; palette?: ThemePalette };
   /** Desktop MCP servers this workspace sees: global ones plus legacy workspace-bound ones. */
   mcp?: Record<string, NonNullable<PenguinConfig["mcpServers"]>[string]>;
@@ -628,7 +638,19 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   /** CLI flags of a native run in `target`; trust is decided per workspace. */
   const runFlags = async (target: string) => (await trustFor(target)) ? [...sharedFlags, "--trust-project"] : sharedFlags;
   const detachGraceMs = Math.max(0, Math.floor(settings.detachGraceMs ?? RUN_LIMITS.detachGraceMs));
-  const notify = (note: DesktopNotification) => { try { settings.notify?.(note); } catch { /* notifications never break a run */ } };
+  const notify = (note: Omit<DesktopNotification, "silent">) => {
+    if (!settings.notify) return;
+    let stored: DesktopPreferences["defaults"];
+    // Unreadable preferences fall back to the defaults: notifications stay on.
+    try { stored = settings.preferences?.get(workspace).defaults; } catch { stored = undefined; }
+    try {
+      const defaults = notificationDefaults(stored);
+      const approval = note.kind === "approval";
+      if (approval ? defaults.notifyApprovals : defaults.notifyFinishedRuns) {
+        settings.notify({ ...note, silent: !approval || !defaults.approvalSound });
+      }
+    } catch { /* notifications never break a run */ }
+  };
   const scratchWorkspace = settings.scratchWorkspace ? path.resolve(settings.scratchWorkspace) : undefined;
   /** Whether a project folder is the launcher's scratch workspace (never a chosen project for onboarding). */
   const isScratch = (target: string | null | undefined) => Boolean(scratchWorkspace && target && path.resolve(target) === scratchWorkspace);
@@ -910,6 +932,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
   void turnCheckpoints.prune().catch(() => undefined);
   // Per-run bearer tokens for the loopback delegation MCP endpoint.
   const orchestrators = new OrchestratorRegistry();
+  // Secrets users enter for agents (request_secret): this process's memory only, per chat.
+  const secretVault = new SecretVault();
   // Per-run slots of the loopback proxy that serves shared local MCP servers to ACP runtimes.
   const stdioMcpProxies = new StdioMcpProxyRegistry();
   const memoryDrafts = new MemoryDraftStore(penguinHome);
@@ -1612,23 +1636,46 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return;
     }
     const testProviderRoute = pathname.match(/^\/api\/providers\/(profile-[a-z0-9-]+)\/test$/);
-    if (request.method === "POST" && testProviderRoute) {
-      // Connection test of a saved provider: list its models with the saved key.
-      // Persists nothing; the response carries no key material.
-      if (!settings.preferences) throw new RequestError(409, "Open Code Penguin desktop to test a saved provider.");
-      const profile = prefs.providers?.find(({ id }) => id === testProviderRoute[1]);
-      if (!profile) throw new RequestError(404, "Saved provider not found.");
+    const discover = pathname === "/api/providers/models/discover";
+    if (request.method === "POST" && (testProviderRoute || discover)) {
       const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
       const input = hasBody ? await bodyOf(request) : {};
-      if (input.model !== undefined && (typeof input.model !== "string" || !input.model || input.model.length > 200 ||
-          /[\x00-\x1f\x7f]/.test(input.model))) {
-        throw new RequestError(400, "Choose a valid model ID.", "invalid_parameter", { parameter: "model" });
+      let profile: ProviderProfile;
+      let model: string | undefined;
+      let secret: string | undefined;
+      if (discover) {
+        let connection;
+        try { connection = providerConnection(input); }
+        catch { throw new RequestError(400, "Enter a valid API key and HTTPS base URL, or use HTTP for localhost. Omit URL credentials, queries and fragments."); }
+        const { baseUrl, enteredUrl, apiKey } = connection;
+        const saved = settings.preferences?.get(workspace).providers?.find(({ id }) => id === input.id);
+        if (input.id !== undefined && !saved) throw new RequestError(404, "Saved provider not found.");
+        secret = apiKey;
+        const useSaved = saved?.hasKey && input.key === undefined;
+        if (useSaved) {
+          if (input.baseUrl !== saved.baseUrl) throw new RequestError(400, "Enter the API key for this endpoint.");
+          secret = await settings.preferences?.key(saved.id).catch(() => undefined);
+        }
+        if (secret && (enteredUrl.includes(secret) || baseUrl.includes(secret))) {
+          throw new RequestError(400, "Keep the API key out of the base URL.");
+        }
+        profile = { id: "profile-discovery", label: "Provider", baseUrl, models: [], hasKey: useSaved,
+          adapter: saved?.baseUrl === baseUrl ? saved.adapter : undefined };
+      } else {
+        if (!settings.preferences) throw new RequestError(409, "Open Code Penguin desktop to test a saved provider.");
+        const saved = prefs.providers?.find(({ id }) => id === testProviderRoute?.[1]);
+        if (!saved) throw new RequestError(404, "Saved provider not found.");
+        profile = saved;
+        if (input.model !== undefined && (typeof input.model !== "string" || !input.model || input.model.length > 200 ||
+            /[\x00-\x1f\x7f]/.test(input.model))) {
+          throw new RequestError(400, "Choose a valid model ID.", "invalid_parameter", { parameter: "model" });
+        }
+        model = input.model as string | undefined;
+        secret = await settings.preferences.key(profile.id).catch(() => undefined);
       }
-      const model = input.model as string | undefined;
-      const keyOf = settings.preferences.key;
-      const secret = await keyOf(profile.id).catch(() => undefined);
+      const identity = discover ? {} : { id: profile.id };
       const scrub = (text: string) => {
-        let clean = secret && secret.length >= 4 ? text.split(secret).join("[redacted]") : text;
+        let clean = secret ? text.split(secret).join("[redacted]") : text;
         clean = redactSecretsInString(clean);
         return clean.length > 500 ? `${clean.slice(0, 499)}…` : clean;
       };
@@ -1639,15 +1686,21 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const started = Date.now();
       try {
         const listed = await withDeadline((async () => {
-          const { provider } = await desktopTarget(profile, model ?? profile.models[0], keyOf).resolve();
-          if (provider.listModelMetadata) return (await provider.listModelMetadata(controller.signal)).map(({ id }) => id);
-          if (provider.listModels) return provider.listModels(controller.signal);
+          const { provider } = await desktopTarget(profile, model ?? profile.models[0], async () => secret).resolve();
+          if (provider.listModelMetadata) return provider.listModelMetadata(controller.signal);
+          if (provider.listModels) return (await provider.listModels(controller.signal)).map(id => ({ id, name: undefined }));
           throw new Error("This provider cannot list its models. Send a message to test it.");
         })(), HOST_CALL_LIMITS.providerTestMs, "The provider did not answer within 45 seconds.");
-        const models = [...new Set(listed)].filter((id) => !secret || !id.includes(secret)).slice(0, 1000);
+        const unique = new Map<string, string | undefined>();
+        for (const { id, name } of listed) {
+          if (unique.has(id) || (secret && id.includes(secret))) continue;
+          unique.set(id, secret && name?.includes(secret) ? undefined : name);
+          if (unique.size === 1000) break;
+        }
+        const models = [...unique.keys()];
         if (!models.length) throw new Error("The provider did not return any model IDs.");
         json(response, {
-          ok: true, id: profile.id, models, durationMs: Date.now() - started,
+          ok: true, ...identity, models, ...(discover ? { names: Object.fromEntries(unique) } : {}), durationMs: Date.now() - started,
           ...(model ? { model, modelAvailable: models.includes(model) } : {}),
         });
       } catch (error) {
@@ -1656,7 +1709,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         const timedOut = (error instanceof RequestError && error.code === "timeout") ||
           (error instanceof Error && error.name === "TimeoutError");
         json(response, {
-          ok: false, id: profile.id, durationMs: Date.now() - started,
+          ok: false, ...identity, durationMs: Date.now() - started,
           error: timedOut ? "The provider did not answer in time."
             : scrub(error instanceof Error ? error.message : "The connection test failed."),
           ...(timedOut ? { code: "timeout" } : status ? { code: status === 401 || status === 403 ? "unauthorized" : "http_error", httpStatus: status } : {}),
@@ -1806,7 +1859,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       const chat = desktopChatSettings(source.events, runPrefs);
       const runtime = runtimeFor(runtimeLink(source.events)?.runtime ?? defaultRuntime.id);
       if (!requested && runtime && runtime.id !== defaultRuntime.id) {
-        return { external: externalReviewer(runtime, runWorkspace, chat.runtimeSelection ?? undefined) };
+        return { external: externalReviewer(runtime, runWorkspace,
+          // Fast mode and Ultracode belong to the chat's messages; a review uses its model and effort only.
+          chat.runtimeSelection ? { model: chat.runtimeSelection.model, effort: chat.runtimeSelection.effort } : undefined) };
       }
       const chosen = requested ?? chat.model ?? undefined;
       const required = (message: string) => new RequestError(409, message, "chat_model_required");
@@ -2237,6 +2292,14 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       if (request.method === "PUT" && pathname === "/api/preferences") {
       if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to save settings.");
       const update = await bodyOf(request);
+      if (update.kind === "notifications") {
+        for (const key of Object.keys(notificationDefaults())) {
+          if (update[key] !== undefined && typeof update[key] !== "boolean") {
+            throw new RequestError(400, "Expected a boolean notification setting.", "invalid_parameter", { parameter: key });
+          }
+        }
+        Object.assign(update, notificationDefaults(update));
+      }
       if (update.kind === "providerModelList") throw new RequestError(400, "Use the model list refresh endpoint.");
       // Configuration changes apply to the next run; the active run captured
       // its configuration when it started.
@@ -2323,9 +2386,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           await grantMcpServers(penguinHome, [{ workspace: activeWorkspace, name: savedName }]);
         }
       } finally { deleting = false; }
-      // Appearance and composer choices only affect the window.
+      // Window and notification preferences take effect immediately.
       json(response, { saved: true, ...(changedSelections ? { selectionChanges: changedSelections } : {}),
-        ...(["appearance", "composer"].includes(String(update.kind)) ? {} : nextRun()) });
+        ...(["appearance", "composer", "notifications"].includes(String(update.kind)) ? {} : nextRun()) });
       return;
     }
     if (pathname === "/api/capabilities" && (request.method === "GET" || request.method === "PATCH")) {
@@ -2628,6 +2691,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           autoContinue: prefs.defaults?.autoContinue || String(config.autoContinue ?? 0),
           enterToSend: prefs.defaults?.enterToSend ?? config.ui?.enterToSend ?? true,
           duringRunMode: (prefs.defaults?.duringRunMode ?? config.ui?.duringRunMode) === "steer" ? "steer" : "queue",
+          ...notificationDefaults(prefs.defaults),
           queueAfterRun: typeof (prefs.defaults?.queueAfterRun ?? config.ui?.queueAfterRun) === "boolean"
             ? (prefs.defaults?.queueAfterRun ?? config.ui?.queueAfterRun)
             : true,
@@ -3471,6 +3535,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           const reopen = await sidechats.closeSessions([id]);
           try { await deleteSession({ id, penguinHome }); }
           finally { reopen(); await release(); }
+          secretVault.clear(id);
         } finally {
           deleting = false;
         }
@@ -4251,6 +4316,71 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // every command: in a chat and in its delegates their shell is replaced by Penguin's, which runs
       // in the same sandbox as a Penguin run. Without a fully enforced sandbox they keep their own
       // shell, which asks for every command.
+      // Secrets the user enters for this chat (request_secret, src/desktop/secret-vault.ts). They are kept
+      // under the run until the conversation has an ID. Every form of a value joins the run's scrub lists.
+      const secretRunKey = `run:${id}`;
+      const secretChat = () => {
+        if (!active.sessionId) return secretRunKey;
+        secretVault.move(secretRunKey, active.sessionId);
+        return active.sessionId;
+      };
+      const registerSecretValues = (values: readonly string[]) => {
+        const forms = values.flatMap((value) => [value, JSON.stringify(value).slice(1, -1)]);
+        runSecrets.push(...forms);
+        orchestrator?.addSecrets(forms);
+      };
+      registerSecretValues(secretVault.values(secretChat()));
+      const chatSecrets: ChatSecrets | undefined = isChatRun ? {
+        async request(args, signal) {
+          const reason = typeof args.reason === "string" ? args.reason.replace(/\s+/g, " ").trim() : "";
+          if (!reason || reason.length > SECRET_LIMITS.reasonChars) {
+            throw new Error(`request_secret: give a reason of up to ${SECRET_LIMITS.reasonChars} characters.`);
+          }
+          const items = Array.isArray(args.secrets) ? args.secrets : [];
+          if (!items.length || items.length > SECRET_LIMITS.perRequest) {
+            throw new Error(`request_secret: ask for 1 to ${SECRET_LIMITS.perRequest} secrets.`);
+          }
+          const wanted = new Map<string, string>();
+          for (const item of items) {
+            const { name, label } = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+            if (!isSecretName(name)) {
+              throw new Error("request_secret: each name must be an environment variable name in capital letters, digits and underscores, such as GEMINI_API_KEY.");
+            }
+            const text = typeof label === "string" ? label.replace(/\s+/g, " ").trim() : "";
+            if (!text || text.length > SECRET_LIMITS.labelChars) {
+              throw new Error(`request_secret: each label must have 1 to ${SECRET_LIMITS.labelChars} characters.`);
+            }
+            wanted.set(name, text);
+          }
+          if (new Set([...secretVault.names(secretChat()), ...wanted.keys()]).size > SECRET_LIMITS.perChat) {
+            throw new Error(`request_secret: a chat can hold at most ${SECRET_LIMITS.perChat} secrets.`);
+          }
+          // The form shows the agent's reason and labels only. Answers go to the vault, never to the stored request.
+          const reply = await interact({ kind: "input", form: "secrets", tool: "Secrets for this chat", turn: 1,
+            reason: `${reason} The agent gets only the names. The values stay in memory for this chat until Code Penguin quits.`,
+            args: { questions: [...wanted].map(([name, text]) => ({ id: name, header: name, isSecret: true,
+              // Always show the real name, but not twice when the agent's label already has it.
+              question: new RegExp(`\\b${name}\\b`).test(text) ? text : `${text} (${name})` })) },
+          } as ToolApprovalRequest);
+          signal?.throwIfAborted();
+          if (!reply.allow) {
+            return { declined: true, note: "The user declined. Do not ask for these secrets in the chat; continue without them or explain what is missing." };
+          }
+          const values: Record<string, string> = {};
+          for (const name of wanted.keys()) {
+            const value = reply.answers?.[name]?.[0];
+            const problem = secretValueError(value);
+            if (problem) throw new Error(`request_secret: ${problem}`);
+            values[name] = value!;
+          }
+          secretVault.store(secretChat(), values);
+          registerSecretValues(Object.values(values));
+          return { stored: [...wanted.keys()],
+            note: "Pass these names in the secrets argument of the shell or bash tool; each becomes an environment variable for that command only." };
+        },
+        environment: (names) => secretVault.environment(secretChat(), names),
+        scrub: (value) => scrubSecretValue(value, secretVault.values(secretChat())),
+      } : undefined;
       const penguinShellFor = async (runtimeId: string, approveShell: ExternalShell["approve"]): Promise<ExternalShell | undefined> => {
         if (!PENGUIN_SHELL_RUNTIMES.has(runtimeId) || policy === "full-access") return undefined;
         const shellSandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, policy === "read-only", "workspace-write");
@@ -4258,6 +4388,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         if (shellSandbox.enforcement().status !== "full" ||
           !await shellSandbox.validateWorkspace().then(() => true, () => false)) return undefined;
         return { workspace: runWorkspace, sandbox: shellSandbox, approve: approveShell,
+          ...(chatSecrets ? { secretEnvironment: chatSecrets.environment } : {}),
           // The explicit presets never prompt: the sandbox is the boundary (resolvePermissionPreset).
           prompts: permissionPreset !== "read-only" && permissionPreset !== "workspace-write" && approval !== "bypass" };
       };
@@ -4312,6 +4443,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           maxConcurrent: runSettings.agent.maxConcurrentDelegates,
           context: { agentSettings: runSettings.agent, projectContext: runSettings.project, penguinHome },
         });
+        // Secrets entered in earlier runs of this chat are scrubbed from delegate output too.
+        orchestrator.addSecrets(secretVault.values(secretChat()).flatMap((value) => [value, JSON.stringify(value).slice(1, -1)]));
       }
       const publishArtifact = (action: "created" | "updated", artifact: Artifact, toolCallId: string | null) => {
         const { content, ...meta } = artifact;
@@ -4322,7 +4455,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       // application storage; only the user can accept a draft.
       const toolBinding: DesktopToolBinding = {
         runId: id, projectId, memoryWorkspace: project.workspace, sessionId: () => active.sessionId,
-        artifacts: artifactStore, drafts: memoryDrafts, scrub: scrubRunError,
+        artifacts: artifactStore, drafts: memoryDrafts, scrub: scrubRunError, ...(chatSecrets ? { secrets: chatSecrets } : {}),
         conversations: () => ({ workspace: runWorkspace, conversations: { penguinHome, projectId, sessionId: active.sessionId } }),
         onArtifact: publishArtifact,
         onDraft: (draft, duplicate, toolCallId) => {
@@ -4408,7 +4541,11 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           subagentControls: active.subagents.controls,
           pauseRequested: active.canPause ? () => Boolean(active.pauseRequested) : undefined,
         } },
-      }).finally(() => { accepting = false; });
+      }).finally(() => {
+        accepting = false;
+        // Secrets of a run that never got a conversation are dropped; otherwise they move to it.
+        if (secretChat() === secretRunKey) secretVault.clear(secretRunKey);
+      });
     } catch (error) {
       if (!response.headersSent) throw error;
       terminal = { state: "failed", code: 1, error: scrubRunError(error instanceof Error ? error.message : String(error)) };

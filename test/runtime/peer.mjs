@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import assert from "node:assert/strict";
 
 const acp = process.argv[2] === "acp";
@@ -28,10 +28,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     sessionCapabilities: { resume: {}, close: {} }, mcpCapabilities: { http: true },
   } } : {});
   else if (method === "account/read" || method === "thread/unsubscribe") reply({});
-  else if (method === "model/list") reply({ data: [{ model: "fixture", isDefault: true, inputModalities: ["text"] }] });
+  else if (method === "model/list") reply({ data: [{ model: "fixture", isDefault: true, inputModalities: ["text"] },
+    { model: "fixture-fast", inputModalities: ["text"], serviceTiers: [{ id: "priority", name: "Fast", description: "2x speed, increased usage" }] }] });
   else if (method === "thread/start" || method === "thread/resume") {
     assert.equal(params.threadId ?? threadId, threadId);
-    reply({ thread: { id: threadId }, sandbox: { type: { "read-only": "readOnly", "workspace-write": "workspaceWrite",
+    if (!acp) appendFileSync("thread-options.jsonl", JSON.stringify({ method, ...params, dynamicTools: undefined, tmpdir: process.env.TMPDIR }) + "\n");
+    if (params.permissions) {
+      // A permission profile, as Codex reports it. An `old-codex` file imitates a Codex that ignores the field,
+      // an `other-root` file one that reports a different workspace root.
+      assert.equal(params.sandbox, undefined, "a profile cannot be combined with sandbox");
+      const definition = params.config?.permissions?.[params.permissions];
+      assert.ok(definition, "the profile is defined in the thread config");
+      reply({ thread: { id: threadId }, ...(existsSync("old-codex") ? {} : {
+        activePermissionProfile: { id: params.permissions, extends: definition.extends } }),
+      runtimeWorkspaceRoots: existsSync("other-root") ? ["/"] : params.runtimeWorkspaceRoots ?? [],
+      sandbox: { type: definition.extends === ":read-only" ? "readOnly" : "workspaceWrite", writableRoots: [] } });
+    } else reply({ thread: { id: threadId }, sandbox: { type: { "read-only": "readOnly", "workspace-write": "workspaceWrite",
       "danger-full-access": "dangerFullAccess" }[params.sandbox] } });
   } else if (method === "session/new" || method === "session/resume") {
     assert.equal(params.sessionId ?? threadId, threadId);

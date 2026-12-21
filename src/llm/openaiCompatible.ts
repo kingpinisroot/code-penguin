@@ -3,6 +3,7 @@
 // exposing the POST /chat/completions shape. Runtime dependency-free: uses
 // global fetch and AbortSignal.timeout only.
 
+import { randomUUID } from "node:crypto";
 import { openAiCacheUsage, openAiReasoningTokens, parseRateLimitHeaders, withRateLimits } from "./usage.js";
 import { attachedImages, inlineImages } from "./images.js";
 import { appendReasoning, validateMaxTokens } from "./provider.js";
@@ -27,7 +28,7 @@ import {
 } from "./errors.js";
 import { readProviderEvents, requestDeadline, ToolCallProgressTracker } from "./stream.js";
 import { PROVIDER_RETRY, retryProviderRequest } from "./routing.js";
-import { listModelMetadata } from "./models.js";
+import { isGeminiEndpoint, listModelMetadata, providerModelId } from "./models.js";
 import { assertProviderEndpoint } from "./endpoint.js";
 import { reasoningSetting } from "./reasoning.js";
 
@@ -97,7 +98,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
 
   async chat(req: ChatRequest): Promise<ProviderResponse> {
     const url = `${this.baseUrl}/chat/completions`;
-    const model = req.model ?? this.defaultModel;
+    // A Gemini model saved with the list's `models/` prefix still works.
+    const model = providerModelId(url, req.model ?? this.defaultModel);
 
     const images = await attachedImages(req.messages);
     const reasoning = reasoningSetting(this.id, model, req.reasoning, req.reasoningOptions, req.requireReasoningEffort);
@@ -110,6 +112,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
         // DeepSeek thinking mode rejects a tool-call turn of the current task without reasoning_content.
         includeEmptyReasoningAfterLastUser: (this.id === "deepseek" || /(?:^|\/)deepseek/i.test(model)) &&
           reasoning?.effort !== "none",
+        // Gemini 3 and later reject the current task's tool calls without their thought signature.
+        ...(isGeminiEndpoint(url) ? { signatures: /^gemini-(?![12][.-])/i.test(model) ? "required" : "replay" } : {}),
       }),
     };
     if (req.tools && req.tools.length > 0) {
@@ -199,7 +203,9 @@ export class OpenAICompatibleProvider implements LlmProvider {
         let actualModel: string | undefined;
         let contextWindow: number | undefined;
         const MAX_STREAM_TOOL_CALLS = 1024;
-        const calls = new Map<number, { id: string; name: string; args: string[] }>();
+        const calls = new Map<number, StreamedToolCall>();
+        const slots = new Map<number, number>();
+        let signature: string | undefined;
         const progress = new ToolCallProgressTracker({ onStatus: req.onStatus, attempt, maxAttempts });
         let sawDone = false;
         let decodedBytes = 0;
@@ -227,12 +233,19 @@ export class OpenAICompatibleProvider implements LlmProvider {
             contentChunks.push(text);
             req.onDelta?.(text);
           }
+          signature ??= thoughtSignature(delta);
           for (const part of delta?.tool_calls ?? []) {
-            if (!Number.isInteger(part.index) || part.index < 0) continue;
-            if (!calls.has(part.index) && calls.size >= MAX_STREAM_TOOL_CALLS) {
+            const slot = toolCallSlot(part, calls, slots);
+            if (slot === undefined) continue;
+            if (!calls.has(slot) && calls.size >= MAX_STREAM_TOOL_CALLS) {
               throw new ProviderResponseError("Provider returned too many tool calls.");
             }
-            const call = calls.get(part.index) ?? { id: "", name: "", args: [] };
+            const call = calls.get(slot) ?? { id: "", name: "", args: [] };
+            const signed = thoughtSignature(part);
+            if (signed && signed !== call.signature) {
+              countDecoded(signed);
+              call.signature = signed;
+            }
             if (typeof part.id === "string" && part.id && part.id !== call.id) {
               countDecoded(part.id);
               call.id = part.id;
@@ -246,8 +259,8 @@ export class OpenAICompatibleProvider implements LlmProvider {
               countDecoded(chunk);
               call.args.push(chunk);
             }
-            calls.set(part.index, call);
-            progress.track(part.index, call.name, chunk);
+            calls.set(slot, call);
+            progress.track(slot, call.name, chunk);
           }
         }
         if (!finish) {
@@ -263,7 +276,9 @@ export class OpenAICompatibleProvider implements LlmProvider {
           }
         }
         const tool_calls = [...calls].sort(([a], [b]) => a - b)
-          .map(([, call]) => ({ id: call.id, function: { name: call.name, arguments: call.args.join("") } }));
+          .map(([, call], position) => ({ id: call.id, function: { name: call.name, arguments: call.args.join("") },
+            // A signature sent beside the calls belongs to the first one.
+            ...signatureField(call.signature ?? (position === 0 ? signature : undefined)) }));
         const content = contentChunks.join("");
         const reasoning = reasoningChunks.join("");
         return withRateLimits(normalizeResponse({ choices: [{ message: { content, reasoning_content: reasoning, tool_calls }, finish_reason: finish }], usage, model: actualModel, context_window: contextWindow }, this.id, res.status), rateLimits);
@@ -292,7 +307,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
  */
 function toWireMessages(messages: ChatMessage[], images: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>,
   toolImages: Map<ChatMessage, Array<{ mimeType: string; base64: string }>>,
-  options: { replayReasoning?: boolean; includeEmptyReasoningAfterLastUser?: boolean } = {}): Array<Record<string, unknown>> {
+  options: { replayReasoning?: boolean; includeEmptyReasoningAfterLastUser?: boolean; signatures?: "required" | "replay" } = {}): Array<Record<string, unknown>> {
   // Reasoning is replayed only within the current task (after the last user message);
   // earlier turns never send reasoning_content back.
   let lastUserIndex = -1;
@@ -313,6 +328,13 @@ function toWireMessages(messages: ChatMessage[], images: Map<ChatMessage, Array<
     if (message.role === "assistant" && index > lastUserIndex && options.replayReasoning !== false) {
       if (message.reasoning) out.reasoning_content = message.reasoning;
       else if (options.includeEmptyReasoningAfterLastUser && message.toolCalls?.length) out.reasoning_content = "";
+    }
+    if (options.signatures && index > lastUserIndex && message.toolCalls?.length) {
+      for (const [position, call] of message.toolCalls.entries()) {
+        // Calls from another model have none: Google documents this value for them.
+        Object.assign((out.tool_calls as object[])[position], signatureField(call.signature ??
+          (position === 0 && options.signatures === "required" ? "skip_thought_signature_validator" : undefined)));
+      }
     }
     wire.push(out);
     const attached = message.role === "tool" ? toolImages.get(message) : undefined;
@@ -392,10 +414,13 @@ function normalizeResponse(
         );
       }
       const args = parseToolArgs(fn?.arguments, name);
+      const signature = thoughtSignature(tc) ?? (toolCalls.length ? undefined : thoughtSignature(message));
       toolCalls.push({
-        id: typeof tc?.id === "string" && tc.id ? tc.id : `${providerId}-${toolCalls.length + 1}`,
+        // A missing ID, or a bare counter that restarts with every response, would collide with earlier calls.
+        id: typeof tc?.id === "string" && tc.id && !/^\d{1,3}$/.test(tc.id) ? tc.id : `${providerId}-${randomUUID()}`,
         name,
         args,
+        ...(signature ? { signature } : {}),
       });
     }
   }
@@ -491,7 +516,45 @@ function isOfficialOpenAiEndpoint(id: string, baseUrl: string): boolean {
   }
 }
 
-function hasCompleteToolCalls(calls: Map<number, { id: string; name: string; args: string[] }>): boolean {
+interface StreamedToolCall { id: string; name: string; args: string[]; signature?: string }
+
+/**
+ * Which call a streamed part belongs to. OpenAI numbers them with `index`.
+ * Gemini leaves `index` out, and some gateways send 0 for every call: there a
+ * named part with a new ID starts the next call and other parts continue the last.
+ */
+function toolCallSlot(part: { index?: unknown; id?: unknown; function?: { name?: unknown } }, calls: Map<number, StreamedToolCall>,
+  slots: Map<number, number>): number | undefined {
+  const last = calls.size ? Math.max(...calls.keys()) : -1;
+  const named = typeof part.function?.name === "string" && part.function.name !== "";
+  if (part.index === undefined || part.index === null) {
+    const same = typeof part.id === "string" && part.id ? [...calls].filter(([, call]) => call.id === part.id).at(-1)?.[0] : undefined;
+    // A repeated ID on a new name after complete arguments is another call, not a continuation.
+    const complete = same !== undefined && named && hasCompleteToolCalls(new Map([[same, calls.get(same)!]]));
+    return (complete ? undefined : same) ?? (named ? last + 1 : last >= 0 ? last : undefined);
+  }
+  if (!Number.isInteger(part.index) || (part.index as number) < 0) return undefined;
+  const index = part.index as number;
+  const slot = slots.get(index) ?? index;
+  const current = calls.get(slot);
+  if (current?.id && named && typeof part.id === "string" && part.id && part.id !== current.id) {
+    slots.set(index, last + 1);
+    return last + 1;
+  }
+  return slot;
+}
+
+/** Gemini's `extra_content.google.thought_signature` of a call or message. */
+function thoughtSignature(value: unknown): string | undefined {
+  const signature = asRecord(asRecord(asRecord(value)?.extra_content)?.google)?.thought_signature;
+  return typeof signature === "string" && signature ? signature : undefined;
+}
+
+function signatureField(signature: string | undefined) {
+  return signature ? { extra_content: { google: { thought_signature: signature } } } : {};
+}
+
+function hasCompleteToolCalls(calls: Map<number, StreamedToolCall>): boolean {
   for (const call of calls.values()) {
     if (!call.name.trim()) return false;
     const raw = call.args.join("").trim();

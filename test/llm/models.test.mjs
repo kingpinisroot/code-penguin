@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listModelMetadata } from "../../src/llm/models.ts";
+import { listModelMetadata, providerModelId } from "../../src/llm/models.ts";
 
 async function discover(rows) {
   const fetcher = async () => Response.json({ data: rows });
@@ -56,4 +56,16 @@ test("DeepSeek effort rows and OpenRouter reasoning objects yield only the adver
   // A null effort list means every effort; only a mandatory model cannot be switched off.
   assert.deepEqual(models["gateway-any-mandatory"].reasoning.levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(models["gateway-any-optional"].reasoning.levels, ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+});
+
+test("Gemini API models lose the list's models/ prefix, other endpoints keep their IDs", async () => {
+  const rows = [{ id: "models/gemini-demo-flash", display_name: "Gemini Demo Flash" }, { id: "models/" }, { id: "plain-id" }];
+  const fetcher = async () => Response.json({ data: rows });
+  const gemini = await listModelMetadata(fetcher, "https://generativelanguage.googleapis.com/v1beta/openai/models", {});
+  assert.deepEqual(gemini.map(({ id }) => id), ["gemini-demo-flash", "plain-id"]);
+  const other = await listModelMetadata(fetcher, "https://gateway.example/v1/models", {});
+  assert.deepEqual(other.map(({ id }) => id), ["models/gemini-demo-flash", "models/", "plain-id"]);
+  assert.equal(providerModelId("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "models/gemini-demo-flash"),
+    "gemini-demo-flash");
+  assert.equal(providerModelId("https://gateway.example/v1/chat/completions", "models/gemini-demo-flash"), "models/gemini-demo-flash");
 });

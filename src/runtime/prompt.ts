@@ -1,7 +1,7 @@
 import type { ChatMessage } from "../llm/provider.js";
 import type { AgentSource } from "../sources.js";
 import { pathScopeMatches, type RuleSelection } from "../context/rules.js";
-import { ARTIFACT_GUIDANCE, MEMORY_DRAFT_GUIDANCE } from "./orchestrator-tools.js";
+import { ARTIFACT_GUIDANCE, MEMORY_DRAFT_GUIDANCE, SECRET_GUIDANCE } from "./orchestrator-tools.js";
 import { AUTONOMY_RANGES, DEFAULT_AGENT, DEFAULT_PROJECT_CONTEXT, type AgentSettings, type ProjectContext } from "./settings.js";
 
 export const CORE_PROMPT_VERSION = "2";
@@ -62,6 +62,7 @@ export function capabilityGuidance(tools: readonly string[]): string[] {
     ...(tools.includes("browserNavigate") ? [BROWSER_PROMPT_GUIDANCE] : []),
     ...(tools.includes("proposeMemory") ? [MEMORY_DRAFT_GUIDANCE] : []),
     ...(tools.includes("artifactWrite") ? [ARTIFACT_GUIDANCE] : []),
+    ...(tools.includes("request_secret") ? [SECRET_GUIDANCE] : []),
   ];
 }
 

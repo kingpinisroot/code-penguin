@@ -23,11 +23,17 @@ export interface RuntimeModel {
   efforts: string[];
   defaultEffort?: string;
   inputModalities?: string[];
+  /** The model offers Fast mode. `note` states its cost; `unavailable` why this account cannot use it now. */
+  fast?: { note?: string; unavailable?: string };
+  /** Claude Code can run Ultracode (standing workflow orchestration) with this model. */
+  ultracode?: boolean;
 }
 
 export interface RuntimeSelection {
   model?: string;
   effort?: string;
+  fast?: boolean;
+  ultracode?: boolean;
 }
 
 export interface RuntimeConfiguration {

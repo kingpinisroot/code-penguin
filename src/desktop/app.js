@@ -861,7 +861,7 @@ const modelFamilies = [
   ["brand-huawei", /^(huawei|huaweicloud|pangu)(?=\d|$)/],
 ];
 
-function modelFamilyLogo(modelId, modelName) {
+function modelFamilyLogo(modelId, modelName, fallback = activeRuntime()) {
   // Prefer the model over the hosting namespace (e.g. opencode/deepseek-v3).
   const parts = (modelId || "").split("/");
   for (const source of [parts.pop(), modelName, ...parts.reverse()]) {
@@ -869,7 +869,7 @@ function modelFamilyLogo(modelId, modelName) {
     const family = modelFamilies.find(([, pattern]) => tokens.some(token => pattern.test(token)));
     if (family) return family[0];
   }
-  return activeRuntime();
+  return fallback;
 }
 
 const vendorSelection = () => vendorDrafts.get(vendorKey()) ?? (pendingHandoff() ? undefined : state.session?.settings?.runtimeSelection);
@@ -881,6 +881,34 @@ function vendorModels() {
     efforts: model.id === config.model ? config.efforts.map(({ id }) => id) : [],
     defaultEffort: config.effort,
   })) ?? [];
+}
+
+// A restored chat may have a selection before its vendor catalog has loaded.
+function vendorModes(model, selection = vendorSelection()) {
+  const models = catalog()?.models;
+  const row = models?.find(item => item.id === model);
+  const saved = !models && selection?.model === model;
+  const runtime = activeRuntime();
+  return {
+    ...(selection?.fast && (runtime === "claude" || runtime === "codex") &&
+      (saved || (row?.fast && !row.fast.unavailable)) ? { fast: true } : {}),
+    ...(selection?.ultracode && runtime === "claude" && (saved || row?.ultracode) ? { ultracode: true } : {}),
+  };
+}
+
+function renderVendorModes() {
+  const runtime = activeRuntime();
+  const model = ["claude", "codex"].includes(runtime) ? $(runtime + "-model").value : "";
+  const row = catalog()?.models?.find(item => item.id === model);
+  const modes = vendorModes(model);
+  for (const mode of ["fast", "ultracode"]) {
+    const control = $("picker-" + mode);
+    const unavailable = mode === "fast" && row?.fast?.unavailable;
+    control.parentElement.hidden = !row?.[mode] || (mode === "ultracode" && runtime !== "claude");
+    control.disabled = Boolean(state.busy || state.operation || unavailable);
+    control.setAttribute("aria-checked", String(Boolean(modes[mode])));
+  }
+  $("fast-note").textContent = [row?.fast?.note, row?.fast?.unavailable].filter(Boolean).join(" ");
 }
 
 function renderVendorSelection() {
@@ -916,21 +944,22 @@ function runtimeError(runtime, message) {
 async function loadRuntimeModels() {
   const runtime = activeRuntime();
   const projectId = activeProject()?.id;
-  if (!projectId || !runtimeInfo()?.installed || catalog()?.loading) return;
+  if (!projectId || !runtimeInfo()?.installed) return;
+  if (catalog()?.loading) return catalog().ready;
   const params = new URLSearchParams({ projectId });
   if (state.session?.id && !pendingHandoff()) params.set("session", state.session.id);
   const pending = { key: catalogKey(), loading: true, models: catalog()?.models };
   state.catalog = pending;
   if (pendingHandoff()) pendingHandoff().catalog = pending;
   renderModelPicker();
-  try {
-    const { models } = await request(`/api/runtimes/${activeRuntime()}/models?${params}`);
-    pending.models = models;
-  } catch (error) {
-    pending.error = runtimeError(runtime, error.message);
-  }
-  pending.loading = false;
-  if (catalog() === pending) renderModel();
+  pending.ready = request(`/api/runtimes/${runtime}/models?${params}`).then(
+    ({ models }) => { pending.models = models; },
+    error => { pending.error = runtimeError(runtime, error.message); },
+  ).finally(() => {
+    pending.loading = false;
+    if (catalog() === pending) renderModel();
+  });
+  return pending.ready;
 }
 
 function renderRuntime() {
@@ -1080,6 +1109,7 @@ function renderModelPicker() {
     return control;
   }) : [el("p", "No reasoning options.", "picker-empty")]));
 
+  renderVendorModes();
   const locked = state.busy || state.operation ? "Wait for the current operation to finish to change models or reasoning." : "";
   for (const control of $("model-picker").querySelectorAll("button:disabled")) describeDisabled(control, locked);
   const note = [locked, rows.length ? catalog()?.error : "", $(providerRuntime() ? "reasoning-status" : runtime + "-model-note").textContent,
@@ -1135,7 +1165,7 @@ function syncControls() {
   for (const id of ["prompt-settings", "project-behavior"]) {
     $(id).querySelector("button[type=submit]").disabled = settingsLocked;
   }
-  for (const toggle of document.querySelectorAll(".capability-toggle:not(#skills *)")) toggle.disabled = settingsLocked;
+  for (const toggle of document.querySelectorAll(".capability-toggle:not(#skills *, .picker-mode *)")) toggle.disabled = settingsLocked;
   $("run-auto").disabled = runLocked || !providerRuntime();
   $("run-auto").parentElement.hidden = !providerRuntime();
   for (const id of ["rename", "delete", "export"]) $(id).disabled = chatActionsLocked;
@@ -2915,7 +2945,10 @@ function messageNode(item, session = state.session, { completed = false, final =
   // Some models send only line breaks before a tool call.
   const hasBody = Boolean(isAssistant ? item.content?.trim() : item.content);
   if (!hasBody && !isAssistant && !item.command && !item.attachments?.length) return null;
-  if (isAssistant && !hasBody && !item.reasoning && !item.variants) return null;
+  // Penguin's own loop ends a run on such a reply. Other agents may finish with activity only.
+  const unanswered = isAssistant && !hasBody && !item.toolCalls?.length && !item.runtimeInterrupted &&
+    (item.runtime ?? activeRuntime()) === "penguin";
+  if (isAssistant && !hasBody && !item.reasoning && !item.variants && !unanswered) return null;
   const isHandoff = session?.branchType === "fork" && item.eventIndex === 0 && item.role === "user"
     && item.content?.startsWith("Conversation hand-off from ");
   const item0 = el("article", undefined, isAssistant ? "assistant-response" : isHandoff ? "message handoff" : "message user");
@@ -2958,6 +2991,7 @@ function messageNode(item, session = state.session, { completed = false, final =
       }
     }
   }
+  if (unanswered) item0.append(turnNotice("empty", "The model sent no answer and no tool call. Try again or choose another model."));
   if (isAssistant && item.runtimeInterrupted) item0.append(turnNotice("interrupted", "Interrupted response · Partial output"));
   const warning = storageNotice(item);
   if (warning) item0.append(warning);
@@ -3466,8 +3500,14 @@ function updateTimers() {
     } else if (timer.textContent !== "Expired") {
       const panel = timer.closest("form");
       const actions = panel.querySelector(".row-actions");
-      if (actions.contains(document.activeElement)) panel.querySelector(".approval-links button")?.focus();
+      if (document.activeElement.closest(".row-actions, .secret-field")?.closest("form") === panel) panel.querySelector(".approval-links button")?.focus();
       for (const control of actions.children) control.disabled = true;
+      // An expired form cannot be sent, so it keeps no secret.
+      for (const field of panel.querySelectorAll(".secret-field")) {
+        field.querySelector("input").value = "";
+        setSecretVisibility(field, false);
+        for (const control of field.children) control.disabled = true;
+      }
       timer.textContent = "Expired";
       panel.querySelector(".approval-error").textContent = "This request expired. Ask the agent to try again.";
     }
@@ -6911,18 +6951,21 @@ function settingsFacts() {
   const preset = permissionPresets.find(([id]) => id === defaultPermissionPreset())?.[1] ?? "Custom";
   return {
     summary: [
-      { key: "models", title: "Default model", value: model || "Not set", note: profile?.label ?? "Add a provider to start" },
-      { key: "security", title: "Permissions for new chats", value: preset },
-      { key: "workspace", title: "Project trust", value: !project ? "No project" : trust?.trusted ? "Trusted" : "Restricted", note: project ? displayText(project.name) : "" },
-      { key: "integrations", title: "Integrations", value: attention.length ? "Needs attention" : active ? "Ready" : total ? "Off" : "Not configured" },
-      { key: "interface", title: "Theme", value: { system: "System", light: "Light", dark: "Dark" }[state.boot.appearance.theme] ?? state.boot.appearance.theme,
+      { key: "models", symbol: model ? modelFamilyLogo(choice.model, model, "models") : "models", status: !profiles().length ? "attention" : null,
+        title: "Default model", value: model || "Not set", note: profile?.label ?? "Add a provider to start" },
+      { key: "security", symbol: "shield", title: "Permissions for new chats", value: preset },
+      { key: "workspace", symbol: "workspace", status: project && trust ? trust.trusted ? "ready" : "attention" : null,
+        title: "Project trust", value: !project ? "No project" : trust?.trusted ? "Trusted" : "Restricted", note: project ? displayText(project.name) : "" },
+      { key: "integrations", symbol: "plugin", status: attention.length ? "attention" : active ? "ready" : null,
+        title: "Integrations", value: attention.length ? "Needs attention" : active ? "Ready" : total ? "Off" : "Not configured" },
+      { key: "interface", symbol: "interface", title: "Theme", value: { system: "System", light: "Light", dark: "Dark" }[state.boot.appearance.theme] ?? state.boot.appearance.theme,
         note: renderAppearance.themes.currentName() ?? "" },
-      { key: "agent", title: "Autonomy", value: $("autonomy-value").textContent || "Loading…" },
+      { key: "agent", symbol: "adjustments", title: "Autonomy", value: $("autonomy-value").textContent || "Loading…" },
     ],
     attention: [
-      ...(!profiles().length ? [{ title: "Add a model provider", note: "Chats need one to run", run: () => selectSettings("models", "providers") }] : []),
-      ...(project && trust && !trust.trusted ? [{ title: "Review project trust", note: "Project settings are restricted", run: () => selectSettings("workspace", "trust") }] : []),
-      ...attention.slice(0, 5).map(item => ({ title: item.name, note: integrationStatusLabel(item.status), run: () => openIntegration(item.kind, item.id) })),
+      ...(!profiles().length ? [{ key: "models", title: "Add a model provider", note: "Chats need one to run", run: () => selectSettings("models", "providers") }] : []),
+      ...(project && trust && !trust.trusted ? [{ key: "workspace", title: "Review project trust", note: "Project settings are restricted", run: () => selectSettings("workspace", "trust") }] : []),
+      ...attention.slice(0, 5).map(item => ({ key: item.kind + ":" + item.id, title: item.name, note: integrationStatusLabel(item.status), run: () => openIntegration(item.kind, item.id) })),
     ],
   };
 }
@@ -7047,7 +7090,8 @@ const toolPhases = {
   bash: "Running a command…", writeFile: "Writing a file…", editFile: "Editing a file…", applyPatch: "Applying changes…",
   conversationSearch: "Searching earlier conversations…",
   memorySearch: "Checking project memory…", memoryRead: "Reading project memory…", memoryWrite: "Saving to project memory…",
-  task: "Starting a subagent…", delegate_task: "Starting a subagent…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
+  task: "Starting a subagent…", delegate_task: "Starting a subagent…",
+  orchestrator_capabilities: "Checking available agents and models…", request_secret: "Asking for a secret…", sourceList: "Listing sources…", sourceRead: "Reading a source…", loadSkill: "Loading a skill…",
 };
 const toolPhase = (name) => toolPhases[name] ?? (name ? `Running ${name}…` : "Running a tool…");
 
@@ -7129,6 +7173,9 @@ function renderModel() {
   renderChatEmptyState();
   workbench.syncSideModel();
   const runtime = activeRuntime();
+  const modes = providerRuntime() ? {} : vendorModes(vendorSelection()?.model);
+  $("fast-mark").toggleAttribute("hidden", !modes.fast);
+  $("ultracode-mark").hidden = !modes.ultracode;
   if (!providerRuntime()) {
     const { selected, effort } = renderVendorSelection();
     const model = vendorSelection()?.model ||
@@ -7139,7 +7186,8 @@ function renderModel() {
     const summary = $("model-picker").firstElementChild;
     summary.dataset.effort = selected?.efforts.length ? effortLabel(effort.value === "default"
       ? selected.defaultEffort ?? "default" : effort.value) : "";
-    summary.title = runtimeNames[runtime] + " / " + $("model-label").textContent;
+    summary.title = runtimeNames[runtime] + " / " + $("model-label").textContent +
+      (modes.fast ? " · Fast mode" : "") + (modes.ultracode ? " · Ultracode" : "");
     summary.setAttribute("aria-label", summary.title);
     renderContextUsage();
     renderModelPicker();
@@ -7208,6 +7256,15 @@ function renderBoot() {
   syncRuntimeProject();
   renderRunDefaults(settingsUi.locked("defaults") ? Object.fromEntries(new FormData($("defaults"))) : undefined);
   $("run-auto").placeholder = "Default (" + (data.defaults.autoContinue ?? "0") + ")";
+  if (!settingsUi.locked("notification-settings")) {
+    const form = $("notification-settings");
+    const { notifyApprovals, notifyFinishedRuns, approvalSound } = form.elements;
+    notifyApprovals.checked = data.defaults.notifyApprovals !== false;
+    notifyFinishedRuns.checked = data.defaults.notifyFinishedRuns !== false;
+    approvalSound.checked = data.defaults.approvalSound !== false;
+    approvalSound.disabled = !notifyApprovals.checked;
+    if (!data.native) form.querySelector("[data-save-status]").textContent = "Preview only · Save in the desktop app";
+  }
   if (!settingsUi.locked("composer-settings")) {
     const { enterToSend, duringRunMode, queueAfterRun } = $("composer-settings").elements;
     enterToSend.value = String(data.defaults.enterToSend);
@@ -7789,6 +7846,70 @@ const providerPresets = [
   ["OpenAI", "https://api.openai.com/v1"], ["Anthropic", "https://api.anthropic.com/v1"], ["DeepSeek", "https://api.deepseek.com"],
   ["OpenRouter", "https://openrouter.ai/api/v1"], ["Ollama", "http://localhost:11434/v1"], ["LM Studio", "http://localhost:1234/v1"],
 ];
+function validProviderUrl(value) {
+  if (value.length > 2000 || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  if (url.username || url.password || /[?#]/.test(url.href)) return false;
+  return url.protocol === "https:" || (url.protocol === "http:" &&
+    /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\])$/.test(url.hostname));
+}
+
+function providerModelPicker({ models, names }, input, apply) {
+  const panel = el("div", undefined, "provider-picker");
+  const search = el("input");
+  search.type = "search";
+  search.placeholder = "Search models";
+  search.setAttribute("aria-label", search.placeholder);
+  search.onkeydown = event => { if (event.key === "Enter") event.preventDefault(); };
+  const existing = new Set(input.value.split(/[\n,]+/).map(id => id.trim()).filter(Boolean));
+  const selected = new Set(existing);
+  const results = el("div", undefined, "provider-results");
+  const actions = el("div", undefined, "provider-presets");
+  const use = button("", () => {
+    input.value = [...existing].filter(id => selected.has(id)).concat(models.filter(id => !existing.has(id) && selected.has(id))).join("\n");
+    apply();
+  }, "primary");
+  function count() {
+    use.textContent = `Use ${selected.size} model${selected.size === 1 ? "" : "s"}`;
+  }
+  const rows = models.map(id => {
+    const row = el("label");
+    const text = el("span", id);
+    const name = names && Object.hasOwn(names, id) && names[id];
+    if (name && name !== id) text.append(el("small", name, "muted"));
+    const check = el("input");
+    check.type = "checkbox";
+    check.checked = existing.has(id);
+    check.onchange = () => {
+      if (check.checked) selected.add(id);
+      else selected.delete(id);
+      count();
+    };
+    row.append(text, check);
+    results.append(row);
+    return { row, check, id, match: text.textContent.toLowerCase() };
+  });
+  const empty = el("small", "No matching models.", "muted");
+  empty.hidden = true;
+  search.oninput = () => {
+    const query = search.value.trim().toLowerCase();
+    for (const { row, match } of rows) row.hidden = !match.includes(query);
+    empty.hidden = rows.some(({ row }) => !row.hidden);
+    results.scrollTop = 0;
+  };
+  function select(checked) {
+    for (const { row, check } of rows) {
+      if (checked && row.hidden) continue;
+      check.checked = checked;
+      check.onchange();
+    }
+  }
+  actions.append(button("Select all shown", () => select(true)), button("Clear", () => select(false)), use);
+  count();
+  panel.append(search, results, empty, actions);
+  return panel;
+}
+
 function providerDialog(item, options = {}) {
   const id = item?.id ?? "profile-" + crypto.randomUUID();
   // A catalog suggestion only fills in the form. Nothing is saved before the user does.
@@ -7798,7 +7919,7 @@ function providerDialog(item, options = {}) {
   const apiKey = field("API key", "key", "", { type: "password", placeholder: item?.hasKey ? "Saved in keyring" : "Optional for endpoints without authentication" });
   const models = field("Model IDs", "models", [...new Set([...(item?.models ?? []), ...(item?.disabledModels ?? []), ...(suggestion ? [suggestion.model] : [])])].join("\n"), { multiline: true, required: true, placeholder: "One model ID per line" });
   const inputs = [name, baseUrl, apiKey, models].map(wrap => wrap.lastElementChild);
-  const [nameInput, urlInput, , modelsInput] = inputs;
+  const [nameInput, urlInput, keyInput, modelsInput] = inputs;
   const test = field("Test the connection after saving", "testOnSave", options.testOnSave || !item, { type: "checkbox" });
   test.prepend(test.lastElementChild);
   if (options.onSaved) test.hidden = true;
@@ -7812,7 +7933,7 @@ function providerDialog(item, options = {}) {
       // Replace values from another preset, never a name the user typed.
       if (!nameInput.value.trim() || providerPresets.some(([preset]) => preset === nameInput.value)) nameInput.value = label;
       urlInput.value = url;
-      sync();
+      resetPicker();
       $("dialog-body").querySelector('[name="key"]').focus();
     }, "filter-chip")));
     endpoint.unshift(presets);
@@ -7824,8 +7945,50 @@ function providerDialog(item, options = {}) {
     clear.prepend(clear.lastElementChild);
     credentials.push(clear);
   }
+  const status = el("small", undefined, "muted");
+  status.setAttribute("role", "status");
+  const picker = el("div");
+  let pending;
+  function resetPicker() {
+    pending?.abort();
+    pending = undefined;
+    picker.replaceChildren();
+    status.textContent = "";
+    sync();
+  }
+  const fetchModels = button("Fetch models", async () => {
+    resetPicker();
+    pending = new AbortController();
+    const { signal } = pending;
+    fetchModels.disabled = true;
+    status.textContent = "Fetching models…";
+    try {
+      const clear = list.querySelector('[name="clearKey"]')?.checked;
+      const result = await request("/api/providers/models/discover", "POST", {
+        baseUrl: urlInput.value, id: item?.id, key: keyInput.value.trim() || (clear ? "" : undefined),
+      }, false, signal);
+      if (signal.aborted || !list.isConnected || !$("dialog").open) return;
+      if (!result.ok) throw new Error(result.error);
+      status.textContent = "";
+      picker.append(providerModelPicker(result, modelsInput, () => {
+        resetPicker();
+        modelsInput.focus();
+      }));
+      picker.querySelector("input").focus();
+    } catch (error) {
+      if (!signal.aborted) status.textContent = error.message;
+    } finally {
+      if (!signal.aborted) {
+        pending = undefined;
+        sync();
+      }
+    }
+  }, "provider-fetch");
+  const tools = el("div", undefined, "provider-presets");
+  tools.append(fetchModels, status);
+  for (const input of [urlInput, keyInput, modelsInput, ...credentials.slice(1)]) input.addEventListener("input", resetPicker);
   const steps = [["Endpoint", endpoint, () => nameInput.value.trim() && urlInput.validity.valid],
-    ["Credentials", credentials, () => urlInput.validity.valid && urlInput.value], ["Models", [models], () => modelsInput.value.trim()],
+    ["Credentials", credentials, () => urlInput.validity.valid && urlInput.value], ["Models", [tools, picker, models], () => modelsInput.value.trim()],
     ["Test and review", [review, test], () => nameInput.value.trim() && urlInput.validity.valid && modelsInput.value.trim()]];
   const list = el("ol", undefined, "provider-steps");
   list.append(...steps.map(([title, nodes], index) => {
@@ -7836,13 +7999,15 @@ function providerDialog(item, options = {}) {
     return step;
   }));
   function sync() {
+    fetchModels.disabled = Boolean(pending) || !validProviderUrl(urlInput.value);
     steps.forEach(([, , ready], index) => { list.children[index].dataset.state = ready() ? "done" : "open"; });
     const count = modelsInput.value.split("\n").filter(line => line.trim()).length;
     const host = URL.canParse(urlInput.value) ? new URL(urlInput.value).host : "";
     review.textContent = host && count ? `${nameInput.value.trim() || "This provider"} will use ${host} with ${count} model${count === 1 ? "" : "s"}.${!test.hidden && test.firstElementChild.checked ? " The connection is tested after saving, because the key is read from the keyring." : ""}`
       : "Enter an endpoint and at least one model ID.";
   }
-  list.oninput = sync;
+  list.oninput = event => { if (!picker.contains(event.target)) sync(); };
+  $("dialog").addEventListener("close", () => pending?.abort(), { once: true });
   sync();
   modal(item ? "Edit provider" : "Add provider", "Save provider", async (form) => {
     const { testOnSave, ...values } = Object.fromEntries(form);
@@ -8556,6 +8721,14 @@ async function refreshAgents() {
   renderAgents();
 }
 
+function setSecretVisibility(field, visible) {
+  const input = field.querySelector("input");
+  const toggle = field.querySelector("button");
+  input.type = visible ? "text" : "password";
+  toggle.setAttribute("aria-label", visible ? "Hide value" : "Show value");
+  toggle.replaceChildren(icon(visible ? "eye-off" : "eye"));
+}
+
 // Read values only at submission. Secret answers never enter the draft or transcript.
 function questionField(panel, question) {
   const label = el("label", question.question || question.header || question.id);
@@ -8583,8 +8756,26 @@ function questionField(panel, question) {
     panel.append(label);
     return () => [options[choice.value]?.label ?? input.value];
   }
-  label.append(input);
-  panel.append(label);
+  if (question.isSecret) {
+    const field = el("div", undefined, "secret-field");
+    input.id = "secret-" + crypto.randomUUID();
+    label.htmlFor = input.id;
+    const toggle = button("", () => {
+      const { selectionStart, selectionEnd, selectionDirection } = input;
+      setSecretVisibility(field, input.type === "password");
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+    }, "secret-toggle");
+    // A form can ask for several secrets, so each eye names its own.
+    label.id = input.id + "-label";
+    toggle.setAttribute("aria-describedby", label.id);
+    field.append(input, toggle);
+    setSecretVisibility(field, false);
+    panel.append(label, field);
+  } else {
+    label.append(input);
+    panel.append(label);
+  }
   return () => [input.value];
 }
 
@@ -8913,7 +9104,8 @@ function approve(data, view, expired, inInbox = false) {
     const returnToPrompt = !inInbox && controls.contains(document.activeElement);
     deciding.add(data.id);
     for (const copy of approvalPanels(view, data.id)) {
-      for (const control of copy.querySelectorAll(".row-actions button")) control.disabled = true;
+      for (const field of copy.querySelectorAll(".secret-field")) setSecretVisibility(field, false);
+      for (const control of copy.querySelectorAll(".row-actions button, .secret-toggle")) control.disabled = true;
     }
     try {
       if (!allow && instruction.value.trim()) payload.instruction = instruction.value.trim();
@@ -8939,7 +9131,7 @@ function approve(data, view, expired, inInbox = false) {
         for (const copy of approvalPanels(view, data.id)) {
           copy.querySelector(".approval-error").textContent = error.message;
           if (copy.querySelector(".approval-countdown")?.textContent === "Expired") continue;
-          for (const control of copy.querySelectorAll(".row-actions button")) control.disabled = false;
+          for (const control of copy.querySelectorAll(".row-actions button, .secret-toggle")) control.disabled = false;
         }
       }
     } finally {
@@ -8959,7 +9151,8 @@ function approve(data, view, expired, inInbox = false) {
     controls.append(allowRun);
   }
   if (valid) {
-    const accept = button(remember ? "Always allow" : input ? "Send answers" : urlMode ? "Confirm" :
+    // A secrets form (request_secret) keeps the answers in Penguin; other questions go to the agent.
+    const accept = button(remember ? "Always allow" : input ? (data.form === "secrets" ? "Save securely" : "Send answers") : urlMode ? "Confirm" :
       elicitation ? "Submit" : "Allow once", () => decide(true), "primary");
     accept.dataset.action = remember ? "always-allow" : "allow";
     controls.append(accept);
@@ -9287,8 +9480,9 @@ function permissionNote(preset) {
     }
   }
   if (runtime === "codex") {
-    if (preset === "custom") return "Codex uses its configured sandbox.";
-    return preset === "read-only" ? "Codex sandbox: read-only." : "Codex sandbox: workspace-write.";
+    // Custom resolves to its shell mode, which selects the same Codex profile.
+    return permissionShell(preset) === "read-only" ? "Codex sandbox: read-only. Commands see only the project."
+      : "Codex sandbox: workspace-write. Commands see and change only the project.";
   }
   if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
     return permissionNote(permissionShell(preset));
@@ -9420,14 +9614,15 @@ function renderSettingsDanger() {
   revoke.start.disabled = !trust?.trusted || !workspace || trust.canRevoke === false;
   describeDisabled(revoke.start, !workspace ? "Select a project folder first." : !trust?.trusted ? "This project is not trusted." : "This folder’s trust is managed outside the app.");
   zones[0][1].push(revoke.row);
-  const reset = settingsUi.danger("Reset settings to defaults", "Resets appearance, chat input, agent behavior and instructions. Providers, keys, integrations, projects and chats are kept.",
+  const reset = settingsUi.danger("Reset settings to defaults", "Resets appearance, chat input, desktop notifications, agent behavior and instructions. Providers, keys, integrations, projects and chats are kept.",
     "Reset settings", async () => {
       // Drop waiting autosaves and let sent ones finish, so none can write the old values back.
-      await Promise.all([renderAppearance.cancel(), agentForm.cancel(), composerForm.cancel(), manualForms.get("prompt-settings").settled()]);
+      await Promise.all([renderAppearance.cancel(), agentForm.cancel(), composerForm.cancel(), notificationForm.cancel(), manualForms.get("prompt-settings").settled()]);
       try {
         await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
         await renderAppearance.themes.reset();
         await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
+        await request("/api/preferences", "PUT", { kind: "notifications" });
         await saveRuntimeSettings("agent", { autonomy: 50, maxConcurrentDelegates: 4, communication: "adaptive", alwaysPlan: false, planComplex: true, clarifyEarly: true,
           implementAfterConfirmation: true, confirmApproach: true, promptMode: "standard", customInstructions: "", workflowInstructions: "" }, { quiet: true });
         // The instructions draft goes with the reset. Other pages are not reset and keep theirs.
@@ -9451,7 +9646,7 @@ $("copy-settings").onclick = async () => {
   const pick = (source, keys) => Object.fromEntries(keys.filter(key => source?.[key] !== undefined).map(key => [key, source[key]]));
   const data = {
     version, appearance,
-    defaults: pick(defaults, ["enterToSend", "duringRunMode", "queueAfterRun", "autoContinue"]),
+    defaults: pick(defaults, ["enterToSend", "duringRunMode", "queueAfterRun", "notifyApprovals", "notifyFinishedRuns", "approvalSound", "autoContinue"]),
     run: pick(preferences.defaults, ["model", "maxTurns", "permissionPreset"]),
     agent: pick(runtimeSettings?.agent, ["autonomy", "maxConcurrentDelegates", "communication", "alwaysPlan", "planComplex", "clarifyEarly", "implementAfterConfirmation", "confirmApproach", "promptMode"]),
     models: profiles().map(profile => ({ provider: profile.label, protocol: profile.protocol, models: profile.models })),
@@ -9503,6 +9698,8 @@ $("permission-picker").addEventListener("toggle", () => {
 
 function renderPermission() {
   const active = activePermissionPreset();
+  $("ultracode-note").textContent = "Claude plans and runs several agents for larger tasks. Uses your plan limits faster." +
+    (active === "read-only" ? " Ultracode stays off under Read Only." : "");
   const picker = $("permission-picker");
   picker.firstElementChild.setAttribute("aria-keyshortcuts", ariaShortcut("cycle"));
   const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
@@ -9569,6 +9766,10 @@ function switchRuntime(next) {
   closeMentions();
   const session = state.session;
   const reverting = session?.runtime === next;
+  if (!session || pendingHandoff()) {
+    const draft = vendorDrafts.get(vendorKey());
+    if (draft) vendorDrafts.set(vendorKey(), { model: draft.model, effort: draft.effort });
+  }
   if (!session) {
     if (next !== activeRuntime()) state.permissionConfirmedFullAccess = false;
     state.draftRuntime = next;
@@ -9654,20 +9855,27 @@ function saveModelSelection(session, selection, draftKey) {
   return modelSave;
 }
 
+function changeVendorSelection(resetEffort, mode) {
+  if (state.busy || state.operation || providerRuntime() || (sessionRuntime() && !state.session)) return;
+  const runtime = activeRuntime();
+  const key = vendorKey();
+  const session = state.session;
+  const model = $(runtime + "-model").value;
+  const next = { model, effort: resetEffort ? "default" : $(runtime + "-effort").value, ...vendorModes(model) };
+  if (mode) {
+    if (next[mode]) delete next[mode];
+    else next[mode] = true;
+  }
+  vendorDrafts.set(key, next);
+  renderModel();
+  if (session?.id && !pendingHandoff()) void saveModelSelection(session, { runtimeSelection: next }, key);
+}
+
 for (const select of document.querySelectorAll('.picker-state select[id$="-model"], .picker-state select[id$="-effort"]')) {
-  select.onchange = () => {
-    if (state.busy || state.operation || providerRuntime() || (sessionRuntime() && !state.session)) return;
-    const runtime = activeRuntime();
-    const key = vendorKey();
-    const session = state.session;
-    const next = {
-      model: $(runtime + "-model").value,
-      effort: select.id === runtime + "-model" ? "default" : $(runtime + "-effort").value,
-    };
-    vendorDrafts.set(key, next);
-    renderModel();
-    if (session?.id && !pendingHandoff()) void saveModelSelection(session, { runtimeSelection: next }, key);
-  };
+  select.onchange = () => changeVendorSelection(select.id.endsWith("-model"));
+}
+for (const mode of ["fast", "ultracode"]) {
+  $("picker-" + mode).onclick = () => changeVendorSelection(false, mode);
 }
 
 // Only committed messages enter conversationTurns. Pending sends and failures
@@ -9754,6 +9962,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       return notice(error.message);
     } finally { owner.readingSkills = false; }
   }
+  // A retry or queued send can bypass the picker after a reload.
+  const savedVendor = !providerRuntime() && vendorSelection();
+  if ((savedVendor?.fast || savedVendor?.ultracode) && (!catalog()?.models || catalog().loading))
+    await loadRuntimeModels();
   if (permissionSave) await permissionSave;
   await modelSave;
   await effort.savePromise;
@@ -9809,9 +10021,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     ...(automatic ? { "auto-continue": automatic } : {}),
   } : {};
   const requestId = crypto.randomUUID();
+  const selectionKey = vendorKey();
   const selection = !providerRuntime() && vendorSelection();
   let runtimeSelection = selection ? {
-    ...selection, effort: vendorModels().length ? $(runtime + "-effort").value : selection.effort,
+    model: selection.model, ...vendorModes(selection.model, selection), effort: vendorModels().length ? $(runtime + "-effort").value : selection.effort,
   } : undefined;
   if (handoff && !providerRuntime() && !selection)
     runtimeSelection = { model: $(runtime + "-model").value, effort: $(runtime + "-effort").value };
@@ -10481,6 +10694,12 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         toolCalls.get(data.toolCallId)?.documentResult(type === "artifact"
           ? { artifactId: data.artifact.id, title: data.artifact.title, action: data.action }
           : { draftId: data.draft.id, title: data.draft.title });
+      } else if (type === "log") {
+        // Agent runtimes explain here why a mode is off or what they wait for.
+        if (info.session === "vendor" && typeof data === "string") {
+          view.info = data;
+          if (visible()) renderRunNote();
+        }
       } else if (type === "turn_progress") {
         view.turn = data.turn;
         if (visible()) renderRunNote();
@@ -10595,6 +10814,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     if (visible()) { state.run = null; state.steer = false; }
     const previewReasoning = reasoningState([...preview?.querySelectorAll(".reasoning") ?? []].at(-1));
     if (handoff) {
+      vendorDrafts.delete(selectionKey);
       handoffs.delete(previous.id);
       if (visible() && !sent) state.catalog = handoff.originalCatalog;
     }
@@ -11227,6 +11447,15 @@ manualForms.set("defaults", settingsUi.manual("defaults", {
   restore: () => renderRunDefaults(),
   save: () => saveRunDefaults(Object.fromEntries(new FormData($("defaults")))),
 }));
+$("notification-settings").elements.notifyApprovals.onchange = event => {
+  $("notification-settings").elements.approvalSound.disabled = !event.target.checked;
+};
+const notificationForm = settingsUi.autosave("notification-settings", async explicit => {
+  const { notifyApprovals, notifyFinishedRuns, approvalSound } = $("notification-settings").elements;
+  await save({ kind: "notifications", notifyApprovals: notifyApprovals.checked,
+    notifyFinishedRuns: notifyFinishedRuns.checked, approvalSound: approvalSound.checked });
+  if (explicit) notice("Desktop notification settings saved.", "success");
+});
 const composerForm = settingsUi.autosave("composer-settings", async explicit => {
   const { enterToSend, duringRunMode, queueAfterRun } = $("composer-settings").elements;
   await save({ kind: "composer", enterToSend: enterToSend.value, duringRunMode: duringRunMode.value, queueAfterRun: String(queueAfterRun.checked) });

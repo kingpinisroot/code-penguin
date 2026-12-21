@@ -34,6 +34,11 @@ export interface ToolContext {
    * to omit denied files and directories from their results.
    */
   isPathDenied?: (absolutePath: string) => boolean;
+  /**
+   * Set by the desktop host when the user entered secrets for this chat (request_secret):
+   * the environment for one bash command that names them. Unknown names throw.
+   */
+  secretEnvironment?: (names: readonly string[]) => Record<string, string>;
 }
 
 export const TOOL_REGISTRY: Map<string, ToolSpec> = new Map();

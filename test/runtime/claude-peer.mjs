@@ -17,6 +17,7 @@ const usage = { input_tokens: 10, cache_read_input_tokens: 4, cache_creation_inp
 const result = (extra) => send({ type: "result", subtype: "success", is_error: false, session_id: sessionId, stop_reason: "end_turn",
   usage, modelUsage: { "fixture-claude": { contextWindow: 200000 } }, ...extra });
 let waiting = false;
+let initialized = 0;
 const pending = new Map();
 
 function stream(event) { send({ type: "stream_event", event, ...base }); }
@@ -42,9 +43,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (process.cwd().endsWith("unsigned")) {
         send({ type: "control_response", response: { subtype: "error", request_id: frame.request_id, error: "Not logged in. Run claude auth login" } });
       } else {
-        send({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: { models: [
+        send({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: {
+          // The credit check ends after the first answer, as in the real CLI.
+          ...(process.cwd().endsWith("credits") ? initialized++ ? { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" }
+            : { fast_mode_state: "on" } : {}), models: [
           { value: "default", resolvedModel: "fixture-opus", displayName: "Default (recommended)", supportedEffortLevels: ["low", "high"] },
-          { value: "opus", resolvedModel: "fixture-opus", displayName: "Fixture Opus", supportedEffortLevels: ["low", "high"] },
+          { value: "opus", resolvedModel: "fixture-opus", displayName: "Fixture Opus", supportedEffortLevels: ["low", "high"], supportsFastMode: true },
           { value: "haiku", resolvedModel: "fixture-haiku", displayName: "Fixture Haiku" },
         ], account: { email: "private@example.test" } } } });
       }
@@ -104,6 +108,31 @@ async function turn(prompt) {
     send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t-nested", content: "nested" }] },
       session_id: sessionId, parent_tool_use_id: "t-sub" });
     send({ type: "control_request", request_id: "unknown", request: { subtype: "mystery" } });
+  }
+  if (prompt === "workflow" || prompt === "workflow-quiet") {
+    // As Claude Code 2.1.353 reports it: the turn ends while the workflow runs, its outcome starts another turn.
+    const task = { task_id: "w1", tool_use_id: "t-flow" };
+    send({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "w1", task_type: "local_workflow" },
+      { task_id: "b1", task_type: "local_bash" }] });
+    send({ type: "system", subtype: "task_started", ...task, task_type: "local_workflow", workflow_name: "review-all", description: "Review every file" });
+    result({ result: "answer" });
+    setTimeout(() => {
+      send({ type: "system", subtype: "task_progress", ...task, description: "Review: a.txt" });
+      send({ type: "system", subtype: "task_progress", ...task, description: "Review: a.txt" });
+      send({ type: "control_request", request_id: "p-agent", request: { subtype: "can_use_tool", tool_name: "Write",
+        input: { file_path: "/etc/passwd" }, agent_id: "agent-1" } });
+      pending.set("p-agent", (reply) => {
+        appendFileSync("decisions.jsonl", JSON.stringify([reply.response?.behavior]) + "\n");
+        send({ type: "system", subtype: "task_notification", ...task, status: "completed", summary: "2 agents finished" });
+        // A shell command that keeps running, such as a dev server, does not hold the turn.
+        send({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash" }] });
+        if (prompt === "workflow-quiet") return;
+        send({ type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, model: "fixture-claude" });
+        send({ type: "assistant", message: { id: "m9", content: [{ type: "text", text: "All reviewed." }] }, ...base });
+        result({ result: "All reviewed." });
+      });
+    }, 30);
+    return;
   }
   if (prompt === "helper") {
     send({ type: "assistant", message: { id: "m3", content: [

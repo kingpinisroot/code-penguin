@@ -952,7 +952,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (method === "account/read") emit({ id, result: { account: { type: "chatgpt" } } });
   else if (method === "model/list") emit({ id, result: { data: [{ model: "fixture-codex", displayName: "Fixture", isDefault: true,
     supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
-  else if (method === "thread/start") emit({ id, result: { thread: { id: threadId }, model: "fixture-codex", sandbox: { type: "workspaceWrite" } } });
+  else if (method === "thread/start") emit({ id, result: { thread: { id: threadId }, model: "fixture-codex", sandbox: { type: "workspaceWrite" },
+    ...(params.permissions ? { activePermissionProfile: { id: params.permissions }, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots } : {}) } });
   else if (method === "turn/start") {
     emit({ id, result: { turn: { id: "turn-1" } } });
     emit({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });

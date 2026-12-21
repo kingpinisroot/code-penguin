@@ -634,6 +634,12 @@ else {
           const sandbox = field(update.sandbox);
           if (!["", "off", "read-only", "workspace-write"].includes(sandbox)) throw new Error("Choose a supported shell isolation mode.");
           next.defaults = { ...next.defaults, sandbox };
+        } else if (update.kind === "notifications") {
+          const { notifyApprovals, notifyFinishedRuns, approvalSound } = update;
+          if (![notifyApprovals, notifyFinishedRuns, approvalSound].every((value) => typeof value === "boolean")) {
+            throw new Error("Choose on or off for each desktop notification.");
+          }
+          next.defaults = { ...next.defaults, notifyApprovals, notifyFinishedRuns, approvalSound };
         } else if (update.kind === "composer") {
           if (!["true", "false"].includes(update.enterToSend)) throw new Error("Choose a send shortcut.");
           const patch = { enterToSend: update.enterToSend === "true" };
@@ -896,7 +902,7 @@ else {
     const notifyRun = (note) => {
       if (!Notification.isSupported() || window.isDestroyed() || window.isFocused()) return;
       const item = new Notification({ title: String(note.title ?? "Code Penguin").slice(0, 120),
-        body: String(note.body ?? "").slice(0, 240), silent: note.kind !== "approval" });
+        body: String(note.body ?? "").slice(0, 240), silent: note.silent });
       // Keep a reference until the notification is gone, or a click may never arrive.
       shownNotifications.add(item);
       const forget = () => shownNotifications.delete(item);

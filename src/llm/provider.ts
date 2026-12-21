@@ -27,6 +27,8 @@ export interface ProviderToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** Opaque token some APIs (Gemini) require back with the call during the same task. In memory only, never saved. */
+  signature?: string;
 }
 
 /**
