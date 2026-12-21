@@ -1414,7 +1414,9 @@ test("one saved chat hands off from legacy Codex to Penguin to Antigravity and r
     assert.equal(handoff.acp, true);
     assert.equal(handoff.input.length, 3);
     assert.match(handoff.input[1].text, /^User preferences from Code Penguin settings\.[\s\S]*Autonomy 50\/100/);
-    assert.deepEqual(handoff.input[2], { type: "text", text: ORCHESTRATOR_HINT });
+    // The hints for Penguin's shell and secrets follow where the sandbox is available.
+    assert.equal(handoff.input[2].type, "text");
+    assert.ok(handoff.input[2].text.startsWith(ORCHESTRATOR_HINT));
     assert.match(handoff.input[0].text, /keep the original title/);
     assert.match(handoff.input[0].text, /--- User message ---[\s\S]*Answer in the same turn/);
     assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".message.assistant header use"), node => node.getAttribute("href"))'),
@@ -5410,6 +5412,36 @@ test("Settings starts on Overview and deep links, modified scope, copy actions a
   await until('q("#settings-index").textContent === "Start"');
   assert.ok(await evaluate(`q("#settings-overview .overview-board") &&
     [...q("#settings-overview").querySelectorAll(".overview-card")].length >= 3`), "overview cards");
+
+  // Attention is a block above the cards, and a status carries an icon and words, not only colour.
+  const attention = await evaluate(`(() => {
+    const block = q("#settings-overview .overview-attention"), board = q("#settings-overview .overview-board");
+    if (!block || !board) return null;
+    return { before: (block.compareDocumentPosition(board) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+      above: block.getBoundingClientRect().bottom <= board.getBoundingClientRect().top,
+      heading: block.querySelector("h2")?.textContent, rows: [...block.querySelectorAll("button")].map(node => node.textContent.trim()) };
+  })()`);
+  assert.ok(attention?.before && attention.above, "the attention block sits before the cards: " + JSON.stringify(attention));
+  assert.match(attention.heading, /Needs attention/);
+  assert.ok(attention.rows.length >= 1, "attention names the problem: " + JSON.stringify(attention.rows));
+  const status = await evaluate(`(() => {
+    const card = q('#settings-overview .overview-card[data-status="attention"]');
+    const strong = card?.querySelector("strong");
+    return { status: card?.dataset.status, icon: strong?.querySelector("svg use")?.getAttribute("href"),
+      hidden: strong?.querySelector("svg")?.getAttribute("aria-hidden"), text: card?.textContent ?? "" };
+  })()`);
+  assert.equal(status.status, "attention");
+  assert.equal(status.icon, "#i-warning");
+  assert.equal(status.hidden, "true");
+  assert.match(status.text, /Not set/);
+
+  // A redraw keeps the keyboard on the same card instead of dropping it on the body.
+  await evaluate('q("#settings-overview .overview-card").focus()');
+  const focusedKey = await evaluate('document.activeElement.dataset.focusKey');
+  assert.ok(focusedKey, "the card is focusable and keyed");
+  await evaluate('q("[data-settings=overview]").click()');
+  await until(`document.activeElement?.dataset?.focusKey === ${JSON.stringify(focusedKey)} && document.activeElement.closest("#settings-overview")`);
+
   assert.deepEqual(await evaluate(`[...document.querySelectorAll("#settings-categories [role=group] .settings-group")].map(node => node.textContent)`),
     ["General", "Intelligence", "Extensions", "Workspace", "System"]);
 
@@ -5475,6 +5507,16 @@ test("Settings starts on Overview and deep links, modified scope, copy actions a
   assert.match(await evaluate('q("#setting-popover").textContent'), /Global scope/);
   assert.deepEqual(await evaluate(`[...q("#setting-popover").querySelectorAll(".provenance-chain li")].map(node => node.textContent)`),
     ["Built-in default", "Configuration file", "Your profile"]);
+
+  // Overview fits a narrow window without sideways scrolling.
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q("[data-settings=overview]").click()');
+  await until('q("#settings-overview .overview-board") && q(".settings-detail").checkVisibility()');
+  assert.deepEqual(await evaluate(`[q(".settings-detail"), q("#settings-overview"), q("#settings-overview .overview-board"),
+    q("#settings-overview .overview-attention")].filter(node => node.scrollWidth > node.clientWidth + 1)
+      .map(node => [node.id || node.className, node.scrollWidth, node.clientWidth])`), []);
+  assert.equal(await evaluate('getComputedStyle(q("#settings-overview .overview-board")).gridTemplateColumns.split(" ").length'), 1,
+    "the cards stack into one column");
 });
 
 test("Settings regressions: search icons stay apart, theme previews are styled, project instructions fill their row and autonomy saves", threadBrowser, async t => {
@@ -9345,6 +9387,27 @@ test("a model can be removed from its card menu, and a provider keeps its last o
   });
   await evaluate('q("[data-view=settings]").click()');
   await until('q(\'.model-card[data-model="beta"]\')');
+  await evaluate('q("[data-settings=models]").click()');
+  await until('!q("[data-settings-panel=models]").hidden && q(\'.model-card[data-model="beta"] [aria-haspopup]\').getBoundingClientRect().width > 0');
+  // Icon-only buttons centre the glyph in the same 34px box, and a hidden one stays hidden.
+  const iconBox = await evaluate(`(() => {
+    const control = q('.model-card[data-model="beta"] [aria-haspopup]'), svg = control.querySelector("svg");
+    const box = control.getBoundingClientRect(), glyph = svg.getBoundingClientRect();
+    const hidden = document.createElement("button");
+    hidden.className = "icon"; hidden.hidden = true;
+    hidden.append(document.createElementNS("http://www.w3.org/2000/svg", "svg"));
+    document.body.append(hidden);
+    const result = { dx: Math.abs((box.left + box.right - glyph.left - glyph.right) / 2),
+      dy: Math.abs((box.top + box.bottom - glyph.top - glyph.bottom) / 2),
+      width: box.width, height: box.height,
+      hidden: getComputedStyle(hidden).display === "none" && hidden.getClientRects().length === 0 };
+    hidden.remove();
+    return result;
+  })()`);
+  assert.ok(iconBox.dx <= 1 && iconBox.dy <= 1, "the icon is centred in its button: " + JSON.stringify(iconBox));
+  assert.equal(iconBox.width, 34);
+  assert.ok(iconBox.height >= 34);
+  assert.equal(iconBox.hidden, true);
   const menu = model => evaluate(`q('.model-card[data-model="${model}"] [aria-haspopup]').click()`);
   const remove = '[...document.querySelectorAll(".popover-action")].find(item => item.textContent === "Remove model…")';
   await menu("beta");
@@ -9533,4 +9596,326 @@ test("hook editor defaults to project scope and separates file hooks from deskto
   const settings = JSON.parse(await readFile(join(workspace, ".penguin/settings.json"), "utf8"));
   assert.deepEqual(settings.hooks.map(hook => hook.command), ["true"]);
   assert.ok(await evaluate('q("#hooks-list [data-hook-scope=config]") && !q("#hooks-list [data-hook-scope=global]")'));
+});
+
+test("Add provider fetches and filters models while preserving manual IDs", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, create => create("Models"), {
+    get: () => ({}), keyStorage: () => false, key: async () => undefined, save: async () => {},
+  });
+  await evaluate('q("[data-view=settings]").click()');
+  await until('q("#add-provider")');
+  await evaluate('q("#add-provider").click()');
+  await until('q("#dialog").open && q(".provider-fetch")');
+  assert.equal(await evaluate('q(".provider-fetch").disabled'), true);
+  await evaluate(`
+    window.originalFetch = window.fetch;
+    window.fetch = (url, opts) => url === "/api/providers/models/discover"
+      ? Response.json({ ok: true, models: ["alpha", "beta", "gamma", "delta"], names: { gamma: "Gemini" } })
+      : originalFetch(url, opts);
+    q("#dialog [name=models]").value = "manual\\nalpha\\nbeta";
+    q("#dialog [name=baseUrl]").value = "https://example.org/v1";
+    q("#dialog [name=baseUrl]").dispatchEvent(new Event("input", { bubbles: true }));
+    q(".provider-fetch").click();
+  `);
+  await until('q(".provider-picker input[type=search]")');
+  assert.equal(await evaluate('q(".provider-results input").checked'), true);
+  assert.ok(await evaluate('q(".provider-results input").getBoundingClientRect().left > q(".provider-results span").getBoundingClientRect().right'));
+  await evaluate(`
+    q(".provider-results input").click();
+    const search = q(".provider-picker input[type=search]");
+    search.value = "gemini";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  `);
+  assert.equal(await evaluate('document.querySelectorAll(".provider-results label:not([hidden])").length'), 1);
+  await evaluate('q(".provider-picker button").click()');
+  assert.equal(await evaluate('q(".provider-picker button:last-child").textContent'), "Use 3 models");
+  await evaluate('q(".provider-picker button:last-child").click()');
+  assert.equal(await evaluate('q("#dialog [name=models]").value'), "manual\nbeta\ngamma");
+});
+
+test("a short user message keeps a bubble the size of its text", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Short reply");
+    await appendSessionEvent(chat, { type: "user", role: "user", content: "joo" });
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "Done." });
+  });
+  await evaluate('q(".session").click()');
+  await until('[...document.querySelectorAll(".message.user .message-actions")].at(-1)?.offsetWidth > 0');
+  const box = await evaluate(`(() => {
+    const message = [...document.querySelectorAll(".message.user")].at(-1);
+    const bubble = message.querySelector(".chat-text, .markdown").getBoundingClientRect();
+    const actions = message.querySelector(".message-actions").getBoundingClientRect();
+    return { bubble: bubble.width, right: Math.round(bubble.right - actions.right), actions: actions.width };
+  })()`);
+  assert.ok(box.bubble < 80 && box.bubble < box.actions, JSON.stringify(box));
+  assert.ok(Math.abs(box.right) <= 6, "the bubble stays right-aligned with its actions: " + JSON.stringify(box));
+});
+
+test("a blank model reply says so and can be regenerated", threadBrowser, async t => {
+  const { evaluate, until } = await threadPage(t, async create => {
+    const chat = await create("Open the page");
+    await appendSessionEvent(chat, { type: "assistant", role: "assistant", content: "" });
+    await appendSessionEvent(chat, { type: "meta", runtimeState: "completed" });
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".turn-notice[data-state=empty]")?.offsetHeight > 0');
+  assert.match(await evaluate('q(".turn-notice[data-state=empty]").innerText'), /sent no answer and no tool call/);
+  assert.equal(await evaluate('Boolean(q(".assistant-response [data-run-action=regenerate], .assistant-response .message-actions button"))'), true);
+});
+
+test("composer vendor modes follow model capabilities and persist across reload", threadBrowser, async t => {
+  const { evaluate, until, reload, send } = await threadPage(t, async create => {
+    const chat = await create("Review the release");
+    await appendSessionEvent(chat, { type: "meta", runtimeLink: { runtime: "claude", threadId: "fixture" },
+      chatSettings: { permissionPreset: "read-only", runtimeSelection: { model: "opus", effort: "default" } } });
+  }, undefined, `
+    const original = window.fetch;
+    window.saves = 0;
+    window.fetch = async (path, options) => {
+      if (path === "/api/runtimes") {
+        const data = await (await original(path, options)).json();
+        for (const descriptor of data.descriptors) descriptor.installed = true;
+        return Response.json(data);
+      }
+      if (path.startsWith("/api/runtimes/claude/models")) return Response.json({ models: [
+        { id: "opus", name: "Claude Opus", efforts: ["low", "medium", "high"], ultracode: true,
+          fast: { note: "Billed as usage credits, not covered by your Claude plan.", unavailable: window.blocked } },
+        { id: "sonnet", name: "Claude Sonnet", efforts: ["high"] }
+      ] });
+      if (path.startsWith("/api/runtimes/codex/models")) return Response.json({ models: [
+        { id: "gpt", name: "GPT", defaultModel: true, efforts: ["high"], fast: {} }
+      ] });
+      if (path === "/api/run") {
+        window.submission = JSON.parse(options.body);
+        return Response.json({ error: "Fixture stopped" }, { status: 400 });
+      }
+      const response = await original(path, options);
+      if (path.endsWith("/model-selection") && response.ok) saves++;
+      return response;
+    };
+  `);
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: 850, deviceScaleFactor: 1, mobile: false });
+  await evaluate('q(".session").click()');
+  await until('q("#runtime").value === "claude"');
+  await evaluate('q("#model-picker").open = true');
+  await until('q("#picker-fast").offsetWidth > 0');
+  assert.match(await evaluate('q("#fast-note").innerText'), /usage credits/);
+  assert.match(await evaluate('q("#ultracode-note").innerText'), /stays off under Read Only/);
+  assert.equal(await evaluate('q(".picker-mode [aria-checked=true]")'), null);
+  await evaluate(`q("#picker-fast").click(); q("#picker-ultracode").click(); q('[data-effort="high"].effort-row').click()`);
+  await until("saves === 3");
+  await reload('q(".session")');
+  await evaluate('if (q("#runtime").value !== "claude") q(".session").click()');
+  await until('q("#model-picker summary").ariaLabel?.includes("Fast mode · Ultracode")');
+  await evaluate('q("#model-picker").open = true');
+  await until('q("#picker-fast").offsetWidth && q("#picker-fast").ariaChecked === "true"');
+  assert.equal(await evaluate('q("#picker-ultracode").ariaChecked'), "true");
+  assert.ok(await evaluate(`["#permission-picker", "#model-picker", "#send"].every(selector => {
+    const rect = q(selector).getBoundingClientRect();
+    const row = q(".composer-controls").getBoundingClientRect();
+    return rect.top <= row.top + row.height / 2 && rect.bottom >= row.top + row.height / 2 && rect.right <= row.right;
+  })`));
+  const submit = async () => {
+    await evaluate(`q("#model-picker").open = false; q("#prompt").value = "Review";
+      q("#prompt").dispatchEvent(new Event("input")); window.submission = null`);
+    await until('!q("#send").disabled');
+    await evaluate('q("#send").click()');
+    await until("window.submission");
+    return evaluate("submission.runtimeSelection");
+  };
+  assert.deepEqual(await submit(), { model: "opus", effort: "high", fast: true, ultracode: true });
+  await until('!q("#runtime").disabled');
+  await reload('q(".session")');
+  await evaluate('window.blocked = "Account limit reached"; if (q("#runtime").value !== "claude") q(".session").click()');
+  await until('q("#model-picker summary").ariaLabel?.includes("Fast mode · Ultracode")');
+  assert.deepEqual(await submit(), { model: "opus", effort: "high", ultracode: true });
+  await until('!q("#runtime").disabled');
+  await evaluate('q("#model-picker").open = true');
+  await until('q("#picker-fast").disabled && q("#fast-note").innerText.includes("Account limit reached")');
+  assert.deepEqual(await submit(), { model: "opus", effort: "high", ultracode: true });
+  await until('!q("#runtime").disabled');
+  await evaluate('q("#model-picker").open = true');
+  await until('q(\'[data-model="sonnet"]\')?.disabled === false');
+  await evaluate('q(\'[data-model="sonnet"]\').click()');
+  assert.ok(await evaluate('!q("#picker-fast").offsetWidth && !q("#picker-ultracode").offsetWidth'));
+  await evaluate('q(\'.runtime-tab[data-runtime="codex"]\').click()');
+  await until('q("#codex-model").value === "gpt"');
+  assert.ok(await evaluate('q("#picker-fast").offsetWidth && q("#picker-fast").ariaChecked === "false" && !q("#picker-ultracode").offsetWidth'));
+});
+
+test("secret answers stay masked in place and leave no copy after a decision", threadBrowser, async t => {
+  const { evaluate, until, send } = await threadPage(t, create => create("Secrets"), {
+    get: () => ({ defaults: { enterToSend: true, duringRunMode: "queue", queueAfterRun: true } }),
+    key: async () => undefined, keyStorage: () => false, save: async () => {},
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".session-row[aria-current]")');
+  await evaluate(`const original = window.fetch;
+    window.requests = []; window.run = null; window.logs = [];
+    for (const level of ["log", "warn", "error"]) {
+      const write = console[level];
+      console[level] = (...args) => { logs.push(args.map(String).join(" ")); write(...args); };
+    }
+    window.stored = storage => Object.keys(storage).map(key => key + "=" + storage.getItem(key));
+    window.secretTraces = value => ({
+      html: document.documentElement.outerHTML.includes(value),
+      attributes: [...document.querySelectorAll("*")].flatMap(node =>
+        [...node.attributes].map(attribute => node.localName + "[" + attribute.name + "]=" + attribute.value))
+        .filter(text => text.includes(value)),
+      local: stored(localStorage).filter(text => text.includes(value)),
+      session: stored(sessionStorage).filter(text => text.includes(value)),
+      logs: logs.filter(text => text.includes(value)),
+      draft: q("#prompt").value.includes(value),
+    });
+    window.emit = (type, data) => run.emit(type, data);
+    window.fetch = (path, options) => {
+      if (path === "/api/run") return new Response(new ReadableStream({ start(controller) {
+        const write = (type, data) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, data, at: Date.now() }) + "\\n"));
+        const body = JSON.parse(options.body);
+        run = { emit: write, close: () => controller.close() };
+        write("started", { id: "secret-run", kind: "chat", sessionId: body.session, projectId: body.projectId, guidance: { mode: "queued" } });
+        write("session", body.session);
+        write("steer_ready", {});
+      } }));
+      if (path === "/api/approval") {
+        const body = JSON.parse(options.body);
+        requests.push(body);
+        return new Promise(resolve => { window.releaseApproval = () => resolve(Response.json({ decided: true })); });
+      }
+      return original(path, options);
+    };
+    q("#prompt").value = "Ask for a secret";
+    q("#prompt").dispatchEvent(new Event("input"));`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('Boolean(window.run)');
+
+  const form = id => `#approval form[data-request-id="${id}"]`;
+  const secret = "fixture-secret-value-42";
+  const ask = id => evaluate(`emit("approval", { id: ${JSON.stringify(id)}, kind: "input", form: "secrets", tool: "Secrets for this chat",
+    args: { questions: [{ id: "TOKEN", header: "TOKEN", isSecret: true, question: "API token" }] } })`);
+  await ask("secret-1");
+  await until(`q('${form("secret-1")} .secret-field input')`);
+  await evaluate(`window.submits = 0; q('${form("secret-1")}').addEventListener("submit", () => submits++);`);
+  assert.deepEqual(await evaluate(`(() => {
+    const panel = q('${form("secret-1")}');
+    const input = panel.querySelector(".secret-field input"), toggle = panel.querySelector(".secret-toggle");
+    return { type: input.type, value: input.value, label: toggle.getAttribute("aria-label"), toggleType: toggle.type,
+      labelledBy: input.labels[0]?.textContent ?? "", toggleInLabel: Boolean(input.labels[0]?.querySelector("button")),
+      requests: requests.length };
+  })()`), { type: "password", value: "", label: "Show value", toggleType: "button", labelledBy: "API token",
+    toggleInLabel: false, requests: 0 });
+
+  // The eye keeps the value, the focus and the selection, and the value stays out of the DOM.
+  await evaluate(`(() => {
+    const input = q('${form("secret-1")} .secret-field input');
+    input.focus(); input.value = ${JSON.stringify(secret)}; input.setSelectionRange(2, 5, "backward");
+    q('${form("secret-1")} .secret-toggle').click();
+  })()`);
+  const shown = await evaluate(`(() => {
+    const panel = q('${form("secret-1")}'), input = panel.querySelector(".secret-field input");
+    return { type: input.type, value: input.value, label: panel.querySelector(".secret-toggle").getAttribute("aria-label"),
+      focused: document.activeElement === input, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+      traces: secretTraces(${JSON.stringify(secret)}), requests: requests.length };
+  })()`);
+  assert.equal(shown.type, "text");
+  assert.equal(shown.value, secret);
+  assert.equal(shown.label, "Hide value");
+  assert.equal(shown.focused, true);
+  assert.deepEqual(shown.selection, [2, 5, "backward"]);
+  assert.deepEqual(shown.traces, { html: false, attributes: [], local: [], session: [], logs: [], draft: false });
+  assert.equal(shown.requests, 0);
+
+  // Enter, Space and the card's D and A shortcuts on the eye never send a decision.
+  const press = async (key, code, windowsVirtualKeyCode, text) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, ...(text ? { text } : {}) });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+  const toggleState = () => evaluate(`(() => {
+    const panel = q('${form("secret-1")}'), input = panel.querySelector(".secret-field input");
+    return { type: input.type, value: input.value, label: panel.querySelector(".secret-toggle").getAttribute("aria-label"), requests: requests.length };
+  })()`);
+  await evaluate(`q('${form("secret-1")} .secret-toggle').focus()`);
+  await press("Enter", "Enter", 13, "\r");
+  assert.deepEqual(await toggleState(), { type: "password", value: secret, label: "Show value", requests: 0 });
+  await evaluate(`q('${form("secret-1")} .secret-toggle').focus()`);
+  await press(" ", "Space", 32, " ");
+  assert.deepEqual(await toggleState(), { type: "text", value: secret, label: "Hide value", requests: 0 });
+  await evaluate(`q('${form("secret-1")} .secret-toggle').focus()`);
+  await press("d", "KeyD", 68, "d");
+  await press("a", "KeyA", 65, "a");
+  assert.deepEqual(await toggleState(), { type: "text", value: secret, label: "Hide value", requests: 0 });
+  assert.equal(await evaluate("submits"), 0, "the eye never submits the form");
+
+  // Submit masks at once; the answer goes in the request and nowhere else.
+  await evaluate(`q('${form("secret-1")} .primary').click()`);
+  await until("requests.length === 1");
+  const pending = await evaluate(`(() => {
+    const panel = q('${form("secret-1")}');
+    return { type: panel.querySelector(".secret-field input").type,
+      label: panel.querySelector(".secret-toggle").getAttribute("aria-label"),
+      toggleDisabled: panel.querySelector(".secret-toggle").disabled,
+      actionsDisabled: [...panel.querySelectorAll(".row-actions button")].every(node => node.disabled),
+      answers: requests[0].answers };
+  })()`);
+  assert.equal(pending.type, "password");
+  assert.equal(pending.label, "Show value");
+  assert.equal(pending.toggleDisabled, true);
+  assert.equal(pending.actionsDisabled, true);
+  assert.deepEqual(pending.answers, { TOKEN: [secret] });
+  await evaluate("releaseApproval()");
+  await until(`q('${form("secret-1")}').hidden`);
+  assert.deepEqual(await evaluate(`(() => {
+    const panel = q('${form("secret-1")}'), input = panel.querySelector(".secret-field input");
+    return { value: input.value, type: input.type, traces: secretTraces(${JSON.stringify(secret)}) };
+  })()`), { value: "", type: "password", traces: { html: false, attributes: [], local: [], session: [], logs: [], draft: false } });
+
+  // A decline masks too and sends no answer.
+  const declined = secret + "-declined";
+  await ask("secret-2");
+  await until(`q('${form("secret-2")} .secret-field input')`);
+  await evaluate(`(() => {
+    const panel = q('${form("secret-2")}'), input = panel.querySelector(".secret-field input");
+    input.focus(); input.value = ${JSON.stringify(declined)};
+    panel.querySelector(".secret-toggle").click();
+    panel.querySelector('[data-action="deny"]').click();
+  })()`);
+  await until("requests.length === 2");
+  assert.deepEqual(await evaluate(`(() => {
+    const panel = q('${form("secret-2")}');
+    return { type: panel.querySelector(".secret-field input").type,
+      toggleDisabled: panel.querySelector(".secret-toggle").disabled, answers: "answers" in requests[1] };
+  })()`), { type: "password", toggleDisabled: true, answers: false });
+  await evaluate("releaseApproval()");
+  await until(`q('${form("secret-2")}').hidden`);
+  assert.deepEqual(await evaluate(`(() => {
+    const input = q('${form("secret-2")} .secret-field input');
+    return { value: input.value, traces: secretTraces(${JSON.stringify(declined)}) };
+  })()`), { value: "", traces: { html: false, attributes: [], local: [], session: [], logs: [], draft: false } });
+
+  // The auto-deny countdown empties and re-masks a visible value and closes the form.
+  const expiring = "fixture-expiring-secret";
+  await evaluate(`emit("approval", { id: "secret-3", kind: "input", form: "secrets", tool: "Secrets for this chat",
+    expiresAt: Date.now() + 60000, args: { questions: [{ id: "TOKEN", header: "TOKEN", isSecret: true, question: "API token" }] } })`);
+  await until(`q('${form("secret-3")} .secret-field input')`);
+  await evaluate(`(() => {
+    const panel = q('${form("secret-3")}'), input = panel.querySelector(".secret-field input");
+    input.focus(); input.value = ${JSON.stringify(expiring)};
+    panel.querySelector(".secret-toggle").click();
+    panel.querySelector(".approval-countdown").dataset.expiresAt = String(Date.now() - 1);
+  })()`);
+  await until(`q('${form("secret-3")} .approval-countdown').textContent === "Expired"`);
+  assert.deepEqual(await evaluate(`(() => {
+    const panel = q('${form("secret-3")}'), input = panel.querySelector(".secret-field input");
+    return { type: input.type, value: input.value, label: panel.querySelector(".secret-toggle").getAttribute("aria-label"),
+      describes: q("#" + panel.querySelector(".secret-toggle").getAttribute("aria-describedby")).textContent,
+      fieldDisabled: input.disabled && panel.querySelector(".secret-toggle").disabled,
+      actionsDisabled: [...panel.querySelectorAll(".row-actions button")].every(node => node.disabled),
+      error: panel.querySelector(".approval-error").textContent, requests: requests.length };
+  })()`), { type: "password", value: "", label: "Show value", describes: "API token", fieldDisabled: true, actionsDisabled: true,
+    error: "This request expired. Ask the agent to try again.", requests: 2 });
+  await evaluate(`q('${form("secret-3")} .primary')?.click()`);
+  assert.equal(await evaluate("requests.length"), 2);
+
+  await evaluate('emit("finished", { code: 0 }); run.close()');
 });

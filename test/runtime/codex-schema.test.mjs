@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { codexRuntime } from "../../src/runtime/codex.ts";
+import { CODEX_PROFILES, codexInstallRoot, codexNativeExecutable, codexPermissionProfile, codexRuntime } from "../../src/runtime/codex.ts";
 import { codexRequest } from "../../src/runtime/codex-interactions.ts";
 import { ORCHESTRATOR_TOOL_SPECS } from "../../src/runtime/orchestrator-tools.ts";
 import { ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC } from "../../src/desktop/agent-tools.ts";
@@ -38,7 +39,11 @@ test("the Codex adapter uses methods and fields present in the official App Serv
       interact: async () => ({ allow: true, answers: { choice: ["yes"] }, content: { ok: true } }) };
     const result = await codexRuntime.run(turn);
     assert.equal(result.state, "completed", result.error);
-    const outgoing = { TurnStartParams: JSON.parse(await read("turn.json")),
+    // Turns select Penguin's permission profile, an experimental field: TurnStartParams is checked below.
+    const turnStart = JSON.parse(await read("turn.json"));
+    assert.equal(turnStart.permissions, "code-penguin-workspace");
+    assert.equal(turnStart.sandboxPolicy, undefined, "a profile cannot be combined with sandboxPolicy");
+    const outgoing = {
       PermissionsRequestApprovalResponse: await codexRequest(turn, "item/permissions/requestApproval",
         { permissions: { fileSystem: { write: [directory] } } }, true, new Map()),
       ToolRequestUserInputResponse: await codexRequest(turn, "item/tool/requestUserInput",
@@ -60,9 +65,9 @@ test("the Codex adapter uses methods and fields present in the official App Serv
     for (const field of ["threadId", "excludeTurns", "sandbox", "approvalPolicy"]) {
       assert.match(threadResume, new RegExp(`\\b${field}\\b`), `ThreadResumeParams.${field}`);
     }
-    const turnStart = await read("v2/TurnStartParams.ts");
-    for (const field of ["threadId", "input", "model", "effort"]) {
-      assert.match(turnStart, new RegExp(`\\b${field}\\b`), `TurnStartParams.${field}`);
+    const turnStartType = await read("v2/TurnStartParams.ts");
+    for (const field of ["threadId", "input", "model", "effort", "serviceTierForTurn"]) {
+      assert.match(turnStartType, new RegExp(`\\b${field}\\b`), `TurnStartParams.${field}`);
     }
     const userInput = await read("v2/UserInput.ts");
     assert.match(userInput, /"type": "text"/);
@@ -103,7 +108,19 @@ test("the Codex adapter uses methods and fields present in the official App Serv
     for (const field of ["callId", "threadId", "turnId", "tool", "arguments", "namespace"]) {
       assert.match(await readExperimental("v2/DynamicToolCallParams.ts"), new RegExp(`\\b${field}\\b`), `DynamicToolCallParams.${field}`);
     }
+    // Permission profiles: selected per thread and turn, confirmed in the thread response.
+    for (const [file, fields] of Object.entries({
+      ThreadStartParams: ["permissions", "runtimeWorkspaceRoots", "config"],
+      ThreadResumeParams: ["permissions", "runtimeWorkspaceRoots", "config"],
+      TurnStartParams: ["permissions"],
+      ThreadStartResponse: ["activePermissionProfile", "runtimeWorkspaceRoots"],
+      ThreadResumeResponse: ["activePermissionProfile", "runtimeWorkspaceRoots"],
+    })) {
+      const type = await readExperimental(`v2/${file}.ts`);
+      for (const field of fields) assert.match(type, new RegExp(`\\b${field}\\b`), `${file}.${field}`);
+    }
     const dynamicCheck = [
+      `const turn: import("./v2/TurnStartParams").TurnStartParams = ${JSON.stringify(turnStart)};`,
       `const spec: import("./v2/DynamicToolSpec").DynamicToolSpec = ${JSON.stringify({ type: "function",
         name: ORCHESTRATOR_TOOL_SPECS[1].name, description: ORCHESTRATOR_TOOL_SPECS[1].description,
         inputSchema: ORCHESTRATOR_TOOL_SPECS[1].inputSchema })};`,
@@ -150,7 +167,7 @@ test("delegation reaches Codex as dynamic tools that only run for the active tur
   const [start] = (await readFile(join(cwd, "thread-start.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(start.dynamicTools.map(({ type, name }) => [type, name]),
     [["function", "orchestrator_capabilities"], ["function", "delegate_task"]]);
-  assert.equal(start.sandbox, "read-only", "delegation does not change the session policy");
+  assert.equal(start.permissions, "code-penguin-read-only", "delegation does not change the session policy");
   assert.equal(start.dynamicTools[1].inputSchema.additionalProperties, false);
   const [input] = (await readFile(join(cwd, "orchestrator-input.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(input[0].text, "orchestrator");
@@ -174,14 +191,18 @@ test("delegation reaches Codex as dynamic tools that only run for the active tur
   ]);
 });
 
-test("Codex turns without an orchestrator keep the stable API and refuse dynamic tool calls", async (t) => {
+test("Codex turns without an orchestrator offer no dynamic tools, and Full Access keeps the stable API", async (t) => {
   const cwd = await codexFixture(t);
-  const result = await codexRuntime.run(codexTurn(cwd, "orchestrator"));
+  const result = await codexRuntime.run(codexTurn(cwd, "orchestrator", { policy: "full-access" }));
   assert.equal(result.state, "completed", result.error);
   await assert.rejects(readFile(join(cwd, "initialize.jsonl")), { code: "ENOENT" });
   await assert.rejects(readFile(join(cwd, "thread-start.jsonl")), { code: "ENOENT" });
   const responses = JSON.parse(await readFile(join(cwd, "tool-calls.json"), "utf8"));
   for (const response of Object.values(responses)) assert.equal(response.success, false);
+  // Read Only opts into the experimental API for its permission profile, still without dynamic tools.
+  assert.equal((await codexRuntime.run(codexTurn(cwd, "orchestrator"))).state, "completed");
+  assert.equal((await readFile(join(cwd, "initialize.jsonl"), "utf8")).trim().split("\n").length, 1);
+  await assert.rejects(readFile(join(cwd, "thread-start.jsonl")), { code: "ENOENT" });
   // A resumed thread keeps the tools it started with; resume cannot add them.
   const resumed = await codexRuntime.run(codexTurn(cwd, "start", { threadId: "thread",
     orchestrator: { capabilities: async () => ({}), delegate: async () => ({}) } }));
@@ -260,4 +281,124 @@ test("Codex dynamic tools include the desktop tools of the turn and fail closed 
   const badArgs = await codexRequest(turn, "item/tool/call", { tool: "artifactWrite", arguments: [] }, true, new Map());
   assert.equal(badArgs.success, false);
   assert.match(badArgs.contentItems[0].text, /must be an object/);
+});
+
+test("Read Only and Workspace Write run Codex under Penguin's profiles, which hide everything outside the workspace", async (t) => {
+  const cwd = await codexFixture(t);
+  const options = async () => (await readFile(join(cwd, "thread-options.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  for (const [policy, profile] of Object.entries(CODEX_PROFILES)) {
+    const result = await codexRuntime.run(codexTurn(cwd, "start", { policy }));
+    assert.equal(result.state, "completed", result.error);
+    const start = (await options()).at(-1);
+    assert.equal(start.permissions, profile);
+    assert.equal(start.sandbox, undefined);
+    assert.deepEqual(start.runtimeWorkspaceRoots, [cwd]);
+    const { filesystem, extends: parent } = start.config.permissions[profile];
+    assert.equal(parent, policy === "read-only" ? ":read-only" : ":workspace");
+    assert.equal(filesystem[":root"], "deny", "the rest of the disk is hidden");
+    assert.equal(filesystem[":minimal"], "read");
+    // The fake app server is node behind a shell script, so the install root comes from the command on PATH.
+    assert.equal(filesystem[join(await realpath(cwd), "bin")], "read", "Codex's install stays readable");
+    if (policy === "read-only") {
+      assert.deepEqual(filesystem[":workspace_roots"], { ".": "read" });
+      assert.equal(start.tmpdir, process.env.TMPDIR);
+    } else {
+      // Commands get a private temp folder; the shared /tmp stays hidden. The folder is gone after the run.
+      assert.deepEqual([filesystem[":tmpdir"], filesystem[":slash_tmp"]], ["write", "deny"]);
+      assert.match(start.tmpdir, /penguin-codex-/);
+      assert.equal(existsSync(start.tmpdir), false);
+    }
+  }
+  // A resumed thread is switched to the profile too.
+  assert.equal((await codexRuntime.run(codexTurn(cwd, "start", { threadId: "thread", policy: "workspace-write" }))).state, "completed");
+  assert.deepEqual([(await options()).at(-1).method, (await options()).at(-1).permissions], ["thread/resume", CODEX_PROFILES["workspace-write"]]);
+  // Full Access keeps the legacy sandbox setting.
+  assert.equal((await codexRuntime.run(codexTurn(cwd, "start", { policy: "full-access" }))).state, "completed");
+  assert.deepEqual([(await options()).at(-1).sandbox, (await options()).at(-1).permissions], ["danger-full-access", undefined]);
+
+  // Fail closed: another workspace root, or a Codex that does not confirm the profile, never gets the prompt.
+  await writeFile(join(cwd, "other-root"), "");
+  const other = await codexRuntime.run(codexTurn(cwd, "start", { policy: "workspace-write" }));
+  assert.equal(other.state, "failed");
+  assert.match(other.error, /different workspace root/);
+  await rm(join(cwd, "other-root"));
+  await writeFile(join(cwd, "old-codex"), "");
+  const old = await codexRuntime.run(codexTurn(cwd, "schema", { policy: "read-only" }));
+  assert.equal(old.state, "failed");
+  assert.match(old.error, /did not confirm Penguin's permission profile/);
+  const resumed = await codexRuntime.run(codexTurn(cwd, "schema", { policy: "workspace-write", threadId: "thread" }));
+  assert.equal(resumed.state, "failed", "a resumed thread fails closed too");
+  assert.match(resumed.error, /did not confirm Penguin's permission profile/);
+  await assert.rejects(readFile(join(cwd, "turn.json")), { code: "ENOENT" }, "the prompt was not sent");
+});
+
+test("the Codex install stays readable inside the profile, but never the home folder", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "penguin-codex-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const packageRoot = join(home, ".local", "lib", "node_modules", "@openai", "codex");
+  await mkdir(join(packageRoot, "bin"), { recursive: true });
+  await mkdir(join(home, ".local", "bin"), { recursive: true });
+  await writeFile(join(packageRoot, "bin", "codex.js"), "");
+  await symlink(join(packageRoot, "bin", "codex.js"), join(home, ".local", "bin", "codex"));
+  assert.equal(await codexInstallRoot(join(home, ".local", "bin", "codex"), home), packageRoot);
+  const standalone = join(root, "opt", "codex");
+  await mkdir(standalone, { recursive: true });
+  await writeFile(join(standalone, "codex"), "");
+  assert.equal(await codexInstallRoot(join(standalone, "codex"), home), standalone);
+  await writeFile(join(home, "codex"), "");
+  assert.equal(await codexInstallRoot(join(home, "codex"), home), undefined, "the home folder itself");
+  assert.equal(await codexInstallRoot(join(root, "missing"), home), undefined);
+  assert.deepEqual(codexPermissionProfile("workspace-write", { installRoot: packageRoot }).filesystem[packageRoot], "read");
+
+  // The native executable of an npm install, wherever npm or pnpm put the platform package: its vendor/<target> folder.
+  const target = join(root, "store", "@openai", "codex-linux-x64", "vendor", "x86_64-unknown-linux-musl");
+  await mkdir(join(target, "bin"), { recursive: true });
+  await writeFile(join(target, "bin", "codex"), "");
+  assert.equal(await codexInstallRoot(join(target, "bin", "codex"), home), target);
+  // A symlinked home: the real home folder is never granted either.
+  const realHome = join(root, "data", "user");
+  await mkdir(realHome, { recursive: true });
+  await writeFile(join(realHome, "codex"), "");
+  const linkedHome = join(root, "linked-home");
+  await symlink(realHome, linkedHome);
+  assert.equal(await codexInstallRoot(join(realHome, "codex"), linkedHome), undefined);
+  assert.equal(await codexInstallRoot(join(realHome, "codex"), realHome), undefined);
+
+  // /proc: a launcher (node, a shell shim) whose child is the native executable.
+  const proc = join(root, "proc");
+  await mkdir(join(proc, "100", "task", "100"), { recursive: true });
+  await mkdir(join(proc, "101", "task", "101"), { recursive: true });
+  await symlink(process.execPath, join(proc, "100", "exe"));
+  await writeFile(join(proc, "100", "task", "100", "children"), "101 ");
+  await symlink(join(target, "bin", "codex"), join(proc, "101", "exe"));
+  await writeFile(join(proc, "101", "task", "101", "children"), "");
+  assert.equal(await codexNativeExecutable(100, proc), join(target, "bin", "codex"));
+  assert.equal(await codexNativeExecutable(101, proc), join(target, "bin", "codex"));
+  assert.equal(await codexNativeExecutable(999, proc), undefined);
+  assert.equal(await codexNativeExecutable(undefined, proc), undefined);
+
+  // A workspace that is /tmp keeps it; elsewhere /tmp is hidden.
+  assert.equal(codexPermissionProfile("workspace-write", { cwd: "/tmp" }).filesystem[":slash_tmp"], undefined);
+  assert.equal(codexPermissionProfile("workspace-write", { cwd: "/tmp/project" }).filesystem[":slash_tmp"], "deny");
+});
+
+test("Codex Fast mode asks for the advertised tier for one message only", async (t) => {
+  const cwd = await codexFixture(t);
+  const catalog = await codexRuntime.models(cwd);
+  assert.deepEqual(catalog.map(({ id, fast }) => [id, fast?.note]), [["fixture", undefined], ["fixture-fast", "2x speed, increased usage"]]);
+  const turn = async (selection) => {
+    const events = [];
+    await rm(join(cwd, "turn.json"), { force: true });
+    const result = await codexRuntime.run(codexTurn(cwd, "schema", { selection, onEvent: (event) => events.push(event) }));
+    assert.equal(result.state, "completed", result.error);
+    return { params: JSON.parse(await readFile(join(cwd, "turn.json"), "utf8")), events };
+  };
+  const fast = await turn({ model: "fixture-fast", effort: "default", fast: true });
+  assert.equal(fast.params.serviceTierForTurn, "priority");
+  assert.ok(!("serviceTier" in fast.params), "the thread's own tier stays as it is");
+  assert.ok(!("serviceTierForTurn" in (await turn({ model: "fixture-fast", effort: "default" })).params));
+  const plain = await turn({ model: "fixture", effort: "default", fast: true });
+  assert.ok(!("serviceTierForTurn" in plain.params));
+  assert.ok(plain.events.some(({ type, data }) => type === "notice" && /does not offer Fast mode/.test(data)));
 });

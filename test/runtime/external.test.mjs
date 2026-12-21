@@ -46,12 +46,16 @@ for await (const { id, method, params, result } of (async function*() {
       {model:"fixture-compact",displayName:"Fixture Compact",supportedReasoningEfforts:[]},
     ]}});
   } else if (method === "thread/start" || method === "thread/resume") {
-    if (!["workspace-write", "read-only", "danger-full-access"].includes(params.sandbox) ||
+    // Read Only and Workspace Write select Penguin's permission profile instead of a sandbox mode.
+    const profile = params.permissions === "code-penguin-read-only" ? "read-only" : params.permissions === "code-penguin-workspace" ? "workspace-write" : undefined;
+    if ((params.permissions ? !profile || params.sandbox : !["workspace-write", "read-only", "danger-full-access"].includes(params.sandbox)) ||
         params.approvalPolicy !== "never" ||
         params.approvalsReviewer !== "user" || process.env.OPENAI_API_KEY) process.exit(3);
     resumed = method === "thread/resume";
     if (resumed && params.threadId !== threadId) process.exit(4);
-    emit({id,result:{thread:{id:threadId},model:"fixture-codex",sandbox:{type:params.sandbox === "read-only" ? "readOnly" : "workspaceWrite"}}});
+    const mode = profile ?? params.sandbox;
+    emit({id,result:{thread:{id:threadId},model:"fixture-codex",sandbox:{type:mode === "read-only" ? "readOnly" : mode === "danger-full-access" ? "dangerFullAccess" : "workspaceWrite"},
+      ...(profile ? {activePermissionProfile:{id:params.permissions},runtimeWorkspaceRoots:params.runtimeWorkspaceRoots} : {})}});
   } else if (method === "session/new" || method === "session/resume") {
     // A chat run's delegation server is a loopback endpoint with its own bearer token.
     const delegation = params.mcpServers.filter(({ name }) => name === "penguin_orchestrator");

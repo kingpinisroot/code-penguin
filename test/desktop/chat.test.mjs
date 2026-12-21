@@ -551,6 +551,11 @@ test("model selection routes, explicit run models and /model default persist per
   assert.deepEqual(await vendorUpdated.json(), { runtimeSelection: { model: "gpt-fixture", effort: "high" } });
   assert.deepEqual((await details(vendor.id)).settings.runtimeSelection, { model: "gpt-fixture", effort: "high" });
 
+  const modes = await send(vendorSelection, "PATCH", { runtimeSelection: { model: "gpt-fixture", effort: "high", fast: true, ultracode: false } });
+  assert.deepEqual(await modes.json(), { runtimeSelection: { model: "gpt-fixture", effort: "high", fast: true } });
+  assert.deepEqual((await details(vendor.id)).settings.runtimeSelection, { model: "gpt-fixture", effort: "high", fast: true });
+  assert.equal((await send(vendorSelection, "PATCH", { runtimeSelection: { model: "gpt-fixture", effort: "high", fast: "yes" } })).status, 400);
+
   const wrongVendor = await send(vendorSelection, "PATCH", { provider: "profile-fixture", model: "beta" });
   assert.equal(wrongVendor.status, 400);
   assert.match((await wrongVendor.json()).error, /Choose a model from the active runtime/);

@@ -78,7 +78,7 @@ penguin doctor
 Expected version output:
 
 ```text
-penguin version 0.5.6
+penguin version 0.5.7
 ```
 
 `penguin doctor` prints the environment report. It exits with status 1 only when
@@ -92,7 +92,7 @@ from the same [GitHub release](https://github.com/kingpinisroot/code-penguin/rel
 In the download directory, run `sha256sum --check SHA256SUMS` before installing
 the matching file with `sudo apt install ./code-penguin-desktop_<version>_amd64.deb`.
 
-For maintainers, pushing a tag such as `v0.5.6` that matches the version in
+For maintainers, pushing a tag such as `v0.5.7` that matches the version in
 `package.json` starts the release workflow. It typechecks, tests, builds the
 package and publishes it with checksums and generated notes. Ordinary branch
 pushes do not publish releases.

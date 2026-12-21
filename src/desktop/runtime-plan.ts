@@ -115,13 +115,16 @@ export function parseRuntimeSelection(value: unknown): RuntimeSelection {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new RequestError(400, "Choose a valid runtime model and reasoning effort.");
   }
-  const { model, effort } = value as Record<string, unknown>;
+  const { model, effort, fast, ultracode } = value as Record<string, unknown>;
+  if ([fast, ultracode].some((mode) => mode !== undefined && typeof mode !== "boolean")) {
+    throw new RequestError(400, "Choose on or off for Fast mode and Ultracode.");
+  }
   if (typeof model !== "string" || model.length > 200 ||
       /[\x00-\x1f\x7f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(model) ||
       typeof effort !== "string" || !/^[a-zA-Z0-9_.-]{1,80}$/.test(effort)) {
     throw new RequestError(400, "Choose a valid runtime model and reasoning effort.");
   }
-  return { model, effort };
+  return { model, effort, ...(fast ? { fast: true } : {}), ...(ultracode ? { ultracode: true } : {}) };
 }
 
 export async function planRuntimeTurn(context: {

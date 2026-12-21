@@ -146,6 +146,12 @@ tray asks first while runs are active and then stops them through the same
 bounded shutdown as any quit. Notification and tray clicks focus the window and
 send `desktop:focus-run` (`onFocusRun` in `preload.cjs`).
 
+Settings → Notifications controls desktop alerts for waiting approvals and
+finished or failed runs across all projects. Only approvals can play a sound.
+The server checks the profile before each alert and excludes request arguments.
+Electron shows alerts only when the window is unfocused. System settings can
+still block alerts or sounds.
+
 `GET /api/threads` filters server-side: `q` (or `query`), `pinned`, `unread`,
 `parent` (or `parentSessionId`), `archived` (`exclude`, `include`, `only`, or
 `true`/`false`), `projectId`, `sort` (`updated`, `created`), `limit` and
@@ -205,6 +211,10 @@ checklist and view states live in `PENGUIN_HOME/desktop-ui-state.json`
 (owner-only, replaced atomically under a file lock, at most 256 projects with
 the least recently updated dropped first); a missing or damaged file reads as
 empty.
+
+In Add provider or Edit provider, choose **Fetch models** to search the endpoint's
+model list, then **Use N models** to apply your selection. Manually entered IDs
+that the endpoint did not return stay in the list. See the [provider discovery contract](../src/desktop/PROVIDERS_CONTRACT.md).
 
 `POST /api/providers/:id/test` (saved `profile-…` providers; optional body
 `{ model }`) checks a connection by listing the provider's models with the

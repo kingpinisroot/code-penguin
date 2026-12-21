@@ -271,6 +271,14 @@ function modelNames(preferences: ModelCatalog["modelPreferences"] = {}) {
     [name, discovered?.name].filter((value): value is string => Boolean(value)));
 }
 
+export function providerConnection(update: Record<string, unknown>) {
+  const enteredUrl = providerField(update.baseUrl, 2000, "Base URL");
+  const baseUrl = normalizeProviderEndpoint(enteredUrl);
+  const apiKey = providerField(update.key ?? "", 4000, "API key");
+  if (/[^\x20-\x7e]/.test(apiKey)) throw new Error("Enter a valid API key.");
+  return { enteredUrl, baseUrl, apiKey };
+}
+
 export function updateProviderProfile(
   update: Record<string, unknown>, previous: StoredProvider | undefined,
   credentials: { encrypt(key: string): string; decrypt(encrypted: string): string },
@@ -279,8 +287,7 @@ export function updateProviderProfile(
   if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
   const label = providerField(update.label, 80, "Provider name");
   if (!label) throw new Error("Enter a provider name.");
-  const enteredUrl = providerField(update.baseUrl, 2000, "Base URL");
-  const baseUrl = normalizeProviderEndpoint(enteredUrl);
+  const { enteredUrl, baseUrl, apiKey } = providerConnection(update);
   const models = [...new Set(providerField(update.models, 250_000, "Model IDs")
     .split(/[\n,]+/).map((name) => providerField(name, 200, "Model ID")).filter(Boolean))];
   // A client that lists only enabled models cannot mean to remove the hidden ones.
@@ -290,8 +297,6 @@ export function updateProviderProfile(
   if (!models.length || models.some((name) => /[\x00-\x1f\x7f]/.test(name))) {
     throw new Error("Enter one or more valid model IDs.");
   }
-  const apiKey = providerField(update.key ?? "", 4000, "API key");
-  if (/[^\x20-\x7e]/.test(apiKey)) throw new Error("Enter a valid API key.");
   const sameEndpoint = previous?.baseUrl === baseUrl;
   let encrypted = sameEndpoint && update.clearKey !== true ? previous?.encrypted : undefined;
   const modelPreferences = Object.fromEntries(models.flatMap((model) => {

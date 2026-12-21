@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
 import { readAttachedImage } from "../llm/images.js";
 import { VERSION } from "../version.js";
 import { redactSecretsInString } from "../sessions/index.js";
@@ -8,15 +11,89 @@ import { array, count, object, runtimeAbort, runtimeExecutable, runtimeRpc, stri
 import { ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_SPECS } from "./orchestrator-tools.js";
 import type { RuntimeActivityDetails } from "../core/tool-display.js";
 
-async function codexConnection(cwd: string) {
+async function codexCommand() {
   const command = await runtimeExecutable("codex");
   if (!command) throw new Error("Install Codex and restart Code Penguin.");
-  return runtimeRpc({ command, args: ["app-server", "--listen", "stdio://"], cwd, environment: "codex" });
+  return command;
 }
 
-// Delegation reaches Codex as client-side dynamic tools. Codex accepts
-// `thread/start.dynamicTools` only after the client opts into its experimental
-// API, so the opt-in is limited to turns that carry an orchestrator.
+async function codexConnection(cwd: string, command?: string, env?: Record<string, string>) {
+  return runtimeRpc({ command: command ?? await codexCommand(), args: ["app-server", "--listen", "stdio://"], cwd, environment: "codex", env });
+}
+
+/**
+ * Penguin's Codex permission profiles (https://learn.chatgpt.com/docs/permissions). The built-in
+ * `:read-only` and `:workspace` profiles let commands read the whole disk, including other projects
+ * and the sign-ins of other tools. These deny everything except Codex's minimal system paths, its
+ * own install and the workspace. Workspace Write gives commands a private temp folder (`:tmpdir`,
+ * see `run`) and keeps the shared /tmp hidden.
+ */
+export const CODEX_PROFILES = { "read-only": "code-penguin-read-only", "workspace-write": "code-penguin-workspace" } as const;
+
+/** Whether `child` is `parent` or inside it. */
+function within(child: string, parent: string) {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+export function codexPermissionProfile(policy: keyof typeof CODEX_PROFILES, options: { installRoot?: string; cwd?: string } = {}) {
+  const { installRoot, cwd } = options;
+  return {
+    extends: policy === "read-only" ? ":read-only" : ":workspace",
+    filesystem: {
+      ":root": "deny", ":minimal": "read",
+      ...(policy === "read-only" ? { ":workspace_roots": { ".": "read" } } : {
+        ":tmpdir": "write",
+        // On the same path deny wins over write: a workspace that is /tmp or contains it keeps /tmp.
+        ...(cwd && within("/tmp", cwd) ? {} : { ":slash_tmp": "deny" }),
+      }),
+      // Codex re-runs its own executable inside the sandbox.
+      ...(installRoot ? { [installRoot]: "read" } : {}),
+    },
+  };
+}
+
+/**
+ * The native Codex executable behind a runtime process: the process itself, or a
+ * descendant when a launcher such as npm's codex.js or a version manager shim started it.
+ * Linux only; elsewhere, or when /proc says nothing, undefined.
+ */
+export async function codexNativeExecutable(pid: number | undefined, proc = "/proc"): Promise<string | undefined> {
+  let level = pid ? [pid] : [];
+  for (let depth = 0; depth < 4 && level.length; depth++) {
+    const next: number[] = [];
+    for (const id of level.slice(0, 16)) {
+      const executable = await realpath(path.join(proc, String(id), "exe")).catch(() => undefined);
+      if (executable && /^codex(?:-[a-z0-9_]+)*$/.test(path.basename(executable))) return executable;
+      const children = await readFile(path.join(proc, String(id), "task", String(id), "children"), "utf8").catch(() => "");
+      next.push(...children.split(/\s+/).filter((item) => /^\d+$/.test(item)).map(Number));
+    }
+    level = next;
+  }
+  return undefined;
+}
+
+/**
+ * The folder Codex runs its sandbox helper from, given its native executable (or, when that
+ * is unknown, the command on PATH): the npm platform package's `vendor/<target>` folder, the
+ * npm package, or the executable's folder. Never the home folder or one of its parents, also
+ * through a symlinked home, which would expose everything below it.
+ */
+export async function codexInstallRoot(executable: string, home = homedir()): Promise<string | undefined> {
+  const real = await realpath(executable).catch(() => undefined);
+  if (!real) return undefined;
+  const folder = path.dirname(real);
+  const marker = `${path.sep}node_modules${path.sep}@openai${path.sep}codex${path.sep}`;
+  const at = real.lastIndexOf(marker);
+  const root = path.basename(folder) === "bin" && path.basename(path.dirname(path.dirname(folder))) === "vendor" ? path.dirname(folder)
+    : at >= 0 ? real.slice(0, at + marker.length - 1) : folder;
+  const homes = [home, await realpath(home).catch(() => home)];
+  return homes.some((candidate) => within(candidate, root)) ? undefined : root;
+}
+
+// Delegation reaches Codex as client-side dynamic tools, and permission profiles
+// select Penguin's sandbox. Codex accepts both only after the client opts into its
+// experimental API, so the opt-in is limited to turns that use one of them.
 async function initialize(rpc: Awaited<ReturnType<typeof codexConnection>>, experimental = false) {
   await rpc.request("initialize", { clientInfo: { name: "code_penguin", title: "Code Penguin", version: VERSION },
     ...(experimental ? { capabilities: { experimentalApi: true } } : {}) });
@@ -24,6 +101,9 @@ async function initialize(rpc: Awaited<ReturnType<typeof codexConnection>>, expe
   const account = await rpc.request("account/read", { refreshToken: false });
   if (account.requiresOpenaiAuth === true && !account.account) throw new Error("Sign in with the official Codex CLI using codex login.");
 }
+
+/** The service tier Codex names "Fast". */
+const CODEX_FAST_TIER = "priority";
 
 async function modelList(rpc: Awaited<ReturnType<typeof codexConnection>>): Promise<RuntimeModel[]> {
   const result = await rpc.request("model/list", { limit: 100, includeHidden: false });
@@ -36,8 +116,10 @@ async function modelList(rpc: Awaited<ReturnType<typeof codexConnection>>): Prom
     const efforts = [...new Set(array(row.supportedReasoningEfforts).map((effort) => string(object(effort).reasoningEffort))
       .filter((effort) => /^[a-z][a-z0-9_-]{0,20}$/.test(effort) && effort !== "default"))];
     const defaultEffort = string(row.defaultReasoningEffort);
+    const fast = array(row.serviceTiers).map(object).find((tier) => string(tier.id) === CODEX_FAST_TIER);
     models.set(id, { inputModalities: Array.isArray(row.inputModalities) ? row.inputModalities.map(string) : undefined, id, name, defaultModel: row.isDefault === true, efforts,
-      defaultEffort: efforts.includes(defaultEffort) ? defaultEffort : undefined });
+      defaultEffort: efforts.includes(defaultEffort) ? defaultEffort : undefined,
+      ...(fast ? { fast: { note: redactSecretsInString(string(fast.description)).slice(0, 200) || undefined } } : {}) });
   }
   return [...models.values()];
 }
@@ -58,9 +140,17 @@ export const codexRuntime = defineRuntime({
   },
   async run(turn) {
     turn.signal.throwIfAborted();
-    const sandbox = turn.policy === "read-only" ? "read-only"
-      : turn.policy === "workspace-write" ? "workspace-write" : "danger-full-access";
-    const rpc = await codexConnection(turn.cwd);
+    // Read Only and Workspace Write run under Penguin's permission profiles; Full Access keeps the legacy sandbox setting.
+    const profile = turn.policy === "full-access" ? undefined : CODEX_PROFILES[turn.policy];
+    const command = await codexCommand();
+    // Commands under Workspace Write get a private temp folder instead of the shared /tmp.
+    const privateTmp = turn.policy === "workspace-write" ? await mkdtemp(path.join(tmpdir(), "penguin-codex-")) : undefined;
+    let rpc: Awaited<ReturnType<typeof codexConnection>>;
+    try { rpc = await codexConnection(turn.cwd, command, privateTmp ? { TMPDIR: privateTmp } : undefined); }
+    catch (error) {
+      if (privateTmp) await rm(privateTmp, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     let threadId: string | undefined;
     let turnId: string | undefined;
     let starting = false;
@@ -165,8 +255,12 @@ export const codexRuntime = defineRuntime({
     }
     rpc.notifications(notification);
     try {
-      await initialize(rpc, Boolean(turn.orchestrator));
+      // Permission profiles and dynamic tools are part of the experimental API.
+      await initialize(rpc, Boolean(turn.orchestrator) || Boolean(profile));
+      // The app server answered, so its native executable is running and can be found.
+      const installRoot = profile ? await codexInstallRoot(await codexNativeExecutable(rpc.pid) ?? command) : undefined;
       let effort: string | undefined;
+      let fast = false;
       let images = true;
       if (turn.selection || turn.attachments.length) {
         const models = await modelList(rpc);
@@ -180,15 +274,20 @@ export const codexRuntime = defineRuntime({
             throw new Error("Codex does not advertise that reasoning effort for this model.");
           }
           effort = requested && requested !== "default" ? requested : selected.defaultEffort;
+          fast = Boolean(turn.selection?.fast && selected.fast);
+          if (turn.selection?.fast && !fast) {
+            turn.onEvent({ type: "notice", name: "log", data: "Codex does not offer Fast mode for this model. This message runs at standard speed." });
+          }
         }
       }
       turn.signal.throwIfAborted();
       // Keep approvals off during thread setup. Enable interactive requests only
       // for an identified turn after validating the returned sandbox.
-      const sessionOptions = { cwd: turn.cwd, sandbox,
-        ...(turn.policy === "workspace-write"
-          ? { config: { sandbox_workspace_write: { writable_roots: [turn.cwd] } } }
-          : {}),
+      const sessionOptions = { cwd: turn.cwd,
+        ...(profile && turn.policy !== "full-access"
+          ? { permissions: profile, runtimeWorkspaceRoots: [turn.cwd],
+            config: { permissions: { [profile]: codexPermissionProfile(turn.policy, { installRoot, cwd: turn.cwd }) } } }
+          : { sandbox: "danger-full-access" }),
         ...(model ? { model } : {}),
         approvalPolicy: "never", approvalsReviewer: "user" };
       // Codex keeps dynamic tools with the thread; `thread/resume` cannot add them.
@@ -205,7 +304,16 @@ export const codexRuntime = defineRuntime({
       if (activeSandbox !== expectedSandbox) {
         throw new Error("Codex did not confirm the requested sandbox. The prompt was not sent.");
       }
-      if (turn.policy === "workspace-write") {
+      if (profile) {
+        if (string(object(opened.activePermissionProfile).id) !== profile) {
+          throw new Error("Codex did not confirm Penguin's permission profile. Update Codex and try again. The prompt was not sent.");
+        }
+        // The profile's workspace is the one Penguin passed, possibly with symbolic links resolved.
+        const workspace = new Set([turn.cwd, await realpath(turn.cwd).catch(() => turn.cwd)]);
+        const roots = array(opened.runtimeWorkspaceRoots).map(string);
+        if (!roots.length || roots.some((root) => !workspace.has(root))) {
+          throw new Error("Codex returned a different workspace root. The prompt was not sent.");
+        }
         for (const root of array(object(opened.sandbox).writableRoots)) {
           if (!string(root) || !await turn.canEdit(string(root))) throw new Error("Codex returned an unsafe writable root.");
         }
@@ -236,12 +344,12 @@ export const codexRuntime = defineRuntime({
       }
       turn.signal.throwIfAborted();
       starting = true;
-      const sandboxPolicy = turn.policy === "workspace-write"
-        ? { type: "workspaceWrite", writableRoots: [turn.cwd], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
-        : turn.policy === "read-only" ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" };
       const started = await rpc.request("turn/start", {
-        threadId, sandboxPolicy, approvalPolicy: turn.policy === "full-access" ? "never" : "on-request",
+        threadId, ...(profile ? { permissions: profile } : { sandboxPolicy: { type: "dangerFullAccess" } }),
+        approvalPolicy: turn.policy === "full-access" ? "never" : "on-request",
         input: userInput, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        // For this message only: switching Fast mode off leaves nothing behind in the thread.
+        ...(fast ? { serviceTierForTurn: CODEX_FAST_TIER } : {}),
       });
       const id = string(object(started.turn).id);
       if (!/^[\w.:-]{1,256}$/.test(id)) throw new Error("Codex did not return a valid turn ID.");
@@ -273,6 +381,7 @@ export const codexRuntime = defineRuntime({
       clearTimeout(deadline);
       stopAbort();
       rpc.stop();
+      if (privateTmp) await rm(privateTmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
     }
   },
 });

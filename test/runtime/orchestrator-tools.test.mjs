@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_NAMES, orchestratorHint, orchestratorInstructions, SHELL_GUIDANCE }
-  from "../../src/runtime/orchestrator-tools.ts";
+import { isRunTool, ORCHESTRATOR_HINT, ORCHESTRATOR_TOOL_NAMES, orchestratorHint, orchestratorInstructions, REQUEST_SECRET_TOOL_SPEC,
+  SECRET_GUIDANCE, SHELL_GUIDANCE, SHELL_TOOL_SPEC } from "../../src/runtime/orchestrator-tools.ts";
+import { capabilityGuidance } from "../../src/runtime/prompt.ts";
 
 test("the turn hint and server instructions describe only the tools that are served", () => {
   const lead = [...ORCHESTRATOR_TOOL_NAMES, "artifactWrite"];
@@ -14,4 +15,15 @@ test("the turn hint and server instructions describe only the tools that are ser
   assert.ok(orchestratorInstructions(["artifactWrite"]).startsWith(ORCHESTRATOR_HINT));
   assert.doesNotMatch(orchestratorInstructions(["artifactWrite"]), /penguin_orchestrator server instead/);
   assert.equal(orchestratorInstructions(["shell"], false), `[Code Penguin] ${SHELL_GUIDANCE}`);
+});
+
+test("request_secret is a served desktop tool with its own guidance, and the shell takes secret names", () => {
+  assert.equal(isRunTool("request_secret"), true);
+  assert.equal(REQUEST_SECRET_TOOL_SPEC.name, "request_secret");
+  assert.deepEqual(SHELL_TOOL_SPEC.inputSchema.properties.secrets.items, { type: "string" });
+  assert.equal(orchestratorHint(["shell", "request_secret"]), `[Code Penguin] ${SHELL_GUIDANCE}\n[Code Penguin] ${SECRET_GUIDANCE}`);
+  assert.match(orchestratorInstructions(["shell", "request_secret"], false), /request_secret instead of asking/);
+  assert.doesNotMatch(orchestratorHint(["shell"]), /request_secret/);
+  assert.ok(capabilityGuidance(["bash", "request_secret"]).includes(SECRET_GUIDANCE));
+  assert.ok(!capabilityGuidance(["bash"]).includes(SECRET_GUIDANCE));
 });

@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
-import { claudeArgs, claudeModels, claudePermission, claudePermissionArgs, claudeRuntime, resetClaudeModelCache } from "../../src/runtime/claude.ts";
+import { claudeArgs, claudeModels, claudePermission, claudePermissionArgs, claudeRuntime, CLAUDE_BACKGROUND, resetClaudeModelCache } from "../../src/runtime/claude.ts";
 import { claudeStream, claudeTerminal, claudeToolDetails, CLAUDE_SIGN_IN } from "../../src/runtime/claude-stream.ts";
 import { claudeCapabilities } from "../../src/runtime/capabilities.ts";
 import { isExternalRuntime } from "../../src/runtime/agent.ts";
@@ -210,6 +210,80 @@ async function run(cwd, prompt, extra = {}) {
     onEvent: (event) => events.push(event), ...extra });
   return { result, events, threads };
 }
+
+test("Fast mode and Ultracode are settings of one process, offered only by models that support them", async (t) => {
+  const settings = (selection, policy = "workspace-write") => {
+    const args = claudeArgs({ policy, selection: { model: "opus", effort: "high", ...selection } }, { id: ID, resume: false });
+    return args.includes("--settings") ? JSON.parse(args[args.indexOf("--settings") + 1]) : undefined;
+  };
+  assert.equal(settings({}), undefined);
+  assert.equal(settings({ fast: false, ultracode: false }), undefined);
+  assert.deepEqual(settings({ fast: true }), { fastMode: true });
+  assert.deepEqual(settings({ ultracode: true }), { ultracode: true, enableWorkflows: true });
+  assert.deepEqual(settings({ fast: true, ultracode: true }, "read-only"), { fastMode: true }, "Ultracode stays off under Read Only");
+
+  const rows = [{ value: "opus", supportedEffortLevels: ["high", "xhigh"], supportsFastMode: true }, { value: "haiku", supportedEffortLevels: ["high"] }];
+  const [opus, haiku] = claudeModels({ models: rows, fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" });
+  assert.match(opus.fast.note, /usage credits/);
+  assert.match(opus.fast.unavailable, /credits, which are off/);
+  assert.equal(opus.ultracode, true);
+  assert.ok(!("fast" in haiku) && !("ultracode" in haiku));
+  const [ready] = claudeModels({ models: rows, fast_mode_state: "on" });
+  assert.equal(ready.fast.unavailable, undefined);
+  assert.match(claudeModels({ models: rows, fast_mode_state: "off", fast_mode_disabled_reason: "new_reason" })[0].fast.unavailable, /not available/);
+
+  const { root, cwd } = await fixture(t);
+  const credits = join(root, "credits");
+  await mkdir(credits);
+  assert.match((await claudeRuntime.models(credits))[0].fast.unavailable, /credits/, "the late answer about credits counts");
+  const readOnly = await run(cwd, "start", { policy: "read-only", selection: { model: "opus", effort: "low", ultracode: true } });
+  assert.ok(readOnly.events.some(({ type, data }) => type === "notice" && /Read Only/.test(data)));
+});
+
+test("a new workflow needs no prompt with Ultracode, but its agents' tools and other workflows do", async () => {
+  const asked = [];
+  const decide = async (tool_name, input, { policy = "workspace-write", ultracode = true } = {}) => (await claudePermission({ cwd: "/work", policy,
+    selection: { ultracode }, signal: new AbortController().signal, canEdit: async () => true,
+    approve: async ({ tool }) => { asked.push(tool); return false; } }, { tool_name, input, agent_id: "agent-1" })).behavior;
+  const script = "await agent('Review a.txt')";
+  assert.equal(await decide("Workflow", { script }), "allow");
+  assert.deepEqual(asked, []);
+  assert.equal(await decide("Workflow", { script }, { ultracode: false }), "deny");
+  assert.equal(await decide("Workflow", { name: "saved" }), "deny");
+  assert.equal(await decide("Workflow", { script, scriptPath: "/work/x.js" }), "deny");
+  assert.equal(await decide("Workflow", { script: "agent('x', { isolation: 'worktree' })" }), "deny");
+  assert.deepEqual(asked, ["Workflow", "Workflow", "Workflow", "Workflow"]);
+  assert.equal(await decide("Workflow", { script }, { policy: "read-only" }), "deny");
+  assert.equal(await decide("Write", { file_path: "/etc/passwd" }), "deny");
+  assert.equal(asked.length, 4);
+});
+
+test("a turn waits for its workflow and the answer that follows, but not for shell commands", async (t) => {
+  const { cwd } = await fixture(t);
+  const text = (events) => events.filter(({ type }) => type === "text").map(({ delta }) => delta).join("");
+  const { result, events } = await run(cwd, "workflow", { selection: { model: "opus", effort: "low", ultracode: true } });
+  assert.equal(result.state, "completed", result.error);
+  assert.equal(text(events), "answer\n\nAll reviewed.");
+  assert.equal((await readFile(join(cwd, "decisions.jsonl"), "utf8")).trim(), '["deny"]', "Penguin still decides after the first result");
+  const lifecycle = events.filter(({ nativeEvent }) => nativeEvent).map(({ nativeEvent }) => nativeEvent);
+  assert.deepEqual(lifecycle.map(({ type }) => type), ["agent_started", "agent_delta", "agent_finished"]);
+  assert.equal(lifecycle[0].data.name, "review-all");
+  assert.deepEqual([lifecycle[2].data.status, lifecycle[2].data.summary], ["completed", "2 agents finished"]);
+
+  // Without a follow-up answer the held result ends the turn after a short wait.
+  const wait = CLAUDE_BACKGROUND.settleMs;
+  CLAUDE_BACKGROUND.settleMs = 50;
+  t.after(() => { CLAUDE_BACKGROUND.settleMs = wait; });
+  const quiet = await run(cwd, "workflow-quiet");
+  assert.equal(quiet.result.state, "completed", quiet.result.error);
+  assert.equal(text(quiet.events), "answer");
+
+  // Stop also works while only the workflow is left.
+  const controller = new AbortController();
+  const stopped = await run(cwd, "workflow", { signal: controller.signal,
+    onEvent: (event) => { if (event.nativeEvent?.type === "agent_delta") controller.abort(); } });
+  assert.deepEqual(stopped.result, { state: "cancelled", code: 0 });
+});
 
 test("a turn opens a new UUID session, resumes it by ID, and keeps other runtimes' variables out", async (t) => {
   const { cwd } = await fixture(t);

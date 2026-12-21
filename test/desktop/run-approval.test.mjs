@@ -22,6 +22,7 @@ async function provider(t) {
     step.started?.();
     if (step.gate) await step.gate;
     if (response.destroyed) return;
+    if (step.fail) return response.writeHead(400).end("Request failed");
     const toolCalls = (step.toolCalls ?? []).map(([id, name, args]) => ({
       id, type: "function", function: { name, arguments: JSON.stringify(args) },
     }));
@@ -167,6 +168,72 @@ async function desktop(t, { config = {}, options = {} } = {}) {
   };
   return { root, home, project, fake, call, expect, startRun, startTool, attach };
 }
+
+async function notificationDesktop(t) {
+  let defaults = { notifyApprovals: "false", approvalSound: 0 };
+  const notes = [];
+  const app = await desktop(t, { options: {
+    preferences: {
+      get: () => ({ defaults }),
+      save: async ({ kind, ...values }) => {
+        if (kind === "notifications") defaults = values;
+      },
+      keyStorage: () => true,
+      key: async () => undefined,
+      mcpAuthToken: async () => undefined,
+    },
+    notify: note => {
+      notes.push(note);
+      throw new Error("Host notification unavailable");
+    },
+  } });
+  const save = (values, status = 200) => app.expect("/api/preferences", "PUT", { kind: "notifications", ...values }, status);
+  return { ...app, notes, save };
+}
+
+test("desktop notification defaults reject non-boolean updates and fall back to on", async t => {
+  const { expect, save } = await notificationDesktop(t);
+  const read = async () => {
+    const { defaults } = await expect("/api/bootstrap", "GET", undefined, 200);
+    return [defaults.notifyApprovals, defaults.notifyFinishedRuns, defaults.approvalSound];
+  };
+  assert.deepEqual(await read(), [true, true, true]);
+  await save({ notifyApprovals: false, notifyFinishedRuns: false, approvalSound: false });
+  for (const invalid of [{ notifyApprovals: "false" }, { notifyFinishedRuns: 1 }, { approvalSound: null }]) {
+    await save(invalid, 400);
+  }
+  assert.deepEqual(await read(), [false, false, false]);
+  await save({});
+  assert.deepEqual(await read(), [true, true, true]);
+});
+
+test("desktop notifications follow live choices and host errors never interrupt runs", { timeout: 30_000 }, async t => {
+  const { fake, startRun, expect, notes, save } = await notificationDesktop(t);
+  const run = async (change) => {
+    fake.script.push({ toolCalls: [["w1", "writeFile", { path: "private.txt", content: "private content" }]] }, { content: "Done." });
+    const active = await startRun({ prompt: "write file" });
+    const approval = await active.next(event => event.type === "approval");
+    if (change) assert.deepEqual(await save(change), { saved: true });
+    await expect("/api/approval", "POST", { id: approval.data.id, allow: false }, 200);
+    await active.done;
+    assert.equal(active.events.find(event => event.type === "finished").data.code, 0);
+  };
+  await run({ notifyFinishedRuns: false, approvalSound: false });
+  await run({ notifyApprovals: false });
+  await run();
+  assert.deepEqual(notes.map(note => [note.kind, note.silent]), [
+    ["approval", false], ["approval", true], ["finished", true], ["finished", true],
+  ]);
+  for (const note of notes) assert.doesNotMatch(note.body, /private/);
+  for (const enabled of [false, true]) {
+    await save({ notifyFinishedRuns: enabled });
+    fake.script.push({ fail: true });
+    await (await startRun({ prompt: "fail" })).done;
+    assert.equal(notes.length, enabled ? 5 : 4);
+  }
+  assert.equal(notes.at(-1).kind, "failed");
+  assert.equal(notes.at(-1).silent, true);
+});
 
 test("deny with instruction queues steering, delivers it after the denied tool and redacts approval_closed", { timeout: 30_000 }, async (t) => {
   const { project, fake, expect, startRun } = await desktop(t);
@@ -587,4 +654,66 @@ test("run telemetry includes cost only when user-configured prices priced a resp
   assert.deepEqual(telemetry.tokens.reported, { promptTokens: 20, completionTokens: 10, totalTokens: 30 });
   assert.equal(telemetry.cost.amount, 0.00004);
   assert.equal(telemetry.cost.pricedResponses, 2);
+});
+
+test("request_secret asks in a private form, bash gets the value by name, and no model, event or file ever holds it", { timeout: 45_000 }, async (t) => {
+  const { SandboxManager } = await import("../../src/sandbox/manager.ts");
+  const { home, project, fake, expect, startRun } = await desktop(t);
+  const probe = await new SandboxManager("workspace-write", [], project).diagnose();
+  if (probe.status !== "available") return t.skip(`Bubblewrap unavailable: ${probe.detail}`);
+  const secret = "demo-Secret-Value-9876";
+  fake.script.push(
+    { toolCalls: [["s1", "request_secret", { reason: "Call the demo API.", secrets: [{ name: "DEMO_TOKEN", label: "Demo API token" }] }]] },
+    { toolCalls: [["b1", "bash", { command: 'printf "%s|len=%s" "$DEMO_TOKEN" "${#DEMO_TOKEN}"', secrets: ["DEMO_TOKEN"] }]] },
+    { content: "Done." },
+  );
+  const active = await startRun({ prompt: "use the demo api", permissionPreset: "workspace-write" });
+  const approval = await active.next((event) => event.type === "approval");
+  assert.equal(approval.data.kind, "input");
+  assert.equal(approval.data.form, "secrets");
+  assert.deepEqual(approval.data.args.questions, [{ id: "DEMO_TOKEN", header: "DEMO_TOKEN", question: "Demo API token (DEMO_TOKEN)", isSecret: true }]);
+  assert.match(approval.data.reason, /^Call the demo API\. The agent gets only the names\./);
+  await expect("/api/approval", "POST", { id: approval.data.id, allow: true, answers: { DEMO_TOKEN: [secret] } }, 200);
+  const events = await active.done;
+  assert.equal(events.find((event) => event.type === "finished").data.code, 0);
+
+  // The model got the names and a scrubbed output; the bash schema offered the secrets argument.
+  const sent = JSON.stringify(fake.requests);
+  assert.doesNotMatch(sent, new RegExp(secret));
+  assert.match(sent, /\[redacted\]\|len=22/);
+  assert.match(sent, /\\"stored\\":\[\\"DEMO_TOKEN\\"\]/);
+  const bashSpec = fake.requests[0].tools.find((tool) => tool.function.name === "bash");
+  assert.ok(bashSpec.function.parameters.properties.secrets, "bash takes secret names in the desktop");
+  assert.ok(fake.requests[0].tools.some((tool) => tool.function.name === "request_secret"));
+  // Neither the event stream nor anything Penguin stored holds the value.
+  assert.doesNotMatch(JSON.stringify(events), new RegExp(secret));
+  const { readdir } = await import("node:fs/promises");
+  const files = await readdir(home, { recursive: true, withFileTypes: true });
+  for (const file of files.filter((entry) => entry.isFile())) {
+    const content = await readFile(join(file.parentPath ?? file.path, file.name), "utf8").catch(() => "");
+    assert.doesNotMatch(content, new RegExp(secret), `${file.name} holds the secret`);
+  }
+
+  // The next run of the same chat can use the secret again without asking.
+  const sessionId = events.find((event) => event.type === "finished").data.sessionId
+    ?? events.find((event) => event.data?.sessionId)?.data.sessionId;
+  assert.ok(sessionId, "the run saved a conversation");
+  fake.script.push({ toolCalls: [["b2", "bash", { command: 'printf "%s" "${#DEMO_TOKEN}"', secrets: ["DEMO_TOKEN"] }]] }, { content: "Again." });
+  const again = await startRun({ prompt: "again", session: sessionId, permissionPreset: "workspace-write" });
+  const later = await again.done;
+  assert.equal(later.some((event) => event.type === "approval"), false);
+  const lastTool = fake.requests.at(-1).messages.filter((message) => message.role === "tool").at(-1);
+  assert.match(lastTool.content, /"stdout":"22"/, lastTool.content);
+
+  // A declined form returns a plain note and stores nothing.
+  fake.script.push({ toolCalls: [["s2", "request_secret", { reason: "Another one.", secrets: [{ name: "OTHER_TOKEN", label: "OTHER_TOKEN (any value)" }] }]] },
+    { toolCalls: [["b3", "bash", { command: "true", secrets: ["OTHER_TOKEN"] }]] }, { content: "Ok." });
+  const declined = await startRun({ prompt: "other", session: sessionId, permissionPreset: "workspace-write" });
+  const form = await declined.next((event) => event.type === "approval");
+  assert.equal(form.data.args.questions[0].question, "OTHER_TOKEN (any value)", "a label with the name does not repeat it");
+  await expect("/api/approval", "POST", { id: form.data.id, allow: false }, 200);
+  await declined.done;
+  const replies = JSON.stringify(fake.requests.slice(-2));
+  assert.match(replies, /The user declined/);
+  assert.match(replies, /No secret named OTHER_TOKEN/);
 });

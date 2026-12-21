@@ -7,7 +7,7 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Linux_amd64-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux amd64" />
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
-  <img src="https://img.shields.io/badge/Version-0.5.6-blue?style=for-the-badge" alt="Version 0.5.6" />
+  <img src="https://img.shields.io/badge/Version-0.5.7-blue?style=for-the-badge" alt="Version 0.5.7" />
   <a href="https://github.com/kingpinisroot/code-penguin/releases/latest">Download latest release</a>
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
@@ -35,7 +35,7 @@ Build the Ubuntu/Debian amd64 desktop package from a checkout and install it:
 ```sh
 npm ci
 npm run package:deb
-sudo apt install ./dist/packages/code-penguin-desktop_0.5.6_amd64.deb
+sudo apt install ./dist/packages/code-penguin-desktop_0.5.7_amd64.deb
 ```
 
 The package bundles Electron and the Penguin harness. The terminal interface is available as `code-penguin-tui`; it requires Node.js 20+ and Bun 1.4.5+ on `PATH`.
@@ -94,7 +94,8 @@ Code Penguin applies permission policy and sandboxing at the harness/runtime bou
 - Shell commands, MCP calls, hooks, and agent tools pass through permission and approval handling. A best-effort dangerous-command denylist is a heuristic, not an operating-system security boundary.
 - On Linux, Bubblewrap provides the protected shell modes. Host execution and broader access are separate choices.
 - Project settings are untrusted by default. Hooks, MCP servers, provider routing, and policy settings from a project require explicit project trust.
-- External runtimes retain their own tool rules. Code Penguin maps its permission presets to each adapter. Under Read Only and Workspace Write, Claude Code, OpenCode and Antigravity run shell commands in Penguin’s sandbox instead of their own shell. Codex uses its own sandbox, which confines writes to the project but can read the rest of the disk. **Full Access** requires explicit confirmation.
+- External runtimes retain their own tool rules. Code Penguin maps its permission presets to each adapter. Under Read Only and Workspace Write, Claude Code, OpenCode and Antigravity run shell commands in Penguin’s sandbox instead of their own shell. Codex runs under Penguin’s Codex permission profiles, which hide the rest of the disk too. **Full Access** requires explicit confirmation.
+- Secrets you enter for an agent through its private form stay in memory for that chat. Agents get only their names: Penguin’s shell sets a value for one command and removes the exact value from tool output.
 - The embedded browser runs in a separate Electron session with a restricted bridge and network policy.
 
 Read [Linux sandbox and agent runtime](docs/SANDBOX.md), [Desktop runtimes](docs/RUNTIMES.md), and [Architecture](docs/ARCHITECTURE.md) before changing trust or permission settings.

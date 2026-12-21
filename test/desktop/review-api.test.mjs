@@ -146,8 +146,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low" }] } });
   else if (method === "thread/start" || method === "thread/resume") {
     appendFileSync(log, JSON.stringify({ method, params }) + "\\n");
+    const mode = params.permissions ? (params.permissions === "code-penguin-read-only" ? "read-only" : "workspace-write") : params.sandbox;
     emit({ id, result: { thread: { id: threadId }, model: "fixture-codex",
-      sandbox: { type: params.sandbox === "read-only" ? "readOnly" : "workspaceWrite" } } });
+      sandbox: { type: mode === "read-only" ? "readOnly" : mode === "danger-full-access" ? "dangerFullAccess" : "workspaceWrite" },
+      ...(params.permissions ? { activePermissionProfile: { id: params.permissions }, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots } : {}) } });
   } else if (method === "turn/start") {
     currentPrompt = params.input[0].text;
     appendFileSync(log, JSON.stringify({ method, params }) + "\\n");
@@ -659,9 +661,10 @@ test("a chat on an external runtime is reviewed by that runtime read-only", { ti
   assert.ok(reviewTurnIndex > 0);
   const reviewTurn = lines[reviewTurnIndex].params;
   const reviewThread = lines.slice(0, reviewTurnIndex).reverse().find(({ method }) => method === "thread/start").params;
-  assert.equal(reviewThread.sandbox, "read-only");
+  assert.equal(reviewThread.permissions, "code-penguin-read-only");
   assert.equal(reviewThread.dynamicTools, undefined, "external reviews get no delegation or desktop tools");
-  assert.equal(reviewTurn.sandboxPolicy.type, "readOnly");
+  assert.equal(reviewTurn.permissions, "code-penguin-read-only");
+  assert.equal(reviewTurn.sandboxPolicy, undefined);
   assert.match(reviewTurn.input[0].text, /REVIEWED FILES/);
   assert.match(reviewTurn.input[0].text, /a\.js/);
   assert.match(reviewTurn.input[0].text, /diff "unstaged"/);

@@ -41,6 +41,60 @@ test("OpenAI stream emits text and assembles tool arguments and usage", async ()
   assert.equal(result.contextWindow, 128_000);
 });
 
+const GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai";
+const signed = (signature) => ({ extra_content: { google: { thought_signature: signature } } });
+const part = (name, args, rest = {}) => ({ function: { name, arguments: args }, type: "function", ...rest });
+const callsOf = async (...parts) => (await new OpenAICompatibleProvider({
+  baseUrl: "http://localhost",
+  fetchImpl: async () => sse([
+    ...parts.map((tool_calls) => ({ choices: [{ delta: { tool_calls } }] })),
+    { choices: [{ delta: {}, finish_reason: "stop" }] },
+  ]),
+}).chat({ messages: [], onDelta() {} })).toolCalls;
+
+test("streamed tool calls without an index are kept, as Gemini sends them", async () => {
+  const [single] = await callsOf([part("readFile", '{"path":"a.txt"}', { id: "0", ...signed("opaque-a") })]);
+  assert.deepEqual([single.name, single.args, single.signature], ["readFile", { path: "a.txt" }, "opaque-a"]);
+  assert.match(single.id, /^openai-compatible-[\da-f-]{36}$/, "a bare counter would repeat in the next response");
+
+  for (const [label, ids] of [["own IDs", ["one", "two"]], ["one shared ID", ["0", "0"]], ["no IDs", [undefined, undefined]]]) {
+    const parts = [part("readFile", '{"path":"a.txt"}', { id: ids[0] }), part("readFile", '{"path":"b.txt"}', { id: ids[1] })];
+    for (const calls of [await callsOf(parts), await callsOf([parts[0]], [parts[1]])]) {
+      assert.deepEqual(calls.map(({ args }) => args.path), ["a.txt", "b.txt"], label);
+      assert.notEqual(calls[0].id, calls[1].id, label);
+    }
+  }
+  // Split arguments still join, and a gateway that numbers every call 0 keeps both.
+  assert.deepEqual((await callsOf([part("readFile", '{"pa', { id: "one" })], [{ function: { arguments: 'th":"a.txt"}' } }]))
+    .map(({ args }) => args), [{ path: "a.txt" }]);
+  assert.deepEqual((await callsOf([part("readFile", '{"path":"a.txt"}', { index: 0, id: "one" })],
+    [part("readFile", '{"path":"b.txt"}', { index: 0, id: "two" })])).map(({ id, args }) => [id, args.path]), [["one", "a.txt"], ["two", "b.txt"]]);
+});
+
+test("Gemini gets its thought signatures back for the current task only", async () => {
+  const wire = async (model, baseUrl = GEMINI) => {
+    let body;
+    await new OpenAICompatibleProvider({ baseUrl, defaultModel: model, fetchImpl: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return sse([{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }]);
+    } }).chat({ onDelta() {}, messages: [
+      { role: "user", content: "old" },
+      { role: "assistant", content: "", toolCalls: [{ id: "old", name: "readFile", args: {}, signature: "opaque-old" }] },
+      { role: "tool", content: "x", toolCallId: "old" },
+      { role: "user", content: "new" },
+      { role: "assistant", content: "", toolCalls: [{ id: "a", name: "readFile", args: {}, signature: "opaque-a" }, { id: "b", name: "readFile", args: {} }] },
+      { role: "tool", content: "x", toolCallId: "a" },
+      { role: "tool", content: "x", toolCallId: "b" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c", name: "readFile", args: {} }] },
+      { role: "tool", content: "x", toolCallId: "c" },
+    ] });
+    return body.messages.flatMap(({ tool_calls = [] }) => tool_calls.map(({ extra_content }) => extra_content?.google.thought_signature));
+  };
+  assert.deepEqual(await wire("gemini-3.5-flash-lite"), [undefined, "opaque-a", undefined, "skip_thought_signature_validator"]);
+  assert.deepEqual(await wire("gemini-2.5-flash"), [undefined, "opaque-a", undefined, undefined]);
+  assert.deepEqual(await wire("gemini-3.5-flash-lite", "https://openrouter.ai/api/v1"), [undefined, undefined, undefined, undefined]);
+});
+
 test("Anthropic stream emits text and completes a delegated tool call", async () => {
   const provider = new AnthropicProvider({
     fetchImpl: async () => sse([

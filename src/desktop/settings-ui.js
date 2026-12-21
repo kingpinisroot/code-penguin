@@ -38,6 +38,7 @@ const defaults = {
   "voice.language": "", "voice.device": "auto", "voice.unload-after": "5", "voice.trim-silence": true, "voice.remove-fillers": true,
   "voice.cleanup": false, "voice.dictionary": "", "voice.project-dictionary": "",
   "notifications.message-duration": "normal",
+  "notifications.approvals": true, "notifications.finished-runs": true, "notifications.approval-sound": true,
   "models.max-turns": "", "models.auto-continue": "0",
   "agent.autonomy": "50", "agent.max-concurrent-delegates": "4", "agent.communication": "adaptive", "agent.always-plan": false, "agent.plan-complex": true,
   "agent.clarify-early": true, "agent.implement-after-confirmation": true, "agent.confirm-approach": true,
@@ -741,39 +742,56 @@ export function mountSettings({ $, show, button, el, icon, onNavigate, navigate,
     const { summary, attention } = facts();
     const blocks = [];
     const board = el("div", undefined, "overview-board");
-    board.append(...summary.map(({ key, title, value, note, run }) => {
+    board.append(...summary.map(({ key, symbol, status, title, value, note, run }) => {
       const card = button("", run ?? (() => navigate(key)), "overview-card");
-      card.append(el("small", title), el("strong", value), ...(note ? [el("span", note)] : []));
+      card.dataset.focusKey = "card:" + key;
+      const heading = el("small");
+      heading.append(icon(symbol), el("span", title), icon("right"));
+      const primary = el("strong", value);
+      if (status) {
+        card.dataset.status = status;
+        primary.prepend(icon(status === "ready" ? "check" : "warning"));
+      }
+      card.append(heading, primary);
+      if (note) card.append(el("span", note));
       return card;
     }));
-    blocks.push(board);
-    const section = (title, rows) => {
-      const block = el("section", undefined, "overview-section");
+    const section = (kind, title, rows) => {
+      const block = el("section", undefined, "overview-section overview-" + kind);
+      const heading = el("h2", title);
+      if (kind === "attention") heading.prepend(icon("warning"));
+      if (kind === "modified") heading.append(el("small", String(rows.length)));
       const list = el("div", undefined, "settings-links");
       list.append(...rows);
-      block.append(el("h2", title), list);
+      block.append(heading, list);
       return block;
     };
-    if (attention.length) blocks.push(section("Needs attention", attention.map(({ title, note, run }) => {
+    if (attention.length) blocks.push(section("attention", "Needs attention", attention.map(({ key, title, note, run }) => {
       const row = button("", run);
-      row.append(icon("warning"), el("span", title), el("small", note), icon("right"));
+      row.dataset.focusKey = "attention:" + key;
+      row.append(el("span", title), el("small", note), icon("right"));
       return row;
     })));
+    blocks.push(board);
     const modified = [...detail.querySelectorAll(".setting[data-modified]")];
-    const row = node => {
+    const row = (node, kind) => {
       const id = node.dataset.settingId;
       const key = id.slice(0, id.indexOf("."));
       const link = button("", () => navigate(key, id.slice(key.length + 1)));
+      link.dataset.focusKey = kind + ":" + id;
       link.append(el("span", nameOf(node)), el("small", label(key)), icon("right"));
       return link;
     };
     const visited = recents().map(id => settingNodes().find(node => node.dataset.settingId === id)).filter(Boolean);
-    if (visited.length) blocks.push(section("Recently opened", visited.map(row)));
-    if (modified.length) blocks.push(section("Changed from default", modified.map(row)));
+    if (visited.length) blocks.push(section("recent", "Recently opened", visited.map(node => row(node, "recent"))));
+    if (modified.length) blocks.push(section("modified", "Changed from default", modified.map(node => row(node, "modified"))));
     const host = $("settings-overview");
-    const focused = [...host.querySelectorAll("button")].indexOf(document.activeElement);
+    const focused = host.contains(document.activeElement) && document.activeElement.dataset.focusKey;
     host.replaceChildren(...blocks);
-    host.querySelectorAll("button")[focused]?.focus({ preventScroll: true });
+    if (focused) {
+      const target = host.querySelector('[data-focus-key="' + CSS.escape(focused) + '"]');
+      (target ?? $("settings-page-title")).focus({ preventScroll: true });
+    }
   }
 
   /** Where a link leads today: controls that moved to another page are named by that page. */

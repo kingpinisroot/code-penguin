@@ -198,3 +198,46 @@ test("provider test returns 404 for unknown providers, 400 for invalid models an
   const conflict = await noPreferences.request("/api/providers/profile-local/test", "POST", undefined, 409);
   assert.match(conflict.error, /desktop/i);
 });
+
+const discover = "/api/providers/models/discover";
+
+test("discovery lists unsaved models and names, scrubs errors and supports anonymous endpoints", async t => {
+  const key = "fake-discovery-key";
+  const endpoint = await modelServer(t, (req, res) => {
+    if (req.url === "/error/models") return res.writeHead(401).end(`Rejected ${key}`);
+    res.end(JSON.stringify({ data: [{ id: "alpha", display_name: "Alpha" }, { id: key }, { id: "beta", name: key }] }));
+  });
+  const { request, saved } = await providerFixture(t);
+  const baseUrl = endpoint.url;
+  const result = await request(discover, "POST", { baseUrl, key });
+  assert.deepEqual(result.models, ["alpha", "beta"]);
+  assert.deepEqual(result.names, { alpha: "Alpha" });
+  assert.ok(!JSON.stringify(result).includes(key));
+  assert.equal(endpoint.requests[0].headers.authorization, `Bearer ${key}`);
+  const error = await request(discover, "POST", { baseUrl: baseUrl.replace("/v1", "/error"), key });
+  assert.equal(error.code, "unauthorized");
+  assert.ok(!JSON.stringify(error).includes(key));
+  assert.equal((await request(discover, "POST", { baseUrl })).ok, true);
+  assert.equal(endpoint.requests.at(-1).headers.authorization, undefined);
+  for (const invalid of ["http://example.org", "file:///tmp", baseUrl + "?query", "bad"]) {
+    await request(discover, "POST", { baseUrl: invalid }, 400);
+  }
+  assert.deepEqual(saved, []);
+});
+
+test("discovery confines saved credentials to the exact saved endpoint", async t => {
+  const endpoint = await modelServer(t, (_, res) => res.end(JSON.stringify({ data: [{ id: "one" }] })));
+  const profile = { id: "profile-local", label: "Local", baseUrl: endpoint.url, models: ["one"], hasKey: true };
+  const { request, saved, key } = await providerFixture(t, { providers: [profile] });
+  const { id, baseUrl } = profile;
+  for (const changed of [baseUrl + "/", baseUrl + "/other", "https://example.org"]) {
+    const error = await request(discover, "POST", { id, baseUrl: changed }, 400);
+    assert.match(error.error, /Enter the API key/);
+  }
+  assert.equal(endpoint.requests.length, 0);
+  assert.equal((await request(discover, "POST", { id, baseUrl })).ok, true);
+  assert.equal(endpoint.requests[0].headers.authorization, `Bearer ${key}`);
+  await request(discover, "POST", { id, baseUrl: baseUrl + "/other", key: "fake-new-key" });
+  assert.equal(endpoint.requests[1].headers.authorization, "Bearer fake-new-key");
+  assert.deepEqual(saved, []);
+});

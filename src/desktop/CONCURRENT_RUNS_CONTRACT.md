@@ -88,7 +88,14 @@ Successful configuration writes add two fields to their response:
 { appliesFrom: "next_run", activeRuns: number }   // activeRuns: runs that keep the earlier configuration
 ```
 
-Show "Applies to the next run" when `activeRuns > 0`. Appearance and composer preferences, project names and memory notes omit the fields: they take effect at once. Memory notes are data that a run reads when it needs them, so a running agent can see an edit. Stored credentials are read when a connection opens.
+Show "Applies to the next run" when `activeRuns > 0`. Appearance, composer and desktop notification preferences, project names and memory notes omit the fields: they take effect at once. Memory notes are data that a run reads when it needs them, so a running agent can see an edit. Stored credentials are read when a connection opens.
+
+`PUT /api/preferences` with `kind: "notifications"` replaces the global
+`notifyApprovals`, `notifyFinishedRuns` and `approvalSound` booleans in
+`bootstrap.defaults`. Omitted fields default to true. Non-boolean inputs
+return 400. Only an explicit false in the profile disables a choice.
+The server reads these settings when each notification is due, including
+during runs that started before the change.
 
 The running conversation itself stays protected: its model, reasoning effort, permission preset, attachments, history and deletion return 409 `session_busy`.
 

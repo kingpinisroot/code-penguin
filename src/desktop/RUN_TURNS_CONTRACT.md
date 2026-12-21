@@ -108,7 +108,7 @@ When several items are delivered at the same boundary, each gets its own `turn_s
 | `runtime` | The target runtime. |
 | `permissionPreset` | Preset for the new segment. Default: the previous segment's preset, else the global default. |
 | `confirmFullAccess` | Must be `true`, with `permissionPreset: "full-access"` sent explicitly, whenever the new segment would run with Full Access, even when the previous segment already did. Otherwise 400 `full_access_unconfirmed`. |
-| `runtimeSelection` | Vendor target: `{ model, effort }`, validated like any run, and against the vendor's advertised choices before its thread opens. Penguin target: optional `{ provider?, model, effort? }`, validated against saved providers like the switch endpoint. |
+| `runtimeSelection` | Vendor target: `{ model, effort, fast?, ultracode? }` (the last two are booleans, off when absent), validated like any run, and against the vendor's advertised choices before its thread opens. Penguin target: optional `{ provider?, model, effort? }`, validated against saved providers like the switch endpoint. |
 
 **Refused (400, nothing changes):** `continueSession: true`; `POST /api/sessions/:id/regenerate` with another runtime; `/continue` and the native slash commands that act on the current chat (code `handoff_unsupported`; `/subagent`, `/plan`, `/review` and skill commands are allowed); a chat whose project now points at another folder ("Restore the original workspace before switching."); invalid `runtimeSelection`/`reasoning`. The busy and lease checks of every run apply (409 `session_busy`, 409 "The active runtime changed. Reload this chat.").
 

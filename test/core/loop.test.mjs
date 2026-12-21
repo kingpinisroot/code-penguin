@@ -93,6 +93,19 @@ test("agent loop executes a tool call and feeds its result back to the model", a
   }
 });
 
+test("a blank reply is reported instead of ending the run silently", async (t) => {
+  const ws = await workspace();
+  t.after(ws.cleanup);
+  const logs = async (reply) => {
+    const events = [];
+    await runAgentLoop({ prompt: "answer", workspace: ws.dir, provider: providerFrom([final(reply)], []),
+      permissionMode: "bypass", sandboxManager: new SandboxManager("off", [], ws.dir), ui: { onEvent: (event) => events.push(event) } });
+    return events.filter(({ type, data }) => type === "log" && /without an answer/.test(data)).length;
+  };
+  assert.equal(await logs(" \n"), 1);
+  assert.equal(await logs("done"), 0);
+});
+
 test("subagents inherit the active sandbox provider", async (t) => {
   const ws = await workspace();
   t.after(ws.cleanup);

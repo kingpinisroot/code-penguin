@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { HostToolProvider, ToolApprovalRequest } from "../core/loop.js";
 import type { PermissionEngine } from "../permissions/engine.js";
 import type { RuntimeToolset } from "../runtime/agent.js";
-import { SHELL_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
+import { REQUEST_SECRET_TOOL_SPEC, SHELL_TOOL_SPEC } from "../runtime/orchestrator-tools.js";
 import type { SandboxManager } from "../sandbox/manager.js";
 import { bash } from "../tools/bash.js";
 import { conversationSearch, conversationSearchSpec } from "../tools/conversations.js";
@@ -80,6 +80,19 @@ export interface DesktopToolBinding {
   orchestrator?: RunOrchestrator;
   /** Workspace and project scope of conversationSearch. External runtimes only; native runs have the built-in tool. */
   conversations?(): Pick<ToolContext, "workspace" | "conversations">;
+  /** The chat's secrets (request_secret). Without it the tool is not offered. */
+  secrets?: ChatSecrets;
+}
+
+/**
+ * Secrets the user enters for this chat (src/desktop/secret-vault.ts). `request` shows the
+ * private form and returns the stored names; values never leave the desktop process except
+ * as the environment of one shell command.
+ */
+export interface ChatSecrets {
+  request(args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  environment(names: readonly string[]): Record<string, string>;
+  scrub(value: unknown): unknown;
 }
 
 /** Turn API errors into tool errors that keep their stable code. */
@@ -103,26 +116,36 @@ export interface ExternalShell {
   prompts: boolean;
   approve(request: ToolApprovalRequest): Promise<boolean>;
   env?: NodeJS.ProcessEnv;
+  /** The chat's secrets for the `secrets` argument; without it the argument is refused. */
+  secretEnvironment?(names: readonly string[]): Record<string, string>;
 }
 
 async function runExternalShell(shell: ExternalShell, permissions: Pick<PermissionEngine, "checkTool">,
   args: Record<string, unknown>, signal: AbortSignal) {
-  const { command, cwd, timeoutMs } = args;
+  const { command, cwd, timeoutMs, secrets } = args;
   if (typeof command !== "string" || !command.trim()) throw new Error("shell: command must be a non-empty string.");
+  if (secrets !== undefined && (!Array.isArray(secrets) || secrets.length > 8 || secrets.some((name) => typeof name !== "string"))) {
+    throw new Error("shell: secrets must be a list of up to 8 secret names.");
+  }
+  const names = (secrets ?? []) as string[];
+  if (names.length && !shell.secretEnvironment) throw new Error("shell: no secrets are available here. Ask the user with request_secret.");
   if (cwd !== undefined && typeof cwd !== "string") throw new Error("shell: cwd must be a string.");
   if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs))) {
     throw new Error("shell: timeoutMs must be a number.");
   }
   const decision = permissions.checkTool("bash", { command }, true);
   if (decision === "deny") throw new Error("A permission rule or Penguin's dangerous-command check does not allow this command.");
-  if (decision === "ask" && shell.prompts && !await shell.approve({ turn: 1, tool: "shell", args: { command, ...(cwd ? { cwd } : {}) },
+  if (decision === "ask" && shell.prompts && !await shell.approve({ turn: 1, tool: "shell",
+    args: { command, ...(cwd ? { cwd } : {}), ...(names.length ? { secrets: names } : {}) },
     reason: "Allow this shell command once?" })) {
     throw new Error("The user declined this command.");
   }
   signal.throwIfAborted();
-  const result = await bash({ command, ...(cwd !== undefined ? { cwd } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}) },
-    { workspace: shell.workspace, sandbox: shell.sandbox, signal, env: shell.env ?? process.env,
-      readOnly: shell.sandbox.getMode() === "read-only" });
+  const result = await bash({ command, ...(cwd !== undefined ? { cwd } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(names.length ? { secrets: names } : {}) },
+  { workspace: shell.workspace, sandbox: shell.sandbox, signal, env: shell.env ?? process.env,
+    readOnly: shell.sandbox.getMode() === "read-only",
+    ...(shell.secretEnvironment ? { secretEnvironment: (list: readonly string[]) => shell.secretEnvironment!(list) } : {}) });
   return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, timedOut: result.timedOut };
 }
 
@@ -151,14 +174,20 @@ export function externalDesktopTools(binding: Omit<DesktopToolBinding, "orchestr
   const tools = desktopTools(binding);
   const { conversations } = binding;
   const allowed = (name: string, args?: Record<string, unknown>) => permissions.checkTool(name, args, true) === "allow";
+  // Secrets are only usable through Penguin's shell, so request_secret comes with it. Rules apply as to the other tools.
+  const secrets = shell?.secretEnvironment ? binding.secrets : undefined;
   return {
-    specs: [...tools.specs, ...(conversations ? [conversationSearchSpec] : [])].filter(({ name }) => allowed(name))
-      .concat(shell ? [SHELL_TOOL_SPEC] : []),
+    specs: [...tools.specs.filter(({ name }) => name !== REQUEST_SECRET_TOOL_SPEC.name || secrets), ...(conversations ? [conversationSearchSpec] : [])]
+      .filter(({ name }) => allowed(name)).concat(shell ? [SHELL_TOOL_SPEC] : []),
     async call(name, args, callId, callSignal) {
       if (shell && name === SHELL_TOOL_SPEC.name) {
         return runExternalShell(shell, permissions, args, callSignal ? AbortSignal.any([signal, callSignal]) : signal);
       }
+      if (name === REQUEST_SECRET_TOOL_SPEC.name && !secrets) throw new Error("Secrets are not available in this session.");
       if (!allowed(name, args)) throw new Error("A permission rule does not allow this tool.");
+      if (secrets && name === REQUEST_SECRET_TOOL_SPEC.name) {
+        return secrets.request(args, callSignal ? AbortSignal.any([signal, callSignal]) : signal);
+      }
       if (conversations && name === conversationSearchSpec.name) return conversationSearch(args, { ...conversations(), signal });
       return tools.execute(name, args, { signal, callId: callId ?? `call-${randomUUID()}` } as Parameters<typeof tools.execute>[2]);
     },
@@ -169,12 +198,16 @@ export function externalDesktopTools(binding: Omit<DesktopToolBinding, "orchestr
 export function desktopTools(binding: DesktopToolBinding): HostToolProvider {
   let created = 0;
   let proposed = 0;
+  const { secrets } = binding;
   return {
     specs: [ARTIFACT_TOOL_SPEC, MEMORY_DRAFT_TOOL_SPEC,
-      ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC] : [])],
+      ...(binding.orchestrator ? [ORCHESTRATOR_CAPABILITIES_TOOL_SPEC, DELEGATE_TASK_TOOL_SPEC] : []),
+      ...(secrets ? [REQUEST_SECRET_TOOL_SPEC] : [])],
     ...(binding.orchestrator ? { parallel: { tool: DELEGATE_TASK_TOOL_SPEC.name, limit: binding.orchestrator.maxConcurrent } } : {}),
+    ...(secrets ? { secrets: { environment: (names: readonly string[]) => secrets.environment(names), scrub: (value: unknown) => secrets.scrub(value) } } : {}),
     async execute(name, input, { signal, callId, parent }) {
       if (signal?.aborted) throw new Error("Run stopped");
+      if (secrets && name === REQUEST_SECRET_TOOL_SPEC.name) return secrets.request(input, signal);
       const { scrub } = binding;
       const args = scrub && (name === "artifactWrite" || name === "proposeMemory")
         ? Object.fromEntries(Object.entries(input).map(([key, value]) => [key, typeof value === "string" ? scrub(value) : value])) : input;

@@ -179,3 +179,66 @@ test("external shell runs in Penguin's sandbox, hides other folders and keeps th
   await assert.rejects(delegate.call("shell", { command: "rm -rf /" }), /dangerous-command check/);
   await assert.rejects(delegate.call("artifactWrite", { title: "T", content: "C" }), /Unknown tool: artifactWrite/);
 });
+
+test("secrets reach one shell command as environment variables and request_secret comes only with Penguin's shell", async (t) => {
+  const { workspace, binding } = await fixture(t);
+  const probe = await new SandboxManager("workspace-write", [], workspace).diagnose();
+  if (probe.status !== "available") return t.skip(`Bubblewrap unavailable: ${probe.detail}`);
+  const signal = new AbortController().signal;
+  const stored = { DEMO_TOKEN: "demo-secret-value" };
+  const requests = [];
+  const secrets = {
+    async request(args) { requests.push(args); return { stored: ["DEMO_TOKEN"] }; },
+    environment(names) {
+      const missing = names.filter((name) => !Object.hasOwn(stored, name));
+      if (missing.length) throw new Error(`No secret named ${missing.join(", ")} in this chat.`);
+      return Object.fromEntries(names.map((name) => [name, stored[name]]));
+    },
+    scrub: (value) => value,
+  };
+  const shell = { workspace, sandbox: new SandboxManager("workspace-write", [], workspace), prompts: false, approve: async () => false,
+    secretEnvironment: (names) => secrets.environment(names) };
+  const tools = externalDesktopTools({ ...binding, secrets }, new PermissionEngine([], "ask"), signal, shell);
+  assert.ok(tools.specs.some(({ name }) => name === "request_secret"));
+  assert.deepEqual(await tools.call("request_secret", { reason: "Test.", secrets: [{ name: "DEMO_TOKEN", label: "Demo" }] }),
+    { stored: ["DEMO_TOKEN"] });
+  assert.equal(requests.length, 1);
+
+  const used = await tools.call("shell", { command: 'printf "%s" "${#DEMO_TOKEN}"; printf "|%s" "${OTHER:-unset}"', secrets: ["DEMO_TOKEN"] });
+  assert.equal(used.exitCode, 0);
+  assert.equal(used.stdout, `${stored.DEMO_TOKEN.length}|unset`);
+  // Only for that command: the next one does not have it.
+  assert.equal((await tools.call("shell", { command: 'printf "%s" "${DEMO_TOKEN:-unset}"' })).stdout, "unset");
+  await assert.rejects(tools.call("shell", { command: "true", secrets: ["MISSING"] }), /No secret named MISSING/);
+  await assert.rejects(tools.call("shell", { command: "true", secrets: "DEMO_TOKEN" }), /list of up to 8/);
+
+  // Without secret access (Codex, or a shell without it) the tool is neither offered nor callable, and names are refused.
+  const plain = externalDesktopTools({ ...binding, secrets }, new PermissionEngine([], "ask"), signal,
+    { ...shell, secretEnvironment: undefined });
+  assert.ok(!plain.specs.some(({ name }) => name === "request_secret"));
+  await assert.rejects(plain.call("request_secret", { reason: "x", secrets: [] }), /not available/);
+  await assert.rejects(plain.call("shell", { command: "true", secrets: ["DEMO_TOKEN"] }), /no secrets are available/);
+  const noShell = externalDesktopTools({ ...binding, secrets }, new PermissionEngine([], "ask"), signal);
+  assert.ok(!noShell.specs.some(({ name }) => name === "request_secret"));
+  // Permission rules apply as to the other tools: deny and ask both withhold it, and a call is refused before the form opens.
+  for (const decision of ["deny", "ask"]) {
+    const ruled = externalDesktopTools({ ...binding, secrets }, new PermissionEngine([{ tool: "request_secret", decision }], "ask"), signal, shell);
+    assert.ok(!ruled.specs.some(({ name }) => name === "request_secret"), decision);
+    await assert.rejects(ruled.call("request_secret", { reason: "x", secrets: [{ name: "DEMO_TOKEN", label: "Demo" }] }), /permission rule/);
+  }
+  assert.equal(requests.length, 1);
+
+  // A delegate's shell uses the chat's secrets too, but cannot ask for new ones.
+  const delegate = externalShellTools(shell, new PermissionEngine([], "ask"), signal);
+  assert.deepEqual(delegate.specs.map(({ name }) => name), ["shell"]);
+  assert.equal((await delegate.call("shell", { command: 'printf "%s" "${#DEMO_TOKEN}"', secrets: ["DEMO_TOKEN"] })).stdout,
+    String(stored.DEMO_TOKEN.length));
+
+  // Native runs: request_secret is a host tool, and the provider hands the loop the environment and scrubber.
+  const native = desktopTools({ ...binding, secrets });
+  assert.ok(native.specs.some(({ name }) => name === "request_secret"));
+  assert.deepEqual(native.secrets.environment(["DEMO_TOKEN"]), stored);
+  assert.deepEqual(await native.execute("request_secret", { reason: "Again.", secrets: [] }, { callId: "c1" }), { stored: ["DEMO_TOKEN"] });
+  assert.equal(desktopTools(binding).secrets, undefined);
+  assert.ok(!desktopTools(binding).specs.some(({ name }) => name === "request_secret"));
+});

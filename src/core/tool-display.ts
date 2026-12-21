@@ -6,6 +6,7 @@
 // Contracts: src/desktop/TOOL_EVENTS_CONTRACT.md, src/desktop/ACTIVITY_CONTRACT.md.
 import { isStoppedError } from "../subagents/control.js";
 import { redactSecretsInString } from "../sessions/index.js";
+import { isRunTool, ORCHESTRATOR_MCP_NAME } from "../runtime/orchestrator-tools.js";
 import { browserResultSources, makeSource, mcpResultSources, redactUrlForDisplay, revalidateSources, uniqueSources,
   type ToolSource } from "./tool-sources.js";
 
@@ -246,7 +247,8 @@ function describeCall(name: string, args: unknown): Description {
   const quoted = (text: string) => `“${oneLine(redactSecretsInString(text), 80)}”`;
   const shown = (text: string) => oneLine(redactSecretsInString(text), 100);
   switch (name) {
-    case "bash": return { category: "command", summary: str(input, "command") ? `Ran ${shown(str(input, "command")!)}` : "Ran a command" };
+    case "bash":
+    case "shell": return { category: "command", summary: str(input, "command") ? `Ran ${shown(str(input, "command")!)}` : "Ran a command" };
     case "readFile": return { category: "read", summary: path ? `Read ${shown(path)}` : "Read a file", input: pick(input, ["path", "offset", "limit"]) };
     case "listFiles": return { category: "read", summary: `Listed ${shown(path ?? ".")}`, input: pick(input, ["path"]) };
     case "sourceList": return { category: "read", summary: "Listed an attached source", input: pick(input, ["path"]) };
@@ -292,6 +294,11 @@ function describeCall(name: string, args: unknown): Description {
     case "browserFill": return { category: "browser", summary: "Filled a field", input: pick(input, ["ref", "submit"]) };
     case "browserWait": return { category: "browser", summary: str(input, "for") === "text" && str(input, "text") ? `Waited for ${quoted(str(input, "text")!)}` : "Waited",
       input: pick(input, ["for", "text"]) };
+    case "orchestrator_capabilities": return { category: "agent",
+      summary: str(input, "search") ? `Looked up agents and models for ${quoted(str(input, "search")!)}` : "Checked available agents and models",
+      input: pick(input, ["search"]) };
+    // Names and the reason only: the values never reach the call.
+    case "request_secret": return { category: "other", summary: "Asked for a secret", input: pick(input, ["reason"]) };
     case "task": {
       const agent = str(input, "agent");
       const prompt = str(input, "prompt");
@@ -308,6 +315,7 @@ function describeCall(name: string, args: unknown): Description {
     }
   }
   const mcp = mcpToolName(name);
+  if (mcp?.server === ORCHESTRATOR_MCP_NAME && isRunTool(mcp.tool)) return describeCall(mcp.tool, args);
   if (mcp) {
     const { fields, omitted } = genericFields(input);
     const query = QUERY_ARGS.map((key) => str(input, key)).find(Boolean);
@@ -575,6 +583,10 @@ export function runtimeActivityDisplay(activity: { name: string; status: string;
       input: [...(query ? [field("query", query)] : []), ...(url ? [field("url", url)] : [])] };
     // Codex reports the pages it opened, not its search results.
     if (url && status === "completed") sources = uniqueSources([makeSource({ url, kind: "page", origin: "codex" })]);
+  } else if (!command && (details.kind === "mcpToolCall" ? details.server === ORCHESTRATOR_MCP_NAME && isRunTool(details.tool)
+    : !details.kind && isRunTool(activity.name))) {
+    // Penguin's own tools read the same in every agent. Codex calls them without a server.
+    description = describeCall(details.tool ?? activity.name, details.arguments);
   } else if (!command && details.kind === "mcpToolCall" && details.server && details.tool) {
     const server = oneLine(details.server, 80);
     const tool = oneLine(details.tool, 80);

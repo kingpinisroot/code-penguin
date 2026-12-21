@@ -949,3 +949,15 @@ test("DeepSeek's /anthropic endpoint uses the Messages API and replays thinking;
   assert.deepEqual(anthropic.body.messages[1].content.map(({ type }) => type), ["tool_use"]);
   assert.deepEqual([anthropicModels.url, anthropicModels.headers["x-api-key"]], ["https://api.anthropic.com/v1/models", "fixture-key"]);
 });
+
+test("OpenAI-compatible: a Gemini model saved with the list's models/ prefix is sent without it", async () => {
+  const bodies = [];
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+  };
+  const gemini = new OpenAICompatibleProvider({ id: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    apiKey: "fixture", fetchImpl, maxRetries: 0 });
+  await gemini.chat({ messages: [{ role: "user", content: "Hi" }], model: "models/gemini-demo-flash" });
+  assert.equal(bodies[0].model, "gemini-demo-flash");
+});

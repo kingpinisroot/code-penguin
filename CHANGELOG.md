@@ -2,6 +2,23 @@
 
 Each section lists what changed in that release. Releases go up in steps of 0.0.1.
 
+## 0.5.7
+
+- Codex runs under Penguin’s permission profiles in Read Only and Workspace Write. Its commands see only the project: other folders and the sign-ins of every tool stay hidden. Under Workspace Write they get a private temp folder. Codex keeps its own shell.
+- Turn desktop notifications for waiting approvals and finished runs on or off in Settings → Notifications, and choose whether approvals play a sound.
+- During a run, Queue after run and Stop stay on the composer’s toolbar row instead of wrapping below it.
+- Fetch models in Add provider and Edit provider lists what an endpoint offers for the entered key. Search the list and check the models you want; nothing is saved until you save the provider. A saved key is only used for its own base URL.
+- Gemini API models work without editing their IDs: Fetch models and Refresh model list show them without the `models/` prefix, and a model saved with it is sent without it.
+- Gemini models can use tools through Google’s OpenAI-compatible API. Penguin used to drop their tool calls, which left an empty reply. If a model does send nothing, the chat now says so.
+- While Claude Code, Codex, OpenCode or Antigravity works, the chat shows their notices, such as why Fast mode is off.
+- Agents ask for API keys, tokens and passwords with a private form in the chat instead of having you paste them. Penguin, Claude Code, OpenCode and Antigravity get only the names: Penguin’s shell sets the value for one command, removes the exact value from tool output, and keeps it in memory for that chat until Code Penguin quits. An eye button shows what you typed.
+- Turn on Fast mode for Codex and Claude Code, and Ultracode for Claude Code, in the model picker. Both are off by default and saved per chat. The picker shows what Fast mode costs: Claude bills it as usage credits, not through your plan.
+- A Claude Code turn waits for its workflows and background agents instead of ending while they run.
+- Penguin’s own tools have readable names in every agent’s activity, such as “Checked available agents and models” instead of `orchestrator_capabilities`.
+- Settings → Overview puts what needs attention first, marks ready and restricted states with icons, and lists changed settings in compact columns.
+- A short message of yours keeps a small bubble instead of stretching to the width of its buttons.
+- Icons sit in the middle of their buttons, such as the three dots on model cards.
+
 ## 0.5.6
 
 - Claude Code, OpenCode and Antigravity run shell commands in Penguin’s sandbox under Read Only and Workspace Write, in chats and in delegated tasks. Commands inside the project run without approval. Other folders and sign-ins stay hidden.

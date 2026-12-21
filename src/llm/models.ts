@@ -27,6 +27,19 @@ export interface ProviderModel {
   capabilities?: ModelCapabilities;
 }
 
+/**
+ * The Gemini API lists its models as `models/<name>`, but its OpenAI-compatible
+ * chat endpoint takes only `<name>`. Other endpoints keep their IDs as they are.
+ */
+export function providerModelId(endpoint: string, id: string): string {
+  return id.startsWith("models/") && isGeminiEndpoint(endpoint) ? id.slice("models/".length) : id;
+}
+
+/** Google's own Gemini API, whose OpenAI-compatible format differs from OpenAI's in a few places. */
+export function isGeminiEndpoint(endpoint: string): boolean {
+  return new URL(endpoint).hostname === "generativelanguage.googleapis.com";
+}
+
 function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -130,7 +143,8 @@ export async function listModelMetadata(fetcher: typeof fetch, endpoint: string,
           /[\x00-\x1f\x7f]/.test(id) || (secret && id.includes(secret))) continue;
       const name = row.display_name ?? row.name;
       const reasoning = discoverReasoning(row, paginated);
-      const model: ProviderModel = { id: id.trim() };
+      const model: ProviderModel = { id: providerModelId(endpoint, id.trim()) };
+      if (!model.id) continue;
       if (typeof name === "string" && name.trim() && name.length <= 160 &&
           !/[\x00-\x1f\x7f]/.test(name) && (!secret || !name.includes(secret))) model.name = name.trim();
       if (reasoning) model.reasoning = reasoning;

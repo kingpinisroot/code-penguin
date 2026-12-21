@@ -235,6 +235,24 @@ test("result previews of non-command tools are bounded and redacted at the cut",
   assert.doesNotMatch(big.output.text, /abcdefghijkl/);
 });
 
+test("Penguin's own tools have the same readable labels in every agent", () => {
+  const calls = [
+    ["orchestrator_capabilities", {}, "agent", "Checked available agents and models"],
+    ["orchestrator_capabilities", { search: "gemini" }, "agent", "Looked up agents and models for “gemini”"],
+    ["delegate_task", { task: "x", target: { model: "gpt-x" } }, "agent", "Delegated to gpt-x"],
+    ["shell", { command: "npm test" }, "command", "Ran npm test"],
+    ["request_secret", { reason: "Call the API", secrets: [{ name: "API_KEY", label: "Key" }] }, "other", "Asked for a secret"],
+  ];
+  for (const [name, args, category, summary] of calls) {
+    const mcp = (server) => runtimeActivityDisplay({ name, status: "completed", details: { kind: "mcpToolCall", server, tool: name, arguments: args } });
+    for (const display of [toolStartDisplay(name, args), toolStartDisplay(`mcp__penguin_orchestrator__${name}`, args), mcp("penguin_orchestrator")]) {
+      assert.deepEqual([display.category, display.summary, display.mcp], [category, summary, undefined]);
+    }
+    assert.equal(mcp("other").mcp.server, "other", "a server the user added keeps its name");
+  }
+  assert.equal(runtimeActivityDisplay({ name: "orchestrator_capabilities", status: "completed" }).summary, "Checked available agents and models");
+});
+
 test("delegate_task carries target metadata and storedActivities preserves redacted subagent details", () => {
   const args = { task: "Investigate", target: { runtime: "opencode", model: "subq/subq-savant-1.4" }, title: "Savant" };
   const start = toolStartDisplay("delegate_task", args);
