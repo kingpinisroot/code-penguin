@@ -3,7 +3,7 @@
 //
 //   GET    /api/themes                 { themes, activeThemeId }
 //   POST   /api/themes/apply           { id } — null returns to the accent and system color presets
-//   POST   /api/themes/import          { data } — a theme object or its JSON text
+//   POST   /api/themes/import          { data } — a Penguin or T3 Code theme object or its JSON text
 //   GET    /api/themes/:id/export      the theme file
 //   DELETE /api/themes/:id             remove an imported theme that is not applied
 //   GET    /api/catalog                { categories, entries }
@@ -22,6 +22,7 @@ import type { ProviderProfile } from "./providers.js";
 import { RequestError } from "./request.js";
 import { SKILL_LIMITS } from "./skill-catalog.js";
 import { auditTheme, isThemeId, parseTheme, THEME_LIMITS, ThemeError, type ThemeDefinition } from "./theme.js";
+import { convertThemeInput, ThemeInputTooLargeError, type ConvertedThemeInput } from "./theme-convert.js";
 import arcticObsidian from "./themes/arctic-obsidian.json";
 import borealMoss from "./themes/boreal-moss.json";
 import coralDawn from "./themes/coral-dawn.json";
@@ -66,19 +67,18 @@ function invalidTheme(error: unknown): never {
   throw error;
 }
 
-/** Validate an import: an object or its JSON text, at most THEME_LIMITS.bytes. */
-export function readThemeImport(data: unknown): ThemeDefinition {
-  const text = typeof data === "string" ? data : JSON.stringify(data) ?? "";
-  if (Buffer.byteLength(text) > THEME_LIMITS.bytes) {
-    throw new RequestError(413, `A theme can be at most ${THEME_LIMITS.bytes / 1024} KiB.`, "theme_too_large", { limit: THEME_LIMITS.bytes });
+/**
+ * Validate an import: a Penguin theme or T3 Code theme file, as an object or
+ * its JSON text. Returns the converted theme(s), their format and any notes.
+ */
+export function readThemeImport(data: unknown): ConvertedThemeInput {
+  try { return convertThemeInput(data); }
+  catch (error) {
+    if (error instanceof ThemeInputTooLargeError) {
+      throw new RequestError(413, error.message, "theme_too_large", { limit: error.limit });
+    }
+    return invalidTheme(error);
   }
-  let value = data;
-  if (typeof data === "string") {
-    try { value = JSON.parse(data); }
-    catch { throw new RequestError(400, "The theme is not valid JSON.", "invalid_theme", { field: "" }); }
-  }
-  try { return parseTheme(value); }
-  catch (error) { return invalidTheme(error); }
 }
 
 /**
@@ -210,12 +210,29 @@ export async function handleThemeRoute(request: IncomingMessage, response: Serve
     return true;
   }
   if (pathname === "/api/themes/import" && request.method === "POST") {
-    // JSON text inside JSON can double in size; the theme itself is checked against THEME_LIMITS.bytes.
-    const { data } = await body(request, 64);
+    // JSON text inside JSON can double in size; the raw theme itself is checked by readThemeImport (256 KiB for T3).
+    const { data } = await body(request, 1024);
     if (data === undefined) throw new RequestError(400, "Send the theme as data.", "invalid_parameter", { parameter: "data" });
-    const theme = readThemeImport(data);
-    await exclusive(() => themes.install(theme));
-    json(response, { theme: await themeById(theme.id) }, 201);
+    const imported = readThemeImport(data);
+    await exclusive(async () => {
+      const existing = await themes.list();
+      const ids = new Set(existing.themes.map((theme) => theme.id));
+      for (const theme of imported.themes) {
+        if (ids.has(theme.id)) {
+          throw new RequestError(409, `A theme with the ID "${theme.id}" already exists.`, "theme_exists", { id: theme.id });
+        }
+      }
+      const installed = existing.themes.filter((theme) => theme.installed).length;
+      if (installed + imported.themes.length > THEME_LIMITS.installed) {
+        throw new RequestError(409, `Remove a theme first. You can keep up to ${THEME_LIMITS.installed} imported themes.`, "theme_limit",
+          { limit: THEME_LIMITS.installed });
+      }
+      for (const theme of imported.themes) await themes.install(theme);
+    });
+    const summaries = await Promise.all(imported.themes.map((theme) => themeById(theme.id)));
+    json(response, {
+      theme: summaries[0], themes: summaries, format: imported.format, notes: imported.notes,
+    }, 201);
     return true;
   }
   const route = pathname.match(/^\/api\/themes\/([a-z0-9][a-z0-9-]{0,62})(\/export)?$/);

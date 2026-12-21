@@ -2679,6 +2679,21 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
     [2, 2, 2, 0]);
 });
 
+test("fenced code without a language is colored when it clearly is code, command output stays plain", threadBrowser, async t => {
+  const code = "```\nfunction hello(name) {\n  return \"Hallo \" + name;\n}\n```";
+  const output = "```\n[main c663ce8] Remove notes.md\n 1 file changed, 6 deletions(-)\n```";
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Unlabeled code");
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Show code" });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: code + "\n\nAnd the commit:\n\n" + output });
+  });
+  await evaluate('q(".session").click()');
+  await until('document.querySelectorAll(".code-block").length === 2');
+  assert.ok(await evaluate('!!document.querySelectorAll(".code-block")[0].querySelector("code [class^=hljs-]")'));
+  assert.ok(await evaluate('!document.querySelectorAll(".code-block")[1].querySelector("code [class^=hljs-]")'));
+  assert.equal(await evaluate('document.querySelectorAll(".code-block")[0].querySelector(".code-language").textContent'), "Code");
+});
+
 test("structured Markdown without a Markdown fence stays an ordinary message after reopening", threadBrowser, async t => {
   const rust = "```rust\nfn main() {}\n```";
   const documents = ["# Heading", "- One\n- Two", "| A | B |\n|---|---|\n| 1 | 2 |", "> Quote",
@@ -8787,6 +8802,66 @@ test("new transcript review and checkpoint surfaces fit narrow 320, 390 and 700 
   }
 });
 
+test("theme import accepts T3 JSON with live preview, cancellation and light/dark slots", threadBrowser, async t => {
+  const appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
+  const { evaluate, until, url, send } = await threadPage(t, async create => { await create("Import"); }, {
+    get: () => ({ appearance }), keyStorage: () => false, key: async () => undefined,
+  });
+  const api = desktopApi(url);
+  await evaluate('q("[data-view=settings]").click(); q("[data-settings=interface]").click()');
+  await until('q("#theme-grid .theme-card")');
+  const source = JSON.stringify({
+    version: 1, id: "rosewood", name: "Rosewood", appearance: "dark",
+    colors: { canvas: "#101018", surface: "#1a1a28", accent: "#ff79c6" },
+    variants: { light: { canvas: "#fffafd", surface: "#ffffff", accent: "#b00055" } },
+    css: "body { display: none }",
+  }, null, 2);
+  const canvas = 'document.documentElement.style.getPropertyValue("--canvas")';
+  const original = await evaluate(canvas);
+  await evaluate(`window.pasteTheme = value => {
+    const input = q("#dialog-body textarea");
+    input.value = value;
+    input.dispatchEvent(new Event("input"));
+  };
+  q("#theme-import").click();
+  pasteTheme("x".repeat(262145))`);
+  assert.match(await evaluate('q(".theme-import-error").textContent'), /256 KiB/);
+  await evaluate(`pasteTheme(${JSON.stringify(source)})`);
+  assert.equal(await evaluate('q(".theme-import-format").textContent'), "T3 Code theme");
+  assert.match(await evaluate('q(".theme-import-result ul").textContent'), /Custom CSS is not imported/);
+  assert.equal(await evaluate(canvas), "#101018");
+  await evaluate('const variant = q(".theme-import-facts select"); variant.selectedIndex = 1; variant.dispatchEvent(new Event("change"))');
+  assert.equal(await evaluate(canvas), "#fffafd");
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until(`!q("#dialog").open && ${canvas} === "${original}"`);
+  assert.equal((await api("/api/themes")).themes.length, 10);
+
+  for (const close of ["#cancel", "#dialog-x"]) {
+    await evaluate(`q("#theme-import").click(); pasteTheme(${JSON.stringify(source)}); q("${close}").click()`);
+    await until(`!q("#dialog").open && ${canvas} === "${original}"`);
+  }
+
+  const native = { id: "custom-dark", name: "Custom dark", appearance: "dark",
+    seeds: { background: "#0b0f12", surface: "#12171b", accent: "#5fe3c6" } };
+  await evaluate(`q("#theme-import").click(); pasteTheme(${JSON.stringify(JSON.stringify(native))})`);
+  assert.equal(await evaluate('q(".theme-import-format").textContent'), "Penguin theme");
+  await evaluate('q("#cancel").nextElementSibling.click()');
+  await until(`!q("#dialog").open && ${canvas} === "${original}"`);
+  assert.equal((await api("/api/themes")).themes.length, 11);
+  assert.equal((await api("/api/themes")).activeThemeId, null);
+
+  await evaluate(`q("#theme-import").click();
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File([${JSON.stringify(source)}], "rosewood.json"));
+    q("#dialog").dispatchEvent(new DragEvent("drop", { dataTransfer }))`);
+  await until('q(".theme-import-facts select") && !q("#confirm").disabled');
+  await evaluate('q("#confirm").click()');
+  await until('!q("#dialog").open && q("#dark-theme").value === "rosewood" && q("#light-theme").value === "rosewood-light"');
+  await waitFor(async () => (await api("/api/themes")).activeThemeId === "rosewood", "dark variant active");
+  assert.equal(await evaluate(canvas), "#101018");
+});
+
 test("Theme Shelf previews, applies, reverts and filters bundled themes with slots, import, export and contrast meters", threadBrowser, async t => {
   let appearance = { theme: "dark", accent: "green", systemColor: "penguin", palette: {} };
   const { evaluate, until, url } = await threadPage(t, async create => { await create("Theme shelf"); }, {
@@ -8891,7 +8966,7 @@ test("Theme Shelf previews, applies, reverts and filters bundled themes with slo
   await until('q("#dialog").open && q("#dialog-title").textContent === "Import theme"');
   await evaluate('input("#dialog-body textarea", "{not json")');
   await until('q("#dialog-body .theme-import-error")');
-  assert.equal(await evaluate('q("#dialog-body .theme-import-error").textContent'), "This is not valid JSON.");
+  assert.equal(await evaluate('q("#dialog-body .theme-import-error").textContent'), "The theme is not valid JSON.");
   const duplicate = JSON.stringify({ id: "arctic-obsidian", name: "Duplicate", appearance: "dark",
     seeds: { background: "#0b0f12", surface: "#12171b", accent: "#5fe3c6" } });
   await evaluate(`input("#dialog-body textarea", ${JSON.stringify(duplicate)})`);
@@ -10104,4 +10179,104 @@ test("find in chat navigates matches and clears highlights", threadBrowser, asyn
   assert.equal(await evaluate('q("#chat-find output").textContent'), "2 of 2");
   await key("Escape");
   assert.ok(await evaluate('!q("mark.chat-result") && q(".user .chat-link:last-of-type").textContent === "example.org/docs"'));
+});
+
+async function gitPanelPage(t) {
+  let git, remote;
+  const page = await threadPage(t, async (create, { workspace, home }) => {
+    const { setProjectTrust } = await import("../../src/config/index.ts");
+    await setProjectTrust(home, workspace, true);
+    git = (...args) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
+    remote = join(home, "origin.git");
+    git("init", "-q", "-b", "feature");
+    git("init", "-q", "--bare", remote);
+    git("remote", "add", "origin", remote);
+    git("config", "user.name", "Tester");
+    git("config", "user.email", "tester@example.org");
+    await writeFile(join(workspace, "README.md"), "# Penguin\n");
+    await create("Update project documentation");
+  });
+  await page.evaluate('q("#workbench-toggle").click(); q("#tab-diffs").click()');
+  await page.until('q(".wb-git-file .wb-git-index")?.ariaLabel === "Stage README.md"');
+  return { ...page, git, remote };
+}
+
+async function stageReadme({ evaluate, until }) {
+  await until('q(".wb-git-file .wb-git-index:enabled") && (q(".wb-git-file .wb-git-index").click(), true)');
+  await until('q(".wb-git textarea:enabled") && q(".wb-git-file .wb-git-index")?.textContent === "Unstage"');
+  await evaluate(`const message = q(".wb-git textarea"); message.value = "Document setup";
+    message.dispatchEvent(new Event("input"))`);
+}
+
+test("Git panel stages, unstages and commits with the keyboard", threadBrowser, async t => {
+  const page = await gitPanelPage(t);
+  const { evaluate, until, git } = page;
+  assert.ok(await evaluate('q(".wb-git textarea").disabled'));
+  await evaluate('q(".wb-git-actions .wb-git-index").click()');
+  await until('q(".wb-git textarea:enabled")');
+  assert.equal(git("diff", "--cached", "--name-only"), "README.md");
+  await until('q(".wb-git-file .wb-git-index:enabled") && (q(".wb-git-file .wb-git-index").click(), true)');
+  await until('q(".wb-git-file .wb-git-index")?.textContent === "Stage"');
+  await stageReadme(page);
+  await evaluate('message.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }))');
+  await until('q(".wb-git-feedback").textContent.startsWith("Committed ") && q(".wb-git textarea").disabled');
+  assert.equal(await evaluate('message.value'), "");
+  assert.equal(git("log", "-1", "--format=%s"), "Document setup");
+  assert.equal(await evaluate('q(".wb-git-feedback").textContent'), "Committed " + git("rev-parse", "HEAD").slice(0, 12));
+});
+
+test("Git panel previews a push before updating the local bare remote", threadBrowser, async t => {
+  const { git, remote, evaluate, until } = await gitPanelPage(t);
+  git("add", "README.md");
+  git("commit", "-qm", "Document setup");
+  await evaluate('q(".wb-git-actions button:nth-child(2)").click()');
+  await until('q("#dialog").open && q(".wb-git-commits")');
+  const preview = await evaluate('q("#dialog-body").innerText');
+  assert.match(preview, /feature → origin\/feature[\s\S]*upstream[\s\S]*Document setup/);
+  assert.ok(preview.includes(remote));
+  assert.equal(git("--git-dir", remote, "branch", "--list"), "");
+  await evaluate('q("#confirm").click()');
+  await until('q(".wb-git-feedback").textContent.includes("Pushed")');
+  assert.equal(git("--git-dir", remote, "rev-parse", "feature"), git("rev-parse", "HEAD"));
+  await until('q("#panel-diffs .wb-heading").textContent.includes("0 ahead · 0 behind")');
+});
+
+test("Git panel displays hook_failed output as text and keeps the commit draft", threadBrowser, async t => {
+  const page = await gitPanelPage(t);
+  await writeFile(join(page.workspace, ".git/hooks/pre-commit"), "#!/bin/sh\necho '<img src=x> blocked' >&2\nexit 1\n", { mode: 0o755 });
+  await stageReadme(page);
+  await page.evaluate('q(".wb-git-actions button").click()');
+  await page.until('q(".wb-git-feedback details pre")');
+  assert.match(await page.evaluate('q(".wb-git-feedback pre").textContent'), /<img src=x> blocked/);
+  assert.ok(await page.evaluate('!q(".wb-git-feedback img") && message.value === "Document setup" && !message.disabled'));
+});
+
+test("Git panel confirms edited pull request fields and opens the comparison externally", threadBrowser, async t => {
+  const { evaluate, until } = await gitPanelPage(t);
+  await evaluate(`const originalFetch = window.fetch;
+    window.prCalls = [];
+    window.fetch = async (url, options) => {
+      if (url !== "/api/git/pull-request") return originalFetch(url, options);
+      const input = JSON.parse(options.body);
+      prCalls.push(input);
+      const preview = { via: "browser", head: "feature", base: "main", title: "Setup", body: "Instructions", needsPush: false };
+      return Response.json({ projectId: input.projectId, preview,
+        ...(input.confirm ? { created: false, via: "browser", url: "https://example.invalid/compare" } : {}) });
+    };
+    document.addEventListener("click", event => {
+      const link = event.target.closest(".wb-git-feedback a");
+      if (!link) return;
+      event.preventDefault();
+      window.comparison = [link.href, link.target, link.rel];
+    }, true);
+    q(".wb-git-actions button:nth-child(3)").click()`);
+  await until('q("#dialog").open && q("#dialog-body [name=title]")?.value === "Setup"');
+  await evaluate(`q("#dialog-body [name=base]").value = "stable";
+    q("#dialog-body [name=title]").value = "Edited";
+    q("#dialog-body [name=body]").value = "Updated instructions";
+    q("#confirm").click()`);
+  await until("window.comparison");
+  assert.deepEqual(await evaluate("comparison"), ["https://example.invalid/compare", "_blank", "noopener noreferrer"]);
+  assert.deepEqual(await evaluate("prCalls[1]"), { projectId: await evaluate("prCalls[0].projectId"),
+    confirm: true, base: "stable", title: "Edited", body: "Updated instructions" });
 });

@@ -6,6 +6,8 @@ export interface HookDef {
   event: HookEvent;
   command: string;
   matcher?: string;
+  /** The user's own label for the hook in the app; it does not change what runs. */
+  name?: string;
   timeoutMs?: number;
   /** Extra environment for this hook's process (for example CLAUDE_PLUGIN_ROOT). */
   env?: Record<string, string>;

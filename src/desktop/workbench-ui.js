@@ -1,3 +1,4 @@
+import { gitControls } from "./workbench-git.js";
 import { mountActivityPanel } from "./activity-panel.js";
 import { mountDocuments } from "./workbench-documents.js";
 import { screenshotReasons } from "./chat-turns.js";
@@ -690,13 +691,32 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       });
     }
 
+    let git;
+    const rows = el("div");
+    function loadChanges() {
+      if (!git && project) {
+        const controls = gitControls({ $, el, button, request, modal: documents.modal, field: documents.field,
+          projectId: project.id, current: () => git === controls, list,
+          refresh() {
+            void activity.git(project);
+            refresh();
+          },
+        });
+        git = controls;
+        list.append(git.box, rows);
+      }
+      void loadInto(git ? rows : list, "git/status", {}, changes);
+    }
+
     function changes({ repository, branch, counts, files, truncated, limits }) {
+      git?.status(repository ? files : null);
       if (!repository) {
         return workbenchState("empty", "This workspace is not a Git repository.",
           "Open a folder that uses Git to review changes.", "Show files", () => $("tab-files")?.click());
       }
       heading.textContent = branch?.head || branch?.oid?.slice(0, 8) || "Detached HEAD";
       heading.prepend(icon("fork"));
+      if (branch?.ahead != null) heading.append(el("small", ` · ${branch.ahead} ahead · ${branch.behind} behind`, "muted"));
       heading.title = branch?.upstream ?? "";
       const items = document.createDocumentFragment();
       if (truncated) items.append(el("p", `Partial Git status · up to ${limits.maxFiles} files.`, "wb-note"));
@@ -719,7 +739,10 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
           row.title = file.origPath ? `${file.origPath} → ${file.path}` : file.path;
           row.dataset.status = file.conflicted ? "U" : staged ? file.index : file.worktree;
           row.append(icon("file"), el("span", row.title), el("b", row.dataset.status));
-          group.append(row);
+          const line = el("div", undefined, "wb-git-file");
+          line.append(row);
+          if (!file.conflicted && git) line.append(git.indexButton([file], staged));
+          group.append(line);
         }
         items.append(group);
       }
@@ -732,10 +755,11 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       heading.textContent = files ? project?.name ?? "Workspace" : "Git changes";
       heading.title = files ? project?.workspace ?? "" : "";
       if (files) folder(list, "");
-      else void loadInto(list, "git/status", {}, changes);
+      else loadChanges();
     }
     function reset() {
       close();
+      git = undefined;
       expanded.clear();
       list.replaceChildren();
       dirty = false;
@@ -744,7 +768,8 @@ export function mountWorkbench({ $, syncModalBackground, el, button, statePanel,
       dirty = false;
       const workspace = event?.type === "workspace_changed";
       const all = !event || event.overflow;
-      if (!files || all) {
+      if (!files) loadChanges();
+      else if (all) {
         list.replaceChildren();
         load();
       } else if (workspace) {

@@ -62,6 +62,8 @@ export interface HookDef {
   event: string;
   command: string;
   matcher?: string;
+  /** The user's own label for the hook in the app; it does not change what runs. */
+  name?: string;
   timeoutMs?: number;
 }
 

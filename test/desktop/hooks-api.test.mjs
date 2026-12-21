@@ -206,3 +206,19 @@ test("plugin hooks have their own switch, keep the plugin's grants and add sessi
   await f.toggle("plugin:powers", false);
   assert.deepEqual((await pluginHooks()).map(({ reason }) => reason), ["dependency", "user"]);
 });
+
+test("a hook can carry the user's own name, which lists show without the command", async (t) => {
+  const f = await fixture(t);
+  await f.trust(true);
+  const created = await f.call("/api/hooks", "POST", { projectId: "one", scope: "project", event: "pre_tool",
+    command: "exit 0", matcher: "^bash$", name: "  Block shell in tests  " });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const [listed] = await f.list();
+  assert.deepEqual([listed.name, listed.event, listed.command], ["Block shell in tests", "pre_tool", undefined]);
+  assert.equal((await f.settings()).hooks[0].name, "Block shell in tests");
+  const renamed = (await f.call(`${at(listed.id)}?projectId=one`, "PATCH", { name: "" })).body.hook;
+  assert.equal(renamed.name, undefined, "an empty name removes it");
+  assert.equal((await f.settings()).hooks[0].name, undefined);
+  const long = await f.call("/api/hooks", "POST", { projectId: "one", scope: "project", event: "stop", command: "x", name: "n".repeat(81) });
+  assert.equal(long.status, 400);
+});

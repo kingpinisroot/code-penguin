@@ -610,9 +610,26 @@ cannot set it. Bootstrap adds `appearance.activeThemeId` and
 | --- | --- |
 | `GET /api/themes` | `{ themes, activeThemeId }`; each theme has its definition plus `builtin`, `installed`, `active` and `contrast: { aa, adjusted }` |
 | `POST /api/themes/apply { id }` | `{ activeThemeId, theme }`; `id: null` returns to the presets |
-| `POST /api/themes/import { data }` | 201 `{ theme }`; `data` is the object or its JSON text; 409 `theme_exists` or `theme_limit` |
+| `POST /api/themes/import { data }` | 201 `{ theme, themes, format, notes }`; `data` is a Penguin or T3 Code theme object or its JSON text; 409 `theme_exists` or `theme_limit` |
 | `GET /api/themes/:id/export` | the theme file itself |
 | `DELETE /api/themes/:id` | `{ id, removed }`; 403 `theme_protected` for bundled themes, 409 `theme_active` for the applied one |
+
+`POST /api/themes/import` accepts Penguin themes unchanged and T3 Code theme
+JSON (`version: 1`, `colors`, optional `canvas`/`accent`, `syntax`, `variants`,
+`css`, `collection`, `managed`) through `convertThemeInput` in
+`src/desktop/theme-convert.ts`. Literal CSS colors (hex, `rgb()`/`rgba()`,
+`hsl()`/`hsla()`, `oklch()`, `oklab()`) are converted to six-digit hex with
+alpha composited over the background; unsupported colors are dropped with a
+note. `css`, `collection`, `managed` and unknown fields are dropped with a
+note; themes remain data only. T3 `variants` for the other appearance produce a
+second theme with `-light` or `-dark` appended to its ID. Raw input may be up to
+256 KiB (T3's file limit; the dropped CSS can be large), while every resulting
+Penguin theme is stored and checked within `THEME_LIMITS.bytes` (16 KiB). The
+response keeps `theme` as the first (base-appearance) theme and adds `themes`
+(all imported themes in order), `format` (`"penguin"` or `"t3"`) and `notes`.
+A T3 theme with two variants therefore installs both themes and returns
+`themes` with two entries. Conflicts and the installed-theme limit are checked
+before either theme is written.
 
 The catalog (`src/desktop/catalog.ts`) is the bundled, read-only
 `src/desktop/catalog/index.json` plus the bundled themes. The index is validated
