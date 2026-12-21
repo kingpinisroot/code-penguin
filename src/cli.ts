@@ -256,6 +256,8 @@ export interface MainOptions {
     hostTools?: import("./core/loop.js").HostToolProvider;
     /** Queued guidance for this run; delivered at model-turn boundaries. */
     guidance?: import("./core/guidance.js").GuidanceSource;
+    /** Background delegated tasks whose results the run delivers (src/desktop/orchestrator.ts). */
+    background?: import("./core/guidance.js").BackgroundSource;
     /** Lets the desktop stop one `task` helper of this run. */
     subagentControls?: import("./subagents/control.js").SubagentControls;
     /** True once the user asked to pause this run at the next safe boundary. */
@@ -1078,7 +1080,8 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         await appendSessionEvent(session, { type: "meta", compaction: boundary }).catch(() => undefined);
       };
       const onMessage = async (message: ChatMessage,
-        response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string } }) => {
+        response?: { turn: number; reasoning?: string; changes?: ChangeArtifact; guidance?: { id: string };
+          background?: import("./core/guidance.js").BackgroundMarker; interrupted?: true }) => {
         if (!sessionCtx.session) return;
         const event = sessionEventFor(message);
         if (message.role === "tool" && response?.changes) {
@@ -1087,8 +1090,11 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         if (message.role === "assistant") {
           if (responseModel) event.responseModel = responseModel;
           if (response?.reasoning) event.reasoning = response.reasoning;
+          // A stopped or failed answer keeps what was streamed, marked as partial.
+          if (response?.interrupted) event.runtimeInterrupted = true;
         }
         if (message.role === "user" && response?.guidance) event.guidance = { id: response.guidance.id };
+        else if (message.role === "user" && response?.background) event.background = response.background;
         else if (message.role === "user" && desktop?.command) event.command = desktop.command;
         if (desktop?.regenerateAt !== undefined) {
           const preview = { ...event, timestamp: new Date().toISOString() } as SessionEvent;
@@ -1108,7 +1114,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
           ...(liveContent !== undefined ? { content: liveContent } : {}),
           ...(liveReasoning !== undefined ? { reasoning: liveReasoning } : {}) } } : saved;
         desktop?.onMessage?.({
-          ...live, turn: response?.guidance ? undefined : response?.turn,
+          ...live, turn: response?.guidance || response?.background ? undefined : response?.turn,
           hasPreviousUser: sessionCtx.session.messages.some((item) => item.role === "user"),
         });
         return { eventIndex: saved.eventIndex };
@@ -1163,6 +1169,7 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
         hostTools: ctx.desktop?.hostTools,
         // Regenerated responses are previews until committed; they take no guidance.
         guidance: ctx.desktop?.regenerateAt === undefined ? ctx.desktop?.guidance : undefined,
+        background: ctx.desktop?.regenerateAt === undefined ? ctx.desktop?.background : undefined,
         subagentManager: subagents,
         subagents: subagents ? defs : undefined,
         allowedTools,
@@ -1198,7 +1205,17 @@ async function runCommand(ctx: Ctx, options: RunOptions = {}): Promise<number> {
 
     let result: LoopResult;
     if (hasInput()) {
-      result = await runOnce(prompt);
+      try {
+        result = await runOnce(prompt);
+      } catch (error) {
+        // A run that throws still leaves its end in the chat, so a reload shows the turn failed or was stopped.
+        if (ctx.desktop && sessionCtx.session && ctx.desktop.regenerateAt === undefined) {
+          await appendSessionEvent(sessionCtx.session, { type: "meta", timestamp: new Date().toISOString(),
+            runtimeState: signal.aborted ? "cancelled" : "failed", stopReason: signal.aborted ? "aborted" : "error", runtime: "penguin" })
+            .catch(() => undefined);
+        }
+        throw error;
+      }
       if (ctx.desktop && sessionCtx.session) {
         const usage: SessionEvent = {
           type: "meta", timestamp: new Date().toISOString(),

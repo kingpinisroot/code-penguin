@@ -38,7 +38,8 @@ New and extended events:
 | `started` | `+ guidance: { mode: "queued" \| "immediate" \| null; maxPending?: number }` | `queued` for native chat runs. `immediate` for Codex. `null` for regenerate runs, tool runs and runtimes without steering. |
 | `started` | `+ handoff: { from: RuntimeId; to: RuntimeId } \| null` | Non-null when this run switches the chat to another runtime (see "Runtime handoff in one turn"). |
 | `turn_start` | `{ turnId, sessionId, userEventIndex: number \| null, cause: "prompt" \| "guidance" \| "continue" \| "regenerate" }` | Sent immediately before the user `message` that begins the turn. For continue and regenerate runs, which have no new user message, it is sent before the first `message_start` with the turn of the last user message. |
-| `message` | `+ turnId`; user messages from guidance also have `guidance: { id }` | All roles. |
+| `message` | `+ turnId`; user messages from guidance also have `guidance: { id }`; messages with background task results have `background: { taskIds }` | All roles. A `background` message is from Code Penguin, not from the user; it begins a turn like guidance. See CONCURRENT_RUNS_CONTRACT.md, "Background delegates". |
+| `background` | `{ action: "waiting", running: number }` or `{ action: "delivered", taskIds: string[] }` | The run waits for background delegates, or delivered their results. |
 | `message_start` | `+ turnId` | `responseId` keeps its meaning. |
 | `tool_start`, `tool_end`, `tool_error` | `+ turnId`, `+ display` | Native runs. `tool_error.details` is a typed browser failure (`BROWSER_AGENT_CONTRACT.md`). `display` is the compact row description (`TOOL_EVENTS_CONTRACT.md`). |
 | `runtime_activity` | `+ turnId`, `+ id`, `+ display` | External runtimes. `id` matches an activity's start and completion. |

@@ -1,3 +1,4 @@
+import type { BackgroundMarker } from "../core/guidance.js";
 import path from "node:path";
 import { runtimeLink, appendRuntimeSegment, appendSessionEvent, createSession, redactEvent, redactSecretsInString, redactStreamingReasoning,
   StreamingRedactor, type ChatSettings, type Session, type SessionEvent } from "../sessions/index.js";
@@ -38,6 +39,8 @@ interface TrackedSubagent {
   model?: string;
   provider?: string;
   delegated: boolean;
+  /** A background delegate: it outlives this vendor turn and reports to the run. */
+  background: boolean;
   entries: SubagentTranscriptEntry[];
   /** Helper tool call ID → index in `entries`. */
   calls: Map<string, number>;
@@ -95,6 +98,8 @@ export async function runRuntimeChat(options: {
    * vendor opens that thread; a failure before then leaves the chat unchanged.
    */
   handoff?: { text: string; settings: ChatSettings };
+  /** This turn delivers background task results: the prompt is from Code Penguin, not from the user. */
+  background?: BackgroundMarker;
 }) {
   let session = options.session;
   const previous = session && runtimeLink(session.events);
@@ -287,7 +292,8 @@ export async function runRuntimeChat(options: {
           id, name, task, started: timeOf(data.startedAt) ?? Date.now(),
           runtime: line(data.runtime, 40), runtimeLabel: line(data.runtimeLabel, 80),
           model: line(data.model, 200), provider: line(data.provider, 200),
-          delegated: data.delegated === true, entries, calls: new Map(), toolsUsed: new Set(), truncated: false,
+          delegated: data.delegated === true, background: data.background === true,
+          entries, calls: new Map(), toolsUsed: new Set(), truncated: false,
         });
       }
       send(type, { ...data, turnId });
@@ -354,6 +360,7 @@ export async function runRuntimeChat(options: {
         ...(runtime ? { runtime } : {}), ...(runtimeLabel ? { runtimeLabel } : {}),
         ...(model ? { model } : {}), ...(provider ? { provider } : {}),
         ...(delegated ? { delegated: true } : {}),
+        ...(data.background === true || tracked?.background ? { background: true } : {}),
       };
       // Replace any OpenCode `${id}:agent` progress row with the finished subagent display so reload stays deduped.
       tools.delete(`${id}:agent`);
@@ -455,7 +462,8 @@ export async function runRuntimeChat(options: {
         sessionId = session.id;
         send("session", sessionId);
       }
-      message(await appendSessionEvent(session, { type: "user", role: "user", content: options.prompt, attachments: options.messageAttachments, runtimeState: "running" }));
+      message(await appendSessionEvent(session, { type: "user", role: "user", content: options.prompt, attachments: options.messageAttachments, runtimeState: "running",
+        ...(options.background ? { background: options.background } : {}) }));
     },
     onEvent(event) {
       if (event.type === "notice") {
@@ -572,6 +580,16 @@ export async function runRuntimeChat(options: {
   options.registerSteer?.(undefined);
   for (const tracked of trackedSubagents.values()) {
     if (tracked.display) continue;
+    if (tracked.background && !options.signal.aborted) {
+      // It keeps working: the turn saves it as started, and its outcome is saved with the message that delivers it.
+      const display = runtimeActivityDisplay({ name: "delegate_task", status: "running", details: { kind: "subagent", agent: tracked.name,
+        subagent: { id: tracked.id, name: tracked.name, status: "running", task: tracked.task.slice(0, SUBAGENT_TRANSCRIPT_LIMITS.task),
+          background: true, delegated: true, ...(tracked.runtime ? { runtime: tracked.runtime } : {}),
+          ...(tracked.runtimeLabel ? { runtimeLabel: tracked.runtimeLabel } : {}), ...(tracked.model ? { model: tracked.model } : {}),
+          ...(tracked.provider ? { provider: tracked.provider } : {}) } } });
+      tools.set(tracked.id, { name: "delegate_task", status: "running", display });
+      continue;
+    }
     handleLifecycle("agent_finished", {
       id: tracked.id, name: tracked.name,
       status: options.signal.aborted ? "stopped" : "failed",

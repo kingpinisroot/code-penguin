@@ -116,10 +116,12 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
   }
   if (event.role !== event.type || (event.type !== "user" && event.type !== "assistant" && event.type !== "tool")) return;
   const actions: Array<"copy" | "edit" | "fork" | "regenerate"> = [];
+  // Background results are Code Penguin's message: they can be copied, not edited or forked from as the user's.
+  const background = event.type === "user" && isBackgroundMarker(event.background);
   if (event.type !== "tool") {
     if (event.content) actions.push("copy");
-    if (event.type === "user") actions.push("edit");
-    actions.push("fork");
+    if (event.type === "user" && !background) actions.push("edit");
+    if (!background) actions.push("fork");
     if (event.type === "assistant" && hasPreviousUser) actions.push("regenerate");
   }
   return {
@@ -137,7 +139,14 @@ export function chatMessage(sessionId: string, event: SessionEvent, eventIndex: 
     ...(event.type === "user" && event.command ? { command: event.command } : {}),
     ...(event.type === "user" && event.attachments?.length ? { attachments: event.attachments } : {}),
     ...(event.type === "user" && isGuidanceMarker(event.guidance) ? { guidance: { id: event.guidance.id } } : {}),
+    ...(event.type === "user" && isBackgroundMarker(event.background) ? { background: event.background } : {}),
   };
+}
+
+function isBackgroundMarker(value: unknown): value is { taskIds: string[]; outcomes?: unknown[] } {
+  const marker = value as { taskIds?: unknown; outcomes?: unknown } | null;
+  return Boolean(marker && typeof marker === "object" && Array.isArray(marker.taskIds) &&
+    marker.taskIds.every((id) => typeof id === "string") && (marker.outcomes === undefined || Array.isArray(marker.outcomes)));
 }
 
 function isGuidanceMarker(value: unknown): value is { id: string } {

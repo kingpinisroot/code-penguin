@@ -2648,7 +2648,11 @@ test("chat detects Markdown, preserves plain prose and labels copyable fenced co
   });
   await evaluate('q(".session").click()');
   await until('q(".chat-turn .code-head")');
-  assert.equal(await evaluate('q(".assistant-response .chat-text").textContent'), prose);
+  assert.equal(await evaluate(`(() => {
+    const body = q(".assistant-response .chat-text").cloneNode(true);
+    for (const chip of body.querySelectorAll(".chat-link")) chip.replaceWith(chip.title);
+    return body.textContent;
+  })()`), prose);
   assert.ok(await evaluate('!q(".chat-turn:first-child :is(.markdown-card, .markdown, .markdown-modes, .markdown-source, b)")'));
   assert.ok(await evaluate('q(".user .markdown strong").textContent === "samples"'));
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".code-language"), n => n.textContent)'),
@@ -3363,6 +3367,8 @@ test("shortcut sheet documents the central keymap and restores focus", threadBro
     ["Shift+Enter", "Insert a line break"],
     ["Escape", "Close the active menu, dialog or workbench"],
   ]);
+  assert.ok(await evaluate(`[...document.querySelectorAll("#dialog-body .shortcut-list kbd")].some(key =>
+    key.textContent === "Ctrl+F" && key.nextElementSibling.textContent === "Find in chat")`));
   assert.equal(sheet.description, "Run shortcuts depend on the active runtime and chat settings.");
   assert.equal(sheet.confirm, "Done");
   assert.equal(sheet.cancelHidden, true);
@@ -5824,10 +5830,12 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
   await until('q(".panel-links a") && q(".tool-batch")');
   const headings = await evaluate('Array.from(document.querySelectorAll(".tool-group > summary"), n=>n.textContent)');
   assert.equal(headings.length, 2);
-  assert.match(headings[0], /^Worked for .+ · 9 tool calls$/);
+  assert.match(headings[0], /^Worked for .+ · 8 tool calls$/);
   assert.match(headings[1], /^Worked for .+ · 1 tool call$/);
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".tool-status"), n=>n.dataset.callId)'),
-    ["c0", "c1", "c2", "c3", "c4", "c5", "g", "s", "h", "c0"]);
+    ["c0", "c1", "c2", "c3", "c4", "c5", "g", "s", "c0"]);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".helper-worker"), row => [row.dataset.callId, row.querySelector(".worker-preview").textContent])'),
+    [["h", "Found the entry point."]]);
   assert.equal(await evaluate('q(".tool-batch summary").textContent'), "6 commands");
   assert.ok(await evaluate('!q(".tool-batch").open && q(".chat-turn:last-child .tool-output").textContent.includes("Saved text")'));
   await evaluate('q(".tool-group summary").click(); q(\'[data-call-id="g"] summary\').click()');
@@ -5880,7 +5888,7 @@ test("chat details opens project diffs and existing Sidechat, with grouped tools
 
 test("thread details, transcripts and chat rows explain failed delegates and stopped runtime helpers", threadBrowser, async t => {
   const error = "Access denied <img src=x> " + "more detail ".repeat(30).trim();
-  const { evaluate, until } = await threadPage(t, async create => {
+  const { evaluate, until, reload } = await threadPage(t, async create => {
     const session = await create("Helpers");
     const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
     await save("user", "Check");
@@ -5897,6 +5905,8 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
   await evaluate('q(".session").click()');
   await until('document.querySelectorAll(".panel-helpers button").length === 2');
   await evaluate('q("#activity-toggle").click(); q(".panel-section summary").click()');
+  assert.equal(await evaluate('document.querySelectorAll("#messages .helper-worker").length'), 2);
+  assert.ok(await evaluate('q(".helper-worker .worker-state").textContent === "Failed" && q(".worker-preview").getBoundingClientRect().width > 0'));
   const cases = [
     ["delegate", "call", "faik · gpt-6.2-sol", "failed", error],
     ["child", "child", "OpenCode · subq/subq-savant-1.4", "stopped", "Runtime closed"],
@@ -5917,6 +5927,10 @@ test("thread details, transcripts and chat rows explain failed delegates and sto
     if (id === "delegate") assert.match(await evaluate('q("#subagent-meta").textContent'), /2 turns · 1 s · grep/);
     await evaluate('q("#subagent-back").click()');
   }
+  await reload('q(".session") && !q("#new").disabled');
+  if (!await evaluate('q(".helper-worker") !== null')) await evaluate('q(".session").click()');
+  await until('document.querySelectorAll("#messages .helper-worker").length === 2');
+  assert.equal(await evaluate('q(".helper-worker .tool-elapsed").textContent'), "1 s");
 });
 
 test("live activity preserves disclosures, safe inputs, source identity and running helper order", threadBrowser, async t => {
@@ -5986,7 +6000,7 @@ test("live activity preserves disclosures, safe inputs, source identity and runn
       display:{category:"agent",title:"Explore",status:"running",subagent:{name:"Explore",status:"running"}}});
     emit("agent_finished",{id:"child",turnId:"t",status:"failed",error:"Child disconnected",hasTranscript:false})`);
   await until(`q('[data-call-id="child:agent"]')?.dataset.state === "failed"`);
-  assert.match(await evaluate('q("#messages .helper-detail").textContent'), /OpenCode · subq\/savant.*Child disconnected/);
+  assert.match(await evaluate(`q('[data-call-id="child:agent"] .helper-detail').textContent`), /OpenCode · subq\/savant.*Child disconnected/);
   await evaluate('emit("finished",{code:0});finish()');
 });
 
@@ -6655,7 +6669,7 @@ test("steer mode settings, configured MCP icons, and full collapsible subagent c
   await evaluate('q("#prompt").value = "Go"; q("#prompt").dispatchEvent(new Event("input"))');
   await until('!q("#send").disabled');
   await evaluate('q("#composer").requestSubmit()');
-  await until('q(".helper-detail .helper-open-chat") && q("#send-hint").textContent.includes("steer this turn")');
+  await until('q(".helper-worker .helper-open-chat") && q("#send-hint").textContent.includes("steer this turn")');
 
   // Steer guidance submits with mode: "steer".
   await evaluate('q("#prompt").value = "Pivot now"; q("#prompt").dispatchEvent(new Event("input"))');
@@ -6667,13 +6681,66 @@ test("steer mode settings, configured MCP icons, and full collapsible subagent c
 
   // Subagent inline detail shows collapsible + opens full #subagent-chat without truncation.
   assert.ok(await evaluate('q(".helper-detail details.helper-collapsible") !== null'));
-  await evaluate('q(".helper-detail .helper-open-chat").click()');
+  await evaluate('q(".helper-worker .helper-open-chat").click()');
   await until('q("#subagent-chat").open && q("#subagent-entries details.helper-collapsible")');
   const fullText = await evaluate('q("#subagent-entries").textContent');
   assert.ok(fullText.includes("TASK_START") && fullText.includes("TASK_TAIL"), "full task must render without truncation");
   assert.ok(fullText.includes("REPLY_START") && fullText.includes("REPLY_TAIL"), "full reply must render without truncation");
   await evaluate('q("#subagent-back").click()');
   await evaluate('__emit("finished", { code: 0, stopped: false }); __finish()');
+});
+
+test("message palette opens archived hits at the matched event and handles missing events", threadBrowser, async t => {
+  let chatId;
+  const { evaluate, until, send } = await threadPage(t, async create => {
+    await create("Current work");
+    const session = await create("Release checklist");
+    chatId = session.id;
+    await appendSessionEvent(session, { type: "user", role: "user", content: "Check staging first." });
+    await appendSessionEvent(session, { type: "assistant", role: "assistant", content: "Staging is ready for deployment." });
+    await appendSessionEvent(session, { type: "user", role: "user", content: "More notes\n".repeat(120) });
+    await updateThreadMetadata(session, { archived: true });
+  });
+  await evaluate(`(() => {
+    const fetch = window.fetch;
+    window.fetch = (url, ...args) => {
+      if (!String(url).includes("/api/search?")) return fetch(url, ...args);
+      const query = new URL(url, location.href).searchParams.get("q");
+      const eventIndex = query === "missing" ? 999 : 1;
+      return Promise.resolve(Response.json({ groups: [{ kind: "messages", items: [{
+        id: "message:${chatId}:" + eventIndex, label: "Release checklist", sublabel: "Agent · 2 messages",
+        snippet: "Staging is ready for <deployment>.", icon: "i-chat",
+        payload: { chatId: "${chatId}", eventIndex, archived: true }
+      }] }] }));
+    };
+    window.searchPalette = value => {
+      q("#command-query").value = value;
+      q("#command-query").dispatchEvent(new Event("input"));
+    };
+    q("#command-open").click();
+    searchPalette("St");
+  })()`);
+  await until('q("#command-results").ariaBusy === "false"');
+  assert.equal(await evaluate('q("#command-results").textContent.includes("Messages")'), false);
+  await evaluate('searchPalette("Staging")');
+  await until('q(\'[aria-label="Messages"] [data-kind="message"] mark\')');
+  const hit = 'q(\'#command-results [data-kind="message"]\')';
+  assert.deepEqual(await evaluate(`[...${hit}.querySelectorAll("span")].map(node => node.textContent)`),
+    ["Release checklist", "Agent · 2 messages", "Staging is ready for <deployment>."]);
+  assert.equal(await evaluate(`${hit}.querySelector("mark").textContent`), "Staging");
+  assert.ok(await evaluate(`!${hit}.querySelector("deployment")`));
+  await evaluate(`${hit}.click()`);
+  await until('q("#chat-find output").textContent === "2 of 2"');
+  assert.ok(await evaluate(`q("#breadcrumb").textContent === "Release checklist" &&
+    document.activeElement === q("#chat-find input") && q("#chat-find input").value === "Staging" &&
+    q('#messages [data-event-index="1"]').getBoundingClientRect().top >= q("#scroll").getBoundingClientRect().top &&
+    q('#messages [data-event-index="1"]').getBoundingClientRect().bottom <= q("#scroll").getBoundingClientRect().bottom`));
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until('q("#chat-find").hidden && !CSS.highlights.has("chat-results")');
+  await evaluate('q("#command-open").click(); searchPalette("missing")');
+  await until(hit);
+  await evaluate(`${hit}.click()`);
+  await until('q("#chat-find input").value === "missing" && q("#chat-find output").textContent === "0 of 0"');
 });
 
 test("command palette groups fuzzy results, modes, keyboard navigation, recents and integration status", threadBrowser, async t => {
@@ -6786,13 +6853,14 @@ test("command palette groups fuzzy results, modes, keyboard navigation, recents 
   await query("hello");
   await until(`q('#command-results .command-option[data-id="file:src/hello-world.ts"]') && q('#command-results .command-option[data-id="chat:${ids.hello}"]')`);
   state = await palette();
-  assert.deepEqual(state.groups.map(group => group.heading), ["Chats", "Files"]);
+  assert.deepEqual(state.groups.map(group => group.heading), ["Chats", "Messages", "Files"]);
   assert.equal(state.options.find(option => option.selected)?.id, "chat:" + ids.hello);
   assert.equal(state.activeDescendant, "command-option-0");
   await press("ArrowDown", "ArrowDown", 40);
   state = await palette();
   assert.equal(state.options.findIndex(option => option.selected), 1);
-  assert.equal(state.options[1].id, "file:src/hello-world.ts");
+  assert.ok(state.options[1].id.startsWith("message:" + ids.hello + ":"));
+  assert.equal(state.options[2].id, "file:src/hello-world.ts");
   assert.equal(state.activeDescendant, "command-option-1");
   await press("ArrowUp", "ArrowUp", 38);
   assert.equal((await palette()).options.findIndex(option => option.selected), 0);
@@ -6807,6 +6875,7 @@ test("command palette groups fuzzy results, modes, keyboard navigation, recents 
   assert.equal(caret.start, 0);
   assert.equal(caret.end, 0);
   assert.equal((await palette()).options.findIndex(option => option.selected), 0);
+  await press("ArrowDown", "ArrowDown", 40);
   await press("ArrowDown", "ArrowDown", 40);
   await press("Enter", "Enter", 13);
   await until('!q("#command-palette").open && !q("#workbench").hidden && q("#tab-files").ariaSelected === "true"');
@@ -9304,8 +9373,9 @@ test("a working subagent shows its live state and can be stopped without stoppin
       emit("started",{id:"live"});emit("turn_start",{turnId:"t",cause:"prompt"});
       emit("message",{turnId:"t",role:"user",content:"Check"});
       emit("tool_start",{turnId:"t",id:"a",name:"task",display:{category:"agent",title:"task",status:"running",summary:"Delegated to explore"}});
-      emit("agent_started",{id:"a",turnId:"t",name:"explore",task:"Look around",status:"running",canStop:true});
-      emit("agent_started",{id:"b",turnId:"t",name:"review",task:"Wait",status:"queued",canStop:true});
+      emit("agent_started",{id:"a",turnId:"t",name:"explore",model:"gpt-6.2-sol",effort:"high",background:true,task:"Look around",status:"running",canStop:true});
+      emit("tool_start",{turnId:"t",id:"parent",name:"delegate_task",display:{title:"delegate_task",status:"running",summary:"Delegated to review"}});
+      emit("agent_started",{id:"b",parentToolCallId:"parent",turnId:"t",name:"review",model:"claude-opus-4",effort:"medium",task:"Review the changes",status:"queued",canStop:true});
       emit("agent_event",{id:"a",turnId:"t",event:{type:"tool_start",data:{id:"n",name:"grep"}}},Date.now()-12000);
     }})));
     q("#prompt").value="Check";q("#prompt").dispatchEvent(new Event("input"))`);
@@ -9313,24 +9383,40 @@ test("a working subagent shows its live state and can be stopped without stoppin
   await evaluate('q("#composer").requestSubmit()');
   await until('q("#run-status").textContent.startsWith("Subagent working · grep · 1")');
   assert.match(await evaluate('q("#run-status").textContent'), /^Subagent working · grep · 1[0-5]s ago$/);
-  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".subagent-row")].map(row =>
-    [row.dataset.state, row.querySelector("strong").textContent, row.querySelector(".subagent-stop").ariaLabel])`),
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".helper-worker")].map(row =>
+    [row.dataset.state, row.querySelector("strong").textContent, row.querySelector(".worker-stop").ariaLabel])`),
   [["running", "explore", "Stop subagent explore"], ["queued", "review", "Stop subagent review"]]);
+  assert.equal(await evaluate('q(".session-helpers").textContent'), "2 helpers");
+  assert.ok(await evaluate(`q("#subagent-strip").hidden && !q("#messages .tool-status") &&
+    q(".worker-background").checkVisibility() && q(".worker-target").textContent==="gpt-6.2-sol · high" &&
+    q(".helper-worker .runtime-logo use").getAttribute("href")==="#i-brand-openai"`));
+  const timer = await evaluate('q(".helper-worker .tool-elapsed").textContent');
   // The age keeps counting without another event.
   const age = await evaluate('q("#run-status").textContent');
   await until(`q("#run-status").textContent !== ${JSON.stringify(age)}`);
+  await until(`q(".helper-worker .tool-elapsed").textContent !== ${JSON.stringify(timer)}`);
+  await evaluate('emit("agent_delta",{id:"a",turnId:"t",text:"Checking the desktop renderer and its tests."})');
+  await until('q(".worker-preview").textContent.startsWith("Checking")');
+  await evaluate('q(".helper-worker .helper-open-chat").click()');
+  await until('q("#subagent-chat").open && q("#subagent-entries").innerText.includes("Checking the desktop renderer")');
+  await evaluate('q("#subagent-back").click()');
   await evaluate('emit("agent_status",{id:"a",status:"waiting_approval"})');
-  await until('q("#run-status").textContent==="Subagent waiting for approval" && q(".subagent-row span").textContent==="waiting for approval"');
-  await evaluate('emit("agent_status",{id:"a",status:"running"}); q(".subagent-row .subagent-stop").click()');
-  assert.deepEqual(await evaluate('[stops, q(".subagent-row").dataset.state, q(".subagent-stop").disabled]'), [[{ id: "live", subagentId: "a" }], "stopping", true]);
+  await until('q("#run-status").textContent==="Subagent waiting for approval" && q(".helper-worker .worker-state").textContent==="Waiting for approval"');
+  await evaluate('emit("agent_status",{id:"a",status:"running"}); q(".helper-worker .worker-stop").click()');
+  assert.deepEqual(await evaluate('[stops, q(".helper-worker").dataset.state, q(".worker-stop").disabled]'), [[{ id: "live", subagentId: "a" }], "stopping", true]);
   await evaluate(`emit("agent_finished",{id:"a",turnId:"t",name:"explore",status:"stopped",error:"The user stopped this subagent before it finished.",hasTranscript:false});
     emit("agent_status",{id:"b",status:"running",activity:"starting"})`);
-  await until('document.querySelectorAll(".subagent-row").length===1 && q("#run-status").textContent.startsWith("Subagent working · starting")');
+  await until('q(".session-helpers").textContent==="1 helper" && q("#run-status").textContent.startsWith("Subagent working · starting")');
   // The run itself still works, and the transcript keeps the reason.
   assert.ok(await evaluate('!q("#stop").hidden && !q("#stop").disabled'));
   assert.match(await evaluate(`q('[data-call-id="a"]').dataset.state + q('[data-call-id="a"] .helper-detail').textContent`), /^stopped.*user stopped this subagent/);
-  await evaluate('emit("agent_finished",{id:"b",name:"review",status:"completed",hasTranscript:false})');
+  await evaluate('emit("agent_finished",{id:"b",name:"review",status:"completed",durationMs:8200,summary:"All five focused tests passed.",hasTranscript:false})');
   await until('q("#subagent-strip").hidden && !q("#run-status").textContent.startsWith("Subagent working")');
+  assert.ok(await evaluate(`!q(".session-helpers") && !q(".helper-worker .tool-elapsed[data-started-at]") &&
+    q('[data-call-id="parent"] .tool-elapsed').textContent==="8 s" &&
+    q('[data-call-id="parent"] .worker-preview').textContent==="All five focused tests passed."`));
+  await evaluate('q(".helper-worker").style.width="250px"');
+  assert.ok(await evaluate('q(".helper-worker").scrollWidth <= q(".helper-worker").clientWidth'));
   await evaluate('emit("finished",{code:0});finish()');
 });
 
@@ -9918,4 +10004,104 @@ test("secret answers stay masked in place and leave no copy after a decision", t
   assert.equal(await evaluate("requests.length"), 2);
 
   await evaluate('emit("finished", { code: 0 }); run.close()');
+});
+
+test("background delivery renders saved and live helper results outside user bubbles", threadBrowser, async t => {
+  const content = "[Code Penguin] A background task has finished. This message is from Code Penguin, not from the user.\n{}";
+  const { evaluate, until } = await threadPage(t, async create => {
+    const session = await create("Review the changes");
+    const save = (role, content, extra) => appendSessionEvent(session, { type: role, role, content, ...extra });
+    await save("user", "Check the changes and run the tests.");
+    const names = ["Review", "Tests", "Documentation"];
+    await save("assistant", "", { tool_calls: names.map(name => ({ id: "call-" + name, name: "delegate_task",
+      args: { title: name, task: name, target: { runtime: "codex", model: "gpt-6.2-sol", effort: "high" } } })) });
+    for (const name of names) {
+      await save("tool", JSON.stringify({ taskId: "id-" + name, name, status: "running", runtime: "codex", model: "gpt-6.2-sol" }),
+        { tool_call_id: "call-" + name });
+    }
+    await save("user", content, { background: { taskIds: ["id-Review", "id-Tests"], outcomes: [
+      { id: "id-Review", status: "completed", summary: "No issues found." },
+      { id: "id-Tests", status: "failed", error: "Test database unavailable." },
+    ] } });
+    await save("assistant", "The review passed. The tests need a database connection.");
+  });
+  await evaluate('q(".session").click()');
+  await until('q(".helper-delivery")');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".helper-worker")].map(row => row.dataset.state)'),
+    ["completed", "failed", "stopped"]);
+  assert.ok(await evaluate(`q(".worker-background").checkVisibility() && q(".worker-target").textContent==="gpt-6.2-sol · high" &&
+    !q(".helper-delivery").open && !q(".helper-delivery button") && !q("#messages").textContent.includes("[Code Penguin]") &&
+    document.querySelectorAll("#messages .message.user").length===1`));
+  assert.equal(await evaluate('q(".helper-delivery summary").textContent'), "Code Penguin delivered 2 helper results");
+  await evaluate('q(".helper-delivery summary").click()');
+  assert.match(await evaluate('q(".helper-delivery").innerText'), /Review · completed\s+No issues found.*Tests · failed\s+Test database unavailable/s);
+  await evaluate(`const original=window.fetch;
+    window.fetch=(path,opts)=>path!=="/api/run" ? original(path,opts) : Promise.resolve(new Response(new ReadableStream({start(c){
+      window.emit=(type,data)=>c.enqueue(new TextEncoder().encode(JSON.stringify({type,data})+"\\n"));
+      emit("started",{id:"live"}); emit("turn_start",{turnId:"t",cause:"prompt"});
+      emit("message",{turnId:"t",role:"user",content:"Retry"});
+      emit("agent_started",{id:"retry",turnId:"t",name:"Retry tests",status:"running",background:true,task:"Retry"});
+      emit("background",{action:"waiting",running:1});
+    }})));
+    q("#prompt").value="Retry";q("#prompt").dispatchEvent(new Event("input"))`);
+  await until('!q("#send").disabled');
+  await evaluate('q("#composer").requestSubmit()');
+  await until('q("#run-status").textContent==="Waiting for background tasks"');
+  await evaluate(`emit("agent_finished",{id:"retry",status:"completed"});
+    emit("background",{action:"delivered",taskIds:["retry"]})`);
+  await until('q("#run-status").textContent==="Waiting for the model…"');
+  await evaluate(`emit("message",{role:"user",turnId:"wake",content:${JSON.stringify(content)},
+    background:{taskIds:["retry"],outcomes:[{id:"retry",status:"completed",summary:"Tests passed."}]}})`);
+  await until('document.querySelectorAll(".helper-delivery").length===2');
+  assert.equal(await evaluate('q("[data-turn-id=wake] summary").textContent'), "Code Penguin delivered 1 helper result");
+  assert.ok(await evaluate('!q("[data-turn-id=wake] .user") && !q("#messages").textContent.includes("[Code Penguin]")'));
+});
+
+async function linkConversation(t) {
+  const page = await threadPage(t, async create => {
+    const session = await create("Project resources");
+    const save = (role, content) => appendSessionEvent(session, { type: role, role, content });
+    await save("user", "Check github.com/kingpinisroot and example.org/docs.");
+    await save("assistant", "See **project resources** at https://gitlab.com/explore and developer.mozilla.org/docs.\n\nKeep `example.org` in code.\n\n```text\nexample.org\n```");
+  });
+  await page.evaluate('q(".session").click()');
+  await page.until('q(".assistant-response .code-block")');
+  return page;
+}
+
+test("link chips in messages and draft preserve text and skip code", threadBrowser, async t => {
+  const { evaluate, until } = await linkConversation(t);
+  const draft = "Compare github.com/kingpinisroot and npmjs.com/package/marked. `example.org`\n\n```text\nexample.org\n```";
+  await evaluate(`q("#prompt").value = ${JSON.stringify(draft)}; q("#prompt").dispatchEvent(new Event("input", { bubbles: true }))`);
+  await until('document.querySelectorAll("#draft-links a").length === 2');
+  assert.equal(await evaluate('q("#prompt").value'), draft);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll("#messages .chat-link")].map(a => a.textContent)'),
+    ["GitHub/kingpinisroot", "example.org/docs", "GitLab/explore", "MDN/docs"]);
+  assert.ok(await evaluate(`q(".user .chat-link").title === "https://github.com/kingpinisroot" &&
+    q(".user .chat-link").rel === "noopener noreferrer" && !q("code .chat-link")`));
+});
+
+test("find in chat navigates matches and clears highlights", threadBrowser, async t => {
+  const { evaluate, until, send } = await linkConversation(t);
+  const key = (key, options = {}) => evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown",
+    { bubbles: true, cancelable: true, key: ${JSON.stringify(key)}, ...${JSON.stringify(options)} }))`);
+  await evaluate('q("#prompt").value = "docs"; q("#prompt").focus()');
+  await key("f", { ctrlKey: true });
+  assert.ok(await evaluate('document.activeElement === q("#chat-find input")'));
+  await send("Input.insertText", { text: "docs" });
+  await until('q("#chat-find output").textContent === "1 of 2"');
+  await key("Enter");
+  assert.equal(await evaluate('q("#chat-find output").textContent'), "2 of 2");
+  await key("Enter", { shiftKey: true });
+  assert.equal(await evaluate('q("#chat-find output").textContent'), "1 of 2");
+  await key("Escape");
+  assert.ok(await evaluate('q("#chat-find").hidden && !CSS.highlights.has("chat-results") && !q("mark.chat-result")'));
+  await evaluate('window.Highlight = undefined');
+  await key("f", { metaKey: true });
+  await send("Input.insertText", { text: "docs" });
+  await until('document.querySelectorAll("mark.chat-result").length === 2');
+  await key("ArrowUp");
+  assert.equal(await evaluate('q("#chat-find output").textContent'), "2 of 2");
+  await key("Escape");
+  assert.ok(await evaluate('!q("mark.chat-result") && q(".user .chat-link:last-of-type").textContent === "example.org/docs"'));
 });

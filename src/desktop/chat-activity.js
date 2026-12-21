@@ -293,6 +293,15 @@ const repeats = { command: "commands", mcp: "MCP calls", read: "file reads", sea
 export function refreshActivity(row, el, icon) {
   const group = row.closest(".tool-group");
   if (!group) return;
+  // Helpers stay visible when the surrounding tool history is collapsed.
+  if (row.classList.contains("helper-worker")) {
+    let last = group;
+    while (last.nextElementSibling?.matches(".helper-worker")) last = last.nextElementSibling;
+    last.after(row);
+  }
+  // A tool history that holds nothing but its summary, followed by helper rows, is hidden (a class, not :has(), keeps style recalculation cheap).
+  group.classList.toggle("helpers-only", group.childElementCount === 1 && group.firstElementChild?.matches("summary") &&
+    Boolean(group.nextElementSibling?.matches(".helper-worker")));
   if (group.dataset.closing === undefined) renderActivity(group);
   else closeActivity(group);
 
@@ -333,7 +342,7 @@ export function elapsedTime(timer) {
 export function activityDisclosures(root) {
   const entries = function* () {
     const positions = new Map();
-    for (const node of root.querySelectorAll(".tool-group, .tool-batch, .tool-status, .turn-summary, .helper-collapsible[data-collapse-key]")) {
+    for (const node of root.querySelectorAll(".tool-group, .tool-batch, .tool-status, .helper-worker, .turn-summary, .helper-collapsible[data-collapse-key], .helper-delivery")) {
       if (node.classList.contains("turn-summary")) {
         yield [JSON.stringify([node.closest(".chat-turn").dataset.turnId, "turn-summary"]), node];
         continue;
@@ -441,11 +450,24 @@ export function helperMetadata(el, agent, formatDuration, status) {
   return [helperTarget(el, agent), metadata].filter(Boolean);
 }
 
+export function backgroundDelivery({ taskIds, outcomes = [] }, agents) {
+  const count = taskIds.length;
+  const label = `Code Penguin delivered ${count} helper result${count === 1 ? "" : "s"}`;
+  const results = taskIds.map(id => {
+    const agent = agents.get(id);
+    const outcome = outcomes.find(item => item.id === id) ?? agent;
+    const text = (outcome?.error || outcome?.summary || "").replace(/\s+/g, " ").trim();
+    return { name: agent?.name || id, status: outcome?.status || "delivered",
+      text: text.length > 240 ? text.slice(0, 239) + "…" : text };
+  });
+  return { label, results };
+}
+
 function collapsiblePreview(text) {
   return text.replace(/\s+/g, " ").trim().slice(0, 100);
 }
 
-export function helperDetail(el, agent, formatDuration, onOpenChat) {
+export function helperDetail(el, agent, formatDuration) {
   const body = el("div", undefined, "helper-detail");
   const meta = el("small", undefined, "helper-meta");
   meta.append(...helperMetadata(el, agent, formatDuration, agent.status));
@@ -468,12 +490,6 @@ export function helperDetail(el, agent, formatDuration, onOpenChat) {
       body.append(el("h3", label), el("p", value, key === "error" ? "danger" : undefined));
     }
     if (agent[key + "Truncated"]) body.append(el("small", label + " shortened"));
-  }
-  if (typeof onOpenChat === "function") {
-    const open = el("button", "Open subagent chat", "quiet-button helper-open-chat");
-    open.type = "button";
-    open.onclick = onOpenChat;
-    body.append(open);
   }
   return body;
 }
@@ -529,7 +545,7 @@ export function conversationActivity(saved) {
       const agent = starting ? { id, status: "running", state: data.status === "queued" ? "queued" : "running", canStop: data.canStop === true,
         activity: data.status === "queued" ? undefined : "starting", lastActivityAt: at, toolRevision: 0 } : { ...agents.get(id), id };
       for (const key of ["name", "turnId", "parentToolCallId", "startedAt", "finishedAt", "runtime", "runtimeLabel",
-        "model", "provider", "providerLabel", "effort", "delegated", "taskTruncated", "summary", "summaryTruncated",
+        "model", "provider", "providerLabel", "effort", "background", "delegated", "taskTruncated", "summary", "summaryTruncated",
         "error", "turns", "toolsUsed", "durationMs", "hasTranscript"]) {
         if (data[key] != null) agent[key] = data[key];
       }
@@ -538,8 +554,10 @@ export function conversationActivity(saved) {
         agent.task = task.slice(0, 16000);
         if (task.length > 16000) agent.taskTruncated = true;
       }
-      if (starting) agent.entries = [{ kind: "task", text: agent.task }];
-      else agent.status = data.status ?? (agent.error || data.success === false ? "failed" : "completed");
+      if (starting) {
+        agent.startedAt ??= at;
+        agent.entries = [{ kind: "task", text: agent.task }];
+      } else agent.status = data.status ?? (agent.error || data.success === false ? "failed" : "completed");
       agents.set(id, agent);
       return true;
     }

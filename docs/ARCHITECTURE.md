@@ -159,13 +159,17 @@ still block alerts or sounds.
 
 `GET /api/search?q=&projectId=&kinds=&limit=` is the unified search of one
 project (`src/desktop/search.ts`). `kinds` is a comma list of `threads`,
-`files`, `commands`, `settings` and `integrations` (default: all, in that
+`messages`, `files`, `commands`, `settings` and `integrations` (default: all, in that
 order); `limit` (1-50, default 8) bounds each group; `q` holds at most 200
 characters without control characters. The response is
 `{ query, projectId, groups: [{ kind, items: [{ id, label, sublabel?, icon?, snippet?, payload }], total, truncated, error? }], truncated }`.
 Threads are ranked from header fields only (title, tags, stored previews, ID;
 `searchThreads` in `src/sessions/threads.ts`), archived ones lower, with a
 redacted `snippet` when a preview matched; an empty query lists recent threads.
+Messages search the text of user and agent messages of the project's chats
+(`searchThreadContent`), from 3 characters on and for at most 1.5 s: one item
+per chat with its best redacted excerpt as `snippet`, the sublabel `You` or
+`Agent` (plus the number of matching messages), and `payload.eventIndex`.
 Files are workspace-relative names from the same sandbox-filtered listing as
 file mentions; a query that leaves the project (absolute, `~` or `..`) and an
 empty query return no files, and no file content is read. Commands come from
@@ -336,7 +340,7 @@ uses another folder) or `restore_conflict` (no file could be restored;
 | `src/config/` | Schema, deep merge, layering, validation, durable settings |
 | `src/sessions/` | Bounded JSONL transcripts, resume/export/delete |
 | `src/checkpoints/` | Private bounded snapshots, completeness tracking, and exact-ID rewind |
-| `src/memory/` | Project/user `PENGUIN.md` and `AGENTS.md` loading |
+| `src/memory/` | Project/user `PENGUIN.md` and `AGENTS.md` loading (git root to workspace, touched folders, `CLAUDE.md`/`GEMINI.md` fallback) |
 | `src/hooks/` | Lifecycle shell hooks with fail-closed timeout handling |
 | `src/mcp/` | JSON-RPC MCP clients (stdio and HTTP) and namespaced tools |
 | `src/subagents/` | Isolated helper loops with bounded parallel execution |

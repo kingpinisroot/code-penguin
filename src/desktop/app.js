@@ -1,8 +1,10 @@
+import { draftPreview, linkify } from "./chat-links.js";
+import { mountChatFind } from "./chat-find.js";
 import { mountSkills } from "./skills-ui.js";
 import { mountTurnRail } from "./turn-rail.js";
 import { mountDictation } from "./dictation-ui.js";
 import { conversationTurns, retainedTurns, toolOutcome, screenshotInfo } from "./chat-turns.js";
-import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, conversationActivity, elapsedTime, formatDuration, helperActivity, helperDetail, helperState, helperStatus, openActivity, placeDocument, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
+import { activityDisclosures, activityIcons, addActivityTime, ansiOutput, appendActivity, appendReasoning, backgroundDelivery, conversationActivity, elapsedTime, formatDuration, helperActivity, helperDetail, helperState, helperStatus, openActivity, placeDocument, presentTense, refreshActivity, responseDiff, settleActivity, sourceLink, startActivity, testSummary, toolLifecycle, updateActivityTimers } from "./chat-activity.js";
 import { responseVariants } from "../sessions/variants.js";
 import { guidanceQueue } from "./chat-guidance.js";
 import { marked } from "marked";
@@ -150,7 +152,10 @@ async function request(path, method = "GET", data, raw = false, signal) {
   return result;
 }
 
+const chatFind = mountChatFind($("chat-find"), $("scroll"));
+const previewLinks = draftPreview($("draft-links"), icon);
 const keymap = {
+  find: ["Mod+f", "Find in chat"],
   newChat: ["Mod+n", "New chat", "new"],
   search: ["Mod+k", "Search chats", "command-open"],
   quickOpen: ["Mod+p", "Quick Open", "quick-open"],
@@ -191,7 +196,7 @@ function shortcutLists() {
   for (const [key, [, label]] of Object.entries(keymap)) {
     if (key === "send" && !state.boot?.defaults.enterToSend) continue;
     const text = key === "alternate" && !state.boot?.defaults.enterToSend ? keymap.send[1] : label;
-    (key === "detail" ? chatList : composerKeys.includes(key) ? composerList : list).append(el("kbd", shortcut(key)), el("span", text));
+    (["detail", "find"].includes(key) ? chatList : composerKeys.includes(key) ? composerList : list).append(el("kbd", shortcut(key)), el("span", text));
   }
   return [list, el("strong", "In chat"), chatList, el("strong", "In the composer"), composerList];
 }
@@ -765,6 +770,7 @@ async function restoreRoute(route, { restoreWorkbench = true, keepWorkbenchWhenM
 }
 
 function show(name, { push = true, cancelRestore = true } = {}) {
+  if (name !== "chat") chatFind.close();
   if (!$(name)?.classList.contains("view")) return;
   if (cancelRestore) cancelRouteRestore();
   hideSessionPreview();
@@ -1294,6 +1300,7 @@ function sendAction(override) {
 
 function syncDraft() {
   syncPromptContext();
+  previewLinks($("prompt").value);
   const length = $("prompt").value.length;
   const limit = $("prompt").maxLength;
   $("prompt-count").hidden = length < limit * 0.8;
@@ -1499,12 +1506,19 @@ function renderSessions() {
     const time = el("small", !Number.isFinite(updated) ? "—" : minutes < 1 ? "now" : minutes < 60 ? minutes + "m" : minutes < 1440 ?
       Math.floor(minutes / 60) + "h" : Math.floor(minutes / 1440) + "d");
     if (Number.isFinite(updated)) time.title = new Date(updated).toLocaleString();
+    const run = runFor(item.id);
+    const count = run && helpersOf(run).length;
+    const workers = count ? count + (count === 1 ? " helper" : " helpers") : "";
+    if (workers) {
+      time.className = "session-helpers";
+      time.textContent = workers;
+    }
     open.append(el("span", displayText(item.title || "New chat")), time);
     if (item.pinned) open.prepend(icon("pin"));
     if (status) {
       row.dataset.status = status;
       const label = { approval: "Approval needed", running: "Running", unread: "Unread", error: "Run failed or stopped", done: "Completed · Unread" };
-      open.setAttribute("aria-label", label[status] + " · " + displayText(item.title || "New chat"));
+      open.setAttribute("aria-label", [label[status], workers, displayText(item.title || "New chat")].filter(Boolean).join(" · "));
     }
     if (status === "unread") row.classList.add("unread");
     if (state.session?.id === item.id) row.setAttribute("aria-current", "true");
@@ -1896,7 +1910,8 @@ function markdownKind(tokens) {
 
 function proseBody(tokens, text, streaming, scope) {
   const kind = markdownKind(tokens);
-  return kind === "code" ? standaloneCode(tokens, streaming, scope) : kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming, scope);
+  if (kind === "code") return standaloneCode(tokens, streaming, scope);
+  return linkify(kind === "plain" ? el("div", text, "chat-text") : renderMarkdown(tokens, streaming, scope), icon);
 }
 
 /** Only an explicit ```markdown or ```md fence is a document; nothing else is. */
@@ -2291,7 +2306,63 @@ function activityStatus(display) {
   return status === "failed" || status === "stopped" ? status : display.status;
 }
 
-function toolActivity(call = {}) {
+const workerStates = {
+  queued: ["Queued", "details"], running: ["Running", "regenerate"],
+  waiting_approval: ["Waiting for approval", "shield"], stopping: ["Stopping", "hand"],
+  completed: ["Completed", "check"], failed: ["Failed", "warning"], stopped: ["Stopped", "stop"],
+};
+
+function helperWorker(row, elapsed, output) {
+  row.className = "helper-worker";
+  const heading = row.firstElementChild;
+  const title = el("strong");
+  const target = el("span", "", "worker-target");
+  const background = el("small", "Background", "worker-background");
+  const state = el("span", "", "worker-state");
+  state.setAttribute("aria-live", "polite");
+  const preview = el("span", "", "worker-preview");
+  const open = button("Open", () => {
+    if (!workbench.activity.openAgent(row.dataset.helperId)) row.open = true;
+  }, "quiet-button helper-open-chat");
+  const stop = button("Stop", () => void stopHelper(row.dataset.helperId), "quiet-button worker-stop");
+  const identity = el("span", "", "worker-identity");
+  identity.append(title, background, target);
+  heading.replaceChildren(icon("reason"), identity, state, elapsed, open, stop, preview);
+  return agent => {
+    row.dataset.helperId = agent.id;
+    const live = agent.status === "running";
+    const phase = live ? agent.state ?? "running" : agent.status;
+    const [label, symbol] = workerStates[phase] ?? workerStates.running;
+    if (state.textContent !== label) state.replaceChildren(icon(symbol), label);
+    row.dataset.state = phase;
+    row.dataset.lifecycle = toolLifecycle(phase);
+    const logo = modelFamilyLogo(agent.model, agent.name, agent.runtime || "penguin");
+    if (heading.firstElementChild.dataset.runtimeId !== logo) heading.firstElementChild.replaceWith(runtimeLogo(logo));
+    if (title.textContent !== agent.name) title.textContent = title.title = agent.name;
+    const model = [agent.model || agent.runtimeLabel || agent.runtime, agent.effort].filter(Boolean).join(" · ");
+    if (target.textContent !== model) target.textContent = target.title = model;
+    background.hidden = !agent.background;
+    open.ariaLabel = "Open subagent " + agent.name;
+    stop.ariaLabel = "Stop subagent " + agent.name;
+    if (document.activeElement === stop && (!live || !agent.canStop || phase === "stopping")) open.focus({ preventScroll: true });
+    stop.hidden = !live || !agent.canStop;
+    stop.disabled = phase === "stopping";
+    const latest = agent.entries?.at(-1);
+    const progress = agent.activity === "writing" ? latest?.text?.slice(-500)
+      : latest?.kind === "tool" && agent.activity === latest.name ? latest.display.summary : undefined;
+    preview.textContent = (live ? progress || (agent.activity !== "starting" && agent.activity) || agent.task || label
+      : agent.error || agent.summary || agent.task || label).replace(/\s+/g, " ").trim();
+    const start = typeof agent.startedAt === "number" ? agent.startedAt : Date.parse(agent.startedAt);
+    if (live) elapsed.dataset.startedAt = String(Number.isFinite(start) ? start - clockOffset : elapsed.dataset.startedAt ?? Date.now());
+    const duration = agent.durationMs ?? elapsedTime(elapsed) ?? (Date.parse(agent.finishedAt) - start);
+    elapsed.textContent = formatDuration(Math.max(0, duration)) || elapsed.textContent;
+    if (!live) delete elapsed.dataset.startedAt;
+    if (!live || !output.childElementCount) output.replaceChildren(helperDetail(el, agent, formatDuration));
+    refreshActivity(row, el, icon);
+  };
+}
+
+function toolActivity(call = {}, activity = currentView.activity) {
   const row = el("details", undefined, "tool-status");
   if (call.id) row.dataset.callId = call.id;
   const name = call.name ?? call.display?.title ?? "Tool";
@@ -2336,12 +2407,12 @@ function toolActivity(call = {}) {
       output.append(el("h3", "Arguments"), toolText("pre", pretty(safe), "json"));
     }
   }
-  function showStreams(streams, agent) {
+  function showStreams(streams) {
     const texts = [];
     for (const key of ["stdout", "stderr", "output"]) {
       const stream = streams[key];
       const text = typeof stream === "string" ? stream : stream?.text;
-      if (!text || (agent && (text === agent.summary || text === agent.error))) continue;
+      if (!text) continue;
       texts.push(text);
       const result = toolResult(text);
       (result.querySelector(".tool-result") ?? result).dataset.stream = key;
@@ -2366,7 +2437,19 @@ function toolActivity(call = {}) {
     if (Number.isFinite(counts.durationMs)) card.append(el("small", formatDuration(counts.durationMs)));
     output.prepend(card);
   }
+  let worker, helper;
+  function showHelper(agent) {
+    helper = agent;
+    worker ??= helperWorker(row, elapsed, output);
+    worker(agent);
+  }
   function set(text, content, failed = false, detail, durationMs) {
+    if (worker) {
+      if (helper.status === "running" && ["Stopped", "Interrupted"].includes(text)) {
+        showHelper({ ...helper, status: "stopped", error: text });
+      }
+      return;
+    }
     status.textContent = [text, detail].filter(Boolean).join(" · ");
     row.dataset.state = failed ? "failed" : text.toLowerCase();
     const before = row.dataset.lifecycle;
@@ -2394,7 +2477,15 @@ function toolActivity(call = {}) {
   function update(display, content) {
     args = undefined;
     const agent = display.subagent;
-    row.dataset.category = agent ? "agent" : display.category ?? fallback;
+    if (agent) {
+      const id = agent.id || helper?.id || call.id;
+      const saved = activity.agents.get(id);
+      showHelper({ id, durationMs: display.durationMs, error: display.error, ...agent, status: activityStatus(display), ...saved });
+      for (const source of display.sources ?? []) output.append(sourceLink(el, source));
+      return;
+    }
+    if (worker) return;
+    row.dataset.category = display.category ?? fallback;
     row.dataset.repeat = display.mcp ? "mcp" : row.dataset.category;
     row.firstElementChild.firstElementChild.replaceWith(icon(activityIcons[row.dataset.category] ?? "plugin"));
     summary = display.summary;
@@ -2412,7 +2503,6 @@ function toolActivity(call = {}) {
     if (display.cwd) field("Working directory", display.cwd);
     if (display.mcp) field("Tool", display.mcp.server + " / " + display.mcp.tool);
     for (const input of display.input ?? []) {
-      if (agent?.task && input.value === agent.task && ["task", "prompt"].includes(input.name)) continue;
       field(input.label || input.name, input.value, input.truncated);
     }
     if (display.inputOmitted) output.append(el("small", display.inputOmitted +
@@ -2421,16 +2511,11 @@ function toolActivity(call = {}) {
     const text = display.timedOut ? "Timed out" : state[0].toUpperCase() + state.slice(1);
     set(text, undefined, state === "failed" && !display.timedOut,
       Number.isInteger(display.exitCode) ? "exit " + display.exitCode : !screenshot && display.outcome,
-      display.durationMs ?? agent?.durationMs);
-    showStreams(display, agent);
-    if (agent) {
-      const targetId = agent.id || call.id;
-      output.append(helperDetail(el, { ...agent, status: state }, formatDuration,
-        targetId && workbench?.activity ? () => workbench.activity.openAgent(targetId) : undefined));
-    }
+      display.durationMs);
+    showStreams(display);
     for (const source of display.sources ?? []) output.append(sourceLink(el, source));
-    if (!screenshot && display.error && display.error !== agent?.error) field("Error", display.error);
-    if (display.durationMs != null && display.durationMs !== agent?.durationMs) output.append(el("small", formatDuration(display.durationMs)));
+    if (!screenshot && display.error) field("Error", display.error);
+    if (display.durationMs != null) output.append(el("small", formatDuration(display.durationMs)));
     if (screenshot) showCapture(content, display.outcome);
     if (!output.childElementCount) output.append(el("small", display.title + " · " + text));
   }
@@ -2458,7 +2543,7 @@ function toolActivity(call = {}) {
     card.append(icon(result.draftId ? "memory" : "artifacts"), text, go);
     placeDocument(row, result.draftId || result.artifactId, card);
   }
-  return { row, describe, bash, set, update, showStreams, documentResult, showCapture: screenshot && showCapture };
+  return { row, describe, bash, set, update, showHelper, showStreams, documentResult, showCapture: screenshot && showCapture };
 }
 
 function finishTool(tool, content, changes, display) {
@@ -2582,7 +2667,21 @@ function splitAttachedSkills(content) {
   return { text, skills: parts.flatMap((id, index) => index % 2 ? [] : [{ id, instructions: parts[index + 1] }]) };
 }
 
-function appendUser(turns, item, session, previous) {
+function appendUser(turns, item, session, activity, previous) {
+  if (item.background) {
+    const { label, results } = backgroundDelivery(item.background, activity.agents);
+    const details = el("details", undefined, "helper-delivery");
+    details.dataset.collapseKey = JSON.stringify(item.background.taskIds);
+    details.append(el("summary", label));
+    for (const { name, status, text } of results) {
+      const row = el("div");
+      row.append(el("strong", name), " · " + status);
+      if (text) row.append(el("p", text));
+      details.append(row);
+    }
+    turns.user(item, details);
+    return label;
+  }
   const node = messageNode(item, session, { previous });
   turns.user(item, node);
   if (!node) return;
@@ -2897,8 +2996,8 @@ function activityKey(item) {
   return JSON.stringify([item.id, item.timestamp]);
 }
 
-function runtimeActivity(item) {
-  const tool = toolActivity({ name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" });
+function runtimeActivity(item, activity) {
+  const tool = toolActivity({ id: item.id, name: runtimeNames[item.runtime ?? activeRuntime()] + " activity" }, activity);
   if (!item.display) tool.row.dataset.recorded = "";
   if (item.display) tool.update(item.display, item.content);
   else tool.set(item.runtimeInterrupted ? "Interrupted" : "Recorded", item.content);
@@ -2907,15 +3006,21 @@ function runtimeActivity(item) {
   return tool.row;
 }
 
-function appendSavedActivities(item, block, turn) {
+function appendSavedActivities(item, block, turn, activity) {
   // Saved runtime output has no per-output IDs or unambiguous delimiters.
   // Share one log across the rows, without guessing which lines belong to whom.
   const log = el("details", undefined, "tool-log");
   const pre = ansiOutput(item.content ?? "", el);
   log.append(el("summary", "Saved run output"), codeWindow(pre.textContent, "log", false, pre));
   let group;
+  const helpers = new Set();
   for (const { id, display } of item.activities) {
-    const tool = toolActivity({ id, display });
+    if (display.subagent) {
+      const helperId = display.subagent.id || id;
+      if (helpers.has(helperId)) continue;
+      helpers.add(helperId);
+    }
+    const tool = toolActivity({ id, display }, activity);
     tool.update(display);
     if (activityStatus(display) === "running") tool.set("Interrupted");
     if (item.content) {
@@ -3250,6 +3355,7 @@ function mountConversation(session) {
     $("response-announcement").textContent = "";
     $("action-announcement").textContent = "";
     if (!old.messages.contains(old.approval)) old.approval.remove();
+    chatFind.close();
     old.messages.replaceWith(view.messages);
     old.status.replaceWith(view.status);
     old.timing.replaceWith(view.timing);
@@ -3345,6 +3451,7 @@ const keepsRetry = new Set(["agent_delta", "agent_event", "agent_status", "guida
 // A live chat knows them from its own stream. A reattached one gets the same
 // states from the run list every two seconds.
 const serverNow = () => Date.now() + clockOffset;
+const backgroundWait = "Waiting for background tasks";
 const liveHelpers = run => (run.subagents ?? []).map(({ status, ...agent }) => ({ ...agent, state: status, status: "running" }));
 const helpersOf = view => !view.running || view.finished ? []
   : view.restored ? view.helpers ?? [] : [...view.activity.agents.values()].filter(agent => agent.status === "running");
@@ -3353,21 +3460,28 @@ const helpersOf = view => !view.running || view.finished ? []
 function showHelperStatus(view) {
   const helpers = helpersOf(view);
   const leadWaits = [...view.approvals.values()].some(entry => !entry.helper);
-  if (helpers.length && !view.stopping && !view.retry && !leadWaits) {
-    const text = helperStatus(helpers, serverNow());
+  if ((helpers.length || view.waitingBackground) && !view.stopping && !view.retry && !leadWaits) {
+    const text = view.waitingBackground && !helpers.some(agent => agent.state === "waiting_approval")
+      ? backgroundWait : helperStatus(helpers, serverNow());
     if (view.status.textContent !== text) view.status.textContent = text;
   }
   if (view === currentView) renderHelperStrip(helpers);
 }
 
 const followHelpers = (view, handle) => event => {
+  if (event.type === "background" || event.type === "started" || event.type === "message" && event.data.role === "user") {
+    view.waitingBackground = event.type === "background" && event.data.action === "waiting";
+    if (!view.waitingBackground && view.status.textContent === backgroundWait) view.status.textContent = "Waiting for the model…";
+  }
   handle(event);
   showHelperStatus(view);
 };
 
 // Rows are updated in place, so a click or the focus never lands on a replaced button.
 function renderHelperStrip(helpers) {
+  // Registry-only runs have no live transcript to host the stop controls.
   const strip = $("subagent-strip");
+  if (!currentView.restored) helpers = [];
   const rows = new Map([...strip.children].map(row => [row.dataset.id, row]));
   for (const agent of helpers) {
     let row = rows.get(agent.id);
@@ -3406,6 +3520,7 @@ async function stopHelper(subagentId) {
   if (!agent || agent.state === "stopping") return;
   const before = agent.state;
   agent.state = "stopping";
+  view.updateHelper?.(agent);
   showHelperStatus(view);
   workbench.activity.tick();
   try { await request("/api/subagent/stop", "POST", { id: view.id, subagentId }); }
@@ -3413,6 +3528,7 @@ async function stopHelper(subagentId) {
     // Finished in the meantime: its result is already on the way.
     if (["subagent_ended", "run_ended"].includes(error.code)) return;
     agent.state = before;
+    view.updateHelper?.(agent);
     showHelperStatus(view);
     notice(error.message);
   }
@@ -3430,7 +3546,8 @@ function restoredStatus(view) {
   const helpers = helpersOf(view);
   view.status.textContent = view.reconnecting ? "Reconnecting…"
     : view.pendingApprovals ? helpers.some(({ state }) => state === "waiting_approval") ? "Subagent waiting for approval" : "Waiting for approval"
-    : view.stopping ? "Stopping…" : view.retry?.text || helperStatus(helpers, serverNow()) || view.phase || "Running…";
+    : view.stopping ? "Stopping…" : view.retry?.text ? view.retry.text
+    : view.phase === backgroundWait ? backgroundWait : helperStatus(helpers, serverNow()) || view.phase || "Running…";
   if (view === currentView) renderHelperStrip(helpers);
   view.info = view.pendingApprovals ? "Approval details in the inbox." : "";
   if (view === currentView) renderRunNote();
@@ -3478,6 +3595,7 @@ let runSummaries = [];
 let clockOffset = 0;
 function runPhase(run) {
   return run.stopRequested ? "Stopping…" : run.pauseRequested ? "Pausing…"
+    : run.phase === "delegating" && run.phaseDetail === backgroundWait ? backgroundWait
     : run.phase !== "approval" && run.subagents?.length ? helperStatus(liveHelpers(run), serverNow())
     : [formatModelName(run.phase || "running"), run.phaseDetail].filter(Boolean).join(" · ");
 }
@@ -3679,7 +3797,7 @@ async function restoreRuns(recoverId) {
       if (!known && [...runs.values()].some(view => !view.id && view.projectId === info.projectId)) continue;
       if (known?.sessionId !== info.sessionId && info.sessionId) refreshList = true;
       const view = known ?? restoredView(info);
-      if (!known || view.pendingApprovals !== info.pendingApprovals || view.steer !== Boolean(info.steering)) changed = true;
+      if (!known || view.helpers?.length !== (info.subagents?.length ?? 0) || view.pendingApprovals !== info.pendingApprovals || view.steer !== Boolean(info.steering)) changed = true;
       if (view.sessionId !== info.sessionId) view.guidance.bind(info.sessionId);
       Object.assign(view, {
         sessionId: info.sessionId, pendingApprovals: info.pendingApprovals, steer: Boolean(info.steering),
@@ -3898,16 +4016,16 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
   const spent = item => state.session.events?.slice(previousIndex + 1, item.eventIndex)
     .some(event => event.runtimeState && event.runtimeState !== "running") ? NaN
     : Date.parse(item.timestamp) - Date.parse(previousTimestamp);
-  const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id);
+  const startsRun = item => item.runtimeHandoff || (item.role === "user" && !item.guidance?.id && !item.background);
   let runStart = 0;
   for (let index = resume; index < timeline.length; index++) {
     const item = timeline[index];
     if (item.role === "user") first = index;
-    if (item.runtimeHandoff || item.guidance || item.command || item.attachments?.length ||
+    if (item.runtimeHandoff || item.guidance || item.background || item.command || item.attachments?.length ||
         (index === resume && item.role !== "user") || (item.turnId && item.turnId !== (timeline[first].turnId ?? timeline[first].id))) {
       cacheable = false;
     }
-    // Guidance starts a new visual turn within the same run.
+    // Guidance and helper deliveries start a new visual turn within the same run.
     if (startsRun(item)) runStart = item.eventIndex;
     if (item.runtimeHandoff) {
       for (const tool of openTools.values()) tool.set("Interrupted");
@@ -3918,8 +4036,8 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
       continue;
     }
     if (item.role === "user") {
-      appendUser(turns, item, state.session, previous);
-      reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: item.content, changes: [] });
+      const delivery = appendUser(turns, item, state.session, currentView.activity, previous);
+      reviews.set(turns.resolve(), { start: Date.parse(item.timestamp), eventIndex: item.eventIndex, prompt: delivery ?? item.content, changes: [] });
       previousTimestamp = item.timestamp;
       previousIndex = item.eventIndex;
       continue;
@@ -3957,8 +4075,9 @@ function renderMessages(anchorIndex, activeReasoning, stopped = false) {
         appendActivity(block, tool.row, el, icon);
       }
       includePlugin(turn, { ...tool.call, id: item.toolCallId, display: item.display }, tool.row.closest(".tool-group"));
+      const group = tool.row.closest(".tool-group");
       finishTool(tool, item.content, item.changes, item.display);
-      tracked(tool.row.closest(".tool-group"));
+      if (group) tracked(group);
       const warning = storageNotice(item);
       if (warning) block.append(warning);
       openTools.delete(item.toolCallId);
@@ -4720,6 +4839,11 @@ function paletteHit(kind, item, commands) {
       sublabel: sublabel || displayText(item.sublabel), symbol: paletteSymbol(item, "chat"),
       run: () => insertComposerCommand(name) };
   }
+  if (kind === "messages" && routeChatId.test(chatId ?? "") && Number.isSafeInteger(payload.eventIndex) && payload.eventIndex >= 0) {
+    const { eventIndex } = payload;
+    return { id: `message:${chatId}:${eventIndex}`, kind: "message", chatId, eventIndex, label,
+      sublabel: displayText(item.sublabel), snippet: displayText(item.snippet), symbol: paletteSymbol(item, "chat") };
+  }
   if (kind === "threads" && routeChatId.test(chatId ?? "")) {
     return { id: "chat:" + chatId, kind: "chat", chatId, label, sublabel, symbol: paletteSymbol(item, "chat") };
   }
@@ -4936,15 +5060,16 @@ function mountCommandPalette() {
   function choose(item, secondary = false) {
     if (!item) return;
     if (item.prefix) return setQuery(item.prefix);
-    const { id } = item;
+    const id = item.kind === "message" ? "chat:" + item.chatId : item.id;
     if (!/^(run|approval):/.test(id)) {
-      const record = item.kind === "project" ? { id, label: item.label } : recentRecord(item);
+      const record = item.kind === "project" || item.kind === "message" ? { id, label: item.label } : recentRecord(item);
       saveRecent(storageKey(), [record, ...recentItems(storageKey()).filter(entry => entry?.id !== id)]);
     }
     dialog.close();
     if (secondary && id.startsWith("chat:")) return threads.manage(id.slice(5));
     if (secondary && id.startsWith("file:")) return workbench.openFile(id.slice(5), true);
-    if (item.run) item.run();
+    if (item.kind === "message") void openSession(item.chatId, item.eventIndex, { findQuery: input.value.trim() });
+    else if (item.run) item.run();
     else if (id.startsWith("file:")) workbench.openFile(id.slice(5));
     else if (id.startsWith("chat:")) void openSession(id.slice(5));
   }
@@ -4983,6 +5108,7 @@ function mountCommandPalette() {
         node.title = item.label;
         node.append(icon(item.symbol || "search"), highlightMatch(item.label, query));
         if (item.sublabel) node.append(highlightMatch(item.sublabel, query));
+        if (item.snippet) node.append(highlightMatch(item.snippet, query));
         if (item.statusLabel) {
           const chip = el("small", item.statusLabel, "status-chip");
           chip.dataset.status = item.status ?? "";
@@ -5057,10 +5183,10 @@ function mountCommandPalette() {
       try {
         const data = await search();
         if (signal.aborted || projectId !== activeProject()?.id) return;
-        const headings = { files: "Files", threads: "Chats", commands: "Commands", settings: "Settings", integrations: "Integrations" };
+        const headings = { files: "Files", threads: "Chats", messages: "Messages", commands: "Commands", settings: "Settings", integrations: "Integrations" };
         for (const group of data.groups) {
           const heading = prefix === "/" ? "Skills and commands" : headings[group.kind];
-          if (!heading || group.error) continue;
+          if (!heading || group.error || (group.kind === "messages" && query.length < 3)) continue;
           let items = group.items.map(item => paletteHit(group.kind, item, commands)).filter(Boolean);
           if (prefix === "/" && group.kind === "integrations") items = items.filter(item => item.view === "skills");
           // The file index matches whole terms. For abbreviations, ask for a
@@ -5818,10 +5944,24 @@ function selectSession(session) {
   syncDraft();
 }
 
-async function openSession(id, eventIndex, { expectedProjectId, fromRoute = false, isStale } = {}) {
+function revealChatEvent(eventIndex, findQuery) {
+  if (!Number.isInteger(eventIndex)) return;
+  const message = responseNode(eventIndex);
+  message?.focus({ preventScroll: true });
+  message?.scrollIntoView({ block: "center" });
+  if (findQuery) {
+    message?.animate([{ backgroundColor: "var(--accent-surface)" }, { backgroundColor: "transparent" }], 1400);
+    chatFind.open(findQuery, message);
+  }
+}
+
+async function openSession(id, eventIndex, { expectedProjectId, fromRoute = false, isStale, findQuery } = {}) {
   if (!fromRoute) cancelRouteRestore();
   if (navigationLocked() || (currentView.running && id === state.session?.id)) {
-    if (id === state.session?.id) show("chat", { cancelRestore: !fromRoute });
+    if (id === state.session?.id) {
+      show("chat", { cancelRestore: !fromRoute });
+      if (findQuery) revealChatEvent(eventIndex, findQuery);
+    }
     return null;
   }
   const generation = ++state.tracking;
@@ -5837,11 +5977,7 @@ async function openSession(id, eventIndex, { expectedProjectId, fromRoute = fals
     selectSession(session);
     if (alreadyVisible) await threads.shown();
     if (generation !== state.tracking || isStale?.()) return null;
-    if (Number.isInteger(eventIndex)) {
-      const message = $("messages").querySelector(`[data-event-index="${eventIndex}"]`);
-      message?.focus({ preventScroll: true });
-      message?.scrollIntoView({ block: "center" });
-    }
+    revealChatEvent(eventIndex, findQuery);
     return session;
   } catch (error) { notice(error.message); return null; }
 }
@@ -5854,7 +5990,7 @@ function messagePreview(item) {
 
 function revertMessage(sessionId, eventIndex) {
   const timeline = state.session.timeline ?? timelineFallback(state.session.events);
-  const choices = timeline.filter(item => item.role === "user" && item.actions?.includes("edit"))
+  const choices = timeline.filter(item => item.role === "user" && !item.background && item.actions?.includes("edit"))
     .map(item => [String(item.eventIndex), messagePreview(item)]);
   const fields = [field("Hide starting at", "eventIndex", String(eventIndex), { choices })];
   const draft = $("prompt").value;
@@ -9147,7 +9283,7 @@ function approve(data, view, expired, inInbox = false) {
   if (valid && !input && !elicitation && !remember && data.canRemember === true) {
     const allowRun = button("Allow for this run", () => decide(true, true));
     allowRun.dataset.action = "allow-run";
-    allowRun.title = "Remember this tool or command for this run only. Never saved to disk.";
+    allowRun.title = "Allow the same command, the same file or the same call again during this run. Never saved to disk.";
     controls.append(allowRun);
   }
   if (valid) {
@@ -9349,7 +9485,10 @@ async function watchRestored(view) {
       }
       if (type === "run_status" && data.phase === "retry") startRetry(view, requestRetry(data));
       else if (type === "recovery" && isBackoff(data)) startRetry(view, backoffRetry(data));
-      else if (type === "session") {
+      else if (type === "background") {
+        view.phase = data.action === "waiting" ? backgroundWait : "Waiting for the model…";
+        restoredStatus(view);
+      } else if (type === "session") {
         view.sessionId = data;
         view.guidance.bind(data);
         void restoreRuns();
@@ -10320,7 +10459,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
   function getTool(call, turn, start = false) {
     let tool = toolCalls.get(call.id);
     if (!tool || tool.turn !== turn || (start && tool.finished)) {
-      tool = toolActivity(call);
+      tool = toolActivity(call, view.activity);
       tool.turn = turn;
       tool.call = call;
       toolCalls.set(call.id, tool);
@@ -10328,25 +10467,30 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     }
     return tool;
   }
-  function finishHelper(agent) {
-    // OpenCode streams child progress under a suffixed ID. Claude uses the tool ID,
-    // and a native delegate can have a separate parent tool call.
+  const helperTools = new Map();
+  view.updateHelper = agent => {
+    if (!agent) return;
     const { id, turnId, name } = agent;
     const turn = turns.resolve(turnId);
-    const native = toolCalls.get(agent.parentToolCallId ?? id);
+    const callId = agent.parentToolCallId ?? id;
     const key = runtimeKey(turnId, id);
-    let tool = liveActivities.get(runtimeKey(turnId, id + ":agent"))?.[0] ?? liveActivities.get(key)?.[0];
-    if (!tool && native?.turn === turn) tool = native;
+    // External runtimes use the child ID or its :agent suffix. Native
+    // delegates can report a distinct parent tool call.
+    const native = toolCalls.get(callId);
+    let tool = helperTools.get(key) ?? liveActivities.get(runtimeKey(turnId, id + ":agent"))?.[0]
+      ?? liveActivities.get(key)?.[0] ?? liveActivities.get(runtimeKey(turnId, callId))?.[0]
+      ?? (native?.turn === turn ? native : undefined);
     if (!tool && info.session === "vendor") {
-      tool = toolActivity({ id, name });
-      liveActivities.set(key, [tool]);
+      tool = toolActivity({ id: callId, name }, view.activity);
+      liveActivities.set(runtimeKey(turnId, callId), [tool]);
       runtimeRows.push(tool.row);
       append(tool.row, turn);
     }
-    if (!tool) return;
-    tool.update({ title: name, summary: "Ran subagent " + name, status: agent.status, subagent: agent });
-    tool.finished = true;
-  }
+    tool ??= getTool({ id: callId, name }, turn);
+    helperTools.set(key, tool);
+    tool.showHelper(agent);
+    tool.finished = agent.status !== "running";
+  };
   try {
     if (prompt && !handoff && !regenerating && previous?.title === "New chat" && !transcript(previous.events).length && !previous.renamed) {
       const title = prompt.replace(/\s+/g, " ").slice(0, 80);
@@ -10373,6 +10517,10 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
       }
       if (["agent_started", "agent_finished", "tool_end", "runtime_activity", "message"].includes(type)
           && view.activity.receive(type, data, at) && visible()) workbench.activity.sync(view.sessionId, view.activity, true);
+      if (["agent_started", "agent_finished", "agent_status", "agent_event", "agent_delta"].includes(type)) {
+        view.updateHelper(view.activity.agents.get(data.id));
+        if (type === "agent_started" || type === "agent_finished") renderSessions();
+      }
       if (type === "started") {
         announceResponse(view, "Response started");
         const model = data.model;
@@ -10513,8 +10661,15 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         const done = display ? activityStatus(display) !== "running"
           : /^(completed|failed|stopped|cancelled|declined|success|error)$/i.test(data.status);
         let tool = data.id ? queue[0] : done ? queue.shift() : undefined;
+        const helperId = display?.subagent?.id || data.id?.replace(/:agent$/, "");
+        const helper = display?.subagent && helperTools.get(runtimeKey(data.turnId, helperId));
+        if (!tool && helper) {
+          tool = helper;
+          tool.row.dataset.callId = data.id;
+          queue.push(tool);
+        }
         if (!tool) {
-          tool = toolActivity(data);
+          tool = toolActivity(data, view.activity);
           runtimeRows.push(tool.row);
           append(tool.row, turns.resolve(data.turnId));
           if (data.id || !done) queue.push(tool);
@@ -10574,22 +10729,22 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           view.info = "";
           if (visible()) renderRunNote();
         } else if (data.role === "user") {
-          if (!data.guidance?.id) {
+          if (!data.guidance?.id && !data.background) {
             optimistic?.remove();
             sent = true;
           }
           if (data.guidance?.id) guidance.delivered(data.guidance.id);
           const scroll = $("scroll");
           const follow = visible() && followingChat(scroll);
-          appendUser(turns, data, view.session);
+          appendUser(turns, data, view.session, view.activity);
           turnRail.sync();
           if (follow) scroll.scrollTop = scroll.scrollHeight;
           status.textContent = "Waiting for the model…";
         } else if (data.role === "tool") {
           const turn = turns.resolve(data.turnId);
           if (info.session === "vendor") {
-            if (!runtimeRows.length && data.activities?.length) appendSavedActivities(data, preview ?? turns.assistant(turn, runtime), turn);
-            else if (data.display || !runtimeRows.length) append(runtimeActivity(data), turn);
+            if (!runtimeRows.length && data.activities?.length) appendSavedActivities(data, preview ?? turns.assistant(turn, runtime), turn, view.activity);
+            else if (data.display || !runtimeRows.length) append(runtimeActivity(data, view.activity), turn);
             else if (data.id) {
               for (const row of runtimeRows.splice(0)) row.dataset.activityKey = activityKey(data);
             }
@@ -10684,7 +10839,6 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
           }
         }
       } else if (type === "agent_finished") {
-        finishHelper(view.activity.agents.get(data.id));
         status.textContent = "Reading the subagent’s result…";
         const agent = state.agents.get(data.id);
         state.agents.set(data.id, { ...agent, ...data, done: true });
@@ -10804,6 +10958,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
     clearPending();
     for (const id of view.approvals.keys()) clearApproval(id);
     delete status.dataset.state;
+    delete view.updateHelper;
     for (const queue of liveActivities.values()) {
       for (const tool of queue) if (!tool.finished) tool.set(stopped ? "Stopped" : "Interrupted");
     }
@@ -10841,7 +10996,7 @@ async function runChat(prompt, continueSession = false, regenerateAt, confirmed 
         // A dropped stream can miss the acknowledgement. Match only new events,
         // never a previous identical prompt or an unrelated guidance message.
         if (!sent && !continueSession && view.session.timeline?.some(item =>
-          item.eventIndex >= firstNewEvent && item.role === "user" && !item.guidance &&
+          item.eventIndex >= firstNewEvent && item.role === "user" && !item.guidance && !item.background &&
           (attachments.length ? sameAttachments(item.attachments ?? [], attachments) : item.content === expanded))) {
           optimistic?.remove();
           sent = true;
@@ -11679,6 +11834,16 @@ transientMenus.forEach(trackDisclosure);
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
   if (event.key === "Escape" && document.querySelector(":popover-open")) return;
+  if (state.view === "chat" && matchesKey(event, "find")) {
+    event.preventDefault();
+    chatFind.open();
+    return;
+  }
+  if (event.key === "Escape" && !$("chat-find").hidden) {
+    event.preventDefault();
+    chatFind.close();
+    return;
+  }
   if (state.view === "chat" && matchesKey(event, "detail")) {
     event.preventDefault();
     if (!event.repeat) cycleDetailLevel();
@@ -11886,7 +12051,7 @@ function promptHistory() {
   const timeline = state.session?.timeline ?? state.session?.events ?? [];
   for (let i = timeline.length - 1; i >= 0; i--) {
     const item = timeline[i];
-    if (item.role !== "user" || item.reverted || (!item.content && !item.attachments?.length)) continue;
+    if (item.role !== "user" || item.background || item.reverted || (!item.content && !item.attachments?.length)) continue;
     const text = item.content ?? "";
     items.push({ text, context: (item.attachments ?? []).map(file => ({ file, text: "", at: text.length })) });
   }

@@ -1,6 +1,7 @@
 // PENGUIN: run-scoped "allow for this run" approvals. A remembered approval
 // lives in memory for one run only: it is never persisted, never shared with
 // another run and never turned into a runtime's own "always allow" grant.
+import { createHash } from "node:crypto";
 import { readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -30,6 +31,12 @@ const NON_REMEMBERABLE_TOOLS = new Set([
 const GENERIC_FALLBACK_TOOL = /^(?:Antigravity|OpenCode|Claude Code|Codex) tool$/;
 const LAZY_SERVER_KEYS = ["ServerName", "serverName", "server"] as const;
 const LAZY_TOOL_KEYS = ["ToolName", "toolName", "tool"] as const;
+/** Argument names that name a file or folder a tool touches. */
+const PATH_KEYS = ["path", "file_path", "filePath", "filepath", "filename", "notebook_path", "target_file", "TargetFile", "AbsolutePath",
+  "directory", "cwd", "destination", "dest", "newPath", "new_path", "oldPath", "old_path"] as const;
+/** Arguments that hold the text written or replaced: they may change between remembered edits of the same file. */
+const CONTENT_KEYS = new Set(["content", "contents", "text", "new_string", "old_string", "newText", "oldText", "new_str", "old_str",
+  "edits", "patch", "diff", "CodeContent", "ReplacementContent", "TargetContent", "ReplacementChunks", "Instruction"]);
 
 type CacheableRequest = Pick<ToolApprovalRequest, "tool" | "args" | "scope">;
 
@@ -40,6 +47,64 @@ function plainObject(value: unknown): Record<string, unknown> | undefined {
 function unwrapDelegateTool(tool: string): string {
   const idx = tool.indexOf(" (delegate): ");
   return idx >= 0 ? tool.slice(idx + " (delegate): ".length) : tool;
+}
+
+/** JSON with sorted object keys, so equal arguments give equal digests. */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** A digest of the full arguments: the key never holds their text, which may carry secrets. */
+function argsDigest(value: unknown): string {
+  return createHash("sha256").update(stableJson(value ?? null)).digest("hex");
+}
+
+/** The files a request names, sorted; undefined when it names none or names one in a form we cannot compare. */
+function requestPaths(args: Record<string, unknown>, input: Record<string, unknown> | undefined): string[] | undefined {
+  const found = new Set<string>();
+  for (const source of [args, input]) {
+    if (!source) continue;
+    for (const key of PATH_KEYS) {
+      const value = source[key];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || !value) return undefined;
+      found.add(value);
+    }
+    for (const key of ["locations", "paths", "files"]) {
+      const list = source[key];
+      if (list === undefined) continue;
+      if (!Array.isArray(list) || !list.length) return undefined;
+      for (const item of list) {
+        const value = typeof item === "string" ? item : plainObject(item)?.path;
+        if (typeof value !== "string" || !value) return undefined;
+        found.add(value);
+      }
+    }
+    // ACP diffs name their files in content entries.
+    if (Array.isArray(source.content)) {
+      for (const item of source.content) {
+        const value = plainObject(item)?.path;
+        if (value === undefined) continue;
+        if (typeof value !== "string" || !value) return undefined;
+        found.add(value);
+      }
+    }
+  }
+  return found.size ? [...found].sort() : undefined;
+}
+
+/** The arguments without the files and the written text: what else selects the operation (mode, flags, queries). */
+function operationArgs(value: unknown, depth = 0): unknown {
+  const object = plainObject(value);
+  if (!object || depth > 1) return value;
+  return Object.fromEntries(Object.entries(object)
+    .filter(([key]) => !CONTENT_KEYS.has(key) && !(PATH_KEYS as readonly string[]).includes(key) &&
+      key !== "locations" && key !== "paths" && key !== "files")
+    .map(([key, item]) => [key, key === "input" ? operationArgs(item, depth + 1) : item]));
 }
 
 function agreedText(source: Record<string, unknown>, keys: readonly string[]): { value: string; conflict: boolean } {
@@ -58,7 +123,8 @@ function agreedText(source: Record<string, unknown>, keys: readonly string[]): {
  * remembered. Questions, elicitations, permission grants (requests with a
  * `kind`), multi-scope grants, and generic fallback labels are never cached.
  * Caller isolation uses the immutable `scope` field (`lead`, `delegate:<id>`,
- * `subagent:<id>`). Shell commands are remembered verbatim only (scoped with
+ * `subagent:<id>`). File tools are pinned to the files they name, lazy MCP and
+ * other tools to a digest of their arguments. Shell commands are remembered verbatim only (scoped with
  * `cwd` and `network`): approving one form of a command never allows another
  * form of the same executable (`uniq a` does not allow `uniq a ~/.profile`).
  */
@@ -78,7 +144,8 @@ export function approvalCacheKey(request: CacheableRequest): string | undefined 
     const server = agreedText(payload, LAZY_SERVER_KEYS);
     const tool = agreedText(payload, LAZY_TOOL_KEYS);
     if (server.conflict || tool.conflict || !server.value || !tool.value) return undefined;
-    return `caller:${caller}\0mcp-lazy:${server.value}\0${tool.value}`;
+    // The arguments are pinned too: allowing one call never allows the same tool with other input.
+    return `caller:${caller}\0mcp-lazy:${server.value}\0${tool.value}\0args:${argsDigest(payload)}`;
   }
 
   if (bare === "WebFetch" || bare === "webFetch" || args.kind === "fetch") {
@@ -97,7 +164,13 @@ export function approvalCacheKey(request: CacheableRequest): string | undefined 
 
   const execute = request.tool === "bash" || request.tool.endsWith(": bash") || bare === "bash" || bare === "Bash" ||
     args.kind === "execute" || args.command !== undefined || input?.command !== undefined;
-  if (!execute) return `caller:${caller}\0tool:${request.tool}\0kind:${typeof args.kind === "string" ? args.kind : ""}`;
+  if (!execute) {
+    // A file tool is remembered for the files it names and its other options (more edits to the same file), any
+    // other tool only for the same arguments: allowing one write never allows writes elsewhere, such as .git/hooks.
+    const base = `caller:${caller}\0tool:${request.tool}\0kind:${typeof args.kind === "string" ? args.kind : ""}`;
+    const paths = requestPaths(args, input);
+    return paths ? `${base}\0paths:${paths.join("\0")}\0op:${argsDigest(operationArgs(args))}` : `${base}\0args:${argsDigest(request.args)}`;
+  }
 
   const command = typeof args.command === "string" ? args.command : typeof input?.command === "string" ? input.command : undefined;
   const trimmed = command?.trim();

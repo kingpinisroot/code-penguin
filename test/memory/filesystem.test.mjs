@@ -251,3 +251,36 @@ test("createBrainFile adds a note but never replaces a file or follows a link at
   await assert.rejects(manager.createBrainFile(root, "x", "../escape.md"), /Invalid memory note name/);
   assert.deepEqual((await fs.readdir(path.join(root, ".penguin", "memory"))).sort(), ["facts.md", "linked.md"], "no temporary files are left");
 });
+
+test("prompt files come from the git root down to the workspace and the active folders, with other agents' files as fallback", async (t) => {
+  const repo = await tempDir(t, "penguin-repo-");
+  await useTempHome(t);
+  await fs.mkdir(path.join(repo, ".git"));
+  const workspace = path.join(repo, "packages", "app");
+  await fs.mkdir(path.join(workspace, "src", "ui"), { recursive: true });
+  await fs.writeFile(path.join(repo, "AGENTS.md"), "root rules", "utf8");
+  await fs.writeFile(path.join(repo, "CLAUDE.md"), "ignored: the root has AGENTS.md", "utf8");
+  await fs.writeFile(path.join(repo, "packages", "GEMINI.md"), "packages via gemini", "utf8");
+  await fs.writeFile(path.join(workspace, "CLAUDE.md"), "app via claude", "utf8");
+  await fs.writeFile(path.join(workspace, "src", "AGENTS.md"), "src rules", "utf8");
+  await fs.writeFile(path.join(workspace, "src", "ui", "AGENTS.md"), "ui rules", "utf8");
+
+  const manager = new MemoryFileManager();
+  const { project } = await manager.loadPromptFiles(workspace, undefined, true, true);
+  assert.deepEqual(Object.entries(project), [
+    ["../../AGENTS.md", "root rules"],
+    ["../GEMINI.md", "packages via gemini"],
+    ["CLAUDE.md", "app via claude"],
+  ]);
+
+  const nested = await manager.loadPromptFiles(workspace, undefined, true, true, ["src/ui/button.ts", "../outside.ts"]);
+  assert.deepEqual(Object.keys(nested.project), ["../../AGENTS.md", "../GEMINI.md", "CLAUDE.md", "src/AGENTS.md", "src/ui/AGENTS.md"]);
+  assert.equal(nested.project["src/ui/AGENTS.md"], "ui rules");
+
+  const denied = await manager.loadPromptFiles(workspace, undefined, true, true, ["src/ui/button.ts"],
+    (file) => file.endsWith(path.join("src", "ui", "AGENTS.md")));
+  assert.equal(denied.project["src/ui/AGENTS.md"], undefined);
+
+  // Project files off means none of them, from any folder.
+  assert.deepEqual((await manager.loadPromptFiles(workspace, undefined, false, true, ["src/ui/button.ts"])).project, {});
+});

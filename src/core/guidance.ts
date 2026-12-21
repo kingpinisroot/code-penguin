@@ -58,6 +58,50 @@ export interface GuidanceSource {
   close(reason: GuidanceCloseReason): void;
 }
 
+/** The outcome of one background task, saved with the message that delivered it. */
+export interface BackgroundOutcome {
+  id: string;
+  status: "completed" | "failed" | "stopped";
+  summary?: string;
+  error?: string;
+  durationMs?: number;
+  turns?: number;
+}
+
+/** What a saved message records about the background results it delivered: bounded, redacted by the caller. */
+export interface BackgroundMarker { taskIds: string[]; outcomes?: BackgroundOutcome[] }
+
+export function backgroundMarker(delivery: Pick<BackgroundDelivery, "taskIds" | "outcomes">): BackgroundMarker {
+  const outcomes = (delivery.outcomes ?? []).slice(0, 20).map(({ id, status, summary, error, durationMs, turns }) => ({
+    id: id.slice(0, 256), status,
+    ...(summary ? { summary: summary.slice(0, 4000) } : {}), ...(error ? { error: error.slice(0, 1000) } : {}),
+    ...(Number.isFinite(durationMs) ? { durationMs } : {}), ...(Number.isSafeInteger(turns) ? { turns } : {}),
+  }));
+  return { taskIds: delivery.taskIds.slice(0, 20).map((id) => id.slice(0, 256)), ...(outcomes.length ? { outcomes } : {}) };
+}
+
+export interface BackgroundDelivery {
+  text: string;
+  taskIds: string[];
+  outcomes: BackgroundOutcome[];
+}
+
+/**
+ * Background delegated tasks of a run (src/desktop/orchestrator.ts). The loop delivers finished
+ * results as a message from Code Penguin at the next safe boundary and waits for running tasks
+ * before it ends. Contract: src/desktop/RUN_TURNS_CONTRACT.md.
+ */
+export interface BackgroundSource {
+  /** Tasks that have not finished. */
+  readonly running: number;
+  /** True when a finished result has not been delivered. */
+  readonly ready: boolean;
+  /** The undelivered results as one message, marked as delivered; undefined when none is ready. */
+  take(): BackgroundDelivery | undefined;
+  /** Resolves once a result is ready or no task runs, or when `signal` aborts. */
+  settled(signal?: AbortSignal): Promise<void>;
+}
+
 export class GuidanceQueue implements GuidanceSource {
   private readonly waiting: GuidanceItem[] = [];
   /** Taken by the loop but not yet confirmed as delivered. */

@@ -166,7 +166,7 @@ test("delegation reaches Codex as dynamic tools that only run for the active tur
   assert.deepEqual(initialize.capabilities, { experimentalApi: true });
   const [start] = (await readFile(join(cwd, "thread-start.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(start.dynamicTools.map(({ type, name }) => [type, name]),
-    [["function", "orchestrator_capabilities"], ["function", "delegate_task"]]);
+    ORCHESTRATOR_TOOL_SPECS.map(({ name }) => ["function", name]));
   assert.equal(start.permissions, "code-penguin-read-only", "delegation does not change the session policy");
   assert.equal(start.dynamicTools[1].inputSchema.additionalProperties, false);
   const [input] = (await readFile(join(cwd, "orchestrator-input.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
@@ -249,7 +249,7 @@ test("Codex dynamic tools include the desktop tools of the turn and fail closed 
   assert.equal(result.state, "completed", result.error);
   const [start] = (await readFile(join(cwd, "thread-start.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(start.dynamicTools.map(({ name }) => name),
-    ["orchestrator_capabilities", "delegate_task", "artifactWrite", "proposeMemory"]);
+    [...ORCHESTRATOR_TOOL_SPECS.map(({ name }) => name), "artifactWrite", "proposeMemory"]);
   const artifactSpec = start.dynamicTools.find(({ name }) => name === "artifactWrite");
   assert.equal(artifactSpec.type, "function");
   assert.equal(artifactSpec.inputSchema.additionalProperties, false);

@@ -82,6 +82,15 @@ A run captures its configuration, enabled capabilities, plugins and permission p
 
 `agent.maxConcurrentDelegates` (whole number 1 to 4, default 4; `GET` and `PATCH /api/runtime/settings`) limits how many `delegate_task` calls of one run work at once, Penguin and external targets together. Further calls wait first come, first served, at most 16 per run; the next one is an error. A waiting call reports `agent_started` with `status: "queued"`, then `agent_status` with `status: "running"` when it starts. It can be stopped while it waits. Stopping the run, or disconnecting the MCP client that made the call, removes it from the queue. A Penguin lead runs adjacent `delegate_task` calls of one response together up to the same limit; all its other tools run one by one.
 
+### Background delegates
+
+In chat runs `delegate_task` runs in the background unless the call passes `mode: "wait"`. Regenerating an answer has no later turn to receive results in, so there every call waits. The call returns `{ taskId, name, status: "queued" | "running", runtime, runtimeLabel, model, provider, next }` as soon as the helper is announced with `agent_started` (which then has `background: true`). A target that cannot be resolved still fails at once. The helper keeps the run's policy, approvals, sandbox and secrets, and it is the same kind of helper as a waited one: the same slots, queue, events, transcript and Stop.
+
+- **Delivery.** A finished result is delivered once, as a message from Code Penguin (`backgroundResultsMessage`). A Penguin lead receives it at the next model-turn boundary, like guidance. An external lead receives it in a new turn of the same vendor thread after its turn ends. The saved user event carries `background: { taskIds }`, and the stream sends `background { action: "delivered", taskIds }`. `task_status` with a `taskId` returns a finished result and counts as its delivery; the helper row then takes its outcome from that tool result. One delivery carries at most about 48,000 characters of helper output (always at least one result); further results follow in the next turn.
+- **Waiting.** When the lead ends its turn while background tasks work, the run stays active and sends `background { action: "waiting", running }`; the cockpit phase is `delegating`. A Penguin lead also takes queued guidance while it waits. An external lead gets at most 8 such turns per run.
+- **Ending.** Stop, a pause, a failure or the end of the run stops background tasks that still work, as for waited helpers. A pause while the run waits for them ends it as paused (`run_paused`). A task stopped with `task_cancel` is not delivered, and the run no longer waits for it.
+- **Tools.** `task_status` (optional `taskId`; without one it lists the run's background tasks) and `task_cancel` (`taskId`) are offered beside `delegate_task` to every runtime. Neither starts or resumes work.
+
 Successful configuration writes add two fields to their response:
 
 ```ts
