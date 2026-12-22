@@ -541,7 +541,7 @@ button.scope:hover { border-color: var(--border-strong); color: var(--text); bac
 .atelier-table tbody th { position: sticky; inset-inline-start: 0; max-width: 220px; background: var(--canvas); }
 .atelier-table tbody th small { display: block; color: var(--muted); }
 .atelier-table td { font: var(--type-data); }
-.matrix-cell { width: var(--space-8); min-width: 0; padding: 0; min-height: var(--space-6); }
+.matrix-cell { display: inline-grid; place-items: center; vertical-align: middle; width: var(--space-8); min-width: 0; padding: 0; min-height: var(--space-6); }
 .matrix-cell[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-surface); color: var(--accent); }
 #fallback-list { display: grid; gap: var(--space-2); margin: var(--space-3) 0; padding: 0; list-style: none; }
 .fallback-row { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }

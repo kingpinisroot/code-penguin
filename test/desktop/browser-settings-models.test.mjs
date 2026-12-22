@@ -1328,6 +1328,17 @@ test("Model Atelier keeps reasoning rows, filters disabled models, persists pric
     new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(value))`);
   assert.deepEqual(priceRow.slice(0, 4), expectedPrices);
   assert.equal(priceRow[4], "Set by you");
+  await evaluate('q("[data-atelier-view=matrix]").click()');
+  await until('q(".matrix-cell[aria-pressed=\\"true\\"] svg")');
+  const centering = await evaluate(`(() => {
+    const btn = q(".matrix-cell[aria-pressed='true']").getBoundingClientRect();
+    const svg = q(".matrix-cell[aria-pressed='true'] svg").getBoundingClientRect();
+    return {
+      dx: Math.abs((svg.left + svg.width / 2) - (btn.left + btn.width / 2)),
+      dy: Math.abs((svg.top + svg.height / 2) - (btn.top + btn.height / 2)),
+    };
+  })()`);
+  assert.ok(centering.dx <= 1 && centering.dy <= 1, `matrix checkmark off-center: dx=${centering.dx}, dy=${centering.dy}`);
   await evaluate('q("[data-atelier-view=cards]").click()');
 
   // Fallback routing reorders and saves the whole list.
