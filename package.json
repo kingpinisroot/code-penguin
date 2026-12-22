@@ -3,6 +3,27 @@
   "version": "0.6.0",
   "description": "Code Penguin - an installable agent harness for Linux Ubuntu x64 combining the best features of modern agent harnesses.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kingpinisroot/code-penguin.git"
+  },
+  "homepage": "https://kingpinisroot.github.io/code-penguin/",
+  "bugs": {
+    "url": "https://github.com/kingpinisroot/code-penguin/issues"
+  },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "agent-harness",
+    "cli",
+    "desktop",
+    "electron",
+    "linux",
+    "typescript",
+    "mcp",
+    "sandbox",
+    "bubblewrap"
+  ],
   "type": "module",
   "bin": {
     "penguin": "bin/penguin.js",
