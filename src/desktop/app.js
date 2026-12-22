@@ -29,6 +29,7 @@ import { mountMcpProviders } from "./mcp-providers-ui.js";
 import { mountIntegrationsHub } from "./integrations-hub-ui.js";
 import { mountChatRenderer } from "./chat-renderer.js";
 import { mountRuntimePicker } from "./runtime-picker-ui.js";
+import { mountPermissionsTrust } from "./permissions-trust-ui.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -931,6 +932,7 @@ const activeRuntime = () => pendingHandoff()?.runtime || state.session?.runtime 
 const runtimeInfo = () => state.runtimes?.find(({ id }) => id === activeRuntime());
 const vendorDrafts = new Map();
 let modelSave = Promise.resolve();
+let permissionSave;
 const segmentStart = () => state.session?.runtimeSegments?.at(-1)?.startEventIndex ?? 0;
 const vendorKey = (key = composerKey()) => activeRuntime() + ":" + key + ":" + segmentStart();
 const catalogKey = () => JSON.stringify([activeRuntime(), activeProject()?.id, state.session?.id, segmentStart()]);
@@ -971,6 +973,33 @@ const {
   get providerDialog() { return providerDialog; },
   get permissionSave() { return permissionSave; },
   get workbench() { return workbench; },
+});
+
+const {
+  permissionPresets, defaultPermissionPreset, activePermissionPreset, permissionShell, fullAccessWarning,
+  trustDescription, renderTrust, manageTrust, renderSettingsDanger, openChatPermissions,
+  loadEffectivePolicy, renderPermission,
+} = mountPermissionsTrust({
+  $, el, button, icon, state, request, notice, ariaShortcut, formatModelName, modeOptions, manualForms,
+  syncDefaultPermission, loadRuntimeSettings, saveRuntimeSettings, show, activeProject, runtimeNames,
+  handoffs, pendingHandoff, activeRuntime, runtimeInfo, vendorDrafts, vendorKey, catalog,
+  providerRuntime, loadRuntimeModels, describeDisabled, syncControls, closeMentions, modal, field,
+  selectSettings, copyText, renderModel, reloadBoot,
+  get runtimeSettings() { return runtimeSettings; },
+  get savingDefaultPermission() { return savingDefaultPermission; },
+  set savingDefaultPermission(value) { savingDefaultPermission = value; },
+  get closeSlash() { return closeSlash; },
+  get updateCommandHint() { return updateCommandHint; },
+  get renderAppearance() { return renderAppearance; },
+  get settingsUi() { return settingsUi; },
+  get profiles() { return profiles; },
+  get effort() { return effort; },
+  get permissionSave() { return permissionSave; },
+  set permissionSave(value) { permissionSave = value; },
+  get agentForm() { return agentForm; },
+  get restoreRuntimeForm() { return restoreRuntimeForm; },
+  get notificationForm() { return notificationForm; },
+  get composerForm() { return composerForm; },
 });
 
 let sessionPreviewNode;
@@ -4105,420 +4134,6 @@ async function watchRestored(view) {
     if (view.running) void restoreRuns();
   }
 }
-
-const permissionPresets = [
-  ["read-only", "Read Only", "shield", "Reads only. Writes are blocked by the runtime sandbox."],
-  ["workspace-write", "Workspace Write", "edit", "No approvals. Writes stay inside the workspace."],
-  ["full-access", "Full Access", "warning", "No sandbox and no routine approval prompts. Penguin keeps core safety guards."],
-  ["custom", "Custom", "adjustments", "Use the saved runtime defaults."],
-];
-
-function defaultPermissionPreset() {
-  const saved = state.boot?.preferences?.defaults?.permissionPreset;
-  return permissionPresets.some(([id]) => id === saved) ? saved : "custom";
-}
-
-function activePermissionPreset() {
-  return pendingHandoff()?.permission || state.permission || state.session?.settings?.permissionPreset || defaultPermissionPreset();
-}
-
-function permissionShell(preset) {
-  if (preset === "read-only") return "read-only";
-  if (preset === "workspace-write") return "workspace-write";
-  if (preset === "full-access") return "off";
-  return state.boot?.defaults?.customSandbox || state.boot?.preferences?.defaults?.sandbox || state.boot?.defaults?.sandbox || "workspace-write";
-}
-
-$("default-permission-preset").onchange = ({ currentTarget: select }) => {
-  const prev = defaultPermissionPreset();
-  const next = select.value;
-  const full = permissionShell(next) === "off";
-  const saveDefault = async (confirmed = false) => {
-    savingDefaultPermission = true;
-    select.disabled = true;
-    try {
-      await request("/api/preferences", "PUT", {
-        kind: "permissionPreset", preset: next, ...(confirmed ? { confirmFullAccess: true } : {}),
-      });
-      state.boot.preferences.defaults.permissionPreset = next;
-      if (runtimeSettings) runtimeSettings.sandbox.permissionPreset = next;
-      renderPermission();
-      await loadRuntimeSettings().catch((error) => notice(error.message));
-    } catch (error) {
-      select.value = prev;
-      notice(error.message);
-    } finally {
-      savingDefaultPermission = false;
-      syncDefaultPermission();
-    }
-  };
-  if (full && permissionShell(prev) !== "off") {
-    // Keep the saved choice visible on every dismissal, including Escape and backdrop clicks.
-    select.value = prev;
-    modal("Enable Full Access by default?", "Enable Full Access", () => saveDefault(true), [],
-      "New chats across all runtimes will start without a sandbox or routine approval prompts. Native Penguin keeps its core safety guards. Existing chats keep their saved permissions.", "any");
-    return;
-  }
-  void saveDefault(false);
-};
-
-let permissionSave;
-
-async function persistPermissionPreset(preset, confirmedFullAccess = false) {
-  const session = state.session;
-  const previous = state.permission;
-  state.permission = preset;
-  state.permissionConfirmedFullAccess = !session?.id && Boolean(confirmedFullAccess);
-  if (!session?.id) return;
-  try {
-    await request(`/api/sessions/${session.id}/permission`, "PATCH", {
-      preset, ...(confirmedFullAccess ? { confirmFullAccess: true } : {}),
-    });
-    session.settings = { ...session.settings, permissionPreset: preset };
-  } catch (error) {
-    if (state.session === session) state.permission = previous;
-    notice(error.message);
-  }
-}
-
-function permissionNote(preset) {
-  const runtime = activeRuntime();
-  if (permissionShell(preset) === "off") {
-    switch (runtime) {
-      case "codex": return "Codex runs without a sandbox (danger-full-access) and approves tool requests automatically.";
-      case "opencode": return "OpenCode keeps its own rules and Penguin allows ACP permission requests automatically. No OS sandbox.";
-      case "antigravity": return "Antigravity runs without a sandbox (--dangerously-skip-permissions) and allows ACP tool permissions automatically.";
-      case "claude": return "Claude Code bypasses permissions (bypassPermissions). No OS sandbox.";
-      default: return "No OS sandbox or routine approval prompts. Sensitive path denials, env scrubbing, dangerous-command blocks, and browser confirmations for sensitive actions stay active.";
-    }
-  }
-  if (runtime === "codex") {
-    // Custom resolves to its shell mode, which selects the same Codex profile.
-    return permissionShell(preset) === "read-only" ? "Codex sandbox: read-only. Commands see only the project."
-      : "Codex sandbox: workspace-write. Commands see and change only the project.";
-  }
-  if (preset === "custom" && (runtime === "claude" || runtime === "opencode")) {
-    return permissionNote(permissionShell(preset));
-  }
-  // Shell commands of Claude Code, OpenCode and Antigravity run in Penguin's sandbox (PENGUIN_SHELL_RUNTIMES) when it is available.
-  const sandboxedShell = preset === "read-only"
-    ? "Shell commands run in Penguin’s read-only sandbox without approval. "
-    : "Shell commands run in Penguin’s sandbox, limited to the project, without approval. ";
-  if (runtime === "opencode") {
-    const gate = "OpenCode asks Penguin before each tool. " + sandboxedShell;
-    return gate + (preset === "read-only" ? "Plan mode limits files to workspace reads. Fetches need approval."
-      : "Build mode allows workspace reads and edits. Fetches and other tools need approval.");
-  }
-  if (runtime === "claude") {
-    const gate = "Penguin checks Claude Code’s can_use_tool requests. " + sandboxedShell;
-    return gate + (preset === "read-only" ? "Plan mode blocks edits. Network tools need approval."
-      : "Default mode allows workspace reads and edits. Network and MCP tools need approval.");
-  }
-  if (runtime === "antigravity") {
-    if (preset === "custom") return "Antigravity uses its configured permissions.";
-    return (preset === "read-only" ? "Antigravity: only read-like tool permissions are allowed. "
-      : "Antigravity: tool permissions are limited to the workspace. ") + sandboxedShell.trim();
-  }
-  const shell = preset === "read-only" ? "Read-only shell" : "Workspace write shell";
-  return preset === "custom" ? "Uses permissions.mode and sandbox.mode from configuration."
-    : `No approval prompts. Shell isolation: ${shell}.`;
-}
-
-function fullAccessWarning() {
-  return providerRuntime()
-    ? "This turns off shell isolation and routine approval prompts for this chat. Penguin’s core safety guards remain active."
-    : `Penguin will run ${runtimeNames[activeRuntime()]} without sandbox or approval restrictions in this chat. ${permissionNote("full-access")}`;
-}
-
-function trustDescription(trust) {
-  if (!trust?.trusted) return "Untrusted workspace. Project hooks, MCP servers, skills, provider routing and security overrides are disabled.";
-  const source = trust.environment ? "The launcher or environment trusts all folders. This cannot be revoked here."
-    : trust.source === "parent" ? "Trust inherited from " + trust.folder + "." : "This folder is trusted.";
-  return source + " Project hooks, MCP servers, skills, providers and security policies can run or override your settings.";
-}
-
-function renderTrust(trust) {
-  $("trust-banner").hidden = !trust || trust.trusted;
-  $("settings-trust").textContent = trustDescription(trust);
-  $("project-trust").textContent = trust?.trusted ? "Trusted" : "Review trust";
-  $("project-trust").dataset.trusted = String(Boolean(trust?.trusted));
-  $("project-trust").title = trustDescription(trust);
-}
-
-async function manageTrust() {
-  const project = activeProject();
-  const scope = project?.workspace ? "?projectId=" + encodeURIComponent(project.id) : "";
-  try {
-    const trust = await request("/api/trust" + scope);
-    if (project?.id !== activeProject()?.id || $("dialog").open) return;
-    renderTrust(trust);
-    const workspace = el("strong", trust.workspace);
-    workspace.id = "trust-workspace";
-    const folders = el("div");
-    folders.id = "trusted-folders";
-    const fields = [workspace, el("p", trustDescription(trust))];
-    const keys = trust.projectSettings?.requiresTrust;
-    if (keys?.length) fields.push(el("p", "Project settings that require trust · " + keys.join(", ")));
-    if (!trust.trusted) {
-      fields.push(field("I trust this folder and its subfolders to run project code.", "trust", false,
-        { type: "checkbox", required: true }));
-    }
-    fields.push(el("h3", "Trusted folders"), folders);
-    for (const { path, projectIds } of trust.trustedFolders) {
-      const row = el("div", undefined, "trusted-folder");
-      row.append(el("span", path));
-      folders.append(row);
-      if (trust.environment || path === trust.folder && !trust.canRevoke) {
-        row.append(el("small", "Managed externally", "muted"));
-        continue;
-      }
-      // The current folder can be trusted again in the reopened dialog.
-      // Confirm changes that also affect other workspaces before saving.
-      const shared = path !== trust.workspace || projectIds?.length > 1;
-      const revoke = button("Revoke", async () => {
-        if (shared && !revoke.dataset.confirm) {
-          revoke.dataset.confirm = "true";
-          revoke.textContent = "Confirm revoke";
-          revoke.setAttribute("aria-label", "Confirm revoking trust for " + path + " and all subfolders");
-          return;
-        }
-        for (const control of folders.querySelectorAll("button")) control.disabled = true;
-        $("confirm").disabled = true;
-        try {
-          await request("/api/trust", "PATCH", { path, trusted: false, confirm: true });
-          await reloadBoot();
-          if (folders.isConnected && $("dialog").open) {
-            $("dialog").close();
-            await manageTrust();
-          }
-        } catch (error) {
-          $("dialog-error").textContent = error.message;
-          $("dialog-error").hidden = false;
-        } finally {
-          $("confirm").disabled = false;
-          for (const control of folders.querySelectorAll("button")) control.disabled = false;
-        }
-      }, "danger");
-      revoke.setAttribute("aria-label", "Revoke trust for " + path);
-      row.append(revoke);
-    }
-    if (!folders.childElementCount) folders.append(el("p", "No saved folders.", "muted"));
-    modal("Workspace trust", trust.trusted ? "Done" : "Trust folder", async () => {
-      if (trust.trusted) return;
-      await request("/api/trust", "PATCH", { path: trust.workspace, trusted: true, confirm: true });
-      await reloadBoot();
-    }, fields, "Changes apply from the next run. Trusted folders include all their subfolders.");
-    $("cancel").hidden = trust.trusted;
-  } catch (error) { notice(error.message); }
-}
-
-$("review-trust").onclick = $("manage-trust").onclick = manageTrust;
-
-function renderSettingsDanger() {
-  const zones = [["security-danger", []], ["advanced-danger", []]].map(([id, rows]) => [$(id), rows]);
-  const { trust, native } = state.boot;
-  const workspace = activeProject()?.workspace;
-  const revoke = settingsUi.danger("Revoke trust for this project", trust?.trusted ? "Project code, hooks and servers stop loading from the next run. This revokes " + (trust.folder ?? workspace) + " and its subfolders."
-    : "This project is not trusted.", "Confirm revoke", async () => {
-    await request("/api/trust", "PATCH", { path: trust.folder ?? workspace, trusted: false, confirm: true });
-    await reloadBoot();
-    return "Trust revoked.";
-  });
-  revoke.start.disabled = !trust?.trusted || !workspace || trust.canRevoke === false;
-  describeDisabled(revoke.start, !workspace ? "Select a project folder first." : !trust?.trusted ? "This project is not trusted." : "This folder’s trust is managed outside the app.");
-  zones[0][1].push(revoke.row);
-  const reset = settingsUi.danger("Reset settings to defaults", "Resets appearance, chat input, desktop notifications, agent behavior and instructions. Providers, keys, integrations, projects and chats are kept.",
-    "Reset settings", async () => {
-      // Drop waiting autosaves and let sent ones finish, so none can write the old values back.
-      await Promise.all([renderAppearance.cancel(), agentForm.cancel(), composerForm.cancel(), notificationForm.cancel(), manualForms.get("prompt-settings").settled()]);
-      try {
-        await request("/api/preferences", "PUT", { kind: "appearance", theme: "system", accent: "green", systemColor: "penguin", density: "normal", palette: {} });
-        await renderAppearance.themes.reset();
-        await request("/api/preferences", "PUT", { kind: "composer", enterToSend: "true", duringRunMode: "queue", queueAfterRun: "true" });
-        await request("/api/preferences", "PUT", { kind: "notifications" });
-        await saveRuntimeSettings("agent", { autonomy: 50, maxConcurrentDelegates: 4, communication: "adaptive", alwaysPlan: false, planComplex: true, clarifyEarly: true,
-          implementAfterConfirmation: true, confirmApproach: true, promptMode: "standard", customInstructions: "", workflowInstructions: "" }, { quiet: true });
-        // The instructions draft goes with the reset. Other pages are not reset and keep theirs.
-        restoreRuntimeForm("prompt-settings")();
-      } finally {
-        // Show what is stored, also after a partial reset.
-        await reloadBoot();
-        await loadRuntimeSettings();
-      }
-      return "Settings were reset.";
-    }, { word: "RESET" });
-  reset.start.disabled = !native;
-  describeDisabled(reset.start, "Available in the desktop app.");
-  zones[1][1].push(reset.row);
-  for (const [host, rows] of zones) if (!host.querySelector(".armed")) host.replaceChildren(...rows);
-}
-
-// An allow-list, so a new preference can never put a secret on the clipboard.
-$("copy-settings").onclick = async () => {
-  const { appearance, defaults, preferences, version } = state.boot;
-  const pick = (source, keys) => Object.fromEntries(keys.filter(key => source?.[key] !== undefined).map(key => [key, source[key]]));
-  const data = {
-    version, appearance,
-    defaults: pick(defaults, ["enterToSend", "duringRunMode", "queueAfterRun", "notifyApprovals", "notifyFinishedRuns", "approvalSound", "autoContinue"]),
-    run: pick(preferences.defaults, ["model", "maxTurns", "permissionPreset"]),
-    agent: pick(runtimeSettings?.agent, ["autonomy", "maxConcurrentDelegates", "communication", "alwaysPlan", "planComplex", "clarifyEarly", "implementAfterConfirmation", "confirmApproach", "promptMode"]),
-    models: profiles().map(profile => ({ provider: profile.label, protocol: profile.protocol, models: profile.models })),
-  };
-  try {
-    await copyText(JSON.stringify(data, null, 2));
-    notice("Settings copied without keys, addresses or instructions.", "success");
-  } catch { notice("Could not copy the settings.", "warning"); }
-};
-
-function openChatPermissions() {
-  show("chat");
-  const picker = $("permission-picker");
-  picker.open = true;
-  picker.firstElementChild.focus();
-}
-$("change-permission").onclick = event => {
-  event.stopPropagation();
-  openChatPermissions();
-};
-
-async function loadEffectivePolicy() {
-  const summary = $("effective-policy");
-  if (!summary || !state.boot) return;
-  const params = new URLSearchParams();
-  if (state.session?.id) params.set("session", state.session.id);
-  if (activeProject()?.id) params.set("projectId", activeProject().id);
-  try {
-    const policy = await request("/api/permissions?" + params);
-    if (!summary.isConnected) return;
-    const { effective, sandbox, rules, trust } = policy;
-    const mode = modeOptions.find(([value]) => value === effective.approval)?.[1] ?? effective.approval;
-    const policyLabel = value => permissionPresets.find(([id]) => id === value)?.[1] ?? formatModelName(value);
-    const text = [policyLabel(policy.preset), effective.policy && effective.policy !== policy.preset && policyLabel(effective.policy), mode, "Shell " + sandbox.effectiveMode,
-      "Shell network " + sandbox.effectiveNetwork,
-      sandbox.externalMcpEnabled ? "External MCP enabled" : "External MCP blocked",
-      rules.rules.length + " rules", trust?.trusted ? "Trusted workspace" : "Untrusted workspace"].filter(Boolean).join(" · ");
-    summary.textContent = (policy.preset === activePermissionPreset() ? "Effective policy · " : "Saved policy · ") + text;
-    $("settings-permissions").textContent = "This chat · " + text;
-  } catch (error) {
-    if (!summary.isConnected) return;
-    summary.textContent = "Could not read the effective policy. " + error.message;
-    $("settings-permissions").textContent = summary.textContent;
-  }
-}
-$("permission-picker").addEventListener("toggle", () => {
-  if ($("permission-picker").open) void loadEffectivePolicy();
-});
-
-function renderPermission() {
-  const active = activePermissionPreset();
-  $("ultracode-note").textContent = "Claude plans and runs several agents for larger tasks. Uses your plan limits faster." +
-    (active === "read-only" ? " Ultracode stays off under Read Only." : "");
-  const picker = $("permission-picker");
-  picker.firstElementChild.setAttribute("aria-keyshortcuts", ariaShortcut("cycle"));
-  const [, label, symbol, description] = permissionPresets.find(([id]) => id === active) ?? permissionPresets[3];
-  $("permission-label").textContent = label;
-  picker.firstElementChild.setAttribute("aria-label", "Permissions for this chat: " + label);
-  if ($("picker-permission-label")) $("picker-permission-label").textContent = label;
-  $("permission-icon").setAttribute("href", `#i-${symbol}`);
-  picker.dataset.mode = active;
-  picker.dataset.fullAccess = String(permissionShell(active) === "off");
-  picker.firstElementChild.title = providerRuntime() ? description : permissionNote(active);
-
-  const apply = (id, confirmedFullAccess = false) => {
-    if (pendingHandoff()) pendingHandoff().permission = id;
-    else {
-      const save = persistPermissionPreset(id, confirmedFullAccess);
-      if (state.session?.id) {
-        permissionSave = save.finally(() => {
-          permissionSave = undefined;
-          renderPermission();
-        });
-      }
-    }
-    renderPermission();
-    picker.firstElementChild.focus();
-  };
-  const choose = (id) => {
-    picker.open = false;
-    if (state.busy || state.operation || permissionSave) return;
-    const targetSession = state.session;
-    const targetRuntime = activeRuntime();
-    if (!pendingHandoff() && permissionShell(id) === "off" && permissionShell(active) !== "off") {
-      modal("Enable Full Access?", "Enable Full Access", () => {
-        if (state.session === targetSession && activeRuntime() === targetRuntime) apply(id, true);
-      }, [], fullAccessWarning(), "any");
-      return;
-    }
-    apply(id, permissionShell(id) === "off" && state.permissionConfirmedFullAccess);
-  };
-
-  const controls = permissionPresets.filter(([id]) => id === "custom" || runtimeInfo()?.policies.includes(id)).map(([id, label, symbol]) => {
-    const control = button("", () => choose(id), "quiet-button");
-    control.disabled = state.busy || state.operation || Boolean(permissionSave);
-    control.dataset.permission = id;
-    control.setAttribute("aria-pressed", String(id === active));
-    control.title = providerRuntime() ? permissionPresets.find(([candidate]) => candidate === id)?.[3] ?? "" : permissionNote(id);
-    control.append(icon(symbol), label);
-    return control;
-  });
-  const configure = button("Security settings…", openSecuritySettings, "quiet-button permission-configure");
-  const note = el("p", permissionNote(active), "permission-note");
-  if (permissionShell(active) === "off") note.classList.add("permission-danger");
-  const summary = el("strong", "This chat · " + label);
-  const lock = el("small", "Change permissions when this run ends or stop it first.", "muted permission-lock");
-  const effective = el("p", undefined, "muted");
-  effective.id = "effective-policy";
-  $("permission-mode").replaceChildren(summary, note, effective, ...controls, lock, configure);
-  if (picker.open || state.view === "settings") void loadEffectivePolicy();
-  for (const control of controls) describeDisabled(control, permissionSave ? "Saving permissions…" : "Wait for the current operation to finish.");
-}
-
-function switchRuntime(next) {
-  $("model-search").value = "";
-  closeSlash();
-  closeMentions();
-  const session = state.session;
-  const reverting = session?.runtime === next;
-  if (!session || pendingHandoff()) {
-    const draft = vendorDrafts.get(vendorKey());
-    if (draft) vendorDrafts.set(vendorKey(), { model: draft.model, effort: draft.effort });
-  }
-  if (!session) {
-    if (next !== activeRuntime()) state.permissionConfirmedFullAccess = false;
-    state.draftRuntime = next;
-  }
-  else if (reverting) {
-    state.catalog = pendingHandoff()?.originalCatalog;
-    handoffs.delete(session.id);
-  } else {
-    const draft = pendingHandoff() ?? { originalCatalog: catalog() };
-    draft.runtime = next;
-    handoffs.set(session.id, draft);
-  }
-  renderModel();
-  syncControls();
-  if (!reverting) void loadRuntimeModels();
-  updateCommandHint();
-}
-
-$("runtime").onchange = () => {
-  const next = $("runtime").value;
-  $("runtime").value = activeRuntime();
-  if (next !== activeRuntime() && !state.busy && !state.operation && !effort.saving) void switchRuntime(next);
-};
-
-function openSecuritySettings() {
-  $("permission-picker").open = false;
-  $("model-picker").open = false;
-  show("settings");
-  selectSettings("security");
-  const select = $("default-permission-preset");
-  const target = select.disabled ? $("runtime-sandbox-summary") : select;
-  target.focus({ preventScroll: true });
-  select.closest(".section-block").scrollIntoView({ block: "nearest" });
-}
-
-$("picker-permission").onclick = openSecuritySettings;
 
 // Only committed messages enter conversationTurns. Pending sends and failures
 // have no event index and stay local to their composer, including new chats.
