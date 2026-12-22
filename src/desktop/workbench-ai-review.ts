@@ -1,19 +1,111 @@
+/// <reference lib="es2024.collection" />
 import { findingCard, fixPrompt } from "./review-findings.js";
+import type { Finding, Rejection, REVIEW_LIMITS } from "../review/findings.js";
+import type { InvalidReviewer, ReviewerDefinition } from "../review/instructions.js";
+import type { appendReviewRecord, FileCoverage, ReviewRecord, StaleReason } from "../review/record.js";
+import type { ChangesetFile, ChangesetResponse } from "./git-read.js";
+import type { ApiError, RendererDeps, RequestFn } from "./renderer-types.js";
 
-const words = text => text?.replaceAll("_", " ");
-const staleReasons = {
+type ChangesetPage = ChangesetResponse & { projectId: string };
+
+/** The whole changeset. Files beyond the retained size keep only their entry. */
+type LoadedChangeset = Omit<ChangesetPage, "files"> & { files: Map<string, Pick<ChangesetFile, "entry"> & Partial<ChangesetFile>> };
+
+/** How a review compares with the current changes. */
+interface Staleness {
+  stale: boolean;
+  staleReason: StaleReason;
+}
+
+/** Whether a finished review was saved. */
+interface Persistence {
+  persisted: boolean;
+  persistError: Awaited<ReturnType<typeof appendReviewRecord>>["persistError"];
+}
+
+/** A listed review, or one that finished in this window. Only the latter says whether it was saved. */
+type ReviewItem = ReviewRecord & Staleness & Partial<Persistence>;
+
+/** `GET /api/review`. */
+interface ReviewListing {
+  projectId: string;
+  sessionId: string | null;
+  reviewers: Omit<ReviewerDefinition, "instructions">[];
+  invalidReviewers: InvalidReviewer[];
+  /** Newest first. */
+  reviews: ReviewItem[];
+  limits: typeof REVIEW_LIMITS;
+}
+
+/** What a coverage summary shows: a review, its `started` event or the details of an error. */
+type Coverage = Pick<ReviewRecord, "files"> & Partial<Pick<ReviewRecord, "filesOmitted" | "changesetTruncated" | "instructions">>;
+
+/** The events of `POST /api/review/run` that the panel shows. */
+type ReviewEvent =
+  | { type: "started"; data: { id: string } & Pick<ReviewRecord, "reviewer" | "files" | "filesOmitted" | "changesetTruncated" | "instructions"> }
+  | { type: "activity"; data: { tool: string; path: string | null } }
+  | { type: "finding"; data: { finding: Finding } }
+  | { type: "finding_rejected"; data: Rejection }
+  | { type: "error"; data: string }
+  | { type: "review"; data: { review: ReviewRecord } & Staleness & Persistence }
+  | { type: "finished"; data: { code: number; stopped: boolean } };
+
+interface ReviewRunInput {
+  projectId: string | undefined;
+  session: string | null | undefined;
+  fingerprint: string | null;
+  reviewer: string;
+  focus?: string;
+}
+
+/** A review that runs in this window. */
+interface ActiveReview {
+  /** Run ID, once the server has started it. */
+  id?: string;
+  findings: Finding[];
+  cards: HTMLElement;
+  activity: HTMLElement;
+  record?: ReviewItem;
+  finished?: boolean;
+  stopping?: boolean;
+}
+
+interface AIReviewDeps extends Pick<RendererDeps, "$" | "el" | "button" | "request"> {
+  chat: {
+    stream(path: string, input: ReviewRunInput, event: (event: ReviewEvent) => void): Promise<unknown>;
+    /** Blocks the chat while a review runs. */
+    lock(active: boolean): void;
+    /** Adds a prompt to the composer without sending it. */
+    draft(prompt: string): void;
+  };
+  projectId(): string | undefined;
+  visible(): boolean;
+  close(): void;
+  openFinding(finding: Finding): void;
+}
+
+export interface AIReview {
+  load(options?: { retry?: boolean; completed?: ActiveReview }): Promise<void>;
+  reset(): void;
+  invalidate(): void;
+  refresh(): void;
+  syncChat(id: string | null | undefined, busy: boolean): void;
+}
+
+const words = (text: string | null | undefined) => text?.replaceAll("_", " ");
+const staleReasons: Record<NonNullable<StaleReason>, string> = {
   changeset: "Files, staging or HEAD changed.",
   content: "File or index content changed. Lines may have moved.",
   unavailable: "The workspace or repository is unavailable.",
 };
-const coverageReasons = {
+const coverageReasons: Record<string, string[]> = {
   reviewed: ["Reviewed"],
   truncated: ["Partly reviewed", "Only the first 64 KiB of these patches were shown."],
   budget: ["Over the size limit", "One review covers up to 100 files and 192 KiB. Commit or stage less, or use a reviewer with a narrower scope."],
   binary: ["Binary files"], submodule: ["Submodules"], empty: ["No content changes"],
   reviewer_scope: ["Outside this reviewer's scope"],
 };
-const errors = {
+const errors: Record<string, string> = {
   busy: "The run slot is busy. Wait for the current operation to finish.",
   session_busy: "Another window is running this chat. Try again when it finishes.",
   changeset_changed: "The changeset changed. Refresh and retry.",
@@ -26,12 +118,12 @@ const errors = {
 
 // A page can end early at the byte limit. Always follow the opaque cursor.
 // Keep both sides for findings, without caching up to 2000 full patches.
-export async function changeset(request, projectId, wanted, signal) {
-  const params = new URLSearchParams({ projectId, limit: 50 });
-  const files = new Map();
-  let first, page, retained = 0;
+export async function changeset(request: RequestFn, projectId: string, wanted: ReadonlySet<string>, signal: AbortSignal): Promise<LoadedChangeset> {
+  const params = new URLSearchParams({ projectId, limit: 50 as unknown as string });
+  const files: LoadedChangeset["files"] = new Map();
+  let first: ChangesetPage | undefined, page: ChangesetPage, retained = 0;
   do {
-    page = await request("/api/git/changes?" + params, "GET", undefined, false, signal);
+    page = await request<ChangesetPage>("/api/git/changes?" + params, "GET", undefined, false, signal);
     signal.throwIfAborted();
     first ??= page;
     if (page.projectId !== projectId || page.fingerprint !== first.fingerprint || page.offset !== files.size) {
@@ -43,33 +135,34 @@ export async function changeset(request, projectId, wanted, signal) {
       if (keep) retained += (file.staged?.patch.length ?? 0) + (file.unstaged?.patch.length ?? 0);
       files.set(path, keep ? file : { entry: file.entry });
     }
-    params.set("cursor", page.nextCursor);
-    params.set("fingerprint", first.fingerprint);
-  } while (page.nextCursor);
+    params.set("cursor", page.nextCursor!);
+    params.set("fingerprint", first.fingerprint!);
+  } while (page.nextCursor!);
   return { ...first, files };
 }
 
-export function mountAIReview(ui) {
+export function mountAIReview(ui: AIReviewDeps): AIReview {
   const { $, el, request, chat, projectId, visible, close } = ui;
-  const reviewer = $("reviewer"), focus = $("review-focus"), history = $("review-saved");
+  const reviewer = $<HTMLSelectElement>("reviewer"), focus = $<HTMLTextAreaElement>("review-focus"), history = $<HTMLSelectElement>("review-saved");
   const results = $("review-results"), status = $("review-status"), problem = $("review-error");
-  const start = $("review-run"), stop = $("review-stop"), refresh = $("review-refresh");
-  let session, locked, loading, changes, options, running;
+  const start = $<HTMLButtonElement>("review-run"), stop = $<HTMLButtonElement>("review-stop"), refresh = $<HTMLButtonElement>("review-refresh");
+  let session: string | null | undefined, locked: boolean | undefined, loading: boolean | undefined,
+    changes: LoadedChangeset | null | undefined, options: ReviewListing | null | undefined, running: ActiveReview | null | undefined;
   let dirty = true;
-  let records = [], selected, pending;
+  let records: ReviewItem[] = [], selected: string | null | undefined, pending: AbortController | undefined;
   // Session-limit records can only recover their streamed findings in this window.
-  const temporary = new Map();
-  const note = text => el("p", text, "muted");
-  function details(text) {
+  const temporary = new Map<string, ReviewItem>();
+  const note = (text: string) => el("p", text, "muted");
+  function details(text: string) {
     const group = el("details");
     group.append(el("summary", text));
     return group;
   }
-  function report(error) {
+  function report(error: ApiError) {
     problem.hidden = false;
-    problem.textContent = errors[error.code] ?? error.message;
+    problem.textContent = errors[error.code!] ?? error.message;
     if (error.code === "invalid_reviewer" && error.details?.error) problem.append(" · " + error.details.error);
-    if (error.details?.files) problem.append(coverage(error.details));
+    if (error.details?.files) problem.append(coverage(error.details as unknown as Coverage));
   }
   function controls() {
     const wait = !session ? "Open a saved chat to run a review."
@@ -80,7 +173,7 @@ export function mountAIReview(ui) {
     start.disabled = Boolean(wait || loading || !changes?.fingerprint || !changes.totalFiles || !reviewer.value);
     refresh.disabled = reviewer.disabled = history.disabled = Boolean(loading || running);
     focus.disabled = Boolean(running);
-    for (const fix of results.querySelectorAll(".review-fix")) fix.disabled = Boolean(locked || loading || running);
+    for (const fix of results.querySelectorAll<HTMLButtonElement>(".review-fix")) fix.disabled = Boolean(locked || loading || running);
     const reason = loading ? "Loading reviewers and changes…" : wait ||
       (!changes?.totalFiles ? "No changes to review." : !reviewer.value ? "Select a reviewer." : "");
     if (start.disabled) start.setAttribute("aria-description", reason || "Review unavailable.");
@@ -93,7 +186,7 @@ export function mountAIReview(ui) {
     node.replaceChildren();
     const item = options?.reviewers.find(r => r.id === reviewer.value);
     if (item) {
-      const limits = options.limits;
+      const limits = options!.limits;
       const fold = details(`${item.maxTurns} turns · ${limits.maxFiles} files · ${limits.maxPatchBytes / 1024} KiB`);
       fold.append(note(item.description), note("Scope · " + (item.paths.join(", ") || "All changed files")),
         note("Read tools · " + (item.tools.join(", ") || "None")),
@@ -101,11 +194,11 @@ export function mountAIReview(ui) {
         note(`Last ${limits.maxSavedReviews} reviews · Findings kept for the latest ${limits.maxReviewsWithFindings}`));
       node.append(fold);
     } else node.append(note("No valid reviewers available."));
-    for (const issue of options.invalidReviewers) node.append(el("p", issue.source + " · " + issue.error, "review-warning"));
+    for (const issue of options!.invalidReviewers) node.append(el("p", issue.source + " · " + issue.error, "review-warning"));
   }
-  function coverage(record) {
-    const groups = Map.groupBy(record.files, file => file.review === "reviewed" ? "reviewed" : file.reason ?? file.review);
-    const count = review => record.files.filter(file => file.review === review).length;
+  function coverage(record: Coverage) {
+    const groups = Map.groupBy(record.files, (file): string => file.review === "reviewed" ? "reviewed" : file.reason ?? file.review);
+    const count = (review: FileCoverage["review"]) => record.files.filter(file => file.review === review).length;
     const partial = count("partial"), skipped = count("skipped");
     const fold = details([`${count("reviewed") + partial} of ${record.files.length + (record.filesOmitted ?? 0)} files reviewed`,
       partial && partial + " partial", skipped && skipped + " skipped"].filter(Boolean).join(" · "));
@@ -114,7 +207,7 @@ export function mountAIReview(ui) {
     for (const reason of ["reviewed", ...[...groups.keys()].filter(key => key !== "reviewed")]) {
       const files = groups.get(reason);
       if (!files) continue;
-      const [title, help] = coverageReasons[reason] ?? [words(reason)];
+      const [title, help] = coverageReasons[reason] ?? [words(reason)!];
       const group = el("section");
       const heading = el("h4", title);
       heading.append(el("small", files.length));
@@ -132,7 +225,7 @@ export function mountAIReview(ui) {
     for (const instruction of record.instructions ?? []) fold.append(note(instruction.source + " · " + instruction.files + " files"));
     return fold;
   }
-  function draw(record) {
+  function draw(record: ReviewItem | undefined) {
     results.replaceChildren();
     if (!record) {
       if (session && options) results.append(note("No saved reviews in this chat."));
@@ -155,9 +248,9 @@ export function mountAIReview(ui) {
     if (record.rejected.total) results.append(note(`${record.rejected.total} rejected · ` +
       Object.entries(record.rejected.reasons).map(([reason, count]) => `${words(reason)} (${count})`).join(", ")));
     results.append(coverage(record));
-    for (const f of record.findings) results.append(findingCard(ui, f, stale ? null : changes.files.get(f.path), stale ? null : draft, ui.openFinding));
+    for (const f of record.findings) results.append(findingCard(ui, f, stale ? null : changes!.files.get(f.path), stale ? null : draft, ui.openFinding));
   }
-  function draft(finding) {
+  function draft(finding: Finding) {
     if (locked || running || loading || dirty) return;
     if (innerWidth <= 1024) close();
     chat.draft(fixPrompt(finding));
@@ -166,7 +259,7 @@ export function mountAIReview(ui) {
     $("review-history").hidden = !records.length;
     history.replaceChildren(...records.map(r => new Option(
       [r.reviewer.name, new Date(r.completedAt).toLocaleString(), r.status, r.stale && "stale"].filter(Boolean).join(" · "), r.id)));
-    if (records.some(r => r.id === selected)) history.value = selected;
+    if (records.some(r => r.id === selected)) history.value = selected!;
     selected = history.value;
     draw(records.find(r => r.id === selected));
     controls();
@@ -186,7 +279,7 @@ export function mountAIReview(ui) {
     dirty = true;
     showHistory();
   }
-  async function load({ retry = true, completed } = {}) {
+  async function load({ retry = true, completed }: { retry?: boolean; completed?: ActiveReview } = {}): Promise<void> {
     if (!dirty || running || !visible()) return;
     dirty = false;
     pending?.abort();
@@ -201,7 +294,7 @@ export function mountAIReview(ui) {
     const params = new URLSearchParams({ projectId: id });
     if (session) params.set("session", session);
     try {
-      const data = await request("/api/review?" + params, "GET", undefined, false, signal);
+      const data = await request<ReviewListing>("/api/review?" + params, "GET", undefined, false, signal);
       if (signal.aborted) return;
       if (data.projectId !== id || data.sessionId !== (session ?? null)) throw new Error("Chat changed. Refresh the review.");
       options = data;
@@ -235,11 +328,11 @@ export function mountAIReview(ui) {
       $("review-files").replaceChildren(...(changes.totalFiles ? [files] : []));
     } catch (error) {
       if (signal.aborted) return;
-      if (error.code === "changeset_changed" && retry) { dirty = true; return load({ retry: false, completed }); }
+      if ((error as ApiError).code === "changeset_changed" && retry) { dirty = true; return load({ retry: false, completed }); }
       changes = null;
       $("review-scope").textContent = "Review unavailable";
       $("review-files").replaceChildren();
-      report(error);
+      report(error as ApiError);
     } finally {
       if (!signal.aborted) {
         loading = false;
@@ -248,8 +341,8 @@ export function mountAIReview(ui) {
     }
   }
 
-  function onEvent({ type, data }) {
-    const run = running;
+  function onEvent({ type, data }: ReviewEvent) {
+    const run = running!;
     switch (type) {
       case "started":
         run.id = data.id;
@@ -259,7 +352,7 @@ export function mountAIReview(ui) {
         break;
       case "activity":
         run.activity.append(note([data.tool, data.path].filter(Boolean).join(" · ")));
-        run.activity.firstChild.textContent = "Activity · " + (run.activity.childElementCount - 1);
+        run.activity.firstChild!.textContent = "Activity · " + (run.activity.childElementCount - 1);
         if (!run.stopping) status.textContent = [data.tool, data.path].filter(Boolean).join(" · ");
         break;
       case "finding":
@@ -270,7 +363,7 @@ export function mountAIReview(ui) {
         break;
       case "finding_rejected":
         run.activity.append(note(["Rejected", words(data.reason), data.field, data.path].filter(Boolean).join(" · ")));
-        run.activity.firstChild.textContent = "Activity · " + (run.activity.childElementCount - 1);
+        run.activity.firstChild!.textContent = "Activity · " + (run.activity.childElementCount - 1);
         if (!run.stopping) status.textContent = "Finding rejected · " + words(data.reason);
         break;
       case "error":
@@ -278,14 +371,14 @@ export function mountAIReview(ui) {
         break;
       case "review": {
         const { review, ...meta } = data;
-        const record = { ...review, ...meta };
+        const record: ReviewItem = { ...review, ...meta };
         if (record.findingsRemoved === "session_limit") record.findings = run.findings;
         if (!record.persisted || record.findingsRemoved === "session_limit") {
           temporary.set(record.id, record);
-          if (temporary.size > options.limits.maxReviewsWithFindings) temporary.delete(temporary.keys().next().value);
+          if (temporary.size > options!.limits.maxReviewsWithFindings) temporary.delete(temporary.keys().next().value!);
         }
         run.record = record;
-        records = [record, ...records].slice(0, options.limits.maxSavedReviews);
+        records = [record, ...records].slice(0, options!.limits.maxSavedReviews);
         selected = record.id;
         // Re-read the matching patch even when the path fingerprint is
         // unchanged: content may have changed before the reviewer started.
@@ -301,7 +394,7 @@ export function mountAIReview(ui) {
   }
   async function runReview() {
     if (start.disabled || running || dirty || locked) return;
-    const input = { projectId: projectId(), session, fingerprint: changes.fingerprint, reviewer: reviewer.value };
+    const input: ReviewRunInput = { projectId: projectId(), session, fingerprint: changes!.fingerprint, reviewer: reviewer.value };
     if (focus.value.trim()) input.focus = focus.value.trim();
     running = { findings: [], cards: el("div", undefined, "review-cards"), activity: details("Activity") };
     problem.hidden = true;
@@ -313,8 +406,8 @@ export function mountAIReview(ui) {
       await chat.stream("/api/review/run", input, onEvent);
       if (!running.finished || !running.record) throw new Error("Review stream interrupted. Refresh to check saved results.");
     } catch (error) {
-      report(error);
-      if (error.code === "changeset_changed" || error.code === "empty_changeset") dirty = true;
+      report(error as ApiError);
+      if ((error as ApiError).code === "changeset_changed" || (error as ApiError).code === "empty_changeset") dirty = true;
     } finally {
       const completed = running;
       running = null;
@@ -337,7 +430,7 @@ export function mountAIReview(ui) {
       if (running !== run) return;
       run.stopping = false;
       status.textContent = "Review still running";
-      report(error);
+      report(error as ApiError);
       controls();
     }
   };
@@ -352,8 +445,8 @@ export function mountAIReview(ui) {
   reviewer.onchange = reviewerInfo;
   history.onchange = () => {
     selected = history.value;
-    const record = records.find(r => r.id === selected);
-    if (!record.stale && changes && record.findings.some(f => !changes.files.get(f.path)?.[f.diff])) refreshView();
+    const record = records.find(r => r.id === selected)!;
+    if (!record.stale && changes && record.findings.some(f => !changes!.files.get(f.path)?.[f.diff])) refreshView();
     else {
       draw(record);
       controls();

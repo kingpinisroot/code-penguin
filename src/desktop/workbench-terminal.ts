@@ -3,40 +3,73 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { matchesKey } from "./commands.js";
+import type { ApiError, RendererDeps, TerminalInfo } from "./renderer-types.js";
+import type { TerminalEvent } from "./terminals.js";
+
+/** The private part of xterm 6.0.0 that openTerminal() adapts. */
+interface TerminalInternals {
+  _core?: { _renderService?: { _renderer?: { value?: { _rowFactory?: {
+    _addStyle?: (cell: HTMLElement, declaration: string) => void;
+  } } } } };
+}
+
+interface TerminalItem {
+  host: HTMLElement;
+  term: Terminal;
+  fit: FitAddon;
+  search: SearchAddon;
+  tab: HTMLButtonElement;
+  url: string;
+  /** Aborted when the tab is disposed. */
+  controller: AbortController;
+  /** The current output stream, or the last one. */
+  stream?: AbortController;
+  dispose(): void;
+}
+
+interface TerminalsDeps extends Pick<RendererDeps, "$" | "el" | "button" | "request" | "notice"> {
+  /** Where a new terminal opens. */
+  context(): { projectId?: string; session?: string | null };
+}
+
+export interface Terminals {
+  show(): Promise<void>;
+  reset(): void;
+}
 
 // xterm 6 creates the viewport and both DOM renderer styles synchronously in open().
-function openTerminal(term, host) {
-  const nonce = document.querySelector('meta[name="penguin-style-nonce"]').content;
+function openTerminal(term: Terminal, host: HTMLElement) {
+  const nonce = document.querySelector<HTMLMetaElement>('meta[name="penguin-style-nonce"]')!.content;
   const create = document.createElement;
-  document.createElement = function (tag, options) {
+  document.createElement = function (this: Document, tag: string, options?: ElementCreationOptions) {
     const node = create.call(this, tag, options);
     if (tag === "style") node.nonce = nonce;
     return node;
-  };
+  } as typeof document.createElement;
   try { term.open(host); }
   finally { document.createElement = create; }
 
   // xterm 6.0.0 also uses setAttribute("style", ...) for truecolor cells.
   // Nonces cover stylesheets only. Keep the CSSOM adapter on this renderer
   // instance and revisit this private hook when upgrading xterm.
-  const rows = term._core?._renderService?._renderer?.value?._rowFactory;
+  const rows = (term as unknown as TerminalInternals)._core?._renderService?._renderer?.value?._rowFactory;
   if (rows?._addStyle) rows._addStyle = (cell, declaration) => {
     const [property, value] = declaration.split(":");
     if (property === "color" || property === "background-color") cell.style.setProperty(property, value);
   };
 }
 
-function openLink(event, uri) {
+function openLink(event: MouseEvent, uri: string) {
   if (event.isTrusted && /^https?:\/\//i.test(uri)) window.open(uri, "_blank", "noopener,noreferrer");
 }
 
-function theme(panel) {
+function theme(panel: HTMLElement) {
   // Resolve light-dark() and custom palette values to concrete RGB colors.
   const style = getComputedStyle(panel);
   return { background: style.backgroundColor, foreground: style.color, cursor: style.borderTopColor };
 }
 
-export function mountTerminals({ $, el, button, request, notice, context }) {
+export function mountTerminals({ $, el, button, request, notice, context }: TerminalsDeps): Terminals {
   const panel = $("panel-terminal");
   const bar = el("div", undefined, "wb-bar");
   const tabs = el("div", undefined, "terminal-tabs");
@@ -48,12 +81,12 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
   const query = el("input");
   query.placeholder = query.ariaLabel = "Find in terminal";
   find.hidden = true;
-  const items = new Map();
+  const items = new Map<string, TerminalItem>();
   // HTTP/1.1 connections are shared with chat, the watcher and input requests.
   // Keep the two most recent streams live and replay older tabs on demand.
-  const live = new Set();
-  let selected, loaded = false, generation = 0;
-  function search(back) {
+  const live = new Set<TerminalItem>();
+  let selected: TerminalItem | undefined, loaded = false, generation = 0;
+  function search(back: boolean) {
     if (!selected) return;
     fit();
     if (back) selected.search.findPrevious(query.value);
@@ -90,7 +123,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
   new MutationObserver(() => {
     for (const { term } of items.values()) term.options.theme = theme(panel);
   }).observe(document.documentElement, { attributes: true });
-  function select(item) {
+  function select(item: TerminalItem | undefined) {
     selected = item;
     status.hidden = !!item;
     status.textContent = empty;
@@ -106,8 +139,8 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
       if (!connected) {
         if (live.size > 2) {
           const oldest = live.values().next().value;
-          oldest.stream.abort();
-          live.delete(oldest);
+          oldest!.stream!.abort();
+          live.delete(oldest!);
         }
         if (item.stream) item.term.reset();
         item.stream = new AbortController();
@@ -119,18 +152,18 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     requestAnimationFrame(() => { if (item === selected && item.host.clientWidth) item.term.focus(); });
   }
 
-  async function stream(item) {
+  async function stream(item: TerminalItem) {
     const { term, url, tab } = item;
-    const { signal } = item.stream;
+    const { signal } = item.stream!;
     try {
       const response = await request(url + "/stream", "GET", undefined, true, signal);
       let pending = "";
-      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
         if (signal.aborted) return;
         const lines = (pending + chunk).split("\n");
-        pending = lines.pop();
+        pending = lines.pop()!;
         for (const line of lines) {
-          const event = JSON.parse(line);
+          const event = JSON.parse(line) as TerminalEvent;
           if (event.type === "replay" || event.type === "output") term.write(event.data);
           else {
             const message = event.type === "exit" ? "Exited (" + event.exitCode + ")" :
@@ -144,7 +177,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
         }
       }
     } catch (error) {
-      if (!signal.aborted) notice(error.message);
+      if (!signal.aborted) notice((error as Error).message);
     } finally {
       if (!signal.aborted) live.delete(item);
     }
@@ -154,7 +187,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     }
   }
 
-  function attach(info) {
+  function attach(info: TerminalInfo) {
     const host = el("div", undefined, "terminal-host");
     const term = new Terminal({ theme: theme(panel), linkHandler: { activate: openLink }, scrollback: 3000, fontSize: 13,
       fontFamily: getComputedStyle(panel).getPropertyValue("--font-mono"), cursorBlink: true });
@@ -167,7 +200,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     tab.title = info.cwd;
     const url = "/api/terminals/" + encodeURIComponent(info.id);
     const controller = new AbortController();
-    const item = { host, term, fit: fitAddon, search, tab, url, controller, dispose() {
+    const item: TerminalItem = { host, term, fit: fitAddon, search, tab, url, controller, dispose() {
       live.delete(item);
       item.stream?.abort();
       controller.abort();
@@ -184,7 +217,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
         items.delete(info.id);
         item.dispose();
         if (selected === item) select([...items.values()].at(-1));
-      } catch (error) { close.disabled = false; notice(error.message); }
+      } catch (error) { close.disabled = false; notice((error as Error).message); }
     }, "icon");
     close.title = close.ariaLabel = "Close terminal";
     group.append(tab, close);
@@ -192,7 +225,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     panel.append(host);
     openTerminal(term, host);
     sizeObserver.observe(host);
-    const post = (action, data) => request(url + "/" + action, "POST", data, false, controller.signal);
+    const post = (action: "input" | "resize", data: object) => request(url + "/" + action, "POST", data, false, controller.signal);
     let queue = Promise.resolve();
     term.onData(data => {
       queue = queue.then(async () => {
@@ -203,10 +236,10 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
           await post("input", { data: data.slice(0, end) });
           data = data.slice(end);
         }
-      }).catch(error => { if (!controller.signal.aborted) notice(error.message); });
+      }).catch((error: Error) => { if (!controller.signal.aborted) notice(error.message); });
     });
     term.onResize(size => {
-      if (!term.options.disableStdin) void post("resize", size).catch(error => {
+      if (!term.options.disableStdin) void post("resize", size).catch((error: Error) => {
         if (!controller.signal.aborted) notice(error.message);
       });
     });
@@ -233,7 +266,7 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     select(item);
   }
 
-  function failure(error) {
+  function failure(error: ApiError) {
     const message = error.code === "terminal_unavailable" ? "Terminal is not available in this installation" : error.message;
     if (selected) notice(message);
     else status.textContent = message;
@@ -242,9 +275,9 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
     const current = generation;
     add.disabled = true;
     try {
-      const { terminal } = await request("/api/terminals", "POST", { ...context(), cols: 80, rows: 24 });
+      const { terminal } = await request<{ terminal: TerminalInfo }>("/api/terminals", "POST", { ...context(), cols: 80, rows: 24 });
       if (current === generation) attach(terminal);
-    } catch (error) { if (current === generation) failure(error); }
+    } catch (error) { if (current === generation) failure(error as ApiError); }
     finally { if (current === generation) add.disabled = false; }
   }
   return {
@@ -255,12 +288,12 @@ export function mountTerminals({ $, el, button, request, notice, context }) {
       const current = generation;
       add.disabled = true;
       try {
-        const { terminals } = await request("/api/terminals?projectId=" + encodeURIComponent(projectId));
+        const { terminals } = await request<{ terminals: TerminalInfo[] }>("/api/terminals?projectId=" + encodeURIComponent(projectId));
         if (current !== generation) return;
         loaded = true;
         for (const info of terminals) attach(info);
         if (!terminals.length) await create();
-      } catch (error) { if (current === generation) failure(error); }
+      } catch (error) { if (current === generation) failure(error as ApiError); }
       finally { if (current === generation) add.disabled = false; }
     },
     reset() {
