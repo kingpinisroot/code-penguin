@@ -179,10 +179,10 @@ export function mountComposerPalettes(deps) {
     catch (error) { notice(error.message, "warning"); }
   }
 
-  async function selectMention(item) {
+  // `range` is the typed mention, or the caret when a context menu adds a file.
+  async function selectMention(item, range = mentions.range) {
     if (item.menu) return openPluginMenu(item.id);
     const input = $("prompt");
-    const range = mentions.range;
     const key = composerKey();
     const original = input.value;
     closeMentions();

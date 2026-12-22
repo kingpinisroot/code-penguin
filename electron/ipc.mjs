@@ -5,6 +5,7 @@ import { clipboard, dialog, ipcMain, Menu, shell } from "electron";
 import {
   PASTED_IMAGE_LIMITS, PastedImageError, performFileAction, pngDimensions, savePastedImage,
 } from "../dist/desktop/server.mjs";
+import { contextMenuItems } from "./context-menu.mjs";
 
 /** Accepts only events from the main frame of the app's own page. */
 export const createSenderCheck = ({ window, getLocalOrigin }) => (event) => event.sender === window.webContents &&
@@ -95,16 +96,14 @@ export function registerIpcHandlers({ window, fromWindow, getDesktop, getPrefs, 
   ipcMain.handle("show-context-menu", async (event, options) => {
     if (!fromWindow(event)) return;
     const { x, y, actions } = options ?? {};
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Array.isArray(actions) || !actions.length || actions.length > 8) return;
-    const editRoles = new Set(["cut", "copy", "paste", "selectAll"]);
-    const menu = actions.map((action, index) => editRoles.has(action.role) ? { role: action.role } : ({
-      label: String(action.label ?? ""),
-      click: () => {
-        event.sender.send("context-menu-action", action.id ?? index);
-      },
-      enabled: !action.disabled,
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const items = contextMenuItems(actions);
+    if (!items.length) return;
+    const popup = Menu.buildFromTemplate(items.map(({ id, ...item }) => id === undefined ? item : {
+      ...item,
+      click: () => { if (!event.sender.isDestroyed()) event.sender.send("context-menu-action", id); },
     }));
-    const popup = Menu.buildFromTemplate(menu);
-    popup.popup({ window, x: Math.round(x), y: Math.round(y) });
+    // The renderer hides the embedded browser until this resolves, so wait for the menu to close.
+    await new Promise((resolve) => popup.popup({ window, x: Math.round(x), y: Math.round(y), callback: resolve }));
   });
 }

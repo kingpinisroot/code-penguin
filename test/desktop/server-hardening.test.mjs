@@ -79,6 +79,17 @@ test("POST /api/mentions rejects invalid, outside and denied paths without leaki
   assert.ok(!invalid.error.includes(workspace), invalid.error);
 });
 
+test("POST /api/mentions references folders under the same path rules", async (t) => {
+  const { workspace, expect } = await fixture(t);
+  await mkdir(join(workspace, "src"));
+  await writeFile(join(workspace, "src", "a.txt"), "a");
+  const { file } = await expect("/api/mentions", "POST", { kind: "folder", path: "src" }, 200);
+  assert.deepEqual([file.kind, file.name], ["folder", "src"]);
+  await expect("/api/mentions", "POST", { kind: "folder", path: "src/a.txt" }, 400);
+  await expect("/api/mentions", "POST", { kind: "file", path: "src" }, 400);
+  assert.equal((await expect("/api/mentions", "POST", { kind: "folder", path: ".." }, 403)).code, "outside_workspace");
+});
+
 test("PUT /api/sources/project does not leave the window busy when requireProject throws 404", async (t) => {
   const { expect } = await fixture(t, {
     preferences: {

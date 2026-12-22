@@ -49,6 +49,32 @@ Follow `.editorconfig` with two spaces, LF, UTF-8 and a final newline. Use stric
 - For model logos, update the SVG symbols in `src/desktop/partials/icons.svg` (bundled into `dist/desktop/index.html`) and family matching in `src/desktop/runtime-picker-ui.js`. Prefer the model family over its hosting provider. Check fallback behavior and light and dark themes.
 - For catalog plugins, verify the upstream manifest, install path, supported components, author and license. Update `src/plugins/catalog.ts`, add safe SVGs under `src/desktop/plugin-logos/` and register them in both `build.js` and `src/desktop/server.ts`. Check catalog filters and installation metadata.
 
+## TypeScript-First Development Policy
+
+TypeScript is the mandatory language for all new application code. New `src/desktop/` renderer modules written in `.ts` are bundled by `esbuild` and checked by `npm run typecheck` (`src/**/*.ts`), using ESM `.js` import specifiers.
+
+Rules:
+- All new application modules must use `.ts` or `.tsx`.
+- Never introduce new `.js` or `.jsx` application source files.
+- Existing JavaScript modules must be migrated incrementally in dedicated migration slices or when substantially touching a module (avoid unrelated large migrations during small bugfixes).
+- Do not rename files without updating imports, build entries and references.
+- Maintain strict type safety.
+- Avoid `any`; use explicit types, generics or `unknown`.
+- Shared contracts must be centrally defined and reused.
+- Electron IPC interfaces must be fully typed.
+- Preserve existing runtime behavior and public APIs.
+- No architectural rewrites as part of routine migrations.
+- Every migration must pass typecheck, build and regression tests.
+
+Exceptions:
+- Build scripts and tooling where JavaScript is intentionally required (`build.js`, `scripts/`).
+- Unbundled Electron entrypoints and preload scripts loaded directly by Electron (`electron.mjs`, `electron/*.mjs`, `preload.cjs`), whose IPC contracts must still be centrally typed in TypeScript.
+- CLI launcher shims (`bin/`), `node:test` test files (`test/**/*.test.mjs`), and the zero-build static landing page (`site/`).
+- Third-party generated files.
+- Explicitly documented runtime-specific exceptions.
+
+TypeScript migration must never introduce unnecessary runtime or dependency changes.
+
 ## Build and verification
 
 Use Node.js 20+ and `npm ci` for locked dependencies. Run `npm run build` to bundle or `npm run watch` during development. Launch with `npm start -- --help` or `npm run desktop`. See the README for Debian prerequisites before `npm run package:deb`.

@@ -32,6 +32,7 @@ export function editFile({ $, content, actions, pathLabel, data, button, request
   const { path, projectId } = data;
   let hash = data.hash, saving = false, disposed = false;
   const saveButton = button("Save", () => save(hash), "wb-action");
+  saveButton.dataset.fileAction = "save";
   const cancel = button("Cancel", () => finish(false), "wb-action");
   actions.replaceChildren(saveButton, cancel);
   content.replaceChildren();

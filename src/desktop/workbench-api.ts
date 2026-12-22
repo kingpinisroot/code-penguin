@@ -11,7 +11,7 @@
 //   GET    /api/git/(status|diff|changes|log|blame)
 //   POST   /api/git/(stage|unstage|stage-hunks|commit|push|pull-request)
 //   GET    /api/mentions                           files matching `q`
-//   POST   /api/mentions                           reference a file or another conversation
+//   POST   /api/mentions                           reference a file, a folder or another conversation
 //   POST   /api/attachments                        check files and folders to attach
 //   POST   /api/attachments/pasted-image           store a pasted image; /discard removes it
 //   POST   /api/attachments/preview                bytes of an attached image
@@ -209,7 +209,7 @@ export async function handleWorkbenchRoute(request: IncomingMessage, response: S
     const input = await bodyOf(request);
     const current = typeof input.session === "string" ? await sessionById(input.session) : undefined;
     const { project, projectId, runWorkspace, runPrefs } = chatContext(input.projectId, current);
-    if (input.kind === "file" && typeof input.path === "string" && project.workspace) {
+    if ((input.kind === "file" || input.kind === "folder") && typeof input.path === "string" && project.workspace) {
       const config = await chatConfig(runWorkspace, runPrefs);
       const sandbox = createRuntimeSandbox(config.sandbox, runWorkspace, penguinHome, false);
       let selected: string;
@@ -225,7 +225,7 @@ export async function handleWorkbenchRoute(request: IncomingMessage, response: S
         }
         throw error;
       }
-      const [file] = await normalizeSources([{ path: selected, kind: "file" }], 1, 1024);
+      const [file] = await normalizeSources([{ path: selected, kind: input.kind }], 1, 1024);
       json(response, { file });
       return true;
     }
