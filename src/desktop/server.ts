@@ -42,20 +42,16 @@ import { DEFAULT_SESSIONS_DIR_NAME, appendRuntimeSegment, runtimeMessages, appen
 import { findMcpCatalogEntry, mcpCatalog } from "../mcp/catalog.js";
 import { McpManager } from "../mcp/client.js";
 import type { McpServerDef } from "../mcp/index.js";
-import { authorizationUrl, clientRequiredMessage, createPkce, createState, discoverOAuth, exchangeOAuthCode, OAuthError, pollDeviceAuthorization, probeMcpAuthorization, refreshOAuthTokens, registerOAuthClient, startDeviceAuthorization, usesDeviceFlow, validAccessToken, type OAuthClient, type OAuthMetadata, type OAuthTokens } from "../mcp/oauth.js";
+import { exchangeOAuthCode, OAuthError, pollDeviceAuthorization, refreshOAuthTokens, validAccessToken, type OAuthTokens } from "../mcp/oauth.js";
 import { listFiles } from "../tools/listFiles.js";
 import { resolveAllowedToolPath } from "../tools/fsutil.js";
 import { TOOL_REGISTRY } from "../tools/index.js";
 import { VERSION } from "../version.js";
 import type { AgentSource, SourceReference } from "../sources.js";
-import { activePluginComponents, pluginIconUrl, PluginRegistry, PluginRegistryError, type InstalledPlugin } from "../plugins/index.js";
-import { pluginCatalog } from "../plugins/catalog.js";
-import { discoverClaudeInstalledPlugins, findClaudeInstalledPlugin, inspectPluginSource, installClaudeInstalledPlugin,
-  installPluginFromSource, type CloneImpl } from "../plugins/installer.js";
-import { ICON_RESPONSE_HEADERS, readPluginIcon } from "../plugins/icon.js";
+import { activePluginComponents, pluginIconUrl, PluginRegistry, type InstalledPlugin } from "../plugins/index.js";
+import { installPluginFromSource, type CloneImpl } from "../plugins/installer.js";
 export { iconKind, isPngIcon, isSafeSvgIcon, isValidIcon } from "../plugins/icon.js";
 import { discoverCodexSkills } from "../skills/codex.js";
-import { parseSkillMarkdown } from "../plugins/markdown.js";
 import { createRuntimeSandbox } from "../sandbox/manager.js";
 import { CORE_PROMPT_VERSION, CORE_SYSTEM_PROMPT } from "../runtime/prompt.js";
 import { AUTONOMY_RANGES, readRuntimeSettings } from "../runtime/settings.js";
@@ -86,10 +82,12 @@ import { ArtifactStore, type Artifact } from "./artifacts.js";
 import { ArtifactCapture } from "./artifact-capture.js";
 import { handleArtifactRoute } from "./artifacts-api.js";
 import { handleWorkbenchRoute, WORKBENCH_ROUTES } from "./workbench-api.js";
+import { handleCapabilityRoute, handleMcpRoute, handlePluginRoute, handleSkillImportRoute, pluginError, pluginInventory,
+  requestAbort, slug, type ExtensionRouteContext, type PendingDevice, type PendingOAuth } from "./extensions-api.js";
 import { MemoryDraftStore, type MemoryDraft } from "./memory-drafts.js";
 import { draftView, handleMemoryDraftRoute } from "./memory-drafts-api.js";
 import { handleSkillRoute } from "./skills-api.js";
-import { handleHookRoute, hookItems, hookSummary } from "./hooks-api.js";
+import { handleHookRoute, hookItems } from "./hooks-api.js";
 export { updateGlobalHooks } from "./hooks-api.js";
 import { handleCatalogRoute, handleThemeRoute, ThemeStore } from "./catalog.js";
 import { buildSkillCatalog, desktopSkills, skillRevision } from "./skill-catalog.js";
@@ -201,33 +199,6 @@ const assets = new Map([
 ]);
 const noteRevision = (content: string) => createHash("sha256").update(content).digest("hex");
 
-interface PendingOAuth {
-  name: string;
-  workspace: string;
-  verifier: string;
-  client: OAuthClient;
-  metadata: OAuthMetadata;
-  redirectUri: string;
-  resource: string;
-  scope?: string;
-  expires: number;
-}
-
-interface PendingDevice {
-  name: string;
-  workspace: string;
-  clientId: string;
-  metadata: OAuthMetadata;
-  resource: string;
-  scope?: string;
-  deviceCode: string;
-  userCode: string;
-  verificationUri: string;
-  intervalMs: number;
-  nextPoll: number;
-  expires: number;
-}
-
 async function normalizeSources(value: unknown, limit = 64, pathLimit = 4096, deduplicate = false): Promise<SourceReference[]> {
   if (!Array.isArray(value) || value.length > limit) throw new RequestError(400, `Choose up to ${limit} sources.`);
   const sources: SourceReference[] = [];
@@ -281,75 +252,6 @@ function projectList(prefs: DesktopPreferences, workspace: string): DesktopProje
     projects.push({ id: legacyProjectId(workspace), workspace, name: path.basename(workspace) || workspace, sources: [] });
   }
   return projects;
-}
-
-function slug(value: string, fallback = "imported-skill"): string {
-  const result = value.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 63).replace(/-+$/g, "");
-  return result || fallback;
-}
-
-async function importedSkill(input: unknown) {
-  if (typeof input !== "string" || !path.isAbsolute(input) || input.length > 4096) {
-    throw new RequestError(400, "Choose an absolute SKILL.md path or skill directory.");
-  }
-  let resolved: string;
-  try { resolved = await realpath(input); } catch { throw new RequestError(400, "The selected skill no longer exists."); }
-  const selected = await lstat(input);
-  if (selected.isSymbolicLink()) throw new RequestError(400, "Skill imports cannot be symbolic links.");
-  const info = await stat(resolved);
-  const file = info.isDirectory() ? path.join(resolved, "SKILL.md") : resolved;
-  if (!info.isDirectory() && (!info.isFile() || path.basename(file).toLowerCase() !== "skill.md")) {
-    throw new RequestError(400, "Choose a SKILL.md file or a directory containing SKILL.md.");
-  }
-  const fileInfo = await lstat(file).catch(() => undefined);
-  if (!fileInfo?.isFile() || fileInfo.isSymbolicLink() || fileInfo.size > 256 * 1024) {
-    throw new RequestError(400, "SKILL.md must be a regular file no larger than 256 KiB.");
-  }
-  const content = await readFile(file, "utf8");
-  try { return parseSkillMarkdown(content, path.basename(path.dirname(file))); }
-  catch (error) { throw new RequestError(400, (error as Error).message); }
-}
-
-function pluginInventory(config: PenguinConfig, installed: InstalledPlugin[] = []) {
-  return [
-    { id: "penguin-tools", name: "Built-in tools", kind: "builtin", enabled: true, capabilities: [...TOOL_REGISTRY.keys()] },
-    ...Object.entries(config.mcpServers ?? {}).map(([name, server]) => ({
-      id: `mcp-${name}`, name, kind: "mcp", enabled: !server.disabled,
-      transport: server.transport, capabilities: ["tools"],
-    })),
-    ...(config.skills ?? []).map((skill) => ({
-      id: `skill-${skill.id}`, name: skill.name, kind: "skill", enabled: skill.enabled !== false,
-      capabilities: ["instructions"],
-    })),
-    ...DEFAULT_SUBAGENTS.map((agent) => ({
-      id: `agent-${agent.name}`, name: agent.name, kind: "agent", enabled: true,
-      capabilities: agent.allowedTools ?? [...TOOL_REGISTRY.keys()],
-    })),
-    ...installed.map((plugin) => pluginSummary(plugin)),
-  ];
-}
-
-/**
- * An installed plugin for the desktop APIs. MCP servers and hooks are summarized:
- * environment and header values and hook commands are never sent to the renderer.
- */
-function pluginSummary(plugin: InstalledPlugin) {
-  const { mcpServers, hooks, ...rest } = plugin;
-  const iconUrl = pluginIconUrl(plugin.id, plugin.iconPath);
-  return {
-    ...rest,
-    capabilities: plugin.contributes,
-    ...(hooks ? { hooks: hooks.map((hook) => hookSummary({ ...hook, pluginId: plugin.id })) } : {}),
-    ...(iconUrl ? { iconUrl } : {}),
-    ...(mcpServers ? { mcpServers: mcpServers.map((server) => ({ name: server.name, pluginServer: server.pluginServer,
-      transport: server.transport, ...(server.transport === "http" ? { url: server.url } : { command: server.command }) })) } : {}),
-  };
-}
-
-/** Plugin-relative icon paths the plugin declares (its own, its skills' and its agents'). */
-function pluginIconPaths(plugin: InstalledPlugin): Set<string> {
-  return new Set([plugin.iconPath, ...(plugin.skills ?? []).map(({ iconPath }) => iconPath),
-    ...(plugin.agents ?? []).map(({ iconPath }) => iconPath)].filter((item): item is string => Boolean(item)));
 }
 
 function agentSources(project: SourceReference[], attachments: SourceReference[]): AgentSource[] {
@@ -661,7 +563,6 @@ export async function startDesktop(settings: DesktopOptions = {}) {
    */
   let deleting = false;
   let activeMarketplaceInspects = 0;
-  const MAX_MARKETPLACE_INSPECTS = 2;
   const operationGuard = () => {
     if (deleting) throw new RequestError(409, "Wait for the current operation to finish.", "busy");
   };
@@ -1305,130 +1206,52 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       return commandCatalog([...(config.skills ?? []), ...inventory.discovered].filter(({ id }) => ids.has(`skill:${id}`)),
         plugins.filter(({ id }) => ids.has(`plugin:${id}`)), projectId);
     };
-    if (pathname === "/api/mcp/oauth/status" && request.method === "GET") {
-      const name = searchParams.get("name") ?? "";
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
-      await pollDevice(name, activeWorkspace);
-      let stored: OAuthTokens | undefined;
-      try { stored = await settings.preferences?.mcpOAuth?.(name, activeWorkspace); } catch { stored = undefined; }
-      if (stored) {
-        const config = await chatConfig(activeWorkspace, activePrefs);
-        if (!matchesResource(stored, config.mcpServers?.[name]?.url)) stored = undefined;
-      }
-      json(response, { connected: Boolean(validAccessToken(stored)), expiresAt: stored?.expiresAt,
-        refreshable: Boolean(stored?.refreshToken) });
-      return;
-    }
-    if (pathname === "/api/mcp/oauth" && request.method === "DELETE") {
-      if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to manage OAuth.");
-      const name = searchParams.get("name") ?? "";
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
-      dropOAuthFlows(name, activeWorkspace);
-      await settings.preferences.saveMcpOAuth(name, null, activeWorkspace);
-      json(response, { disconnected: true, ...nextRun() });
-      return;
-    }
-    if (pathname === "/api/mcp/oauth/start" && request.method === "POST") {
-      if (!settings.preferences?.saveMcpOAuth) throw new RequestError(409, "Open the installed desktop app to use OAuth.");
-      const { name } = await bodyOf(request);
-      if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)) throw new RequestError(400, "Choose an MCP server.");
-      const config = await chatConfig(activeWorkspace, activePrefs);
-      const server = config.mcpServers?.[name];
-      if (!server || server.disabled) throw new RequestError(400, "Choose an enabled MCP server.");
-      if (server.transport !== "http" || !server.url) throw new RequestError(400, "OAuth is only available for HTTP MCP servers.");
-      // A stored token may only need a refresh.
-      if (await oauthCredential(name, activeWorkspace, server.url)) { json(response, { connected: true }); return; }
-      let probe;
-      try { probe = await probeMcpAuthorization(fetch, server.url); }
-      catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Could not reach the MCP server."); }
-      if (!probe) { json(response, { connected: false, supported: false, authorizationRequired: false }); return; }
-      let metadata;
-      try { metadata = await discoverOAuth(fetch, probe.metadataUrl); }
-      catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "OAuth discovery failed."); }
-      const redirectUri = `http://127.0.0.1:${new URL(`http://${host}`).port}/oauth/callback`;
-      const scope = server.oauth?.scopes?.length ? server.oauth.scopes.join(" ") : undefined;
-      // Public OAuth app identifier. Never use our registration for third-party MCP servers.
-      const hostedGitHub = /^https:\/\/api\.githubcopilot\.com\/mcp\/?$/.test(server.url) &&
-        metadata.authorizationServer === "https://github.com/login/oauth" &&
-        metadata.deviceAuthorizationEndpoint === "https://github.com/login/device/code" &&
-        metadata.tokenEndpoint === "https://github.com/login/oauth/access_token";
-      const clientId = server.oauth?.clientId || (hostedGitHub ? "Ov23liBMp3fpf3qnoLwU" : undefined);
-      if (!clientId && !metadata.registrationEndpoint) {
-        throw new RequestError(409, clientRequiredMessage(metadata), "oauth_client_required");
-      }
-      const state = createState();
-      let target: string;
-      if (clientId && usesDeviceFlow(metadata)) {
-        let device;
-        try { device = await startDeviceAuthorization(fetch, metadata, { clientId, scope, resource: probe.resource }); }
-        catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Device authorization failed."); }
-        dropOAuthFlows(name, activeWorkspace);
-        devicePending.set(state, { name, workspace: activeWorkspace, clientId, metadata, resource: probe.resource, scope,
-          deviceCode: device.deviceCode, userCode: device.userCode, verificationUri: device.verificationUri,
-          intervalMs: device.intervalMs, nextPoll: Date.now() + device.intervalMs,
-          expires: Date.now() + Math.min(device.expiresInMs, 10 * 60_000) });
-        target = `http://${host}/oauth/device?state=${state}`;
-      } else {
-        let client: OAuthClient;
-        try {
-          client = clientId ? { clientId }
-            : await registerOAuthClient(fetch, metadata, { redirectUri, scope });
-        } catch (error) { throw new RequestError(502, error instanceof Error ? error.message : "Client registration failed."); }
-        const { verifier, challenge } = createPkce();
-        dropOAuthFlows(name, activeWorkspace);
-        oauthPending.set(state, { name, workspace: activeWorkspace, verifier, client, metadata, redirectUri,
-          resource: probe.resource, scope, expires: Date.now() + 10 * 60_000 });
-        target = authorizationUrl(metadata, { clientId: client.clientId, redirectUri, state, challenge, scope, resource: probe.resource });
-      }
-      let opened = false;
-      if (settings.openExternal) {
-        try {
-          await withDeadline(settings.openExternal(target), HOST_CALL_LIMITS.openExternalMs, "The browser did not open in time.");
-          opened = true;
-        } catch { opened = false; }
-      }
-      json(response, { authorizationUrl: target, opened });
-      return;
-    }
-    if ((request.method === "GET" && pathname === "/api/mcp/catalog") ||
-        (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning")) {
+    // One context for the extension routes (extensions-api.ts); each handler below keeps its place in the route order.
+    const extensions: ExtensionRouteContext = {
+      settings, host, penguinHome, activeWorkspace, activePrefs, selectedProjectId, pluginRegistry, runPlugins, oauthPending, devicePending,
+      get deleting() { return deleting; },
+      set deleting(value) { deleting = value; },
+      get activeMarketplaceInspects() { return activeMarketplaceInspects; },
+      set activeMarketplaceInspects(value) { activeMarketplaceInspects = value; },
+      operationGuard, nextRun, dropOAuthFlows, pollDevice, matchesResource, oauthCredential, sessionById, chatContext, chatConfig,
+      inventoryFor, skillCatalogFor, noteRevision,
+    };
+    if (pathname.startsWith("/api/mcp/") &&
+        await handleMcpRoute(request, response, new URL(request.url ?? "/", `http://${host}`), extensions)) return;
+    if (["GET", "PATCH"].includes(request.method ?? "") && pathname === "/api/reasoning") {
       const sessionId = searchParams.get("session");
       const session = sessionId === null ? undefined : await sessionById(sessionId);
       const { runWorkspace, runPrefs, savedPrefs } = chatContext(searchParams.get("projectId") ?? undefined, session);
       const config = await chatConfig(runWorkspace, runPrefs);
-      if (pathname === "/api/mcp/catalog") {
-        json(response, mcpCatalog(config.mcpServers ?? {}));
-      } else {
-        const saved = desktopChatSettings(session?.events ?? [], runPrefs);
-        const selection = modelSelection(config, runPrefs, saved.model,
-          searchParams.get("provider") ?? undefined, searchParams.get("model") ?? undefined);
-        // Settings can also inspect a disabled model by naming it.
-        assertModelSelection(savedPrefs, selection.provider, selection.model);
-        const profile = savedPrefs.providers?.find(({ id }) => id === selection.provider);
-        const modelDefault = desktopReasoningDefault(profile, selection.model);
-        const status = (reasoning = saved.reasoning ?? (modelDefault ? "default" : config.model?.reasoning)) => {
-          const current = reasoningStatus(selection.kind, selection.model, reasoning, selection.reasoningOptions);
-          const overrides = current.effective !== "default";
-          return { ...current,
-            // `resolved` is the mode requests use; `resolvedFrom` says which setting decided it.
-            modelDefault: modelDefault ?? "default", resolved: overrides ? current.effective : modelDefault ?? "default",
-            resolvedFrom: overrides ? (saved.reasoning || request.method === "PATCH" ? "chat" : "config") : modelDefault ? "model" : "provider",
-            ...(profile ? { metadata: desktopReasoningMetadata(profile, selection.model) } : {}),
-            disabledModel: disabledModelState(savedPrefs, selection) ?? null };
-        };
-        if (request.method === "PATCH") {
-          if (!session) throw new RequestError(400, "Choose a chat before saving its reasoning effort.");
-          const { reasoning } = await bodyOf(request);
-          if (!isReasoningMode(reasoning) || !status().modes.some((mode) => mode === reasoning)) {
-            throw new RequestError(400, "Choose a reasoning mode supported by the selected model.");
-          }
-          sessionGuard(session.id);
-          deleting = true;
-          try { await appendSessionEvent(session, { type: "meta", chatSettings: { reasoning } }); }
-          finally { deleting = false; }
-          json(response, { ...selection, ...status(reasoning) });
-        } else json(response, { ...selection, ...status() });
-      }
+      const saved = desktopChatSettings(session?.events ?? [], runPrefs);
+      const selection = modelSelection(config, runPrefs, saved.model,
+        searchParams.get("provider") ?? undefined, searchParams.get("model") ?? undefined);
+      // Settings can also inspect a disabled model by naming it.
+      assertModelSelection(savedPrefs, selection.provider, selection.model);
+      const profile = savedPrefs.providers?.find(({ id }) => id === selection.provider);
+      const modelDefault = desktopReasoningDefault(profile, selection.model);
+      const status = (reasoning = saved.reasoning ?? (modelDefault ? "default" : config.model?.reasoning)) => {
+        const current = reasoningStatus(selection.kind, selection.model, reasoning, selection.reasoningOptions);
+        const overrides = current.effective !== "default";
+        return { ...current,
+          // `resolved` is the mode requests use; `resolvedFrom` says which setting decided it.
+          modelDefault: modelDefault ?? "default", resolved: overrides ? current.effective : modelDefault ?? "default",
+          resolvedFrom: overrides ? (saved.reasoning || request.method === "PATCH" ? "chat" : "config") : modelDefault ? "model" : "provider",
+          ...(profile ? { metadata: desktopReasoningMetadata(profile, selection.model) } : {}),
+          disabledModel: disabledModelState(savedPrefs, selection) ?? null };
+      };
+      if (request.method === "PATCH") {
+        if (!session) throw new RequestError(400, "Choose a chat before saving its reasoning effort.");
+        const { reasoning } = await bodyOf(request);
+        if (!isReasoningMode(reasoning) || !status().modes.some((mode) => mode === reasoning)) {
+          throw new RequestError(400, "Choose a reasoning mode supported by the selected model.");
+        }
+        sessionGuard(session.id);
+        deleting = true;
+        try { await appendSessionEvent(session, { type: "meta", chatSettings: { reasoning } }); }
+        finally { deleting = false; }
+        json(response, { ...selection, ...status(reasoning) });
+      } else json(response, { ...selection, ...status() });
       return;
     }
     const refreshModelsRoute = pathname.match(/^\/api\/providers\/(profile-[a-z0-9-]+)\/models\/refresh$/);
@@ -1956,32 +1779,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       }
       return config;
     };
-    if (pathname === "/api/skills/import" && request.method === "POST") {
-      if (!settings.preferences) throw new RequestError(409, "Open the installed desktop application to import skills.");
-      const input = await bodyOf(request);
-      const imported = await importedSkill(input.path);
-      const revision = noteRevision(JSON.stringify(imported));
-      if (input.preview === true) {
-        json(response, { skill: imported, revision });
-        return;
-      }
-      if (input.revision !== undefined && input.revision !== revision) {
-        throw new RequestError(409, "The skill changed on disk. Cancel and preview it again.");
-      }
-      operationGuard();
-      deleting = true;
-      try {
-        const config = await chatConfig(activeWorkspace, activePrefs);
-        // Every catalog ID is taken, discovered ones included: an import never hides another skill.
-        const used = new Set((await skillCatalogFor(selectedProjectId ?? null)).skills.map(({ id }) => id));
-        const base = slug(imported.name);
-        const id = used.has(base) ? `${base}-${randomUUID().slice(0, 8)}` : base;
-        const skill = { id, ...imported, enabled: true };
-        await settings.preferences.save({ kind: "skill", ...skill, enabled: "true" }, activeWorkspace, config);
-        json(response, { skill, ...nextRun() }, 201);
-      } finally { deleting = false; }
-      return;
-    }
+    if (pathname === "/api/skills/import" &&
+        await handleSkillImportRoute(request, response, new URL(request.url ?? "/", `http://${host}`), extensions)) return;
     if (request.method === "GET" && pathname === "/api/projects") {
       json(response, projects.map((item) => ({
         ...item, path: item.workspace ?? "", sourceCount: item.sources.length, active: item.id === selectedProjectId,
@@ -2205,37 +2004,8 @@ export async function startDesktop(settings: DesktopOptions = {}) {
         ...(["appearance", "composer", "notifications"].includes(String(update.kind)) ? {} : nextRun()) });
       return;
     }
-    if (pathname === "/api/capabilities" && (request.method === "GET" || request.method === "PATCH")) {
-      const patch = request.method === "PATCH" ? await bodyOf(request) : undefined;
-      const name = patch?.runtime ?? searchParams.get("runtime") ?? "all";
-      const runtime = runtimeFor(name);
-      if (!runtime && (patch || name !== "all")) throw new RequestError(400, "Choose a supported runtime.");
-      const { runWorkspace, runPrefs } = chatContext(patch?.projectId ?? searchParams.get("projectId") ?? undefined);
-      const inventory = await inventoryFor(await chatConfig(runWorkspace, runPrefs), await pluginRegistry.list(), runWorkspace, runPrefs);
-      if (patch && runtime) {
-        operationGuard();
-        const { id, enabled } = patch;
-        if (typeof id !== "string" || typeof enabled !== "boolean" || !inventory.entries.some((entry) => entry.id === id)) {
-          throw new RequestError(400, "Choose an existing capability and a boolean enabled value.");
-        }
-        const entry = inventory.entries.find((item) => item.id === id)!;
-        if (inventory.isGlobalSkill(id) && entry.status !== "untrusted") {
-          // One global choice per skill: the same control as PATCH /api/skills/:id.
-          await setSkillActivation(penguinHome, id.slice(6), enabled, enabled ? entry.revision : undefined);
-          const updated = await inventoryFor(await chatConfig(runWorkspace, runPrefs), await pluginRegistry.list(), runWorkspace, runPrefs);
-          json(response, { runtime: runtime.id, saved: true, scope: "global", ...nextRun(),
-            entry: (await updated.resolve(runtime)).find((item) => item.id === id) });
-          return;
-        }
-        const result = await inventory.store(runtime).toggle(inventory.entries, runtime.capabilities, id, enabled);
-        json(response, { runtime: runtime.id, ...result, ...(result.saved ? nextRun() : {}) }, result.saved ? 200 : 409);
-      } else if (runtime) {
-        const resolved = await inventory.resolve(runtime);
-        json(response, { entries: searchParams.get("includeInactive") === "true" ? resolved :
-          resolved.filter((entry) => entry.state === "active") });
-      } else json(response, { entries: inventory.entries });
-      return;
-    }
+    if (pathname === "/api/capabilities" &&
+        await handleCapabilityRoute(request, response, new URL(request.url ?? "/", `http://${host}`), extensions)) return;
     const modelsRoute = pathname.match(/^\/api\/runtimes\/([a-z-]+)\/models$/);
     if (request.method === "GET" && modelsRoute) {
       const runtime = runtimeFor(modelsRoute[1]);
@@ -2582,152 +2352,9 @@ export async function startDesktop(settings: DesktopOptions = {}) {
       });
       return;
     }
-    if (request.method === "GET" && pathname === "/api/plugins") {
-      const config = await chatConfig(activeWorkspace, activePrefs);
-      json(response, pluginInventory(config, await pluginRegistry.list()));
-      return;
-    }
-    const requestAbort = () => {
-      const controller = new AbortController();
-      const onClose = () => { if (!response.writableEnded) controller.abort(); };
-      response.on("close", onClose);
-      return { signal: controller.signal, cleanup: () => response.off("close", onClose) };
-    };
-    if (request.method === "GET" && pathname === "/api/plugins/icon") {
-      // Only icons a plugin declares are served, re-verified as regular, singly linked, small PNG/SVG files with valid content.
-      const id = searchParams.get("id");
-      const plugin = id ? await pluginRegistry.get(id) : undefined;
-      const relative = searchParams.get("path") ?? "";
-      if (!plugin?.pluginRoot || !pluginIconPaths(plugin).has(relative)) throw new RequestError(404, "Icon not found.");
-      const icon = await readPluginIcon(plugin.pluginRoot, relative);
-      if (!icon) throw new RequestError(404, "Icon not found.");
-      response.writeHead(200, { "Content-Type": icon.contentType, ...ICON_RESPONSE_HEADERS });
-      response.end(icon.data);
-      return;
-    }
-    const claudeOptions = async () => ({ claudeHome: settings.pluginInstaller?.claudeHome, installed: await pluginRegistry.list() });
-    const pluginError = (error: unknown): never => {
-      if (error instanceof PluginRegistryError) throw new RequestError(error.status, error.message);
-      throw error;
-    };
-    if (request.method === "GET" && pathname === "/api/plugins/catalog") {
-      json(response, { version: 1, ...pluginCatalog(await pluginRegistry.list()) });
-      return;
-    }
-    if (request.method === "GET" && pathname === "/api/plugins/claude-local") {
-      const plugins = await discoverClaudeInstalledPlugins(await claudeOptions());
-      json(response, { version: 1, plugins: plugins.map((plugin) => ({ ...plugin,
-        ...(plugin.hasIcon ? { iconUrl: `/api/plugins/claude-local/icon?key=${encodeURIComponent(plugin.key)}` } : {}) })) });
-      return;
-    }
-    if (request.method === "GET" && pathname === "/api/plugins/claude-local/icon") {
-      // The icon of a verified Claude Code installation, with the same checks as installed plugin icons.
-      let entry: Awaited<ReturnType<typeof findClaudeInstalledPlugin>> | undefined;
-      try { entry = await findClaudeInstalledPlugin(searchParams.get("key"), await claudeOptions()); } catch { entry = undefined; }
-      const icon = entry?.iconPath ? await readPluginIcon(entry.installPath, entry.iconPath) : undefined;
-      if (!icon) throw new RequestError(404, "Icon not found.");
-      response.writeHead(200, { "Content-Type": icon.contentType, ...ICON_RESPONSE_HEADERS });
-      response.end(icon.data);
-      return;
-    }
-    if (request.method === "POST" && pathname === "/api/plugins/marketplace/inspect") {
-      const input = await bodyOf(request);
-      if (typeof input.source !== "string") throw new RequestError(400, "Enter a plugin source.");
-      if (activeMarketplaceInspects >= MAX_MARKETPLACE_INSPECTS) {
-        throw new RequestError(429, "Too many plugin inspections are running. Try again shortly.", "busy");
-      }
-      activeMarketplaceInspects++;
-      const { signal, cleanup } = requestAbort();
-      try {
-        const inspection = await inspectPluginSource(input.source, { cloneImpl: settings.pluginInstaller?.cloneImpl,
-          installed: await pluginRegistry.list(), signal });
-        json(response, { kind: inspection.kind, source: inspection.source,
-          ...(inspection.marketplace ? { marketplace: inspection.marketplace } : {}), plugins: inspection.plugins });
-      } catch (error) { pluginError(error); }
-      finally {
-        cleanup();
-        activeMarketplaceInspects--;
-      }
-      return;
-    }
-    if (pathname === "/api/plugins/install" && request.method === "POST") {
-      const input = await bodyOf(request);
-      // One of: { path } (a local folder), { catalogId, ref? }, { source, pluginName?, ref? } or { claudeLocalKey }.
-      const optional = (key: string) => {
-        const value = input[key];
-        if (value !== undefined && value !== null && typeof value !== "string") throw new RequestError(400, `${key} must be a string.`);
-        return typeof value === "string" && value ? value : undefined;
-      };
-      const forms = ["path", "catalogId", "source", "claudeLocalKey"].filter((key) => input[key] !== undefined && input[key] !== null);
-      if (forms.length !== 1 || typeof input[forms[0]] !== "string") {
-        throw new RequestError(400, "Choose a local plugin directory, catalog plugin, source or Claude Code plugin.");
-      }
-      operationGuard();
-      deleting = true;
-      const { signal, cleanup } = requestAbort();
-      try {
-        let plugin: InstalledPlugin;
-        if (typeof input.path === "string") {
-          plugin = await pluginRegistry.install(input.path, { kind: "local", source: input.path.slice(0, 4096) });
-        } else if (typeof input.claudeLocalKey === "string") {
-          plugin = await installClaudeInstalledPlugin(pluginRegistry, input.claudeLocalKey, { claudeHome: settings.pluginInstaller?.claudeHome });
-        } else {
-          plugin = await installPluginFromSource(pluginRegistry, {
-            ...(typeof input.catalogId === "string" ? { catalogId: input.catalogId } : { source: input.source as string }),
-            pluginName: optional("pluginName"), ref: optional("ref"), sha: optional("sha"),
-          }, { cloneImpl: settings.pluginInstaller?.cloneImpl, signal });
-        }
-        json(response, { plugin: pluginSummary(plugin), ...nextRun() }, 201);
-      } catch (error) {
-        if (error instanceof Error && "status" in error && typeof error.status === "number") {
-          throw new RequestError(error.status, error.message);
-        }
-        throw error;
-      } finally {
-        cleanup();
-        deleting = false;
-      }
-      return;
-    }
-    const pluginRoute = pathname.match(/^\/api\/plugins\/([a-z0-9][a-z0-9-]{0,62})(?:\/(permissions))?$/i);
-    if (pluginRoute) {
-      const [, id, section] = pluginRoute;
-      if (request.method === "GET" && !section) {
-        const plugin = await pluginRegistry.get(id);
-        if (!plugin) throw new RequestError(404, "Plugin not found.");
-        json(response, { plugin: pluginSummary(plugin) });
-        return;
-      }
-      operationGuard();
-      if (request.method === "DELETE" && !section && [...runPlugins.values()].some((ids) => ids.has(id))) {
-        throw new RequestError(409, "An active run uses this plugin. Disable it now, or uninstall it after the run ends.", "plugin_in_use",
-          { runs: [...runPlugins].filter(([, ids]) => ids.has(id)).map(([runId]) => runId) });
-      }
-      deleting = true;
-      try {
-        if (request.method === "PATCH" && !section) {
-          const input = await bodyOf(request);
-          if (typeof input.enabled !== "boolean") throw new RequestError(400, "Set enabled to true or false.");
-          json(response, { plugin: pluginSummary(await pluginRegistry.setEnabled(id, input.enabled)), ...nextRun() });
-          return;
-        }
-        if (request.method === "PUT" && section === "permissions") {
-          const input = await bodyOf(request);
-          json(response, { plugin: pluginSummary(await pluginRegistry.setPermissions(id, input.granted)), ...nextRun() });
-          return;
-        }
-        if (request.method === "DELETE" && !section) {
-          await pluginRegistry.uninstall(id);
-          json(response, { id, uninstalled: true, ...nextRun() });
-          return;
-        }
-      } catch (error) {
-        if (error instanceof Error && "status" in error && typeof error.status === "number") {
-          throw new RequestError(error.status, error.message);
-        }
-        throw error;
-      } finally { deleting = false; }
-    }
+    // Like the plugin ID pattern behind it, this ignores case.
+    if (/^\/api\/plugins(?:\/|$)/i.test(pathname) &&
+        await handlePluginRoute(request, response, new URL(request.url ?? "/", `http://${host}`), extensions)) return;
     if ((pathname === "/api/review" || pathname === "/api/review/run") &&
         await handleReviewRoute(request, response, new URL(request.url ?? "/", `http://${host}`), {
           penguinHome, sessionById, body: bodyOf, json,
@@ -2821,7 +2448,7 @@ export async function startDesktop(settings: DesktopOptions = {}) {
           await settings.preferences.save({ kind: "skill", ...skill, enabled: "true" }, activeWorkspace);
         },
         plugin: async (catalogId) => {
-          const { signal, cleanup } = requestAbort();
+          const { signal, cleanup } = requestAbort(response);
           try { await installPluginFromSource(pluginRegistry, { catalogId }, { cloneImpl: settings.pluginInstaller?.cloneImpl, signal }); }
           catch (error) { pluginError(error); }
           finally { cleanup(); }
