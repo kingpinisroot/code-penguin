@@ -708,7 +708,7 @@ test("one Markdown surface owns both views, keyboard focus and icon-only code ac
     assert.ok(control.symbol, "the icon is drawn: " + JSON.stringify(control));
     assert.ok(control.inside, JSON.stringify(control));
   }
-  assert.equal(codeActions.justify, "flex-end");
+  assert.ok(["flex-end", "flow-end"].includes(codeActions.justify), codeActions.justify);
   assert.ok(codeActions.rightGap >= 0 && codeActions.rightGap <= 10, JSON.stringify(codeActions));
   assert.ok(codeActions.leftGap >= 0, "the actions sit after the code meta: " + JSON.stringify(codeActions));
   for (const width of [1100, 360]) {

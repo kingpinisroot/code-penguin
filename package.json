@@ -28,7 +28,7 @@
     "watch": "node build.js --watch",
     "typecheck": "tsc --noEmit",
     "pretest": "node build.js",
-    "test": "tsx --test 'test/**/*.test.mjs'",
+    "test": "sh -c 'exec tsx --test \"$@\" \"test/**/*.test.mjs\"' --",
     "start": "node bin/penguin.js",
     "desktop": "electron electron.mjs",
     "package:linux-tui": "bash scripts/package-tui.sh",

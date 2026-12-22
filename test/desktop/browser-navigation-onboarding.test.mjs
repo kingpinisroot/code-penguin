@@ -847,7 +847,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   await waitFor(() => evaluate('document.activeElement === q("#workbench-tabs button")'), "tab menu initial focus");
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["files", "details", "drafts", "artifacts", "browser", "sidechat"]);
+    ["files", "terminal", "details", "drafts", "artifacts", "browser", "sidechat"]);
   await evaluate('q("#workbench-tabs [data-pin=files]").click()');
   await until('q("#tab-files").classList.contains("pinned") && q("#workbench [role=tablist]").children[0].id === "tab-files"');
   await waitFor(() => evaluate('document.activeElement?.dataset.pin === "files" && q("#workbench-tabs [data-pin=files]").getAttribute("aria-pressed") === "true" && q("#workbench-tabs [data-pin=files]").ariaLabel === "Pin Files" && q("#workbench-tabs [data-pin=files]").title === "Pin Files"'), "pin control keeps focus and pressed state");
@@ -877,7 +877,7 @@ test("sidebar filters and recent searches persist while workbench tab pins, rece
   assert.deepEqual(await evaluate('(() => { const pin = q("#workbench-tabs [data-pin=files]"); return [pin.getAttribute("aria-pressed"), pin.ariaLabel, pin.title]; })()'), ["true", "Pin Files", "Pin Files"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-recent-tab]")].map(node => node.dataset.recentTab)'), ["sidechat"]);
   assert.deepEqual(await evaluate('[...document.querySelectorAll("#workbench-tabs [data-tab]")].map(node => node.dataset.tab)'),
-    ["files", "details", "drafts", "artifacts", "browser", "sidechat"]);
+    ["files", "terminal", "details", "drafts", "artifacts", "browser", "sidechat"]);
   assert.equal(await evaluate('q("#workbench-overflow").dataset.overflow'), "false");
 });
 
