@@ -9,6 +9,7 @@ Code Penguin combines an agent chat, project workbench, provider configuration, 
   <img src="https://img.shields.io/badge/Desktop-Electron-5796D8?style=for-the-badge&logo=electron&logoColor=white" alt="Electron desktop" />
   <img src="https://img.shields.io/badge/Version-0.6.0-blue?style=for-the-badge" alt="Version 0.6.0" />
   <a href="https://github.com/kingpinisroot/code-penguin/releases/latest"><img src="https://img.shields.io/badge/Download-Latest_release-2EA44F?style=for-the-badge&logo=github&logoColor=white" alt="Download latest release" /></a>
+  <a href="https://kingpinisroot.github.io/code-penguin/"><img src="https://img.shields.io/badge/Website-code--penguin-0F766E?style=for-the-badge&logo=githubpages&logoColor=white" alt="Code Penguin website" /></a>
   <img src="https://img.shields.io/github/license/kingpinisroot/code-penguin?style=for-the-badge" alt="MIT license" />
 </p>
 
