@@ -555,6 +555,7 @@ test("shortcut sheet documents the central keymap and restores focus", threadBro
     };
   })()`);
   assert.deepEqual(sheet.rows, [
+    ["Ctrl+J", "Toggle terminal"],
     ["Ctrl+B", "Toggle main sidebar"],
     ["Ctrl+Enter", "Commit staged changes"],
     ["Ctrl+N", "New chat"],

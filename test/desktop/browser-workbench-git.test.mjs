@@ -1316,9 +1316,12 @@ test("Git and Tools keep independent tabs, keyboard resizing and reduced motion"
       const tabs = [...document.querySelectorAll("#workbench [role=tab]")];
       const list = q("#workbench [role=tablist]");
       const visible = tabs.filter(tab => !tab.hidden);
-      return tabs.length === 8 && visible.length === 3 &&
-        new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 8 &&
-        tabs.every(tab => tab.ariaLabel === tab.title) &&
+      return tabs.length === 9 && visible.length === 3 &&
+        new Set(tabs.map(tab => tab.querySelector("use").getAttribute("href"))).size === 9 &&
+        // The keymap adds its shortcut to the Terminal tooltip.
+        tabs.every(tab => tab.id === "tab-terminal"
+          ? tab.ariaLabel === "Terminal" && tab.title === "Toggle terminal (Ctrl+J)"
+          : tab.ariaLabel === tab.title) &&
         visible.every(tab => tab.offsetWidth >= 24 && tab.scrollWidth <= tab.clientWidth + 1) &&
         list.scrollWidth <= list.clientWidth + 1 &&
         q(".wb-top").scrollWidth <= q(".wb-top").clientWidth;

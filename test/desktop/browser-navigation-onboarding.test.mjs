@@ -1632,8 +1632,13 @@ test("agent settings persist the parallel subagent limit across reload",
     })()`);
     await waitFor(() => evaluate(`document.querySelector('#agent-settings [data-save-status]').textContent === "Saved"`), "saved subagent limit");
     assert.equal(JSON.parse(await readFile(join(home, "penguin.json"), "utf8")).agent.maxConcurrentDelegates, 2);
+    // Page.reload resolves before the old document is gone, so wait for the marker to disappear.
+    await evaluate("window.__penguinReloading = true");
     await send("Page.reload");
-    await waitFor(() => evaluate(`document.querySelector("#new")?.disabled === false`), "reloaded desktop");
+    await waitFor(() => evaluate(`window.__penguinReloading === undefined && document.querySelector("#new")?.disabled === false`)
+      .catch(error => {
+        if (error.message !== "Inspected target navigated or closed") throw error;
+      }), "reloaded desktop");
     await openAgentSettings();
     assert.equal(await evaluate(`document.querySelector('#agent-settings select[name="maxConcurrentDelegates"]').value`), "2");
   });
