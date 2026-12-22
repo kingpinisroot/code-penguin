@@ -1,4 +1,18 @@
-const sites = new Map([
+export interface ChatLink {
+  /** The address as typed. */
+  raw: string;
+  href: string;
+  label: string;
+  /** Brand icon name, for known sites. */
+  logo: string | undefined;
+  path: string;
+  index: number;
+}
+
+type IconFactory = (name: string) => Node;
+type Site = [label: string, logo?: string];
+
+const sites = new Map<string, Site>([
   ["github.com", ["GitHub", "github"]],
   ["gitlab.com", ["GitLab", "gitlab"]],
   ["npmjs.com", ["npm", "npm"]],
@@ -18,7 +32,7 @@ const suffix = /\.(?:com|org|net|edu|gov|mil|int|info|biz|name|museum|coop|onlin
 const fileSuffix = /\.(?:js|ts|md|py|go|rs|sh|cs|rb|cc|pl|kt|db|gz|so)$/i;
 const address = /(?<![\w@./:+-])(?:https?:\/\/[^\s<>"`]+|(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}(?![\w@-]|\.\w)(?::\d+)?(?:[/?#][^\s<>"`]*)?)/gi;
 
-export function* chatLinks(text) {
+export function* chatLinks(text: string): Generator<ChatLink, void, undefined> {
   for (const match of text.matchAll(address)) {
     let raw = match[0].replace(/[.,!?;:'’”]+$/u, "");
     for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
@@ -31,13 +45,13 @@ export function* chatLinks(text) {
     const { hostname, host, username, password } = new URL(href);
     if (username || password || (!explicit && (!suffix.test(hostname) || fileSuffix.test(hostname)))) continue;
     const domain = hostname.replace(/^www\./, "").replace(/^[a-z]{2,3}\.(?=wikipedia\.org$)/, "");
-    const [label, logo] = sites.get(domain) ?? [host];
+    const [label, logo]: Site = sites.get(domain) ?? [host];
     const path = raw.replace(/^(?:https?:\/\/)?[^/?#]+/i, "");
     yield { raw, href, label, logo, path, index: match.index };
   }
 }
 
-function chip(link, icon) {
+function chip(link: ChatLink, icon: IconFactory): HTMLAnchorElement {
   const node = document.createElement("a");
   node.className = "chat-link";
   node.href = node.title = link.href;
@@ -50,14 +64,14 @@ function chip(link, icon) {
   return node;
 }
 
-export function linkify(body, icon) {
+export function linkify<T extends Node>(body: T, icon: IconFactory): T {
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  const changes = [];
+  const changes: [target: ChildNode, parts: (Node | string)[], tail: string][] = [];
   while (walker.nextNode()) {
-    const node = walker.currentNode;
-    if (node.parentElement.closest("code, pre, button, .code-block")) continue;
-    const anchor = node.parentElement.closest("a");
-    const parts = [];
+    const node = walker.currentNode as Text;
+    if (node.parentElement!.closest("code, pre, button, .code-block")) continue;
+    const anchor = node.parentElement!.closest("a");
+    const parts: (Node | string)[] = [];
     let offset = 0;
     for (const link of chatLinks(node.data)) {
       // Preserve authored Markdown labels and destinations.
@@ -71,8 +85,8 @@ export function linkify(body, icon) {
   return body;
 }
 
-export function draftPreview(row, icon) {
-  let previous, timer;
+export function draftPreview(row: Element, icon: IconFactory): (text: string) => void {
+  let previous: string | undefined, timer: ReturnType<typeof setTimeout> | undefined;
   return text => {
     if (previous === text) return;
     previous = text;
@@ -84,7 +98,7 @@ export function draftPreview(row, icon) {
       const prose = text
         .replace(/^ {0,3}(`{3,}|~{3,})[^]*?(?:^ {0,3}\1[ \t]*$|(?![^]))/gm, " ")
         .replace(/(`+)[^]*?\1/g, " ");
-      const links = new Map();
+      const links = new Map<string, ChatLink>();
       for (const link of chatLinks(prose)) links.set(link.href, link);
       row.replaceChildren(...Array.from(links.values(), link => chip(link, icon)));
     }, 120);

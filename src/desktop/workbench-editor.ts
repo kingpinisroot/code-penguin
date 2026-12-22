@@ -1,8 +1,8 @@
-import { EditorState } from "@codemirror/state";
+import { EditorState, type Extension } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { search, searchKeymap } from "@codemirror/search";
-import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { bracketMatching, HighlightStyle, syntaxHighlighting, type LanguageSupport } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { javascript } from "@codemirror/lang-javascript";
 import { python } from "@codemirror/lang-python";
@@ -12,11 +12,46 @@ import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
 import { rust } from "@codemirror/lang-rust";
 import { go } from "@codemirror/lang-go";
+import type { FileResponse } from "./workbench-fs.js";
+import type { Notice } from "./workbench-file-actions.js";
 
-function language(path) {
-  const ext = path.split(".").pop().toLowerCase();
+declare global {
+  interface Window {
+    /** Path of the open file with unsaved edits, or null. Read by Electron before it closes the window. */
+    penguinUnsavedFile?: () => string | null;
+  }
+}
+
+/** Error thrown by `request`; `details.hash` accompanies "file_changed". */
+interface SaveError {
+  code?: string;
+  message: string;
+  details: { hash: string };
+}
+
+interface EditFileOptions {
+  $(id: "dialog"): HTMLDialogElement;
+  content: HTMLElement;
+  actions: HTMLElement;
+  pathLabel: HTMLElement;
+  data: Pick<FileResponse, "path" | "hash" | "content"> & { projectId: string };
+  button(label: string, action: () => void, cls?: string): HTMLButtonElement;
+  request(url: string, method: "PUT", body: { projectId: string; path: string; baseHash: string; content: string }): Promise<{ hash: string }>;
+  modal(title: string, action: string, submit: () => void, fields: HTMLElement[], description: string): void;
+  notice: Notice;
+  /** Leave the editor; `force` skips the unsaved changes prompt. */
+  finish(force: boolean): void;
+}
+
+export interface FileEditor {
+  canLeave(): boolean;
+  destroy(): void;
+}
+
+function language(path: string): Extension {
+  const ext = path.split(".").pop()!.toLowerCase();
   if (/^([cm]?[jt]s|[jt]sx)$/.test(ext)) return javascript({ typescript: ext.includes("ts"), jsx: ext.endsWith("x") });
-  const languages = new Map(Object.entries({ py: python, json, md: markdown, markdown, css, html, htm: html, rs: rust, go }));
+  const languages = new Map(Object.entries<() => LanguageSupport>({ py: python, json, md: markdown, markdown, css, html, htm: html, rs: rust, go }));
   return languages.get(ext)?.() ?? [];
 }
 
@@ -28,7 +63,7 @@ const highlight = HighlightStyle.define([
   { tag: tags.comment, color: "var(--muted)", fontStyle: "italic" },
 ]);
 
-export function editFile({ $, content, actions, pathLabel, data, button, request, modal, notice, finish }) {
+export function editFile({ $, content, actions, pathLabel, data, button, request, modal, notice, finish }: EditFileOptions): FileEditor {
   const { path, projectId } = data;
   let hash = data.hash, saving = false, disposed = false;
   const saveButton = button("Save", () => save(hash), "wb-action");
@@ -40,7 +75,7 @@ export function editFile({ $, content, actions, pathLabel, data, button, request
     parent: content,
     doc: data.content,
     extensions: [
-      EditorView.cspNonce.of(document.querySelector('meta[name="penguin-style-nonce"]').content),
+      EditorView.cspNonce.of(document.querySelector<HTMLMetaElement>('meta[name="penguin-style-nonce"]')!.content),
       EditorView.contentAttributes.of({ "aria-label": "Edit " + path }),
       EditorState.lineSeparator.of(data.content.includes("\r\n") ? "\r\n" : "\n"),
       lineNumbers(), history(), bracketMatching(), highlightActiveLine(), search({ top: true }),
@@ -58,7 +93,7 @@ export function editFile({ $, content, actions, pathLabel, data, button, request
     saveButton.disabled = saving || !changed;
     cancel.disabled = saving;
   }
-  async function save(baseHash) {
+  async function save(baseHash: string): Promise<void> {
     if (disposed || saving || !dirty()) return;
     saving = true;
     sync();
@@ -71,17 +106,17 @@ export function editFile({ $, content, actions, pathLabel, data, button, request
       if (!dirty()) finish(true);
     } catch (error) {
       if (disposed) return;
-      if (error.code !== "file_changed") return notice(error.message);
+      if ((error as SaveError).code !== "file_changed") return notice((error as SaveError).message);
       const reload = button("Reload", () => { $("dialog").close(); finish(true); }, "quiet-button");
       modal("File changed on disk", "Overwrite", () => {
-        void save(error.details.hash);
+        void save((error as SaveError).details.hash);
       }, [reload], "Reload to discard your edits, or overwrite the version on disk with your changes.");
     } finally {
       saving = false;
       if (!disposed) sync();
     }
   }
-  function beforeUnload(event) {
+  function beforeUnload(event: BeforeUnloadEvent) {
     if (dirty()) { event.preventDefault(); event.returnValue = true; }
   }
   window.addEventListener("beforeunload", beforeUnload);

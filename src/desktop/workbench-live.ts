@@ -1,11 +1,29 @@
+type RequestFailure = Error & { code?: string };
+
+/** One line of the event stream. `closed` ends it. */
+type WorkspaceEvent = { projectId: string } & (
+  | { type: "ready" | "watch_status"; limited?: boolean; degraded?: boolean }
+  | { type: "workspace_changed" | "artifact_changed" | "memory_draft_changed" | "git_changed" }
+  | { type: "active_project_changed"; activeProjectId: string | null }
+  | { type: "closed"; reason: string });
+
+interface WatchDeps {
+  projectId: string;
+  request: (path: string, method: string, data: undefined, raw: true, signal: AbortSignal) => Promise<Response>;
+  status: HTMLElement;
+  /** Without an event, everything may have changed. */
+  refresh: (event?: WorkspaceEvent) => void;
+  syncProject: (changed?: boolean) => unknown;
+}
+
 // One authenticated stream per open workbench. Abort also releases the server's watcher.
-export function watchWorkspace({ projectId, request, status, refresh, syncProject }) {
+export function watchWorkspace({ projectId, request, status, refresh, syncProject }: WatchDeps) {
   let stopped = false;
-  let controller, retry, timeout;
+  let controller: AbortController | undefined, retry: ReturnType<typeof setTimeout> | undefined, timeout: ReturnType<typeof setTimeout> | undefined;
   let delay = 1000;
   let limited = false;
   let first = true;
-  function message(text) {
+  function message(text: string) {
     status.hidden = !text;
     status.textContent = text;
     limited = Boolean(text);
@@ -13,7 +31,7 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
   function focus() {
     if (limited) refresh();
   }
-  function reconnect(ms) {
+  function reconnect(ms: number) {
     retry = setTimeout(connect, ms);
   }
   async function connect() {
@@ -29,15 +47,15 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
       const response = await request(`/api/workbench/events?${new URLSearchParams({ projectId })}`,
         "GET", undefined, true, stream.signal);
       let buffer = "";
-      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
         if (stopped) return;
         buffer += chunk;
         const lines = buffer.split("\n");
-        buffer = lines.pop();
+        buffer = lines.pop()!;
         for (const line of lines) {
           if (!line) continue;
           heartbeat();
-          const event = JSON.parse(line);
+          const event = JSON.parse(line) as WorkspaceEvent;
           if (event.projectId !== projectId) continue;
           switch (event.type) {
             case "ready":
@@ -72,7 +90,7 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
       }
     } catch (error) {
       if (stopped) return;
-      if (error.code === "watch_unavailable") {
+      if ((error as RequestFailure).code === "watch_unavailable") {
         message("Live updates unavailable · Refresh manually");
         return;
       }
@@ -93,13 +111,13 @@ export function watchWorkspace({ projectId, request, status, refresh, syncProjec
     stopped = true;
     clearTimeout(retry);
     clearTimeout(timeout);
-    controller.abort();
+    controller!.abort();
     window.removeEventListener("focus", focus);
     message("");
   };
 }
 
-function score(path, query) {
+function score(path: string, query: string) {
   let start = 0, points = -path.length / 100;
   const name = path.lastIndexOf("/") + 1;
   for (const char of query) {
@@ -116,22 +134,35 @@ function score(path, query) {
 // The API bounds one response. Bound the full search too, including sparse trees.
 const scanLimits = { concurrent: 4, requests: 128, entries: 20000, ms: 10000 };
 
-export function quickOpen({ $, el, request, choose, currentProject }) {
-  const dialog = $("quick-dialog");
-  const input = $("quick-query");
+interface TreeEntry { path: string; type: string; symlink?: boolean; children?: TreeEntry[] }
+interface WorkspaceTree { projectId: string; truncated?: boolean; entries: TreeEntry[] }
+
+interface QuickOpenDeps {
+  $: <T extends HTMLElement = HTMLElement>(id: string) => T;
+  el: <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string) => HTMLElementTagNameMap[K];
+  request: (path: string, method: string, data: undefined, raw: false, signal: AbortSignal) => Promise<WorkspaceTree>;
+  choose: (path: string) => void;
+  currentProject: () => { id: string } | undefined;
+}
+
+export function quickOpen({ $, el, request, choose, currentProject }: QuickOpenDeps) {
+  const dialog = $<HTMLDialogElement>("quick-dialog");
+  const input = $<HTMLInputElement>("quick-query");
   const list = $("quick-results");
   const count = $("quick-count");
-  let controller, paths, index, matches, frame, ranked, scored;
+  // A search sets the list state before anything reads it.
+  let controller: AbortController | undefined, paths: string[], index: number, matches: string[], frame: number | undefined,
+    ranked: Array<{ path: string; rank: number }>, scored: number;
   function cancel() {
     controller?.abort();
-    cancelAnimationFrame(frame);
+    cancelAnimationFrame(frame!);
     frame = 0;
   }
   function close() {
     cancel();
     dialog.close();
   }
-  function select(next) {
+  function select(next: number) {
     const rows = list.children;
     if (!rows.length) return;
     rows[index].ariaSelected = "false";
@@ -140,7 +171,7 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
     input.setAttribute("aria-activedescendant", rows[index].id);
     rows[index].scrollIntoView({ block: "nearest" });
   }
-  function open(path) {
+  function open(path: string) {
     close();
     choose(path);
   }
@@ -167,10 +198,10 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
       row.onclick = () => open(path);
       return row;
     }));
-    select(Math.max(0, matches.indexOf(selected)));
+    select(Math.max(0, matches.indexOf(selected!)));
   }
   input.oninput = () => {
-    cancelAnimationFrame(frame);
+    cancelAnimationFrame(frame!);
     matches = [];
     ranked = [];
     scored = 0;
@@ -193,13 +224,13 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
   dialog.onclose = () => { if (!dialog.open) cancel(); };
   function search() {
     const projectId = currentProject()?.id;
-    if (!projectId || dialog.open || $("dialog").open) return;
+    if (!projectId || dialog.open || $<HTMLDialogElement>("dialog").open) return;
     cancel();
     controller = new AbortController();
     const { signal } = controller;
     paths = [];
     input.value = "";
-    input.oninput();
+    (input.oninput as () => void)();
     dialog.showModal();
     input.focus();
 
@@ -209,18 +240,18 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
     const deadline = setTimeout(() => finish("time limit reached"), scanLimits.ms);
     signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
 
-    function progress(done) {
+    function progress(done: boolean) {
       count.dataset.partial = String(Boolean(partial));
       count.textContent = [!done && "Searching", `${paths.length} files`, partial && `Partial results (${partial})`]
         .filter(Boolean).join(" · ");
     }
-    function finish(reason) {
+    function finish(reason: string) {
       if (reason) partial = reason;
       progress(true);
       // Stop any remaining fetches, but keep the final render and query active.
-      controller.abort();
+      controller!.abort();
     }
-    function collect(entries) {
+    function collect(entries: TreeEntry[]): boolean {
       for (const entry of entries) {
         if (visited === scanLimits.entries) return false;
         visited++;
@@ -233,8 +264,8 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
       }
       return true;
     }
-    async function load(path) {
-      const params = new URLSearchParams({ projectId, path, depth: 4 });
+    async function load(path: string) {
+      const params = new URLSearchParams({ projectId, path, depth: 4 } as unknown as Record<string, string>);
       try {
         const data = await request(`/api/workspace/tree?${params}`, "GET", undefined, false, signal);
         if (signal.aborted || !dialog.open) return;
@@ -259,7 +290,7 @@ export function quickOpen({ $, el, request, choose, currentProject }) {
       while (running < scanLimits.concurrent && queue.length && started < scanLimits.requests) {
         running++;
         started++;
-        void load(queue.shift());
+        void load(queue.shift()!);
       }
       if (!running) return finish(queue.length ? "request limit reached" : "");
       if (started === scanLimits.requests && queue.length) partial = "request limit reached";

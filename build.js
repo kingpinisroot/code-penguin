@@ -158,7 +158,7 @@ const dictationOptions = {
 };
 const rendererOptions = {
   // An AudioWorklet loads from its own address, so it cannot be part of app.mjs.
-  entryPoints: { app: "src/desktop/app.js", "dictation-recorder": "src/desktop/dictation-recorder.js" },
+  entryPoints: { app: "src/desktop/app.js", "dictation-recorder": "src/desktop/dictation-recorder.ts" },
   outdir: "dist/desktop",
   outExtension: { ".js": ".mjs" },
   platform: "browser",
