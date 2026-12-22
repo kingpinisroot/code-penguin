@@ -40,6 +40,7 @@ import { claimSessionRun, sessionRunOwner } from "../application/sessionRunLease
 import type { BrowserBindOptions, BrowserRunHost } from "../browser/agent.js";
 import { WorkspacePreview } from "./preview-server.js";
 import { RequestError, record } from "./request.js";
+export { RequestError } from "./request.js";
 import { authorizeRequest, bodyOf, json, oauthPage, serveAsset, setSecurityHeaders, STREAM_BUFFER_LIMIT } from "./http-core.js";
 export { STREAM_BUFFER_LIMIT } from "./http-core.js";
 import { prunePastedImages } from "./pasted-images.js";

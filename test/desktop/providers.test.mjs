@@ -5,8 +5,9 @@ import { desktopModelName, modelPreference } from "../../src/llm/model-names.ts"
 import { responseCost } from "../../src/usage/cost.ts";
 import { cleanProviderSelections, desktopModelDetails, desktopModelPrice, desktopPrices, desktopReasoningDefault,
   desktopReasoningMetadata, desktopReasoningOptions, desktopReasoningSource, desktopTarget, disabledModelState,
-  migrateProviderPreferences, modelEnabled, offeredPreferences, refreshProviderModelList, updateModelPreferences,
+  migrateProviderPreferences, modelEnabled, offeredPreferences, providerConnection, refreshProviderModelList, updateModelPreferences,
   updateProviderProfile } from "../../src/desktop/providers.ts";
+import { RequestError } from "../../src/desktop/request.ts";
 
 test("provider migration keeps endpoint identities, encrypted keys, and real model selections", () => {
   const prefs = {
@@ -52,9 +53,12 @@ test("generic profiles use their own credentials and wire adapters and fail with
   const moved = updateProviderProfile({ ...first, baseUrl: "https://new.example/v1", key: "" }, one, credentials);
   assert.equal(moved.encrypted, undefined);
   assert.equal(updateProviderProfile({ ...first, clearKey: true, key: "" }, one, credentials).encrypted, undefined);
-  assert.throws(() => updateProviderProfile({ ...first, models: "" }, one, credentials), /one or more/);
-  assert.throws(() => updateProviderProfile({ ...first, baseUrl: "https://name:secret@one.example/v1" }, one, credentials), /without credentials/);
-  assert.throws(() => updateProviderProfile({ ...first, label: first.key, key: "" }, one, credentials), /Keep the API key out/);
+  const bad400 = (pattern) => (error) => error instanceof RequestError && error.status === 400 && pattern.test(error.message);
+  assert.throws(() => updateProviderProfile({ ...first, models: "" }, one, credentials), bad400(/one or more/));
+  assert.throws(() => updateProviderProfile({ ...first, baseUrl: "https://name:secret@one.example/v1" }, one, credentials), bad400(/without credentials/));
+  assert.throws(() => updateProviderProfile({ ...first, label: first.key, key: "" }, one, credentials), bad400(/Keep the API key out/));
+  assert.throws(() => providerConnection({ baseUrl: "not-a-url", key: "" }), bad400(/URL|address|protocol/i));
+  assert.throws(() => providerConnection({ baseUrl: "https://one.example/v1", key: "bad\nkey" }), bad400(/valid API key/));
 
   const observed = [];
   t.mock.method(globalThis, "fetch", async (url, request) => {

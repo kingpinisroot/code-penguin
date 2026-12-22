@@ -7,6 +7,7 @@ import { documentedReasoning, isReasoningMode, reasoningCapabilities, reasoningL
 import type { ModelPrice } from "../config/index.js";
 import { priceFor } from "../usage/cost.js";
 import type { IntegrationReason, IntegrationStatus } from "./integrations.js";
+import { RequestError } from "./request.js";
 
 /** User-entered rates per million tokens. Nothing here ever comes from a provider or a built-in table. */
 export interface ModelPricing {
@@ -188,7 +189,7 @@ export class ModelSettingsError extends Error {
 function providerField(value: unknown, limit: number, label: string, field?: string): string {
   if (typeof value !== "string" || value.length > limit) {
     const message = `${label} is missing or too long.`;
-    throw field ? new ModelSettingsError(field, message) : new Error(message);
+    throw field ? new ModelSettingsError(field, message) : new RequestError(400, message);
   }
   return value.trim();
 }
@@ -273,9 +274,11 @@ function modelNames(preferences: ModelCatalog["modelPreferences"] = {}) {
 
 export function providerConnection(update: Record<string, unknown>) {
   const enteredUrl = providerField(update.baseUrl, 2000, "Base URL");
-  const baseUrl = normalizeProviderEndpoint(enteredUrl);
+  let baseUrl: string;
+  try { baseUrl = normalizeProviderEndpoint(enteredUrl); }
+  catch (error) { throw error instanceof Error ? new RequestError(400, error.message) : error; }
   const apiKey = providerField(update.key ?? "", 4000, "API key");
-  if (/[^\x20-\x7e]/.test(apiKey)) throw new Error("Enter a valid API key.");
+  if (/[^\x20-\x7e]/.test(apiKey)) throw new RequestError(400, "Enter a valid API key.");
   return { enteredUrl, baseUrl, apiKey };
 }
 
@@ -284,9 +287,9 @@ export function updateProviderProfile(
   credentials: { encrypt(key: string): string; decrypt(encrypted: string): string },
 ): StoredProvider {
   const id = providerField(update.id, 63, "Provider ID");
-  if (!/^profile-[a-z0-9-]+$/.test(id)) throw new Error("Invalid provider ID.");
+  if (!/^profile-[a-z0-9-]+$/.test(id)) throw new RequestError(400, "Invalid provider ID.");
   const label = providerField(update.label, 80, "Provider name");
-  if (!label) throw new Error("Enter a provider name.");
+  if (!label) throw new RequestError(400, "Enter a provider name.");
   const { enteredUrl, baseUrl, apiKey } = providerConnection(update);
   const models = [...new Set(providerField(update.models, 250_000, "Model IDs")
     .split(/[\n,]+/).map((name) => providerField(name, 200, "Model ID")).filter(Boolean))];
@@ -295,7 +298,7 @@ export function updateProviderProfile(
     models.push(...previous.models.filter((model) => !modelEnabled(previous, model) && !models.includes(model)));
   }
   if (!models.length || models.some((name) => /[\x00-\x1f\x7f]/.test(name))) {
-    throw new Error("Enter one or more valid model IDs.");
+    throw new RequestError(400, "Enter one or more valid model IDs.");
   }
   const sameEndpoint = previous?.baseUrl === baseUrl;
   let encrypted = sameEndpoint && update.clearKey !== true ? previous?.encrypted : undefined;
@@ -313,7 +316,7 @@ export function updateProviderProfile(
   const fieldsToCheck = apiKey ? publicFields : publicFields.filter((field) => !previousFields.has(field));
   const secret = apiKey || (encrypted && fieldsToCheck.length ? credentials.decrypt(encrypted) : undefined);
   if (secret && (enteredUrl.includes(secret) || fieldsToCheck.some((field) => field.includes(secret)))) {
-    throw new Error("Keep the API key out of the provider name, base URL, and model IDs.");
+    throw new RequestError(400, "Keep the API key out of the provider name, base URL, and model IDs.");
   }
   if (apiKey) encrypted = credentials.encrypt(apiKey);
   return {
