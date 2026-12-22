@@ -1,16 +1,29 @@
 // Records the microphone as 16 kHz mono PCM in memory. Nothing is stored; the
 // caller gets the samples once and the microphone is released right away.
+import type { RecorderMessage } from "./dictation-recorder.js";
+
 export const MAX_SECONDS = 300;
 const RATE = 16_000;
 
-const failures = {
+export interface CaptureOptions {
+  onLevel(level: number): void;
+  onEnd(reason: "limit" | "unplugged"): void;
+}
+
+export interface Capture {
+  readonly seconds: number;
+  stop(): Promise<Int16Array<ArrayBuffer>>;
+  cancel(): void;
+}
+
+const failures: Record<string, [code: string, message: string] | undefined> = {
   NotAllowedError: ["audio_permission", "Microphone access is blocked. Allow it in your system settings, then try again."],
   NotFoundError: ["no_microphone", "No microphone was found. Connect one, then try again."],
   NotReadableError: ["microphone_busy", "The microphone cannot be used right now. Another app may be using it."],
 };
 
-function failure(error) {
-  const [code, message] = failures[error?.name] ?? ["audio_failed", "The microphone could not be started."];
+function failure(error: unknown): Error & { code: string } {
+  const [code, message] = failures[(error as Error | undefined)?.name as string] ?? ["audio_failed", "The microphone could not be started."];
   return Object.assign(new Error(message), { code });
 }
 
@@ -18,8 +31,8 @@ function failure(error) {
  * Start recording. `onLevel(0..1)` runs about ten times a second; `onEnd` runs
  * when the recording must stop: the time limit, or an unplugged microphone.
  */
-export async function startCapture({ onLevel, onEnd }) {
-  let stream, context;
+export async function startCapture({ onLevel, onEnd }: CaptureOptions): Promise<Capture> {
+  let stream: MediaStream | undefined, context: AudioContext | undefined;
   const release = () => {
     for (const track of stream?.getTracks() ?? []) track.stop();
     if (context && context.state !== "closed") void context.close();
@@ -33,13 +46,13 @@ export async function startCapture({ onLevel, onEnd }) {
     if (context.state !== "running") await context.resume();
   } catch (error) { release(); throw failure(error); }
 
-  const blocks = [];
+  const blocks: Int16Array<ArrayBuffer>[] = [];
   let length = 0;
-  let finished;
-  const ended = new Promise(resolve => { finished = resolve; });
+  let finished!: () => void;
+  const ended = new Promise<void>(resolve => { finished = resolve; });
   const recorder = new AudioWorkletNode(context, "dictation-recorder", { numberOfInputs: 1, numberOfOutputs: 1 });
   let limited = false;
-  recorder.port.onmessage = ({ data }) => {
+  recorder.port.onmessage = ({ data }: MessageEvent<RecorderMessage>) => {
     if (data.done) return finished();
     if (length >= MAX_SECONDS * RATE) return;
     blocks.push(data.pcm);
