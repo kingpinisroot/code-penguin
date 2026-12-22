@@ -67,11 +67,14 @@ export function parseDelegateArgs(raw: Record<string, unknown>): DelegateArgs {
     if (runtime !== undefined && !RUNTIME_SET.has(runtime)) {
       throw new Error(`Unknown runtime ${JSON.stringify(runtime)}. Use one of: ${[...RUNTIME_SET].join(", ")}.`);
     }
+    const provider = text(raw.target.provider, "target.provider", 200);
+    const model = text(raw.target.model, "target.model", 200);
+    const effort = text(raw.target.effort, "target.effort", 40);
     target = {
       ...(runtime ? { runtime: runtime as RuntimeId } : {}),
-      ...(text(raw.target.provider, "target.provider", 200) ? { provider: text(raw.target.provider, "target.provider", 200) } : {}),
-      ...(text(raw.target.model, "target.model", 200) ? { model: text(raw.target.model, "target.model", 200) } : {}),
-      ...(text(raw.target.effort, "target.effort", 40) ? { effort: text(raw.target.effort, "target.effort", 40) } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
     };
   }
   const agent = text(raw.agent, "agent", 80);

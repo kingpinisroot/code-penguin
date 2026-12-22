@@ -352,6 +352,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
     runtimeLabel: task.identity.runtimeLabel, model: task.identity.model, startedAt: task.startedAt });
 
   function taskStatus(raw: Record<string, unknown>): Record<string, unknown> {
+    if (insideDelegate()) throw new Error("Delegated tasks cannot inspect background tasks.");
     const id = taskIdOf(raw, "task_status", false);
     if (id === undefined) {
       return { tasks: [...tasks.values()].map((task) => ({ ...taskView(task), ...(task.result ? { delivered: task.delivered } : {}) })),
@@ -366,6 +367,7 @@ export function createRunOrchestrator(options: OrchestratorOptions): RunOrchestr
   }
 
   function taskCancel(raw: Record<string, unknown>): Record<string, unknown> {
+    if (insideDelegate()) throw new Error("Delegated tasks cannot cancel background tasks.");
     const id = taskIdOf(raw, "task_cancel", true)!;
     const task = tasks.get(id);
     if (!task) throw new Error(`No background task ${JSON.stringify(id.slice(0, 80))} in this session.`);

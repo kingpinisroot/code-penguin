@@ -255,53 +255,57 @@ export function createDelegateExecutor({ options, registerSecrets, scrubber }: D
     const requests = delegateRequests(label, `delegate:${id}`, scrub);
     // Like a chat on Claude Code, OpenCode or Antigravity, the delegate runs commands in Penguin's sandbox.
     const shell = await options.penguinShell?.(runtime, signal, requests.approve);
-    if (shell) registerSecrets([shell.mcp.token, `Bearer ${shell.mcp.token}`]);
-    const transcript = new ExternalTranscript(args.task);
-    const pulse = activityPulse((activity) => { void emit("agent_status", { id, activity }); });
-    const toolsUsed = new Set<string>();
-    let answer = "";
-    const selection: RuntimeSelection | undefined = resolved.model || resolved.effort
-      ? { ...(resolved.model ? { model: resolved.model } : {}), ...(resolved.effort ? { effort: resolved.effort } : {}) } : undefined;
-    const terminal = await runtime.run({
-      cwd: options.workspace, threadId: undefined, policy: options.policy, selection,
-      prompt: args.task, attachments: [],
-      ...(options.context?.agentSettings ? { preferences: externalAgentPreferences(options.context.agentSettings) } : {}),
-      mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),
-      // Depth one: the delegate gets no delegation tools of its own, only Penguin's shell where it replaces the runtime's.
-      orchestratorMcp: shell?.mcp, orchestrator: undefined,
-      signal, canEdit: options.canEdit, approve: requests.approve, interact: requests.interact,
-      async onThread() { /* A delegate's vendor session is not linked to the chat. */ },
-      onSteer() { /* Delegates take no guidance. */ },
-      onEvent(event: RuntimeEvent) {
-        if (event.type === "text" || event.type === "reasoning") {
-          if (!event.delta) return;
-          transcript.text(event.type, event.type === "text" ? event.delta : redactStreamingReasoning(event.delta));
-          if (event.type === "text") {
-            answer = clip(answer + event.delta, 4 * ORCHESTRATOR_LIMITS.output);
-            void emit("agent_delta", { id, text: scrub.scrub(event.delta) });
-          } else pulse("thinking");
-        } else if (event.type === "activity" && !event.nativeEvent) {
-          const name = scrub.scrub(event.name).slice(0, 160);
-          const display = runtimeActivityDisplay({ name, status: scrub.scrub(event.status),
-            output: event.output ? scrub.scrub(event.output) : undefined, command: event.command ? scrub.scrub(event.command) : undefined,
-            exitCode: event.exitCode, details: event.details ? scrub.scrubValue(event.details) as typeof event.details : undefined });
-          toolsUsed.add(name);
-          transcript.tool(event.id, name, display);
-          const type = display.status === "running" ? "tool_start" : display.status === "completed" ? "tool_end" : "tool_error";
-          void emit("agent_event", { id, event: { type, data: { id: `${id}:${event.id}`.slice(0, 256), name, tool: name, display,
-            ...(type === "tool_error" && display.error ? { error: display.error } : {}) } } });
-        }
-      },
-    }).finally(() => shell?.revoke());
-    const status: DelegateStatus = signal.aborted || terminal.state === "cancelled" ? "stopped"
-      : terminal.state === "completed" ? "completed" : "failed";
-    const error = status === "stopped" ? "Run stopped"
-      : status === "failed" ? scrub.scrub(terminal.error ?? `${runtime.label} could not complete the delegated task.`) : undefined;
-    return { status, output: scrub.scrub(answer), ...(error ? { error } : {}), toolsUsed: [...toolsUsed],
-      entries: transcript.entries.map((entry) => entry.kind === "assistant"
-        ? { ...entry, text: scrub.scrub(entry.text), ...(entry.reasoning ? { reasoning: scrub.scrub(entry.reasoning) } : {}) }
-        : entry.kind === "task" ? { ...entry, text: scrub.scrub(entry.text) } : entry),
-      truncated: transcript.truncated };
+    try {
+      if (shell) registerSecrets([shell.mcp.token, `Bearer ${shell.mcp.token}`]);
+      const transcript = new ExternalTranscript(args.task);
+      const pulse = activityPulse((activity) => { void emit("agent_status", { id, activity }); });
+      const toolsUsed = new Set<string>();
+      let answer = "";
+      const selection: RuntimeSelection | undefined = resolved.model || resolved.effort
+        ? { ...(resolved.model ? { model: resolved.model } : {}), ...(resolved.effort ? { effort: resolved.effort } : {}) } : undefined;
+      const terminal = await runtime.run({
+        cwd: options.workspace, threadId: undefined, policy: options.policy, selection,
+        prompt: args.task, attachments: [],
+        ...(options.context?.agentSettings ? { preferences: externalAgentPreferences(options.context.agentSettings) } : {}),
+        mcpServers: shared.servers.filter(({ name }) => !isReservedOrchestratorName(name)),
+        // Depth one: the delegate gets no delegation tools of its own, only Penguin's shell where it replaces the runtime's.
+        orchestratorMcp: shell?.mcp, orchestrator: undefined,
+        signal, canEdit: options.canEdit, approve: requests.approve, interact: requests.interact,
+        async onThread() { /* A delegate's vendor session is not linked to the chat. */ },
+        onSteer() { /* Delegates take no guidance. */ },
+        onEvent(event: RuntimeEvent) {
+          if (event.type === "text" || event.type === "reasoning") {
+            if (!event.delta) return;
+            transcript.text(event.type, event.type === "text" ? event.delta : redactStreamingReasoning(event.delta));
+            if (event.type === "text") {
+              answer = clip(answer + event.delta, 4 * ORCHESTRATOR_LIMITS.output);
+              void emit("agent_delta", { id, text: scrub.scrub(event.delta) });
+            } else pulse("thinking");
+          } else if (event.type === "activity" && !event.nativeEvent) {
+            const name = scrub.scrub(event.name).slice(0, 160);
+            const display = runtimeActivityDisplay({ name, status: scrub.scrub(event.status),
+              output: event.output ? scrub.scrub(event.output) : undefined, command: event.command ? scrub.scrub(event.command) : undefined,
+              exitCode: event.exitCode, details: event.details ? scrub.scrubValue(event.details) as typeof event.details : undefined });
+            toolsUsed.add(name);
+            transcript.tool(event.id, name, display);
+            const type = display.status === "running" ? "tool_start" : display.status === "completed" ? "tool_end" : "tool_error";
+            void emit("agent_event", { id, event: { type, data: { id: `${id}:${event.id}`.slice(0, 256), name, tool: name, display,
+              ...(type === "tool_error" && display.error ? { error: display.error } : {}) } } });
+          }
+        },
+      });
+      const status: DelegateStatus = signal.aborted || terminal.state === "cancelled" ? "stopped"
+        : terminal.state === "completed" ? "completed" : "failed";
+      const error = status === "stopped" ? "Run stopped"
+        : status === "failed" ? scrub.scrub(terminal.error ?? `${runtime.label} could not complete the delegated task.`) : undefined;
+      return { status, output: scrub.scrub(answer), ...(error ? { error } : {}), toolsUsed: [...toolsUsed],
+        entries: transcript.entries.map((entry) => entry.kind === "assistant"
+          ? { ...entry, text: scrub.scrub(entry.text), ...(entry.reasoning ? { reasoning: scrub.scrub(entry.reasoning) } : {}) }
+          : entry.kind === "task" ? { ...entry, text: scrub.scrub(entry.text) } : entry),
+        truncated: transcript.truncated };
+    } finally {
+      shell?.revoke();
+    }
   }
 
   return { executeNative, executeExternal };
