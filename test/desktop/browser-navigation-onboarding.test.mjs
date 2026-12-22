@@ -1426,6 +1426,65 @@ test("onboarding does not open while a restored run is active", threadBrowser, a
   assert.ok(await evaluate('window.__restoredRunLists >= 1'));
 });
 
+test("error alerts dismiss themselves, pause on hover and focus and respect Until dismissed", threadBrowser, async t => {
+  // Only the alert uses timers this long. A tenth of the time keeps the test short.
+  const { send, evaluate, until } = await threadPage(t, create => create("Alerts"), undefined, `
+    const realTimeout = window.setTimeout;
+    window.setTimeout = (run, ms, ...args) => realTimeout(run, ms > 8500 && ms <= 10_000 ? ms / 10 : ms, ...args);
+  `);
+  const message = "Choose the linked project to open this view.";
+  let links = 0;
+  // Resolves in the page as soon as the alert is up, so waits below start there.
+  const fail = async () => {
+    await evaluate('q("#alert span").textContent = ""');
+    await evaluate(`location.hash = "#chat?projectId=unknown-${++links}"`);
+    await until(`q("#alert span").textContent === ${JSON.stringify(message)}`);
+  };
+  const shown = () => evaluate('!q("#alert").hidden');
+  const point = await (async () => {
+    await fail();
+    return evaluate(`(() => { const box = q("#alert").getBoundingClientRect(); return { x: box.left + 20, y: box.top + box.height / 2 }; })()`);
+  })();
+  const move = (x, y) => send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  assert.ok(await shown());
+  await until('q("#alert").hidden');
+  assert.equal(await evaluate('q("#alert span").textContent'), message, "the text stays readable after the alert hides");
+
+  await fail();
+  await move(point.x, point.y);
+  await delay(1400);
+  assert.ok(await shown(), "hovering holds the alert");
+  await move(5, 400);
+  await until('q("#alert").hidden');
+
+  await fail();
+  await evaluate('q("#alert button").focus()');
+  await delay(1400);
+  assert.ok(await shown(), "keyboard focus holds the alert");
+  await evaluate('q("#alert button").blur()');
+  await until('q("#alert").hidden');
+
+  // A new error starts its own full time, also after the last one was closed by hand.
+  await fail();
+  await delay(600);
+  await fail();
+  await delay(600);
+  assert.ok(await shown(), "a new error restarts the timer");
+  await evaluate('q("#alert button").click()');
+  assert.equal(await shown(), false);
+  await fail();
+  await delay(600);
+  assert.ok(await shown(), "a closed alert leaves no timer behind");
+  await until('q("#alert").hidden');
+
+  await evaluate('q("#message-duration").value = "manual"; q("#message-duration").dispatchEvent(new Event("change"))');
+  await fail();
+  await delay(1400);
+  assert.ok(await shown(), "Until dismissed keeps the alert");
+  await evaluate('q("#alert button").click()');
+  assert.equal(await shown(), false);
+});
+
 test("chat view preserves the reading position across A to B and back", threadBrowser, async t => {
   const { evaluate, until } = await threadPage(t, async create => {
     const long = await create("Long chat");
